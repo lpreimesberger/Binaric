@@ -652,22 +652,7 @@ fn parse_prim_name(w: &str) -> Option<PrimOp> {
 }
 
 fn parse_bedrock_name(w: &str) -> Option<BedrockId> {
-    match w.to_ascii_lowercase().as_str() {
-        "stdout_write" | "stdoutwrite" => Some(BedrockId::StdoutWrite),
-        "kv_get" | "kvget" => Some(BedrockId::KvGet),
-        "kv_put" | "kvput" => Some(BedrockId::KvPut),
-        "secret_get" | "secretget" => Some(BedrockId::SecretGet),
-        "clock_now_ms" | "clocknowms" => Some(BedrockId::ClockNowMs),
-        "http_respond" | "httprespond" => Some(BedrockId::HttpRespond),
-        "kv_lookup" | "kvlookup" => Some(BedrockId::KvLookup),
-        "secret_eq" | "secreteq" => Some(BedrockId::SecretEq),
-        "mono_now_ns" | "mononowns" => Some(BedrockId::MonoNowNs),
-        "sleep_ms" | "sleepms" => Some(BedrockId::SleepMs),
-        "stream_write" | "streamwrite" => Some(BedrockId::StreamWrite),
-        "stderr_write" | "stderrwrite" => Some(BedrockId::StderrWrite),
-        "stream_read" | "streamread" => Some(BedrockId::StreamRead),
-        _ => None,
-    }
+    BedrockId::from_name(w)
 }
 
 fn parse_batch_type(tokens: &[Tok], pos: &mut usize) -> Result<Type, String> {
@@ -724,34 +709,27 @@ fn parse_type_list(tokens: &[Tok], pos: &mut usize) -> Result<Vec<Type>, String>
 }
 
 fn parse_cap_resource(res: &str) -> Result<Type, String> {
-    match res.to_ascii_lowercase().as_str() {
-        "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
-        "kv" => Ok(Type::Cap(ResourceId::Kv)),
-        "secret" => Ok(Type::Cap(ResourceId::Secret)),
-        "clock" => Ok(Type::Cap(ResourceId::Clock)),
-        "http" => Ok(Type::Cap(ResourceId::Http)),
-        "mono" => Ok(Type::Cap(ResourceId::Mono)),
-        "stdin" => Ok(Type::Cap(ResourceId::Stdin)),
-        "stderr" => Ok(Type::Cap(ResourceId::Stderr)),
-        other => Err(format!("unknown capability resource '{other}'")),
-    }
+    ResourceId::from_name(res)
+        .map(Type::Cap)
+        .ok_or_else(|| format!("unknown capability resource '{res}'"))
 }
 
 fn parse_single_type(w: &str) -> Result<Type, String> {
-    match w.to_ascii_lowercase().as_str() {
+    let low = w.to_ascii_lowercase();
+    match low.as_str() {
         "i64" => Ok(Type::I64),
         "bool" => Ok(Type::Bool),
         "str" => Ok(Type::Str),
         "bytes" => Ok(Type::Bytes),
-        "cap:stdout" | "cap(stdout)" | "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
-        "cap:kv" | "cap(kv)" | "kv" => Ok(Type::Cap(ResourceId::Kv)),
-        "cap:secret" | "cap(secret)" | "secret" => Ok(Type::Cap(ResourceId::Secret)),
-        "cap:clock" | "cap(clock)" | "clock" => Ok(Type::Cap(ResourceId::Clock)),
-        "cap:http" | "cap(http)" | "http" => Ok(Type::Cap(ResourceId::Http)),
-        "cap:mono" | "cap(mono)" | "mono" => Ok(Type::Cap(ResourceId::Mono)),
-        "cap:stdin" | "cap(stdin)" | "stdin" => Ok(Type::Cap(ResourceId::Stdin)),
-        "cap:stderr" | "cap(stderr)" | "stderr" => Ok(Type::Cap(ResourceId::Stderr)),
-        other => Err(format!("unknown type '{other}'")),
+        _ => {
+            let inner = low
+                .strip_prefix("cap:")
+                .or_else(|| low.strip_prefix("cap(").and_then(|s| s.strip_suffix(')')))
+                .unwrap_or(low.as_str());
+            ResourceId::from_name(inner)
+                .map(Type::Cap)
+                .ok_or_else(|| format!("unknown type '{low}'"))
+        }
     }
 }
 
@@ -776,6 +754,8 @@ fn parse_effect_list(tokens: &[Tok], pos: &mut usize) -> Result<EffectMask, Stri
                     "secret" => mask = mask.union(EffectMask::SECRET),
                     "clock" => mask = mask.union(EffectMask::CLOCK),
                     "http" => mask = mask.union(EffectMask::HTTP),
+                    "fs" => mask = mask.union(EffectMask::FS),
+                    "net" => mask = mask.union(EffectMask::NET),
                     other => return Err(format!("unknown effect '{other}'")),
                 }
             }

@@ -1,4 +1,4 @@
-use crate::ir::{DstPort, EffectMask, NodeId, NodeKind, Program, RegionId, SrcPort, Type};
+use crate::ir::{CapLaw, DstPort, EffectMask, NodeId, NodeKind, Program, RegionId, SrcPort, Type};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -166,7 +166,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
 
             match &node.kind {
                 NodeKind::BedrockCall(id) => {
-                    id.assert_conserves_caps();
+                    id.verify_cap_law();
                 }
                 NodeKind::Call {
                     target: _,
@@ -350,10 +350,8 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
             }
 
             let enforce_flat_cap_conservation = match &node.kind {
-                NodeKind::BedrockCall(_)
-                | NodeKind::PrimOp(_)
-                | NodeKind::Const(_)
-                | NodeKind::Theta { .. } => true,
+                NodeKind::BedrockCall(id) => !matches!(id.cap_law(), CapLaw::Destroy { .. }),
+                NodeKind::PrimOp(_) | NodeKind::Const(_) | NodeKind::Theta { .. } => true,
                 NodeKind::Call {
                     arg_types,
                     result_types,

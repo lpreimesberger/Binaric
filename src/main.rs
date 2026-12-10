@@ -383,9 +383,11 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "secret" => mask = mask.union(EffectMask::SECRET),
             "clock" => mask = mask.union(EffectMask::CLOCK),
             "http" => mask = mask.union(EffectMask::HTTP),
+            "fs" => mask = mask.union(EffectMask::FS),
+            "net" => mask = mask.union(EffectMask::NET),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net)"
                 ))
             }
         }
@@ -394,22 +396,23 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
 }
 
 fn parse_type_token(raw: &str) -> Result<Type, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
         "i64" => Ok(Type::I64),
         "bool" => Ok(Type::Bool),
         "str" => Ok(Type::Str),
         "bytes" => Ok(Type::Bytes),
-        "cap:stdout" | "cap(stdout)" | "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
-        "cap:kv" | "cap(kv)" | "kv" => Ok(Type::Cap(ResourceId::Kv)),
-        "cap:secret" | "cap(secret)" | "secret" => Ok(Type::Cap(ResourceId::Secret)),
-        "cap:clock" | "cap(clock)" | "clock" => Ok(Type::Cap(ResourceId::Clock)),
-        "cap:http" | "cap(http)" | "http" => Ok(Type::Cap(ResourceId::Http)),
-        "cap:mono" | "cap(mono)" | "mono" => Ok(Type::Cap(ResourceId::Mono)),
-        "cap:stdin" | "cap(stdin)" | "stdin" => Ok(Type::Cap(ResourceId::Stdin)),
-        "cap:stderr" | "cap(stderr)" | "stderr" => Ok(Type::Cap(ResourceId::Stderr)),
-        other => Err(format!(
-            "unknown type '{other}' (expected i64, bool, str, bytes, cap:stdout, cap:kv, cap:secret, cap:clock, cap:http, cap:mono, cap:stdin, or cap:stderr)"
-        )),
+        other => {
+            let inner = other
+                .strip_prefix("cap:")
+                .or_else(|| other.strip_prefix("cap(").and_then(|s| s.strip_suffix(')')))
+                .unwrap_or(other);
+            ResourceId::from_name(inner).map(Type::Cap).ok_or_else(|| {
+                format!(
+                    "unknown type '{other}' (expected i64, bool, str, bytes, or cap:<resource>)"
+                )
+            })
+        }
     }
 }
 
@@ -469,38 +472,18 @@ fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, Str
                 Ok(HostArg::Bytes(raw.as_bytes().to_vec()))
             }
         }
-        Type::Cap(ResourceId::Stdout) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:stdout" | "cap(stdout)" | "stdout" => Ok(HostArg::Cap(ResourceId::Stdout)),
-            _ => Err(format!("arg {idx} expected cap:stdout, got '{raw}'")),
-        },
-        Type::Cap(ResourceId::Kv) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:kv" | "cap(kv)" | "kv" => Ok(HostArg::Cap(ResourceId::Kv)),
-            _ => Err(format!("arg {idx} expected cap:kv, got '{raw}'")),
-        },
-        Type::Cap(ResourceId::Secret) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:secret" | "cap(secret)" | "secret" => Ok(HostArg::Cap(ResourceId::Secret)),
-            _ => Err(format!("arg {idx} expected cap:secret, got '{raw}'")),
-        },
-        Type::Cap(ResourceId::Clock) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:clock" | "cap(clock)" | "clock" => Ok(HostArg::Cap(ResourceId::Clock)),
-            _ => Err(format!("arg {idx} expected cap:clock, got '{raw}'")),
-        },
-        Type::Cap(ResourceId::Http) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:http" | "cap(http)" | "http" => Ok(HostArg::Cap(ResourceId::Http)),
-            _ => Err(format!("arg {idx} expected cap:http, got '{raw}'")),
-        },
-        Type::Cap(ResourceId::Mono) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:mono" | "cap(mono)" | "mono" => Ok(HostArg::Cap(ResourceId::Mono)),
-            _ => Err(format!("arg {idx} expected cap:mono, got '{raw}'")),
-        },
-        Type::Cap(ResourceId::Stdin) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:stdin" | "cap(stdin)" | "stdin" => Ok(HostArg::Cap(ResourceId::Stdin)),
-            _ => Err(format!("arg {idx} expected cap:stdin, got '{raw}'")),
-        },
-        Type::Cap(ResourceId::Stderr) => match raw.trim().to_ascii_lowercase().as_str() {
-            "cap:stderr" | "cap(stderr)" | "stderr" => Ok(HostArg::Cap(ResourceId::Stderr)),
-            _ => Err(format!("arg {idx} expected cap:stderr, got '{raw}'")),
-        },
+        Type::Cap(res) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            let inner = trimmed
+                .strip_prefix("cap:")
+                .or_else(|| trimmed.strip_prefix("cap(").and_then(|s| s.strip_suffix(')')))
+                .unwrap_or(trimmed.as_str());
+            if ResourceId::from_name(inner) == Some(*res) {
+                Ok(HostArg::Cap(*res))
+            } else {
+                Err(format!("arg {idx} expected cap:{}, got '{raw}'", res.name()))
+            }
+        }
         Type::Sum(_) => Err(format!(
             "arg {idx}: sum type CLI arguments are not supported directly (got '{raw}')"
         )),
@@ -513,14 +496,7 @@ fn format_host_result(r: &HostResult) -> String {
         HostResult::Bool(b) => format!("Bool({b})"),
         HostResult::Str(s) => format!("Str({s:?})"),
         HostResult::Bytes(b) => format!("Bytes(#x\"{}\")", format_hex_bytes(b)),
-        HostResult::Cap(ResourceId::Stdout) => "Cap(Stdout)".to_string(),
-        HostResult::Cap(ResourceId::Kv) => "Cap(Kv)".to_string(),
-        HostResult::Cap(ResourceId::Secret) => "Cap(Secret)".to_string(),
-        HostResult::Cap(ResourceId::Clock) => "Cap(Clock)".to_string(),
-        HostResult::Cap(ResourceId::Http) => "Cap(Http)".to_string(),
-        HostResult::Cap(ResourceId::Mono) => "Cap(Mono)".to_string(),
-        HostResult::Cap(ResourceId::Stdin) => "Cap(Stdin)".to_string(),
-        HostResult::Cap(ResourceId::Stderr) => "Cap(Stderr)".to_string(),
+        HostResult::Cap(res) => format!("Cap({res:?})"),
         HostResult::Sum { tag, fields, .. } => {
             let inner: Vec<String> = fields.iter().map(format_host_result).collect();
             format!("Sum({tag}, [{}])", inner.join(", "))
@@ -549,6 +525,12 @@ fn format_effects_compact(effects: EffectMask) -> String {
     if effects.contains(EffectMask::HTTP) {
         flags.push("http");
     }
+    if effects.contains(EffectMask::FS) {
+        flags.push("fs");
+    }
+    if effects.contains(EffectMask::NET) {
+        flags.push("net");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -558,14 +540,7 @@ fn format_type_compact(ty: &Type) -> String {
         Type::Bool => "bool".to_string(),
         Type::Str => "str".to_string(),
         Type::Bytes => "bytes".to_string(),
-        Type::Cap(ResourceId::Stdout) => "cap:stdout".to_string(),
-        Type::Cap(ResourceId::Kv) => "cap:kv".to_string(),
-        Type::Cap(ResourceId::Secret) => "cap:secret".to_string(),
-        Type::Cap(ResourceId::Clock) => "cap:clock".to_string(),
-        Type::Cap(ResourceId::Http) => "cap:http".to_string(),
-        Type::Cap(ResourceId::Mono) => "cap:mono".to_string(),
-        Type::Cap(ResourceId::Stdin) => "cap:stdin".to_string(),
-        Type::Cap(ResourceId::Stderr) => "cap:stderr".to_string(),
+        Type::Cap(res) => format!("cap:{}", res.name()),
         Type::Sum(variants) => {
             let parts: Vec<String> = variants
                 .iter()

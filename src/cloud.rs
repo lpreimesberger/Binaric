@@ -147,38 +147,21 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::HTTP) {
         out.push("http".to_string());
     }
+    if mask.contains(EffectMask::FS) {
+        out.push("fs".to_string());
+    }
+    if mask.contains(EffectMask::NET) {
+        out.push("net".to_string());
+    }
     out
 }
 
 pub fn resource_name(res: ResourceId) -> &'static str {
-    match res {
-        ResourceId::Stdout => "stdout",
-        ResourceId::Kv => "kv",
-        ResourceId::Secret => "secret",
-        ResourceId::Clock => "clock",
-        ResourceId::Http => "http",
-        ResourceId::Mono => "mono",
-        ResourceId::Stdin => "stdin",
-        ResourceId::Stderr => "stderr",
-    }
+    res.name()
 }
 
 fn bedrock_name(id: BedrockId) -> &'static str {
-    match id {
-        BedrockId::StdoutWrite => "stdout_write",
-        BedrockId::KvGet => "kv_get",
-        BedrockId::KvPut => "kv_put",
-        BedrockId::SecretGet => "secret_get",
-        BedrockId::ClockNowMs => "clock_now_ms",
-        BedrockId::HttpRespond => "http_respond",
-        BedrockId::KvLookup => "kv_lookup",
-        BedrockId::SecretEq => "secret_eq",
-        BedrockId::MonoNowNs => "mono_now_ns",
-        BedrockId::SleepMs => "sleep_ms",
-        BedrockId::StreamWrite => "stream_write",
-        BedrockId::StderrWrite => "stderr_write",
-        BedrockId::StreamRead => "stream_read",
-    }
+    id.name()
 }
 
 fn capabilities_from_program(prog: &CommittedProgram) -> Vec<String> {
@@ -198,6 +181,12 @@ fn capabilities_from_program(prog: &CommittedProgram) -> Vec<String> {
     }
     if eff.contains(EffectMask::HTTP) {
         caps.insert("http".to_string());
+    }
+    if eff.contains(EffectMask::FS) {
+        caps.insert("fs".to_string());
+    }
+    if eff.contains(EffectMask::NET) {
+        caps.insert("net".to_string());
     }
     if let Some(body) = prog.program.regions.get(&prog.program.body) {
         for ty in &body.args {

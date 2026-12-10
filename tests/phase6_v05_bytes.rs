@@ -131,6 +131,14 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Mono => EmbedResourceId::Mono,
         ResourceId::Stdin => EmbedResourceId::Stdin,
         ResourceId::Stderr => EmbedResourceId::Stderr,
+        ResourceId::Log => EmbedResourceId::Log,
+        ResourceId::FsRoot => EmbedResourceId::FsRoot,
+        ResourceId::File => EmbedResourceId::File,
+        ResourceId::Dns => EmbedResourceId::Dns,
+        ResourceId::Net => EmbedResourceId::Net,
+        ResourceId::NetScoped => EmbedResourceId::NetScoped,
+        ResourceId::Conn => EmbedResourceId::Conn,
+        ResourceId::Listener => EmbedResourceId::Listener,
     }
 }
 
@@ -144,6 +152,14 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::Mono => ResourceId::Mono,
         EmbedResourceId::Stdin => ResourceId::Stdin,
         EmbedResourceId::Stderr => ResourceId::Stderr,
+        EmbedResourceId::Log => ResourceId::Log,
+        EmbedResourceId::FsRoot => ResourceId::FsRoot,
+        EmbedResourceId::File => ResourceId::File,
+        EmbedResourceId::Dns => ResourceId::Dns,
+        EmbedResourceId::Net => ResourceId::Net,
+        EmbedResourceId::NetScoped => ResourceId::NetScoped,
+        EmbedResourceId::Conn => ResourceId::Conn,
+        EmbedResourceId::Listener => ResourceId::Listener,
     }
 }
 

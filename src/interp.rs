@@ -1,8 +1,9 @@
 use crate::hash::CommittedProgram;
 use crate::ir::{
     BedrockId, Lit, NodeId, NodeKind, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash, Type,
+    FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -99,6 +100,151 @@ impl SubgraphResolver for EmptyResolver {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceRecord {
+    pub subgraph: SubgraphHash,
+    pub region: u32,
+    pub node: u32,
+    pub level: i64,
+    pub msg: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetPolicy {
+    pub host: String,
+    pub port_lo: u16,
+    pub port_hi: u16,
+}
+
+impl NetPolicy {
+    pub fn parse(raw: &[u8]) -> Result<Self, i64> {
+        if raw.contains(&0) {
+            return Err(22);
+        }
+        let s = std::str::from_utf8(raw).map_err(|_| 22i64)?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(22);
+        }
+        let mut host: Option<String> = None;
+        let mut port_range: Option<(u16, u16)> = None;
+        for clause in trimmed.split(';') {
+            let clause = clause.trim();
+            if clause.is_empty() {
+                return Err(22);
+            }
+            if let Some(h) = clause.strip_prefix("host:") {
+                let h = h.trim();
+                if h.is_empty() || host.is_some() {
+                    return Err(22);
+                }
+                host = Some(h.to_string());
+            } else if let Some(p_str) = clause.strip_prefix("port:") {
+                if port_range.is_some() {
+                    return Err(22);
+                }
+                let p = p_str.trim().parse::<u16>().map_err(|_| 22i64)?;
+                if p == 0 {
+                    return Err(22);
+                }
+                port_range = Some((p, p));
+            } else if let Some(r_str) = clause.strip_prefix("ports:") {
+                if port_range.is_some() {
+                    return Err(22);
+                }
+                let (lo_s, hi_s) = r_str.trim().split_once('-').ok_or(22i64)?;
+                let lo = lo_s.trim().parse::<u16>().map_err(|_| 22i64)?;
+                let hi = hi_s.trim().parse::<u16>().map_err(|_| 22i64)?;
+                if lo == 0 || lo > hi {
+                    return Err(22);
+                }
+                port_range = Some((lo, hi));
+            } else {
+                return Err(22);
+            }
+        }
+        let host = host.ok_or(22i64)?;
+        let (port_lo, port_hi) = port_range.unwrap_or((1, u16::MAX));
+        Ok(Self {
+            host,
+            port_lo,
+            port_hi,
+        })
+    }
+
+    pub fn allows(&self, host: &str, port: i64) -> bool {
+        if self.host != host {
+            return false;
+        }
+        if !(1..=i64::from(u16::MAX)).contains(&port) {
+            return false;
+        }
+        let p = port as u16;
+        p >= self.port_lo && p <= self.port_hi
+    }
+}
+
+pub fn encode_framed_entries(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut sorted = entries.to_vec();
+    sorted.sort();
+    let total_bytes: usize = sorted.iter().map(|e| 4 + e.len()).sum();
+    let mut out = Vec::with_capacity(total_bytes);
+    for entry in sorted {
+        out.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        out.extend_from_slice(&entry);
+    }
+    out
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TokenTracker {
+    pub next_token_id: u64,
+    pub live: BTreeSet<(ResourceId, u64)>,
+}
+
+impl TokenTracker {
+    pub fn new() -> Self {
+        Self {
+            next_token_id: 1,
+            live: BTreeSet::new(),
+        }
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_token_id;
+        self.next_token_id += 1;
+        id
+    }
+
+    pub fn mint_live(&mut self, resource: ResourceId, token_id: u64) {
+        self.live.insert((resource, token_id));
+    }
+
+    pub fn is_live(&self, resource: ResourceId, token_id: u64) -> bool {
+        self.live.contains(&(resource, token_id))
+    }
+
+    pub fn require_live(&self, resource: ResourceId, token_id: u64) -> Result<(), InterpError> {
+        if self.is_live(resource, token_id) {
+            Ok(())
+        } else {
+            Err(InterpError::TokenMismatch(format!(
+                "capability ({resource:?}, {token_id}) is not live"
+            )))
+        }
+    }
+
+    pub fn destroy_live(&mut self, resource: ResourceId, token_id: u64) -> Result<(), InterpError> {
+        if self.live.remove(&(resource, token_id)) {
+            Ok(())
+        } else {
+            Err(InterpError::TokenMismatch(format!(
+                "cannot destroy non-live capability ({resource:?}, {token_id})"
+            )))
+        }
+    }
+}
+
 pub trait HostEnv {
     fn stdout_write(&mut self, msg: &str);
     fn kv_get(&mut self, key: &str) -> i64 {
@@ -142,6 +288,117 @@ pub trait HostEnv {
         let _ = max_len;
         (true, Vec::new(), 0)
     }
+    fn on_root_cap_minted(&mut self, _resource: ResourceId, _token_id: u64) {}
+    fn trace_emit(&mut self, _rec: TraceRecord) {}
+    fn cap_close(&mut self, _resource: ResourceId, _token_id: u64) -> (bool, i64) {
+        (true, 0)
+    }
+    fn fs_open(&mut self, _root_tok: u64, _path: &[u8], _flags: i64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_subdir(&mut self, _root_tok: u64, _path: &[u8], _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_read(&mut self, _file_tok: u64, _max_len: i64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn fs_write(&mut self, _file_tok: u64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_sync(&mut self, _file_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_stat(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64, i64, i64) {
+        (false, 0, 0, 38)
+    }
+    fn fs_list(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn fs_remove(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_rename(&mut self, _root_tok: u64, _from: &[u8], _to: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_mkdir(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_resolve(&mut self, _dns_tok: u64, _name: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn net_connect(
+        &mut self,
+        _net_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _new_tok: u64,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_listen(
+        &mut self,
+        _net_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _new_tok: u64,
+    ) -> (bool, i64, i64) {
+        (false, 0, 38)
+    }
+    fn net_accept(&mut self, _listener_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_restrict(
+        &mut self,
+        _net_tok: u64,
+        _policy: &[u8],
+        _new_tok: u64,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_scoped_connect(
+        &mut self,
+        _scoped_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _new_tok: u64,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
+    fn conn_read(&mut self, _conn_tok: u64, _max_len: i64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn conn_write(&mut self, _conn_tok: u64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn udp_send(&mut self, _net_tok: u64, _host: &[u8], _port: i64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn udp_recv(
+        &mut self,
+        _net_tok: u64,
+        _bind_host: &[u8],
+        _bind_port: i64,
+        _max_len: i64,
+        _timeout_ms: i64,
+    ) -> (bool, Vec<u8>, Vec<u8>, i64, i64) {
+        (false, Vec::new(), Vec::new(), 0, 38)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VirtualOpenFile {
+    path: String,
+    pos: usize,
+    can_read: bool,
+    can_write: bool,
+    append: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualConnEnd {
+    read_queue_id: usize,
+    read_pos: usize,
+    write_queue_id: usize,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -156,6 +413,93 @@ pub struct RecordingHost {
     pub stdout_stream: Vec<u8>,
     pub stderr_stream: Vec<u8>,
     pub http_response: Option<(i64, String)>,
+    pub traces: Vec<TraceRecord>,
+    pub fail_close_resources: BTreeSet<ResourceId>,
+    pub closed_tokens: Vec<(ResourceId, u64)>,
+    pub vfs_files: BTreeMap<String, Vec<u8>>,
+    pub vfs_dirs: BTreeSet<String>,
+    pub vfs_symlinks: BTreeSet<String>,
+    pub vfs_roots: BTreeMap<u64, String>,
+    pub vfs_open_files: BTreeMap<u64, VirtualOpenFile>,
+    pub dns_records: BTreeMap<String, Vec<String>>,
+    pub udp_loopback: bool,
+    pub udp_sent: Vec<(String, i64, Vec<u8>)>,
+    pub udp_inbox: VecDeque<(Vec<u8>, String, i64)>,
+    pub vnet_listeners: BTreeMap<u64, (String, u16)>,
+    pub vnet_ports: BTreeMap<(String, u16), u64>,
+    pub vnet_pending: BTreeMap<u64, VecDeque<VirtualConnEnd>>,
+    pub vnet_pipes: Vec<Vec<u8>>,
+    pub vnet_conns: BTreeMap<u64, VirtualConnEnd>,
+    pub vnet_policies: BTreeMap<u64, NetPolicy>,
+    pub vnet_next_ephemeral: u16,
+}
+
+impl RecordingHost {
+    fn resolve_vfs_path(&self, root_tok: u64, raw: &[u8], allow_dot: bool) -> Result<String, i64> {
+        let Some(base) = self.vfs_roots.get(&root_tok) else {
+            return Err(9); // EBADF
+        };
+        if raw.contains(&0) {
+            return Err(22);
+        }
+        let s = std::str::from_utf8(raw).map_err(|_| 22i64)?;
+        if s.starts_with('/') {
+            return Err(18); // EXDEV
+        }
+        let mut parts: Vec<&str> = if base.is_empty() {
+            Vec::new()
+        } else {
+            base.split('/').collect()
+        };
+        if !s.is_empty() && s != "." {
+            for comp in s.split('/') {
+                if comp.is_empty() || comp == "." {
+                    if comp.is_empty() && s.ends_with('/') {
+                        continue;
+                    }
+                    if comp.is_empty() {
+                        return Err(22);
+                    }
+                    continue;
+                }
+                if comp == ".." {
+                    return Err(18); // EXDEV
+                }
+                parts.push(comp);
+                let prefix = parts.join("/");
+                if self.vfs_symlinks.contains(&prefix) {
+                    return Err(40); // ELOOP
+                }
+            }
+        }
+        let rel = parts.join("/");
+        if !allow_dot && rel == *base && (s.is_empty() || s == ".") {
+            return Err(22);
+        }
+        if !allow_dot && rel.is_empty() {
+            return Err(22);
+        }
+        if self.vfs_symlinks.contains(&rel) {
+            return Err(40);
+        }
+        Ok(rel)
+    }
+
+    fn vfs_parent_exists(&self, rel: &str) -> Result<(), i64> {
+        let Some((parent, _)) = rel.rsplit_once('/') else {
+            return Ok(());
+        };
+        if self.vfs_symlinks.contains(parent) {
+            return Err(40);
+        }
+        if self.vfs_dirs.contains(parent) {
+            Ok(())
+        } else if self.vfs_files.contains_key(parent) {
+            Err(20) // ENOTDIR
+        } else {
+            Err(2) // ENOENT
+        }
+    }
 }
 
 impl HostEnv for RecordingHost {
@@ -238,6 +582,454 @@ impl HostEnv for RecordingHost {
         self.stdin_pos += n;
         (true, chunk, 0)
     }
+
+    fn on_root_cap_minted(&mut self, resource: ResourceId, token_id: u64) {
+        if resource == ResourceId::FsRoot {
+            self.vfs_roots.insert(token_id, String::new());
+        }
+    }
+
+    fn trace_emit(&mut self, rec: TraceRecord) {
+        self.traces.push(rec);
+    }
+
+    fn cap_close(&mut self, resource: ResourceId, token_id: u64) -> (bool, i64) {
+        if self.fail_close_resources.contains(&resource) {
+            return (false, 5); // EIO
+        }
+        match resource {
+            ResourceId::FsRoot => {
+                self.vfs_roots.remove(&token_id);
+            }
+            ResourceId::File => {
+                self.vfs_open_files.remove(&token_id);
+            }
+            ResourceId::NetScoped => {
+                self.vnet_policies.remove(&token_id);
+            }
+            ResourceId::Conn => {
+                self.vnet_conns.remove(&token_id);
+            }
+            ResourceId::Listener => {
+                if let Some(addr) = self.vnet_listeners.remove(&token_id) {
+                    self.vnet_ports.remove(&addr);
+                    self.vnet_pending.remove(&token_id);
+                }
+            }
+            _ => {}
+        }
+        self.closed_tokens.push((resource, token_id));
+        (true, 0)
+    }
+
+    fn fs_open(&mut self, root_tok: u64, path: &[u8], flags: i64, new_tok: u64) -> (bool, i64) {
+        let rel = match self.resolve_vfs_path(root_tok, path, false) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        if let Err(e) = self.vfs_parent_exists(&rel) {
+            return (false, e);
+        }
+        if self.vfs_dirs.contains(&rel) {
+            return (false, 21); // EISDIR
+        }
+        if (flags & !31) != 0 || (flags & 3) == 0 {
+            return (false, 22); // EINVAL
+        }
+        let can_read = (flags & FS_O_READ) != 0;
+        let can_write = (flags & FS_O_WRITE) != 0;
+        let create = (flags & FS_O_CREATE) != 0;
+        let trunc = (flags & FS_O_TRUNC) != 0;
+        let append = (flags & FS_O_APPEND) != 0;
+        if !self.vfs_files.contains_key(&rel) {
+            if !create {
+                return (false, 2); // ENOENT
+            }
+            self.vfs_files.insert(rel.clone(), Vec::new());
+        } else if trunc && can_write {
+            if let Some(buf) = self.vfs_files.get_mut(&rel) {
+                buf.clear();
+            }
+        }
+        let pos = if append {
+            self.vfs_files.get(&rel).map_or(0, Vec::len)
+        } else {
+            0
+        };
+        self.vfs_open_files.insert(
+            new_tok,
+            VirtualOpenFile {
+                path: rel,
+                pos,
+                can_read,
+                can_write,
+                append,
+            },
+        );
+        (true, 0)
+    }
+
+    fn fs_subdir(&mut self, root_tok: u64, path: &[u8], new_tok: u64) -> (bool, i64) {
+        let rel = match self.resolve_vfs_path(root_tok, path, true) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        if !rel.is_empty() {
+            if self.vfs_files.contains_key(&rel) {
+                return (false, 20); // ENOTDIR
+            }
+            if !self.vfs_dirs.contains(&rel) {
+                return (false, 2);
+            }
+        }
+        self.vfs_roots.insert(new_tok, rel);
+        (true, 0)
+    }
+
+    fn fs_read(&mut self, file_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {
+        if max_len < 0 {
+            return (false, Vec::new(), 22);
+        }
+        let Some(handle) = self.vfs_open_files.get_mut(&file_tok) else {
+            return (false, Vec::new(), 9);
+        };
+        if !handle.can_read {
+            return (false, Vec::new(), 9);
+        }
+        let Some(buf) = self.vfs_files.get(&handle.path) else {
+            return (false, Vec::new(), 2);
+        };
+        let avail = buf.len().saturating_sub(handle.pos);
+        let n = avail.min(max_len as usize);
+        let chunk = buf[handle.pos..handle.pos + n].to_vec();
+        handle.pos += n;
+        (true, chunk, 0)
+    }
+
+    fn fs_write(&mut self, file_tok: u64, data: &[u8]) -> (bool, i64) {
+        let Some(handle) = self.vfs_open_files.get_mut(&file_tok) else {
+            return (false, 9);
+        };
+        if !handle.can_write {
+            return (false, 9);
+        }
+        let Some(buf) = self.vfs_files.get_mut(&handle.path) else {
+            return (false, 2);
+        };
+        if handle.append {
+            handle.pos = buf.len();
+        }
+        let end = handle.pos + data.len();
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[handle.pos..end].copy_from_slice(data);
+        handle.pos = end;
+        (true, data.len() as i64)
+    }
+
+    fn fs_sync(&mut self, file_tok: u64) -> (bool, i64) {
+        if self.vfs_open_files.contains_key(&file_tok) {
+            (true, 0)
+        } else {
+            (false, 9)
+        }
+    }
+
+    fn fs_stat(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64, i64, i64) {
+        let rel = match self.resolve_vfs_path(root_tok, path, true) {
+            Ok(p) => p,
+            Err(e) => return (false, 0, 0, e),
+        };
+        if rel.is_empty() || self.vfs_dirs.contains(&rel) {
+            return (true, 0, 2, 0);
+        }
+        if let Some(buf) = self.vfs_files.get(&rel) {
+            return (true, buf.len() as i64, 1, 0);
+        }
+        (false, 0, 0, 2)
+    }
+
+    fn fs_list(&mut self, root_tok: u64, path: &[u8]) -> (bool, Vec<u8>, i64) {
+        let rel = match self.resolve_vfs_path(root_tok, path, true) {
+            Ok(p) => p,
+            Err(e) => return (false, Vec::new(), e),
+        };
+        if !rel.is_empty() {
+            if self.vfs_files.contains_key(&rel) {
+                return (false, Vec::new(), 20);
+            }
+            if !self.vfs_dirs.contains(&rel) {
+                return (false, Vec::new(), 2);
+            }
+        }
+        let prefix = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("{rel}/")
+        };
+        let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for key in self.vfs_files.keys().chain(self.vfs_dirs.iter()).chain(self.vfs_symlinks.iter()) {
+            if let Some(rest) = key.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    names.insert(rest.as_bytes().to_vec());
+                }
+            }
+        }
+        let entries: Vec<Vec<u8>> = names.into_iter().collect();
+        (true, encode_framed_entries(&entries), 0)
+    }
+
+    fn fs_remove(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64) {
+        let rel = match self.resolve_vfs_path(root_tok, path, false) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        if self.vfs_files.remove(&rel).is_some() {
+            return (true, 0);
+        }
+        if self.vfs_dirs.contains(&rel) {
+            let prefix = format!("{rel}/");
+            let has_child = self
+                .vfs_files
+                .keys()
+                .chain(self.vfs_dirs.iter())
+                .any(|k| k.starts_with(&prefix));
+            if has_child {
+                return (false, 39); // ENOTEMPTY
+            }
+            self.vfs_dirs.remove(&rel);
+            return (true, 0);
+        }
+        (false, 2)
+    }
+
+    fn fs_rename(&mut self, root_tok: u64, from: &[u8], to: &[u8]) -> (bool, i64) {
+        let from_rel = match self.resolve_vfs_path(root_tok, from, false) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        let to_rel = match self.resolve_vfs_path(root_tok, to, false) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        if let Err(e) = self.vfs_parent_exists(&to_rel) {
+            return (false, e);
+        }
+        if self.vfs_dirs.contains(&to_rel) {
+            return (false, 21);
+        }
+        if let Some(data) = self.vfs_files.remove(&from_rel) {
+            self.vfs_files.insert(to_rel, data);
+            return (true, 0);
+        }
+        (false, 2)
+    }
+
+    fn fs_mkdir(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64) {
+        let rel = match self.resolve_vfs_path(root_tok, path, false) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        if let Err(e) = self.vfs_parent_exists(&rel) {
+            return (false, e);
+        }
+        if self.vfs_dirs.contains(&rel) || self.vfs_files.contains_key(&rel) {
+            return (false, 17); // EEXIST
+        }
+        self.vfs_dirs.insert(rel);
+        (true, 0)
+    }
+
+    fn net_resolve(&mut self, _dns_tok: u64, name: &[u8]) -> (bool, Vec<u8>, i64) {
+        if name.contains(&0) {
+            return (false, Vec::new(), 22);
+        }
+        let Ok(host) = std::str::from_utf8(name) else {
+            return (false, Vec::new(), 22);
+        };
+        if host.is_empty() {
+            return (false, Vec::new(), 22);
+        }
+        if let Some(addrs) = self.dns_records.get(host) {
+            let entries: Vec<Vec<u8>> = addrs.iter().map(|a| a.as_bytes().to_vec()).collect();
+            return (true, encode_framed_entries(&entries), 0);
+        }
+        if host == "localhost" {
+            return (true, encode_framed_entries(&[b"127.0.0.1".to_vec()]), 0);
+        }
+        (false, Vec::new(), 2)
+    }
+
+    fn net_connect(&mut self, _net_tok: u64, host: &[u8], port: i64, new_tok: u64) -> (bool, i64) {
+        if host.contains(&0) || port < 1 || port > i64::from(u16::MAX) {
+            return (false, 22);
+        }
+        let Ok(host_str) = std::str::from_utf8(host) else {
+            return (false, 22);
+        };
+        let key = (host_str.to_string(), port as u16);
+        let Some(&listener_tok) = self.vnet_ports.get(&key) else {
+            return (false, 111); // ECONNREFUSED
+        };
+        let c2s = self.vnet_pipes.len();
+        self.vnet_pipes.push(Vec::new());
+        let s2c = self.vnet_pipes.len();
+        self.vnet_pipes.push(Vec::new());
+        self.vnet_conns.insert(
+            new_tok,
+            VirtualConnEnd {
+                read_queue_id: s2c,
+                read_pos: 0,
+                write_queue_id: c2s,
+            },
+        );
+        self.vnet_pending.entry(listener_tok).or_default().push_back(VirtualConnEnd {
+            read_queue_id: c2s,
+            read_pos: 0,
+            write_queue_id: s2c,
+        });
+        (true, 0)
+    }
+
+    fn net_listen(
+        &mut self,
+        _net_tok: u64,
+        host: &[u8],
+        port: i64,
+        new_tok: u64,
+    ) -> (bool, i64, i64) {
+        if host.contains(&0) || port < 0 || port > i64::from(u16::MAX) {
+            return (false, 0, 22);
+        }
+        let Ok(host_str) = std::str::from_utf8(host) else {
+            return (false, 0, 22);
+        };
+        let bound_port = if port == 0 {
+            if self.vnet_next_ephemeral < 10_000 {
+                self.vnet_next_ephemeral = 10_000;
+            }
+            self.vnet_next_ephemeral += 1;
+            self.vnet_next_ephemeral
+        } else {
+            port as u16
+        };
+        let key = (host_str.to_string(), bound_port);
+        if self.vnet_ports.contains_key(&key) {
+            return (false, 0, 98); // EADDRINUSE
+        }
+        self.vnet_listeners.insert(new_tok, key.clone());
+        self.vnet_ports.insert(key, new_tok);
+        self.vnet_pending.entry(new_tok).or_default();
+        (true, i64::from(bound_port), 0)
+    }
+
+    fn net_accept(&mut self, listener_tok: u64, new_tok: u64) -> (bool, i64) {
+        let Some(q) = self.vnet_pending.get_mut(&listener_tok) else {
+            return (false, 9);
+        };
+        let Some(conn_end) = q.pop_front() else {
+            return (false, 11); // EAGAIN
+        };
+        self.vnet_conns.insert(new_tok, conn_end);
+        (true, 0)
+    }
+
+    fn net_restrict(&mut self, _net_tok: u64, policy: &[u8], new_tok: u64) -> (bool, i64) {
+        match NetPolicy::parse(policy) {
+            Ok(parsed) => {
+                self.vnet_policies.insert(new_tok, parsed);
+                (true, 0)
+            }
+            Err(e) => (false, e),
+        }
+    }
+
+    fn net_scoped_connect(
+        &mut self,
+        scoped_tok: u64,
+        host: &[u8],
+        port: i64,
+        new_tok: u64,
+    ) -> (bool, i64) {
+        if host.contains(&0) {
+            return (false, 22);
+        }
+        let Ok(host_str) = std::str::from_utf8(host) else {
+            return (false, 22);
+        };
+        let Some(pol) = self.vnet_policies.get(&scoped_tok) else {
+            return (false, 9);
+        };
+        if !pol.allows(host_str, port) {
+            return (false, 13); // EACCES
+        }
+        self.net_connect(0, host, port, new_tok)
+    }
+
+    fn conn_read(&mut self, conn_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {
+        if max_len < 0 {
+            return (false, Vec::new(), 22);
+        }
+        let Some(end) = self.vnet_conns.get_mut(&conn_tok) else {
+            return (false, Vec::new(), 9);
+        };
+        let q = &self.vnet_pipes[end.read_queue_id];
+        let avail = q.len().saturating_sub(end.read_pos);
+        let n = avail.min(max_len as usize);
+        let chunk = q[end.read_pos..end.read_pos + n].to_vec();
+        end.read_pos += n;
+        (true, chunk, 0)
+    }
+
+    fn conn_write(&mut self, conn_tok: u64, data: &[u8]) -> (bool, i64) {
+        let Some(end) = self.vnet_conns.get(&conn_tok) else {
+            return (false, 9);
+        };
+        let wid = end.write_queue_id;
+        self.vnet_pipes[wid].extend_from_slice(data);
+        (true, data.len() as i64)
+    }
+
+    fn udp_send(&mut self, _net_tok: u64, host: &[u8], port: i64, data: &[u8]) -> (bool, i64) {
+        if host.contains(&0) || port < 1 || port > i64::from(u16::MAX) {
+            return (false, 22);
+        }
+        let Ok(host_str) = std::str::from_utf8(host) else {
+            return (false, 22);
+        };
+        self.udp_sent.push((host_str.to_string(), port, data.to_vec()));
+        if self.udp_loopback {
+            self.udp_inbox
+                .push_back((data.to_vec(), host_str.to_string(), port));
+        }
+        (true, data.len() as i64)
+    }
+
+    fn udp_recv(
+        &mut self,
+        _net_tok: u64,
+        bind_host: &[u8],
+        bind_port: i64,
+        max_len: i64,
+        _timeout_ms: i64,
+    ) -> (bool, Vec<u8>, Vec<u8>, i64, i64) {
+        if bind_host.contains(&0)
+            || std::str::from_utf8(bind_host).is_err()
+            || bind_port < 0
+            || bind_port > i64::from(u16::MAX)
+            || max_len < 0
+        {
+            return (false, Vec::new(), Vec::new(), 0, 22);
+        }
+        let Some((mut data, peer_h, peer_p)) = self.udp_inbox.pop_front() else {
+            return (false, Vec::new(), Vec::new(), 0, 11); // EAGAIN
+        };
+        if data.len() > max_len as usize {
+            data.truncate(max_len as usize);
+        }
+        (true, data, peer_h.into_bytes(), peer_p, 0)
+    }
 }
 
 /// Executes a committed RVSDG program directly over its regions without CFG reconstruction.
@@ -255,8 +1047,8 @@ fn mint_host_arg(
     arg: HostArg,
     expected_ty: &Type,
     idx: usize,
-    next_token_id: &mut u64,
-    expected_tokens: &mut BTreeMap<(ResourceId, u64), usize>,
+    tracker: &mut TokenTracker,
+    host: &mut dyn HostEnv,
 ) -> Result<Value, InterpError> {
     let actual_ty = arg.ty();
     if actual_ty != *expected_ty {
@@ -270,9 +1062,9 @@ fn mint_host_arg(
         HostArg::Str(s) => Ok(Value::Str(s)),
         HostArg::Bytes(b) => Ok(Value::Bytes(b)),
         HostArg::Cap(resource) => {
-            let token_id = *next_token_id;
-            *next_token_id += 1;
-            *expected_tokens.entry((resource, token_id)).or_insert(0) += 1;
+            let token_id = tracker.alloc_id();
+            tracker.mint_live(resource, token_id);
+            host.on_root_cap_minted(resource, token_id);
             Ok(Value::Cap { resource, token_id })
         }
         HostArg::Sum {
@@ -295,13 +1087,7 @@ fn mint_host_arg(
             }
             let mut minted_fields = Vec::with_capacity(fields.len());
             for (field, field_ty) in fields.into_iter().zip(expected_fields.iter()) {
-                minted_fields.push(mint_host_arg(
-                    field,
-                    field_ty,
-                    idx,
-                    next_token_id,
-                    expected_tokens,
-                )?);
+                minted_fields.push(mint_host_arg(field, field_ty, idx, tracker, host)?);
             }
             Ok(Value::Sum {
                 variants,
@@ -386,8 +1172,7 @@ pub fn exec_with_resolver(
         )));
     }
 
-    let mut next_token_id: u64 = 1;
-    let mut expected_tokens: BTreeMap<(ResourceId, u64), usize> = BTreeMap::new();
+    let mut tracker = TokenTracker::new();
     let mut init_values = Vec::with_capacity(args.len());
 
     for (idx, (arg, expected_ty)) in args.into_iter().zip(body.args.iter()).enumerate() {
@@ -395,12 +1180,21 @@ pub fn exec_with_resolver(
             arg,
             expected_ty,
             idx,
-            &mut next_token_id,
-            &mut expected_tokens,
+            &mut tracker,
+            host,
         )?);
     }
 
-    let results = eval_region(ir, ir.body, &init_values, host, resolver, &mut fuel)?;
+    let results = eval_region(
+        ir,
+        SubgraphHash(prog.hash),
+        ir.body,
+        &init_values,
+        host,
+        resolver,
+        &mut tracker,
+        &mut fuel,
+    )?;
 
     if results.len() != body.results.len() {
         return Err(InterpError::RuntimeError(format!(
@@ -415,6 +1209,8 @@ pub fn exec_with_resolver(
         collect_value_tokens(val, &mut actual_tokens);
     }
 
+    let expected_tokens: BTreeMap<(ResourceId, u64), usize> =
+        tracker.live.iter().map(|&k| (k, 1usize)).collect();
     if actual_tokens != expected_tokens {
         return Err(InterpError::TokenMismatch(format!(
             "expected capability tokens {expected_tokens:?}, got {actual_tokens:?}"
@@ -523,12 +1319,15 @@ fn resolve_src(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_region(
     prog: &crate::ir::Program,
+    subgraph_hash: SubgraphHash,
     region_id: RegionId,
     args: &[Value],
     host: &mut dyn HostEnv,
     resolver: &dyn SubgraphResolver,
+    tracker: &mut TokenTracker,
     fuel: &mut u64,
 ) -> Result<Vec<Value>, InterpError> {
     let region = prog
@@ -565,7 +1364,9 @@ fn eval_region(
                 Lit::Bytes(b) => Value::Bytes(b.clone()),
             }],
             NodeKind::PrimOp(op) => eval_prim_op(*op, &inputs)?,
-            NodeKind::BedrockCall(id) => eval_bedrock_call(*id, &inputs, host)?,
+            NodeKind::BedrockCall(id) => {
+                eval_bedrock_call(*id, subgraph_hash, region_id, nid, &inputs, host, tracker)?
+            }
             NodeKind::Call {
                 target,
                 arg_types,
@@ -632,10 +1433,12 @@ fn eval_region(
 
                 let call_outs = eval_region(
                     &callee.program,
+                    *target,
                     callee.program.body,
                     &inputs,
                     host,
                     resolver,
+                    tracker,
                     fuel,
                 )?;
                 if call_outs.len() != result_types.len() {
@@ -668,8 +1471,16 @@ fn eval_region(
                     }
                 };
                 let branch_region = branches[if pred { 1 } else { 0 }];
-                let branch_outs =
-                    eval_region(prog, branch_region, &inputs[1..], host, resolver, fuel)?;
+                let branch_outs = eval_region(
+                    prog,
+                    subgraph_hash,
+                    branch_region,
+                    &inputs[1..],
+                    host,
+                    resolver,
+                    tracker,
+                    fuel,
+                )?;
                 if branch_outs.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} branch returned {} outputs, expected {}",
@@ -694,7 +1505,16 @@ fn eval_region(
                     }
                     *fuel -= 1;
 
-                    let body_results = eval_region(prog, *body, &state, host, resolver, fuel)?;
+                    let body_results = eval_region(
+                        prog,
+                        subgraph_hash,
+                        *body,
+                        &state,
+                        host,
+                        resolver,
+                        tracker,
+                        fuel,
+                    )?;
                     if body_results.len() != 1 + loop_types.len() {
                         return Err(InterpError::RuntimeError(format!(
                             "Theta {nid:?} body returned {} results, expected {}",
@@ -787,7 +1607,16 @@ fn eval_region(
                 let mut arm_args = Vec::with_capacity(fields.len() + inputs.len() - 1);
                 arm_args.extend(fields.iter().cloned());
                 arm_args.extend(inputs[1..].iter().cloned());
-                let arm_outs = eval_region(prog, arm_rid, &arm_args, host, resolver, fuel)?;
+                let arm_outs = eval_region(
+                    prog,
+                    subgraph_hash,
+                    arm_rid,
+                    &arm_args,
+                    host,
+                    resolver,
+                    tracker,
+                    fuel,
+                )?;
                 if arm_outs.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Match {nid:?} arm {tag} returned {} outputs, expected {}",
@@ -858,10 +1687,88 @@ fn extract_i64(val: &Value, op_name: &str, arg_idx: usize) -> Result<i64, Interp
     }
 }
 
-fn eval_bedrock_call(
-    id: BedrockId,
+fn make_mint_sum(
+    child_res: ResourceId,
+    ok: bool,
+    child_tok: u64,
+    extra_i64: Option<i64>,
+    err: i64,
+) -> Value {
+    let mut v0 = vec![Type::Cap(child_res)];
+    if extra_i64.is_some() {
+        v0.push(Type::I64);
+    }
+    let variants = vec![v0, vec![Type::I64]];
+    if ok {
+        let mut fields = vec![Value::Cap {
+            resource: child_res,
+            token_id: child_tok,
+        }];
+        if let Some(v) = extra_i64 {
+            fields.push(Value::I64(v));
+        }
+        Value::Sum {
+            variants,
+            tag: 0,
+            fields,
+        }
+    } else {
+        Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![Value::I64(err)],
+        }
+    }
+}
+
+fn eval_destroy_bedrock(
+    target_res: ResourceId,
+    op_name: &str,
     inputs: &[Value],
     host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    if inputs.len() != 1 {
+        return Err(InterpError::RuntimeError(format!(
+            "{op_name} expected 1 input, got {}",
+            inputs.len()
+        )));
+    }
+    let tok = extract_cap(&inputs[0], target_res, op_name)?;
+    tracker.require_live(target_res, tok)?;
+    let (ok, err) = host.cap_close(target_res, tok);
+    let variants = vec![vec![], vec![Type::Cap(target_res), Type::I64]];
+    let res = if ok {
+        tracker.destroy_live(target_res, tok)?;
+        Value::Sum {
+            variants,
+            tag: 0,
+            fields: Vec::new(),
+        }
+    } else {
+        Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![
+                Value::Cap {
+                    resource: target_res,
+                    token_id: tok,
+                },
+                Value::I64(err),
+            ],
+        }
+    };
+    Ok(vec![res])
+}
+
+fn eval_bedrock_call(
+    id: BedrockId,
+    subgraph_hash: SubgraphHash,
+    region_id: RegionId,
+    node_id: NodeId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
 ) -> Result<Vec<Value>, InterpError> {
     match id {
         BedrockId::StdoutWrite => {
@@ -1096,6 +2003,431 @@ fn eval_bedrock_call(
                 },
                 Value::Bool(ok),
                 Value::Bytes(data),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::TraceEmit => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "TraceEmit expected 3 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Log, "TraceEmit")?;
+            tracker.require_live(ResourceId::Log, token_id)?;
+            let level = extract_i64(&inputs[1], "TraceEmit", 1)?;
+            let msg = extract_bytes(&inputs[2], "TraceEmit", 2)?.to_vec();
+            host.trace_emit(TraceRecord {
+                subgraph: subgraph_hash,
+                region: region_id.0,
+                node: node_id.0,
+                level,
+                msg,
+            });
+            Ok(vec![Value::Cap {
+                resource: ResourceId::Log,
+                token_id,
+            }])
+        }
+        BedrockId::StreamClose => {
+            eval_destroy_bedrock(ResourceId::Stdout, "StreamClose", inputs, host, tracker)
+        }
+        BedrockId::StdinClose => {
+            eval_destroy_bedrock(ResourceId::Stdin, "StdinClose", inputs, host, tracker)
+        }
+        BedrockId::StderrClose => {
+            eval_destroy_bedrock(ResourceId::Stderr, "StderrClose", inputs, host, tracker)
+        }
+        BedrockId::FsRootClose => {
+            eval_destroy_bedrock(ResourceId::FsRoot, "FsRootClose", inputs, host, tracker)
+        }
+        BedrockId::FsClose => {
+            eval_destroy_bedrock(ResourceId::File, "FsClose", inputs, host, tracker)
+        }
+        BedrockId::NetScopedClose => {
+            eval_destroy_bedrock(ResourceId::NetScoped, "NetScopedClose", inputs, host, tracker)
+        }
+        BedrockId::ConnClose => {
+            eval_destroy_bedrock(ResourceId::Conn, "ConnClose", inputs, host, tracker)
+        }
+        BedrockId::ListenerClose => {
+            eval_destroy_bedrock(ResourceId::Listener, "ListenerClose", inputs, host, tracker)
+        }
+        BedrockId::FsOpen => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("FsOpen expected 3 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsOpen")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let path = extract_bytes(&inputs[1], "FsOpen", 1)?;
+            let flags = extract_i64(&inputs[2], "FsOpen", 2)?;
+            let ftok = tracker.alloc_id();
+            let (ok, err) = host.fs_open(rtok, path, flags, ftok);
+            if ok {
+                tracker.mint_live(ResourceId::File, ftok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                make_mint_sum(ResourceId::File, ok, ftok, None, err),
+            ])
+        }
+        BedrockId::FsSubdir => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsSubdir expected 2 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsSubdir")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let path = extract_bytes(&inputs[1], "FsSubdir", 1)?;
+            let ntok = tracker.alloc_id();
+            let (ok, err) = host.fs_subdir(rtok, path, ntok);
+            if ok {
+                tracker.mint_live(ResourceId::FsRoot, ntok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                make_mint_sum(ResourceId::FsRoot, ok, ntok, None, err),
+            ])
+        }
+        BedrockId::FsRead => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsRead expected 2 inputs".into()));
+            }
+            let ftok = extract_cap(&inputs[0], ResourceId::File, "FsRead")?;
+            tracker.require_live(ResourceId::File, ftok)?;
+            let max_len = extract_i64(&inputs[1], "FsRead", 1)?;
+            let (ok, data, err) = host.fs_read(ftok, max_len);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::FsWrite => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsWrite expected 2 inputs".into()));
+            }
+            let ftok = extract_cap(&inputs[0], ResourceId::File, "FsWrite")?;
+            tracker.require_live(ResourceId::File, ftok)?;
+            let data = extract_bytes(&inputs[1], "FsWrite", 1)?;
+            let (ok, n_or_err) = host.fs_write(ftok, data);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+                Value::Bool(ok),
+                Value::I64(n_or_err),
+            ])
+        }
+        BedrockId::FsSync => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("FsSync expected 1 input".into()));
+            }
+            let ftok = extract_cap(&inputs[0], ResourceId::File, "FsSync")?;
+            tracker.require_live(ResourceId::File, ftok)?;
+            let (ok, err) = host.fs_sync(ftok);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::FsStat => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsStat expected 2 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsStat")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let path = extract_bytes(&inputs[1], "FsStat", 1)?;
+            let (ok, size, kind, err) = host.fs_stat(rtok, path);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::I64(size),
+                Value::I64(kind),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::FsList => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsList expected 2 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsList")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let path = extract_bytes(&inputs[1], "FsList", 1)?;
+            let (ok, data, err) = host.fs_list(rtok, path);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::FsRemove => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsRemove expected 2 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsRemove")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let path = extract_bytes(&inputs[1], "FsRemove", 1)?;
+            let (ok, err) = host.fs_remove(rtok, path);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::FsRename => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("FsRename expected 3 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsRename")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let from = extract_bytes(&inputs[1], "FsRename", 1)?;
+            let to = extract_bytes(&inputs[2], "FsRename", 2)?;
+            let (ok, err) = host.fs_rename(rtok, from, to);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::FsMkdir => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsMkdir expected 2 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsMkdir")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let path = extract_bytes(&inputs[1], "FsMkdir", 1)?;
+            let (ok, err) = host.fs_mkdir(rtok, path);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::NetResolve => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("NetResolve expected 2 inputs".into()));
+            }
+            let dtok = extract_cap(&inputs[0], ResourceId::Dns, "NetResolve")?;
+            tracker.require_live(ResourceId::Dns, dtok)?;
+            let name = extract_bytes(&inputs[1], "NetResolve", 1)?;
+            let (ok, addrs, err) = host.net_resolve(dtok, name);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Dns,
+                    token_id: dtok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(addrs),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::NetConnect => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("NetConnect expected 3 inputs".into()));
+            }
+            let ntok = extract_cap(&inputs[0], ResourceId::Net, "NetConnect")?;
+            tracker.require_live(ResourceId::Net, ntok)?;
+            let h = extract_bytes(&inputs[1], "NetConnect", 1)?;
+            let p = extract_i64(&inputs[2], "NetConnect", 2)?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_connect(ntok, h, p, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                make_mint_sum(ResourceId::Conn, ok, ctok, None, err),
+            ])
+        }
+        BedrockId::NetListen => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("NetListen expected 3 inputs".into()));
+            }
+            let ntok = extract_cap(&inputs[0], ResourceId::Net, "NetListen")?;
+            tracker.require_live(ResourceId::Net, ntok)?;
+            let h = extract_bytes(&inputs[1], "NetListen", 1)?;
+            let p = extract_i64(&inputs[2], "NetListen", 2)?;
+            let ltok = tracker.alloc_id();
+            let (ok, bound_port, err) = host.net_listen(ntok, h, p, ltok);
+            if ok {
+                tracker.mint_live(ResourceId::Listener, ltok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                make_mint_sum(ResourceId::Listener, ok, ltok, Some(bound_port), err),
+            ])
+        }
+        BedrockId::NetAccept => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("NetAccept expected 1 input".into()));
+            }
+            let ltok = extract_cap(&inputs[0], ResourceId::Listener, "NetAccept")?;
+            tracker.require_live(ResourceId::Listener, ltok)?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_accept(ltok, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Listener,
+                    token_id: ltok,
+                },
+                make_mint_sum(ResourceId::Conn, ok, ctok, None, err),
+            ])
+        }
+        BedrockId::NetRestrict => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("NetRestrict expected 2 inputs".into()));
+            }
+            let ntok = extract_cap(&inputs[0], ResourceId::Net, "NetRestrict")?;
+            tracker.require_live(ResourceId::Net, ntok)?;
+            let pol = extract_bytes(&inputs[1], "NetRestrict", 1)?;
+            let stok = tracker.alloc_id();
+            let (ok, err) = host.net_restrict(ntok, pol, stok);
+            if ok {
+                tracker.mint_live(ResourceId::NetScoped, stok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                make_mint_sum(ResourceId::NetScoped, ok, stok, None, err),
+            ])
+        }
+        BedrockId::NetScopedConnect => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("NetScopedConnect expected 3 inputs".into()));
+            }
+            let stok = extract_cap(&inputs[0], ResourceId::NetScoped, "NetScopedConnect")?;
+            tracker.require_live(ResourceId::NetScoped, stok)?;
+            let h = extract_bytes(&inputs[1], "NetScopedConnect", 1)?;
+            let p = extract_i64(&inputs[2], "NetScopedConnect", 2)?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_scoped_connect(stok, h, p, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::NetScoped,
+                    token_id: stok,
+                },
+                make_mint_sum(ResourceId::Conn, ok, ctok, None, err),
+            ])
+        }
+        BedrockId::ConnRead => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("ConnRead expected 2 inputs".into()));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Conn, "ConnRead")?;
+            tracker.require_live(ResourceId::Conn, ctok)?;
+            let max_len = extract_i64(&inputs[1], "ConnRead", 1)?;
+            let (ok, data, err) = host.conn_read(ctok, max_len);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::ConnWrite => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("ConnWrite expected 2 inputs".into()));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Conn, "ConnWrite")?;
+            tracker.require_live(ResourceId::Conn, ctok)?;
+            let data = extract_bytes(&inputs[1], "ConnWrite", 1)?;
+            let (ok, n_or_err) = host.conn_write(ctok, data);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                Value::Bool(ok),
+                Value::I64(n_or_err),
+            ])
+        }
+        BedrockId::UdpSend => {
+            if inputs.len() != 4 {
+                return Err(InterpError::RuntimeError("UdpSend expected 4 inputs".into()));
+            }
+            let ntok = extract_cap(&inputs[0], ResourceId::Net, "UdpSend")?;
+            tracker.require_live(ResourceId::Net, ntok)?;
+            let h = extract_bytes(&inputs[1], "UdpSend", 1)?;
+            let p = extract_i64(&inputs[2], "UdpSend", 2)?;
+            let d = extract_bytes(&inputs[3], "UdpSend", 3)?;
+            let (ok, n_or_err) = host.udp_send(ntok, h, p, d);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                Value::Bool(ok),
+                Value::I64(n_or_err),
+            ])
+        }
+        BedrockId::UdpRecv => {
+            if inputs.len() != 5 {
+                return Err(InterpError::RuntimeError("UdpRecv expected 5 inputs".into()));
+            }
+            let ntok = extract_cap(&inputs[0], ResourceId::Net, "UdpRecv")?;
+            tracker.require_live(ResourceId::Net, ntok)?;
+            let bh = extract_bytes(&inputs[1], "UdpRecv", 1)?;
+            let bp = extract_i64(&inputs[2], "UdpRecv", 2)?;
+            let ml = extract_i64(&inputs[3], "UdpRecv", 3)?;
+            let tmo = extract_i64(&inputs[4], "UdpRecv", 4)?;
+            let (ok, data, ph, pp, err) = host.udp_recv(ntok, bh, bp, ml, tmo);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::Bytes(ph),
+                Value::I64(pp),
                 Value::I64(err),
             ])
         }

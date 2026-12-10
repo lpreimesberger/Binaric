@@ -1,7 +1,7 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
-    EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId, SrcPort,
-    SubgraphHash, Type,
+    EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, SrcPort, SubgraphHash,
+    Type,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -528,37 +528,9 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type) {
         Type::Bool => out.push(1u8),
         Type::Str => out.push(2u8),
         Type::Bytes => out.push(4u8),
-        Type::Cap(ResourceId::Stdout) => {
+        Type::Cap(res) => {
             out.push(3u8);
-            out.push(0u8);
-        }
-        Type::Cap(ResourceId::Kv) => {
-            out.push(3u8);
-            out.push(1u8);
-        }
-        Type::Cap(ResourceId::Secret) => {
-            out.push(3u8);
-            out.push(2u8);
-        }
-        Type::Cap(ResourceId::Clock) => {
-            out.push(3u8);
-            out.push(3u8);
-        }
-        Type::Cap(ResourceId::Http) => {
-            out.push(3u8);
-            out.push(4u8);
-        }
-        Type::Cap(ResourceId::Mono) => {
-            out.push(3u8);
-            out.push(5u8);
-        }
-        Type::Cap(ResourceId::Stdin) => {
-            out.push(3u8);
-            out.push(6u8);
-        }
-        Type::Cap(ResourceId::Stderr) => {
-            out.push(3u8);
-            out.push(7u8);
+            out.push(res.wire_code());
         }
         Type::Sum(variants) => {
             out.push(5u8);
@@ -598,7 +570,7 @@ fn encode_edge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BedrockId, Region};
+    use crate::ir::{BedrockId, Region, ResourceId};
 
     fn make_sub_siblings(sub1_first: bool, flip_ids: bool) -> Program {
         let mut prog = Program::new_with_holes(

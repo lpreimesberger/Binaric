@@ -227,12 +227,13 @@ fn resolve_src(
 
 fn lower_region(
     prog: &Program,
-    short_hex: &str,
+    fn_hex: &str,
     region_id: RegionId,
     region_args: &[String],
     pools: &mut LiteralPools,
     out: &mut String,
 ) -> Result<Vec<String>, LlvmError> {
+    let short_hex = &fn_hex[..12];
     let region = prog
         .regions
         .get(&region_id)
@@ -710,6 +711,486 @@ fn lower_region(
                     let _ = writeln!(out, "  {err_reg} = load i64, ptr %sr{id}_err");
                     vec![cap_reg, ok_reg, data_reg, err_reg]
                 }
+                BedrockId::TraceEmit => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "TraceEmit expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let (sidx, slen) = pools.strs.intern(fn_hex);
+                    let hash_reg = format!("%te{id}_hash");
+                    let _ = writeln!(
+                        out,
+                        "  {hash_reg} = getelementptr [{slen} x i8], ptr @.str.{sidx}, i64 0, i64 0"
+                    );
+                    let reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {reg} = call i64 @binaric_trace_emit(i64 {}, ptr {hash_reg}, i64 {}, i64 {id}, i64 {}, ptr {})",
+                        inputs[0], region_id.0, inputs[1], inputs[2]
+                    );
+                    vec![reg]
+                }
+                BedrockId::StreamClose
+                | BedrockId::StdinClose
+                | BedrockId::StderrClose
+                | BedrockId::FsRootClose
+                | BedrockId::FsClose
+                | BedrockId::NetScopedClose
+                | BedrockId::ConnClose
+                | BedrockId::ListenerClose => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "{} expected 1 input, got {}",
+                            bedrock.name(),
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let crate::ir::CapLaw::Destroy { target } = bedrock.cap_law() else {
+                        unreachable!()
+                    };
+                    let rcode = res_code(target);
+                    let reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {reg} = call ptr @binaric_cap_close(i64 {rcode}, i64 {})",
+                        inputs[0]
+                    );
+                    vec![reg]
+                }
+                BedrockId::FsOpen => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsOpen expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_open(i64 {}, ptr {}, i64 {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::FsSubdir => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsSubdir expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_subdir(i64 {}, ptr {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::FsRead => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsRead expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_read(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, err_reg]
+                }
+                BedrockId::FsWrite => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsWrite expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_write(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::FsSync => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsSync expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_sync(i64 {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::FsStat => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsStat expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let sz_reg = format!("%n{id}_2");
+                    let kind_reg = format!("%n{id}_3");
+                    let err_reg = format!("%n{id}_4");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_stat(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_sz, ptr %bx{id}_kind, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {sz_reg} = load i64, ptr %bx{id}_sz");
+                    let _ = writeln!(out, "  {kind_reg} = load i64, ptr %bx{id}_kind");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, sz_reg, kind_reg, err_reg]
+                }
+                BedrockId::FsList => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsList expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_list(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, err_reg]
+                }
+                BedrockId::FsRemove => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsRemove expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_remove(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::FsRename => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsRename expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_rename(i64 {}, ptr {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::FsMkdir => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsMkdir expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_mkdir(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::NetResolve => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetResolve expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_resolve(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, err_reg]
+                }
+                BedrockId::NetConnect => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetConnect expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_connect(i64 {}, ptr {}, i64 {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::NetListen => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetListen expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_listen(i64 {}, ptr {}, i64 {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::NetAccept => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetAccept expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_accept(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::NetRestrict => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetRestrict expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_restrict(i64 {}, ptr {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::NetScopedConnect => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetScopedConnect expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_scoped_connect(i64 {}, ptr {}, i64 {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::ConnRead => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ConnRead expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_conn_read(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, err_reg]
+                }
+                BedrockId::ConnWrite => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ConnWrite expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_conn_write(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::UdpSend => {
+                    if inputs.len() != 4 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "UdpSend expected 4 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_udp_send(i64 {}, ptr {}, i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1], inputs[2], inputs[3]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::UdpRecv => {
+                    if inputs.len() != 5 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "UdpRecv expected 5 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let peer_reg = format!("%n{id}_3");
+                    let port_reg = format!("%n{id}_4");
+                    let err_reg = format!("%n{id}_5");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_udp_recv(i64 {}, ptr {}, i64 {}, i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_peer, ptr %bx{id}_port, ptr %bx{id}_err)",
+                        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {peer_reg} = load ptr, ptr %bx{id}_peer");
+                    let _ = writeln!(out, "  {port_reg} = load i64, ptr %bx{id}_port");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, peer_reg, port_reg, err_reg]
+                }
             },
             NodeKind::Call {
                 target,
@@ -794,7 +1275,7 @@ fn lower_region(
 
                 let _ = writeln!(out, "{true_lbl}:");
                 let true_res =
-                    lower_region(prog, short_hex, branches[1], fwd, pools, out)?;
+                    lower_region(prog, fn_hex, branches[1], fwd, pools, out)?;
                 if true_res.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} true branch returned {} outputs, expected {}",
@@ -810,7 +1291,7 @@ fn lower_region(
 
                 let _ = writeln!(out, "{false_lbl}:");
                 let false_res =
-                    lower_region(prog, short_hex, branches[0], fwd, pools, out)?;
+                    lower_region(prog, fn_hex, branches[0], fwd, pools, out)?;
                 if false_res.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} false branch returned {} outputs, expected {}",
@@ -863,7 +1344,7 @@ fn lower_region(
                 }
 
                 let body_res =
-                    lower_region(prog, short_hex, *body, &loop_args, pools, out)?;
+                    lower_region(prog, fn_hex, *body, &loop_args, pools, out)?;
                 if body_res.len() != 1 + loop_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Theta {nid:?} body returned {} results, expected {}",
@@ -1028,7 +1509,7 @@ fn lower_region(
                     }
                     arm_args.extend(fwd.iter().cloned());
 
-                    let arm_res = lower_region(prog, short_hex, arm_rid, &arm_args, pools, out)?;
+                    let arm_res = lower_region(prog, fn_hex, arm_rid, &arm_args, pools, out)?;
                     if arm_res.len() != output_types.len() {
                         return Err(InterpError::RuntimeError(format!(
                             "Match {nid:?} arm {arm_idx} returned {} outputs, expected {}",
@@ -1084,7 +1565,6 @@ fn lower_function(
     pools: &mut LiteralPools,
 ) -> Result<String, LlvmError> {
     let fn_hex = fn_hash.to_hex();
-    let short_hex = &fn_hex[..12];
     let body_rid = prog.body;
     let body_reg = prog
         .regions
@@ -1159,6 +1639,49 @@ fn lower_function(
                 let _ = writeln!(out, "  %sr{id}_data = alloca ptr");
                 let _ = writeln!(out, "  %sr{id}_err = alloca i64");
             }
+            NodeKind::BedrockCall(
+                BedrockId::FsOpen
+                | BedrockId::FsSubdir
+                | BedrockId::NetConnect
+                | BedrockId::NetListen
+                | BedrockId::NetAccept
+                | BedrockId::NetRestrict
+                | BedrockId::NetScopedConnect,
+            ) => {
+                let _ = writeln!(out, "  %bx{id}_sum = alloca ptr");
+            }
+            NodeKind::BedrockCall(
+                BedrockId::FsRead | BedrockId::FsList | BedrockId::NetResolve | BedrockId::ConnRead,
+            ) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_data = alloca ptr");
+                let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
+            NodeKind::BedrockCall(
+                BedrockId::FsWrite
+                | BedrockId::FsSync
+                | BedrockId::FsRemove
+                | BedrockId::FsRename
+                | BedrockId::FsMkdir
+                | BedrockId::ConnWrite
+                | BedrockId::UdpSend,
+            ) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_val = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::FsStat) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_sz = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_kind = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::UdpRecv) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_data = alloca ptr");
+                let _ = writeln!(out, "  %bx{id}_peer = alloca ptr");
+                let _ = writeln!(out, "  %bx{id}_port = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
             NodeKind::PrimOp(PrimOp::BytesAt) => {
                 let _ = writeln!(out, "  %ba{id}_out = alloca i64");
             }
@@ -1177,7 +1700,7 @@ fn lower_function(
     let _ = writeln!(out, "{body_entry_lbl}:");
 
     let root_args: Vec<String> = (0..body_reg.args.len()).map(|i| format!("%arg{i}")).collect();
-    let root_res = lower_region(prog, short_hex, body_rid, &root_args, pools, &mut out)?;
+    let root_res = lower_region(prog, &fn_hex, body_rid, &root_args, pools, &mut out)?;
 
     match body_reg.results.len() {
         0 => {
@@ -1473,6 +1996,28 @@ pub fn emit_llvm_module(
     let _ = writeln!(ir_text, "declare i64 @binaric_stderr_write(i64, ptr, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_stream_read(i64, i64, ptr, ptr, ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_sum_alloc(i64, i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_trace_emit(i64, ptr, i64, i64, i64, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_cap_close(i64, i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_open(i64, ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_subdir(i64, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_read(i64, i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_write(i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_sync(i64, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_stat(i64, ptr, ptr, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_list(i64, ptr, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_remove(i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_rename(i64, ptr, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_mkdir(i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_net_resolve(i64, ptr, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_net_connect(i64, ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_net_listen(i64, ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_net_accept(i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_net_restrict(i64, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_net_scoped_connect(i64, ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_conn_read(i64, i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_conn_write(i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_udp_send(i64, ptr, i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_udp_recv(i64, ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)");
 
     if !pools.strs.entries.is_empty() {
         ir_text.push('\n');
@@ -1534,6 +2079,14 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Mono => 5,
         ResourceId::Stdin => 6,
         ResourceId::Stderr => 7,
+        ResourceId::Log => 8,
+        ResourceId::FsRoot => 9,
+        ResourceId::File => 10,
+        ResourceId::Dns => 11,
+        ResourceId::Net => 12,
+        ResourceId::NetScoped => 13,
+        ResourceId::Conn => 14,
+        ResourceId::Listener => 15,
     }
 }
 
@@ -1547,6 +2100,14 @@ fn res_name(r: ResourceId) -> &'static str {
         ResourceId::Mono => "mono",
         ResourceId::Stdin => "stdin",
         ResourceId::Stderr => "stderr",
+        ResourceId::Log => "log",
+        ResourceId::FsRoot => "fs_root",
+        ResourceId::File => "file",
+        ResourceId::Dns => "dns",
+        ResourceId::Net => "net",
+        ResourceId::NetScoped => "net_scoped",
+        ResourceId::Conn => "conn",
+        ResourceId::Listener => "listener",
     }
 }
 
@@ -1742,600 +2303,11 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     let has_linear_results = body.results.iter().any(Type::is_linear);
 
     let mut c = String::new();
-    let _ = writeln!(c, "#define _POSIX_C_SOURCE 200809L");
-    let _ = writeln!(c, "#include <errno.h>");
-    let _ = writeln!(c, "#include <inttypes.h>");
-    let _ = writeln!(c, "#include <stdint.h>");
-    let _ = writeln!(c, "#include <stdio.h>");
-    let _ = writeln!(c, "#include <stdlib.h>");
-    let _ = writeln!(c, "#include <string.h>");
-    let _ = writeln!(c, "#include <time.h>");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "typedef struct {{");
-    let _ = writeln!(c, "    int64_t len;");
-    let _ = writeln!(c, "    const uint8_t *data;");
-    let _ = writeln!(c, "}} BinaricBytes;");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "typedef struct {{");
-    let _ = writeln!(c, "    int64_t tag;");
-    let _ = writeln!(c, "    uint64_t *fields;");
-    let _ = writeln!(c, "}} BinaricSum;");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static const uint8_t g_empty_byte[1] = {{0}};");
-    let _ = writeln!(c, "static const BinaricBytes g_empty_bytes = {{ 0, g_empty_byte }};");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "#define BINARIC_ARENA_CHUNK_CAP 65536u");
-    let _ = writeln!(c, "typedef struct BinaricArenaChunk {{");
-    let _ = writeln!(c, "    struct BinaricArenaChunk *next;");
-    let _ = writeln!(c, "    size_t used;");
-    let _ = writeln!(c, "    size_t cap;");
-    let _ = writeln!(c, "    uint8_t data[];");
-    let _ = writeln!(c, "}} BinaricArenaChunk;");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static BinaricArenaChunk *g_arena_head = NULL;");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static void *binaric_arena_alloc(size_t size) {{");
-    let _ = writeln!(c, "    size_t aligned = (size + 7u) & ~(size_t)7u;");
-    let _ = writeln!(c, "    if (aligned == 0u) {{ aligned = 8u; }}");
-    let _ = writeln!(c, "    if (!g_arena_head || aligned > g_arena_head->cap - g_arena_head->used) {{");
-    let _ = writeln!(c, "        size_t cap = aligned > BINARIC_ARENA_CHUNK_CAP ? aligned : BINARIC_ARENA_CHUNK_CAP;");
-    let _ = writeln!(c, "        BinaricArenaChunk *chunk = (BinaricArenaChunk *)malloc(sizeof(BinaricArenaChunk) + cap);");
-    let _ = writeln!(c, "        if (!chunk) {{ return NULL; }}");
-    let _ = writeln!(c, "        chunk->next = g_arena_head;");
-    let _ = writeln!(c, "        chunk->used = 0u;");
-    let _ = writeln!(c, "        chunk->cap = cap;");
-    let _ = writeln!(c, "        g_arena_head = chunk;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    void *ptr = g_arena_head->data + g_arena_head->used;");
-    let _ = writeln!(c, "    g_arena_head->used += aligned;");
-    let _ = writeln!(c, "    return ptr;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static void binaric_arena_free_all(void) {{");
-    let _ = writeln!(c, "    while (g_arena_head) {{");
-    let _ = writeln!(c, "        BinaricArenaChunk *next = g_arena_head->next;");
-    let _ = writeln!(c, "        free(g_arena_head);");
-    let _ = writeln!(c, "        g_arena_head = next;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "BinaricSum *binaric_sum_alloc(int64_t tag, int64_t n_fields) {{");
-    let _ = writeln!(c, "    BinaricSum *s = (BinaricSum *)binaric_arena_alloc(sizeof(BinaricSum));");
-    let _ = writeln!(c, "    if (!s) {{ return NULL; }}");
-    let _ = writeln!(c, "    s->tag = tag;");
-    let _ = writeln!(c, "    if (n_fields > 0) {{");
-    let _ = writeln!(c, "        size_t bytes = (size_t)n_fields * sizeof(uint64_t);");
-    let _ = writeln!(c, "        s->fields = (uint64_t *)binaric_arena_alloc(bytes);");
-    let _ = writeln!(c, "        if (s->fields) {{");
-    let _ = writeln!(c, "            memset(s->fields, 0, bytes);");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }} else {{");
-    let _ = writeln!(c, "        s->fields = NULL;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    return s;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(
-        c,
-        "extern void binaric_entry(int64_t *args_i64, const void **args_str, int64_t *outs_i64, const void **outs_str);"
-    );
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_str_eq(const char *a, const char *b) {{");
-    let _ = writeln!(c, "    return strcmp(a ? a : \"\", b ? b : \"\") == 0 ? 1 : 0;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "const char *binaric_str_concat(const char *a, const char *b) {{");
-    let _ = writeln!(c, "    const char *sa = a ? a : \"\";");
-    let _ = writeln!(c, "    const char *sb = b ? b : \"\";");
-    let _ = writeln!(c, "    size_t la = strlen(sa);");
-    let _ = writeln!(c, "    size_t lb = strlen(sb);");
-    let _ = writeln!(c, "    char *buf = (char *)binaric_arena_alloc(la + lb + 1u);");
-    let _ = writeln!(c, "    if (!buf) {{ return \"\"; }}");
-    let _ = writeln!(c, "    if (la > 0u) {{ memcpy(buf, sa, la); }}");
-    let _ = writeln!(c, "    if (lb > 0u) {{ memcpy(buf + la, sb, lb); }}");
-    let _ = writeln!(c, "    buf[la + lb] = '\\0';");
-    let _ = writeln!(c, "    return buf;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "const char *binaric_i64_to_str(int64_t val) {{");
-    let _ = writeln!(c, "    char *buf = (char *)binaric_arena_alloc(32u);");
-    let _ = writeln!(c, "    if (!buf) {{ return \"\"; }}");
-    let _ = writeln!(c, "    snprintf(buf, 32u, \"%\" PRId64, val);");
-    let _ = writeln!(c, "    return buf;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_bytes_eq(const BinaricBytes *a, const BinaricBytes *b) {{");
-    let _ = writeln!(c, "    const BinaricBytes *ba = a ? a : &g_empty_bytes;");
-    let _ = writeln!(c, "    const BinaricBytes *bb = b ? b : &g_empty_bytes;");
-    let _ = writeln!(c, "    if (ba->len != bb->len || ba->len < 0) {{ return 0; }}");
-    let _ = writeln!(c, "    if (ba->len == 0) {{ return 1; }}");
-    let _ = writeln!(c, "    return memcmp(ba->data, bb->data, (size_t)ba->len) == 0 ? 1 : 0;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "const BinaricBytes *binaric_bytes_concat(const BinaricBytes *a, const BinaricBytes *b) {{");
-    let _ = writeln!(c, "    const BinaricBytes *ba = a ? a : &g_empty_bytes;");
-    let _ = writeln!(c, "    const BinaricBytes *bb = b ? b : &g_empty_bytes;");
-    let _ = writeln!(c, "    size_t la = ba->len > 0 ? (size_t)ba->len : 0u;");
-    let _ = writeln!(c, "    size_t lb = bb->len > 0 ? (size_t)bb->len : 0u;");
-    let _ = writeln!(c, "    if (la > SIZE_MAX - lb) {{ return &g_empty_bytes; }}");
-    let _ = writeln!(c, "    size_t total = la + lb;");
-    let _ = writeln!(c, "    BinaricBytes *res = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));");
-    let _ = writeln!(c, "    if (!res) {{ return &g_empty_bytes; }}");
-    let _ = writeln!(c, "    if (total == 0u) {{");
-    let _ = writeln!(c, "        res->len = 0;");
-    let _ = writeln!(c, "        res->data = g_empty_bytes.data;");
-    let _ = writeln!(c, "        return res;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    uint8_t *buf = (uint8_t *)binaric_arena_alloc(total);");
-    let _ = writeln!(c, "    if (!buf) {{ return &g_empty_bytes; }}");
-    let _ = writeln!(c, "    if (la > 0u && ba->data) {{ memcpy(buf, ba->data, la); }}");
-    let _ = writeln!(c, "    if (lb > 0u && bb->data) {{ memcpy(buf + la, bb->data, lb); }}");
-    let _ = writeln!(c, "    res->len = (int64_t)total;");
-    let _ = writeln!(c, "    res->data = buf;");
-    let _ = writeln!(c, "    return res;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_bytes_at(const BinaricBytes *b, int64_t idx, int64_t *out_val) {{");
-    let _ = writeln!(c, "    const BinaricBytes *src = b ? b : &g_empty_bytes;");
-    let _ = writeln!(c, "    if (idx >= 0 && src->len >= 0 && (uint64_t)idx < (uint64_t)src->len && src->data) {{");
-    let _ = writeln!(c, "        if (out_val) {{ *out_val = (int64_t)src->data[(size_t)idx]; }}");
-    let _ = writeln!(c, "        return 1;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (out_val) {{ *out_val = 0; }}");
-    let _ = writeln!(c, "    return 0;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_bytes_slice(const BinaricBytes *b, int64_t start, int64_t len, const BinaricBytes **out_slice) {{");
-    let _ = writeln!(c, "    const BinaricBytes *src = b ? b : &g_empty_bytes;");
-    let _ = writeln!(c, "    if (start < 0 || len < 0 || src->len < 0) {{");
-    let _ = writeln!(c, "        if (out_slice) {{ *out_slice = &g_empty_bytes; }}");
-    let _ = writeln!(c, "        return 0;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    uint64_t ustart = (uint64_t)start;");
-    let _ = writeln!(c, "    uint64_t ulen = (uint64_t)len;");
-    let _ = writeln!(c, "    uint64_t src_len = (uint64_t)src->len;");
-    let _ = writeln!(c, "    if (ustart > src_len || ulen > src_len - ustart) {{");
-    let _ = writeln!(c, "        if (out_slice) {{ *out_slice = &g_empty_bytes; }}");
-    let _ = writeln!(c, "        return 0;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    BinaricBytes *res = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));");
-    let _ = writeln!(c, "    if (!res) {{");
-    let _ = writeln!(c, "        if (out_slice) {{ *out_slice = &g_empty_bytes; }}");
-    let _ = writeln!(c, "        return 0;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    res->len = len;");
-    let _ = writeln!(c, "    res->data = (len > 0 && src->data) ? (src->data + (size_t)ustart) : g_empty_bytes.data;");
-    let _ = writeln!(c, "    if (out_slice) {{ *out_slice = res; }}");
-    let _ = writeln!(c, "    return 1;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "const BinaricBytes *binaric_bytes_of_u8(int64_t v) {{");
-    let _ = writeln!(c, "    BinaricBytes *res = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));");
-    let _ = writeln!(c, "    uint8_t *buf = (uint8_t *)binaric_arena_alloc(1u);");
-    let _ = writeln!(c, "    if (!res || !buf) {{ return &g_empty_bytes; }}");
-    let _ = writeln!(c, "    buf[0] = (uint8_t)((uint64_t)v & 0xffu);");
-    let _ = writeln!(c, "    res->len = 1;");
-    let _ = writeln!(c, "    res->data = buf;");
-    let _ = writeln!(c, "    return res;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "const BinaricBytes *binaric_str_as_bytes(const char *s) {{");
-    let _ = writeln!(c, "    const char *sa = s ? s : \"\";");
-    let _ = writeln!(c, "    size_t len = strlen(sa);");
-    let _ = writeln!(c, "    BinaricBytes *res = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));");
-    let _ = writeln!(c, "    if (!res) {{ return &g_empty_bytes; }}");
-    let _ = writeln!(c, "    res->len = (int64_t)len;");
-    let _ = writeln!(c, "    res->data = (const uint8_t *)sa;");
-    let _ = writeln!(c, "    return res;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static int binaric_is_valid_utf8(const uint8_t *s, size_t n) {{");
-    let _ = writeln!(c, "    size_t i = 0u;");
-    let _ = writeln!(c, "    while (i < n) {{");
-    let _ = writeln!(c, "        uint8_t b0 = s[i];");
-    let _ = writeln!(c, "        if (b0 <= 0x7fu) {{");
-    let _ = writeln!(c, "            i += 1u;");
-    let _ = writeln!(c, "        }} else if (b0 >= 0xc2u && b0 <= 0xdfu) {{");
-    let _ = writeln!(c, "            if (i + 1u >= n) {{ return 0; }}");
-    let _ = writeln!(c, "            uint8_t b1 = s[i + 1u];");
-    let _ = writeln!(c, "            if (b1 < 0x80u || b1 > 0xbfu) {{ return 0; }}");
-    let _ = writeln!(c, "            i += 2u;");
-    let _ = writeln!(c, "        }} else if (b0 >= 0xe0u && b0 <= 0xefu) {{");
-    let _ = writeln!(c, "            if (i + 2u >= n) {{ return 0; }}");
-    let _ = writeln!(c, "            uint8_t b1 = s[i + 1u];");
-    let _ = writeln!(c, "            uint8_t b2 = s[i + 2u];");
-    let _ = writeln!(c, "            if (b2 < 0x80u || b2 > 0xbfu) {{ return 0; }}");
-    let _ = writeln!(c, "            if (b0 == 0xe0u) {{");
-    let _ = writeln!(c, "                if (b1 < 0xa0u || b1 > 0xbfu) {{ return 0; }}");
-    let _ = writeln!(c, "            }} else if (b0 == 0xedu) {{");
-    let _ = writeln!(c, "                if (b1 < 0x80u || b1 > 0x9fu) {{ return 0; }}");
-    let _ = writeln!(c, "            }} else {{");
-    let _ = writeln!(c, "                if (b1 < 0x80u || b1 > 0xbfu) {{ return 0; }}");
-    let _ = writeln!(c, "            }}");
-    let _ = writeln!(c, "            i += 3u;");
-    let _ = writeln!(c, "        }} else if (b0 >= 0xf0u && b0 <= 0xf4u) {{");
-    let _ = writeln!(c, "            if (i + 3u >= n) {{ return 0; }}");
-    let _ = writeln!(c, "            uint8_t b1 = s[i + 1u];");
-    let _ = writeln!(c, "            uint8_t b2 = s[i + 2u];");
-    let _ = writeln!(c, "            uint8_t b3 = s[i + 3u];");
-    let _ = writeln!(c, "            if (b2 < 0x80u || b2 > 0xbfu || b3 < 0x80u || b3 > 0xbfu) {{ return 0; }}");
-    let _ = writeln!(c, "            if (b0 == 0xf0u) {{");
-    let _ = writeln!(c, "                if (b1 < 0x90u || b1 > 0xbfu) {{ return 0; }}");
-    let _ = writeln!(c, "            }} else if (b0 == 0xf4u) {{");
-    let _ = writeln!(c, "                if (b1 < 0x80u || b1 > 0x8fu) {{ return 0; }}");
-    let _ = writeln!(c, "            }} else {{");
-    let _ = writeln!(c, "                if (b1 < 0x80u || b1 > 0xbfu) {{ return 0; }}");
-    let _ = writeln!(c, "            }}");
-    let _ = writeln!(c, "            i += 4u;");
-    let _ = writeln!(c, "        }} else {{");
-    let _ = writeln!(c, "            return 0;");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    return 1;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_str_from_bytes(const BinaricBytes *b, const char **out_str) {{");
-    let _ = writeln!(c, "    const BinaricBytes *src = b ? b : &g_empty_bytes;");
-    let _ = writeln!(c, "    if (src->len < 0) {{");
-    let _ = writeln!(c, "        if (out_str) {{ *out_str = \"\"; }}");
-    let _ = writeln!(c, "        return 0;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    size_t n = (size_t)src->len;");
-    let _ = writeln!(c, "    if (n == 0u) {{");
-    let _ = writeln!(c, "        if (out_str) {{ *out_str = \"\"; }}");
-    let _ = writeln!(c, "        return 1;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (!src->data || !binaric_is_valid_utf8(src->data, n)) {{");
-    let _ = writeln!(c, "        if (out_str) {{ *out_str = \"\"; }}");
-    let _ = writeln!(c, "        return 0;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    char *buf = (char *)binaric_arena_alloc(n + 1u);");
-    let _ = writeln!(c, "    if (!buf) {{");
-    let _ = writeln!(c, "        if (out_str) {{ *out_str = \"\"; }}");
-    let _ = writeln!(c, "        return 0;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    memcpy(buf, src->data, n);");
-    let _ = writeln!(c, "    buf[n] = '\\0';");
-    let _ = writeln!(c, "    if (out_str) {{ *out_str = buf; }}");
-    let _ = writeln!(c, "    return 1;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_secret_get(int64_t cap, const char *key, const char **out_val) {{");
-    let _ = writeln!(c, "    const char *k = key ? key : \"\";");
-    let _ = writeln!(c, "    const char *found = NULL;");
-    let _ = writeln!(c, "    char prefixed[512];");
-    let _ = writeln!(c, "    size_t klen = strlen(k);");
-    let _ = writeln!(c, "    if (klen < sizeof(prefixed) - 16) {{");
-    let _ = writeln!(c, "        memcpy(prefixed, \"BINARIC_SECRET_\", 15);");
-    let _ = writeln!(c, "        memcpy(prefixed + 15, k, klen + 1);");
-    let _ = writeln!(c, "        found = getenv(prefixed);");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (!found) {{ found = getenv(k); }}");
-    let _ = writeln!(c, "    if (out_val) {{ *out_val = found ? found : \"\"; }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_clock_now_ms(int64_t cap, int64_t *out_ms) {{");
-    let _ = writeln!(c, "    int64_t ms = 0;");
-    let _ = writeln!(c, "    const char *fixed = getenv(\"BINARIC_CLOCK_MS\");");
-    let _ = writeln!(c, "    if (fixed && fixed[0] != '\\0') {{");
-    let _ = writeln!(c, "        ms = (int64_t)strtoll(fixed, NULL, 10);");
-    let _ = writeln!(c, "    }} else {{");
-    let _ = writeln!(c, "        struct timespec ts;");
-    let _ = writeln!(c, "        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {{");
-    let _ = writeln!(c, "            ms = (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (out_ms) {{ *out_ms = ms; }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_http_respond(int64_t cap, int64_t status, const char *body) {{");
-    let _ = writeln!(c, "    printf(\"HTTP %\" PRId64 \"\\n%s\\n\", status, body ? body : \"\");");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_stdout_write(int64_t cap, const char *msg) {{");
-    let _ = writeln!(c, "    printf(\"%s\\n\", msg ? msg : \"\");");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "typedef struct {{");
-    let _ = writeln!(c, "    char key[256];");
-    let _ = writeln!(c, "    int64_t val;");
-    let _ = writeln!(c, "    int used;");
-    let _ = writeln!(c, "}} BinaricKvSlot;");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static BinaricKvSlot g_kv[256];");
-    let _ = writeln!(c);
-    let _ = writeln!(
-        c,
-        "int64_t binaric_kv_get(int64_t cap, const char *key, int64_t *out_val) {{"
-    );
-    let _ = writeln!(c, "    const char *k = key ? key : \"\";");
-    let _ = writeln!(c, "    int64_t val = 0;");
-    let _ = writeln!(c, "    for (int i = 0; i < 256; i++) {{");
-    let _ = writeln!(c, "        if (g_kv[i].used && strcmp(g_kv[i].key, k) == 0) {{");
-    let _ = writeln!(c, "            val = g_kv[i].val;");
-    let _ = writeln!(c, "            break;");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (out_val) {{");
-    let _ = writeln!(c, "        *out_val = val;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(
-        c,
-        "int64_t binaric_kv_put(int64_t cap, const char *key, int64_t val) {{"
-    );
-    let _ = writeln!(c, "    const char *k = key ? key : \"\";");
-    let _ = writeln!(c, "    int free_idx = -1;");
-    let _ = writeln!(c, "    for (int i = 0; i < 256; i++) {{");
-    let _ = writeln!(c, "        if (g_kv[i].used) {{");
-    let _ = writeln!(c, "            if (strcmp(g_kv[i].key, k) == 0) {{");
-    let _ = writeln!(c, "                g_kv[i].val = val;");
-    let _ = writeln!(c, "                return cap;");
-    let _ = writeln!(c, "            }}");
-    let _ = writeln!(c, "        }} else if (free_idx < 0) {{");
-    let _ = writeln!(c, "            free_idx = i;");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (free_idx >= 0) {{");
-    let _ = writeln!(c, "        size_t len = strlen(k);");
-    let _ = writeln!(c, "        if (len >= sizeof(g_kv[free_idx].key)) {{");
-    let _ = writeln!(c, "            len = sizeof(g_kv[free_idx].key) - 1;");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "        memcpy(g_kv[free_idx].key, k, len);");
-    let _ = writeln!(c, "        g_kv[free_idx].key[len] = '\\0';");
-    let _ = writeln!(c, "        g_kv[free_idx].val = val;");
-    let _ = writeln!(c, "        g_kv[free_idx].used = 1;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(
-        c,
-        "int64_t binaric_kv_lookup(int64_t cap, const char *key, int64_t *out_hit, int64_t *out_val) {{"
-    );
-    let _ = writeln!(c, "    const char *k = key ? key : \"\";");
-    let _ = writeln!(c, "    int64_t hit = 0;");
-    let _ = writeln!(c, "    int64_t val = 0;");
-    let _ = writeln!(c, "    for (int i = 0; i < 256; i++) {{");
-    let _ = writeln!(c, "        if (g_kv[i].used && strcmp(g_kv[i].key, k) == 0) {{");
-    let _ = writeln!(c, "            hit = 1;");
-    let _ = writeln!(c, "            val = g_kv[i].val;");
-    let _ = writeln!(c, "            break;");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (out_hit) {{ *out_hit = hit; }}");
-    let _ = writeln!(c, "    if (out_val) {{ *out_val = val; }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(
-        c,
-        "int64_t binaric_secret_eq(int64_t cap, const BinaricBytes *name, const BinaricBytes *provided, int64_t *out_eq) {{"
-    );
-    let _ = writeln!(c, "    const BinaricBytes *n = name ? name : &g_empty_bytes;");
-    let _ = writeln!(c, "    const BinaricBytes *p = provided ? provided : &g_empty_bytes;");
-    let _ = writeln!(c, "    int64_t eq = 0;");
-    let _ = writeln!(c, "    if (n->len >= 0 && p->len >= 0 && (size_t)n->len < 496u) {{");
-    let _ = writeln!(c, "        size_t nlen = (size_t)n->len;");
-    let _ = writeln!(c, "        int has_nul = 0;");
-    let _ = writeln!(c, "        for (size_t i = 0u; i < nlen; i++) {{");
-    let _ = writeln!(c, "            if (n->data[i] == 0u) {{ has_nul = 1; break; }}");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "        if (!has_nul) {{");
-    let _ = writeln!(c, "            char keybuf[512];");
-    let _ = writeln!(c, "            memcpy(keybuf, \"BINARIC_SECRET_\", 15u);");
-    let _ = writeln!(c, "            if (nlen > 0u) {{ memcpy(keybuf + 15u, n->data, nlen); }}");
-    let _ = writeln!(c, "            keybuf[15u + nlen] = '\\0';");
-    let _ = writeln!(c, "            const char *found = getenv(keybuf);");
-    let _ = writeln!(c, "            if (!found) {{ found = getenv(keybuf + 15u); }}");
-    let _ = writeln!(c, "            if (found) {{");
-    let _ = writeln!(c, "                size_t exp_len = strlen(found);");
-    let _ = writeln!(c, "                size_t plen = (size_t)p->len;");
-    let _ = writeln!(c, "                size_t max_len = exp_len > plen ? exp_len : plen;");
-    let _ = writeln!(c, "                volatile uint8_t diff = (uint8_t)(exp_len != plen ? 1u : 0u);");
-    let _ = writeln!(c, "                for (size_t i = 0u; i < max_len; i++) {{");
-    let _ = writeln!(c, "                    uint8_t a = i < exp_len ? (uint8_t)found[i] : 0u;");
-    let _ = writeln!(c, "                    uint8_t b = (i < plen && p->data) ? p->data[i] : 0u;");
-    let _ = writeln!(c, "                    diff = (uint8_t)(diff | (uint8_t)(a ^ b));");
-    let _ = writeln!(c, "                }}");
-    let _ = writeln!(c, "                eq = (diff == 0u) ? 1 : 0;");
-    let _ = writeln!(c, "            }}");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (out_eq) {{ *out_eq = eq; }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static int64_t g_mono_offset_ns = 0;");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_mono_now_ns(int64_t cap, int64_t *out_ns) {{");
-    let _ = writeln!(c, "    int64_t ns = 0;");
-    let _ = writeln!(c, "    const char *fixed = getenv(\"BINARIC_MONO_NS\");");
-    let _ = writeln!(c, "    if (fixed && fixed[0] != '\\0') {{");
-    let _ = writeln!(c, "        ns = (int64_t)strtoll(fixed, NULL, 10) + g_mono_offset_ns;");
-    let _ = writeln!(c, "    }} else {{");
-    let _ = writeln!(c, "        struct timespec ts;");
-    let _ = writeln!(c, "        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {{");
-    let _ = writeln!(c, "            ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    if (out_ns) {{ *out_ns = ns; }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_sleep_ms(int64_t cap, int64_t ms) {{");
-    let _ = writeln!(c, "    if (ms > 0) {{");
-    let _ = writeln!(c, "        const char *fixed = getenv(\"BINARIC_MONO_NS\");");
-    let _ = writeln!(c, "        if (fixed && fixed[0] != '\\0') {{");
-    let _ = writeln!(c, "            g_mono_offset_ns += ms * 1000000LL;");
-    let _ = writeln!(c, "        }} else {{");
-    let _ = writeln!(c, "            struct timespec req;");
-    let _ = writeln!(c, "            req.tv_sec = (time_t)(ms / 1000);");
-    let _ = writeln!(c, "            req.tv_nsec = (long)((ms % 1000) * 1000000LL);");
-    let _ = writeln!(c, "            nanosleep(&req, NULL);");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static void binaric_write_file_stream(FILE *fp, const BinaricBytes *data, int64_t *out_ok, int64_t *out_n) {{");
-    let _ = writeln!(c, "    const BinaricBytes *b = data ? data : &g_empty_bytes;");
-    let _ = writeln!(c, "    if (b->len < 0) {{");
-    let _ = writeln!(c, "        if (out_ok) {{ *out_ok = 0; }}");
-    let _ = writeln!(c, "        if (out_n) {{ *out_n = 0; }}");
-    let _ = writeln!(c, "        return;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    size_t len = (size_t)b->len;");
-    let _ = writeln!(c, "    if (len == 0u) {{");
-    let _ = writeln!(c, "        if (out_ok) {{ *out_ok = 1; }}");
-    let _ = writeln!(c, "        if (out_n) {{ *out_n = 0; }}");
-    let _ = writeln!(c, "        return;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    size_t written = b->data ? fwrite(b->data, 1u, len, fp) : 0u;");
-    let _ = writeln!(c, "    fflush(fp);");
-    let _ = writeln!(c, "    int ok = (written == len && !ferror(fp)) ? 1 : 0;");
-    let _ = writeln!(c, "    if (out_ok) {{ *out_ok = ok; }}");
-    let _ = writeln!(c, "    if (out_n) {{ *out_n = (int64_t)written; }}");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_stream_write(int64_t cap, const BinaricBytes *data, int64_t *out_ok, int64_t *out_n) {{");
-    let _ = writeln!(c, "    binaric_write_file_stream(stdout, data, out_ok, out_n);");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_stderr_write(int64_t cap, const BinaricBytes *data, int64_t *out_ok, int64_t *out_n) {{");
-    let _ = writeln!(c, "    binaric_write_file_stream(stderr, data, out_ok, out_n);");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "int64_t binaric_stream_read(int64_t cap, int64_t max_len, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {{");
-    let _ = writeln!(c, "    if (max_len < 0 || (uint64_t)max_len > (uint64_t)(SIZE_MAX / 2u)) {{");
-    let _ = writeln!(c, "        if (out_ok) {{ *out_ok = 0; }}");
-    let _ = writeln!(c, "        if (out_data) {{ *out_data = &g_empty_bytes; }}");
-    let _ = writeln!(c, "        if (out_err) {{ *out_err = 22; }}");
-    let _ = writeln!(c, "        return cap;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    size_t want = (size_t)max_len;");
-    let _ = writeln!(c, "    if (want == 0u) {{");
-    let _ = writeln!(c, "        if (out_ok) {{ *out_ok = 1; }}");
-    let _ = writeln!(c, "        if (out_data) {{ *out_data = &g_empty_bytes; }}");
-    let _ = writeln!(c, "        if (out_err) {{ *out_err = 0; }}");
-    let _ = writeln!(c, "        return cap;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    BinaricBytes *res = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));");
-    let _ = writeln!(c, "    uint8_t *buf = (uint8_t *)binaric_arena_alloc(want);");
-    let _ = writeln!(c, "    if (!res || !buf) {{");
-    let _ = writeln!(c, "        if (out_ok) {{ *out_ok = 0; }}");
-    let _ = writeln!(c, "        if (out_data) {{ *out_data = &g_empty_bytes; }}");
-    let _ = writeln!(c, "        if (out_err) {{ *out_err = 12; }}");
-    let _ = writeln!(c, "        return cap;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    errno = 0;");
-    let _ = writeln!(c, "    size_t got = fread(buf, 1u, want, stdin);");
-    let _ = writeln!(c, "    if (got == 0u && ferror(stdin)) {{");
-    let _ = writeln!(c, "        int err = errno ? errno : 5;");
-    let _ = writeln!(c, "        if (out_ok) {{ *out_ok = 0; }}");
-    let _ = writeln!(c, "        if (out_data) {{ *out_data = &g_empty_bytes; }}");
-    let _ = writeln!(c, "        if (out_err) {{ *out_err = (int64_t)err; }}");
-    let _ = writeln!(c, "        return cap;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    res->len = (int64_t)got;");
-    let _ = writeln!(c, "    res->data = buf;");
-    let _ = writeln!(c, "    if (out_ok) {{ *out_ok = 1; }}");
-    let _ = writeln!(c, "    if (out_data) {{ *out_data = res; }}");
-    let _ = writeln!(c, "    if (out_err) {{ *out_err = 0; }}");
-    let _ = writeln!(c, "    return cap;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "static int binaric_hex_nibble(char ch) {{");
-    let _ = writeln!(c, "    if (ch >= '0' && ch <= '9') {{ return ch - '0'; }}");
-    let _ = writeln!(c, "    if (ch >= 'a' && ch <= 'f') {{ return 10 + (ch - 'a'); }}");
-    let _ = writeln!(c, "    if (ch >= 'A' && ch <= 'F') {{ return 10 + (ch - 'A'); }}");
-    let _ = writeln!(c, "    return -1;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "const BinaricBytes *binaric_parse_bytes_arg(const char *raw) {{");
-    let _ = writeln!(c, "    if (!raw) {{ return &g_empty_bytes; }}");
-    let _ = writeln!(c, "    const char *hex_start = NULL;");
-    let _ = writeln!(c, "    size_t hex_len = 0u;");
-    let _ = writeln!(c, "    size_t raw_len = strlen(raw);");
-    let _ = writeln!(c, "    if (strncmp(raw, \"#x\\\"\", 3u) == 0) {{");
-    let _ = writeln!(c, "        if (raw_len < 4u || raw[raw_len - 1u] != '\\\"') {{ return NULL; }}");
-    let _ = writeln!(c, "        hex_start = raw + 3u;");
-    let _ = writeln!(c, "        hex_len = raw_len - 4u;");
-    let _ = writeln!(c, "    }} else if (strncmp(raw, \"0x\", 2u) == 0) {{");
-    let _ = writeln!(c, "        hex_start = raw + 2u;");
-    let _ = writeln!(c, "        hex_len = raw_len - 2u;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    BinaricBytes *res = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));");
-    let _ = writeln!(c, "    if (!res) {{ return NULL; }}");
-    let _ = writeln!(c, "    if (hex_start) {{");
-    let _ = writeln!(c, "        if ((hex_len & 1u) != 0u) {{ return NULL; }}");
-    let _ = writeln!(c, "        size_t n = hex_len / 2u;");
-    let _ = writeln!(c, "        if (n == 0u) {{");
-    let _ = writeln!(c, "            res->len = 0;");
-    let _ = writeln!(c, "            res->data = g_empty_bytes.data;");
-    let _ = writeln!(c, "            return res;");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "        uint8_t *buf = (uint8_t *)binaric_arena_alloc(n);");
-    let _ = writeln!(c, "        if (!buf) {{ return NULL; }}");
-    let _ = writeln!(c, "        for (size_t i = 0u; i < n; i++) {{");
-    let _ = writeln!(c, "            int hi = binaric_hex_nibble(hex_start[i * 2u]);");
-    let _ = writeln!(c, "            int lo = binaric_hex_nibble(hex_start[i * 2u + 1u]);");
-    let _ = writeln!(c, "            if (hi < 0 || lo < 0) {{ return NULL; }}");
-    let _ = writeln!(c, "            buf[i] = (uint8_t)((hi << 4) | lo);");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "        res->len = (int64_t)n;");
-    let _ = writeln!(c, "        res->data = buf;");
-    let _ = writeln!(c, "        return res;");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    res->len = (int64_t)raw_len;");
-    let _ = writeln!(c, "    res->data = (const uint8_t *)raw;");
-    let _ = writeln!(c, "    return res;");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "void binaric_print_bytes_inline(const BinaricBytes *b) {{");
-    let _ = writeln!(c, "    const BinaricBytes *src = b ? b : &g_empty_bytes;");
-    let _ = writeln!(c, "    printf(\"#x\\\"\");");
-    let _ = writeln!(c, "    if (src->len > 0 && src->data) {{");
-    let _ = writeln!(c, "        size_t n = (size_t)src->len;");
-    let _ = writeln!(c, "        for (size_t i = 0u; i < n; i++) {{");
-    let _ = writeln!(c, "            printf(\"%02x\", (unsigned int)src->data[i]);");
-    let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    putchar('\"');");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "void binaric_print_bytes_hex(const BinaricBytes *b) {{");
-    let _ = writeln!(c, "    binaric_print_bytes_inline(b);");
-    let _ = writeln!(c, "    putchar('\\n');");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
-    let _ = writeln!(c, "void binaric_print_quoted_str(const char *s) {{");
-    let _ = writeln!(c, "    const char *p = s ? s : \"\";");
-    let _ = writeln!(c, "    putchar('\"');");
-    let _ = writeln!(c, "    while (*p) {{");
-    let _ = writeln!(c, "        unsigned char ch = (unsigned char)*p++;");
-    let _ = writeln!(c, "        if (ch == '\\\\') {{ printf(\"\\\\\\\\\"); }}");
-    let _ = writeln!(c, "        else if (ch == '\"') {{ printf(\"\\\\\\\"\"); }}");
-    let _ = writeln!(c, "        else if (ch == '\\n') {{ printf(\"\\\\n\"); }}");
-    let _ = writeln!(c, "        else if (ch == '\\r') {{ printf(\"\\\\r\"); }}");
-    let _ = writeln!(c, "        else if (ch == '\\t') {{ printf(\"\\\\t\"); }}");
-    let _ = writeln!(c, "        else if (ch < 0x20u || ch == 0x7fu) {{ printf(\"\\\\x%02x\", (unsigned int)ch); }}");
-    let _ = writeln!(c, "        else {{ putchar((int)ch); }}");
-    let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    putchar('\"');");
-    let _ = writeln!(c, "}}");
-    let _ = writeln!(c);
+    c.push_str(include_str!("llvm_shim.c"));
     let _ = writeln!(c, "int main(int argc, char **argv) {{");
     let _ = writeln!(c, "    (void)argc;");
     let _ = writeln!(c, "    (void)argv;");
+    let _ = writeln!(c, "    binaric_cap_init();");
     let _ = writeln!(c, "    if (0) {{ binaric_arena_free_all(); }}");
     if has_sum_arg {
         let _ = writeln!(
@@ -2416,6 +2388,10 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
             Type::Cap(_) => {
                 let tok = next_token;
                 collect_c_minted_caps(ty, &mut next_token, &mut cap_minted);
+                if let Some((res, _)) = cap_minted.last() {
+                    let rcode = res_code(*res);
+                    let _ = writeln!(c, "    binaric_cap_mint_root({rcode}, {tok});");
+                }
                 let _ = writeln!(c, "    args_i64[{idx}] = {tok};");
             }
             Type::Sum(_) => unreachable!("checked above"),
@@ -2428,110 +2404,56 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     );
 
     if !cap_minted.is_empty() || has_linear_results {
-        if !cap_minted.is_empty() && !has_linear_results {
-            let _ = writeln!(
-                c,
-                "    fprintf(stderr, \"capability token count mismatch\\n\");"
-            );
-            let _ = writeln!(c, "    binaric_arena_free_all();");
-            let _ = writeln!(c, "    return 2;");
-        } else {
-            let n_caps = cap_minted.len();
-            let store_arrays = n_caps > 0;
-            if store_arrays {
-                let _ = writeln!(c, "    int ret_cap_res[64];");
-                let _ = writeln!(c, "    int64_t ret_cap_tok[64];");
-            }
-            let _ = writeln!(c, "    int ret_cap_n = 0;");
-            let mut var_id = 0usize;
-            for (res_idx, ty) in body.results.iter().enumerate() {
-                if ty.is_linear() {
-                    match ty {
-                        Type::Cap(_) => {
-                            let fexpr = format!("outs_i64[{res_idx}]");
-                            emit_c_collect_caps(
-                                &mut c,
-                                &fexpr,
-                                ty,
-                                store_arrays,
-                                4,
-                                &mut var_id,
-                            );
-                        }
-                        Type::Sum(_) => {
-                            let fexpr = format!("(const BinaricSum *)outs_str[{res_idx}]");
-                            emit_c_collect_caps(
-                                &mut c,
-                                &fexpr,
-                                ty,
-                                store_arrays,
-                                4,
-                                &mut var_id,
-                            );
-                        }
-                        _ => {}
+        let _ = writeln!(c, "    int ret_cap_res[64];");
+        let _ = writeln!(c, "    int64_t ret_cap_tok[64];");
+        let _ = writeln!(c, "    int ret_cap_n = 0;");
+        let mut var_id = 0usize;
+        for (res_idx, ty) in body.results.iter().enumerate() {
+            if ty.is_linear() {
+                match ty {
+                    Type::Cap(_) => {
+                        let fexpr = format!("outs_i64[{res_idx}]");
+                        emit_c_collect_caps(
+                            &mut c,
+                            &fexpr,
+                            ty,
+                            true,
+                            4,
+                            &mut var_id,
+                        );
                     }
+                    Type::Sum(_) => {
+                        let fexpr = format!("(const BinaricSum *)outs_str[{res_idx}]");
+                        emit_c_collect_caps(
+                            &mut c,
+                            &fexpr,
+                            ty,
+                            true,
+                            4,
+                            &mut var_id,
+                        );
+                    }
+                    _ => {}
                 }
             }
-            let _ = writeln!(c, "    if (ret_cap_n != {n_caps}) {{");
-            let _ = writeln!(
-                c,
-                "        fprintf(stderr, \"capability token count mismatch\\n\");"
-            );
-            let _ = writeln!(c, "        binaric_arena_free_all();");
-            let _ = writeln!(c, "        return 2;");
-            let _ = writeln!(c, "    }}");
-            if store_arrays {
-                let exp_res: Vec<String> = cap_minted
-                    .iter()
-                    .map(|(r, _)| res_code(*r).to_string())
-                    .collect();
-                let exp_tok: Vec<String> =
-                    cap_minted.iter().map(|(_, t)| t.to_string()).collect();
-                let _ = writeln!(
-                    c,
-                    "    const int exp_cap_res[{n_caps}] = {{{}}};",
-                    exp_res.join(", ")
-                );
-                let _ = writeln!(
-                    c,
-                    "    const int64_t exp_cap_tok[{n_caps}] = {{{}}};",
-                    exp_tok.join(", ")
-                );
-                let _ = writeln!(c, "    int matched_caps[{n_caps}] = {{0}};");
-                let _ = writeln!(c, "    for (int i = 0; i < {n_caps}; i++) {{");
-                let _ = writeln!(c, "        int found = 0;");
-                let _ = writeln!(c, "        for (int j = 0; j < {n_caps}; j++) {{");
-                let _ = writeln!(
-                    c,
-                    "            if (!matched_caps[j] && exp_cap_res[j] == ret_cap_res[i] && exp_cap_tok[j] == ret_cap_tok[i]) {{"
-                );
-                let _ = writeln!(c, "                matched_caps[j] = 1;");
-                let _ = writeln!(c, "                found = 1;");
-                let _ = writeln!(c, "                break;");
-                let _ = writeln!(c, "            }}");
-                let _ = writeln!(c, "        }}");
-                let _ = writeln!(c, "        if (!found) {{");
-                let _ = writeln!(
-                    c,
-                    "            fprintf(stderr, \"capability token mismatch\\n\");"
-                );
-                let _ = writeln!(c, "            binaric_arena_free_all();");
-                let _ = writeln!(c, "            return 2;");
-                let _ = writeln!(c, "        }}");
-                let _ = writeln!(c, "    }}");
-                let _ = writeln!(c, "    for (int j = 0; j < {n_caps}; j++) {{");
-                let _ = writeln!(c, "        if (!matched_caps[j]) {{");
-                let _ = writeln!(
-                    c,
-                    "            fprintf(stderr, \"dropped capability token\\n\");"
-                );
-                let _ = writeln!(c, "            binaric_arena_free_all();");
-                let _ = writeln!(c, "            return 2;");
-                let _ = writeln!(c, "        }}");
-                let _ = writeln!(c, "    }}");
-            }
         }
+        let _ = writeln!(
+            c,
+            "    if (!binaric_cap_verify_exit(ret_cap_res, ret_cap_tok, ret_cap_n)) {{"
+        );
+        let _ = writeln!(c, "        binaric_cap_cleanup();");
+        let _ = writeln!(c, "        binaric_arena_free_all();");
+        let _ = writeln!(c, "        return 2;");
+        let _ = writeln!(c, "    }}");
+    } else {
+        let _ = writeln!(
+            c,
+            "    if (!binaric_cap_verify_exit(NULL, NULL, 0)) {{"
+        );
+        let _ = writeln!(c, "        binaric_cap_cleanup();");
+        let _ = writeln!(c, "        binaric_arena_free_all();");
+        let _ = writeln!(c, "        return 2;");
+        let _ = writeln!(c, "    }}");
     }
 
     let mut print_var_id = 0usize;
@@ -2567,6 +2489,7 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
         }
     }
 
+    let _ = writeln!(c, "    binaric_cap_cleanup();");
     let _ = writeln!(c, "    binaric_arena_free_all();");
     let _ = writeln!(c, "    return 0;");
     let _ = writeln!(c, "}}");

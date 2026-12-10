@@ -79,16 +79,7 @@ impl SubgraphResolver for MapResolver {
 }
 
 fn res_cli_name(r: ResourceId) -> &'static str {
-    match r {
-        ResourceId::Stdout => "stdout",
-        ResourceId::Kv => "kv",
-        ResourceId::Secret => "secret",
-        ResourceId::Clock => "clock",
-        ResourceId::Http => "http",
-        ResourceId::Mono => "mono",
-        ResourceId::Stdin => "stdin",
-        ResourceId::Stderr => "stderr",
-    }
+    r.name()
 }
 
 fn format_bytes_hex(bytes: &[u8]) -> String {
@@ -149,6 +140,14 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
             ResourceId::Mono => EmbedResourceId::Mono,
             ResourceId::Stdin => EmbedResourceId::Stdin,
             ResourceId::Stderr => EmbedResourceId::Stderr,
+            ResourceId::Log => EmbedResourceId::Log,
+            ResourceId::FsRoot => EmbedResourceId::FsRoot,
+            ResourceId::File => EmbedResourceId::File,
+            ResourceId::Dns => EmbedResourceId::Dns,
+            ResourceId::Net => EmbedResourceId::Net,
+            ResourceId::NetScoped => EmbedResourceId::NetScoped,
+            ResourceId::Conn => EmbedResourceId::Conn,
+            ResourceId::Listener => EmbedResourceId::Listener,
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),
     }

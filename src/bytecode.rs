@@ -1,11 +1,153 @@
 use crate::hash::CommittedProgram;
-use crate::interp::{HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, Value};
+use crate::interp::{
+    HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker, TraceRecord, Value,
+};
 use crate::ir::{
     BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
     SrcPort, SubgraphHash, Type,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BedrockExtOp {
+    TraceEmit = 0,
+    StreamClose = 1,
+    StdinClose = 2,
+    StderrClose = 3,
+    FsOpen = 4,
+    FsSubdir = 5,
+    FsRootClose = 6,
+    FsRead = 7,
+    FsWrite = 8,
+    FsSync = 9,
+    FsClose = 10,
+    FsStat = 11,
+    FsList = 12,
+    FsRemove = 13,
+    FsRename = 14,
+    FsMkdir = 15,
+    NetResolve = 16,
+    NetConnect = 17,
+    NetListen = 18,
+    NetAccept = 19,
+    NetRestrict = 20,
+    NetScopedConnect = 21,
+    NetScopedClose = 22,
+    ConnRead = 23,
+    ConnWrite = 24,
+    ConnClose = 25,
+    ListenerClose = 26,
+    UdpSend = 27,
+    UdpRecv = 28,
+}
+
+impl BedrockExtOp {
+    pub fn from_u8(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::TraceEmit),
+            1 => Some(Self::StreamClose),
+            2 => Some(Self::StdinClose),
+            3 => Some(Self::StderrClose),
+            4 => Some(Self::FsOpen),
+            5 => Some(Self::FsSubdir),
+            6 => Some(Self::FsRootClose),
+            7 => Some(Self::FsRead),
+            8 => Some(Self::FsWrite),
+            9 => Some(Self::FsSync),
+            10 => Some(Self::FsClose),
+            11 => Some(Self::FsStat),
+            12 => Some(Self::FsList),
+            13 => Some(Self::FsRemove),
+            14 => Some(Self::FsRename),
+            15 => Some(Self::FsMkdir),
+            16 => Some(Self::NetResolve),
+            17 => Some(Self::NetConnect),
+            18 => Some(Self::NetListen),
+            19 => Some(Self::NetAccept),
+            20 => Some(Self::NetRestrict),
+            21 => Some(Self::NetScopedConnect),
+            22 => Some(Self::NetScopedClose),
+            23 => Some(Self::ConnRead),
+            24 => Some(Self::ConnWrite),
+            25 => Some(Self::ConnClose),
+            26 => Some(Self::ListenerClose),
+            27 => Some(Self::UdpSend),
+            28 => Some(Self::UdpRecv),
+            _ => None,
+        }
+    }
+
+    pub fn from_bedrock_id(id: BedrockId) -> Option<Self> {
+        match id {
+            BedrockId::TraceEmit => Some(Self::TraceEmit),
+            BedrockId::StreamClose => Some(Self::StreamClose),
+            BedrockId::StdinClose => Some(Self::StdinClose),
+            BedrockId::StderrClose => Some(Self::StderrClose),
+            BedrockId::FsOpen => Some(Self::FsOpen),
+            BedrockId::FsSubdir => Some(Self::FsSubdir),
+            BedrockId::FsRootClose => Some(Self::FsRootClose),
+            BedrockId::FsRead => Some(Self::FsRead),
+            BedrockId::FsWrite => Some(Self::FsWrite),
+            BedrockId::FsSync => Some(Self::FsSync),
+            BedrockId::FsClose => Some(Self::FsClose),
+            BedrockId::FsStat => Some(Self::FsStat),
+            BedrockId::FsList => Some(Self::FsList),
+            BedrockId::FsRemove => Some(Self::FsRemove),
+            BedrockId::FsRename => Some(Self::FsRename),
+            BedrockId::FsMkdir => Some(Self::FsMkdir),
+            BedrockId::NetResolve => Some(Self::NetResolve),
+            BedrockId::NetConnect => Some(Self::NetConnect),
+            BedrockId::NetListen => Some(Self::NetListen),
+            BedrockId::NetAccept => Some(Self::NetAccept),
+            BedrockId::NetRestrict => Some(Self::NetRestrict),
+            BedrockId::NetScopedConnect => Some(Self::NetScopedConnect),
+            BedrockId::NetScopedClose => Some(Self::NetScopedClose),
+            BedrockId::ConnRead => Some(Self::ConnRead),
+            BedrockId::ConnWrite => Some(Self::ConnWrite),
+            BedrockId::ConnClose => Some(Self::ConnClose),
+            BedrockId::ListenerClose => Some(Self::ListenerClose),
+            BedrockId::UdpSend => Some(Self::UdpSend),
+            BedrockId::UdpRecv => Some(Self::UdpRecv),
+            _ => None,
+        }
+    }
+
+    pub const fn to_bedrock_id(self) -> BedrockId {
+        match self {
+            Self::TraceEmit => BedrockId::TraceEmit,
+            Self::StreamClose => BedrockId::StreamClose,
+            Self::StdinClose => BedrockId::StdinClose,
+            Self::StderrClose => BedrockId::StderrClose,
+            Self::FsOpen => BedrockId::FsOpen,
+            Self::FsSubdir => BedrockId::FsSubdir,
+            Self::FsRootClose => BedrockId::FsRootClose,
+            Self::FsRead => BedrockId::FsRead,
+            Self::FsWrite => BedrockId::FsWrite,
+            Self::FsSync => BedrockId::FsSync,
+            Self::FsClose => BedrockId::FsClose,
+            Self::FsStat => BedrockId::FsStat,
+            Self::FsList => BedrockId::FsList,
+            Self::FsRemove => BedrockId::FsRemove,
+            Self::FsRename => BedrockId::FsRename,
+            Self::FsMkdir => BedrockId::FsMkdir,
+            Self::NetResolve => BedrockId::NetResolve,
+            Self::NetConnect => BedrockId::NetConnect,
+            Self::NetListen => BedrockId::NetListen,
+            Self::NetAccept => BedrockId::NetAccept,
+            Self::NetRestrict => BedrockId::NetRestrict,
+            Self::NetScopedConnect => BedrockId::NetScopedConnect,
+            Self::NetScopedClose => BedrockId::NetScopedClose,
+            Self::ConnRead => BedrockId::ConnRead,
+            Self::ConnWrite => BedrockId::ConnWrite,
+            Self::ConnClose => BedrockId::ConnClose,
+            Self::ListenerClose => BedrockId::ListenerClose,
+            Self::UdpSend => BedrockId::UdpSend,
+            Self::UdpRecv => BedrockId::UdpRecv,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceMapEntry {
@@ -65,6 +207,13 @@ pub enum Instr {
     Inject { dst: u16, sum_idx: u16, tag: u16, args: Vec<u16> },
     SwitchTag { scrutinee: u16, targets: Vec<u32> },
     UnpackSum { scrutinee: u16, expected_tag: u16, dsts: Vec<u16> },
+    BedrockExt {
+        op: BedrockExtOp,
+        inputs: Vec<u16>,
+        outputs: Vec<u16>,
+        meta_a: u32,
+        meta_b: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,6 +753,38 @@ impl<'a> Compiler<'a> {
                     self.port_regs.insert(SrcPort::NodeOut(nid, 2), data_dst);
                     self.port_regs.insert(SrcPort::NodeOut(nid, 3), err_dst);
                 }
+                other => {
+                    let ext_op = BedrockExtOp::from_bedrock_id(*other)
+                        .expect("all non-legacy BedrockId variants must map to BedrockExtOp");
+                    let out_tys = other.output_types();
+                    let dsts = self.alloc_regs(out_tys.len());
+                    let (meta_a, meta_b) = if *other == BedrockId::TraceEmit {
+                        (region_id.0, nid.0)
+                    } else {
+                        let mut sum_meta = 0u32;
+                        for ty in &out_tys {
+                            self.intern_type(ty);
+                            if let Type::Sum(variants) = ty {
+                                sum_meta = u32::from(self.intern_sum(variants));
+                            }
+                        }
+                        (sum_meta, 0)
+                    };
+                    self.emit(
+                        Instr::BedrockExt {
+                            op: ext_op,
+                            inputs: in_regs,
+                            outputs: dsts.clone(),
+                            meta_a,
+                            meta_b,
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    for (i, &r) in dsts.iter().enumerate() {
+                        self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), r);
+                    }
+                }
             },
             NodeKind::Call {
                 target,
@@ -902,37 +1083,9 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type, sum_index: &HashMap<&[Vec<Type>], u
         Type::Bool => out.push(1),
         Type::Str => out.push(2),
         Type::Bytes => out.push(4),
-        Type::Cap(ResourceId::Stdout) => {
+        Type::Cap(res) => {
             out.push(3);
-            out.push(0);
-        }
-        Type::Cap(ResourceId::Kv) => {
-            out.push(3);
-            out.push(1);
-        }
-        Type::Cap(ResourceId::Secret) => {
-            out.push(3);
-            out.push(2);
-        }
-        Type::Cap(ResourceId::Clock) => {
-            out.push(3);
-            out.push(3);
-        }
-        Type::Cap(ResourceId::Http) => {
-            out.push(3);
-            out.push(4);
-        }
-        Type::Cap(ResourceId::Mono) => {
-            out.push(3);
-            out.push(5);
-        }
-        Type::Cap(ResourceId::Stdin) => {
-            out.push(3);
-            out.push(6);
-        }
-        Type::Cap(ResourceId::Stderr) => {
-            out.push(3);
-            out.push(7);
+            out.push(res.wire_code());
         }
         Type::Sum(variants) => {
             out.push(5);
@@ -1298,6 +1451,20 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
             out.extend_from_slice(&expected_tag.to_le_bytes());
             encode_u16_list(out, dsts);
         }
+        Instr::BedrockExt {
+            op,
+            inputs,
+            outputs,
+            meta_a,
+            meta_b,
+        } => {
+            out.push(31);
+            out.push(*op as u8);
+            encode_u16_list(out, inputs);
+            encode_u16_list(out, outputs);
+            out.extend_from_slice(&meta_a.to_le_bytes());
+            out.extend_from_slice(&meta_b.to_le_bytes());
+        }
     }
 }
 
@@ -1465,17 +1632,15 @@ impl<'a> Reader<'a> {
             1 => Ok(Type::Bool),
             2 => Ok(Type::Str),
             4 => Ok(Type::Bytes),
-            3 => match self.read_u8("resource id")? {
-                0 => Ok(Type::Cap(ResourceId::Stdout)),
-                1 => Ok(Type::Cap(ResourceId::Kv)),
-                2 => Ok(Type::Cap(ResourceId::Secret)),
-                3 => Ok(Type::Cap(ResourceId::Clock)),
-                4 => Ok(Type::Cap(ResourceId::Http)),
-                5 => Ok(Type::Cap(ResourceId::Mono)),
-                6 => Ok(Type::Cap(ResourceId::Stdin)),
-                7 => Ok(Type::Cap(ResourceId::Stderr)),
-                r => Err(BytecodeError::Malformed(format!("unknown resource id {r}"))),
-            },
+            3 => {
+                let code = self.read_u8("resource id")?;
+                let res = ResourceId::ALL
+                    .iter()
+                    .copied()
+                    .find(|r| r.wire_code() == code)
+                    .ok_or_else(|| BytecodeError::Malformed(format!("unknown resource id {code}")))?;
+                Ok(Type::Cap(res))
+            }
             5 => {
                 let sidx = self.read_u16("sum_idx")? as usize;
                 let variants = sum_defs.get(sidx).ok_or_else(|| {
@@ -1753,6 +1918,46 @@ impl<'a> Reader<'a> {
                     scrutinee,
                     expected_tag,
                     dsts,
+                })
+            }
+            31 => {
+                let op_byte = self.read_u8("BedrockExt.op")?;
+                let op = BedrockExtOp::from_u8(op_byte).ok_or_else(|| {
+                    BytecodeError::Malformed(format!("unknown BedrockExt op {op_byte}"))
+                })?;
+                let inputs = self.read_reg_list(num_regs, "BedrockExt.inputs")?;
+                let outputs = self.read_reg_list(num_regs, "BedrockExt.outputs")?;
+                let meta_a = self.read_u32("BedrockExt.meta_a")?;
+                let meta_b = self.read_u32("BedrockExt.meta_b")?;
+                let bid = op.to_bedrock_id();
+                let exp_ins = bid.input_types();
+                let exp_outs = bid.output_types();
+                if inputs.len() != exp_ins.len() || outputs.len() != exp_outs.len() {
+                    return Err(BytecodeError::Malformed(format!(
+                        "BedrockExt {op:?} arity mismatch"
+                    )));
+                }
+                for ty in &exp_outs {
+                    if let Type::Sum(variants) = ty {
+                        let sidx = meta_a as usize;
+                        let actual = sum_defs.get(sidx).ok_or_else(|| {
+                            BytecodeError::Malformed(format!(
+                                "BedrockExt {op:?} sum_idx {sidx} out of bounds"
+                            ))
+                        })?;
+                        if actual != variants {
+                            return Err(BytecodeError::Malformed(format!(
+                                "BedrockExt {op:?} sum shape mismatch at sum_idx {sidx}"
+                            )));
+                        }
+                    }
+                }
+                Ok(Instr::BedrockExt {
+                    op,
+                    inputs,
+                    outputs,
+                    meta_a,
+                    meta_b,
                 })
             }
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
@@ -2263,11 +2468,598 @@ fn write_reg(
     Ok(())
 }
 
+fn vm_err_from_interp(image: &BytecodeImage, pc: usize, err: InterpError) -> VmError {
+    match err {
+        InterpError::TokenMismatch(msg) => VmError::TokenMismatch(msg),
+        other => vm_err(image, pc, other.to_string()),
+    }
+}
+
+fn vm_make_mint_sum(
+    variants: Vec<Vec<Type>>,
+    child_res: ResourceId,
+    ok: bool,
+    child_tok: u64,
+    extra_i64: Option<i64>,
+    err: i64,
+) -> Value {
+    if ok {
+        let mut fields = vec![Value::Cap {
+            resource: child_res,
+            token_id: child_tok,
+        }];
+        if let Some(v) = extra_i64 {
+            fields.push(Value::I64(v));
+        }
+        Value::Sum {
+            variants,
+            tag: 0,
+            fields,
+        }
+    } else {
+        Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![Value::I64(err)],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_vm_bedrock_ext(
+    op: BedrockExtOp,
+    inputs: &[u16],
+    outputs: &[u16],
+    meta_a: u32,
+    meta_b: u32,
+    regs: &mut [Option<Value>],
+    image: &BytecodeImage,
+    pc: usize,
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<(), VmError> {
+    let bid = op.to_bedrock_id();
+    let get_sum_variants = || -> Result<Vec<Vec<Type>>, VmError> {
+        image
+            .sum_defs
+            .get(meta_a as usize)
+            .cloned()
+            .ok_or_else(|| vm_err(image, pc, format!("BedrockExt {op:?} bad sum_idx {meta_a}")))
+    };
+    let check_live = |tracker: &TokenTracker, res: ResourceId, tok: u64| -> Result<(), VmError> {
+        tracker
+            .require_live(res, tok)
+            .map_err(|e| vm_err_from_interp(image, pc, e))
+    };
+
+    match bid {
+        BedrockId::TraceEmit => {
+            let tok = read_cap(regs, inputs[0], ResourceId::Log, image, pc, "TraceEmit")?;
+            check_live(tracker, ResourceId::Log, tok)?;
+            let level = read_i64(regs, inputs[1], image, pc, "TraceEmit level")?;
+            let msg = read_bytes(regs, inputs[2], image, pc, "TraceEmit msg")?;
+            host.trace_emit(TraceRecord {
+                subgraph: image.core_hash,
+                region: meta_a,
+                node: meta_b,
+                level,
+                msg,
+            });
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Log,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::StreamClose
+        | BedrockId::StdinClose
+        | BedrockId::StderrClose
+        | BedrockId::FsRootClose
+        | BedrockId::FsClose
+        | BedrockId::NetScopedClose
+        | BedrockId::ConnClose
+        | BedrockId::ListenerClose => {
+            let crate::ir::CapLaw::Destroy { target } = bid.cap_law() else {
+                unreachable!()
+            };
+            let tok = read_cap(regs, inputs[0], target, image, pc, bid.name())?;
+            check_live(tracker, target, tok)?;
+            let variants = get_sum_variants()?;
+            let (ok, err) = host.cap_close(target, tok);
+            let sum_val = if ok {
+                tracker
+                    .destroy_live(target, tok)
+                    .map_err(|e| vm_err_from_interp(image, pc, e))?;
+                Value::Sum {
+                    variants,
+                    tag: 0,
+                    fields: Vec::new(),
+                }
+            } else {
+                Value::Sum {
+                    variants,
+                    tag: 1,
+                    fields: vec![
+                        Value::Cap {
+                            resource: target,
+                            token_id: tok,
+                        },
+                        Value::I64(err),
+                    ],
+                }
+            };
+            write_reg(regs, outputs[0], sum_val, image, pc)?;
+        }
+        BedrockId::FsOpen => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsOpen")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let path = read_bytes(regs, inputs[1], image, pc, "FsOpen path")?;
+            let flags = read_i64(regs, inputs[2], image, pc, "FsOpen flags")?;
+            let variants = get_sum_variants()?;
+            let ftok = tracker.alloc_id();
+            let (ok, err) = host.fs_open(rtok, &path, flags, ftok);
+            if ok {
+                tracker.mint_live(ResourceId::File, ftok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::File, ok, ftok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::FsSubdir => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsSubdir")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let path = read_bytes(regs, inputs[1], image, pc, "FsSubdir path")?;
+            let variants = get_sum_variants()?;
+            let ntok = tracker.alloc_id();
+            let (ok, err) = host.fs_subdir(rtok, &path, ntok);
+            if ok {
+                tracker.mint_live(ResourceId::FsRoot, ntok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::FsRoot, ok, ntok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::FsRead => {
+            let ftok = read_cap(regs, inputs[0], ResourceId::File, image, pc, "FsRead")?;
+            check_live(tracker, ResourceId::File, ftok)?;
+            let max_len = read_i64(regs, inputs[1], image, pc, "FsRead max_len")?;
+            let (ok, data, err) = host.fs_read(ftok, max_len);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsWrite => {
+            let ftok = read_cap(regs, inputs[0], ResourceId::File, image, pc, "FsWrite")?;
+            check_live(tracker, ResourceId::File, ftok)?;
+            let data = read_bytes(regs, inputs[1], image, pc, "FsWrite data")?;
+            let (ok, n_or_err) = host.fs_write(ftok, &data);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(n_or_err), image, pc)?;
+        }
+        BedrockId::FsSync => {
+            let ftok = read_cap(regs, inputs[0], ResourceId::File, image, pc, "FsSync")?;
+            check_live(tracker, ResourceId::File, ftok)?;
+            let (ok, err) = host.fs_sync(ftok);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsStat => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsStat")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let path = read_bytes(regs, inputs[1], image, pc, "FsStat path")?;
+            let (ok, sz, kind, err) = host.fs_stat(rtok, &path);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(sz), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(kind), image, pc)?;
+            write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsList => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsList")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let path = read_bytes(regs, inputs[1], image, pc, "FsList path")?;
+            let (ok, data, err) = host.fs_list(rtok, &path);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsRemove => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsRemove")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let path = read_bytes(regs, inputs[1], image, pc, "FsRemove path")?;
+            let (ok, err) = host.fs_remove(rtok, &path);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsRename => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsRename")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let from = read_bytes(regs, inputs[1], image, pc, "FsRename from")?;
+            let to = read_bytes(regs, inputs[2], image, pc, "FsRename to")?;
+            let (ok, err) = host.fs_rename(rtok, &from, &to);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsMkdir => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsMkdir")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let path = read_bytes(regs, inputs[1], image, pc, "FsMkdir path")?;
+            let (ok, err) = host.fs_mkdir(rtok, &path);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::NetResolve => {
+            let dtok = read_cap(regs, inputs[0], ResourceId::Dns, image, pc, "NetResolve")?;
+            check_live(tracker, ResourceId::Dns, dtok)?;
+            let name = read_bytes(regs, inputs[1], image, pc, "NetResolve name")?;
+            let (ok, addrs, err) = host.net_resolve(dtok, &name);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Dns,
+                    token_id: dtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(addrs), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::NetConnect => {
+            let ntok = read_cap(regs, inputs[0], ResourceId::Net, image, pc, "NetConnect")?;
+            check_live(tracker, ResourceId::Net, ntok)?;
+            let h = read_bytes(regs, inputs[1], image, pc, "NetConnect host")?;
+            let p = read_i64(regs, inputs[2], image, pc, "NetConnect port")?;
+            let variants = get_sum_variants()?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_connect(ntok, &h, p, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Conn, ok, ctok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::NetListen => {
+            let ntok = read_cap(regs, inputs[0], ResourceId::Net, image, pc, "NetListen")?;
+            check_live(tracker, ResourceId::Net, ntok)?;
+            let h = read_bytes(regs, inputs[1], image, pc, "NetListen host")?;
+            let p = read_i64(regs, inputs[2], image, pc, "NetListen port")?;
+            let variants = get_sum_variants()?;
+            let ltok = tracker.alloc_id();
+            let (ok, bound_port, err) = host.net_listen(ntok, &h, p, ltok);
+            if ok {
+                tracker.mint_live(ResourceId::Listener, ltok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Listener, ok, ltok, Some(bound_port), err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::NetAccept => {
+            let ltok = read_cap(regs, inputs[0], ResourceId::Listener, image, pc, "NetAccept")?;
+            check_live(tracker, ResourceId::Listener, ltok)?;
+            let variants = get_sum_variants()?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_accept(ltok, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Listener,
+                    token_id: ltok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Conn, ok, ctok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::NetRestrict => {
+            let ntok = read_cap(regs, inputs[0], ResourceId::Net, image, pc, "NetRestrict")?;
+            check_live(tracker, ResourceId::Net, ntok)?;
+            let pol = read_bytes(regs, inputs[1], image, pc, "NetRestrict policy")?;
+            let variants = get_sum_variants()?;
+            let stok = tracker.alloc_id();
+            let (ok, err) = host.net_restrict(ntok, &pol, stok);
+            if ok {
+                tracker.mint_live(ResourceId::NetScoped, stok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::NetScoped, ok, stok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::NetScopedConnect => {
+            let stok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::NetScoped,
+                image,
+                pc,
+                "NetScopedConnect",
+            )?;
+            check_live(tracker, ResourceId::NetScoped, stok)?;
+            let h = read_bytes(regs, inputs[1], image, pc, "NetScopedConnect host")?;
+            let p = read_i64(regs, inputs[2], image, pc, "NetScopedConnect port")?;
+            let variants = get_sum_variants()?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_scoped_connect(stok, &h, p, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::NetScoped,
+                    token_id: stok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Conn, ok, ctok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::ConnRead => {
+            let ctok = read_cap(regs, inputs[0], ResourceId::Conn, image, pc, "ConnRead")?;
+            check_live(tracker, ResourceId::Conn, ctok)?;
+            let max_len = read_i64(regs, inputs[1], image, pc, "ConnRead max_len")?;
+            let (ok, data, err) = host.conn_read(ctok, max_len);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ConnWrite => {
+            let ctok = read_cap(regs, inputs[0], ResourceId::Conn, image, pc, "ConnWrite")?;
+            check_live(tracker, ResourceId::Conn, ctok)?;
+            let data = read_bytes(regs, inputs[1], image, pc, "ConnWrite data")?;
+            let (ok, n_or_err) = host.conn_write(ctok, &data);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(n_or_err), image, pc)?;
+        }
+        BedrockId::UdpSend => {
+            let ntok = read_cap(regs, inputs[0], ResourceId::Net, image, pc, "UdpSend")?;
+            check_live(tracker, ResourceId::Net, ntok)?;
+            let h = read_bytes(regs, inputs[1], image, pc, "UdpSend host")?;
+            let p = read_i64(regs, inputs[2], image, pc, "UdpSend port")?;
+            let d = read_bytes(regs, inputs[3], image, pc, "UdpSend data")?;
+            let (ok, n_or_err) = host.udp_send(ntok, &h, p, &d);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(n_or_err), image, pc)?;
+        }
+        BedrockId::UdpRecv => {
+            let ntok = read_cap(regs, inputs[0], ResourceId::Net, image, pc, "UdpRecv")?;
+            check_live(tracker, ResourceId::Net, ntok)?;
+            let bh = read_bytes(regs, inputs[1], image, pc, "UdpRecv bind_host")?;
+            let bp = read_i64(regs, inputs[2], image, pc, "UdpRecv bind_port")?;
+            let ml = read_i64(regs, inputs[3], image, pc, "UdpRecv max_len")?;
+            let tmo = read_i64(regs, inputs[4], image, pc, "UdpRecv timeout_ms")?;
+            let (ok, data, ph, pp, err) = host.udp_recv(ntok, &bh, bp, ml, tmo);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::Bytes(ph), image, pc)?;
+            write_reg(regs, outputs[4], Value::I64(pp), image, pc)?;
+            write_reg(regs, outputs[5], Value::I64(err), image, pc)?;
+        }
+        _ => unreachable!("non-ext BedrockId"),
+    }
+    Ok(())
+}
+
 fn vm_run_frame(
     image: &BytecodeImage,
     args: &[Value],
     host: &mut dyn HostEnv,
     resolver: &dyn SubgraphResolver,
+    tracker: &mut TokenTracker,
     fuel: &mut u64,
 ) -> Result<Vec<Value>, VmError> {
     let mut regs: Vec<Option<Value>> = vec![None; image.num_regs as usize];
@@ -2782,8 +3574,8 @@ fn vm_run_frame(
 
                 let callee_image = compile_to_bytecode(&callee);
                 let call_outs =
-                    vm_run_frame(&callee_image, &call_args, host, resolver, fuel).map_err(
-                        |err| match err {
+                    vm_run_frame(&callee_image, &call_args, host, resolver, tracker, fuel)
+                        .map_err(|err| match err {
                             VmError::OutOfFuel(None) => VmError::OutOfFuel(prov_at(image, pc)),
                             VmError::RuntimeError {
                                 message,
@@ -2955,6 +3747,27 @@ fn vm_run_frame(
                 }
                 pc += 1;
             }
+            Instr::BedrockExt {
+                op,
+                inputs,
+                outputs,
+                meta_a,
+                meta_b,
+            } => {
+                exec_vm_bedrock_ext(
+                    *op,
+                    inputs,
+                    outputs,
+                    *meta_a,
+                    *meta_b,
+                    &mut regs,
+                    image,
+                    pc,
+                    host,
+                    tracker,
+                )?;
+                pc += 1;
+            }
         }
     }
 }
@@ -2963,8 +3776,8 @@ fn mint_vm_host_arg(
     arg: HostArg,
     expected_ty: &Type,
     idx: usize,
-    next_token_id: &mut u64,
-    expected_tokens: &mut BTreeMap<(ResourceId, u64), usize>,
+    tracker: &mut TokenTracker,
+    host: &mut dyn HostEnv,
 ) -> Result<Value, VmError> {
     let actual_ty = host_arg_ty(&arg);
     if actual_ty != *expected_ty {
@@ -2978,9 +3791,9 @@ fn mint_vm_host_arg(
         HostArg::Str(s) => Ok(Value::Str(s)),
         HostArg::Bytes(b) => Ok(Value::Bytes(b)),
         HostArg::Cap(resource) => {
-            let token_id = *next_token_id;
-            *next_token_id += 1;
-            *expected_tokens.entry((resource, token_id)).or_insert(0) += 1;
+            let token_id = tracker.alloc_id();
+            tracker.mint_live(resource, token_id);
+            host.on_root_cap_minted(resource, token_id);
             Ok(Value::Cap { resource, token_id })
         }
         HostArg::Sum {
@@ -3003,13 +3816,7 @@ fn mint_vm_host_arg(
             }
             let mut minted = Vec::with_capacity(fields.len());
             for (field, field_ty) in fields.into_iter().zip(expected_fields.iter()) {
-                minted.push(mint_vm_host_arg(
-                    field,
-                    field_ty,
-                    idx,
-                    next_token_id,
-                    expected_tokens,
-                )?);
+                minted.push(mint_vm_host_arg(field, field_ty, idx, tracker, host)?);
             }
             Ok(Value::Sum {
                 variants,
@@ -3088,8 +3895,7 @@ pub fn vm_exec(
         )));
     }
 
-    let mut next_token_id: u64 = 1;
-    let mut expected_tokens: BTreeMap<(ResourceId, u64), usize> = BTreeMap::new();
+    let mut tracker = TokenTracker::new();
     let mut init_values = Vec::with_capacity(args.len());
 
     for (idx, (arg, expected_ty)) in args.into_iter().zip(image.arg_types.iter()).enumerate() {
@@ -3097,12 +3903,12 @@ pub fn vm_exec(
             arg,
             expected_ty,
             idx,
-            &mut next_token_id,
-            &mut expected_tokens,
+            &mut tracker,
+            host,
         )?);
     }
 
-    let results = vm_run_frame(image, &init_values, host, resolver, &mut fuel)?;
+    let results = vm_run_frame(image, &init_values, host, resolver, &mut tracker, &mut fuel)?;
 
     if results.len() != image.result_types.len() {
         return Err(VmError::RuntimeError {
@@ -3119,6 +3925,8 @@ pub fn vm_exec(
     for val in &results {
         collect_vm_tokens(val, &mut actual_tokens);
     }
+    let expected_tokens: BTreeMap<(ResourceId, u64), usize> =
+        tracker.live.iter().map(|&k| (k, 1usize)).collect();
     if actual_tokens != expected_tokens {
         return Err(VmError::TokenMismatch(format!(
             "expected capability tokens {expected_tokens:?}, got {actual_tokens:?}"

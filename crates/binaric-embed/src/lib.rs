@@ -18,6 +18,8 @@ pub const EFFECT_KV: u64 = 1 << 1;
 pub const EFFECT_SECRET: u64 = 1 << 2;
 pub const EFFECT_CLOCK: u64 = 1 << 3;
 pub const EFFECT_HTTP: u64 = 1 << 4;
+pub const EFFECT_FS: u64 = 1 << 5;
+pub const EFFECT_NET: u64 = 1 << 6;
 
 pub const MAX_INSTRS: usize = 256;
 pub const MAX_STRS: usize = 32;
@@ -43,6 +45,14 @@ pub enum ResourceId {
     Mono = 5,
     Stdin = 6,
     Stderr = 7,
+    Log = 8,
+    FsRoot = 9,
+    File = 10,
+    Dns = 11,
+    Net = 12,
+    NetScoped = 13,
+    Conn = 14,
+    Listener = 15,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +354,14 @@ impl<'a> Reader<'a> {
                 5 => Ok(ValType::Cap(ResourceId::Mono)),
                 6 => Ok(ValType::Cap(ResourceId::Stdin)),
                 7 => Ok(ValType::Cap(ResourceId::Stderr)),
+                8 => Ok(ValType::Cap(ResourceId::Log)),
+                9 => Ok(ValType::Cap(ResourceId::FsRoot)),
+                10 => Ok(ValType::Cap(ResourceId::File)),
+                11 => Ok(ValType::Cap(ResourceId::Dns)),
+                12 => Ok(ValType::Cap(ResourceId::Net)),
+                13 => Ok(ValType::Cap(ResourceId::NetScoped)),
+                14 => Ok(ValType::Cap(ResourceId::Conn)),
+                15 => Ok(ValType::Cap(ResourceId::Listener)),
                 r => Err(EmbedError::BadResourceId(r)),
             },
             4 => Ok(ValType::Bytes),
@@ -810,6 +828,15 @@ impl<'a> XipImage<'a> {
                     let mut tmp = [0u16; MAX_SUM_FIELDS];
                     let _ = r.read_reg_list_into(&mut tmp, num_regs, "UnpackSum.dsts")?;
                 }
+                31 => {
+                    validate_bedrock_ext(
+                        &mut r,
+                        bytes,
+                        &sum_def_offsets[..sum_count],
+                        num_regs,
+                        declared_effects,
+                    )?;
+                }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
         }
@@ -1202,6 +1229,107 @@ pub trait EmbedHost {
     }
     fn stream_read(&mut self, _max_len: i64, _out: &mut [u8]) -> (bool, usize, i64) {
         (true, 0, 0)
+    }
+    fn on_root_cap_minted(&mut self, _resource: ResourceId, _token_id: u64) {}
+    fn trace_emit(
+        &mut self,
+        _subgraph: &[u8; 32],
+        _region: u32,
+        _node: u32,
+        _level: i64,
+        _msg: &[u8],
+    ) {
+    }
+    fn cap_close(&mut self, _resource: ResourceId, _token_id: u64) -> (bool, i64) {
+        (true, 0)
+    }
+    fn fs_open(&mut self, _root_tok: u64, _path: &[u8], _flags: i64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_subdir(&mut self, _root_tok: u64, _path: &[u8], _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_read(&mut self, _file_tok: u64, _max_len: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn fs_write(&mut self, _file_tok: u64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_sync(&mut self, _file_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_stat(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64, i64, i64) {
+        (false, 0, 0, 38)
+    }
+    fn fs_list(&mut self, _root_tok: u64, _path: &[u8], _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn fs_remove(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_rename(&mut self, _root_tok: u64, _from: &[u8], _to: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn fs_mkdir(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_resolve(&mut self, _dns_tok: u64, _name: &[u8], _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn net_connect(
+        &mut self,
+        _net_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _new_tok: u64,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_listen(
+        &mut self,
+        _net_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _new_tok: u64,
+    ) -> (bool, i64, i64) {
+        (false, 0, 38)
+    }
+    fn net_accept(&mut self, _listener_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_restrict(&mut self, _net_tok: u64, _policy: &[u8], _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn net_scoped_connect(
+        &mut self,
+        _scoped_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _new_tok: u64,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
+    fn conn_read(&mut self, _conn_tok: u64, _max_len: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn conn_write(&mut self, _conn_tok: u64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn udp_send(&mut self, _net_tok: u64, _host: &[u8], _port: i64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn udp_recv(
+        &mut self,
+        _net_tok: u64,
+        _bind_host: &[u8],
+        _bind_port: i64,
+        _max_len: i64,
+        _timeout_ms: i64,
+        _data_out: &mut [u8],
+        _peer_out: &mut [u8],
+    ) -> (bool, usize, usize, i64, i64) {
+        (false, 0, 0, 0, 38)
     }
 }
 
@@ -1789,6 +1917,7 @@ struct FrameCfg {
     keep_const_str_index_on_return: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_frame<const REGS: usize, const STR_BUF: usize>(
     image: &XipImage<'_>,
     args: &[SlotVal],
@@ -1797,6 +1926,7 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
     resolver: &dyn EmbedResolver,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
 ) -> Result<ReturnedVals, EmbedError> {
     let reg_base = cfg.reg_base;
     if cfg.depth > MAX_CALL_DEPTH {
@@ -2022,6 +2152,7 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                     resolver,
                     scratch,
                     fuel,
+                    ledger,
                 )?;
                 if child_out.len != dstc {
                     return Err(EmbedError::ArgMismatch);
@@ -2545,9 +2676,1110 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 }
                 pc += 1;
             }
+            31 => {
+                exec_bedrock_ext(
+                    &mut r,
+                    image,
+                    scratch,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                    host,
+                    ledger,
+                )?;
+                pc += 1;
+            }
             other => return Err(EmbedError::BadOpcode(other)),
         }
     }
+}
+
+struct TokenLedger<'a> {
+    entries: &'a mut [(ResourceId, u64, bool)],
+    count: &'a mut usize,
+    next_token_id: &'a mut u64,
+}
+
+impl<'a> TokenLedger<'a> {
+    fn alloc_id(&mut self) -> u64 {
+        let id = *self.next_token_id;
+        *self.next_token_id += 1;
+        id
+    }
+
+    fn require_live(&self, resource: ResourceId, token_id: u64) -> Result<(), EmbedError> {
+        if token_id != 0
+            && self.entries[..*self.count]
+                .iter()
+                .any(|e| e.0 == resource && e.1 == token_id)
+        {
+            Ok(())
+        } else {
+            Err(EmbedError::TokenConservationViolation)
+        }
+    }
+
+    fn mint_live(&mut self, resource: ResourceId, token_id: u64) -> Result<(), EmbedError> {
+        for e in self.entries[..*self.count].iter_mut() {
+            if e.1 == 0 {
+                *e = (resource, token_id, false);
+                return Ok(());
+            }
+        }
+        if *self.count >= self.entries.len() {
+            return Err(EmbedError::CapacityExceeded("live capability tokens"));
+        }
+        self.entries[*self.count] = (resource, token_id, false);
+        *self.count += 1;
+        Ok(())
+    }
+
+    fn destroy_live(&mut self, resource: ResourceId, token_id: u64) -> Result<(), EmbedError> {
+        for e in self.entries[..*self.count].iter_mut() {
+            if e.0 == resource && e.1 == token_id {
+                e.1 = 0;
+                e.2 = false;
+                return Ok(());
+            }
+        }
+        Err(EmbedError::TokenConservationViolation)
+    }
+}
+
+enum ExtSumSpec {
+    None,
+    Close(ResourceId),
+    Open(ResourceId),
+    Listen,
+}
+
+struct BedrockExtSpec {
+    in_len: usize,
+    out_len: usize,
+    effect: u64,
+    sum: ExtSumSpec,
+}
+
+fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
+    let spec = match op_byte {
+        0 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 1,
+            effect: EFFECT_IO,
+            sum: ExtSumSpec::None,
+        },
+        1 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_IO,
+            sum: ExtSumSpec::Close(ResourceId::Stdout),
+        },
+        2 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_IO,
+            sum: ExtSumSpec::Close(ResourceId::Stdin),
+        },
+        3 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_IO,
+            sum: ExtSumSpec::Close(ResourceId::Stderr),
+        },
+        4 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 2,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::Open(ResourceId::File),
+        },
+        5 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 2,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::Open(ResourceId::FsRoot),
+        },
+        6 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::Close(ResourceId::FsRoot),
+        },
+        7 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        8 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        9 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 3,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        10 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::Close(ResourceId::File),
+        },
+        11 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 5,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        12 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        13 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        14 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 3,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        15 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        16 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        17 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 2,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Open(ResourceId::Conn),
+        },
+        18 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 2,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Listen,
+        },
+        19 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Open(ResourceId::Conn),
+        },
+        20 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 2,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Open(ResourceId::NetScoped),
+        },
+        21 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 2,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Open(ResourceId::Conn),
+        },
+        22 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Close(ResourceId::NetScoped),
+        },
+        23 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        24 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        25 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Close(ResourceId::Conn),
+        },
+        26 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Close(ResourceId::Listener),
+        },
+        27 => BedrockExtSpec {
+            in_len: 4,
+            out_len: 3,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        28 => BedrockExtSpec {
+            in_len: 5,
+            out_len: 6,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        other => return Err(EmbedError::BadOpcode(other)),
+    };
+    Ok(spec)
+}
+
+#[inline(never)]
+fn validate_bedrock_ext(
+    r: &mut Reader<'_>,
+    bytes: &[u8],
+    sum_def_offsets: &[u16],
+    num_regs: u16,
+    declared_effects: u64,
+) -> Result<(), EmbedError> {
+    let op_byte = r.read_u8()?;
+    let spec = bedrock_ext_spec(op_byte)?;
+    if (spec.effect & !declared_effects) != 0 {
+        return Err(EmbedError::EffectPolicyDenied {
+            declared: spec.effect,
+            allowed: declared_effects,
+        });
+    }
+    let mut tmp = [0u16; MAX_CALL_ARGS];
+    let argc = r.read_reg_list_into(&mut tmp, num_regs, "BedrockExt.in")?;
+    let outc = r.read_reg_list_into(&mut tmp, num_regs, "BedrockExt.out")?;
+    let meta_a = r.read_u32()?;
+    let _meta_b = r.read_u32()?;
+    if argc != spec.in_len || outc != spec.out_len {
+        return Err(EmbedError::ArgMismatch);
+    }
+    if !matches!(spec.sum, ExtSumSpec::None) {
+        let sidx = meta_a as usize;
+        let off = *sum_def_offsets.get(sidx).ok_or(EmbedError::SumIdxOutOfBounds)?;
+        let sdef = decode_sum_def_at(bytes, off, sidx)?;
+        let vs = sdef.variant_slice();
+        if vs.len() != 2 {
+            return Err(EmbedError::SignatureMismatch);
+        }
+        let shape_ok = match spec.sum {
+            ExtSumSpec::None => true,
+            ExtSumSpec::Close(res) => {
+                vs[0].fields_slice().is_empty()
+                    && vs[1].fields_slice() == [ValType::Cap(res), ValType::I64]
+            }
+            ExtSumSpec::Open(res) => {
+                vs[0].fields_slice() == [ValType::Cap(res)]
+                    && vs[1].fields_slice() == [ValType::I64]
+            }
+            ExtSumSpec::Listen => {
+                vs[0].fields_slice() == [ValType::Cap(ResourceId::Listener), ValType::I64]
+                    && vs[1].fields_slice() == [ValType::I64]
+            }
+        };
+        if !shape_ok {
+            return Err(EmbedError::SignatureMismatch);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_bytes_split<'x>(
+    slot: SlotVal,
+    image: &'x XipImage<'_>,
+    used_arena: &'x [u8],
+    pc: u32,
+) -> Result<&'x [u8], EmbedError> {
+    match slot {
+        SlotVal::ConstBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            Ok(&image.bytes[start..end])
+        }
+        SlotVal::ArenaBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            Ok(&used_arena[start..end])
+        }
+        _ => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
+fn finish_arena_bytes<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    off: usize,
+    ok: bool,
+    written: usize,
+) -> SlotVal {
+    if ok {
+        scratch.str_used = off + written;
+        if scratch.str_used > scratch.peak_str_used {
+            scratch.peak_str_used = scratch.str_used;
+        }
+        SlotVal::ArenaBytes {
+            off: off as u16,
+            len: written as u16,
+        }
+    } else {
+        SlotVal::ArenaBytes { off: 0, len: 0 }
+    }
+}
+
+struct MintSumInfo {
+    sum_idx: u16,
+    child_res: ResourceId,
+    ok: bool,
+    child_tok: u64,
+    extra_i64: Option<i64>,
+    err: i64,
+}
+
+fn make_ext_mint_sum<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    info: MintSumInfo,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    if info.ok {
+        let fields = [
+            SlotVal::Cap {
+                resource: info.child_res,
+                token_id: info.child_tok,
+            },
+            SlotVal::I64(info.extra_i64.unwrap_or(0)),
+        ];
+        let count = if info.extra_i64.is_some() { 2 } else { 1 };
+        let field_off = scratch.alloc_sum_fields(&fields[..count], pc)?;
+        Ok(SlotVal::Sum {
+            sum_idx: info.sum_idx,
+            tag: 0,
+            field_off,
+            field_len: count as u8,
+        })
+    } else {
+        let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(info.err)], pc)?;
+        Ok(SlotVal::Sum {
+            sum_idx: info.sum_idx,
+            tag: 1,
+            field_off,
+            field_len: 1,
+        })
+    }
+}
+
+#[inline(never)]
+fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
+    r: &mut Reader<'_>,
+    image: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fw: FrameWindow,
+    host: &mut dyn EmbedHost,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let op_byte = r.read_u8()?;
+    let spec = bedrock_ext_spec(op_byte)?;
+    let mut in_regs = [0u16; MAX_CALL_ARGS];
+    let mut out_regs = [0u16; MAX_CALL_ARGS];
+    let argc = r.read_reg_list_into(&mut in_regs, nregs, "BedrockExt.in")?;
+    let outc = r.read_reg_list_into(&mut out_regs, nregs, "BedrockExt.out")?;
+    let meta_a = r.read_u32()?;
+    let meta_b = r.read_u32()?;
+    if argc != spec.in_len || outc != spec.out_len {
+        return Err(EmbedError::ArgMismatch);
+    }
+
+    match op_byte {
+        0 => {
+            // TraceEmit
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Log, pc_u32)?;
+            ledger.require_live(ResourceId::Log, tok)?;
+            let level = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let msg = resolve_bytes_ref(msg_slot, image, scratch, pc_u32)?;
+            host.trace_emit(&image.core_hash, meta_a, meta_b, level, msg);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Log,
+                    token_id: tok,
+                },
+            )?;
+        }
+        1 | 2 | 3 | 6 | 10 | 22 | 25 | 26 => {
+            let ExtSumSpec::Close(target) = spec.sum else {
+                return Err(EmbedError::BadOpcode(op_byte));
+            };
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], target, pc_u32)?;
+            ledger.require_live(target, tok)?;
+            let sum_idx = meta_a as u16;
+            let (ok, err) = host.cap_close(target, tok);
+            let sum_slot = if ok {
+                ledger.destroy_live(target, tok)?;
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 0,
+                    field_off: 0,
+                    field_len: 0,
+                }
+            } else {
+                let field_off = scratch.alloc_sum_fields(
+                    &[
+                        SlotVal::Cap {
+                            resource: target,
+                            token_id: tok,
+                        },
+                        SlotVal::I64(err),
+                    ],
+                    pc_u32,
+                )?;
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 1,
+                    field_off,
+                    field_len: 2,
+                }
+            };
+            write_slot(scratch, reg_base, nregs, out_regs[0], sum_slot)?;
+        }
+        4 => {
+            // FsOpen
+            let rtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
+            let flags = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let ftok = ledger.alloc_id();
+            let (ok, err) = host.fs_open(rtok, path, flags, ftok);
+            if ok {
+                ledger.mint_live(ResourceId::File, ftok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::File,
+                    ok,
+                    child_tok: ftok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        5 => {
+            // FsSubdir
+            let rtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
+            let ntok = ledger.alloc_id();
+            let (ok, err) = host.fs_subdir(rtok, path, ntok);
+            if ok {
+                ledger.mint_live(ResourceId::FsRoot, ntok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::FsRoot,
+                    ok,
+                    child_tok: ntok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        7 => {
+            // FsRead
+            let ftok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::File, pc_u32)?;
+            ledger.require_live(ResourceId::File, ftok)?;
+            let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let max_avail = STR_BUF.saturating_sub(off);
+            let req_cap = if max_l <= 0 {
+                0
+            } else {
+                usize::try_from(max_l).unwrap_or(max_avail).min(max_avail)
+            };
+            let (ok, written, err) =
+                host.fs_read(ftok, max_l, &mut scratch.str_arena[off..off + req_cap]);
+            if written > req_cap {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        8 => {
+            // FsWrite
+            let ftok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::File, pc_u32)?;
+            ledger.require_live(ResourceId::File, ftok)?;
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let (ok, n_or_err) = host.fs_write(ftok, data);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(n_or_err))?;
+        }
+        9 => {
+            // FsSync
+            let ftok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::File, pc_u32)?;
+            ledger.require_live(ResourceId::File, ftok)?;
+            let (ok, err) = host.fs_sync(ftok);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::File,
+                    token_id: ftok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        11 => {
+            // FsStat
+            let rtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
+            let (ok, sz, kind, err) = host.fs_stat(rtok, path);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(sz))?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(kind))?;
+            write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(err))?;
+        }
+        12 => {
+            // FsList
+            let rtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let (ok, written, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let path = resolve_bytes_split(path_slot, image, used, pc_u32)?;
+                host.fs_list(rtok, path, free)
+            };
+            if written > STR_BUF.saturating_sub(off) {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        13 => {
+            // FsRemove
+            let rtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
+            let (ok, err) = host.fs_remove(rtok, path);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        14 => {
+            // FsRename
+            let rtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let from_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let to_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let from = resolve_bytes_ref(from_slot, image, scratch, pc_u32)?;
+            let to = resolve_bytes_ref(to_slot, image, scratch, pc_u32)?;
+            let (ok, err) = host.fs_rename(rtok, from, to);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        15 => {
+            // FsMkdir
+            let rtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
+            let (ok, err) = host.fs_mkdir(rtok, path);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        16 => {
+            // NetResolve
+            let dtok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Dns, pc_u32)?;
+            ledger.require_live(ResourceId::Dns, dtok)?;
+            let name_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let (ok, written, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let name = resolve_bytes_split(name_slot, image, used, pc_u32)?;
+                host.net_resolve(dtok, name, free)
+            };
+            if written > STR_BUF.saturating_sub(off) {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let addrs_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Dns,
+                    token_id: dtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], addrs_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        17 => {
+            // NetConnect
+            let ntok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            ledger.require_live(ResourceId::Net, ntok)?;
+            let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
+            let p = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let ctok = ledger.alloc_id();
+            let (ok, err) = host.net_connect(ntok, h, p, ctok);
+            if ok {
+                ledger.mint_live(ResourceId::Conn, ctok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Conn,
+                    ok,
+                    child_tok: ctok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        18 => {
+            // NetListen
+            let ntok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            ledger.require_live(ResourceId::Net, ntok)?;
+            let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
+            let p = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let ltok = ledger.alloc_id();
+            let (ok, bound_port, err) = host.net_listen(ntok, h, p, ltok);
+            if ok {
+                ledger.mint_live(ResourceId::Listener, ltok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Listener,
+                    ok,
+                    child_tok: ltok,
+                    extra_i64: Some(bound_port),
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        19 => {
+            // NetAccept
+            let ltok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Listener,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Listener, ltok)?;
+            let ctok = ledger.alloc_id();
+            let (ok, err) = host.net_accept(ltok, ctok);
+            if ok {
+                ledger.mint_live(ResourceId::Conn, ctok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Conn,
+                    ok,
+                    child_tok: ctok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Listener,
+                    token_id: ltok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        20 => {
+            // NetRestrict
+            let ntok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            ledger.require_live(ResourceId::Net, ntok)?;
+            let pol_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let pol = resolve_bytes_ref(pol_slot, image, scratch, pc_u32)?;
+            let stok = ledger.alloc_id();
+            let (ok, err) = host.net_restrict(ntok, pol, stok);
+            if ok {
+                ledger.mint_live(ResourceId::NetScoped, stok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::NetScoped,
+                    ok,
+                    child_tok: stok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        21 => {
+            // NetScopedConnect
+            let stok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::NetScoped,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::NetScoped, stok)?;
+            let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
+            let p = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let ctok = ledger.alloc_id();
+            let (ok, err) = host.net_scoped_connect(stok, h, p, ctok);
+            if ok {
+                ledger.mint_live(ResourceId::Conn, ctok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Conn,
+                    ok,
+                    child_tok: ctok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::NetScoped,
+                    token_id: stok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        23 => {
+            // ConnRead
+            let ctok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Conn, pc_u32)?;
+            ledger.require_live(ResourceId::Conn, ctok)?;
+            let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let max_avail = STR_BUF.saturating_sub(off);
+            let req_cap = if max_l <= 0 {
+                0
+            } else {
+                usize::try_from(max_l).unwrap_or(max_avail).min(max_avail)
+            };
+            let (ok, written, err) =
+                host.conn_read(ctok, max_l, &mut scratch.str_arena[off..off + req_cap]);
+            if written > req_cap {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        24 => {
+            // ConnWrite
+            let ctok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Conn, pc_u32)?;
+            ledger.require_live(ResourceId::Conn, ctok)?;
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let (ok, n_or_err) = host.conn_write(ctok, data);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(n_or_err))?;
+        }
+        27 => {
+            // UdpSend
+            let ntok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            ledger.require_live(ResourceId::Net, ntok)?;
+            let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
+            let p = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let d = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let (ok, n_or_err) = host.udp_send(ntok, h, p, d);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(n_or_err))?;
+        }
+        28 => {
+            // UdpRecv
+            let ntok =
+                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            ledger.require_live(ResourceId::Net, ntok)?;
+            let bh_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let bp = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let ml = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let tmo = read_i64_slot(scratch, reg_base, nregs, in_regs[4], pc_u32)?;
+            let off = scratch.str_used;
+            let max_avail = STR_BUF.saturating_sub(off);
+            let req_cap = if ml <= 0 {
+                0
+            } else {
+                usize::try_from(ml).unwrap_or(max_avail).min(max_avail)
+            };
+            let mut peer_buf = [0u8; 64];
+            let (ok, data_written, peer_written, peer_port, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let bh = resolve_bytes_split(bh_slot, image, used, pc_u32)?;
+                host.udp_recv(ntok, bh, bp, ml, tmo, &mut free[..req_cap], &mut peer_buf)
+            };
+            if data_written > req_cap || peer_written > peer_buf.len() {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, ok, data_written);
+            let peer_slot = if ok {
+                let (poff, plen) = scratch.alloc_str_bytes(&peer_buf[..peer_written], pc_u32)?;
+                SlotVal::ArenaBytes {
+                    off: poff,
+                    len: plen,
+                }
+            } else {
+                SlotVal::ArenaBytes { off: 0, len: 0 }
+            };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], peer_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(peer_port))?;
+            write_slot(scratch, reg_base, nregs, out_regs[5], SlotVal::I64(err))?;
+        }
+        other => return Err(EmbedError::BadOpcode(other)),
+    }
+    Ok(())
 }
 
 fn mint_embed_arg<const REGS: usize, const STR_BUF: usize>(
@@ -2555,9 +3787,8 @@ fn mint_embed_arg<const REGS: usize, const STR_BUF: usize>(
     expected_ty: ValType,
     image: &XipImage<'_>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
-    next_token_id: &mut u64,
-    expected_tokens: &mut [(ResourceId, u64, bool)],
-    expected_count: &mut usize,
+    host: &mut dyn EmbedHost,
+    ledger: &mut TokenLedger<'_>,
 ) -> Result<SlotVal, EmbedError> {
     if let HostArg::Sum { sum_idx, .. } = *arg {
         if (sum_idx as usize) >= (image.sum_len as usize) {
@@ -2579,13 +3810,9 @@ fn mint_embed_arg<const REGS: usize, const STR_BUF: usize>(
             Ok(SlotVal::ArenaBytes { off, len })
         }
         HostArg::Cap(resource) => {
-            if *expected_count >= expected_tokens.len() {
-                return Err(EmbedError::CapacityExceeded("linear capability tokens"));
-            }
-            let token_id = *next_token_id;
-            *next_token_id += 1;
-            expected_tokens[*expected_count] = (resource, token_id, false);
-            *expected_count += 1;
+            let token_id = ledger.alloc_id();
+            ledger.mint_live(resource, token_id)?;
+            host.on_root_cap_minted(resource, token_id);
             Ok(SlotVal::Cap { resource, token_id })
         }
         HostArg::Sum {
@@ -2608,9 +3835,8 @@ fn mint_embed_arg<const REGS: usize, const STR_BUF: usize>(
                     variant.fields[i],
                     image,
                     scratch,
-                    next_token_id,
-                    expected_tokens,
-                    expected_count,
+                    host,
+                    ledger,
                 )?;
             }
             let field_off = scratch.alloc_sum_fields(&field_vals[..fields.len()], 0)?;
@@ -2641,7 +3867,7 @@ fn verify_return_slot<const REGS: usize, const STR_BUF: usize>(
             *returned_cap_count += 1;
             let mut matched = false;
             for entry in expected_tokens.iter_mut().take(expected_count) {
-                if !entry.2 && entry.0 == resource && entry.1 == token_id {
+                if !entry.2 && entry.1 != 0 && entry.0 == resource && entry.1 == token_id {
                     entry.2 = true;
                     matched = true;
                     break;
@@ -2766,32 +3992,39 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
         [(ResourceId::Stdout, 0, false); MAX_ARGS * 2];
     let mut expected_count: usize = 0;
 
-    let mut init_slots = [SlotVal::Empty; MAX_ARGS];
-    for (idx, arg) in args.iter().enumerate() {
-        init_slots[idx] = mint_embed_arg(
-            arg,
-            image.arg_types[idx],
-            image,
-            scratch,
-            &mut next_token_id,
-            &mut expected_tokens,
-            &mut expected_count,
-        )?;
-    }
+    let raw = {
+        let mut ledger = TokenLedger {
+            entries: &mut expected_tokens,
+            count: &mut expected_count,
+            next_token_id: &mut next_token_id,
+        };
+        let mut init_slots = [SlotVal::Empty; MAX_ARGS];
+        for (idx, arg) in args.iter().enumerate() {
+            init_slots[idx] = mint_embed_arg(
+                arg,
+                image.arg_types[idx],
+                image,
+                scratch,
+                host,
+                &mut ledger,
+            )?;
+        }
 
-    let raw = run_frame(
-        image,
-        &init_slots[..args.len()],
-        FrameCfg {
-            reg_base: 0,
-            depth: 0,
-            keep_const_str_index_on_return: true,
-        },
-        host,
-        resolver,
-        scratch,
-        &mut fuel,
-    )?;
+        run_frame(
+            image,
+            &init_slots[..args.len()],
+            FrameCfg {
+                reg_base: 0,
+                depth: 0,
+                keep_const_str_index_on_return: true,
+            },
+            host,
+            resolver,
+            scratch,
+            &mut fuel,
+            &mut ledger,
+        )?
+    };
 
     if raw.len != image.result_len as usize {
         return Err(EmbedError::ArgMismatch);
@@ -2810,7 +4043,11 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
             &mut returned_cap_count,
         )?;
     }
-    if returned_cap_count != expected_count {
+    let expected_live = expected_tokens[..expected_count]
+        .iter()
+        .filter(|e| e.1 != 0)
+        .count();
+    if returned_cap_count != expected_live {
         return Err(EmbedError::TokenConservationViolation);
     }
 

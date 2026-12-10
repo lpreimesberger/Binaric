@@ -279,6 +279,14 @@ fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
         binaric_embed::ResourceId::Mono => ResourceId::Mono,
         binaric_embed::ResourceId::Stdin => ResourceId::Stdin,
         binaric_embed::ResourceId::Stderr => ResourceId::Stderr,
+        binaric_embed::ResourceId::Log => ResourceId::Log,
+        binaric_embed::ResourceId::FsRoot => ResourceId::FsRoot,
+        binaric_embed::ResourceId::File => ResourceId::File,
+        binaric_embed::ResourceId::Dns => ResourceId::Dns,
+        binaric_embed::ResourceId::Net => ResourceId::Net,
+        binaric_embed::ResourceId::NetScoped => ResourceId::NetScoped,
+        binaric_embed::ResourceId::Conn => ResourceId::Conn,
+        binaric_embed::ResourceId::Listener => ResourceId::Listener,
     }
 }
 

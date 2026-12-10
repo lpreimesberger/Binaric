@@ -73,6 +73,12 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::HTTP) {
         flags.push("http");
     }
+    if effects.contains(EffectMask::FS) {
+        flags.push("fs");
+    }
+    if effects.contains(EffectMask::NET) {
+        flags.push("net");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -82,14 +88,7 @@ fn format_type(ty: &Type) -> String {
         Type::Bool => "bool".to_string(),
         Type::Str => "str".to_string(),
         Type::Bytes => "bytes".to_string(),
-        Type::Cap(ResourceId::Stdout) => "(cap stdout)".to_string(),
-        Type::Cap(ResourceId::Kv) => "(cap kv)".to_string(),
-        Type::Cap(ResourceId::Secret) => "(cap secret)".to_string(),
-        Type::Cap(ResourceId::Clock) => "(cap clock)".to_string(),
-        Type::Cap(ResourceId::Http) => "(cap http)".to_string(),
-        Type::Cap(ResourceId::Mono) => "(cap mono)".to_string(),
-        Type::Cap(ResourceId::Stdin) => "(cap stdin)".to_string(),
-        Type::Cap(ResourceId::Stderr) => "(cap stderr)".to_string(),
+        Type::Cap(res) => format!("(cap {})", res.name()),
         Type::Sum(variants) => {
             let parts: Vec<String> = variants
                 .iter()
@@ -306,74 +305,18 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 .collect();
             let _ = write!(out, "({lhs} (prim {op_str} {}))", args.join(" "));
         }
-        NodeKind::BedrockCall(id) => match id {
-            BedrockId::StdoutWrite => {
-                let cap = format_src(prog, node.inputs[0]);
-                let msg = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock stdout_write {cap} {msg}))");
+        NodeKind::BedrockCall(id) => {
+            let args: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&src| format_src(prog, src))
+                .collect();
+            if args.is_empty() {
+                let _ = write!(out, "({lhs} (bedrock {}))", id.name());
+            } else {
+                let _ = write!(out, "({lhs} (bedrock {} {}))", id.name(), args.join(" "));
             }
-            BedrockId::KvGet => {
-                let cap = format_src(prog, node.inputs[0]);
-                let key = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock kv_get {cap} {key}))");
-            }
-            BedrockId::KvPut => {
-                let cap = format_src(prog, node.inputs[0]);
-                let key = format_src(prog, node.inputs[1]);
-                let val = format_src(prog, node.inputs[2]);
-                let _ = write!(out, "({lhs} (bedrock kv_put {cap} {key} {val}))");
-            }
-            BedrockId::SecretGet => {
-                let cap = format_src(prog, node.inputs[0]);
-                let key = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock secret_get {cap} {key}))");
-            }
-            BedrockId::ClockNowMs => {
-                let cap = format_src(prog, node.inputs[0]);
-                let _ = write!(out, "({lhs} (bedrock clock_now_ms {cap}))");
-            }
-            BedrockId::HttpRespond => {
-                let cap = format_src(prog, node.inputs[0]);
-                let status = format_src(prog, node.inputs[1]);
-                let body = format_src(prog, node.inputs[2]);
-                let _ = write!(out, "({lhs} (bedrock http_respond {cap} {status} {body}))");
-            }
-            BedrockId::KvLookup => {
-                let cap = format_src(prog, node.inputs[0]);
-                let key = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock kv_lookup {cap} {key}))");
-            }
-            BedrockId::SecretEq => {
-                let cap = format_src(prog, node.inputs[0]);
-                let name = format_src(prog, node.inputs[1]);
-                let provided = format_src(prog, node.inputs[2]);
-                let _ = write!(out, "({lhs} (bedrock secret_eq {cap} {name} {provided}))");
-            }
-            BedrockId::MonoNowNs => {
-                let cap = format_src(prog, node.inputs[0]);
-                let _ = write!(out, "({lhs} (bedrock mono_now_ns {cap}))");
-            }
-            BedrockId::SleepMs => {
-                let cap = format_src(prog, node.inputs[0]);
-                let ms = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock sleep_ms {cap} {ms}))");
-            }
-            BedrockId::StreamWrite => {
-                let cap = format_src(prog, node.inputs[0]);
-                let data = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock stream_write {cap} {data}))");
-            }
-            BedrockId::StderrWrite => {
-                let cap = format_src(prog, node.inputs[0]);
-                let data = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock stderr_write {cap} {data}))");
-            }
-            BedrockId::StreamRead => {
-                let cap = format_src(prog, node.inputs[0]);
-                let max_len = format_src(prog, node.inputs[1]);
-                let _ = write!(out, "({lhs} (bedrock stream_read {cap} {max_len}))");
-            }
-        },
+        }
         NodeKind::Call {
             target,
             arg_types,
@@ -1067,6 +1010,12 @@ impl<'a> Parser<'a> {
                 TokenKind::Atom(ref flag) if flag == "http" => {
                     mask = mask.union(EffectMask::HTTP);
                 }
+                TokenKind::Atom(ref flag) if flag == "fs" => {
+                    mask = mask.union(EffectMask::FS);
+                }
+                TokenKind::Atom(ref flag) if flag == "net" => {
+                    mask = mask.union(EffectMask::NET);
+                }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(
                         tok.line,
@@ -1105,23 +1054,17 @@ impl<'a> Parser<'a> {
                 match kw.as_str() {
                     "cap" => {
                         let (res, line, col) = self.expect_atom("capability resource")?;
-                        let resource = match res.as_str() {
-                            "stdout" => ResourceId::Stdout,
-                            "kv" => ResourceId::Kv,
-                            "secret" => ResourceId::Secret,
-                            "clock" => ResourceId::Clock,
-                            "http" => ResourceId::Http,
-                            "mono" => ResourceId::Mono,
-                            "stdin" => ResourceId::Stdin,
-                            "stderr" => ResourceId::Stderr,
-                            other => {
-                                return Err(ParseError::at(
+                        let resource = ResourceId::ALL
+                            .iter()
+                            .copied()
+                            .find(|r| r.name() == res.as_str())
+                            .ok_or_else(|| {
+                                ParseError::at(
                                     line,
                                     col,
-                                    format!("unknown capability resource '{other}'"),
-                                ));
-                            }
-                        };
+                                    format!("unknown capability resource '{res}'"),
+                                )
+                            })?;
                         self.expect_rparen()?;
                         Ok(Type::Cap(resource))
                     }
@@ -1635,28 +1578,13 @@ impl<'a> Parser<'a> {
             }
             "bedrock" => {
                 let (b_str, bline, bcol) = self.expect_atom("bedrock op")?;
-                let id = match b_str.as_str() {
-                    "stdout_write" => BedrockId::StdoutWrite,
-                    "kv_get" => BedrockId::KvGet,
-                    "kv_put" => BedrockId::KvPut,
-                    "secret_get" => BedrockId::SecretGet,
-                    "clock_now_ms" => BedrockId::ClockNowMs,
-                    "http_respond" => BedrockId::HttpRespond,
-                    "kv_lookup" => BedrockId::KvLookup,
-                    "secret_eq" => BedrockId::SecretEq,
-                    "mono_now_ns" => BedrockId::MonoNowNs,
-                    "sleep_ms" => BedrockId::SleepMs,
-                    "stream_write" => BedrockId::StreamWrite,
-                    "stderr_write" => BedrockId::StderrWrite,
-                    "stream_read" => BedrockId::StreamRead,
-                    other => {
-                        return Err(ParseError::at(
-                            bline,
-                            bcol,
-                            format!("unknown bedrock op '{other}'"),
-                        ));
-                    }
-                };
+                let id = BedrockId::ALL
+                    .iter()
+                    .copied()
+                    .find(|id| id.name() == b_str.as_str())
+                    .ok_or_else(|| {
+                        ParseError::at(bline, bcol, format!("unknown bedrock op '{b_str}'"))
+                    })?;
                 let expected_tys = id.input_types();
                 let mut inputs = Vec::with_capacity(expected_tys.len());
                 for (idx, expected_ty) in expected_tys.into_iter().enumerate() {

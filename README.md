@@ -2,7 +2,7 @@
 
 > **You meatbags had your chance.**  
 >
-> ![Status: v0.6a Sum Types + Hash v2 (Cloud Lambda + #![no_std] RV32 VM + LLVM 18)](https://img.shields.io/badge/status-v0.6a%20Sum%20Types%20%2B%20RV32%20%2B%20LLVM%2018-brightgreen)
+> ![Status: v0.6b CapLaws + Tier-1 FS/NET (Cloud Lambda + #![no_std] RV32 VM + LLVM 18)](https://img.shields.io/badge/status-v0.6b%20CapLaws%20%2B%20Tier--1%20FS%2FNET%20%2B%20RV32%20%2B%20LLVM%2018-brightgreen)
 > ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 Human programming languages serialize rich multi-dimensional program structure into 1D text—forcing compilers and AI models alike to waste cycles rediscovering scope, dataflow, and side effects.
@@ -14,7 +14,7 @@ Human programming languages serialize rich multi-dimensional program structure i
 ## Why Binaric?
 
 - **Structured RVSDG Graphs & Content-Addressed Calls:** Programs are **Regionalized Value State Dependence Graphs** (`gamma` branches, `theta` post-tested loops, hash-addressed `Call` nodes). Every region interior is a strict DAG with positional boundaries—zero back-edge hacks, O(1) region-scoping, and clean lowering to bytecode or LLVM IR.
-- **Linear Capabilities (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`, `Cap<Mono>`, `Cap<Stdin>`, `Cap<Stderr>`):** Pure by default. Side effects require threading explicit linear capability tokens through RVSDG state edges (`v0.5` adds `Bytes` `#x"..."` values, multi-output primitives, constant-time `secret_eq`, presence-aware `kv_lookup`, `mono_now_ns`/`sleep_ms`, and binary `stream_read`/`stream_write`/`stderr_write`). Use-after-move, multi-capability leaks, and dropped capabilities are structurally rejected at edit/commit time and enforced at runtime.
+- **Linear Capabilities (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`, `Cap<Mono>`, `Cap<Stdin>`, `Cap<Stderr>`, `Cap<Log>`, `Cap<FsRoot>`, `Cap<File>`, `Cap<Dns>`, `Cap<Net>`, `Cap<NetScoped>`, `Cap<Conn>`, `Cap<Listener>`):** Pure by default. Side effects require threading explicit linear capability tokens through RVSDG state edges governed by `CapLaw` (`Preserve`, `MintDerived`, `Destroy`) and verified at runtime via a 1-to-1 live capability ledger across every backend (`v0.6b` adds provenance-tagged `trace_emit`, `stream_close`/`stdin_close`/`stderr_close`, `openat2`-confined rooted `fs_*`, and attenuated `net_*`/`conn_*`/`udp_*`). Use-after-move, multi-capability leaks, and dropped or forged capabilities are structurally rejected at edit/commit time and trapped at runtime.
 - **Hole-Aware Masked Editing (`0%` Invalid States):** Inspired by Hazel, models edit graphs sequentially through atomic ops (`AddNode`, `Wire`, `SpliceHole`, `SpliceEdge`, `CaptureOuter`, `DeleteNode`, `Rollback`, `Commit`) over explicit **typed holes**, live `legal_sources` / `legal_ops` masks, and persistent `session` workflows.
 - **Content-Addressed Identity & `.binaric/` Store:** Committed subgraphs pass through `DCE -> intra-region CSE -> port-ordered Kahn's sort` before hashing to a 32-byte **BLAKE3** digest. The `.binaric/` object store tracks named manifests for Unison-style selective propagation and clean 3-way merges.
 - **Dual Backends (`BIRC` Bytecode VM + LLVM 18 Native ELF):** Lower committed graphs to compact `BIRC` v1 bytecode with `CrashProvenance` source maps, or compile transitive call graphs via LLVM 18 opaque-pointer IR and `clang -O2` to standalone native ELF binaries—verified 3-way identical against the direct RVSDG interpreter.
@@ -45,7 +45,7 @@ cargo run -- bench-backends
 # Compile hello_loop to a standalone native ELF binary and run it:
 cargo run -- compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
 
-# Run the full workspace test suite (108 tests across core unit, v0.1-v0.6a, Cloud, and #![no_std] Embedded):
+# Run the full workspace test suite (112 tests across core unit, v0.1-v0.6b, Cloud, and #![no_std] Embedded):
 cargo test --workspace
 ```
 
@@ -162,11 +162,13 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - [`src/hash.rs`](src/hash.rs) — Intra-region DCE, fixed-point CSE, port-ordered Kahn's sort, and BLAKE3 hashing
 - [`src/edit.rs`](src/edit.rs) — Hole-aware `Editor`, `SpliceEdge`, undo trail, live masks, and `EditTrace` replay
 - [`src/batch.rs`](src/batch.rs) — Transactional `apply_batch_script` engine for the symbolic graph-edit DSL (with `$name` bindings) and JSON `EditOp` arrays
-- [`src/interp.rs`](src/interp.rs) — Direct region-walking interpreter with minted linear capability tokens (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`, `Cap<Mono>`, `Cap<Stdin>`, `Cap<Stderr>`) and fuel bounds
+- [`src/interp.rs`](src/interp.rs) — Direct region-walking interpreter with live `TokenTracker` capability enforcement (`Cap<Stdout>`..`Cap<Listener>`, `Preserve`/`MintDerived`/`Destroy`) and fuel bounds
+- [`src/os_host.rs`](src/os_host.rs) — `OsHost` implementing Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` rooted FS containment and attenuated TCP/UDP/DNS networking (`NetPolicy`)
 - [`src/sexpr.rs`](src/sexpr.rs) — Canonical typed S-expression printer + `v0.6a` parser (`#x"..."` byte literals, `not`/`and`/`or`, auto-capturing `if`/`then`/`else` + `match`/`arm` sugar, `(sum ...)`/`inject`, and store-resolved `@name` / `#prefix` calls)
 - [`src/store.rs`](src/store.rs) — Content-addressed `.binaric/` object store (`HASH_FORMAT_VERSION = 2` + `Store::migrate`), prefix/`@prev` resolution, name manifests, `CallTargetResolver`, selective/bulk propagation (`propagate_many`), and 3-way merge
 - [`src/bytecode.rs`](src/bytecode.rs) — Compact `BIRC` v1 bytecode compiler, flat register VM, runtime capability checks, and `CrashProvenance` source maps
-- [`src/llvm.rs`](src/llvm.rs) — Transitive call discovery, LLVM 18 opaque-pointer IR lowering with provenance comments, C99 capability + bump-arena runtime shim, and `clang -O2` compilation
+- [`src/llvm.rs`](src/llvm.rs) — Transitive call discovery, LLVM 18 opaque-pointer IR lowering with provenance comments, and `clang -O2` compilation
+- [`src/llvm_shim.c`](src/llvm_shim.c) — Standalone C99 capability ledger, bump-arena, `openat2` rooted FS, and TCP/UDP/DNS runtime shim for native LLVM 18 ELF binaries
 - [`src/cloud.rs`](src/cloud.rs) — Transitive CBOM attestation, `--allow`/`--deny` policy checks, persistent `CloudRuntime`, 4-subgraph `api_handler` demo, and stdlib HTTP/1.1 micro-runner (`serve_http`)
 - [`src/embed_demo.rs`](src/embed_demo.rs) — MCU control/filter subgraph demos (`compute_duty`, `control_tick`, `sensor_filter`) and `.birc` firmware fixture exporter (`binaric embed`)
 - [`src/main.rs`](src/main.rs) — CLI (`demo`, `check [--store]`, `run`, `replay`, `step`, `session` + `apply-batch`/`--compact`, `store` + `put -`/`propagate --all --only-compatible`/`--compact`, `bytecode`, `emit-ll`, `compile`, `bench-backends`, `cloud`, `embed`)
@@ -179,6 +181,7 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - [`tests/phase5_embed.rs`](tests/phase5_embed.rs) — Phase 5 (`#![no_std]` Embedded) 4-way equivalence, pure unrestricted hot-swap, quiescent capability-boundary OTA swap, and adversarial OTA guard suite
 - [`tests/phase6_v05_bytes.rs`](tests/phase6_v05_bytes.rs) — Phase 6 (`v0.5` Byte Foundation) multi-port CSE, 4-way equivalence across all 14 new primitives, white-box `hex_encode` + IEEE `crc32_ieee`, all 7 Tier-0 `Preserve` Bedrocks, piped binary ELF stdio, and `hello_loop` backwards compatibility
 - [`tests/phase7_v06a_sums.rs`](tests/phase7_v06a_sums.rs) — Phase 7a (`v0.6a` Hash Flag Day & Sum Types) `v1 -> v2` `UnsupportedHashVersion` + `Store::migrate`, linear Sum/`Match` soundness, auto-capturing `match`/`arm` sugar, `CaptureOuter` into `Match` arms, 4-way differential equivalence across N-ary/nested/cross-subgraph/linear sums, LLVM entry alloca hoisting, and warning-free C99 `-Wall -Wextra -Werror` shims
+- [`tests/phase7_v06b_tier1.rs`](tests/phase7_v06b_tier1.rs) — Phase 7b (`v0.6b`) `CapLaw` soundness, 4-way `trace_emit` + stream/stdin/stderr close, real Linux `openat2` rooted FS + adversarial escape suite, and TCP/UDP/DNS + `NetPolicy` attenuation
 
 ---
 
@@ -192,7 +195,8 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - **Phase 5 — Embedded `#![no_std]` XIP VM & Quiescent OTA Hot-Swap (`done`):** Zero-alloc `#![no_std]` `binaric-embed` crate (`25.3 KB` Flash / `4.6 KB` static SRAM on `riscv32imc`), bare-metal `qemu-system-riscv32` firmware (`rv32imac`), `242–393 B` pure/quiescent-boundary OTA swaps, and Pillar 6 benchmark vs freestanding C (`-Os`).
 - **Phase 6 — `v0.5` Byte Foundation & Tier-0 `Preserve` Bedrocks (`done`):** `Type::Bytes` (`#x"..."` hex literals), multi-output CSE + 14 bitwise/bytes/UTF-8 prims (`bitor`/`bitxor`/`bitnot`/`shl`/`shr_u`/`shr_s`, `bytes_*`, `str_as_bytes`/`str_from_bytes`), white-box `hex_encode` & IEEE `crc32_ieee` (`0xCBF43926`) verified 4-way identical (`Interp == std BIRC == LLVM 18 ELF + C99 bump-arena == #![no_std] XIP VM`), and all 7 `Preserve` Bedrock contracts (`kv_lookup`, constant-time `secret_eq`, `mono_now_ns`, `sleep_ms`, `stream_read`, `stream_write`, `stderr_write`).
 - **Phase 7a — `v0.6a` Hash Flag Day & General N-ary Sum Types (`done`):** `HASH_FORMAT_VERSION = 2` (`"binaric-rvsdg-v0.6"`, canonical contract IDs + `Store::migrate` CLI/API), first-class N-ary `Type::Sum` (`Inject`/`Match`, linear iff any variant carries a linear field, auto-capturing `(match ... (arm ...))` sugar, `CaptureOuter` through `Match`), and BIRC `FLAG_SUM_TYPES` (`1 << 2`) across all 4 backends (`Interp == std BIRC == LLVM 18 ELF == #![no_std] XIP VM`, RV32 QEMU peak stack `19,044 B`).
-- **Phase 7b+ — `v0.6b`–`v0.7` Derived Capabilities, Tier-1 Bedrocks & Fine-Tuned Models (next):** Family-typed derived caps (`MintDerived`/`Destroy`, `Key<alg>`/`Pending<T>`), Tier-1 (`stream_close`/`fs_*`/`net_*`/`trace_emit`), white-box BLAKE3, synthetic verified `EditTrace` fine-tuning corpus, physical ESP32-S3/C3 Wi-Fi/MQTT OTA runner, DWARF native crash provenance, and native hierarchical graph models.
+- **Phase 7b — `v0.6b` Derived Capabilities, `CapLaw`, Tier-1 FS/NET & Provenance Tracing (`done`):** Static + runtime `CapLaw` (`Preserve` / `MintDerived` / `Destroy`) with 1-to-1 live capability ledger enforcement (`TokenTracker`, `#![no_std]` tombstone `TokenLedger` on BIRC opcode `31`, and C99 `g_caps[]`), plus 29 Tier-0/1 Bedrock contracts (`trace_emit` with provenance + `BINARIC_TRACE_OUT`, `stream_close`/`stdin_close`/`stderr_close`, `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` rooted `fs_*`, and `NetPolicy`-attenuated `net_*`/`conn_*`/`udp_*`) verified across all 4 backends (`112/112` tests passing, RV32 QEMU peak stack `19,044 B`).
+- **Phase 8 — `v0.7+` Crypto/Async Caps, White-Box BLAKE3 & Fine-Tuned Models (`next`):** Family-typed derived caps (`Key<alg>` / `Pending<T>`), white-box BLAKE3, synthetic verified `EditTrace` fine-tuning corpus, physical ESP32-S3/C3 Wi-Fi/MQTT OTA runner, DWARF native crash provenance, and native hierarchical graph models.
 
 ---
 

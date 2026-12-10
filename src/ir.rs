@@ -57,6 +57,99 @@ pub enum ResourceId {
     Mono,
     Stdin,
     Stderr,
+    Log,
+    FsRoot,
+    File,
+    Dns,
+    Net,
+    NetScoped,
+    Conn,
+    Listener,
+}
+
+impl ResourceId {
+    pub const ALL: &'static [ResourceId] = &[
+        ResourceId::Stdout,
+        ResourceId::Kv,
+        ResourceId::Secret,
+        ResourceId::Clock,
+        ResourceId::Http,
+        ResourceId::Mono,
+        ResourceId::Stdin,
+        ResourceId::Stderr,
+        ResourceId::Log,
+        ResourceId::FsRoot,
+        ResourceId::File,
+        ResourceId::Dns,
+        ResourceId::Net,
+        ResourceId::NetScoped,
+        ResourceId::Conn,
+        ResourceId::Listener,
+    ];
+
+    pub const fn wire_code(&self) -> u8 {
+        match self {
+            ResourceId::Stdout => 0,
+            ResourceId::Kv => 1,
+            ResourceId::Secret => 2,
+            ResourceId::Clock => 3,
+            ResourceId::Http => 4,
+            ResourceId::Mono => 5,
+            ResourceId::Stdin => 6,
+            ResourceId::Stderr => 7,
+            ResourceId::Log => 8,
+            ResourceId::FsRoot => 9,
+            ResourceId::File => 10,
+            ResourceId::Dns => 11,
+            ResourceId::Net => 12,
+            ResourceId::NetScoped => 13,
+            ResourceId::Conn => 14,
+            ResourceId::Listener => 15,
+        }
+    }
+
+    pub const fn name(&self) -> &'static str {
+        match self {
+            ResourceId::Stdout => "stdout",
+            ResourceId::Kv => "kv",
+            ResourceId::Secret => "secret",
+            ResourceId::Clock => "clock",
+            ResourceId::Http => "http",
+            ResourceId::Mono => "mono",
+            ResourceId::Stdin => "stdin",
+            ResourceId::Stderr => "stderr",
+            ResourceId::Log => "log",
+            ResourceId::FsRoot => "fs_root",
+            ResourceId::File => "file",
+            ResourceId::Dns => "dns",
+            ResourceId::Net => "net",
+            ResourceId::NetScoped => "net_scoped",
+            ResourceId::Conn => "conn",
+            ResourceId::Listener => "listener",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "stdout" => Some(ResourceId::Stdout),
+            "kv" => Some(ResourceId::Kv),
+            "secret" => Some(ResourceId::Secret),
+            "clock" => Some(ResourceId::Clock),
+            "http" => Some(ResourceId::Http),
+            "mono" => Some(ResourceId::Mono),
+            "stdin" => Some(ResourceId::Stdin),
+            "stderr" => Some(ResourceId::Stderr),
+            "log" => Some(ResourceId::Log),
+            "fs_root" | "fsroot" => Some(ResourceId::FsRoot),
+            "file" => Some(ResourceId::File),
+            "dns" => Some(ResourceId::Dns),
+            "net" => Some(ResourceId::Net),
+            "net_scoped" | "netscoped" => Some(ResourceId::NetScoped),
+            "conn" => Some(ResourceId::Conn),
+            "listener" => Some(ResourceId::Listener),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -89,6 +182,8 @@ impl EffectMask {
     pub const SECRET: Self = Self(1 << 2);
     pub const CLOCK: Self = Self(1 << 3);
     pub const HTTP: Self = Self(1 << 4);
+    pub const FS: Self = Self(1 << 5);
+    pub const NET: Self = Self(1 << 6);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -215,6 +310,24 @@ impl PrimOp {
     }
 }
 
+pub const FS_O_READ: i64 = 1;
+pub const FS_O_WRITE: i64 = 2;
+pub const FS_O_CREATE: i64 = 4;
+pub const FS_O_TRUNC: i64 = 8;
+pub const FS_O_APPEND: i64 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapLaw {
+    Preserve,
+    MintDerived {
+        parent: ResourceId,
+        child: ResourceId,
+    },
+    Destroy {
+        target: ResourceId,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BedrockId {
     StdoutWrite,
@@ -230,9 +343,141 @@ pub enum BedrockId {
     StreamWrite,
     StderrWrite,
     StreamRead,
+    TraceEmit,
+    StreamClose,
+    StdinClose,
+    StderrClose,
+    FsOpen,
+    FsSubdir,
+    FsRootClose,
+    FsRead,
+    FsWrite,
+    FsSync,
+    FsClose,
+    FsStat,
+    FsList,
+    FsRemove,
+    FsRename,
+    FsMkdir,
+    NetResolve,
+    NetConnect,
+    NetListen,
+    NetAccept,
+    NetRestrict,
+    NetScopedConnect,
+    NetScopedClose,
+    ConnRead,
+    ConnWrite,
+    ConnClose,
+    ListenerClose,
+    UdpSend,
+    UdpRecv,
 }
 
 impl BedrockId {
+    pub const ALL: &'static [BedrockId] = &[
+        BedrockId::StdoutWrite,
+        BedrockId::KvGet,
+        BedrockId::KvPut,
+        BedrockId::SecretGet,
+        BedrockId::ClockNowMs,
+        BedrockId::HttpRespond,
+        BedrockId::KvLookup,
+        BedrockId::SecretEq,
+        BedrockId::MonoNowNs,
+        BedrockId::SleepMs,
+        BedrockId::StreamWrite,
+        BedrockId::StderrWrite,
+        BedrockId::StreamRead,
+        BedrockId::TraceEmit,
+        BedrockId::StreamClose,
+        BedrockId::StdinClose,
+        BedrockId::StderrClose,
+        BedrockId::FsOpen,
+        BedrockId::FsSubdir,
+        BedrockId::FsRootClose,
+        BedrockId::FsRead,
+        BedrockId::FsWrite,
+        BedrockId::FsSync,
+        BedrockId::FsClose,
+        BedrockId::FsStat,
+        BedrockId::FsList,
+        BedrockId::FsRemove,
+        BedrockId::FsRename,
+        BedrockId::FsMkdir,
+        BedrockId::NetResolve,
+        BedrockId::NetConnect,
+        BedrockId::NetListen,
+        BedrockId::NetAccept,
+        BedrockId::NetRestrict,
+        BedrockId::NetScopedConnect,
+        BedrockId::NetScopedClose,
+        BedrockId::ConnRead,
+        BedrockId::ConnWrite,
+        BedrockId::ConnClose,
+        BedrockId::ListenerClose,
+        BedrockId::UdpSend,
+        BedrockId::UdpRecv,
+    ];
+
+    pub const fn name(&self) -> &'static str {
+        match self {
+            BedrockId::StdoutWrite => "stdout_write",
+            BedrockId::KvGet => "kv_get",
+            BedrockId::KvPut => "kv_put",
+            BedrockId::SecretGet => "secret_get",
+            BedrockId::ClockNowMs => "clock_now_ms",
+            BedrockId::HttpRespond => "http_respond",
+            BedrockId::KvLookup => "kv_lookup",
+            BedrockId::SecretEq => "secret_eq",
+            BedrockId::MonoNowNs => "mono_now_ns",
+            BedrockId::SleepMs => "sleep_ms",
+            BedrockId::StreamWrite => "stream_write",
+            BedrockId::StderrWrite => "stderr_write",
+            BedrockId::StreamRead => "stream_read",
+            BedrockId::TraceEmit => "trace_emit",
+            BedrockId::StreamClose => "stream_close",
+            BedrockId::StdinClose => "stdin_close",
+            BedrockId::StderrClose => "stderr_close",
+            BedrockId::FsOpen => "fs_open",
+            BedrockId::FsSubdir => "fs_subdir",
+            BedrockId::FsRootClose => "fs_root_close",
+            BedrockId::FsRead => "fs_read",
+            BedrockId::FsWrite => "fs_write",
+            BedrockId::FsSync => "fs_sync",
+            BedrockId::FsClose => "fs_close",
+            BedrockId::FsStat => "fs_stat",
+            BedrockId::FsList => "fs_list",
+            BedrockId::FsRemove => "fs_remove",
+            BedrockId::FsRename => "fs_rename",
+            BedrockId::FsMkdir => "fs_mkdir",
+            BedrockId::NetResolve => "net_resolve",
+            BedrockId::NetConnect => "net_connect",
+            BedrockId::NetListen => "net_listen",
+            BedrockId::NetAccept => "net_accept",
+            BedrockId::NetRestrict => "net_restrict",
+            BedrockId::NetScopedConnect => "net_scoped_connect",
+            BedrockId::NetScopedClose => "net_scoped_close",
+            BedrockId::ConnRead => "conn_read",
+            BedrockId::ConnWrite => "conn_write",
+            BedrockId::ConnClose => "conn_close",
+            BedrockId::ListenerClose => "listener_close",
+            BedrockId::UdpSend => "udp_send",
+            BedrockId::UdpRecv => "udp_recv",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let low = name.to_ascii_lowercase();
+        for &id in Self::ALL {
+            let canonical = id.name();
+            if low == canonical || (!low.contains('_') && low == canonical.replace('_', "")) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     pub fn contract_id(&self) -> &'static str {
         match self {
             BedrockId::StdoutWrite => "binaric.stdout.write/1",
@@ -248,6 +493,119 @@ impl BedrockId {
             BedrockId::StreamWrite => "binaric.stream.write/1",
             BedrockId::StderrWrite => "binaric.stderr.write/1",
             BedrockId::StreamRead => "binaric.stream.read/1",
+            BedrockId::TraceEmit => "binaric.trace.emit/1",
+            BedrockId::StreamClose => "binaric.stream.close/1",
+            BedrockId::StdinClose => "binaric.stdin.close/1",
+            BedrockId::StderrClose => "binaric.stderr.close/1",
+            BedrockId::FsOpen => "binaric.fs.open/1",
+            BedrockId::FsSubdir => "binaric.fs.subdir/1",
+            BedrockId::FsRootClose => "binaric.fs.root_close/1",
+            BedrockId::FsRead => "binaric.fs.read/1",
+            BedrockId::FsWrite => "binaric.fs.write/1",
+            BedrockId::FsSync => "binaric.fs.sync/1",
+            BedrockId::FsClose => "binaric.fs.close/1",
+            BedrockId::FsStat => "binaric.fs.stat/1",
+            BedrockId::FsList => "binaric.fs.list/1",
+            BedrockId::FsRemove => "binaric.fs.remove/1",
+            BedrockId::FsRename => "binaric.fs.rename/1",
+            BedrockId::FsMkdir => "binaric.fs.mkdir/1",
+            BedrockId::NetResolve => "binaric.net.resolve/1",
+            BedrockId::NetConnect => "binaric.net.connect/1",
+            BedrockId::NetListen => "binaric.net.listen/1",
+            BedrockId::NetAccept => "binaric.net.accept/1",
+            BedrockId::NetRestrict => "binaric.net.restrict/1",
+            BedrockId::NetScopedConnect => "binaric.net.scoped_connect/1",
+            BedrockId::NetScopedClose => "binaric.net.scoped_close/1",
+            BedrockId::ConnRead => "binaric.conn.read/1",
+            BedrockId::ConnWrite => "binaric.conn.write/1",
+            BedrockId::ConnClose => "binaric.conn.close/1",
+            BedrockId::ListenerClose => "binaric.listener.close/1",
+            BedrockId::UdpSend => "binaric.udp.send/1",
+            BedrockId::UdpRecv => "binaric.udp.recv/1",
+        }
+    }
+
+    pub const fn cap_law(&self) -> CapLaw {
+        match self {
+            BedrockId::StdoutWrite
+            | BedrockId::KvGet
+            | BedrockId::KvPut
+            | BedrockId::SecretGet
+            | BedrockId::ClockNowMs
+            | BedrockId::HttpRespond
+            | BedrockId::KvLookup
+            | BedrockId::SecretEq
+            | BedrockId::MonoNowNs
+            | BedrockId::SleepMs
+            | BedrockId::StreamWrite
+            | BedrockId::StderrWrite
+            | BedrockId::StreamRead
+            | BedrockId::TraceEmit
+            | BedrockId::FsRead
+            | BedrockId::FsWrite
+            | BedrockId::FsSync
+            | BedrockId::FsStat
+            | BedrockId::FsList
+            | BedrockId::FsRemove
+            | BedrockId::FsRename
+            | BedrockId::FsMkdir
+            | BedrockId::NetResolve
+            | BedrockId::ConnRead
+            | BedrockId::ConnWrite
+            | BedrockId::UdpSend
+            | BedrockId::UdpRecv => CapLaw::Preserve,
+            BedrockId::StreamClose => CapLaw::Destroy {
+                target: ResourceId::Stdout,
+            },
+            BedrockId::StdinClose => CapLaw::Destroy {
+                target: ResourceId::Stdin,
+            },
+            BedrockId::StderrClose => CapLaw::Destroy {
+                target: ResourceId::Stderr,
+            },
+            BedrockId::FsRootClose => CapLaw::Destroy {
+                target: ResourceId::FsRoot,
+            },
+            BedrockId::FsClose => CapLaw::Destroy {
+                target: ResourceId::File,
+            },
+            BedrockId::NetScopedClose => CapLaw::Destroy {
+                target: ResourceId::NetScoped,
+            },
+            BedrockId::ConnClose => CapLaw::Destroy {
+                target: ResourceId::Conn,
+            },
+            BedrockId::ListenerClose => CapLaw::Destroy {
+                target: ResourceId::Listener,
+            },
+            BedrockId::FsOpen => CapLaw::MintDerived {
+                parent: ResourceId::FsRoot,
+                child: ResourceId::File,
+            },
+            BedrockId::FsSubdir => CapLaw::MintDerived {
+                parent: ResourceId::FsRoot,
+                child: ResourceId::FsRoot,
+            },
+            BedrockId::NetConnect => CapLaw::MintDerived {
+                parent: ResourceId::Net,
+                child: ResourceId::Conn,
+            },
+            BedrockId::NetListen => CapLaw::MintDerived {
+                parent: ResourceId::Net,
+                child: ResourceId::Listener,
+            },
+            BedrockId::NetAccept => CapLaw::MintDerived {
+                parent: ResourceId::Listener,
+                child: ResourceId::Conn,
+            },
+            BedrockId::NetRestrict => CapLaw::MintDerived {
+                parent: ResourceId::Net,
+                child: ResourceId::NetScoped,
+            },
+            BedrockId::NetScopedConnect => CapLaw::MintDerived {
+                parent: ResourceId::NetScoped,
+                child: ResourceId::Conn,
+            },
         }
     }
 
@@ -267,10 +625,55 @@ impl BedrockId {
             BedrockId::StreamWrite => vec![Type::Cap(ResourceId::Stdout), Type::Bytes],
             BedrockId::StderrWrite => vec![Type::Cap(ResourceId::Stderr), Type::Bytes],
             BedrockId::StreamRead => vec![Type::Cap(ResourceId::Stdin), Type::I64],
+            BedrockId::TraceEmit => vec![Type::Cap(ResourceId::Log), Type::I64, Type::Bytes],
+            BedrockId::StreamClose => vec![Type::Cap(ResourceId::Stdout)],
+            BedrockId::StdinClose => vec![Type::Cap(ResourceId::Stdin)],
+            BedrockId::StderrClose => vec![Type::Cap(ResourceId::Stderr)],
+            BedrockId::FsOpen => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes, Type::I64],
+            BedrockId::FsSubdir => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
+            BedrockId::FsRootClose => vec![Type::Cap(ResourceId::FsRoot)],
+            BedrockId::FsRead => vec![Type::Cap(ResourceId::File), Type::I64],
+            BedrockId::FsWrite => vec![Type::Cap(ResourceId::File), Type::Bytes],
+            BedrockId::FsSync => vec![Type::Cap(ResourceId::File)],
+            BedrockId::FsClose => vec![Type::Cap(ResourceId::File)],
+            BedrockId::FsStat => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
+            BedrockId::FsList => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
+            BedrockId::FsRemove => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
+            BedrockId::FsRename => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes, Type::Bytes],
+            BedrockId::FsMkdir => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
+            BedrockId::NetResolve => vec![Type::Cap(ResourceId::Dns), Type::Bytes],
+            BedrockId::NetConnect => vec![Type::Cap(ResourceId::Net), Type::Bytes, Type::I64],
+            BedrockId::NetListen => vec![Type::Cap(ResourceId::Net), Type::Bytes, Type::I64],
+            BedrockId::NetAccept => vec![Type::Cap(ResourceId::Listener)],
+            BedrockId::NetRestrict => vec![Type::Cap(ResourceId::Net), Type::Bytes],
+            BedrockId::NetScopedConnect => {
+                vec![Type::Cap(ResourceId::NetScoped), Type::Bytes, Type::I64]
+            }
+            BedrockId::NetScopedClose => vec![Type::Cap(ResourceId::NetScoped)],
+            BedrockId::ConnRead => vec![Type::Cap(ResourceId::Conn), Type::I64],
+            BedrockId::ConnWrite => vec![Type::Cap(ResourceId::Conn), Type::Bytes],
+            BedrockId::ConnClose => vec![Type::Cap(ResourceId::Conn)],
+            BedrockId::ListenerClose => vec![Type::Cap(ResourceId::Listener)],
+            BedrockId::UdpSend => {
+                vec![Type::Cap(ResourceId::Net), Type::Bytes, Type::I64, Type::Bytes]
+            }
+            BedrockId::UdpRecv => vec![
+                Type::Cap(ResourceId::Net),
+                Type::Bytes,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
         }
     }
 
     pub fn output_types(&self) -> Vec<Type> {
+        let close_sum = |r| {
+            Type::Sum(vec![vec![], vec![Type::Cap(r), Type::I64]])
+        };
+        let open_sum = |r| {
+            Type::Sum(vec![vec![Type::Cap(r)], vec![Type::I64]])
+        };
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout)],
             BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::I64],
@@ -287,6 +690,67 @@ impl BedrockId {
             BedrockId::StreamRead => {
                 vec![Type::Cap(ResourceId::Stdin), Type::Bool, Type::Bytes, Type::I64]
             }
+            BedrockId::TraceEmit => vec![Type::Cap(ResourceId::Log)],
+            BedrockId::StreamClose => vec![close_sum(ResourceId::Stdout)],
+            BedrockId::StdinClose => vec![close_sum(ResourceId::Stdin)],
+            BedrockId::StderrClose => vec![close_sum(ResourceId::Stderr)],
+            BedrockId::FsOpen => vec![Type::Cap(ResourceId::FsRoot), open_sum(ResourceId::File)],
+            BedrockId::FsSubdir => {
+                vec![Type::Cap(ResourceId::FsRoot), open_sum(ResourceId::FsRoot)]
+            }
+            BedrockId::FsRootClose => vec![close_sum(ResourceId::FsRoot)],
+            BedrockId::FsRead => {
+                vec![Type::Cap(ResourceId::File), Type::Bool, Type::Bytes, Type::I64]
+            }
+            BedrockId::FsWrite => vec![Type::Cap(ResourceId::File), Type::Bool, Type::I64],
+            BedrockId::FsSync => vec![Type::Cap(ResourceId::File), Type::Bool, Type::I64],
+            BedrockId::FsClose => vec![close_sum(ResourceId::File)],
+            BedrockId::FsStat => vec![
+                Type::Cap(ResourceId::FsRoot),
+                Type::Bool,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::FsList => {
+                vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::Bytes, Type::I64]
+            }
+            BedrockId::FsRemove => vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::I64],
+            BedrockId::FsRename => vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::I64],
+            BedrockId::FsMkdir => vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::I64],
+            BedrockId::NetResolve => {
+                vec![Type::Cap(ResourceId::Dns), Type::Bool, Type::Bytes, Type::I64]
+            }
+            BedrockId::NetConnect => vec![Type::Cap(ResourceId::Net), open_sum(ResourceId::Conn)],
+            BedrockId::NetListen => vec![
+                Type::Cap(ResourceId::Net),
+                Type::Sum(vec![vec![Type::Cap(ResourceId::Listener), Type::I64], vec![Type::I64]]),
+            ],
+            BedrockId::NetAccept => {
+                vec![Type::Cap(ResourceId::Listener), open_sum(ResourceId::Conn)]
+            }
+            BedrockId::NetRestrict => {
+                vec![Type::Cap(ResourceId::Net), open_sum(ResourceId::NetScoped)]
+            }
+            BedrockId::NetScopedConnect => {
+                vec![Type::Cap(ResourceId::NetScoped), open_sum(ResourceId::Conn)]
+            }
+            BedrockId::NetScopedClose => vec![close_sum(ResourceId::NetScoped)],
+            BedrockId::ConnRead => {
+                vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::Bytes, Type::I64]
+            }
+            BedrockId::ConnWrite => vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64],
+            BedrockId::ConnClose => vec![close_sum(ResourceId::Conn)],
+            BedrockId::ListenerClose => vec![close_sum(ResourceId::Listener)],
+            BedrockId::UdpSend => vec![Type::Cap(ResourceId::Net), Type::Bool, Type::I64],
+            BedrockId::UdpRecv => vec![
+                Type::Cap(ResourceId::Net),
+                Type::Bool,
+                Type::Bytes,
+                Type::Bytes,
+                Type::I64,
+                Type::I64,
+            ],
         }
     }
 
@@ -295,22 +759,131 @@ impl BedrockId {
             BedrockId::StdoutWrite
             | BedrockId::StreamWrite
             | BedrockId::StderrWrite
-            | BedrockId::StreamRead => EffectMask::IO,
+            | BedrockId::StreamRead
+            | BedrockId::TraceEmit
+            | BedrockId::StreamClose
+            | BedrockId::StdinClose
+            | BedrockId::StderrClose => EffectMask::IO,
             BedrockId::KvGet | BedrockId::KvPut | BedrockId::KvLookup => EffectMask::KV,
             BedrockId::SecretGet | BedrockId::SecretEq => EffectMask::SECRET,
             BedrockId::ClockNowMs | BedrockId::MonoNowNs | BedrockId::SleepMs => EffectMask::CLOCK,
             BedrockId::HttpRespond => EffectMask::HTTP,
+            BedrockId::FsOpen
+            | BedrockId::FsSubdir
+            | BedrockId::FsRootClose
+            | BedrockId::FsRead
+            | BedrockId::FsWrite
+            | BedrockId::FsSync
+            | BedrockId::FsClose
+            | BedrockId::FsStat
+            | BedrockId::FsList
+            | BedrockId::FsRemove
+            | BedrockId::FsRename
+            | BedrockId::FsMkdir => EffectMask::FS,
+            BedrockId::NetResolve
+            | BedrockId::NetConnect
+            | BedrockId::NetListen
+            | BedrockId::NetAccept
+            | BedrockId::NetRestrict
+            | BedrockId::NetScopedConnect
+            | BedrockId::NetScopedClose
+            | BedrockId::ConnRead
+            | BedrockId::ConnWrite
+            | BedrockId::ConnClose
+            | BedrockId::ListenerClose
+            | BedrockId::UdpSend
+            | BedrockId::UdpRecv => EffectMask::NET,
         }
     }
 
-    /// Asserts capability signature conservation on every Bedrock contract.
+    /// Asserts per-contract capability law compliance on every Bedrock contract.
+    pub fn verify_cap_law(&self) {
+        let inputs = self.input_types();
+        let outputs = self.output_types();
+        match self.cap_law() {
+            CapLaw::Preserve => {
+                assert!(
+                    !inputs.iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    "Preserve BedrockId::{self:?} cannot accept linear sum inputs"
+                );
+                assert!(
+                    !outputs.iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    "Preserve BedrockId::{self:?} cannot return linear sum outputs"
+                );
+                assert_eq!(
+                    Program::linear_multiset(&inputs),
+                    Program::linear_multiset(&outputs),
+                    "Preserve BedrockId::{self:?} violates cap conservation"
+                );
+            }
+            CapLaw::MintDerived { parent, child } => {
+                assert!(
+                    inputs.contains(&Type::Cap(parent)),
+                    "MintDerived BedrockId::{self:?} missing parent {parent:?} in inputs"
+                );
+                assert!(
+                    !inputs.iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    "MintDerived BedrockId::{self:?} cannot accept linear sum inputs"
+                );
+                assert_eq!(
+                    Program::linear_multiset(&inputs),
+                    Program::linear_multiset(&outputs),
+                    "MintDerived BedrockId::{self:?} must fork and return parent cap"
+                );
+                let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
+                    .iter()
+                    .filter_map(|t| match t {
+                        Type::Sum(v) if t.is_linear() => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    linear_sums.len(),
+                    1,
+                    "MintDerived BedrockId::{self:?} must return exactly one linear Sum"
+                );
+                let variants = linear_sums[0];
+                assert_eq!(
+                    variants.len(),
+                    2,
+                    "MintDerived BedrockId::{self:?} sum must have 2 variants"
+                );
+                let mut want_child = BTreeMap::new();
+                want_child.insert(child, 1usize);
+                assert_eq!(
+                    Program::linear_multiset(&variants[0]),
+                    want_child,
+                    "MintDerived BedrockId::{self:?} success arm must contain {child:?}"
+                );
+                assert!(
+                    !variants[0].iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    "MintDerived BedrockId::{self:?} success arm cannot nest linear sums"
+                );
+                assert!(
+                    variants[1].iter().all(|t| !t.is_linear()),
+                    "MintDerived BedrockId::{self:?} failure arm must not return any cap"
+                );
+            }
+            CapLaw::Destroy { target } => {
+                assert_eq!(
+                    inputs,
+                    vec![Type::Cap(target)],
+                    "Destroy BedrockId::{self:?} inputs must be [Cap({target:?})]"
+                );
+                assert_eq!(
+                    outputs,
+                    vec![Type::Sum(vec![
+                        vec![],
+                        vec![Type::Cap(target), Type::I64],
+                    ])],
+                    "Destroy BedrockId::{self:?} outputs must be Sum<(), (Cap({target:?}), I64)>"
+                );
+            }
+        }
+    }
+
     pub fn assert_conserves_caps(&self) {
-        let in_caps = Program::linear_multiset(&self.input_types());
-        let out_caps = Program::linear_multiset(&self.output_types());
-        assert_eq!(
-            in_caps, out_caps,
-            "BedrockId::{self:?} violates linear capability conservation"
-        );
+        self.verify_cap_law();
     }
 }
 

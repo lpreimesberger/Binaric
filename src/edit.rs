@@ -281,21 +281,7 @@ impl Editor {
             candidates.push(NodeBlueprint::PrimOp(op));
         }
 
-        for id in [
-            BedrockId::StdoutWrite,
-            BedrockId::KvGet,
-            BedrockId::KvPut,
-            BedrockId::SecretGet,
-            BedrockId::ClockNowMs,
-            BedrockId::HttpRespond,
-            BedrockId::KvLookup,
-            BedrockId::SecretEq,
-            BedrockId::MonoNowNs,
-            BedrockId::SleepMs,
-            BedrockId::StreamWrite,
-            BedrockId::StderrWrite,
-            BedrockId::StreamRead,
-        ] {
+        for &id in BedrockId::ALL {
             candidates.push(NodeBlueprint::BedrockCall(id));
         }
 

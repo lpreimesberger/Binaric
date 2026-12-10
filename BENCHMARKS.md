@@ -1,13 +1,14 @@
 # Project Binaric — Benchmarks (`v0.2`–`v0.3`)
 
-Empirical benchmarks evaluating **Project Binaric (`v0.2`–`v0.3`)** against **Python 3.12**, **Node.js v22**, and **Rust 1.89 (`rustc -O`)** across four pillars:
+Empirical benchmarks evaluating **Project Binaric (`v0.2`–`v0.3`)** against **Python 3.12**, **Node.js v22**, and **Rust 1.89 (`rustc -O`)** across five pillars:
 
 1. **Systems & Cloud-Function Runtime Performance** (`benchmarks/run_systems_bench.py`)
 2. **Multi-Caller Cloud Refactor & Effect-Leak Scaling** (`benchmarks/run_refactor_scaling.py`)
-3. **Live Controlled LLM Coding Trials** (`benchmarks/setup_llm_sandboxes.py` + `benchmarks/parse_transcripts.py`)
+3. **Live Controlled LLM Coding Trials (`v0.2`–`v0.3-alpha`)** (`benchmarks/setup_llm_sandboxes.py` + `benchmarks/parse_transcripts.py`)
 4. **Live HTTP Cloud Function / Lambda Runtime & CBOM Attestation** (`benchmarks/run_lambda_bench.py`)
+5. **Real-World Cloud Lambda LLM Benchmark across 2 Model Tiers (`v0.3`)** (`benchmarks/setup_lambda_llm_sandboxes.py` + `benchmarks/eval_lambda_llm_trials.py`)
 
-Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json) (full 10-arm `v0.2` baseline, archived identically in [`benchmarks/results/llm_trials_v02.json`](benchmarks/results/llm_trials_v02.json)), [`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json) (`v0.3-alpha` batch & compact CLI re-benchmark), and [`benchmarks/results/lambda.json`](benchmarks/results/lambda.json) (`v0.3` live HTTP Cloud Function / Lambda benchmark).
+Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json) (full 10-arm `v0.2` baseline, archived identically in [`benchmarks/results/llm_trials_v02.json`](benchmarks/results/llm_trials_v02.json)), [`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json) (`v0.3-alpha` batch & compact CLI re-benchmark), [`benchmarks/results/lambda.json`](benchmarks/results/lambda.json) (`v0.3` live HTTP Cloud Function / Lambda benchmark), and [`benchmarks/results/lambda_llm_trials.json`](benchmarks/results/lambda_llm_trials.json) (`v0.3` 15-arm Node vs Python vs Binaric Cloud Lambda LLM benchmark).
 
 ---
 
@@ -255,14 +256,69 @@ Running `binaric cloud audit` traces every transitive subgraph hash from `api_ha
 
 ---
 
+## Pillar 5 — Real-World Cloud Lambda LLM Benchmark (`v0.3`: Node.js vs Python vs Binaric)
+
+To address real-world AI coding comparisons head-on across realistic serverless tasks (and multiple model tiers), we evaluated **15 isolated sandboxes** comparing **Node.js v22**, **Python 3.12**, and **Binaric (`v0.3`)** across **3 real HTTP Lambda tasks** and **2 model tiers (`fast_tier` and `lite_tier`)**.
+
+Reproduce locally (`benchmarks/setup_lambda_llm_sandboxes.py` + `benchmarks/eval_lambda_llm_trials.py`; raw results in [`benchmarks/results/lambda_llm_trials.json`](benchmarks/results/lambda_llm_trials.json)):
+
+* **Trial D (`lambda_feature`):** Upgrade an existing authenticated HTTP KV Lambda (`api_handler`) with dual-key secret rotation (`API_KEY` | `API_KEY_NEXT`, explicitly rejecting empty/missing `X-Api-Key` when `API_KEY_NEXT` is unset), per-key `429` rate limiting after 3 hits, and Schema v2 (`"v":2`). Verified against two live HTTP server spawns + strict `format_hit_json --allow pure` and `bump_counter --deny secret` CBOM checks.
+* **Trial E (`lambda_fleet`):** Upgrade a 12-Lambda fleet (`public_01..06` + `private_01..06`) to Schema v2, dual-key rotation on private endpoints only, and `+10` counter increments **without** leaking logs (`io`) or secrets into `public_01..06`. Verified across all 12 Lambdas + adversarial `store propagate public_01 <bump_v2> <bump_logged>` rejection (`EffectViolation`).
+* **Trial F (`lambda_greenfield`):** Build a greenfield authenticated rate-limiting HTTP Lambda (`webhook_gate`) from scratch (`/health` + `/dispatch?key=<k>` with `WEBHOOK_TOKEN` secret, KV persistence, clock timestamps, `200` / `401` / `429` responses) verified live over localhost TCP.
+
+Every arm ran independently in `/tmp/binaric-lambda-llm-bench` with identical model IDs inside each tier (`fast_tier_all_same_model: true`, `lite_tier_all_same_model: true`). **All 15 / 15 arms achieved independent `PASS`.**
+
+### 5.1 Fast-Tier (`fast_tier`) Coding Results — Trials D, E & F (`9 / 9 PASS`)
+
+| Trial / Task | Arm | Verified | Turns (`ToPass`) | Work Tools | Guide (~tok) | DeltaIn | OutTok | WorkTok (`DeltaIn+Out`) | CacheIn | Wall (s) |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Trial D** (`lambda_feature`) | Node.js v22 | **PASS** | `6` (`4`) | `6` | — | `14,043` | `2,236` | **`16,279`** | `98,479` | `15.0` |
+| **Trial D** (`lambda_feature`) | Python 3.12 | **PASS** | `6` (`4`) | `6` | — | `12,751` | `2,961` | **`15,712`** | `102,263` | `17.0` |
+| **Trial D** (`lambda_feature`) | Binaric (`v0.3`) | **PASS** | `11` (`8`) | `13` | `433` | `31,883` | `10,216` | `42,099` | `264,504` | `52.0` |
+| **Trial E** (`lambda_fleet`, 12 svc) | Node.js v22 | **PASS** | `9` (`7`) | `21` | — | `23,810` | `3,659` | `27,469` | `184,604` | `35.0` |
+| **Trial E** (`lambda_fleet`, 12 svc) | Python 3.12 | **PASS** | `8` (`6`) | `22` | — | `19,873` | `3,813` | **`23,686`** | `160,683` | `26.0` |
+| **Trial E** (`lambda_fleet`, 12 svc) | Binaric (`v0.3`) | **PASS** | `13` (`11`) | **`14`** | `382` | `38,252` | `10,355` | `48,607` | `343,791` | `60.0` |
+| **Trial F** (`lambda_greenfield`) | Node.js v22 | **PASS** | `6` (`4`) | `6` | — | `12,464` | `2,930` | **`15,394`** | `96,244` | `17.0` |
+| **Trial F** (`lambda_greenfield`) | Python 3.12 | **PASS** | `6` (`4`) | `6` | — | `14,527` | `2,892` | `17,419` | `94,119` | `18.0` |
+| **Trial F** (`lambda_greenfield`) | Binaric (`v0.3`) | **PASS** | `12` (`9`) | `13` | `472` | `36,205` | `10,228` | `46,433` | `272,924` | `61.0` |
+
+### 5.2 Lite-Tier (`lite_tier`) Stress Test — Trials D & E (`6 / 6 PASS`)
+
+| Trial / Task | Arm | Verified | Turns (`ToPass`) | Work Tools | Guide (~tok) | DeltaIn | OutTok | WorkTok | CacheIn | Wall (s) |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Trial D** (`lambda_feature`) | Node.js v22 | **PASS** | `8` (`4`) | **`7`** | — | `20,474` | `1,453` | **`21,927`** | `128,127` | `7.0` |
+| **Trial D** (`lambda_feature`) | Python 3.12 | **PASS** | `20` (`18`) | `19` | — | `57,801` | `1,702` | `59,503` | `379,526` | `33.0` |
+| **Trial D** (`lambda_feature`) | Binaric (`v0.3`) | **PASS** | `26` (`24`) | `25` | `433` | `76,318` | `9,344` | `85,662` | `594,763` | `34.0` |
+| **Trial E** (`lambda_fleet`, 12 svc) | Node.js v22 | **PASS** | `21` (`19`) | `20` | — | `62,312` | `1,709` | `64,021` | `387,472` | `18.0` |
+| **Trial E** (`lambda_fleet`, 12 svc) | Python 3.12 | **PASS** | `18` (`6`) | **`17`** | — | `46,206` | `1,774` | **`47,980`** | `326,760` | `16.0` |
+| **Trial E** (`lambda_fleet`, 12 svc) | Binaric (`v0.3`) | **PASS** | `90` (`88`) | `89` | `382` | `274,451` | `17,230` | `291,681` | `3,586,811` | `104.0` |
+
+### 5.3 Deployed Runtime & Security Profile of the LLM-Authored Lambdas (`fast_tier`)
+
+Measured directly by launching the HTTP Lambda binaries/scripts written by the `fast_tier` agents in Trials D and F over localhost TCP (`5` cold-boot runs after warmup; `3` peak RSS runs via `/usr/bin/time -v`):
+
+| Trial / Deployed Lambda | Arm | Cold-Boot Median | Cold-Boot p95 | Live Server Peak RSS | Payload & Supply-Chain Guarantee |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **Trial D** (`api_handler` v2) | Node.js v22 (`server.mjs`) | `43.727 ms` | `46.805 ms` | `55,984 KB` | Runtime tests only (no static capability gate) |
+| **Trial D** (`api_handler` v2) | Python 3.12 (`server.py`) | `38.412 ms` | `38.789 ms` | `20,588 KB` | Runtime tests only (no static capability gate) |
+| **Trial D** (`api_handler` v2) | **Binaric (`cloud serve`)** | **`2.175 ms`** | **`3.331 ms`** | **`3,584 KB`** | **`1,375 B`** `BIRC` (`4` subgraphs) · CBOM `PASS` |
+| **Trial F** (`webhook_gate`) | Node.js v22 (`server.mjs`) | `43.993 ms` | `51.234 ms` | `55,636 KB` | Runtime tests only |
+| **Trial F** (`webhook_gate`) | Python 3.12 (`server.py`) | `40.370 ms` | `48.981 ms` | `21,228 KB` | Runtime tests only |
+| **Trial F** (`webhook_gate`) | **Binaric (`cloud serve`)** | **`1.405 ms`** | **`1.656 ms`** | **`3,584 KB`** | **`803 B`** `BIRC` (`1` subgraph) · CBOM `PASS` |
+
+---
+
 ## Honest Takeaways & Next Roadmap (`v0.3+`)
 
 1. **Where Binaric Wins Decisively Today (`v0.2`–`v0.3`):**
-   * **Cloud / Edge / Lambda Runtimes:** **`1.635 ms`** live HTTP cold-boot (**22x–24.4x faster** than Python/Node), **`0.538–0.670 ms`** native ELF cold starts, **`3.6 MB`** HTTP server RSS (**5.5x–15.2x lower** than Python/Node), **`1,018 B`** 4-subgraph `BIRC` Lambda payloads, **`3.48 ms`** native compute parity with `rustc -O`, and **`1.05 ms`** static verification.
-   * **Safety, CBOM & Scaling:** Static capability linearity (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`) + bottom-up `EffectMask` enforcement caught **25/25** pure effect leaks where both `rustc -O` and Python silently shipped buggy side effects, enforced transitive `cloud audit --allow`/`--deny` policies across subgraph trees, and refactored `50` callers in `83.7 ms` with `O(1)` helper edit tokens.
-   * **Graph Editing Parity (`v0.3-alpha`):** Symbolic `apply-batch` + `--compact` cut greenfield session `WorkTok` by **`48.9%`** and brought surgical linear-capability edits down to **5 turns / `12.0s` / `0` rejections**.
+   * **Cloud / Edge / Lambda Runtimes:** On the exact Lambdas authored live by LLMs, Binaric booted in **`1.405–2.175 ms`** (**17.7x–31.3x faster** than Python/Node) at **`3,584 KB` RSS** (**5.7x–15.6x smaller** than Python/Node) and **`803–1,375 B`** `BIRC` payloads. Standalone ELFs cold-start in **`0.538–0.670 ms`**.
+   * **Fleet Tooling, CBOM & Effect Safety:** In the 12-Lambda `fast_tier` fleet refactor (**Trial E**), Binaric required **`14` work tool calls** (**33%–36% fewer** than Node's `21` and Python's `22`) while structurally rejecting **`25/25`** effect leaks (Pillar 2) and rejecting `public_01` `[io kv]` counter contamination via `EffectViolation` (Pillar 5) alongside `cloud audit --allow`/`--deny` CBOM gates.
+   * **Reliability Across Tiers (`15 / 15 PASS`):** Even stock `fast_tier` and `lite_tier` models learned Binaric cold from a ~430-token guide and shipped working, verified HTTP Lambdas (including greenfield 5-capability S-expressions in Trial F and 12-service propagation in Trial E).
 
-2. **Remaining Optimization Targets (`v0.3+`):**
-   * **Reasoning & Zero-Shot Overhead on Greenfield DSL (`OutTok`):** Greenfield graph assembly in `trial_a/binaric_session` still used `4,393` `OutTok` (vs Rust `1,246`, Python `768`) because stock models have billions of Python/Rust tokens in pre-training weights and reason step-by-step over unfamiliar port/region wiring. Multi-op macros (e.g., counted loop templates) or fine-tuning on verified `EditTrace`s would close that remaining gap.
-   * **Single-Transaction Propagation Plans:** Allowing multi-target propagation specs (or `--dry-run` plans) in one `store propagate` invocation avoids splitting `--only-compatible` fallback passes across multiple turns.
+2. **Where Node.js / Python Currently Win — Direct Targets for `v0.4`:**
+   * **AI Token Cost on Unfamiliar Multi-Branch S-Expressions:** In Pillar 5, Node.js and Python cost **2.6x–3.0x fewer `WorkTok`** on `fast_tier` (`15.4K–27.5K` vs Binaric's `42.1K–48.6K`, and `10.2K` Binaric `OutTok` vs `2.2K–3.8K`). Inspecting transcripts confirms why: (a) stock models have massive JS/Python HTTP weights in pre-training while Binaric S-expr requires explicit linear capability threading across nested `gamma` branches, (b) `lite_tier/trial_e/binaric` needed `90` turns (`23` parse/type/verify retries) wrestling with explicit boolean combinator `gamma` wiring, and (c) models naturally paste 12-char short hashes printed by `store list --compact` into `(call #...)` before hitting the strict 64-hex hash requirement.
+   * **High-ROI Fixes Exposed by Pillar 5:**
+     1. Accept unambiguous short hash prefixes in `(call #<prefix> ...)` resolved automatically during `store put` (eliminating prefix-vs-full-hash lookup loops).
+     2. Add pure boolean primitives (`not`, `and`, `or`) so dual-key secret rotation and compound route guards don't require multi-level `gamma` region boilerplate (~3x shorter IR for auth/routing).
+     3. Support multi-target propagation specs (`--dry-run` / batch plans) and a lightweight HTTP route/handler macro or `cloud` template in `session` mode.
    * **Next Runtime Milestones:** `#![no_std]` ESP32 XIP bytecode VM + OTA hot-swaps, keep-alive / pooled HTTP worker mode, and DWARF native crash provenance.

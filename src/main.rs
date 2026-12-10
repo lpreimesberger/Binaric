@@ -9,6 +9,7 @@ use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
 use binaric::embed_demo::run_embed_cli;
+use binaric::graph_json;
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
 use binaric::hello_loop_trace;
 use binaric::interp::{
@@ -45,13 +46,17 @@ fn run_cli() -> Result<(), String> {
         Some("demo") => cmd_demo(),
         Some("check") => {
             let (store_dir, rest) = split_optional_store(&args[2..])?;
-            let path = rest
-                .first()
-                .ok_or_else(|| "usage: binaric check <file.sexpr> [--store <dir>]".to_string())?;
-            if rest.len() > 1 {
-                return Err("usage: binaric check <file.sexpr> [--store <dir>]".to_string());
+            let graph_json_flag = rest.iter().any(|a| a == "--graph-json");
+            let pos: Vec<&String> = rest.iter().filter(|a| *a != "--graph-json").collect();
+            let path = pos.first().copied().ok_or_else(|| {
+                "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json]".to_string()
+            })?;
+            if pos.len() > 1 {
+                return Err(
+                    "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json]".to_string(),
+                );
             }
-            cmd_check(path, store_dir.as_deref())
+            cmd_check(path, store_dir.as_deref(), graph_json_flag)
         }
         Some("run") => {
             let path = args.get(2).ok_or_else(|| {
@@ -90,7 +95,7 @@ fn usage() -> String {
     [
         "usage:",
         "  binaric demo",
-        "  binaric check <file.sexpr> [--store <dir>]",
+        "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
         "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
@@ -113,7 +118,7 @@ fn store_help() -> String {
         "binaric store commands (optional --store <dir>, default .binaric):",
         "  binaric store put <file.sexpr|-> [--name <name>] [--store <dir>] [--compact]",
         "  binaric store list [--store <dir>] [--compact]",
-        "  binaric store show <name_or_hash_or_prefix> [--store <dir>]",
+        "  binaric store show <name_or_hash_or_prefix> [--store <dir>] [--graph-json]",
         "  binaric store run <name_or_hash_or_prefix> [args...] [--store <dir>]",
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
         "  binaric store migrate [--store <dir>] [--compact]",
@@ -129,7 +134,7 @@ fn session_help() -> String {
         "binaric session commands:",
         "  binaric session new <file> <pure|io|kv|io,kv> <args_csv_or_-> <results_csv_or_-> [--compact]",
         "  binaric session from-demo <file> [--compact]",
-        "  binaric session show <file> [--verbose] [--compact]",
+        "  binaric session show <file> [--verbose] [--compact] [--graph-json]",
         "  binaric session apply <file> '<EditOp JSON>' [--verbose] [--compact]",
         "  binaric session apply-batch <file> [script|--file <path>|-] [--verbose] [--compact]",
         "  binaric session inspect <file> <hole_id>",
@@ -169,7 +174,7 @@ fn cmd_demo() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_check(path: &str, store_dir: Option<&Path>) -> Result<(), String> {
+fn cmd_check(path: &str, store_dir: Option<&Path>, graph_json_mode: bool) -> Result<(), String> {
     let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
     let effective_store = match store_dir {
         Some(dir) => Some(dir.to_path_buf()),
@@ -186,8 +191,24 @@ fn cmd_check(path: &str, store_dir: Option<&Path>) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
-    println!("BLAKE3: {}", committed.hash_hex());
-    println!("{}", print_program(&committed.program));
+    if graph_json_mode {
+        let doc = if let Some(ref store) = store_opt {
+            if !committed.program.call_targets().is_empty() {
+                graph_json::from_store_target(store, &committed, None)?
+            } else {
+                graph_json::from_committed(&committed, None)
+            }
+        } else {
+            graph_json::from_committed(&committed, None)
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("BLAKE3: {}", committed.hash_hex());
+        println!("{}", print_program(&committed.program));
+    }
     Ok(())
 }
 
@@ -979,13 +1000,27 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
         Some("show") => {
             let verbose = args[1..].iter().any(|a| a == "--verbose");
             let compact = args[1..].iter().any(|a| a == "--compact");
+            let graph_json_flag = args[1..].iter().any(|a| a == "--graph-json");
+            if graph_json_flag && (compact || verbose) {
+                return Err(
+                    "cannot combine --graph-json with --compact or --verbose in session show"
+                        .to_string(),
+                );
+            }
             let pos: Vec<&String> = args[1..]
                 .iter()
-                .filter(|a| *a != "--verbose" && *a != "--compact")
+                .filter(|a| *a != "--verbose" && *a != "--compact" && *a != "--graph-json")
                 .collect();
             let file = pos.first().copied().ok_or_else(session_help)?;
             let session = load_session(file)?;
-            if compact {
+            if graph_json_flag {
+                let doc = graph_json::from_editor(&session.editor);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            } else if compact {
                 emit_compact_session(&session.editor, "show", None, &session.telemetry(), true);
                 Ok(())
             } else {
@@ -1389,28 +1424,54 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("show") => {
-            let target = pos.get(1).ok_or_else(store_help)?;
+            let graph_json_flag = pos[1..].iter().any(|a| a == "--graph-json");
+            let rem: Vec<&str> = pos[1..]
+                .iter()
+                .map(String::as_str)
+                .filter(|a| *a != "--graph-json")
+                .collect();
+            let target = rem.first().copied().ok_or_else(store_help)?;
+            if rem.len() > 1 {
+                return Err(store_help());
+            }
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
             let hash = store.resolve_name(target).map_err(|e| e.to_string())?;
             let committed = store.get(hash).map_err(|e| e.to_string())?;
-            let deps = store.deps_of(hash).map_err(|e| e.to_string())?;
-            #[derive(Serialize)]
-            struct ShowOut {
-                hash: String,
-                effects: EffectMask,
-                deps: BTreeSet<SubgraphHash>,
-                sexpr: String,
+            if graph_json_flag {
+                let names = store.list_names().map_err(|e| e.to_string())?;
+                let root_name = if names.contains_key(target) {
+                    Some(target.to_string())
+                } else {
+                    names
+                        .into_iter()
+                        .find_map(|(n, h)| if h == hash { Some(n) } else { None })
+                };
+                let doc =
+                    graph_json::from_store_target(&store, &committed, root_name.as_deref())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+                );
+            } else {
+                let deps = store.deps_of(hash).map_err(|e| e.to_string())?;
+                #[derive(Serialize)]
+                struct ShowOut {
+                    hash: String,
+                    effects: EffectMask,
+                    deps: BTreeSet<SubgraphHash>,
+                    sexpr: String,
+                }
+                let out = ShowOut {
+                    hash: hash.to_hex(),
+                    effects: committed.derived_effects,
+                    deps,
+                    sexpr: print_program(&committed.program),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
             }
-            let out = ShowOut {
-                hash: hash.to_hex(),
-                effects: committed.derived_effects,
-                deps,
-                sexpr: print_program(&committed.program),
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
             Ok(())
         }
         Some("run") => {
@@ -1745,8 +1806,8 @@ fn bundle_help() -> String {
         "usage: binaric bundle <subcommand> [options]",
         "  verify <file.bnr>",
         "      Verify header, hygiene, object hashes, canonical fixed points, closure, and IMPORTS",
-        "  inspect <file.bnr> [--sexpr <name_or_hash>]",
-        "      Print roots, recomputed IMPORTS, object sizes, sidecars, and signature status (or S-expr)",
+        "  inspect <file.bnr> [--graph-json | --sexpr <name_or_hash>]",
+        "      Print roots/IMPORTS/metadata, canonical graph JSON schema v1, or S-expr for one subgraph",
     ]
     .join("\n")
 }
@@ -1797,6 +1858,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
         Some("inspect") => {
             let mut path: Option<&str> = None;
             let mut sexpr_target: Option<&str> = None;
+            let mut graph_json_flag = false;
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1806,6 +1868,10 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                             .ok_or_else(|| "--sexpr requires a name or hash".to_string())?;
                         sexpr_target = Some(name.as_str());
                         i += 2;
+                    }
+                    "--graph-json" => {
+                        graph_json_flag = true;
+                        i += 1;
                     }
                     flag if flag.starts_with("--") => {
                         return Err(format!("unknown option '{flag}' for bundle inspect"));
@@ -1819,15 +1885,26 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let path = path
-                .ok_or_else(|| "usage: binaric bundle inspect <file.bnr> [--sexpr <name>]".to_string())?;
+            if graph_json_flag && sexpr_target.is_some() {
+                return Err("cannot combine --graph-json and --sexpr in bundle inspect".to_string());
+            }
+            let path = path.ok_or_else(|| {
+                "usage: binaric bundle inspect <file.bnr> [--graph-json | --sexpr <name>]"
+                    .to_string()
+            })?;
             let p = Path::new(path);
             if p.is_dir() {
                 return Err(format!("'{path}' is a directory, not a .bnr bundle"));
             }
             let raw = fs::read(p).map_err(|e| format!("failed to read '{path}': {e}"))?;
             let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
-            if let Some(spec) = sexpr_target {
+            if graph_json_flag {
+                let doc = graph_json::from_bundle(&bundle);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+                );
+            } else if let Some(spec) = sexpr_target {
                 let hash = bundle
                     .resolve_name_or_hash(spec)
                     .map_err(|e| e.to_string())?;

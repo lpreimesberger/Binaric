@@ -1,0 +1,689 @@
+use crate::bundle::{Bundle, BundleInspectRoot, BundleNameEntry};
+use crate::cloud::format_effect_names;
+use crate::edit::{Editor, LegalSources};
+use crate::hash::CommittedProgram;
+use crate::interp::SubgraphResolver;
+use crate::ir::{
+    CapLaw, DstPort, EffectMask, Lit, Node, NodeKind, Program, RegionId, SrcPort, SubgraphHash,
+    Type,
+};
+use crate::sexpr::{format_type, print_program};
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub const GRAPH_JSON_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphJsonDocument {
+    pub schema_version: u32,
+    pub source_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<BundleGraphMeta>,
+    pub entry: Option<String>,
+    pub subgraphs: Vec<SubgraphGraphJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_holes: Vec<HoleGraphJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_linear_obligations: Vec<LinearObligationJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleGraphMeta {
+    pub bundle_id: String,
+    pub bundle_version: u16,
+    pub hash_version: u32,
+    pub file_bytes: usize,
+    pub signature_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+    pub sidecars_present: Vec<String>,
+    pub roots: Vec<BundleInspectRoot>,
+    pub names: Vec<BundleNameEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubgraphGraphJson {
+    pub hash: Option<String>,
+    pub name: Option<String>,
+    pub is_root: bool,
+    pub declared_effects: u64,
+    pub declared_effect_names: Vec<String>,
+    pub derived_effects: Option<u64>,
+    pub derived_effect_names: Vec<String>,
+    pub body_region: u32,
+    pub sexpr: String,
+    pub call_targets: Vec<String>,
+    pub regions: Vec<RegionGraphJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionGraphJson {
+    pub id: u32,
+    pub parent_node: Option<u32>,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm_index: Option<usize>,
+    pub args: Vec<PortJson>,
+    pub results: Vec<PortJson>,
+    pub nodes: Vec<NodeGraphJson>,
+    pub edges: Vec<EdgeGraphJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortJson {
+    pub index: u16,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub is_linear: bool,
+    pub cap_resource: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGraphJson {
+    pub id: u32,
+    pub kind: String,
+    pub label: String,
+    pub child_regions: Vec<u32>,
+    pub inputs: Vec<PortJson>,
+    pub outputs: Vec<PortJson>,
+    pub is_linear_touching: bool,
+    pub provenance: ProvenanceJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lit_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lit_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bedrock: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cap_law: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_target_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject_tag: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sum_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceJson {
+    pub subgraph: Option<String>,
+    pub region: u32,
+    pub node: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeGraphJson {
+    pub from: EndpointJson,
+    pub to: EndpointJson,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub is_linear: bool,
+    pub cap_resource: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EndpointJson {
+    RegionArg { region: u32, port: u16 },
+    NodeOut { node: u32, port: u16 },
+    NodeIn { node: u32, port: u16 },
+    RegionResult { region: u32, port: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoleGraphJson {
+    pub hole_id: u32,
+    pub region: u32,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub dst: EndpointJson,
+    pub legal_sources: LegalSources,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearObligationJson {
+    pub src: EndpointJson,
+    pub resource: String,
+}
+
+fn port_from_type(index: u16, ty: &Type) -> PortJson {
+    PortJson {
+        index,
+        ty: format_type(ty),
+        is_linear: ty.is_linear(),
+        cap_resource: match ty {
+            Type::Cap(res) => Some(res.name().to_string()),
+            _ => None,
+        },
+    }
+}
+
+fn ports_from_slice(types: &[Type]) -> Vec<PortJson> {
+    types
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| port_from_type(i as u16, ty))
+        .collect()
+}
+
+fn endpoint_from_src(src: SrcPort) -> EndpointJson {
+    match src {
+        SrcPort::RegionArg(rid, port) => EndpointJson::RegionArg {
+            region: rid.0,
+            port,
+        },
+        SrcPort::NodeOut(nid, port) => EndpointJson::NodeOut {
+            node: nid.0,
+            port,
+        },
+    }
+}
+
+fn endpoint_from_dst(dst: DstPort) -> EndpointJson {
+    match dst {
+        DstPort::NodeIn(nid, port) => EndpointJson::NodeIn {
+            node: nid.0,
+            port,
+        },
+        DstPort::RegionResult(rid, port) => EndpointJson::RegionResult {
+            region: rid.0,
+            port,
+        },
+    }
+}
+
+fn resolve_src_type(prog: &Program, src: SrcPort) -> Option<Type> {
+    match src {
+        SrcPort::RegionArg(rid, port) => prog
+            .regions
+            .get(&rid)
+            .and_then(|reg| reg.args.get(port as usize))
+            .cloned(),
+        SrcPort::NodeOut(nid, port) => prog
+            .nodes
+            .get(&nid)
+            .and_then(|node| node.output_types().get(port as usize).cloned()),
+    }
+}
+
+fn effect_label_single(mask: EffectMask) -> Option<String> {
+    let names = format_effect_names(mask);
+    if names.is_empty() {
+        Some("pure".to_string())
+    } else {
+        Some(names.join(","))
+    }
+}
+
+fn format_cap_law(law: CapLaw) -> String {
+    match law {
+        CapLaw::Preserve => "preserve".to_string(),
+        CapLaw::MintDerived { parent, child } => {
+            format!("mint_derived({}->{})", parent.name(), child.name())
+        }
+        CapLaw::Destroy { target } => format!("destroy({})", target.name()),
+    }
+}
+
+fn format_lit_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(4 + bytes.len() * 2);
+    s.push_str("#x\"");
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s.push('"');
+    s
+}
+
+fn region_role_map(prog: &Program) -> BTreeMap<RegionId, (&'static str, Option<usize>)> {
+    let mut map = BTreeMap::new();
+    map.insert(prog.body, ("body", None));
+    for node in prog.nodes.values() {
+        match &node.kind {
+            NodeKind::Gamma { branches, .. } => {
+                map.insert(branches[0], ("gamma_false", None));
+                map.insert(branches[1], ("gamma_true", None));
+            }
+            NodeKind::Theta { body, .. } => {
+                map.insert(*body, ("theta_body", None));
+            }
+            NodeKind::Match { arms, .. } => {
+                for (arm_idx, &arm_rid) in arms.iter().enumerate() {
+                    map.insert(arm_rid, ("match_arm", Some(arm_idx)));
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn build_node_json(
+    node: &Node,
+    subgraph_hex: Option<&str>,
+    known_names: &BTreeMap<SubgraphHash, String>,
+) -> NodeGraphJson {
+    let input_types = node.input_types();
+    let output_types = node.output_types();
+    let inputs = ports_from_slice(&input_types);
+    let outputs = ports_from_slice(&output_types);
+    let is_linear_touching =
+        inputs.iter().any(|p| p.is_linear) || outputs.iter().any(|p| p.is_linear);
+    let child_regions: Vec<u32> = node.child_regions().into_iter().map(|r| r.0).collect();
+
+    let mut out = NodeGraphJson {
+        id: node.id.0,
+        kind: String::new(),
+        label: String::new(),
+        child_regions,
+        inputs,
+        outputs,
+        is_linear_touching,
+        provenance: ProvenanceJson {
+            subgraph: subgraph_hex.map(str::to_string),
+            region: node.region.0,
+            node: node.id.0,
+        },
+        lit_kind: None,
+        lit_value: None,
+        prim: None,
+        bedrock: None,
+        contract_id: None,
+        cap_law: None,
+        effect: None,
+        call_target: None,
+        call_target_name: None,
+        inject_tag: None,
+        sum_type: None,
+        hole_type: None,
+    };
+
+    match &node.kind {
+        NodeKind::Const(lit) => {
+            out.kind = "const".to_string();
+            let (lk, lv, short) = match lit {
+                Lit::I64(v) => ("i64", v.to_string(), format!("const {v}")),
+                Lit::Bool(b) => ("bool", b.to_string(), format!("const {b}")),
+                Lit::Str(s) => ("str", s.clone(), format!("const {s:?}")),
+                Lit::Bytes(b) => {
+                    let hx = format_lit_bytes(b);
+                    let preview = if b.len() > 8 {
+                        format!("const bytes[{}]", b.len())
+                    } else {
+                        format!("const {hx}")
+                    };
+                    ("bytes", hx, preview)
+                }
+            };
+            out.label = short;
+            out.lit_kind = Some(lk.to_string());
+            out.lit_value = Some(lv);
+        }
+        NodeKind::PrimOp(op) => {
+            let pname = op.name();
+            out.kind = "prim".to_string();
+            out.label = format!("prim {pname}");
+            out.prim = Some(pname.to_string());
+        }
+        NodeKind::BedrockCall(id) => {
+            let bname = id.name();
+            out.kind = "bedrock".to_string();
+            out.label = format!("bedrock {bname}");
+            out.bedrock = Some(bname.to_string());
+            out.contract_id = Some(id.contract_id().to_string());
+            out.cap_law = Some(format_cap_law(id.cap_law()));
+            out.effect = effect_label_single(id.effect());
+        }
+        NodeKind::Call {
+            target, effects, ..
+        } => {
+            let target_hex = target.to_hex();
+            let target_name = known_names.get(target).cloned();
+            let display = target_name
+                .as_deref()
+                .map(|n| format!("call @{n}"))
+                .unwrap_or_else(|| format!("call #{}", &target_hex[..12]));
+            out.kind = "call".to_string();
+            out.label = display;
+            out.call_target = Some(target_hex);
+            out.call_target_name = target_name;
+            out.effect = effect_label_single(*effects);
+        }
+        NodeKind::Gamma { .. } => {
+            out.kind = "gamma".to_string();
+            out.label = "gamma".to_string();
+        }
+        NodeKind::Theta { .. } => {
+            out.kind = "theta".to_string();
+            out.label = "theta".to_string();
+        }
+        NodeKind::Inject { variants, tag } => {
+            out.kind = "inject".to_string();
+            out.label = format!("inject {tag}");
+            out.inject_tag = Some(*tag);
+            out.sum_type = Some(format_type(&Type::Sum(variants.clone())));
+        }
+        NodeKind::Match { variants, .. } => {
+            out.kind = "match".to_string();
+            out.label = format!("match ({} arms)", variants.len());
+            out.sum_type = Some(format_type(&Type::Sum(variants.clone())));
+        }
+        NodeKind::Hole(ty) => {
+            let ts = format_type(ty);
+            out.kind = "hole".to_string();
+            out.label = format!("?h{} : {ts}", node.id.0);
+            out.hole_type = Some(ts);
+        }
+    }
+
+    out
+}
+
+fn build_program_subgraph_json(
+    prog: &Program,
+    hash: Option<SubgraphHash>,
+    derived_effects: Option<EffectMask>,
+    name: Option<String>,
+    is_root: bool,
+    known_names: &BTreeMap<SubgraphHash, String>,
+) -> SubgraphGraphJson {
+    let hash_hex = hash.map(|h| h.to_hex());
+    let role_map = region_role_map(prog);
+    let mut regions = Vec::with_capacity(prog.regions.len());
+
+    for (&rid, reg) in &prog.regions {
+        let (role, arm_index) = role_map
+            .get(&rid)
+            .copied()
+            .unwrap_or(("region", None));
+        let args = ports_from_slice(&reg.args);
+        let results = ports_from_slice(&reg.results);
+
+        let mut nodes = Vec::with_capacity(reg.nodes.len());
+        let mut edges = Vec::new();
+
+        for &nid in &reg.nodes {
+            if let Some(node) = prog.nodes.get(&nid) {
+                nodes.push(build_node_json(node, hash_hex.as_deref(), known_names));
+                for (port_idx, &src) in node.inputs.iter().enumerate() {
+                    let src_ty = resolve_src_type(prog, src);
+                    let (ty_str, is_linear, cap_res) = match src_ty {
+                        Some(ref t) => (
+                            format_type(t),
+                            t.is_linear(),
+                            match t {
+                                Type::Cap(r) => Some(r.name().to_string()),
+                                _ => None,
+                            },
+                        ),
+                        None => ("unknown".to_string(), false, None),
+                    };
+                    edges.push(EdgeGraphJson {
+                        from: endpoint_from_src(src),
+                        to: EndpointJson::NodeIn {
+                            node: nid.0,
+                            port: port_idx as u16,
+                        },
+                        ty: ty_str,
+                        is_linear,
+                        cap_resource: cap_res,
+                    });
+                }
+            }
+        }
+
+        for (res_idx, &src) in reg.result_srcs.iter().enumerate() {
+            let src_ty = resolve_src_type(prog, src)
+                .or_else(|| reg.results.get(res_idx).cloned());
+            let (ty_str, is_linear, cap_res) = match src_ty {
+                Some(ref t) => (
+                    format_type(t),
+                    t.is_linear(),
+                    match t {
+                        Type::Cap(r) => Some(r.name().to_string()),
+                        _ => None,
+                    },
+                ),
+                None => ("unknown".to_string(), false, None),
+            };
+            edges.push(EdgeGraphJson {
+                from: endpoint_from_src(src),
+                to: EndpointJson::RegionResult {
+                    region: rid.0,
+                    port: res_idx as u16,
+                },
+                ty: ty_str,
+                is_linear,
+                cap_resource: cap_res,
+            });
+        }
+
+        regions.push(RegionGraphJson {
+            id: rid.0,
+            parent_node: reg.parent.map(|n| n.0),
+            role: role.to_string(),
+            arm_index,
+            args,
+            results,
+            nodes,
+            edges,
+        });
+    }
+
+    let call_targets: Vec<String> = prog.call_targets().into_iter().map(|h| h.to_hex()).collect();
+
+    SubgraphGraphJson {
+        hash: hash_hex,
+        name,
+        is_root,
+        declared_effects: prog.declared_effects.bits(),
+        declared_effect_names: format_effect_names(prog.declared_effects),
+        derived_effects: derived_effects.map(EffectMask::bits),
+        derived_effect_names: derived_effects
+            .map(format_effect_names)
+            .unwrap_or_default(),
+        body_region: prog.body.0,
+        sexpr: print_program(prog),
+        call_targets,
+        regions,
+    }
+}
+
+pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
+    let known_names = bundle.known_names_map();
+    let root_hashes: BTreeSet<SubgraphHash> = bundle.roots.iter().map(|r| r.hash).collect();
+    let mut emitted = BTreeSet::new();
+    let mut subgraphs = Vec::with_capacity(bundle.objects.len());
+
+    // Emit ROOTS first in canonical ROOTS order.
+    for r in &bundle.roots {
+        if emitted.insert(r.hash) {
+            let committed = &bundle.objects[&r.hash];
+            subgraphs.push(build_program_subgraph_json(
+                &committed.program,
+                Some(r.hash),
+                Some(committed.derived_effects),
+                Some(r.name.clone()),
+                true,
+                &known_names,
+            ));
+        }
+    }
+
+    // Emit remaining closure objects in ascending hash order.
+    for (&h, committed) in &bundle.objects {
+        if emitted.insert(h) {
+            subgraphs.push(build_program_subgraph_json(
+                &committed.program,
+                Some(h),
+                Some(committed.derived_effects),
+                known_names.get(&h).cloned(),
+                root_hashes.contains(&h),
+                &known_names,
+            ));
+        }
+    }
+
+    let report = bundle.inspect_report();
+    GraphJsonDocument {
+        schema_version: GRAPH_JSON_SCHEMA_VERSION,
+        source_kind: "bundle".to_string(),
+        bundle: Some(BundleGraphMeta {
+            bundle_id: report.bundle_id,
+            bundle_version: report.bundle_version,
+            hash_version: report.hash_version,
+            file_bytes: report.file_bytes,
+            signature_status: report.signature_status,
+            meta: report.meta,
+            sidecars_present: report.sidecars_present,
+            roots: report.roots,
+            names: report.names,
+        }),
+        entry: bundle.roots.first().map(|r| r.hash.to_hex()),
+        subgraphs,
+        open_holes: Vec::new(),
+        open_linear_obligations: Vec::new(),
+    }
+}
+
+pub fn from_store_target(
+    store: &Store,
+    root: &CommittedProgram,
+    root_name: Option<&str>,
+) -> Result<GraphJsonDocument, String> {
+    let mut known_names: BTreeMap<SubgraphHash, String> = BTreeMap::new();
+    if let Ok(names) = store.list_names() {
+        for (n, h) in names {
+            known_names.entry(h).or_insert(n);
+        }
+    }
+    let root_hash = SubgraphHash(root.hash);
+    if let Some(rn) = root_name {
+        known_names.insert(root_hash, rn.to_string());
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let mut order = Vec::new();
+    visited.insert(root_hash);
+    queue.push_back(root_hash);
+
+    let mut loaded = BTreeMap::new();
+    loaded.insert(root_hash, root.clone());
+
+    while let Some(curr) = queue.pop_front() {
+        order.push(curr);
+        let deps = loaded[&curr].program.call_targets();
+        for dep in deps {
+            if visited.insert(dep) {
+                let callee = store.resolve(dep).map_err(|e| e.to_string())?;
+                loaded.insert(dep, callee);
+                queue.push_back(dep);
+            }
+        }
+    }
+
+    let mut subgraphs = Vec::with_capacity(order.len());
+    for h in order {
+        let committed = &loaded[&h];
+        let name = if h == root_hash {
+            root_name
+                .map(str::to_string)
+                .or_else(|| known_names.get(&h).cloned())
+        } else {
+            known_names.get(&h).cloned()
+        };
+        subgraphs.push(build_program_subgraph_json(
+            &committed.program,
+            Some(h),
+            Some(committed.derived_effects),
+            name,
+            h == root_hash,
+            &known_names,
+        ));
+    }
+
+    Ok(GraphJsonDocument {
+        schema_version: GRAPH_JSON_SCHEMA_VERSION,
+        source_kind: "store".to_string(),
+        bundle: None,
+        entry: Some(root_hash.to_hex()),
+        subgraphs,
+        open_holes: Vec::new(),
+        open_linear_obligations: Vec::new(),
+    })
+}
+
+pub fn from_committed(committed: &CommittedProgram, name: Option<&str>) -> GraphJsonDocument {
+    let hash = SubgraphHash(committed.hash);
+    let mut known_names = BTreeMap::new();
+    if let Some(n) = name {
+        known_names.insert(hash, n.to_string());
+    }
+    let sg = build_program_subgraph_json(
+        &committed.program,
+        Some(hash),
+        Some(committed.derived_effects),
+        name.map(str::to_string),
+        true,
+        &known_names,
+    );
+    GraphJsonDocument {
+        schema_version: GRAPH_JSON_SCHEMA_VERSION,
+        source_kind: "sexpr".to_string(),
+        bundle: None,
+        entry: Some(hash.to_hex()),
+        subgraphs: vec![sg],
+        open_holes: Vec::new(),
+        open_linear_obligations: Vec::new(),
+    }
+}
+
+pub fn from_editor(editor: &Editor) -> GraphJsonDocument {
+    let prog = editor.program();
+    let known_names = BTreeMap::new();
+    let sg = build_program_subgraph_json(prog, None, None, None, true, &known_names);
+
+    let open_holes = editor
+        .open_holes()
+        .into_iter()
+        .map(|(hole, ty, dst)| HoleGraphJson {
+            hole_id: hole.0,
+            region: prog.nodes[&hole].region.0,
+            ty: format_type(&ty),
+            dst: endpoint_from_dst(dst),
+            legal_sources: editor.legal_sources(dst),
+        })
+        .collect();
+
+    let open_linear_obligations = editor
+        .open_linear_obligations()
+        .into_iter()
+        .map(|(src, res)| LinearObligationJson {
+            src: endpoint_from_src(src),
+            resource: res.name().to_string(),
+        })
+        .collect();
+
+    GraphJsonDocument {
+        schema_version: GRAPH_JSON_SCHEMA_VERSION,
+        source_kind: "session".to_string(),
+        bundle: None,
+        entry: None,
+        subgraphs: vec![sg],
+        open_holes,
+        open_linear_obligations,
+    }
+}

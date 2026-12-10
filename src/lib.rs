@@ -5,6 +5,7 @@ pub mod check;
 pub mod cloud;
 pub mod edit;
 pub mod embed_demo;
+pub mod graph_json;
 pub mod hash;
 pub mod interp;
 pub mod ir;

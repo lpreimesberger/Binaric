@@ -82,7 +82,7 @@ fn format_effects(effects: EffectMask) -> String {
     format!("[{}]", flags.join(" "))
 }
 
-fn format_type(ty: &Type) -> String {
+pub fn format_type(ty: &Type) -> String {
     match ty {
         Type::I64 => "i64".to_string(),
         Type::Bool => "bool".to_string(),

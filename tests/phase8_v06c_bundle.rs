@@ -4,6 +4,7 @@ use binaric::bundle::{
 };
 use binaric::cloud::{audit_cloud_function, check_policy, init_cloud_demo_store, MemoryResolver};
 use binaric::edit::Editor;
+use binaric::graph_json::{GraphJsonDocument, GRAPH_JSON_SCHEMA_VERSION};
 use binaric::hash::{
     canonicalize_and_hash, decode_and_verify_canonical, decode_canonical_bytes, CommittedProgram,
     DecodeError, HASH_DOMAIN_TAG, HASH_FORMAT_VERSION,
@@ -1341,4 +1342,255 @@ fn v06c_cli_run_import_inspect_and_cloud_bundle() {
 
     // Clean check of `MemoryResolver` usage
     let _ = MemoryResolver::from_root(&src_store.get(fsh).unwrap(), &src_store).unwrap();
+}
+
+#[test]
+fn v06c_graph_json_export_contract() {
+    let bin = env!("CARGO_BIN_EXE_binaric");
+    let tmp = TempDir::new("graph_json");
+    let store_dir = tmp.path.join("store");
+    let store = Store::open(&store_dir).unwrap();
+    init_cloud_demo_store(&store).unwrap();
+
+    let cloud_bnr = tmp.path.join("cloud.bnr");
+    let exp = Command::new(bin)
+        .args([
+            "store",
+            "export",
+            "api_handler",
+            "-o",
+            cloud_bnr.to_str().unwrap(),
+            "--store",
+            store_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(exp.status.success());
+
+    // Cannot combine --graph-json and --sexpr on bundle inspect
+    let bad_combo = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            cloud_bnr.to_str().unwrap(),
+            "--graph-json",
+            "--sexpr",
+            "api_handler",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_combo.status.success());
+
+    // 1. `bundle inspect --graph-json`
+    let gj_bundle = Command::new(bin)
+        .args(["bundle", "inspect", cloud_bnr.to_str().unwrap(), "--graph-json"])
+        .output()
+        .unwrap();
+    assert!(
+        gj_bundle.status.success(),
+        "bundle inspect --graph-json failed: {}",
+        String::from_utf8_lossy(&gj_bundle.stderr)
+    );
+    let doc_bundle: GraphJsonDocument = serde_json::from_slice(&gj_bundle.stdout).unwrap();
+    assert_eq!(doc_bundle.schema_version, GRAPH_JSON_SCHEMA_VERSION);
+    assert_eq!(doc_bundle.source_kind, "bundle");
+    assert!(doc_bundle.bundle.is_some());
+    assert_eq!(doc_bundle.subgraphs.len(), 4);
+    assert!(doc_bundle.open_holes.is_empty());
+
+    let api_sg = &doc_bundle.subgraphs[0];
+    assert_eq!(api_sg.name.as_deref(), Some("api_handler"));
+    assert!(api_sg.is_root);
+    let roles: Vec<&str> = api_sg.regions.iter().map(|r| r.role.as_str()).collect();
+    assert!(roles.contains(&"body"));
+    assert!(roles.contains(&"gamma_false"));
+    assert!(roles.contains(&"gamma_true"));
+    let all_nodes: Vec<_> = api_sg.regions.iter().flat_map(|r| &r.nodes).collect();
+    assert!(all_nodes
+        .iter()
+        .any(|n| n.kind == "call" && n.call_target_name.as_deref() == Some("auth_check")));
+    assert!(api_sg
+        .regions
+        .iter()
+        .flat_map(|r| &r.edges)
+        .any(|e| e.is_linear && e.cap_resource.as_deref() == Some("http")));
+
+    // 2. `store show --graph-json`
+    let gj_store = Command::new(bin)
+        .args([
+            "store",
+            "show",
+            "api_handler",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--graph-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gj_store.status.success(),
+        "store show --graph-json failed: {}",
+        String::from_utf8_lossy(&gj_store.stderr)
+    );
+    let doc_store: GraphJsonDocument = serde_json::from_slice(&gj_store.stdout).unwrap();
+    assert_eq!(doc_store.source_kind, "store");
+    assert!(doc_store.bundle.is_none());
+    assert_eq!(doc_store.subgraphs.len(), 4);
+    assert_eq!(doc_store.subgraphs[0].name.as_deref(), Some("api_handler"));
+
+    // 3. `session show --graph-json` with open holes & linear obligations
+    let sess_path = tmp.path.join("edit.session.json");
+    let snew = Command::new(bin)
+        .args([
+            "session",
+            "new",
+            sess_path.to_str().unwrap(),
+            "io",
+            "cap:stdout",
+            "cap:stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(snew.status.success());
+
+    let bad_sess_combo = Command::new(bin)
+        .args([
+            "session",
+            "show",
+            sess_path.to_str().unwrap(),
+            "--graph-json",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_sess_combo.status.success());
+
+    let gj_sess = Command::new(bin)
+        .args(["session", "show", sess_path.to_str().unwrap(), "--graph-json"])
+        .output()
+        .unwrap();
+    assert!(gj_sess.status.success());
+    let doc_sess: GraphJsonDocument = serde_json::from_slice(&gj_sess.stdout).unwrap();
+    assert_eq!(doc_sess.schema_version, 1);
+    assert_eq!(doc_sess.source_kind, "session");
+    assert!(doc_sess.entry.is_none());
+    assert_eq!(doc_sess.open_holes.len(), 1);
+    assert_eq!(doc_sess.open_holes[0].ty, "(cap stdout)");
+    assert_eq!(doc_sess.open_linear_obligations.len(), 1);
+    assert_eq!(doc_sess.open_linear_obligations[0].resource, "stdout");
+
+    // 4. `check --graph-json` on a Match program verifying `match_arm` + `arm_index`
+    let match_sexpr_path = tmp.path.join("match3.sexpr");
+    std::fs::write(
+        &match_sexpr_path,
+        r#"(program [] ((%s (sum () (i64) (bool)))) -> (i64)
+  (%r
+    (match %s
+      (arm 0 () (%k0 (const i64 10)) (results %k0))
+      (arm 1 (%v) (%k1 (const i64 20)) (%s1 (prim add %v %k1)) (results %s1))
+      (arm 2 (%b)
+        (%k2 (const i64 1))
+        (%k3 (const i64 0))
+        (%rv (gamma %b ((%x i64 %k2) (%y i64 %k3)) -> (i64)
+          (branch false ((%fx i64) (%fy i64)) -> (i64) (results %fy))
+          (branch true ((%tx i64) (%ty i64)) -> (i64) (results %tx))))
+        (results %rv))))
+  (results %r))"#,
+    )
+    .unwrap();
+    let gj_check = Command::new(bin)
+        .args(["check", match_sexpr_path.to_str().unwrap(), "--graph-json"])
+        .output()
+        .unwrap();
+    assert!(
+        gj_check.status.success(),
+        "check --graph-json failed: {}",
+        String::from_utf8_lossy(&gj_check.stderr)
+    );
+    let doc_check: GraphJsonDocument = serde_json::from_slice(&gj_check.stdout).unwrap();
+    assert_eq!(doc_check.source_kind, "sexpr");
+    let arm_indices: Vec<Option<usize>> = doc_check.subgraphs[0]
+        .regions
+        .iter()
+        .filter(|r| r.role == "match_arm")
+        .map(|r| r.arm_index)
+        .collect();
+    assert_eq!(arm_indices, vec![Some(0), Some(1), Some(2)]);
+
+    // 5. Live `trace_emit` provenance 1-to-1 match against `bundle inspect --graph-json`
+    let trace_prog = commit_sexpr(
+        r#"(program [io] ((%l (cap log)) (%flag bool)) -> ((cap log))
+  (%lout
+    (gamma %flag ((%gl (cap log) %l)) -> ((cap log))
+      (branch false ((%fl (cap log))) -> ((cap log))
+        (results %fl))
+      (branch true ((%tl (cap log))) -> ((cap log))
+        (%lvl (const i64 3))
+        (%msg (const bytes #x"70696e67"))
+        (%tl1 (bedrock trace_emit %tl %lvl %msg))
+        (results %tl1))))
+  (results %lout))"#,
+    );
+    let th = store.put(&trace_prog).unwrap();
+    store.bind_name("trace_demo", th).unwrap();
+    let trace_bnr = tmp.path.join("trace.bnr");
+    let trace_jsonl = tmp.path.join("trace.jsonl");
+    assert!(Command::new(bin)
+        .args([
+            "store",
+            "export",
+            "trace_demo",
+            "-o",
+            trace_bnr.to_str().unwrap(),
+            "--store",
+            store_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let run_tr = Command::new(bin)
+        .args([
+            "run",
+            trace_bnr.to_str().unwrap(),
+            "--trace-out",
+            trace_jsonl.to_str().unwrap(),
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_tr.status.success(),
+        "run trace bundle failed: {}",
+        String::from_utf8_lossy(&run_tr.stderr)
+    );
+
+    let gj_trace = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            trace_bnr.to_str().unwrap(),
+            "--graph-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(gj_trace.status.success());
+    let doc_trace: GraphJsonDocument = serde_json::from_slice(&gj_trace.stdout).unwrap();
+
+    let rec_line = std::fs::read_to_string(&trace_jsonl).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(rec_line.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["level"], 3);
+    assert_eq!(rec["msg_hex"], "70696e67");
+
+    let trace_node = doc_trace.subgraphs[0]
+        .regions
+        .iter()
+        .flat_map(|r| &r.nodes)
+        .find(|n| n.bedrock.as_deref() == Some("trace_emit"))
+        .expect("trace_emit node present in graph-json");
+    assert_eq!(trace_node.provenance.subgraph.as_deref(), rec["subgraph"].as_str());
+    assert_eq!(u64::from(trace_node.provenance.region), rec["region"].as_u64().unwrap());
+    assert_eq!(u64::from(trace_node.provenance.node), rec["node"].as_u64().unwrap());
+    assert!(trace_node.provenance.region > 0);
 }

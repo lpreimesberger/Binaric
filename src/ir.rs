@@ -338,6 +338,37 @@ impl PrimOp {
         true
     }
 
+    pub const fn name(&self) -> &'static str {
+        match self {
+            PrimOp::Add => "add",
+            PrimOp::Sub => "sub",
+            PrimOp::Mul => "mul",
+            PrimOp::BitAnd => "bitand",
+            PrimOp::Eq => "eq",
+            PrimOp::Lt => "lt",
+            PrimOp::StrEq => "str_eq",
+            PrimOp::StrConcat => "str_concat",
+            PrimOp::I64ToStr => "i64_to_str",
+            PrimOp::Not => "not",
+            PrimOp::And => "and",
+            PrimOp::Or => "or",
+            PrimOp::BytesLen => "bytes_len",
+            PrimOp::BytesEq => "bytes_eq",
+            PrimOp::BytesConcat => "bytes_concat",
+            PrimOp::BytesAt => "bytes_at",
+            PrimOp::BytesSlice => "bytes_slice",
+            PrimOp::BytesOfU8 => "bytes_of_u8",
+            PrimOp::StrAsBytes => "str_as_bytes",
+            PrimOp::StrFromBytes => "str_from_bytes",
+            PrimOp::BitOr => "bitor",
+            PrimOp::BitXor => "bitxor",
+            PrimOp::BitNot => "bitnot",
+            PrimOp::Shl => "shl",
+            PrimOp::ShrU => "shr_u",
+            PrimOp::ShrS => "shr_s",
+        }
+    }
+
     pub const fn wire_code(&self) -> u8 {
         match self {
             PrimOp::Add => 0,

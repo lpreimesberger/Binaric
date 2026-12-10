@@ -1,7 +1,7 @@
 use crate::check::CheckError;
-use crate::hash::{canonicalize_and_hash, CommittedProgram, HashError};
+use crate::hash::{canonicalize_and_hash, CommittedProgram, HashError, HASH_FORMAT_VERSION};
 use crate::interp::{InterpError, SubgraphResolver};
-use crate::ir::{EffectMask, NodeKind, SubgraphHash};
+use crate::ir::{EffectMask, NodeKind, Program, SubgraphHash};
 use crate::sexpr::{
     parse_program, print_program, CallTargetResolver, ParseError, ResolvedCallTarget,
 };
@@ -32,9 +32,26 @@ pub enum StoreError {
     PropagationRejected(String),
     #[error("ambiguous hash prefix '{prefix}' matches {count} objects")]
     AmbiguousPrefix { prefix: String, count: usize },
+    #[error("unsupported store hash format version {found} (expected {expected}); run `binaric store migrate`")]
+    UnsupportedHashVersion { found: u32, expected: u32 },
+}
+
+pub const CURRENT_HASH_VERSION: u32 = HASH_FORMAT_VERSION;
+
+fn default_legacy_hash_version() -> u32 {
+    1
 }
 
 pub type ManifestEntrySummary = (String, SubgraphHash, EffectMask, Vec<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateReport {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub objects_migrated: usize,
+    pub names_updated: usize,
+    pub mapping: BTreeMap<SubgraphHash, SubgraphHash>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BulkPropagateReport {
@@ -45,10 +62,22 @@ pub struct BulkPropagateReport {
     pub skipped: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
+    #[serde(default = "default_legacy_hash_version")]
+    pub hash_version: u32,
     pub names: BTreeMap<String, SubgraphHash>,
     pub history: BTreeMap<String, Vec<SubgraphHash>>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            hash_version: CURRENT_HASH_VERSION,
+            names: BTreeMap::new(),
+            history: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +188,9 @@ impl Store {
     }
 
     pub fn get(&self, hash: SubgraphHash) -> Result<CommittedProgram, StoreError> {
+        if self.manifest_path().exists() {
+            let _ = self.load_manifest()?;
+        }
         let bin_path = self.bin_path(hash);
         let sexpr_path = self.sexpr_path(hash);
         if !bin_path.exists() || !sexpr_path.exists() {
@@ -278,7 +310,7 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn load_manifest(&self) -> Result<Manifest, StoreError> {
+    fn load_manifest_raw(&self) -> Result<Manifest, StoreError> {
         let path = self.manifest_path();
         if !path.exists() {
             return Ok(Manifest::default());
@@ -287,10 +319,129 @@ impl Store {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    pub fn load_manifest(&self) -> Result<Manifest, StoreError> {
+        let manifest = self.load_manifest_raw()?;
+        if manifest.hash_version != CURRENT_HASH_VERSION {
+            return Err(StoreError::UnsupportedHashVersion {
+                found: manifest.hash_version,
+                expected: CURRENT_HASH_VERSION,
+            });
+        }
+        Ok(manifest)
+    }
+
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(manifest)?;
         atomic_write(&self.manifest_path(), &bytes)?;
         Ok(())
+    }
+
+    /// Re-hashes all `.sexpr` objects and updates `manifest.json` (`names`, `history`, `hash_version`).
+    pub fn migrate(&self) -> Result<MigrateReport, StoreError> {
+        let mut manifest = self.load_manifest_raw()?;
+        let from_version = manifest.hash_version;
+
+        let mut programs: BTreeMap<SubgraphHash, Program> = BTreeMap::new();
+        if self.objects_dir().exists() {
+            for entry in std::fs::read_dir(self.objects_dir())? {
+                let entry = entry?;
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if let Some(stem) = s.strip_suffix(".sexpr") {
+                    if let Ok(old_hash) = SubgraphHash::from_hex(stem) {
+                        let sexpr_text = std::fs::read_to_string(entry.path())?;
+                        let prog = parse_program(&sexpr_text)?;
+                        programs.insert(old_hash, prog);
+                    }
+                }
+            }
+        }
+
+        // Topological sort by Call edges so callees are migrated before callers.
+        let mut remaining: BTreeMap<SubgraphHash, Program> = programs;
+        let mut deps_map: BTreeMap<SubgraphHash, BTreeSet<SubgraphHash>> = BTreeMap::new();
+        for (&old_hash, prog) in &remaining {
+            let mut deps = prog.call_targets();
+            deps.remove(&old_hash);
+            deps_map.insert(old_hash, deps);
+        }
+
+        let mut order: Vec<(SubgraphHash, Program)> = Vec::with_capacity(remaining.len());
+        let mut done: BTreeSet<SubgraphHash> = BTreeSet::new();
+        while !remaining.is_empty() {
+            let ready: Vec<SubgraphHash> = remaining
+                .keys()
+                .copied()
+                .filter(|h| {
+                    deps_map[h]
+                        .iter()
+                        .all(|d| !remaining.contains_key(d) || done.contains(d))
+                })
+                .collect();
+            if ready.is_empty() {
+                let stuck = remaining.keys().next().copied().unwrap();
+                return Err(StoreError::LinkMismatch {
+                    target: stuck.to_hex(),
+                    reason: "cycle among stored call targets during migrate".to_string(),
+                });
+            }
+            for h in ready {
+                if let Some(p) = remaining.remove(&h) {
+                    done.insert(h);
+                    order.push((h, p));
+                }
+            }
+        }
+
+        let mut mapping: BTreeMap<SubgraphHash, SubgraphHash> = BTreeMap::new();
+        let mut new_hashes: BTreeSet<SubgraphHash> = BTreeSet::new();
+        for (old_hash, mut prog) in order {
+            for node in prog.nodes.values_mut() {
+                if let NodeKind::Call { target, .. } = &mut node.kind {
+                    if let Some(&new_target) = mapping.get(target) {
+                        *target = new_target;
+                    }
+                }
+            }
+            let committed = canonicalize_and_hash(&prog)?;
+            let new_hash = SubgraphHash(committed.hash);
+            let sexpr_text = print_program(&committed.program);
+            atomic_write(&self.bin_path(new_hash), &committed.canonical_bytes)?;
+            atomic_write(&self.sexpr_path(new_hash), sexpr_text.as_bytes())?;
+            mapping.insert(old_hash, new_hash);
+            new_hashes.insert(new_hash);
+        }
+
+        for hash_slot in manifest.names.values_mut() {
+            if let Some(&new_h) = mapping.get(hash_slot) {
+                *hash_slot = new_h;
+            }
+        }
+        for hist in manifest.history.values_mut() {
+            let mut remapped = Vec::with_capacity(hist.len());
+            for old_h in hist.iter().copied() {
+                let mapped = mapping.get(&old_h).copied().unwrap_or(old_h);
+                push_dedup(&mut remapped, mapped);
+            }
+            *hist = remapped;
+        }
+        manifest.hash_version = CURRENT_HASH_VERSION;
+        self.save_manifest(&manifest)?;
+
+        for old_hash in mapping.keys().copied() {
+            if !new_hashes.contains(&old_hash) {
+                let _ = std::fs::remove_file(self.bin_path(old_hash));
+                let _ = std::fs::remove_file(self.sexpr_path(old_hash));
+            }
+        }
+
+        Ok(MigrateReport {
+            from_version,
+            to_version: CURRENT_HASH_VERSION,
+            objects_migrated: mapping.len(),
+            names_updated: manifest.names.len(),
+            mapping,
+        })
     }
 
     pub fn deps_of(&self, hash: SubgraphHash) -> Result<BTreeSet<SubgraphHash>, StoreError> {

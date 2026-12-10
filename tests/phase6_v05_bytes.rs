@@ -174,14 +174,15 @@ fn format_cli_arg(arg: &HostArg) -> String {
         HostArg::Str(s) => s.clone(),
         HostArg::Bytes(b) => format!("#x\"{}\"", encode_hex(b)),
         HostArg::Cap(r) => format!("cap:{r:?}").to_ascii_lowercase(),
+        HostArg::Sum { .. } => panic!("sum CLI args are not supported in phase6_v05_bytes"),
     }
 }
 
 fn parse_cli_outputs(stdout: &str, result_tys: &[Type]) -> Vec<HostResult> {
     let non_cap_tys: Vec<Type> = result_tys
         .iter()
-        .copied()
         .filter(|t| !t.is_linear())
+        .cloned()
         .collect();
     let raw_lines: Vec<&str> = stdout.split_terminator('\n').collect();
     assert_eq!(
@@ -191,7 +192,7 @@ fn parse_cli_outputs(stdout: &str, result_tys: &[Type]) -> Vec<HostResult> {
     );
     let mut out = Vec::with_capacity(result_tys.len());
     let mut line_idx = 0usize;
-    for &ty in result_tys {
+    for ty in result_tys {
         match ty {
             Type::I64 => {
                 out.push(HostResult::I64(raw_lines[line_idx].parse().unwrap()));
@@ -213,7 +214,8 @@ fn parse_cli_outputs(stdout: &str, result_tys: &[Type]) -> Vec<HostResult> {
                 out.push(HostResult::Bytes(decode_hex_lit(raw_lines[line_idx])));
                 line_idx += 1;
             }
-            Type::Cap(r) => out.push(HostResult::Cap(r)),
+            Type::Cap(r) => out.push(HostResult::Cap(*r)),
+            Type::Sum(_) => panic!("sum CLI outputs not handled in phase6_v05_bytes"),
         }
     }
     out
@@ -277,6 +279,7 @@ fn assert_pure_four_way(
                 HostArg::Str(s) => EmbedHostArg::Str(s.as_str()),
                 HostArg::Bytes(b) => EmbedHostArg::Bytes(b.as_slice()),
                 HostArg::Cap(r) => EmbedHostArg::Cap(to_embed_res(*r)),
+                HostArg::Sum { .. } => unreachable!(),
             })
             .collect();
         let mut h4 = FullEmbedHost::default();
@@ -298,6 +301,7 @@ fn assert_pure_four_way(
                 EmbedHostResult::Str(s) => HostResult::Str((*s).to_string()),
                 EmbedHostResult::Bytes(b) => HostResult::Bytes(b.to_vec()),
                 EmbedHostResult::Cap(res) => HostResult::Cap(from_embed_res(*res)),
+                EmbedHostResult::Sum { .. } => unreachable!(),
             })
             .collect();
 
@@ -904,7 +908,7 @@ fn v05_backwards_compat_hello_loop_and_flag_bytes_pool() {
     let (_ed, hello_prog) = Editor::replay_trace(&hello_loop_trace()).unwrap();
     assert_eq!(
         binaric::ir::SubgraphHash(hello_prog.hash).to_hex(),
-        "053c8b8aea29e395032fa96745a5ad1052aa9cf9206ec720a1d607a89c0f908c"
+        "d667dd966a89e13a4a5427f5e319dc4d2f4ee642c126839da185b76592efa813"
     );
 
     let hello_bc = compile_to_bytecode(&hello_prog);
@@ -913,6 +917,8 @@ fn v05_backwards_compat_hello_loop_and_flag_bytes_pool() {
     // BIRC header: [0..4]="BIRC", [4]=version(1), [5]=flags
     assert_eq!(exec_bytes[5] & (1 << 1), 0, "hello_loop must not set FLAG_BYTES_POOL");
     assert_eq!(full_bytes[5] & (1 << 1), 0, "hello_loop full must not set FLAG_BYTES_POOL");
+    assert_eq!(exec_bytes[5] & (1 << 2), 0, "hello_loop must not set FLAG_SUM_TYPES");
+    assert_eq!(full_bytes[5] & (1 << 2), 0, "hello_loop full must not set FLAG_SUM_TYPES");
 
     let bytes_lit_src = r#"(program [] () -> (bytes)
   (%b (const bytes #x"deadbeef"))

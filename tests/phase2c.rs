@@ -37,23 +37,38 @@ impl Drop for TempDir {
     }
 }
 
+fn format_phase2c_result(r: &HostResult) -> String {
+    match r {
+        HostResult::I64(v) => v.to_string(),
+        HostResult::Bool(b) => b.to_string(),
+        HostResult::Str(s) => s.clone(),
+        HostResult::Bytes(b) => {
+            use std::fmt::Write as _;
+            let mut hex = String::from("#x\"");
+            for &byte in b {
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            hex.push('"');
+            hex
+        }
+        HostResult::Cap(r) => format!("(cap {r:?})"),
+        HostResult::Sum { tag, fields, .. } => {
+            if fields.is_empty() {
+                format!("(sum {tag})")
+            } else {
+                let parts: Vec<String> = fields.iter().map(format_phase2c_result).collect();
+                format!("(sum {tag} {})", parts.join(" "))
+            }
+        }
+    }
+}
+
 fn render_results(stdout: &[String], results: &[HostResult]) -> String {
     let mut lines = stdout.to_vec();
     for r in results {
         match r {
-            HostResult::I64(v) => lines.push(v.to_string()),
-            HostResult::Bool(b) => lines.push(b.to_string()),
-            HostResult::Str(s) => lines.push(s.clone()),
-            HostResult::Bytes(b) => {
-                use std::fmt::Write as _;
-                let mut hex = String::from("#x\"");
-                for &byte in b {
-                    let _ = write!(&mut hex, "{byte:02x}");
-                }
-                hex.push('"');
-                lines.push(hex);
-            }
             HostResult::Cap(_) => {}
+            other => lines.push(format_phase2c_result(other)),
         }
     }
     lines.join("\n")

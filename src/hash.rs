@@ -1,9 +1,12 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
-    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
-    SrcPort, SubgraphHash, Type,
+    EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId, SrcPort,
+    SubgraphHash, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub const HASH_FORMAT_VERSION: u32 = 2;
+pub const HASH_DOMAIN_TAG: &[u8] = b"binaric-rvsdg-v0.6";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HashError {
@@ -51,7 +54,7 @@ pub fn canonicalize_and_hash(prog: &Program) -> Result<CommittedProgram, HashErr
     canonicalize_region(&mut work, body, &mut region_bytes, &mut region_hashes)?;
 
     let mut canonical_bytes = Vec::new();
-    canonical_bytes.extend_from_slice(b"binaric-rvsdg-v0.1");
+    canonical_bytes.extend_from_slice(HASH_DOMAIN_TAG);
     canonical_bytes.extend_from_slice(&work.declared_effects.bits().to_le_bytes());
     canonical_bytes.extend_from_slice(&region_bytes[&body]);
 
@@ -83,7 +86,14 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
         let node = &work.nodes[&nid];
         let intrinsically_live = match &node.kind {
             NodeKind::BedrockCall(_) | NodeKind::Theta { .. } | NodeKind::Call { .. } => true,
-            NodeKind::Gamma { .. } => !work.direct_node_effect(nid).is_pure(),
+            NodeKind::Gamma { .. } | NodeKind::Match { .. } => {
+                !work.direct_node_effect(nid).is_pure()
+                    || node.input_types().iter().any(Type::is_linear)
+                    || node.output_types().iter().any(Type::is_linear)
+            }
+            NodeKind::Inject { variants, .. } => {
+                variants.iter().any(|fields| fields.iter().any(Type::is_linear))
+            }
             NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => false,
         };
         if intrinsically_live && live.insert(nid) {
@@ -142,6 +152,11 @@ fn delete_region_recursive(work: &mut Program, region_id: RegionId) {
 enum CseKey {
     Const(Lit),
     PrimOp(PrimOp, Vec<SrcPort>),
+    PureInject {
+        variants: Vec<Vec<Type>>,
+        tag: u16,
+        inputs: Vec<SrcPort>,
+    },
     PureCall {
         target: SubgraphHash,
         arg_types: Vec<Type>,
@@ -161,12 +176,24 @@ fn cse_region(work: &mut Program, region_id: RegionId) {
             let key = match &node.kind {
                 NodeKind::Const(lit) => CseKey::Const(lit.clone()),
                 NodeKind::PrimOp(op) => CseKey::PrimOp(*op, node.inputs.clone()),
+                NodeKind::Inject { variants, tag }
+                    if !variants.iter().any(|fields| fields.iter().any(Type::is_linear)) =>
+                {
+                    CseKey::PureInject {
+                        variants: variants.clone(),
+                        tag: *tag,
+                        inputs: node.inputs.clone(),
+                    }
+                }
                 NodeKind::Call {
                     target,
                     arg_types,
                     result_types,
                     effects,
-                } if effects.is_pure() && !arg_types.iter().any(Type::is_linear) => {
+                } if effects.is_pure()
+                    && !arg_types.iter().any(Type::is_linear)
+                    && !result_types.iter().any(Type::is_linear) =>
+                {
                     CseKey::PureCall {
                         target: *target,
                         arg_types: arg_types.clone(),
@@ -390,21 +417,9 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             (1u8, payload)
         }
         NodeKind::BedrockCall(id) => {
-            payload.push(match id {
-                BedrockId::StdoutWrite => 0u8,
-                BedrockId::KvGet => 1u8,
-                BedrockId::KvPut => 2u8,
-                BedrockId::SecretGet => 3u8,
-                BedrockId::ClockNowMs => 4u8,
-                BedrockId::HttpRespond => 5u8,
-                BedrockId::KvLookup => 6u8,
-                BedrockId::SecretEq => 7u8,
-                BedrockId::MonoNowNs => 8u8,
-                BedrockId::SleepMs => 9u8,
-                BedrockId::StreamWrite => 10u8,
-                BedrockId::StderrWrite => 11u8,
-                BedrockId::StreamRead => 12u8,
-            });
+            let cid = id.contract_id().as_bytes();
+            payload.extend_from_slice(&(cid.len() as u32).to_le_bytes());
+            payload.extend_from_slice(cid);
             (2u8, payload)
         }
         NodeKind::Gamma {
@@ -421,7 +436,7 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             (4u8, payload)
         }
         NodeKind::Hole(ty) => {
-            encode_type(&mut payload, *ty);
+            encode_type(&mut payload, ty);
             (5u8, payload)
         }
         NodeKind::Call {
@@ -435,6 +450,22 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             encode_type_slice(&mut payload, result_types);
             payload.extend_from_slice(&effects.bits().to_le_bytes());
             (6u8, payload)
+        }
+        NodeKind::Inject { variants, tag } => {
+            encode_type(&mut payload, &Type::Sum(variants.clone()));
+            payload.extend_from_slice(&tag.to_le_bytes());
+            (7u8, payload)
+        }
+        NodeKind::Match {
+            variants,
+            forwarded_types,
+            output_types,
+            ..
+        } => {
+            encode_type(&mut payload, &Type::Sum(variants.clone()));
+            encode_type_slice(&mut payload, forwarded_types);
+            encode_type_slice(&mut payload, output_types);
+            (8u8, payload)
         }
     }
 }
@@ -486,12 +517,12 @@ fn encode_region(
 
 fn encode_type_slice(out: &mut Vec<u8>, types: &[Type]) {
     out.extend_from_slice(&(types.len() as u32).to_le_bytes());
-    for &ty in types {
+    for ty in types {
         encode_type(out, ty);
     }
 }
 
-fn encode_type(out: &mut Vec<u8>, ty: Type) {
+fn encode_type(out: &mut Vec<u8>, ty: &Type) {
     match ty {
         Type::I64 => out.push(0u8),
         Type::Bool => out.push(1u8),
@@ -529,6 +560,13 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
             out.push(3u8);
             out.push(7u8);
         }
+        Type::Sum(variants) => {
+            out.push(5u8);
+            out.extend_from_slice(&(variants.len() as u32).to_le_bytes());
+            for fields in variants {
+                encode_type_slice(out, fields);
+            }
+        }
     }
 }
 
@@ -560,7 +598,7 @@ fn encode_edge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::Region;
+    use crate::ir::{BedrockId, Region};
 
     fn make_sub_siblings(sub1_first: bool, flip_ids: bool) -> Program {
         let mut prog = Program::new_with_holes(

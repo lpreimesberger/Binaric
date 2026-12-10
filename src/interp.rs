@@ -11,6 +11,11 @@ pub enum Value {
     Str(String),
     Bytes(Vec<u8>),
     Cap { resource: ResourceId, token_id: u64 },
+    Sum {
+        variants: Vec<Vec<Type>>,
+        tag: u16,
+        fields: Vec<Value>,
+    },
 }
 
 impl Value {
@@ -21,6 +26,7 @@ impl Value {
             Value::Str(_) => Type::Str,
             Value::Bytes(_) => Type::Bytes,
             Value::Cap { resource, .. } => Type::Cap(*resource),
+            Value::Sum { variants, .. } => Type::Sum(variants.clone()),
         }
     }
 }
@@ -32,6 +38,11 @@ pub enum HostArg {
     Str(String),
     Bytes(Vec<u8>),
     Cap(ResourceId),
+    Sum {
+        variants: Vec<Vec<Type>>,
+        tag: u16,
+        fields: Vec<HostArg>,
+    },
 }
 
 impl HostArg {
@@ -42,6 +53,7 @@ impl HostArg {
             HostArg::Str(_) => Type::Str,
             HostArg::Bytes(_) => Type::Bytes,
             HostArg::Cap(r) => Type::Cap(*r),
+            HostArg::Sum { variants, .. } => Type::Sum(variants.clone()),
         }
     }
 }
@@ -53,6 +65,11 @@ pub enum HostResult {
     Str(String),
     Bytes(Vec<u8>),
     Cap(ResourceId),
+    Sum {
+        variants: Vec<Vec<Type>>,
+        tag: u16,
+        fields: Vec<HostResult>,
+    },
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -234,6 +251,120 @@ pub fn exec(
 }
 
 /// Executes a committed RVSDG program with an external subgraph resolver for `NodeKind::Call`.
+fn mint_host_arg(
+    arg: HostArg,
+    expected_ty: &Type,
+    idx: usize,
+    next_token_id: &mut u64,
+    expected_tokens: &mut BTreeMap<(ResourceId, u64), usize>,
+) -> Result<Value, InterpError> {
+    let actual_ty = arg.ty();
+    if actual_ty != *expected_ty {
+        return Err(InterpError::ArgMismatch(format!(
+            "argument {idx}: expected {expected_ty:?}, got {actual_ty:?}"
+        )));
+    }
+    match arg {
+        HostArg::I64(v) => Ok(Value::I64(v)),
+        HostArg::Bool(v) => Ok(Value::Bool(v)),
+        HostArg::Str(s) => Ok(Value::Str(s)),
+        HostArg::Bytes(b) => Ok(Value::Bytes(b)),
+        HostArg::Cap(resource) => {
+            let token_id = *next_token_id;
+            *next_token_id += 1;
+            *expected_tokens.entry((resource, token_id)).or_insert(0) += 1;
+            Ok(Value::Cap { resource, token_id })
+        }
+        HostArg::Sum {
+            variants,
+            tag,
+            fields,
+        } => {
+            let expected_fields = variants.get(tag as usize).ok_or_else(|| {
+                InterpError::ArgMismatch(format!(
+                    "argument {idx}: sum tag {tag} out of bounds for {} variant(s)",
+                    variants.len()
+                ))
+            })?;
+            if fields.len() != expected_fields.len() {
+                return Err(InterpError::ArgMismatch(format!(
+                    "argument {idx}: sum variant {tag} expected {} field(s), got {}",
+                    expected_fields.len(),
+                    fields.len()
+                )));
+            }
+            let mut minted_fields = Vec::with_capacity(fields.len());
+            for (field, field_ty) in fields.into_iter().zip(expected_fields.iter()) {
+                minted_fields.push(mint_host_arg(
+                    field,
+                    field_ty,
+                    idx,
+                    next_token_id,
+                    expected_tokens,
+                )?);
+            }
+            Ok(Value::Sum {
+                variants,
+                tag,
+                fields: minted_fields,
+            })
+        }
+    }
+}
+
+fn collect_value_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64), usize>) {
+    match val {
+        Value::Cap { resource, token_id } => {
+            *actual_tokens.entry((*resource, *token_id)).or_insert(0) += 1;
+        }
+        Value::Sum { fields, .. } => {
+            for f in fields {
+                collect_value_tokens(f, actual_tokens);
+            }
+        }
+        Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) => {}
+    }
+}
+
+fn value_to_host_result(val: Value, expected_ty: &Type, idx: usize) -> Result<HostResult, InterpError> {
+    if val.ty() != *expected_ty {
+        return Err(InterpError::RuntimeError(format!(
+            "result {idx}: expected {expected_ty:?}, got {:?}",
+            val.ty()
+        )));
+    }
+    match val {
+        Value::I64(v) => Ok(HostResult::I64(v)),
+        Value::Bool(v) => Ok(HostResult::Bool(v)),
+        Value::Str(s) => Ok(HostResult::Str(s)),
+        Value::Bytes(b) => Ok(HostResult::Bytes(b)),
+        Value::Cap { resource, .. } => Ok(HostResult::Cap(resource)),
+        Value::Sum {
+            variants,
+            tag,
+            fields,
+        } => {
+            let expected_fields = variants.get(tag as usize).ok_or_else(|| {
+                InterpError::RuntimeError(format!(
+                    "result {idx}: sum tag {tag} out of bounds for {} variant(s)",
+                    variants.len()
+                ))
+            })?;
+            let mut host_fields = Vec::with_capacity(fields.len());
+            for (field, field_ty) in fields.into_iter().zip(expected_fields.iter()) {
+                host_fields.push(value_to_host_result(field, field_ty, idx)?);
+            }
+            Ok(HostResult::Sum {
+                variants,
+                tag,
+                fields: host_fields,
+            })
+        }
+    }
+}
+
+/// Executes a committed RVSDG program directly over its regions without CFG reconstruction,
+/// resolving cross-subgraph `NodeKind::Call` targets via `resolver`.
 pub fn exec_with_resolver(
     prog: &CommittedProgram,
     args: Vec<HostArg>,
@@ -259,26 +390,14 @@ pub fn exec_with_resolver(
     let mut expected_tokens: BTreeMap<(ResourceId, u64), usize> = BTreeMap::new();
     let mut init_values = Vec::with_capacity(args.len());
 
-    for (idx, (arg, &expected_ty)) in args.into_iter().zip(body.args.iter()).enumerate() {
-        let actual_ty = arg.ty();
-        if actual_ty != expected_ty {
-            return Err(InterpError::ArgMismatch(format!(
-                "argument {idx}: expected {expected_ty:?}, got {actual_ty:?}"
-            )));
-        }
-        let val = match arg {
-            HostArg::I64(v) => Value::I64(v),
-            HostArg::Bool(v) => Value::Bool(v),
-            HostArg::Str(s) => Value::Str(s),
-            HostArg::Bytes(b) => Value::Bytes(b),
-            HostArg::Cap(resource) => {
-                let token_id = next_token_id;
-                next_token_id += 1;
-                *expected_tokens.entry((resource, token_id)).or_insert(0) += 1;
-                Value::Cap { resource, token_id }
-            }
-        };
-        init_values.push(val);
+    for (idx, (arg, expected_ty)) in args.into_iter().zip(body.args.iter()).enumerate() {
+        init_values.push(mint_host_arg(
+            arg,
+            expected_ty,
+            idx,
+            &mut next_token_id,
+            &mut expected_tokens,
+        )?);
     }
 
     let results = eval_region(ir, ir.body, &init_values, host, resolver, &mut fuel)?;
@@ -293,9 +412,7 @@ pub fn exec_with_resolver(
 
     let mut actual_tokens: BTreeMap<(ResourceId, u64), usize> = BTreeMap::new();
     for val in &results {
-        if let Value::Cap { resource, token_id } = val {
-            *actual_tokens.entry((*resource, *token_id)).or_insert(0) += 1;
-        }
+        collect_value_tokens(val, &mut actual_tokens);
     }
 
     if actual_tokens != expected_tokens {
@@ -305,20 +422,8 @@ pub fn exec_with_resolver(
     }
 
     let mut host_results = Vec::with_capacity(results.len());
-    for (idx, (val, &expected_ty)) in results.into_iter().zip(body.results.iter()).enumerate() {
-        if val.ty() != expected_ty {
-            return Err(InterpError::RuntimeError(format!(
-                "result {idx}: expected {expected_ty:?}, got {:?}",
-                val.ty()
-            )));
-        }
-        host_results.push(match val {
-            Value::I64(v) => HostResult::I64(v),
-            Value::Bool(v) => HostResult::Bool(v),
-            Value::Str(s) => HostResult::Str(s),
-            Value::Bytes(b) => HostResult::Bytes(b),
-            Value::Cap { resource, .. } => HostResult::Cap(resource),
-        });
+    for (idx, (val, expected_ty)) in results.into_iter().zip(body.results.iter()).enumerate() {
+        host_results.push(value_to_host_result(val, expected_ty, idx)?);
     }
 
     Ok(host_results)
@@ -479,8 +584,8 @@ fn eval_region(
                         inputs.len()
                     )));
                 }
-                for (idx, (val, &expected_ty)) in inputs.iter().zip(arg_types.iter()).enumerate() {
-                    if val.ty() != expected_ty {
+                for (idx, (val, expected_ty)) in inputs.iter().zip(arg_types.iter()).enumerate() {
+                    if val.ty() != *expected_ty {
                         return Err(InterpError::RuntimeError(format!(
                             "Call {nid:?} arg {idx}: expected {expected_ty:?}, got {:?}",
                             val.ty()
@@ -612,6 +717,85 @@ fn eval_region(
                         break next_state;
                     }
                 }
+            }
+            NodeKind::Inject { variants, tag } => {
+                let expected_fields = variants.get(*tag as usize).ok_or_else(|| {
+                    InterpError::RuntimeError(format!(
+                        "Inject {nid:?} tag {tag} out of bounds for {} variant(s)",
+                        variants.len()
+                    ))
+                })?;
+                if inputs.len() != expected_fields.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Inject {nid:?} expected {} payload inputs, got {}",
+                        expected_fields.len(),
+                        inputs.len()
+                    )));
+                }
+                for (i, (val, exp_ty)) in inputs.iter().zip(expected_fields.iter()).enumerate() {
+                    if val.ty() != *exp_ty {
+                        return Err(InterpError::RuntimeError(format!(
+                            "Inject {nid:?} payload {i}: expected {exp_ty:?}, got {:?}",
+                            val.ty()
+                        )));
+                    }
+                }
+                vec![Value::Sum {
+                    variants: variants.clone(),
+                    tag: *tag,
+                    fields: inputs,
+                }]
+            }
+            NodeKind::Match {
+                variants,
+                arms,
+                forwarded_types,
+                output_types,
+            } => {
+                if inputs.len() != 1 + forwarded_types.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Match {nid:?} expected {} inputs, got {}",
+                        1 + forwarded_types.len(),
+                        inputs.len()
+                    )));
+                }
+                let (tag, fields) = match &inputs[0] {
+                    Value::Sum {
+                        variants: sum_vars,
+                        tag,
+                        fields,
+                    } => {
+                        if sum_vars != variants {
+                            return Err(InterpError::RuntimeError(format!(
+                                "Match {nid:?} sum type mismatch: expected {variants:?}, got {sum_vars:?}"
+                            )));
+                        }
+                        (*tag as usize, fields)
+                    }
+                    other => {
+                        return Err(InterpError::RuntimeError(format!(
+                            "Match {nid:?} scrutinee must be Sum, got {other:?}"
+                        )));
+                    }
+                };
+                let arm_rid = *arms.get(tag).ok_or_else(|| {
+                    InterpError::RuntimeError(format!(
+                        "Match {nid:?} tag {tag} out of bounds for {} arm(s)",
+                        arms.len()
+                    ))
+                })?;
+                let mut arm_args = Vec::with_capacity(fields.len() + inputs.len() - 1);
+                arm_args.extend(fields.iter().cloned());
+                arm_args.extend(inputs[1..].iter().cloned());
+                let arm_outs = eval_region(prog, arm_rid, &arm_args, host, resolver, fuel)?;
+                if arm_outs.len() != output_types.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Match {nid:?} arm {tag} returned {} outputs, expected {}",
+                        arm_outs.len(),
+                        output_types.len()
+                    )));
+                }
+                arm_outs
             }
             NodeKind::Hole(_) => {
                 return Err(InterpError::RuntimeError(format!(

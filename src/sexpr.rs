@@ -76,32 +76,39 @@ fn format_effects(effects: EffectMask) -> String {
     format!("[{}]", flags.join(" "))
 }
 
-fn format_type(ty: Type) -> &'static str {
+fn format_type(ty: &Type) -> String {
     match ty {
-        Type::I64 => "i64",
-        Type::Bool => "bool",
-        Type::Str => "str",
-        Type::Bytes => "bytes",
-        Type::Cap(ResourceId::Stdout) => "(cap stdout)",
-        Type::Cap(ResourceId::Kv) => "(cap kv)",
-        Type::Cap(ResourceId::Secret) => "(cap secret)",
-        Type::Cap(ResourceId::Clock) => "(cap clock)",
-        Type::Cap(ResourceId::Http) => "(cap http)",
-        Type::Cap(ResourceId::Mono) => "(cap mono)",
-        Type::Cap(ResourceId::Stdin) => "(cap stdin)",
-        Type::Cap(ResourceId::Stderr) => "(cap stderr)",
+        Type::I64 => "i64".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Str => "str".to_string(),
+        Type::Bytes => "bytes".to_string(),
+        Type::Cap(ResourceId::Stdout) => "(cap stdout)".to_string(),
+        Type::Cap(ResourceId::Kv) => "(cap kv)".to_string(),
+        Type::Cap(ResourceId::Secret) => "(cap secret)".to_string(),
+        Type::Cap(ResourceId::Clock) => "(cap clock)".to_string(),
+        Type::Cap(ResourceId::Http) => "(cap http)".to_string(),
+        Type::Cap(ResourceId::Mono) => "(cap mono)".to_string(),
+        Type::Cap(ResourceId::Stdin) => "(cap stdin)".to_string(),
+        Type::Cap(ResourceId::Stderr) => "(cap stderr)".to_string(),
+        Type::Sum(variants) => {
+            let parts: Vec<String> = variants
+                .iter()
+                .map(|fields| format!("({})", format_type_list(fields)))
+                .collect();
+            format!("(sum {})", parts.join(" "))
+        }
     }
 }
 
 fn format_type_list(types: &[Type]) -> String {
-    types.iter().map(|&t| format_type(t)).collect::<Vec<_>>().join(" ")
+    types.iter().map(format_type).collect::<Vec<_>>().join(" ")
 }
 
 fn format_bindings(reg_id: RegionId, types: &[Type]) -> String {
     types
         .iter()
         .enumerate()
-        .map(|(i, &ty)| format!("(%r{}_a{} {})", reg_id.0, i, format_type(ty)))
+        .map(|(i, ty)| format!("(%r{}_a{} {})", reg_id.0, i, format_type(ty)))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -231,7 +238,7 @@ fn print_region_body(prog: &Program, region_id: RegionId, indent: usize, out: &m
 fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
     push_indent(out, indent);
     if let NodeKind::Hole(ty) = &node.kind {
-        let _ = write!(out, "(?h{} (hole {}))", node.id.0, format_type(*ty));
+        let _ = write!(out, "(?h{} (hole {}))", node.id.0, format_type(ty));
         return;
     }
 
@@ -405,7 +412,7 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             let cap_binds = forwarded_types
                 .iter()
                 .enumerate()
-                .map(|(i, &ty)| {
+                .map(|(i, ty)| {
                     let src = format_src(prog, node.inputs[1 + i]);
                     format!("(%g{}_a{} {} {src})", node.id.0, i, format_type(ty))
                 })
@@ -445,7 +452,7 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             let cap_binds = loop_types
                 .iter()
                 .enumerate()
-                .map(|(i, &ty)| {
+                .map(|(i, ty)| {
                     let src = format_src(prog, node.inputs[i]);
                     format!("(%r{}_a{} {} {src})", body.0, i, format_type(ty))
                 })
@@ -455,6 +462,65 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             push_indent(out, indent + 2);
             let _ = writeln!(out, "(theta ({cap_binds}) ; r{}", body.0);
             print_region_body(prog, *body, indent + 4, out);
+            out.push_str("))");
+        }
+        NodeKind::Inject { variants, tag } => {
+            let sum_ty = format_type(&Type::Sum(variants.clone()));
+            if node.inputs.is_empty() {
+                let _ = write!(out, "({lhs} (inject {sum_ty} {tag}))");
+            } else {
+                let args: Vec<String> = node
+                    .inputs
+                    .iter()
+                    .map(|&src| format_src(prog, src))
+                    .collect();
+                let _ = write!(out, "({lhs} (inject {sum_ty} {tag} {}))", args.join(" "));
+            }
+        }
+        NodeKind::Match {
+            arms,
+            forwarded_types,
+            output_types,
+            ..
+        } => {
+            let scrut = format_src(prog, node.inputs[0]);
+            let cap_binds = forwarded_types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    let src = format_src(prog, node.inputs[1 + i]);
+                    format!("(%m{}_a{} {} {src})", node.id.0, i, format_type(ty))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let out_tys = format_type_list(output_types);
+            let _ = writeln!(out, "({lhs}");
+            push_indent(out, indent + 2);
+            let _ = writeln!(out, "(match {scrut} ({cap_binds}) -> ({out_tys})");
+
+            for (idx, &arm_reg) in arms.iter().enumerate() {
+                let arm_bindings = prog
+                    .regions
+                    .get(&arm_reg)
+                    .map(|r| format_bindings(arm_reg, &r.args))
+                    .unwrap_or_default();
+                let arm_results = prog
+                    .regions
+                    .get(&arm_reg)
+                    .map(|r| format_type_list(&r.results))
+                    .unwrap_or_default();
+                push_indent(out, indent + 4);
+                let _ = writeln!(
+                    out,
+                    "(arm {idx} ({arm_bindings}) -> ({arm_results}) ; r{}",
+                    arm_reg.0
+                );
+                print_region_body(prog, arm_reg, indent + 6, out);
+                out.push(')');
+                if idx + 1 < arms.len() {
+                    out.push('\n');
+                }
+            }
             out.push_str("))");
         }
         NodeKind::Hole(_) => unreachable!(),
@@ -740,6 +806,7 @@ struct IfCaptureFrame {
     captured: Vec<(String, SrcPort, Type)>,
     captured_idx: HashMap<String, usize>,
     active_branch: RegionId,
+    active_payload_offset: usize,
 }
 
 struct Parser<'a> {
@@ -778,11 +845,17 @@ impl<'a> Parser<'a> {
             return Err(ParseError::at(line, col, format!("unbound value '{name}'")));
         };
         if let Some(&idx) = frame_ref.captured_idx.get(name) {
-            let ty = frame_ref.captured[idx].2;
-            return Ok((SrcPort::RegionArg(frame_ref.active_branch, idx as u16), ty));
+            let ty = frame_ref.captured[idx].2.clone();
+            return Ok((
+                SrcPort::RegionArg(
+                    frame_ref.active_branch,
+                    (frame_ref.active_payload_offset + idx) as u16,
+                ),
+                ty,
+            ));
         }
 
-        let (outer_src, ty) = match frame_ref.outer_scope.get(name).copied() {
+        let (outer_src, ty) = match frame_ref.outer_scope.get(name).cloned() {
             Some(hit) => hit,
             None => {
                 if depth == 0 {
@@ -794,9 +867,15 @@ impl<'a> Parser<'a> {
 
         let frame = self.if_captures[depth].as_mut().unwrap();
         let idx = frame.captured.len();
-        frame.captured.push((name.to_string(), outer_src, ty));
+        frame.captured.push((name.to_string(), outer_src, ty.clone()));
         frame.captured_idx.insert(name.to_string(), idx);
-        Ok((SrcPort::RegionArg(frame.active_branch, idx as u16), ty))
+        Ok((
+            SrcPort::RegionArg(
+                frame.active_branch,
+                (frame.active_payload_offset + idx) as u16,
+            ),
+            ty,
+        ))
     }
 
     fn resolve_val(
@@ -806,7 +885,7 @@ impl<'a> Parser<'a> {
         line: usize,
         col: usize,
     ) -> Result<(SrcPort, Type), ParseError> {
-        if let Some(&hit) = scope.get(name) {
+        if let Some(hit) = scope.get(name).cloned() {
             return Ok(hit);
         }
         if !self.if_captures.is_empty() {
@@ -1022,27 +1101,61 @@ impl<'a> Parser<'a> {
                 )),
             },
             TokenKind::LParen => {
-                self.expect_keyword("cap")?;
-                let (res, line, col) = self.expect_atom("capability resource")?;
-                let resource = match res.as_str() {
-                    "stdout" => ResourceId::Stdout,
-                    "kv" => ResourceId::Kv,
-                    "secret" => ResourceId::Secret,
-                    "clock" => ResourceId::Clock,
-                    "http" => ResourceId::Http,
-                    "mono" => ResourceId::Mono,
-                    "stdin" => ResourceId::Stdin,
-                    "stderr" => ResourceId::Stderr,
-                    other => {
-                        return Err(ParseError::at(
-                            line,
-                            col,
-                            format!("unknown capability resource '{other}'"),
-                        ));
+                let (kw, kline, kcol) = self.expect_atom("composite type ('cap' or 'sum')")?;
+                match kw.as_str() {
+                    "cap" => {
+                        let (res, line, col) = self.expect_atom("capability resource")?;
+                        let resource = match res.as_str() {
+                            "stdout" => ResourceId::Stdout,
+                            "kv" => ResourceId::Kv,
+                            "secret" => ResourceId::Secret,
+                            "clock" => ResourceId::Clock,
+                            "http" => ResourceId::Http,
+                            "mono" => ResourceId::Mono,
+                            "stdin" => ResourceId::Stdin,
+                            "stderr" => ResourceId::Stderr,
+                            other => {
+                                return Err(ParseError::at(
+                                    line,
+                                    col,
+                                    format!("unknown capability resource '{other}'"),
+                                ));
+                            }
+                        };
+                        self.expect_rparen()?;
+                        Ok(Type::Cap(resource))
                     }
-                };
-                self.expect_rparen()?;
-                Ok(Type::Cap(resource))
+                    "sum" => {
+                        let mut variants = Vec::new();
+                        while let Some(tok) = self.peek() {
+                            if tok.kind == TokenKind::RParen {
+                                self.pos += 1;
+                                if variants.is_empty() {
+                                    return Err(ParseError::at(
+                                        kline,
+                                        kcol,
+                                        "sum type must declare at least 1 variant",
+                                    ));
+                                }
+                                if variants.len() > u16::MAX as usize {
+                                    return Err(ParseError::at(
+                                        kline,
+                                        kcol,
+                                        "sum type exceeded u16::MAX variants",
+                                    ));
+                                }
+                                return Ok(Type::Sum(variants));
+                            }
+                            variants.push(self.parse_type_list()?);
+                        }
+                        Err(self.eof_err("')'"))
+                    }
+                    other => Err(ParseError::at(
+                        kline,
+                        kcol,
+                        format!("unknown composite type '{other}' (expected 'cap' or 'sum')"),
+                    )),
+                }
             }
             other => Err(ParseError::at(
                 tok.line,
@@ -1063,6 +1176,38 @@ impl<'a> Parser<'a> {
             tys.push(self.parse_type()?);
         }
         Err(self.eof_err("')'"))
+    }
+
+    fn parse_var_list(&mut self) -> Result<Vec<(String, usize, usize)>, ParseError> {
+        self.expect_lparen()?;
+        let mut out = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok.kind == TokenKind::RParen {
+                self.pos += 1;
+                return Ok(out);
+            }
+            out.push(self.expect_var()?);
+        }
+        Err(self.eof_err("')'"))
+    }
+
+    fn parse_sum_tag(&mut self, num_variants: usize) -> Result<(u16, usize, usize), ParseError> {
+        let (tag_str, line, col) = self.expect_atom("variant tag (index or ok/err)")?;
+        let tag: usize = match tag_str.as_str() {
+            "ok" => 0,
+            "err" => 1,
+            s => s.parse().map_err(|_| {
+                ParseError::at(line, col, format!("invalid sum variant tag '{tag_str}'"))
+            })?,
+        };
+        if tag >= num_variants {
+            return Err(ParseError::at(
+                line,
+                col,
+                format!("sum variant tag {tag} out of bounds for {num_variants}-variant sum"),
+            ));
+        }
+        Ok((tag as u16, line, col))
     }
 
     fn parse_bindings(&mut self) -> Result<Vec<(String, Type, usize, usize)>, ParseError> {
@@ -1163,7 +1308,10 @@ impl<'a> Parser<'a> {
         let mut scope: Scope = HashMap::new();
         for (i, (var, ty, line, col)) in bindings.iter().enumerate() {
             if scope
-                .insert(var.clone(), (SrcPort::RegionArg(region_id, i as u16), *ty))
+                .insert(
+                    var.clone(),
+                    (SrcPort::RegionArg(region_id, i as u16), ty.clone()),
+                )
                 .is_some()
             {
                 return Err(ParseError::at(
@@ -1273,7 +1421,7 @@ impl<'a> Parser<'a> {
                         Node {
                             id: nid,
                             region: region_id,
-                            kind: NodeKind::Hole(ty),
+                            kind: NodeKind::Hole(ty.clone()),
                             inputs: Vec::new(),
                         },
                     );
@@ -1470,10 +1618,10 @@ impl<'a> Parser<'a> {
                 };
                 let expected_tys = op.input_types();
                 let mut inputs = Vec::with_capacity(expected_tys.len());
-                for (idx, &expected_ty) in expected_tys.iter().enumerate() {
+                for (idx, expected_ty) in expected_tys.iter().enumerate() {
                     let (v, l, c) = self.expect_val()?;
                     let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
-                    if actual_ty != expected_ty {
+                    if actual_ty != *expected_ty {
                         return Err(ParseError::at(
                             l,
                             c,
@@ -1720,6 +1868,7 @@ impl<'a> Parser<'a> {
                     captured: Vec::new(),
                     captured_idx: HashMap::new(),
                     active_branch: then_reg_id,
+                    active_payload_offset: 0,
                 }));
 
                 self.expect_lparen()?;
@@ -1807,7 +1956,7 @@ impl<'a> Parser<'a> {
                 let mut body_bindings = Vec::with_capacity(cap_binds.len());
 
                 for (var, ty, src, vline, vcol) in cap_binds {
-                    loop_types.push(ty);
+                    loop_types.push(ty.clone());
                     inputs.push(src);
                     body_bindings.push((var, ty, vline, vcol));
                 }
@@ -1845,6 +1994,239 @@ impl<'a> Parser<'a> {
                     },
                     inputs,
                 )
+            }
+            "inject" => {
+                let tline = self.peek().map(|t| t.line).unwrap_or(hline);
+                let tcol = self.peek().map(|t| t.col).unwrap_or(hcol);
+                let sum_ty = self.parse_type()?;
+                let Type::Sum(variants) = sum_ty else {
+                    return Err(ParseError::at(
+                        tline,
+                        tcol,
+                        format!("inject expects a (sum ...) type, got {sum_ty:?}"),
+                    ));
+                };
+                let (tag, _, _) = self.parse_sum_tag(variants.len())?;
+                let field_tys = &variants[tag as usize];
+                let mut inputs = Vec::with_capacity(field_tys.len());
+                while let Some(tok) = self.peek() {
+                    if tok.kind == TokenKind::RParen {
+                        break;
+                    }
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let idx = inputs.len();
+                    let expected_ty = field_tys.get(idx).ok_or_else(|| {
+                        ParseError::at(
+                            l,
+                            c,
+                            format!(
+                                "inject variant {tag} arity mismatch: expected {} arg(s), got at least {}",
+                                field_tys.len(),
+                                idx + 1
+                            ),
+                        )
+                    })?;
+                    if &actual_ty != expected_ty {
+                        return Err(ParseError::at(
+                            l,
+                            c,
+                            format!(
+                                "inject variant {tag} arg {idx} expects {expected_ty:?}, got {actual_ty:?}"
+                            ),
+                        ));
+                    }
+                    inputs.push(src);
+                }
+                if inputs.len() != field_tys.len() {
+                    return Err(ParseError::at(
+                        open.line,
+                        open.col,
+                        format!(
+                            "inject variant {tag} arity mismatch: expected {} arg(s), got {}",
+                            field_tys.len(),
+                            inputs.len()
+                        ),
+                    ));
+                }
+                self.expect_rparen()?;
+                (NodeKind::Inject { variants, tag }, inputs)
+            }
+            "match" => {
+                let (scrut_name, sline, scol) = self.expect_val()?;
+                let (scrut_src, scrut_ty) = self.resolve_val(scope, &scrut_name, sline, scol)?;
+                let Type::Sum(variants) = scrut_ty else {
+                    return Err(ParseError::at(
+                        sline,
+                        scol,
+                        format!("match scrutinee expects a (sum ...) type, got {scrut_ty:?}"),
+                    ));
+                };
+                let num_variants = variants.len();
+                let is_sugar = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Atom(s)) if s == "arm"
+                    );
+                if is_sugar {
+                    self.if_captures.push(Some(IfCaptureFrame {
+                        outer_scope: scope.clone(),
+                        captured: Vec::new(),
+                        captured_idx: HashMap::new(),
+                        active_branch: RegionId(0),
+                        active_payload_offset: 0,
+                    }));
+                    type SugarMatchArm = (usize, RegionId, Vec<NodeId>, Vec<SrcPort>);
+                    type SugarMatchParsed = (Vec<SugarMatchArm>, Vec<Type>);
+                    let sugar_res: Result<SugarMatchParsed, ParseError> = (|| {
+                        let mut parsed_arms = Vec::with_capacity(num_variants);
+                        let mut seen = vec![false; num_variants];
+                        let mut inferred_outputs: Option<Vec<Type>> = None;
+                        for _ in 0..num_variants {
+                            let arm_open = self.expect_lparen()?;
+                            self.expect_keyword("arm")?;
+                            let (tag, tline, tcol) = self.parse_sum_tag(num_variants)?;
+                            let tag_idx = tag as usize;
+                            if seen[tag_idx] {
+                                return Err(ParseError::at(
+                                    tline,
+                                    tcol,
+                                    format!("duplicate arm for variant {tag_idx} in match"),
+                                ));
+                            }
+                            seen[tag_idx] = true;
+                            let payload_vars = self.parse_var_list()?;
+                            let payload_tys = &variants[tag_idx];
+                            if payload_vars.len() != payload_tys.len() {
+                                return Err(ParseError::at(
+                                    arm_open.line,
+                                    arm_open.col,
+                                    format!(
+                                        "match arm {tag_idx} binds {} payload var(s), expected {}",
+                                        payload_vars.len(),
+                                        payload_tys.len()
+                                    ),
+                                ));
+                            }
+                            let payload_bindings: Vec<(String, Type, usize, usize)> = payload_vars
+                                .into_iter()
+                                .zip(payload_tys.iter())
+                                .map(|((v, l, c), ty)| (v, ty.clone(), l, c))
+                                .collect();
+                            let arm_reg_id = self.alloc_region_id();
+                            if let Some(Some(frame)) = self.if_captures.last_mut() {
+                                frame.active_branch = arm_reg_id;
+                                frame.active_payload_offset = payload_tys.len();
+                            }
+                            let (arm_nodes, arm_res_srcs, arm_out_tys) = self.parse_region_contents(
+                                arm_reg_id,
+                                &payload_bindings,
+                                inferred_outputs.as_deref(),
+                            )?;
+                            if inferred_outputs.is_none() {
+                                inferred_outputs = Some(arm_out_tys);
+                            }
+                            self.expect_rparen()?;
+                            parsed_arms.push((tag_idx, arm_reg_id, arm_nodes, arm_res_srcs));
+                        }
+                        self.expect_rparen()?;
+                        let output_types = inferred_outputs.ok_or_else(|| {
+                            ParseError::at(open.line, open.col, "match requires at least 1 arm")
+                        })?;
+                        Ok((parsed_arms, output_types))
+                    })();
+                    let frame = self.if_captures.pop().flatten();
+                    let (parsed_arms, output_types) = sugar_res?;
+                    let frame = frame.expect("match capture frame must exist");
+
+                    let mut forwarded_types = Vec::with_capacity(frame.captured.len());
+                    let mut inputs = Vec::with_capacity(1 + frame.captured.len());
+                    inputs.push(scrut_src);
+                    for (_, src, ty) in frame.captured {
+                        forwarded_types.push(ty);
+                        inputs.push(src);
+                    }
+
+                    let mut arm_regs_by_tag: Vec<Option<RegionId>> = vec![None; num_variants];
+                    for (tag_idx, arm_reg_id, arm_nodes, arm_res_srcs) in parsed_arms {
+                        let mut args = variants[tag_idx].clone();
+                        args.extend_from_slice(&forwarded_types);
+                        self.regions.insert(
+                            arm_reg_id,
+                            Region {
+                                id: arm_reg_id,
+                                parent: Some(nid),
+                                args,
+                                results: output_types.clone(),
+                                nodes: arm_nodes,
+                                result_srcs: arm_res_srcs,
+                            },
+                        );
+                        arm_regs_by_tag[tag_idx] = Some(arm_reg_id);
+                    }
+                    let arms: Vec<RegionId> = arm_regs_by_tag
+                        .into_iter()
+                        .map(|r| r.expect("all variants covered"))
+                        .collect();
+                    (
+                        NodeKind::Match {
+                            variants,
+                            arms,
+                            forwarded_types,
+                            output_types,
+                        },
+                        inputs,
+                    )
+                } else {
+                    let cap_binds = self.parse_cap_binds(scope)?;
+                    let mut seen_cap_vars = HashSet::new();
+                    let mut forwarded_types = Vec::with_capacity(cap_binds.len());
+                    let mut inputs = Vec::with_capacity(1 + cap_binds.len());
+                    inputs.push(scrut_src);
+                    for (var, ty, src, vline, vcol) in cap_binds {
+                        if !seen_cap_vars.insert(var.clone()) {
+                            return Err(ParseError::at(
+                                vline,
+                                vcol,
+                                format!("duplicate cap_bind variable '{var}' in match"),
+                            ));
+                        }
+                        forwarded_types.push(ty);
+                        inputs.push(src);
+                    }
+
+                    self.expect_arrow()?;
+                    let output_types = self.parse_type_list()?;
+
+                    let mut arm_regs_by_tag: Vec<Option<RegionId>> = vec![None; num_variants];
+                    for _ in 0..num_variants {
+                        let (tag_idx, arm_reg, aline, acol) =
+                            self.parse_match_arm(nid, &variants, &forwarded_types, &output_types)?;
+                        if arm_regs_by_tag[tag_idx].is_some() {
+                            return Err(ParseError::at(
+                                aline,
+                                acol,
+                                format!("duplicate arm for variant {tag_idx} in match"),
+                            ));
+                        }
+                        arm_regs_by_tag[tag_idx] = Some(arm_reg);
+                    }
+                    self.expect_rparen()?;
+
+                    let arms: Vec<RegionId> = arm_regs_by_tag
+                        .into_iter()
+                        .map(|r| r.expect("all variants covered"))
+                        .collect();
+                    (
+                        NodeKind::Match {
+                            variants,
+                            arms,
+                            forwarded_types,
+                            output_types,
+                        },
+                        inputs,
+                    )
+                }
             }
             other => {
                 return Err(ParseError::at(
@@ -1889,7 +2271,7 @@ impl<'a> Parser<'a> {
         };
 
         let bindings = self.parse_bindings()?;
-        let branch_arg_types: Vec<Type> = bindings.iter().map(|(_, ty, _, _)| *ty).collect();
+        let branch_arg_types: Vec<Type> = bindings.iter().map(|(_, ty, _, _)| ty.clone()).collect();
         if branch_arg_types != expected_args {
             return Err(ParseError::at(
                 open.line,
@@ -1932,6 +2314,66 @@ impl<'a> Parser<'a> {
         );
 
         Ok((label, reg_id, lline, lcol))
+    }
+
+    fn parse_match_arm(
+        &mut self,
+        match_nid: NodeId,
+        variants: &[Vec<Type>],
+        forwarded_types: &[Type],
+        expected_results: &[Type],
+    ) -> Result<(usize, RegionId, usize, usize), ParseError> {
+        let open = self.expect_lparen()?;
+        self.expect_keyword("arm")?;
+        let (tag, tline, tcol) = self.parse_sum_tag(variants.len())?;
+        let tag_idx = tag as usize;
+
+        let bindings = self.parse_bindings()?;
+        let arm_arg_types: Vec<Type> = bindings.iter().map(|(_, ty, _, _)| ty.clone()).collect();
+        let mut expected_args = variants[tag_idx].clone();
+        expected_args.extend_from_slice(forwarded_types);
+        if arm_arg_types != expected_args {
+            return Err(ParseError::at(
+                open.line,
+                open.col,
+                format!(
+                    "arm {tag_idx} args {arm_arg_types:?} do not match expected {expected_args:?}"
+                ),
+            ));
+        }
+
+        self.expect_arrow()?;
+        let arm_result_types = self.parse_type_list()?;
+        if arm_result_types != expected_results {
+            return Err(ParseError::at(
+                open.line,
+                open.col,
+                format!(
+                    "arm {tag_idx} results {arm_result_types:?} do not match match output_types {expected_results:?}"
+                ),
+            ));
+        }
+
+        let reg_id = self.alloc_region_id();
+        self.if_captures.push(None);
+        let reg_res = self.parse_region_contents(reg_id, &bindings, Some(expected_results));
+        self.if_captures.pop();
+        let (nodes, result_srcs, _) = reg_res?;
+        self.expect_rparen()?;
+
+        self.regions.insert(
+            reg_id,
+            Region {
+                id: reg_id,
+                parent: Some(match_nid),
+                args: arm_arg_types,
+                results: arm_result_types,
+                nodes,
+                result_srcs,
+            },
+        );
+
+        Ok((tag_idx, reg_id, tline, tcol))
     }
 }
 

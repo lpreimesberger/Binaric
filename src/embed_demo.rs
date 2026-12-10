@@ -260,17 +260,99 @@ pub fn to_host_arg(arg: EmbedHostArg<'_>) -> HostArg {
         EmbedHostArg::Bool(b) => HostArg::Bool(b),
         EmbedHostArg::Str(s) => HostArg::Str(s.to_string()),
         EmbedHostArg::Bytes(b) => HostArg::Bytes(b.to_vec()),
-        EmbedHostArg::Cap(r) => HostArg::Cap(match r {
-            binaric_embed::ResourceId::Stdout => ResourceId::Stdout,
-            binaric_embed::ResourceId::Kv => ResourceId::Kv,
-            binaric_embed::ResourceId::Secret => ResourceId::Secret,
-            binaric_embed::ResourceId::Clock => ResourceId::Clock,
-            binaric_embed::ResourceId::Http => ResourceId::Http,
-            binaric_embed::ResourceId::Mono => ResourceId::Mono,
-            binaric_embed::ResourceId::Stdin => ResourceId::Stdin,
-            binaric_embed::ResourceId::Stderr => ResourceId::Stderr,
-        }),
+        EmbedHostArg::Cap(r) => HostArg::Cap(embed_res_to_std(r)),
+        EmbedHostArg::Sum { tag, fields, .. } => HostArg::Sum {
+            variants: Vec::new(),
+            tag,
+            fields: fields.iter().map(|&f| to_host_arg(f)).collect(),
+        },
     }
+}
+
+fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
+    match r {
+        binaric_embed::ResourceId::Stdout => ResourceId::Stdout,
+        binaric_embed::ResourceId::Kv => ResourceId::Kv,
+        binaric_embed::ResourceId::Secret => ResourceId::Secret,
+        binaric_embed::ResourceId::Clock => ResourceId::Clock,
+        binaric_embed::ResourceId::Http => ResourceId::Http,
+        binaric_embed::ResourceId::Mono => ResourceId::Mono,
+        binaric_embed::ResourceId::Stdin => ResourceId::Stdin,
+        binaric_embed::ResourceId::Stderr => ResourceId::Stderr,
+    }
+}
+
+fn embed_val_type_to_std(
+    img: &XipImage<'_>,
+    ty: binaric_embed::ValType,
+) -> Result<crate::ir::Type, binaric_embed::EmbedError> {
+    match ty {
+        binaric_embed::ValType::I64 => Ok(crate::ir::Type::I64),
+        binaric_embed::ValType::Bool => Ok(crate::ir::Type::Bool),
+        binaric_embed::ValType::Str => Ok(crate::ir::Type::Str),
+        binaric_embed::ValType::Bytes => Ok(crate::ir::Type::Bytes),
+        binaric_embed::ValType::Cap(r) => Ok(crate::ir::Type::Cap(embed_res_to_std(r))),
+        binaric_embed::ValType::Sum(idx) => {
+            let def = img.sum_def(idx as u16)?;
+            let mut variants = Vec::with_capacity(def.variant_len as usize);
+            for v in def.variant_slice() {
+                let mut fields = Vec::with_capacity(v.len as usize);
+                for &fty in v.fields_slice() {
+                    fields.push(embed_val_type_to_std(img, fty)?);
+                }
+                variants.push(fields);
+            }
+            Ok(crate::ir::Type::Sum(variants))
+        }
+    }
+}
+
+pub fn embed_res_to_host_in(
+    image: &XipImage<'_>,
+    outs: &binaric_embed::ExecOutputs<'_>,
+    res: EmbedHostResult<'_>,
+) -> Result<HostResult, binaric_embed::EmbedError> {
+    match res {
+        EmbedHostResult::I64(v) => Ok(HostResult::I64(v)),
+        EmbedHostResult::Bool(b) => Ok(HostResult::Bool(b)),
+        EmbedHostResult::Str(s) => Ok(HostResult::Str(s.to_string())),
+        EmbedHostResult::Bytes(b) => Ok(HostResult::Bytes(b.to_vec())),
+        EmbedHostResult::Cap(r) => Ok(HostResult::Cap(embed_res_to_std(r))),
+        EmbedHostResult::Sum {
+            sum_idx,
+            tag,
+            field_off,
+            field_len,
+        } => {
+            let sidx =
+                u8::try_from(sum_idx).map_err(|_| binaric_embed::EmbedError::SumIdxOutOfBounds)?;
+            let crate::ir::Type::Sum(variants) =
+                embed_val_type_to_std(image, binaric_embed::ValType::Sum(sidx))?
+            else {
+                unreachable!()
+            };
+            let slice = outs.sum_fields(field_off, field_len);
+            let mut fields = Vec::with_capacity(slice.len());
+            for &child in slice {
+                fields.push(embed_res_to_host_in(image, outs, child)?);
+            }
+            Ok(HostResult::Sum {
+                variants,
+                tag,
+                fields,
+            })
+        }
+    }
+}
+
+pub fn embed_outputs_to_host(
+    image: &XipImage<'_>,
+    outs: &binaric_embed::ExecOutputs<'_>,
+) -> Result<Vec<HostResult>, binaric_embed::EmbedError> {
+    outs.as_slice()
+        .iter()
+        .map(|&r| embed_res_to_host_in(image, outs, r))
+        .collect()
 }
 
 pub fn embed_res_to_host(res: EmbedHostResult<'_>) -> HostResult {
@@ -279,16 +361,12 @@ pub fn embed_res_to_host(res: EmbedHostResult<'_>) -> HostResult {
         EmbedHostResult::Bool(b) => HostResult::Bool(b),
         EmbedHostResult::Str(s) => HostResult::Str(s.to_string()),
         EmbedHostResult::Bytes(b) => HostResult::Bytes(b.to_vec()),
-        EmbedHostResult::Cap(r) => HostResult::Cap(match r {
-            binaric_embed::ResourceId::Stdout => ResourceId::Stdout,
-            binaric_embed::ResourceId::Kv => ResourceId::Kv,
-            binaric_embed::ResourceId::Secret => ResourceId::Secret,
-            binaric_embed::ResourceId::Clock => ResourceId::Clock,
-            binaric_embed::ResourceId::Http => ResourceId::Http,
-            binaric_embed::ResourceId::Mono => ResourceId::Mono,
-            binaric_embed::ResourceId::Stdin => ResourceId::Stdin,
-            binaric_embed::ResourceId::Stderr => ResourceId::Stderr,
-        }),
+        EmbedHostResult::Cap(r) => HostResult::Cap(embed_res_to_std(r)),
+        EmbedHostResult::Sum { tag, .. } => HostResult::Sum {
+            variants: Vec::new(),
+            tag,
+            fields: Vec::new(),
+        },
     }
 }
 

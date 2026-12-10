@@ -2,7 +2,7 @@
   "artifacts": [
     {
       "name": "compute_duty_v1",
-      "hash": "88223c7497d03083deafce5ff5bc81a4669e764061ec0830781504f9c0c752a8",
+      "hash": "d2df53eecbc42a1106949c958f461869a3b9c42132e72aa8965547bd08fa321b",
       "exec_bytes": 177,
       "full_bytes": 961,
       "effects": [],
@@ -10,7 +10,7 @@
     },
     {
       "name": "compute_duty_v2",
-      "hash": "f194b960972e5ba6268ffc8378e646aee86b5ab1c10f09fbd2a27dc81ad81f66",
+      "hash": "3f917e96f876eb9c0ba1251394ba62d783d89a8f1cb3ced8d93061606dba80fe",
       "exec_bytes": 242,
       "full_bytes": 1467,
       "effects": [],
@@ -18,7 +18,7 @@
     },
     {
       "name": "control_tick_v1",
-      "hash": "e5e72591dc12f3380a4c3fa6a8a4c926e389f9e5dfe96fa3f53e956a8f3ac792",
+      "hash": "53d0b0d8d11ceed6973e5c2f17955aa63e875f25757a7d285110747ba84ee880",
       "exec_bytes": 325,
       "full_bytes": 1256,
       "effects": [
@@ -30,7 +30,7 @@
     },
     {
       "name": "control_tick_v2",
-      "hash": "eda7a7b61a6e6623fb27074db8bc80e34570a1b7fd1ea6c2cc0f6ac3b594d781",
+      "hash": "7c67c16a21f1b7ab7c1f300c7e3515c30be6dedd4ce4b0826ed0bd9eef9e2800",
       "exec_bytes": 393,
       "full_bytes": 1716,
       "effects": [
@@ -42,7 +42,7 @@
     },
     {
       "name": "sensor_filter",
-      "hash": "843bd9fee92efd9fc90d6efccbc261cf12dc2cde782ebc1bd73339f82f6a7160",
+      "hash": "3123de6a4cbd1ab40012770c6fc2c768fc082e2272253fea2bc0da5ee75eab30",
       "exec_bytes": 257,
       "full_bytes": 1678,
       "effects": [],
@@ -50,7 +50,7 @@
     },
     {
       "name": "rogue_exfil",
-      "hash": "66c7b754884a932436376b1392ab023413351f569eeee70fb7afd82c87e69ebc",
+      "hash": "e961f6d0c80326520b45d6af8280ce5349b997317f1ab8eca132dc8e64a11fe9",
       "exec_bytes": 104,
       "full_bytes": 251,
       "effects": [

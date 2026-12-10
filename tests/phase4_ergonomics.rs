@@ -521,10 +521,10 @@ fn store_call_at_name_prefix_and_prev_propagation() {
 }
 
 #[test]
-fn legacy_hello_loop_hash_unchanged() {
+fn v06_hello_loop_hash_pinned() {
     let (_ed, committed) = Editor::replay_trace(&hello_loop_trace()).unwrap();
     assert_eq!(
         committed.hash_hex(),
-        "053c8b8aea29e395032fa96745a5ad1052aa9cf9206ec720a1d607a89c0f908c"
+        "d667dd966a89e13a4a5427f5e319dc4d2f4ee642c126839da185b76592efa813"
     );
 }

@@ -504,6 +504,25 @@ fn parse_reg_ref(
             (NodeKind::Gamma { branches, .. }, "false") => Ok(branches[0]),
             (NodeKind::Gamma { branches, .. }, "true") => Ok(branches[1]),
             (NodeKind::Theta { body, .. }, "body") => Ok(*body),
+            (NodeKind::Match { arms, .. }, rest) => {
+                if let Some(arm_str) = rest.strip_prefix("arm") {
+                    let idx = arm_str
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid match arm index '.{sub}': {e}"))?;
+                    arms.get(idx).copied().ok_or_else(|| {
+                        format!(
+                            "match {:?} arm index {idx} out of bounds (len={})",
+                            nid,
+                            arms.len()
+                        )
+                    })
+                } else {
+                    Err(format!(
+                        "invalid region suffix '.{sub}' on {:?} in '{tok}'",
+                        nid
+                    ))
+                }
+            }
             _ => Err(format!(
                 "invalid region suffix '.{sub}' on {:?} in '{tok}'",
                 nid
@@ -651,6 +670,43 @@ fn parse_bedrock_name(w: &str) -> Option<BedrockId> {
     }
 }
 
+fn parse_batch_type(tokens: &[Tok], pos: &mut usize) -> Result<Type, String> {
+    match tokens.get(*pos) {
+        Some(Tok::LParen) => {
+            *pos += 1;
+            let head = expect_word(tokens, pos, "'cap' or 'sum'")?;
+            if head.eq_ignore_ascii_case("cap") {
+                let res = expect_word(tokens, pos, "resource name")?;
+                match tokens.get(*pos) {
+                    Some(Tok::RParen) => *pos += 1,
+                    other => return Err(format!("expected ')', got {other:?}")),
+                }
+                parse_cap_resource(res)
+            } else if head.eq_ignore_ascii_case("sum") {
+                let mut variants = Vec::new();
+                while let Some(tok) = tokens.get(*pos) {
+                    if matches!(tok, Tok::RParen) {
+                        *pos += 1;
+                        if variants.is_empty() {
+                            return Err("sum type must have at least 1 variant".to_string());
+                        }
+                        return Ok(Type::Sum(variants));
+                    }
+                    variants.push(parse_type_list(tokens, pos)?);
+                }
+                Err("unclosed '(' in sum type".to_string())
+            } else {
+                Err(format!("expected '(cap ...)' or '(sum ...)', got '({head} ...)'"))
+            }
+        }
+        Some(Tok::Word(w)) => {
+            *pos += 1;
+            parse_single_type(w)
+        }
+        other => Err(format!("unexpected token in type: {other:?}")),
+    }
+}
+
 fn parse_type_list(tokens: &[Tok], pos: &mut usize) -> Result<Vec<Type>, String> {
     match tokens.get(*pos) {
         Some(Tok::LParen) => *pos += 1,
@@ -658,30 +714,11 @@ fn parse_type_list(tokens: &[Tok], pos: &mut usize) -> Result<Vec<Type>, String>
     }
     let mut tys = Vec::new();
     while let Some(tok) = tokens.get(*pos) {
-        match tok {
-            Tok::RParen => {
-                *pos += 1;
-                return Ok(tys);
-            }
-            Tok::LParen => {
-                *pos += 1;
-                let head = expect_word(tokens, pos, "'cap'")?;
-                if !head.eq_ignore_ascii_case("cap") {
-                    return Err(format!("expected '(cap stdout|kv)', got '({head} ...)'"));
-                }
-                let res = expect_word(tokens, pos, "resource name")?;
-                match tokens.get(*pos) {
-                    Some(Tok::RParen) => *pos += 1,
-                    other => return Err(format!("expected ')', got {other:?}")),
-                }
-                tys.push(parse_cap_resource(res)?);
-            }
-            Tok::Word(w) => {
-                *pos += 1;
-                tys.push(parse_single_type(w)?);
-            }
-            other => return Err(format!("unexpected token in type list: {other:?}")),
+        if matches!(tok, Tok::RParen) {
+            *pos += 1;
+            return Ok(tys);
         }
+        tys.push(parse_batch_type(tokens, pos)?);
     }
     Err("unclosed '(' in type list".to_string())
 }
@@ -814,6 +851,40 @@ fn parse_blueprint(tokens: &[Tok], pos: &mut usize) -> Result<NodeBlueprint, Str
             let loop_types = parse_type_list(tokens, pos)?;
             Ok(NodeBlueprint::Theta { loop_types })
         }
+        "inject" => {
+            let ty = parse_batch_type(tokens, pos)?;
+            let Type::Sum(variants) = ty else {
+                return Err(format!("inject expects (sum ...) type, got {ty:?}"));
+            };
+            let tag_word = expect_word(tokens, pos, "inject tag u16")?;
+            let tag = tag_word
+                .parse::<u16>()
+                .map_err(|e| format!("invalid inject tag '{tag_word}': {e}"))?;
+            if (tag as usize) >= variants.len() {
+                return Err(format!(
+                    "inject tag {tag} out of bounds for {} variant(s)",
+                    variants.len()
+                ));
+            }
+            Ok(NodeBlueprint::Inject { variants, tag })
+        }
+        "match" => {
+            let ty = parse_batch_type(tokens, pos)?;
+            let Type::Sum(variants) = ty else {
+                return Err(format!("match expects (sum ...) type, got {ty:?}"));
+            };
+            let forwarded_types = parse_type_list(tokens, pos)?;
+            match tokens.get(*pos) {
+                Some(Tok::Arrow) => *pos += 1,
+                other => return Err(format!("expected '->' in match blueprint, got {other:?}")),
+            }
+            let output_types = parse_type_list(tokens, pos)?;
+            Ok(NodeBlueprint::Match {
+                variants,
+                forwarded_types,
+                output_types,
+            })
+        }
         "call" => {
             let hash_word = expect_word(tokens, pos, "call target #<64_hex>")?;
             let hex = hash_word
@@ -883,7 +954,7 @@ mod tests {
         let committed = report.committed.expect("final op was commit");
         assert_eq!(
             committed.hash_hex(),
-            "8c1858047585768275f68ad7a0432ebdd4d8a005d14771641412f19e332c6769"
+            "ce2424ab92f2c98522e6fb5762f333a0728baba7969eaf1fbe6368a3e4dcc970"
         );
 
         for (n, want) in [(0, 0), (3, 6), (10, 55), (-4, 0)] {
@@ -916,7 +987,7 @@ mod tests {
         let committed = report.committed.expect("committed");
         assert_eq!(
             committed.hash_hex(),
-            "3dc42f98314d0533bf4fa8ee4d37bbad718b49b3a3091e28c03b0ebe39f9c04c"
+            "f683af229c93c667e71b36276dda2166f757092104c318325e2cf9f8cb8e4126"
         );
 
         let mut host = RecordingHost::default();

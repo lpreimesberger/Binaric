@@ -115,6 +115,7 @@ fn store_help() -> String {
         "  binaric store show <name_or_hash_or_prefix> [--store <dir>]",
         "  binaric store run <name_or_hash_or_prefix> [args...] [--store <dir>]",
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
+        "  binaric store migrate [--store <dir>] [--compact]",
         "  binaric store demo-cloud",
     ]
     .join("\n")
@@ -444,7 +445,7 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
     s
 }
 
-fn parse_host_arg(raw: &str, expected: Type, idx: usize) -> Result<HostArg, String> {
+fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, String> {
     match expected {
         Type::I64 => raw
             .parse::<i64>()
@@ -500,27 +501,35 @@ fn parse_host_arg(raw: &str, expected: Type, idx: usize) -> Result<HostArg, Stri
             "cap:stderr" | "cap(stderr)" | "stderr" => Ok(HostArg::Cap(ResourceId::Stderr)),
             _ => Err(format!("arg {idx} expected cap:stderr, got '{raw}'")),
         },
+        Type::Sum(_) => Err(format!(
+            "arg {idx}: sum type CLI arguments are not supported directly (got '{raw}')"
+        )),
+    }
+}
+
+fn format_host_result(r: &HostResult) -> String {
+    match r {
+        HostResult::I64(v) => format!("I64({v})"),
+        HostResult::Bool(b) => format!("Bool({b})"),
+        HostResult::Str(s) => format!("Str({s:?})"),
+        HostResult::Bytes(b) => format!("Bytes(#x\"{}\")", format_hex_bytes(b)),
+        HostResult::Cap(ResourceId::Stdout) => "Cap(Stdout)".to_string(),
+        HostResult::Cap(ResourceId::Kv) => "Cap(Kv)".to_string(),
+        HostResult::Cap(ResourceId::Secret) => "Cap(Secret)".to_string(),
+        HostResult::Cap(ResourceId::Clock) => "Cap(Clock)".to_string(),
+        HostResult::Cap(ResourceId::Http) => "Cap(Http)".to_string(),
+        HostResult::Cap(ResourceId::Mono) => "Cap(Mono)".to_string(),
+        HostResult::Cap(ResourceId::Stdin) => "Cap(Stdin)".to_string(),
+        HostResult::Cap(ResourceId::Stderr) => "Cap(Stderr)".to_string(),
+        HostResult::Sum { tag, fields, .. } => {
+            let inner: Vec<String> = fields.iter().map(format_host_result).collect();
+            format!("Sum({tag}, [{}])", inner.join(", "))
+        }
     }
 }
 
 fn format_host_results(results: &[HostResult]) -> Vec<String> {
-    results
-        .iter()
-        .map(|r| match r {
-            HostResult::I64(v) => format!("I64({v})"),
-            HostResult::Bool(b) => format!("Bool({b})"),
-            HostResult::Str(s) => format!("Str({s:?})"),
-            HostResult::Bytes(b) => format!("Bytes(#x\"{}\")", format_hex_bytes(b)),
-            HostResult::Cap(ResourceId::Stdout) => "Cap(Stdout)".to_string(),
-            HostResult::Cap(ResourceId::Kv) => "Cap(Kv)".to_string(),
-            HostResult::Cap(ResourceId::Secret) => "Cap(Secret)".to_string(),
-            HostResult::Cap(ResourceId::Clock) => "Cap(Clock)".to_string(),
-            HostResult::Cap(ResourceId::Http) => "Cap(Http)".to_string(),
-            HostResult::Cap(ResourceId::Mono) => "Cap(Mono)".to_string(),
-            HostResult::Cap(ResourceId::Stdin) => "Cap(Stdin)".to_string(),
-            HostResult::Cap(ResourceId::Stderr) => "Cap(Stderr)".to_string(),
-        })
-        .collect()
+    results.iter().map(format_host_result).collect()
 }
 
 fn format_effects_compact(effects: EffectMask) -> String {
@@ -543,20 +552,30 @@ fn format_effects_compact(effects: EffectMask) -> String {
     format!("[{}]", flags.join(" "))
 }
 
-fn format_type_compact(ty: Type) -> &'static str {
+fn format_type_compact(ty: &Type) -> String {
     match ty {
-        Type::I64 => "i64",
-        Type::Bool => "bool",
-        Type::Str => "str",
-        Type::Bytes => "bytes",
-        Type::Cap(ResourceId::Stdout) => "cap:stdout",
-        Type::Cap(ResourceId::Kv) => "cap:kv",
-        Type::Cap(ResourceId::Secret) => "cap:secret",
-        Type::Cap(ResourceId::Clock) => "cap:clock",
-        Type::Cap(ResourceId::Http) => "cap:http",
-        Type::Cap(ResourceId::Mono) => "cap:mono",
-        Type::Cap(ResourceId::Stdin) => "cap:stdin",
-        Type::Cap(ResourceId::Stderr) => "cap:stderr",
+        Type::I64 => "i64".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Str => "str".to_string(),
+        Type::Bytes => "bytes".to_string(),
+        Type::Cap(ResourceId::Stdout) => "cap:stdout".to_string(),
+        Type::Cap(ResourceId::Kv) => "cap:kv".to_string(),
+        Type::Cap(ResourceId::Secret) => "cap:secret".to_string(),
+        Type::Cap(ResourceId::Clock) => "cap:clock".to_string(),
+        Type::Cap(ResourceId::Http) => "cap:http".to_string(),
+        Type::Cap(ResourceId::Mono) => "cap:mono".to_string(),
+        Type::Cap(ResourceId::Stdin) => "cap:stdin".to_string(),
+        Type::Cap(ResourceId::Stderr) => "cap:stderr".to_string(),
+        Type::Sum(variants) => {
+            let parts: Vec<String> = variants
+                .iter()
+                .map(|fields| {
+                    let inner: Vec<String> = fields.iter().map(format_type_compact).collect();
+                    format!("({})", inner.join(" "))
+                })
+                .collect();
+            format!("(sum {})", parts.join(" "))
+        }
     }
 }
 
@@ -620,7 +639,7 @@ fn emit_compact_session(
             println!(
                 "  ?h{} : {} @ {}  {}",
                 hid.0,
-                format_type_compact(ty),
+                format_type_compact(&ty),
                 format_dst_compact(dst),
                 format_legal_sources_compact(&ls)
             );
@@ -635,7 +654,7 @@ fn emit_compact_session(
                 format!(
                     "{} : {}",
                     format_src_compact(src),
-                    format_type_compact(Type::Cap(res))
+                    format_type_compact(&Type::Cap(res))
                 )
             })
             .collect();
@@ -979,7 +998,7 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
                 .iter()
                 .zip(body_args.iter())
                 .enumerate()
-                .map(|(i, (raw, &ty))| parse_host_arg(raw, ty, i))
+                .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut host = RecordingHost::default();
@@ -1175,7 +1194,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 .iter()
                 .zip(body_args.iter())
                 .enumerate()
-                .map(|(i, (raw, &ty))| parse_host_arg(raw, ty, i))
+                .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut host = RecordingHost::default();
@@ -1333,6 +1352,33 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 }
                 Ok(())
             }
+        }
+        Some("migrate") => {
+            let mut compact = false;
+            for arg in &pos[1..] {
+                if arg == "--compact" {
+                    compact = true;
+                } else {
+                    return Err(store_help());
+                }
+            }
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let report = store.migrate().map_err(|e| e.to_string())?;
+            if compact {
+                println!(
+                    "ok v{}->v{} objects={} names={}",
+                    report.from_version,
+                    report.to_version,
+                    report.objects_migrated,
+                    report.names_updated
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
         }
         Some("demo-cloud") => cmd_store_demo_cloud(),
         _ => Err(store_help()),
@@ -1632,7 +1678,7 @@ fn cmd_bytecode(args: &[String]) -> Result<(), String> {
             .iter()
             .zip(image.arg_types.iter())
             .enumerate()
-            .map(|(i, (raw, &ty))| parse_host_arg(raw, ty, i))
+            .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
             .collect::<Result<Vec<_>, _>>()?;
         let resolver: &dyn SubgraphResolver = match &store_opt {
             Some(st) => st,
@@ -1765,14 +1811,29 @@ fn format_combined_output(stdout_lines: &[String], results: &[HostResult]) -> St
     let mut lines = stdout_lines.to_vec();
     for r in results {
         match r {
-            HostResult::I64(v) => lines.push(v.to_string()),
-            HostResult::Bool(b) => lines.push(b.to_string()),
-            HostResult::Str(s) => lines.push(s.clone()),
-            HostResult::Bytes(b) => lines.push(format!("#x\"{}\"", format_hex_bytes(b))),
             HostResult::Cap(_) => {}
+            other => lines.push(format_host_result_cli(other)),
         }
     }
     lines.join("\n")
+}
+
+fn format_host_result_cli(r: &HostResult) -> String {
+    match r {
+        HostResult::I64(v) => v.to_string(),
+        HostResult::Bool(b) => b.to_string(),
+        HostResult::Str(s) => s.clone(),
+        HostResult::Bytes(b) => format!("#x\"{}\"", format_hex_bytes(b)),
+        HostResult::Cap(res) => format!("(cap {res:?})"),
+        HostResult::Sum { tag, fields, .. } => {
+            if fields.is_empty() {
+                format!("(sum {tag})")
+            } else {
+                let parts: Vec<String> = fields.iter().map(format_host_result_cli).collect();
+                format!("(sum {tag} {})", parts.join(" "))
+            }
+        }
+    }
 }
 
 fn cmd_bench_backends() -> Result<(), String> {

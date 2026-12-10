@@ -83,20 +83,20 @@ struct LiteralPools {
     bytes: BytesPool,
 }
 
-fn llvm_ty(ty: Type) -> &'static str {
+fn llvm_ty(ty: &Type) -> &'static str {
     match ty {
         Type::I64 | Type::Cap(_) => "i64",
         Type::Bool => "i1",
-        Type::Str | Type::Bytes => "ptr",
+        Type::Str | Type::Bytes | Type::Sum(_) => "ptr",
     }
 }
 
 fn llvm_ret_ty(results: &[Type]) -> String {
     match results {
         [] => "void".to_string(),
-        [single] => llvm_ty(*single).to_string(),
+        [single] => llvm_ty(single).to_string(),
         many => {
-            let parts: Vec<&str> = many.iter().map(|t| llvm_ty(*t)).collect();
+            let parts: Vec<&str> = many.iter().map(llvm_ty).collect();
             format!("{{ {} }}", parts.join(", "))
         }
     }
@@ -728,7 +728,7 @@ fn lower_region(
                 let args_formatted: Vec<String> = arg_types
                     .iter()
                     .zip(inputs.iter())
-                    .map(|(&ty, val)| format!("{} {val}", llvm_ty(ty)))
+                    .map(|(ty, val)| format!("{} {val}", llvm_ty(ty)))
                     .collect();
                 let fn_name = format!("@binaric_fn_{}", target.to_hex());
                 match result_types.len() {
@@ -742,7 +742,7 @@ fn lower_region(
                     }
                     1 => {
                         let reg = format!("%n{id}_0");
-                        let ret_ty = llvm_ty(result_types[0]);
+                        let ret_ty = llvm_ty(&result_types[0]);
                         let _ = writeln!(
                             out,
                             "  {reg} = call {ret_ty} {fn_name}({})",
@@ -803,7 +803,7 @@ fn lower_region(
                     ))
                     .into());
                 }
-                for (i, (val, &ty)) in true_res.iter().zip(output_types.iter()).enumerate() {
+                for (i, (val, ty)) in true_res.iter().zip(output_types.iter()).enumerate() {
                     let _ = writeln!(out, "  store {} {val}, ptr %g{id}_out_{i}", llvm_ty(ty));
                 }
                 let _ = writeln!(out, "  br label %{merge_lbl}");
@@ -819,14 +819,14 @@ fn lower_region(
                     ))
                     .into());
                 }
-                for (i, (val, &ty)) in false_res.iter().zip(output_types.iter()).enumerate() {
+                for (i, (val, ty)) in false_res.iter().zip(output_types.iter()).enumerate() {
                     let _ = writeln!(out, "  store {} {val}, ptr %g{id}_out_{i}", llvm_ty(ty));
                 }
                 let _ = writeln!(out, "  br label %{merge_lbl}");
 
                 let _ = writeln!(out, "{merge_lbl}:");
                 let mut res = Vec::with_capacity(output_types.len());
-                for (i, &ty) in output_types.iter().enumerate() {
+                for (i, ty) in output_types.iter().enumerate() {
                     let reg = format!("%n{id}_{i}");
                     let _ = writeln!(out, "  {reg} = load {}, ptr %g{id}_out_{i}", llvm_ty(ty));
                     res.push(reg);
@@ -845,14 +845,14 @@ fn lower_region(
                 let loop_lbl = format!("t{id}_loop");
                 let exit_lbl = format!("t{id}_exit");
 
-                for (i, (val, &ty)) in inputs.iter().zip(loop_types.iter()).enumerate() {
+                for (i, (val, ty)) in inputs.iter().zip(loop_types.iter()).enumerate() {
                     let _ = writeln!(out, "  store {} {val}, ptr %t{id}_state_{i}", llvm_ty(ty));
                 }
                 let _ = writeln!(out, "  br label %{loop_lbl}");
 
                 let _ = writeln!(out, "{loop_lbl}:");
                 let mut loop_args = Vec::with_capacity(loop_types.len());
-                for (i, &ty) in loop_types.iter().enumerate() {
+                for (i, ty) in loop_types.iter().enumerate() {
                     let reg = format!("%t{id}_arg_{i}");
                     let _ = writeln!(
                         out,
@@ -873,20 +873,181 @@ fn lower_region(
                     .into());
                 }
                 let cont = &body_res[0];
-                for (i, (val, &ty)) in body_res[1..].iter().zip(loop_types.iter()).enumerate() {
+                for (i, (val, ty)) in body_res[1..].iter().zip(loop_types.iter()).enumerate() {
                     let _ = writeln!(out, "  store {} {val}, ptr %t{id}_state_{i}", llvm_ty(ty));
                 }
                 let _ = writeln!(out, "  br i1 {cont}, label %{loop_lbl}, label %{exit_lbl}");
 
                 let _ = writeln!(out, "{exit_lbl}:");
                 let mut res = Vec::with_capacity(loop_types.len());
-                for (i, &ty) in loop_types.iter().enumerate() {
+                for (i, ty) in loop_types.iter().enumerate() {
                     let reg = format!("%n{id}_{i}");
                     let _ = writeln!(
                         out,
                         "  {reg} = load {}, ptr %t{id}_state_{i}",
                         llvm_ty(ty)
                     );
+                    res.push(reg);
+                }
+                res
+            }
+            NodeKind::Inject { variants, tag } => {
+                let Some(field_tys) = variants.get(*tag as usize) else {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Inject {nid:?} tag {tag} out of bounds ({} variants)",
+                        variants.len()
+                    ))
+                    .into());
+                };
+                if inputs.len() != field_tys.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Inject {nid:?} tag {tag} expected {} inputs, got {}",
+                        field_tys.len(),
+                        inputs.len()
+                    ))
+                    .into());
+                }
+                let reg = format!("%n{id}_0");
+                let n_fields = field_tys.len();
+                let _ = writeln!(
+                    out,
+                    "  {reg} = call ptr @binaric_sum_alloc(i64 {tag}, i64 {n_fields})"
+                );
+                if n_fields > 0 {
+                    let fields_pptr = format!("%inj{id}_fp");
+                    let fields_ptr = format!("%inj{id}_fields");
+                    let _ = writeln!(
+                        out,
+                        "  {fields_pptr} = getelementptr inbounds %BinaricSum, ptr {reg}, i32 0, i32 1"
+                    );
+                    let _ = writeln!(out, "  {fields_ptr} = load ptr, ptr {fields_pptr}");
+                    for (i, (val, fty)) in inputs.iter().zip(field_tys.iter()).enumerate() {
+                        let raw_i64 = match fty {
+                            Type::I64 | Type::Cap(_) => val.clone(),
+                            Type::Bool => {
+                                let ext = format!("%inj{id}_ext_{i}");
+                                let _ = writeln!(out, "  {ext} = zext i1 {val} to i64");
+                                ext
+                            }
+                            Type::Str | Type::Bytes | Type::Sum(_) => {
+                                let p2i = format!("%inj{id}_p2i_{i}");
+                                let _ = writeln!(out, "  {p2i} = ptrtoint ptr {val} to i64");
+                                p2i
+                            }
+                        };
+                        let slot_ptr = format!("%inj{id}_slot_{i}");
+                        let _ = writeln!(
+                            out,
+                            "  {slot_ptr} = getelementptr inbounds i64, ptr {fields_ptr}, i64 {i}"
+                        );
+                        let _ = writeln!(out, "  store i64 {raw_i64}, ptr {slot_ptr}");
+                    }
+                }
+                vec![reg]
+            }
+            NodeKind::Match {
+                variants,
+                arms,
+                forwarded_types,
+                output_types,
+            } => {
+                if inputs.len() != 1 + forwarded_types.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Match {nid:?} expected {} inputs, got {}",
+                        1 + forwarded_types.len(),
+                        inputs.len()
+                    ))
+                    .into());
+                }
+                if variants.len() != arms.len() || arms.is_empty() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Match {nid:?} variants/arms mismatch ({}/{})",
+                        variants.len(),
+                        arms.len()
+                    ))
+                    .into());
+                }
+                let scrut = &inputs[0];
+                let fwd = &inputs[1..];
+                let tag_ptr = format!("%m{id}_tag_p");
+                let tag_val = format!("%m{id}_tag");
+                let fp_ptr = format!("%m{id}_fp");
+                let fields_ptr = format!("%m{id}_fields");
+                let trap_lbl = format!("m{id}_trap");
+                let merge_lbl = format!("m{id}_merge");
+
+                let _ = writeln!(
+                    out,
+                    "  {tag_ptr} = getelementptr inbounds %BinaricSum, ptr {scrut}, i32 0, i32 0"
+                );
+                let _ = writeln!(out, "  {tag_val} = load i64, ptr {tag_ptr}");
+                let _ = writeln!(
+                    out,
+                    "  {fp_ptr} = getelementptr inbounds %BinaricSum, ptr {scrut}, i32 0, i32 1"
+                );
+                let _ = writeln!(out, "  {fields_ptr} = load ptr, ptr {fp_ptr}");
+
+                let switch_cases: Vec<String> = (0..arms.len())
+                    .map(|i| format!("i64 {i}, label %m{id}_arm_{i}"))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "  switch i64 {tag_val}, label %{trap_lbl} [ {} ]",
+                    switch_cases.join(" ")
+                );
+                let _ = writeln!(out, "{trap_lbl}:");
+                let _ = writeln!(out, "  unreachable");
+
+                for (arm_idx, (&arm_rid, field_tys)) in arms.iter().zip(variants.iter()).enumerate()
+                {
+                    let arm_lbl = format!("m{id}_arm_{arm_idx}");
+                    let _ = writeln!(out, "{arm_lbl}:");
+                    let mut arm_args = Vec::with_capacity(field_tys.len() + fwd.len());
+                    for (fidx, fty) in field_tys.iter().enumerate() {
+                        let slot_ptr = format!("%m{id}_a{arm_idx}_sp_{fidx}");
+                        let raw = format!("%m{id}_a{arm_idx}_raw_{fidx}");
+                        let _ = writeln!(
+                            out,
+                            "  {slot_ptr} = getelementptr inbounds i64, ptr {fields_ptr}, i64 {fidx}"
+                        );
+                        let _ = writeln!(out, "  {raw} = load i64, ptr {slot_ptr}");
+                        let typed_val = match fty {
+                            Type::I64 | Type::Cap(_) => raw,
+                            Type::Bool => {
+                                let b = format!("%m{id}_a{arm_idx}_b_{fidx}");
+                                let _ = writeln!(out, "  {b} = icmp ne i64 {raw}, 0");
+                                b
+                            }
+                            Type::Str | Type::Bytes | Type::Sum(_) => {
+                                let p = format!("%m{id}_a{arm_idx}_p_{fidx}");
+                                let _ = writeln!(out, "  {p} = inttoptr i64 {raw} to ptr");
+                                p
+                            }
+                        };
+                        arm_args.push(typed_val);
+                    }
+                    arm_args.extend(fwd.iter().cloned());
+
+                    let arm_res = lower_region(prog, short_hex, arm_rid, &arm_args, pools, out)?;
+                    if arm_res.len() != output_types.len() {
+                        return Err(InterpError::RuntimeError(format!(
+                            "Match {nid:?} arm {arm_idx} returned {} outputs, expected {}",
+                            arm_res.len(),
+                            output_types.len()
+                        ))
+                        .into());
+                    }
+                    for (i, (val, ty)) in arm_res.iter().zip(output_types.iter()).enumerate() {
+                        let _ = writeln!(out, "  store {} {val}, ptr %m{id}_out_{i}", llvm_ty(ty));
+                    }
+                    let _ = writeln!(out, "  br label %{merge_lbl}");
+                }
+
+                let _ = writeln!(out, "{merge_lbl}:");
+                let mut res = Vec::with_capacity(output_types.len());
+                for (i, ty) in output_types.iter().enumerate() {
+                    let reg = format!("%n{id}_{i}");
+                    let _ = writeln!(out, "  {reg} = load {}, ptr %m{id}_out_{i}", llvm_ty(ty));
                     res.push(reg);
                 }
                 res
@@ -934,7 +1095,7 @@ fn lower_function(
         .args
         .iter()
         .enumerate()
-        .map(|(i, &ty)| format!("{} %arg{i}", llvm_ty(ty)))
+        .map(|(i, ty)| format!("{} %arg{i}", llvm_ty(ty)))
         .collect();
     let ret_ty = llvm_ret_ty(&body_reg.results);
 
@@ -946,18 +1107,23 @@ fn lower_function(
     );
     let _ = writeln!(out, "entry:");
 
-    // Hoist ALL allocas (Gamma output slots, Theta state slots, KvGet out-value slots)
+    // Hoist ALL allocas (Gamma/Match output slots, Theta state slots, KvGet out-value slots)
     // into the entry basic block so loops never execute stack allocations.
     for (&nid, node) in &prog.nodes {
         let id = nid.0;
         match &node.kind {
             NodeKind::Gamma { output_types, .. } => {
-                for (i, &ty) in output_types.iter().enumerate() {
+                for (i, ty) in output_types.iter().enumerate() {
                     let _ = writeln!(out, "  %g{id}_out_{i} = alloca {}", llvm_ty(ty));
                 }
             }
+            NodeKind::Match { output_types, .. } => {
+                for (i, ty) in output_types.iter().enumerate() {
+                    let _ = writeln!(out, "  %m{id}_out_{i} = alloca {}", llvm_ty(ty));
+                }
+            }
             NodeKind::Theta { loop_types, .. } => {
-                for (i, &ty) in loop_types.iter().enumerate() {
+                for (i, ty) in loop_types.iter().enumerate() {
                     let _ = writeln!(out, "  %t{id}_state_{i} = alloca {}", llvm_ty(ty));
                 }
             }
@@ -1018,11 +1184,16 @@ fn lower_function(
             let _ = writeln!(out, "  ret void");
         }
         1 => {
-            let _ = writeln!(out, "  ret {} {}", llvm_ty(body_reg.results[0]), root_res[0]);
+            let _ = writeln!(
+                out,
+                "  ret {} {}",
+                llvm_ty(&body_reg.results[0]),
+                root_res[0]
+            );
         }
         _ => {
             let mut prev = "undef".to_string();
-            for (i, (val, &ty)) in root_res.iter().zip(body_reg.results.iter()).enumerate() {
+            for (i, (val, ty)) in root_res.iter().zip(body_reg.results.iter()).enumerate() {
                 let next = format!("%ret_{i}");
                 let _ = writeln!(
                     out,
@@ -1057,7 +1228,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
     let _ = writeln!(out, "entry:");
 
     let mut call_args = Vec::with_capacity(body.args.len());
-    for (idx, &ty) in body.args.iter().enumerate() {
+    for (idx, ty) in body.args.iter().enumerate() {
         match ty {
             Type::I64 | Type::Cap(_) => {
                 let _ = writeln!(
@@ -1076,7 +1247,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
                 let _ = writeln!(out, "  %arg_{idx} = icmp ne i64 %arg_raw_{idx}, 0");
                 call_args.push(format!("i1 %arg_{idx}"));
             }
-            Type::Str | Type::Bytes => {
+            Type::Str | Type::Bytes | Type::Sum(_) => {
                 let _ = writeln!(
                     out,
                     "  %arg_ptr_{idx} = getelementptr inbounds ptr, ptr %args_str, i64 {idx}"
@@ -1097,7 +1268,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
             let _ = writeln!(
                 out,
                 "  %res_0 = call {} {root_fn}({})",
-                llvm_ty(body.results[0]),
+                llvm_ty(&body.results[0]),
                 call_args.join(", ")
             );
             vec!["%res_0".to_string()]
@@ -1119,7 +1290,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
         }
     };
 
-    for (idx, (val, &ty)) in res_vals.iter().zip(body.results.iter()).enumerate() {
+    for (idx, (val, ty)) in res_vals.iter().zip(body.results.iter()).enumerate() {
         match ty {
             Type::I64 | Type::Cap(_) => {
                 let _ = writeln!(
@@ -1136,7 +1307,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
                 );
                 let _ = writeln!(out, "  store i64 %res_ext_{idx}, ptr %out_ptr_{idx}");
             }
-            Type::Str | Type::Bytes => {
+            Type::Str | Type::Bytes | Type::Sum(_) => {
                 let _ = writeln!(
                     out,
                     "  %out_ptr_{idx} = getelementptr inbounds ptr, ptr %outs_str, i64 {idx}"
@@ -1276,6 +1447,7 @@ pub fn emit_llvm_module(
 
     let mut ir_text = String::new();
     let _ = writeln!(ir_text, "%BinaricBytes = type {{ i64, ptr }}");
+    let _ = writeln!(ir_text, "%BinaricSum = type {{ i64, ptr }}");
     let _ = writeln!(ir_text);
     let _ = writeln!(ir_text, "declare i64 @binaric_stdout_write(i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_kv_get(i64, ptr, ptr)");
@@ -1300,6 +1472,7 @@ pub fn emit_llvm_module(
     let _ = writeln!(ir_text, "declare i64 @binaric_stream_write(i64, ptr, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_stderr_write(i64, ptr, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_stream_read(i64, i64, ptr, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_sum_alloc(i64, i64)");
 
     if !pools.strs.entries.is_empty() {
         ir_text.push('\n');
@@ -1351,6 +1524,205 @@ pub fn emit_llvm_module(
     })
 }
 
+fn res_code(r: ResourceId) -> i32 {
+    match r {
+        ResourceId::Stdout => 0,
+        ResourceId::Kv => 1,
+        ResourceId::Secret => 2,
+        ResourceId::Clock => 3,
+        ResourceId::Http => 4,
+        ResourceId::Mono => 5,
+        ResourceId::Stdin => 6,
+        ResourceId::Stderr => 7,
+    }
+}
+
+fn res_name(r: ResourceId) -> &'static str {
+    match r {
+        ResourceId::Stdout => "stdout",
+        ResourceId::Kv => "kv",
+        ResourceId::Secret => "secret",
+        ResourceId::Clock => "clock",
+        ResourceId::Http => "http",
+        ResourceId::Mono => "mono",
+        ResourceId::Stdin => "stdin",
+        ResourceId::Stderr => "stderr",
+    }
+}
+
+fn collect_c_minted_caps(ty: &Type, next_tok: &mut i64, out: &mut Vec<(ResourceId, i64)>) {
+    if let Type::Cap(r) = ty {
+        let tok = *next_tok;
+        *next_tok += 1;
+        out.push((*r, tok));
+    }
+}
+
+fn emit_c_collect_caps(
+    c: &mut String,
+    expr: &str,
+    ty: &Type,
+    store_arrays: bool,
+    indent: usize,
+    var_id: &mut usize,
+) {
+    let pad = " ".repeat(indent);
+    match ty {
+        Type::Cap(r) => {
+            let code = res_code(*r);
+            let _ = writeln!(c, "{pad}if (ret_cap_n < 64) {{");
+            if store_arrays {
+                let _ = writeln!(c, "{pad}    ret_cap_res[ret_cap_n] = {code};");
+                let _ = writeln!(c, "{pad}    ret_cap_tok[ret_cap_n] = {expr};");
+            }
+            let _ = writeln!(c, "{pad}    ret_cap_n++;");
+            let _ = writeln!(c, "{pad}}}");
+        }
+        Type::Sum(variants) if ty.is_linear() => {
+            let id = *var_id;
+            *var_id += 1;
+            let _ = writeln!(c, "{pad}{{");
+            let _ = writeln!(c, "{pad}    const BinaricSum *cs_{id} = {expr};");
+            let _ = writeln!(c, "{pad}    if (!cs_{id}) {{");
+            let _ = writeln!(
+                c,
+                "{pad}        fprintf(stderr, \"null sum pointer in capability check\\n\");"
+            );
+            let _ = writeln!(c, "{pad}        binaric_arena_free_all();");
+            let _ = writeln!(c, "{pad}        return 2;");
+            let _ = writeln!(c, "{pad}    }}");
+            let _ = writeln!(c, "{pad}    switch (cs_{id}->tag) {{");
+            for (tag, fields) in variants.iter().enumerate() {
+                let _ = writeln!(c, "{pad}        case {tag}: {{");
+                for (fidx, fty) in fields.iter().enumerate() {
+                    if fty.is_linear() {
+                        match fty {
+                            Type::Cap(_) => {
+                                let fexpr = format!(
+                                    "(cs_{id}->fields ? (int64_t)cs_{id}->fields[{fidx}] : 0)"
+                                );
+                                emit_c_collect_caps(
+                                    c,
+                                    &fexpr,
+                                    fty,
+                                    store_arrays,
+                                    indent + 12,
+                                    var_id,
+                                );
+                            }
+                            Type::Sum(_) => {
+                                let fexpr = format!(
+                                    "(const BinaricSum *)(uintptr_t)(cs_{id}->fields ? cs_{id}->fields[{fidx}] : 0u)"
+                                );
+                                emit_c_collect_caps(
+                                    c,
+                                    &fexpr,
+                                    fty,
+                                    store_arrays,
+                                    indent + 12,
+                                    var_id,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let _ = writeln!(c, "{pad}            break;");
+                let _ = writeln!(c, "{pad}        }}");
+            }
+            let _ = writeln!(c, "{pad}        default:");
+            let _ = writeln!(
+                c,
+                "{pad}            fprintf(stderr, \"invalid sum tag in capability check\\n\");"
+            );
+            let _ = writeln!(c, "{pad}            binaric_arena_free_all();");
+            let _ = writeln!(c, "{pad}            return 2;");
+            let _ = writeln!(c, "{pad}    }}");
+            let _ = writeln!(c, "{pad}}}");
+        }
+        _ => {}
+    }
+}
+
+fn emit_c_print_sum(
+    c: &mut String,
+    expr: &str,
+    variants: &[Vec<Type>],
+    indent: usize,
+    var_id: &mut usize,
+) {
+    let id = *var_id;
+    *var_id += 1;
+    let pad = " ".repeat(indent);
+    let _ = writeln!(c, "{pad}{{");
+    let _ = writeln!(c, "{pad}    const BinaricSum *ps_{id} = {expr};");
+    let _ = writeln!(c, "{pad}    if (!ps_{id}) {{");
+    let _ = writeln!(c, "{pad}        printf(\"(sum null)\");");
+    let _ = writeln!(c, "{pad}    }} else {{");
+    let _ = writeln!(c, "{pad}        switch (ps_{id}->tag) {{");
+    for (tag, fields) in variants.iter().enumerate() {
+        let _ = writeln!(c, "{pad}            case {tag}: {{");
+        if fields.is_empty() {
+            let _ = writeln!(c, "{pad}                printf(\"(sum {tag})\");");
+        } else {
+            let _ = writeln!(c, "{pad}                printf(\"(sum {tag}\");");
+            for (fidx, fty) in fields.iter().enumerate() {
+                let _ = writeln!(c, "{pad}                putchar(' ');");
+                let raw = format!("(ps_{id}->fields ? ps_{id}->fields[{fidx}] : 0u)");
+                match fty {
+                    Type::I64 => {
+                        let _ = writeln!(
+                            c,
+                            "{pad}                printf(\"%\" PRId64, (int64_t){raw});"
+                        );
+                    }
+                    Type::Bool => {
+                        let _ = writeln!(
+                            c,
+                            "{pad}                printf(\"%s\", {raw} ? \"true\" : \"false\");"
+                        );
+                    }
+                    Type::Str => {
+                        let _ = writeln!(
+                            c,
+                            "{pad}                binaric_print_quoted_str((const char *)(uintptr_t){raw});"
+                        );
+                    }
+                    Type::Bytes => {
+                        let _ = writeln!(
+                            c,
+                            "{pad}                binaric_print_bytes_inline((const BinaricBytes *)(uintptr_t){raw});"
+                        );
+                    }
+                    Type::Cap(r) => {
+                        let _ = writeln!(
+                            c,
+                            "{pad}                printf(\"(cap {})\");",
+                            res_name(*r)
+                        );
+                    }
+                    Type::Sum(inner_variants) => {
+                        let inner_expr = format!("(const BinaricSum *)(uintptr_t){raw}");
+                        emit_c_print_sum(c, &inner_expr, inner_variants, indent + 16, var_id);
+                    }
+                }
+            }
+            let _ = writeln!(c, "{pad}                putchar(')');");
+        }
+        let _ = writeln!(c, "{pad}                break;");
+        let _ = writeln!(c, "{pad}            }}");
+    }
+    let _ = writeln!(c, "{pad}            default:");
+    let _ = writeln!(
+        c,
+        "{pad}                printf(\"(sum %\" PRId64 \")\", ps_{id}->tag);"
+    );
+    let _ = writeln!(c, "{pad}                break;");
+    let _ = writeln!(c, "{pad}        }}");
+    let _ = writeln!(c, "{pad}    }}");
+    let _ = writeln!(c, "{pad}}}");
+}
+
 pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     let body = &root.program.regions[&root.program.body];
     let num_args = body.args.len();
@@ -1358,20 +1730,16 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
 
     let mut non_cap_args = 0usize;
     let mut cap_args: Vec<(usize, ResourceId)> = Vec::new();
-    for (idx, &ty) in body.args.iter().enumerate() {
+    for (idx, ty) in body.args.iter().enumerate() {
         if let Type::Cap(res) = ty {
-            cap_args.push((idx, res));
+            cap_args.push((idx, *res));
         } else {
             non_cap_args += 1;
         }
     }
 
-    let mut cap_results: Vec<(usize, ResourceId)> = Vec::new();
-    for (idx, &ty) in body.results.iter().enumerate() {
-        if let Type::Cap(res) = ty {
-            cap_results.push((idx, res));
-        }
-    }
+    let has_sum_arg = body.args.iter().any(|ty| matches!(ty, Type::Sum(_)));
+    let has_linear_results = body.results.iter().any(Type::is_linear);
 
     let mut c = String::new();
     let _ = writeln!(c, "#define _POSIX_C_SOURCE 200809L");
@@ -1387,6 +1755,11 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     let _ = writeln!(c, "    int64_t len;");
     let _ = writeln!(c, "    const uint8_t *data;");
     let _ = writeln!(c, "}} BinaricBytes;");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "typedef struct {{");
+    let _ = writeln!(c, "    int64_t tag;");
+    let _ = writeln!(c, "    uint64_t *fields;");
+    let _ = writeln!(c, "}} BinaricSum;");
     let _ = writeln!(c);
     let _ = writeln!(c, "static const uint8_t g_empty_byte[1] = {{0}};");
     let _ = writeln!(c, "static const BinaricBytes g_empty_bytes = {{ 0, g_empty_byte }};");
@@ -1424,6 +1797,22 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     let _ = writeln!(c, "        free(g_arena_head);");
     let _ = writeln!(c, "        g_arena_head = next;");
     let _ = writeln!(c, "    }}");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "BinaricSum *binaric_sum_alloc(int64_t tag, int64_t n_fields) {{");
+    let _ = writeln!(c, "    BinaricSum *s = (BinaricSum *)binaric_arena_alloc(sizeof(BinaricSum));");
+    let _ = writeln!(c, "    if (!s) {{ return NULL; }}");
+    let _ = writeln!(c, "    s->tag = tag;");
+    let _ = writeln!(c, "    if (n_fields > 0) {{");
+    let _ = writeln!(c, "        size_t bytes = (size_t)n_fields * sizeof(uint64_t);");
+    let _ = writeln!(c, "        s->fields = (uint64_t *)binaric_arena_alloc(bytes);");
+    let _ = writeln!(c, "        if (s->fields) {{");
+    let _ = writeln!(c, "            memset(s->fields, 0, bytes);");
+    let _ = writeln!(c, "        }}");
+    let _ = writeln!(c, "    }} else {{");
+    let _ = writeln!(c, "        s->fields = NULL;");
+    let _ = writeln!(c, "    }}");
+    let _ = writeln!(c, "    return s;");
     let _ = writeln!(c, "}}");
     let _ = writeln!(c);
     let _ = writeln!(
@@ -1911,7 +2300,7 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     let _ = writeln!(c, "    return res;");
     let _ = writeln!(c, "}}");
     let _ = writeln!(c);
-    let _ = writeln!(c, "void binaric_print_bytes_hex(const BinaricBytes *b) {{");
+    let _ = writeln!(c, "void binaric_print_bytes_inline(const BinaricBytes *b) {{");
     let _ = writeln!(c, "    const BinaricBytes *src = b ? b : &g_empty_bytes;");
     let _ = writeln!(c, "    printf(\"#x\\\"\");");
     let _ = writeln!(c, "    if (src->len > 0 && src->data) {{");
@@ -1920,12 +2309,43 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     let _ = writeln!(c, "            printf(\"%02x\", (unsigned int)src->data[i]);");
     let _ = writeln!(c, "        }}");
     let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    printf(\"\\\"\\n\");");
+    let _ = writeln!(c, "    putchar('\"');");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "void binaric_print_bytes_hex(const BinaricBytes *b) {{");
+    let _ = writeln!(c, "    binaric_print_bytes_inline(b);");
+    let _ = writeln!(c, "    putchar('\\n');");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "void binaric_print_quoted_str(const char *s) {{");
+    let _ = writeln!(c, "    const char *p = s ? s : \"\";");
+    let _ = writeln!(c, "    putchar('\"');");
+    let _ = writeln!(c, "    while (*p) {{");
+    let _ = writeln!(c, "        unsigned char ch = (unsigned char)*p++;");
+    let _ = writeln!(c, "        if (ch == '\\\\') {{ printf(\"\\\\\\\\\"); }}");
+    let _ = writeln!(c, "        else if (ch == '\"') {{ printf(\"\\\\\\\"\"); }}");
+    let _ = writeln!(c, "        else if (ch == '\\n') {{ printf(\"\\\\n\"); }}");
+    let _ = writeln!(c, "        else if (ch == '\\r') {{ printf(\"\\\\r\"); }}");
+    let _ = writeln!(c, "        else if (ch == '\\t') {{ printf(\"\\\\t\"); }}");
+    let _ = writeln!(c, "        else if (ch < 0x20u || ch == 0x7fu) {{ printf(\"\\\\x%02x\", (unsigned int)ch); }}");
+    let _ = writeln!(c, "        else {{ putchar((int)ch); }}");
+    let _ = writeln!(c, "    }}");
+    let _ = writeln!(c, "    putchar('\"');");
     let _ = writeln!(c, "}}");
     let _ = writeln!(c);
     let _ = writeln!(c, "int main(int argc, char **argv) {{");
     let _ = writeln!(c, "    (void)argc;");
     let _ = writeln!(c, "    (void)argv;");
+    let _ = writeln!(c, "    if (0) {{ binaric_arena_free_all(); }}");
+    if has_sum_arg {
+        let _ = writeln!(
+            c,
+            "    fprintf(stderr, \"sum arguments are not supported via CLI\\n\");"
+        );
+        let _ = writeln!(c, "    return 1;");
+        let _ = writeln!(c, "}}");
+        return c;
+    }
     let _ = writeln!(c, "    int64_t args_i64[{num_args} + 1] = {{0}};");
     let _ = writeln!(c, "    const void *args_str[{num_args} + 1] = {{0}};");
     let _ = writeln!(c, "    int64_t outs_i64[{num_res} + 1] = {{0}};");
@@ -1944,7 +2364,7 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
 
     let mut next_token = 1i64;
     let mut cap_minted: Vec<(ResourceId, i64)> = Vec::with_capacity(cap_args.len());
-    for (idx, &ty) in body.args.iter().enumerate() {
+    for (idx, ty) in body.args.iter().enumerate() {
         match ty {
             Type::I64 => {
                 let _ = writeln!(c, "    {{");
@@ -1993,12 +2413,12 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
                 let _ = writeln!(c, "        arg_cursor++;");
                 let _ = writeln!(c, "    }}");
             }
-            Type::Cap(res) => {
+            Type::Cap(_) => {
                 let tok = next_token;
-                next_token += 1;
-                cap_minted.push((res, tok));
+                collect_c_minted_caps(ty, &mut next_token, &mut cap_minted);
                 let _ = writeln!(c, "    args_i64[{idx}] = {tok};");
             }
+            Type::Sum(_) => unreachable!("checked above"),
         }
     }
 
@@ -2007,8 +2427,8 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
         "    binaric_entry(args_i64, args_str, outs_i64, outs_str);"
     );
 
-    if !cap_minted.is_empty() || !cap_results.is_empty() {
-        if cap_minted.len() != cap_results.len() {
+    if !cap_minted.is_empty() || has_linear_results {
+        if !cap_minted.is_empty() && !has_linear_results {
             let _ = writeln!(
                 c,
                 "    fprintf(stderr, \"capability token count mismatch\\n\");"
@@ -2017,41 +2437,74 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
             let _ = writeln!(c, "    return 2;");
         } else {
             let n_caps = cap_minted.len();
-            let res_code = |r: ResourceId| match r {
-                ResourceId::Stdout => 0,
-                ResourceId::Kv => 1,
-                ResourceId::Secret => 2,
-                ResourceId::Clock => 3,
-                ResourceId::Http => 4,
-                ResourceId::Mono => 5,
-                ResourceId::Stdin => 6,
-                ResourceId::Stderr => 7,
-            };
-            let exp_res: Vec<String> = cap_minted
-                .iter()
-                .map(|(r, _)| res_code(*r).to_string())
-                .collect();
-            let exp_tok: Vec<String> = cap_minted.iter().map(|(_, t)| t.to_string()).collect();
+            let store_arrays = n_caps > 0;
+            if store_arrays {
+                let _ = writeln!(c, "    int ret_cap_res[64];");
+                let _ = writeln!(c, "    int64_t ret_cap_tok[64];");
+            }
+            let _ = writeln!(c, "    int ret_cap_n = 0;");
+            let mut var_id = 0usize;
+            for (res_idx, ty) in body.results.iter().enumerate() {
+                if ty.is_linear() {
+                    match ty {
+                        Type::Cap(_) => {
+                            let fexpr = format!("outs_i64[{res_idx}]");
+                            emit_c_collect_caps(
+                                &mut c,
+                                &fexpr,
+                                ty,
+                                store_arrays,
+                                4,
+                                &mut var_id,
+                            );
+                        }
+                        Type::Sum(_) => {
+                            let fexpr = format!("(const BinaricSum *)outs_str[{res_idx}]");
+                            emit_c_collect_caps(
+                                &mut c,
+                                &fexpr,
+                                ty,
+                                store_arrays,
+                                4,
+                                &mut var_id,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let _ = writeln!(c, "    if (ret_cap_n != {n_caps}) {{");
             let _ = writeln!(
                 c,
-                "    const int exp_cap_res[{n_caps}] = {{{}}};",
-                exp_res.join(", ")
+                "        fprintf(stderr, \"capability token count mismatch\\n\");"
             );
-            let _ = writeln!(
-                c,
-                "    const int64_t exp_cap_tok[{n_caps}] = {{{}}};",
-                exp_tok.join(", ")
-            );
-            let _ = writeln!(c, "    int matched_caps[{n_caps}] = {{0}};");
-
-            for (res_idx, res_kind) in &cap_results {
-                let code = res_code(*res_kind);
-                let _ = writeln!(c, "    {{");
+            let _ = writeln!(c, "        binaric_arena_free_all();");
+            let _ = writeln!(c, "        return 2;");
+            let _ = writeln!(c, "    }}");
+            if store_arrays {
+                let exp_res: Vec<String> = cap_minted
+                    .iter()
+                    .map(|(r, _)| res_code(*r).to_string())
+                    .collect();
+                let exp_tok: Vec<String> =
+                    cap_minted.iter().map(|(_, t)| t.to_string()).collect();
+                let _ = writeln!(
+                    c,
+                    "    const int exp_cap_res[{n_caps}] = {{{}}};",
+                    exp_res.join(", ")
+                );
+                let _ = writeln!(
+                    c,
+                    "    const int64_t exp_cap_tok[{n_caps}] = {{{}}};",
+                    exp_tok.join(", ")
+                );
+                let _ = writeln!(c, "    int matched_caps[{n_caps}] = {{0}};");
+                let _ = writeln!(c, "    for (int i = 0; i < {n_caps}; i++) {{");
                 let _ = writeln!(c, "        int found = 0;");
                 let _ = writeln!(c, "        for (int j = 0; j < {n_caps}; j++) {{");
                 let _ = writeln!(
                     c,
-                    "            if (!matched_caps[j] && exp_cap_res[j] == {code} && exp_cap_tok[j] == outs_i64[{res_idx}]) {{"
+                    "            if (!matched_caps[j] && exp_cap_res[j] == ret_cap_res[i] && exp_cap_tok[j] == ret_cap_tok[i]) {{"
                 );
                 let _ = writeln!(c, "                matched_caps[j] = 1;");
                 let _ = writeln!(c, "                found = 1;");
@@ -2061,27 +2514,28 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
                 let _ = writeln!(c, "        if (!found) {{");
                 let _ = writeln!(
                     c,
-                    "            fprintf(stderr, \"capability token mismatch at output {res_idx}\\n\");"
+                    "            fprintf(stderr, \"capability token mismatch\\n\");"
+                );
+                let _ = writeln!(c, "            binaric_arena_free_all();");
+                let _ = writeln!(c, "            return 2;");
+                let _ = writeln!(c, "        }}");
+                let _ = writeln!(c, "    }}");
+                let _ = writeln!(c, "    for (int j = 0; j < {n_caps}; j++) {{");
+                let _ = writeln!(c, "        if (!matched_caps[j]) {{");
+                let _ = writeln!(
+                    c,
+                    "            fprintf(stderr, \"dropped capability token\\n\");"
                 );
                 let _ = writeln!(c, "            binaric_arena_free_all();");
                 let _ = writeln!(c, "            return 2;");
                 let _ = writeln!(c, "        }}");
                 let _ = writeln!(c, "    }}");
             }
-            let _ = writeln!(c, "    for (int j = 0; j < {n_caps}; j++) {{");
-            let _ = writeln!(c, "        if (!matched_caps[j]) {{");
-            let _ = writeln!(
-                c,
-                "            fprintf(stderr, \"dropped capability token\\n\");"
-            );
-            let _ = writeln!(c, "            binaric_arena_free_all();");
-            let _ = writeln!(c, "            return 2;");
-            let _ = writeln!(c, "        }}");
-            let _ = writeln!(c, "    }}");
         }
     }
 
-    for (idx, &ty) in body.results.iter().enumerate() {
+    let mut print_var_id = 0usize;
+    for (idx, ty) in body.results.iter().enumerate() {
         match ty {
             Type::I64 => {
                 let _ = writeln!(c, "    printf(\"%\" PRId64 \"\\n\", outs_i64[{idx}]);");
@@ -2103,6 +2557,11 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
                     c,
                     "    binaric_print_bytes_hex((const BinaricBytes *)outs_str[{idx}]);"
                 );
+            }
+            Type::Sum(variants) => {
+                let expr = format!("(const BinaricSum *)outs_str[{idx}]");
+                emit_c_print_sum(&mut c, &expr, variants, 4, &mut print_var_id);
+                let _ = writeln!(c, "    putchar('\\n');");
             }
             Type::Cap(_) => {}
         }

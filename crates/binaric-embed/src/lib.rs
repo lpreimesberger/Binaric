@@ -10,6 +10,7 @@ pub const BIRC_MAGIC: [u8; 4] = *b"BIRC";
 pub const BIRC_VERSION: u8 = 1;
 pub const FLAG_SOURCE_MAP: u8 = 1;
 pub const FLAG_BYTES_POOL: u8 = 1 << 1;
+pub const FLAG_SUM_TYPES: u8 = 1 << 2;
 
 pub const EFFECT_PURE: u64 = 0;
 pub const EFFECT_IO: u64 = 1 << 0;
@@ -25,6 +26,11 @@ pub const MAX_CALLS: usize = 8;
 pub const MAX_ARGS: usize = 16;
 pub const MAX_CALL_ARGS: usize = 8;
 pub const MAX_CALL_DEPTH: usize = 8;
+pub const MAX_SUMS: usize = 8;
+pub const MAX_SUM_VARIANTS: usize = 4;
+pub const MAX_SUM_FIELDS: usize = 4;
+pub const MAX_SUM_POOL: usize = 64;
+pub const MAX_OUTPUT_SUM_POOL: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -46,6 +52,7 @@ pub enum ValType {
     Str,
     Cap(ResourceId),
     Bytes,
+    Sum(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +136,8 @@ pub enum EmbedError {
     BytesIdxOutOfBounds,
     CallIdxOutOfBounds,
     JumpOutOfBounds,
+    SumIdxOutOfBounds,
+    BadSumTag,
     InvalidUtf8,
     TrailingBytes,
     CapacityExceeded(&'static str),
@@ -142,6 +151,7 @@ pub enum EmbedError {
     TypeMismatch { pc: u32 },
     UninitializedReg { pc: u32 },
     StringArenaOverflow { pc: u32 },
+    SumPoolOverflow { pc: u32 },
     CallDepthExceeded { pc: u32 },
     HotSwapBusy,
     NoActiveImage,
@@ -150,6 +160,40 @@ pub enum EmbedError {
 impl fmt::Display for EmbedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SumVariantMeta {
+    pub fields: [ValType; MAX_SUM_FIELDS],
+    pub len: u8,
+}
+
+impl SumVariantMeta {
+    pub const EMPTY: Self = Self {
+        fields: [ValType::I64; MAX_SUM_FIELDS],
+        len: 0,
+    };
+
+    pub fn fields_slice(&self) -> &[ValType] {
+        &self.fields[..self.len as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SumDefMeta {
+    pub variants: [SumVariantMeta; MAX_SUM_VARIANTS],
+    pub variant_len: u8,
+}
+
+impl SumDefMeta {
+    pub const EMPTY: Self = Self {
+        variants: [SumVariantMeta::EMPTY; MAX_SUM_VARIANTS],
+        variant_len: 0,
+    };
+
+    pub fn variant_slice(&self) -> &[SumVariantMeta] {
+        &self.variants[..self.variant_len as usize]
     }
 }
 
@@ -286,7 +330,7 @@ impl<'a> Reader<'a> {
         Ok(h)
     }
 
-    fn read_type(&mut self) -> Result<ValType, EmbedError> {
+    fn read_type(&mut self, max_sum_idx: usize) -> Result<ValType, EmbedError> {
         match self.read_u8()? {
             0 => Ok(ValType::I64),
             1 => Ok(ValType::Bool),
@@ -303,6 +347,13 @@ impl<'a> Reader<'a> {
                 r => Err(EmbedError::BadResourceId(r)),
             },
             4 => Ok(ValType::Bytes),
+            5 => {
+                let sidx = self.read_u16()?;
+                if (sidx as usize) >= max_sum_idx || sidx > u8::MAX as u16 {
+                    return Err(EmbedError::SumIdxOutOfBounds);
+                }
+                Ok(ValType::Sum(sidx as u8))
+            }
             t => Err(EmbedError::BadTypeTag(t)),
         }
     }
@@ -311,13 +362,14 @@ impl<'a> Reader<'a> {
         &mut self,
         dst: &mut [ValType; N],
         cap_name: &'static str,
+        max_sum_idx: usize,
     ) -> Result<u8, EmbedError> {
         let len = self.read_u16()? as usize;
         if len > N {
             return Err(EmbedError::CapacityExceeded(cap_name));
         }
         for slot in dst.iter_mut().take(len) {
-            *slot = self.read_type()?;
+            *slot = self.read_type(max_sum_idx)?;
         }
         Ok(len as u8)
     }
@@ -355,12 +407,38 @@ impl<'a> Reader<'a> {
     }
 }
 
+fn decode_sum_def_at(
+    bytes: &[u8],
+    off: u16,
+    max_sum_idx: usize,
+) -> Result<SumDefMeta, EmbedError> {
+    let mut r = Reader {
+        bytes,
+        pos: off as usize,
+    };
+    let vcount = r.read_u16()? as usize;
+    if vcount == 0 {
+        return Err(EmbedError::BadSumTag);
+    }
+    if vcount > MAX_SUM_VARIANTS {
+        return Err(EmbedError::CapacityExceeded("sum_variants"));
+    }
+    let mut def = SumDefMeta::EMPTY;
+    def.variant_len = vcount as u8;
+    for v in def.variants.iter_mut().take(vcount) {
+        v.len = r.read_type_list_into(&mut v.fields, "sum_variant_fields", max_sum_idx)?;
+    }
+    Ok(def)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XipImage<'a> {
     pub bytes: &'a [u8],
     pub core_hash: [u8; 32],
     pub declared_effects: u64,
     pub num_regs: u16,
+    sum_def_offsets: [u16; MAX_SUMS],
+    sum_len: u8,
     pub arg_types: [ValType; MAX_ARGS],
     pub arg_len: u8,
     pub result_types: [ValType; MAX_ARGS],
@@ -376,6 +454,13 @@ pub struct XipImage<'a> {
 }
 
 impl<'a> XipImage<'a> {
+    pub fn sum_def(&self, idx: u16) -> Result<SumDefMeta, EmbedError> {
+        if (idx as usize) >= (self.sum_len as usize) {
+            return Err(EmbedError::SumIdxOutOfBounds);
+        }
+        decode_sum_def_at(self.bytes, self.sum_def_offsets[idx as usize], idx as usize)
+    }
+
     pub fn arg_slice(&self) -> &[ValType] {
         &self.arg_types[..self.arg_len as usize]
     }
@@ -436,7 +521,7 @@ impl<'a> XipImage<'a> {
         }
 
         let flags = r.read_u8()?;
-        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL) != 0 {
+        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL | FLAG_SUM_TYPES) != 0 {
             return Err(EmbedError::UnsupportedFlags(flags));
         }
 
@@ -451,11 +536,44 @@ impl<'a> XipImage<'a> {
 
         let num_regs = r.read_u16()?;
 
+        let mut sum_def_offsets = [0u16; MAX_SUMS];
+        let sum_count = if (flags & FLAG_SUM_TYPES) != 0 {
+            let count = r.read_u16()? as usize;
+            if count > MAX_SUMS {
+                return Err(EmbedError::CapacityExceeded("sum_defs"));
+            }
+            for (sidx, off_slot) in sum_def_offsets.iter_mut().take(count).enumerate() {
+                if r.pos > u16::MAX as usize {
+                    return Err(EmbedError::CapacityExceeded("sum_def_offset"));
+                }
+                *off_slot = r.pos as u16;
+                let vcount = r.read_u16()? as usize;
+                if vcount == 0 {
+                    return Err(EmbedError::BadSumTag);
+                }
+                if vcount > MAX_SUM_VARIANTS {
+                    return Err(EmbedError::CapacityExceeded("sum_variants"));
+                }
+                for _ in 0..vcount {
+                    let flen = r.read_u16()? as usize;
+                    if flen > MAX_SUM_FIELDS {
+                        return Err(EmbedError::CapacityExceeded("sum_variant_fields"));
+                    }
+                    for _ in 0..flen {
+                        let _ = r.read_type(sidx)?;
+                    }
+                }
+            }
+            count
+        } else {
+            0
+        };
+
         let mut arg_types = [ValType::I64; MAX_ARGS];
-        let arg_len = r.read_type_list_into(&mut arg_types, "arg_types")?;
+        let arg_len = r.read_type_list_into(&mut arg_types, "arg_types", sum_count)?;
 
         let mut result_types = [ValType::I64; MAX_ARGS];
-        let result_len = r.read_type_list_into(&mut result_types, "result_types")?;
+        let result_len = r.read_type_list_into(&mut result_types, "result_types", sum_count)?;
 
         if (arg_len as usize) > (num_regs as usize) {
             return Err(EmbedError::RegOutOfBounds);
@@ -499,9 +617,10 @@ impl<'a> XipImage<'a> {
         for slot in call_targets.iter_mut().take(call_count) {
             let target = r.read_hash()?;
             let mut ct_args = [ValType::I64; MAX_CALL_ARGS];
-            let ct_arg_len = r.read_type_list_into(&mut ct_args, "call_arg_types")?;
+            let ct_arg_len = r.read_type_list_into(&mut ct_args, "call_arg_types", sum_count)?;
             let mut ct_results = [ValType::I64; MAX_CALL_ARGS];
-            let ct_result_len = r.read_type_list_into(&mut ct_results, "call_result_types")?;
+            let ct_result_len =
+                r.read_type_list_into(&mut ct_results, "call_result_types", sum_count)?;
             let effects = r.read_u64()?;
             if (effects & !allowed_effects) != 0 {
                 return Err(EmbedError::EffectPolicyDenied {
@@ -652,6 +771,45 @@ impl<'a> XipImage<'a> {
                         let _ = r.read_reg(num_regs)?;
                     }
                 }
+                28 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let sidx = r.read_u16()? as usize;
+                    if sidx >= sum_count {
+                        return Err(EmbedError::SumIdxOutOfBounds);
+                    }
+                    let tag = r.read_u16()? as usize;
+                    let sdef = decode_sum_def_at(bytes, sum_def_offsets[sidx], sidx)?;
+                    if tag >= sdef.variant_len as usize {
+                        return Err(EmbedError::BadSumTag);
+                    }
+                    let mut tmp = [0u16; MAX_SUM_FIELDS];
+                    let argc = r.read_reg_list_into(&mut tmp, num_regs, "Inject.args")?;
+                    if argc != sdef.variants[tag].len as usize {
+                        return Err(EmbedError::ArgMismatch);
+                    }
+                }
+                29 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let len = r.read_u16()? as usize;
+                    if len == 0 {
+                        return Err(EmbedError::BadSumTag);
+                    }
+                    if len > MAX_SUM_VARIANTS {
+                        return Err(EmbedError::CapacityExceeded("SwitchTag.targets"));
+                    }
+                    for _ in 0..len {
+                        let target_pc = r.read_u32()? as usize;
+                        if target_pc >= code_count {
+                            return Err(EmbedError::JumpOutOfBounds);
+                        }
+                    }
+                }
+                30 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _expected_tag = r.read_u16()?;
+                    let mut tmp = [0u16; MAX_SUM_FIELDS];
+                    let _ = r.read_reg_list_into(&mut tmp, num_regs, "UnpackSum.dsts")?;
+                }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
         }
@@ -685,6 +843,8 @@ impl<'a> XipImage<'a> {
             core_hash,
             declared_effects,
             num_regs,
+            sum_def_offsets,
+            sum_len: sum_count as u8,
             arg_types,
             arg_len,
             result_types,
@@ -715,6 +875,7 @@ enum SlotVal {
     /// Slice inside `VmScratch::str_arena` (for allocated/concat/host byte slices).
     ArenaBytes { off: u16, len: u16 },
     Cap { resource: ResourceId, token_id: u64 },
+    Sum { sum_idx: u16, tag: u16, field_off: u16, field_len: u8 },
 }
 
 impl SlotVal {
@@ -726,6 +887,9 @@ impl SlotVal {
             Self::ConstStr(_) | Self::ArenaStr { .. } => Some(ValType::Str),
             Self::ConstBytes { .. } | Self::ArenaBytes { .. } => Some(ValType::Bytes),
             Self::Cap { resource, .. } => Some(ValType::Cap(*resource)),
+            Self::Sum { sum_idx, .. } => {
+                Some(ValType::Sum(u8::try_from(*sum_idx).unwrap_or(u8::MAX)))
+            }
         }
     }
 }
@@ -737,6 +901,11 @@ pub enum HostArg<'a> {
     Str(&'a str),
     Bytes(&'a [u8]),
     Cap(ResourceId),
+    Sum {
+        sum_idx: u16,
+        tag: u16,
+        fields: &'a [HostArg<'a>],
+    },
 }
 
 impl<'a> HostArg<'a> {
@@ -747,6 +916,7 @@ impl<'a> HostArg<'a> {
             Self::Str(_) => ValType::Str,
             Self::Bytes(_) => ValType::Bytes,
             Self::Cap(r) => ValType::Cap(*r),
+            Self::Sum { sum_idx, .. } => ValType::Sum(u8::try_from(*sum_idx).unwrap_or(u8::MAX)),
         }
     }
 }
@@ -758,16 +928,30 @@ pub enum HostResult<'a> {
     Str(&'a str),
     Bytes(&'a [u8]),
     Cap(ResourceId),
+    Sum {
+        sum_idx: u16,
+        tag: u16,
+        field_off: u8,
+        field_len: u8,
+    },
 }
 
 pub struct ExecOutputs<'a> {
     vals: [HostResult<'a>; MAX_ARGS],
     len: usize,
+    sum_pool: [HostResult<'a>; MAX_OUTPUT_SUM_POOL],
+    sum_len: usize,
 }
 
 impl<'a> ExecOutputs<'a> {
     pub fn as_slice(&self) -> &[HostResult<'a>] {
         &self.vals[..self.len]
+    }
+
+    pub fn sum_fields(&self, off: u8, len: u8) -> &[HostResult<'a>] {
+        let start = off as usize;
+        let end = (start + len as usize).min(self.sum_len);
+        &self.sum_pool[start..end]
     }
 }
 
@@ -778,6 +962,7 @@ pub enum SummaryVal {
     Cap(ResourceId),
     StrLen(usize),
     BytesLen(usize),
+    SumTag(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +981,8 @@ pub struct VmScratch<const REGS: usize = 128, const STR_BUF: usize = 1024> {
     regs: [SlotVal; REGS],
     str_arena: [u8; STR_BUF],
     str_used: usize,
+    sum_fields: [SlotVal; MAX_SUM_POOL],
+    sum_used: usize,
     pub peak_regs_used: usize,
     pub peak_str_used: usize,
     pub instrs_executed: u64,
@@ -814,6 +1001,8 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
             regs: [SlotVal::Empty; REGS],
             str_arena: [0u8; STR_BUF],
             str_used: 0,
+            sum_fields: [SlotVal::Empty; MAX_SUM_POOL],
+            sum_used: 0,
             peak_regs_used: 0,
             peak_str_used: 0,
             instrs_executed: 0,
@@ -823,6 +1012,7 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
 
     pub fn reset_frame(&mut self) {
         self.str_used = 0;
+        self.sum_used = 0;
     }
 
     pub fn reset_stats(&mut self) {
@@ -830,6 +1020,19 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
         self.peak_str_used = 0;
         self.instrs_executed = 0;
         self.calls_executed = 0;
+    }
+
+    fn alloc_sum_fields(&mut self, fields: &[SlotVal], pc: u32) -> Result<u16, EmbedError> {
+        let off = self.sum_used;
+        let end = off
+            .checked_add(fields.len())
+            .ok_or(EmbedError::SumPoolOverflow { pc })?;
+        if end > MAX_SUM_POOL || end > u16::MAX as usize {
+            return Err(EmbedError::SumPoolOverflow { pc });
+        }
+        self.sum_fields[off..end].copy_from_slice(fields);
+        self.sum_used = end;
+        Ok(off as u16)
     }
 
     fn alloc_str_bytes(&mut self, bytes: &[u8], pc: u32) -> Result<(u16, u16), EmbedError> {
@@ -1143,25 +1346,157 @@ struct ReturnedVals {
     len: usize,
 }
 
+fn val_types_equal(img_a: &XipImage<'_>, a: ValType, img_b: &XipImage<'_>, b: ValType) -> bool {
+    match (a, b) {
+        (ValType::I64, ValType::I64)
+        | (ValType::Bool, ValType::Bool)
+        | (ValType::Str, ValType::Str)
+        | (ValType::Bytes, ValType::Bytes) => true,
+        (ValType::Cap(ra), ValType::Cap(rb)) => ra == rb,
+        (ValType::Sum(ia), ValType::Sum(ib)) => {
+            let Ok(da) = img_a.sum_def(ia as u16) else {
+                return false;
+            };
+            let Ok(db) = img_b.sum_def(ib as u16) else {
+                return false;
+            };
+            if da.variant_len != db.variant_len {
+                return false;
+            }
+            for (va, vb) in da.variant_slice().iter().zip(db.variant_slice().iter()) {
+                if !val_slices_equal(img_a, va.fields_slice(), img_b, vb.fields_slice()) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn val_slices_equal(
+    img_a: &XipImage<'_>,
+    sa: &[ValType],
+    img_b: &XipImage<'_>,
+    sb: &[ValType],
+) -> bool {
+    if sa.len() != sb.len() {
+        return false;
+    }
+    for (&ta, &tb) in sa.iter().zip(sb.iter()) {
+        if !val_types_equal(img_a, ta, img_b, tb) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_matching_sum_idx(
+    src_img: &XipImage<'_>,
+    src_idx: u16,
+    dst_img: &XipImage<'_>,
+) -> Result<u16, EmbedError> {
+    if (src_idx as usize) >= (src_img.sum_len as usize) || src_idx > u8::MAX as u16 {
+        return Err(EmbedError::SumIdxOutOfBounds);
+    }
+    for dst_idx in 0..dst_img.sum_len as u16 {
+        if dst_idx <= u8::MAX as u16
+            && val_types_equal(
+                src_img,
+                ValType::Sum(src_idx as u8),
+                dst_img,
+                ValType::Sum(dst_idx as u8),
+            )
+        {
+            return Ok(dst_idx);
+        }
+    }
+    Err(EmbedError::SignatureMismatch)
+}
+
 fn promote_for_parent<const REGS: usize, const STR_BUF: usize>(
     slot: SlotVal,
-    callee: &XipImage<'_>,
+    src_img: &XipImage<'_>,
+    dst_img: Option<&XipImage<'_>>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     pc: u32,
 ) -> Result<SlotVal, EmbedError> {
     match slot {
         SlotVal::ConstStr(idx) => {
-            let s = callee.str_at(idx)?;
+            let s = src_img.str_at(idx)?;
             let (off, len) = scratch.alloc_str_bytes(s.as_bytes(), pc)?;
             Ok(SlotVal::ArenaStr { off, len })
         }
         SlotVal::ConstBytes { off, len } => {
             let start = off as usize;
             let end = start + len as usize;
-            let (new_off, new_len) = scratch.alloc_str_bytes(&callee.bytes[start..end], pc)?;
+            let (new_off, new_len) = scratch.alloc_str_bytes(&src_img.bytes[start..end], pc)?;
             Ok(SlotVal::ArenaBytes {
                 off: new_off,
                 len: new_len,
+            })
+        }
+        SlotVal::Sum {
+            sum_idx,
+            tag,
+            field_off,
+            field_len,
+        } => {
+            let n = field_len as usize;
+            if n > MAX_SUM_FIELDS || (field_off as usize) + n > scratch.sum_used {
+                return Err(EmbedError::TypeMismatch { pc });
+            }
+            let mut tmp = [SlotVal::Empty; MAX_SUM_FIELDS];
+            tmp[..n].copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
+            for field in tmp.iter_mut().take(n) {
+                *field = promote_for_parent(*field, src_img, dst_img, scratch, pc)?;
+            }
+            let new_sum_idx = match dst_img {
+                Some(dst) => find_matching_sum_idx(src_img, sum_idx, dst)?,
+                None => sum_idx,
+            };
+            let new_off = scratch.alloc_sum_fields(&tmp[..n], pc)?;
+            Ok(SlotVal::Sum {
+                sum_idx: new_sum_idx,
+                tag,
+                field_off: new_off,
+                field_len,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+fn remap_sum_for_target<const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    src_img: &XipImage<'_>,
+    dst_img: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    match slot {
+        SlotVal::Sum {
+            sum_idx,
+            tag,
+            field_off,
+            field_len,
+        } => {
+            let n = field_len as usize;
+            if n > MAX_SUM_FIELDS || (field_off as usize) + n > scratch.sum_used {
+                return Err(EmbedError::TypeMismatch { pc });
+            }
+            let mut tmp = [SlotVal::Empty; MAX_SUM_FIELDS];
+            tmp[..n].copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
+            for field in tmp.iter_mut().take(n) {
+                *field = remap_sum_for_target(*field, src_img, dst_img, scratch, pc)?;
+            }
+            let new_sum_idx = find_matching_sum_idx(src_img, sum_idx, dst_img)?;
+            let new_off = scratch.alloc_sum_fields(&tmp[..n], pc)?;
+            Ok(SlotVal::Sum {
+                sum_idx: new_sum_idx,
+                tag,
+                field_off: new_off,
+                field_len,
             })
         }
         other => Ok(other),
@@ -1637,15 +1972,14 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                     return Err(EmbedError::ArgMismatch);
                 }
                 let mut call_args = [SlotVal::Empty; MAX_CALL_ARGS];
-                for (i, slot) in call_args.iter_mut().take(argc).enumerate() {
+                let mut raw_call_args = [SlotVal::Empty; MAX_CALL_ARGS];
+                for (i, slot) in raw_call_args.iter_mut().take(argc).enumerate() {
                     let arg_reg = r.read_u16()?;
                     let val = read_slot(scratch, reg_base, nregs, arg_reg, pc_u32)?;
                     if val.ty() != Some(meta.arg_types[i]) {
                         return Err(EmbedError::TypeMismatch { pc: pc_u32 });
                     }
-                    // Promote ConstStr from caller before entering callee frame so callee
-                    // never indexes callee's string table with caller's str_idx.
-                    *slot = promote_for_parent(val, image, scratch, pc_u32)?;
+                    *slot = val;
                 }
 
                 let dstc = r.read_u16()? as usize;
@@ -1664,10 +1998,16 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                     return Err(EmbedError::HashMismatch);
                 }
                 if callee.declared_effects != meta.effects
-                    || callee.arg_slice() != meta.arg_slice()
-                    || callee.result_slice() != meta.result_slice()
+                    || !val_slices_equal(callee, callee.arg_slice(), image, meta.arg_slice())
+                    || !val_slices_equal(callee, callee.result_slice(), image, meta.result_slice())
                 {
                     return Err(EmbedError::SignatureMismatch);
+                }
+
+                for i in 0..argc {
+                    // Promote ConstStr/ConstBytes and remap caller sum_idx -> callee sum_idx.
+                    call_args[i] =
+                        promote_for_parent(raw_call_args[i], image, Some(callee), scratch, pc_u32)?;
                 }
 
                 let child_out = run_frame(
@@ -1687,7 +2027,14 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                     return Err(EmbedError::ArgMismatch);
                 }
                 for (i, &dst_reg) in dst_regs.iter().take(dstc).enumerate() {
-                    write_slot(scratch, reg_base, nregs, dst_reg, child_out.vals[i])?;
+                    let mapped = remap_sum_for_target(
+                        child_out.vals[i],
+                        callee,
+                        image,
+                        scratch,
+                        pc_u32,
+                    )?;
+                    write_slot(scratch, reg_base, nregs, dst_reg, mapped)?;
                 }
                 pc += 1;
             }
@@ -1736,7 +2083,7 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                     *slot = if cfg.keep_const_str_index_on_return {
                         raw
                     } else {
-                        promote_for_parent(raw, image, scratch, pc_u32)?
+                        promote_for_parent(raw, image, None, scratch, pc_u32)?
                     };
                 }
                 return Ok(ReturnedVals { vals, len });
@@ -2109,8 +2456,293 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 write_slot(scratch, reg_base, nregs, err_dst, SlotVal::I64(err_code))?;
                 pc += 1;
             }
+            28 => {
+                // Inject
+                let dst = r.read_u16()?;
+                let sum_idx = r.read_u16()?;
+                let tag = r.read_u16()?;
+                let mut arg_regs = [0u16; MAX_SUM_FIELDS];
+                let argc = r.read_reg_list_into(&mut arg_regs, nregs, "Inject.args")?;
+                let sdef = image.sum_def(sum_idx)?;
+                if (tag as usize) >= (sdef.variant_len as usize) {
+                    return Err(EmbedError::BadSumTag);
+                }
+                let variant = sdef.variants[tag as usize];
+                if argc != variant.len as usize {
+                    return Err(EmbedError::ArgMismatch);
+                }
+                let mut field_vals = [SlotVal::Empty; MAX_SUM_FIELDS];
+                for i in 0..argc {
+                    let val = read_slot(scratch, reg_base, nregs, arg_regs[i], pc_u32)?;
+                    if val.ty() != Some(variant.fields[i]) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                    field_vals[i] = val;
+                }
+                let field_off = scratch.alloc_sum_fields(&field_vals[..argc], pc_u32)?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    dst,
+                    SlotVal::Sum {
+                        sum_idx,
+                        tag,
+                        field_off,
+                        field_len: argc as u8,
+                    },
+                )?;
+                pc += 1;
+            }
+            29 => {
+                // SwitchTag
+                let scrutinee = r.read_u16()?;
+                let len = r.read_u16()? as usize;
+                if len == 0 || len > MAX_SUM_VARIANTS {
+                    return Err(EmbedError::BadSumTag);
+                }
+                let mut targets = [0u32; MAX_SUM_VARIANTS];
+                for slot in targets.iter_mut().take(len) {
+                    *slot = r.read_u32()?;
+                }
+                let tag = match read_slot(scratch, reg_base, nregs, scrutinee, pc_u32)? {
+                    SlotVal::Sum { tag, .. } => tag as usize,
+                    _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+                };
+                if tag >= len {
+                    return Err(EmbedError::BadSumTag);
+                }
+                pc = targets[tag] as usize;
+            }
+            30 => {
+                // UnpackSum
+                let scrutinee = r.read_u16()?;
+                let expected_tag = r.read_u16()?;
+                let mut dst_regs = [0u16; MAX_SUM_FIELDS];
+                let dstc = r.read_reg_list_into(&mut dst_regs, nregs, "UnpackSum.dsts")?;
+                let (tag, field_off, field_len) =
+                    match read_slot(scratch, reg_base, nregs, scrutinee, pc_u32)? {
+                        SlotVal::Sum {
+                            tag,
+                            field_off,
+                            field_len,
+                            ..
+                        } => (tag, field_off, field_len),
+                        _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+                    };
+                if tag != expected_tag {
+                    return Err(EmbedError::BadSumTag);
+                }
+                let n = field_len as usize;
+                if dstc != n || n > MAX_SUM_FIELDS || (field_off as usize) + n > scratch.sum_used {
+                    return Err(EmbedError::ArgMismatch);
+                }
+                let mut tmp = [SlotVal::Empty; MAX_SUM_FIELDS];
+                tmp[..n]
+                    .copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
+                for i in 0..n {
+                    write_slot(scratch, reg_base, nregs, dst_regs[i], tmp[i])?;
+                }
+                pc += 1;
+            }
             other => return Err(EmbedError::BadOpcode(other)),
         }
+    }
+}
+
+fn mint_embed_arg<const REGS: usize, const STR_BUF: usize>(
+    arg: &HostArg<'_>,
+    expected_ty: ValType,
+    image: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    next_token_id: &mut u64,
+    expected_tokens: &mut [(ResourceId, u64, bool)],
+    expected_count: &mut usize,
+) -> Result<SlotVal, EmbedError> {
+    if let HostArg::Sum { sum_idx, .. } = *arg {
+        if (sum_idx as usize) >= (image.sum_len as usize) {
+            return Err(EmbedError::SumIdxOutOfBounds);
+        }
+    }
+    if arg.ty() != expected_ty {
+        return Err(EmbedError::ArgMismatch);
+    }
+    match *arg {
+        HostArg::I64(v) => Ok(SlotVal::I64(v)),
+        HostArg::Bool(v) => Ok(SlotVal::Bool(v)),
+        HostArg::Str(s) => {
+            let (off, len) = scratch.alloc_str_bytes(s.as_bytes(), 0)?;
+            Ok(SlotVal::ArenaStr { off, len })
+        }
+        HostArg::Bytes(b) => {
+            let (off, len) = scratch.alloc_str_bytes(b, 0)?;
+            Ok(SlotVal::ArenaBytes { off, len })
+        }
+        HostArg::Cap(resource) => {
+            if *expected_count >= expected_tokens.len() {
+                return Err(EmbedError::CapacityExceeded("linear capability tokens"));
+            }
+            let token_id = *next_token_id;
+            *next_token_id += 1;
+            expected_tokens[*expected_count] = (resource, token_id, false);
+            *expected_count += 1;
+            Ok(SlotVal::Cap { resource, token_id })
+        }
+        HostArg::Sum {
+            sum_idx,
+            tag,
+            fields,
+        } => {
+            let sdef = image.sum_def(sum_idx)?;
+            if (tag as usize) >= (sdef.variant_len as usize) {
+                return Err(EmbedError::BadSumTag);
+            }
+            let variant = sdef.variants[tag as usize];
+            if fields.len() != variant.len as usize {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let mut field_vals = [SlotVal::Empty; MAX_SUM_FIELDS];
+            for i in 0..fields.len() {
+                field_vals[i] = mint_embed_arg(
+                    &fields[i],
+                    variant.fields[i],
+                    image,
+                    scratch,
+                    next_token_id,
+                    expected_tokens,
+                    expected_count,
+                )?;
+            }
+            let field_off = scratch.alloc_sum_fields(&field_vals[..fields.len()], 0)?;
+            Ok(SlotVal::Sum {
+                sum_idx,
+                tag,
+                field_off,
+                field_len: fields.len() as u8,
+            })
+        }
+    }
+}
+
+fn verify_return_slot<const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    expected_ty: ValType,
+    image: &XipImage<'_>,
+    scratch: &VmScratch<REGS, STR_BUF>,
+    expected_tokens: &mut [(ResourceId, u64, bool)],
+    expected_count: usize,
+    returned_cap_count: &mut usize,
+) -> Result<(), EmbedError> {
+    if slot.ty() != Some(expected_ty) {
+        return Err(EmbedError::TypeMismatch { pc: 0 });
+    }
+    match slot {
+        SlotVal::Cap { resource, token_id } => {
+            *returned_cap_count += 1;
+            let mut matched = false;
+            for entry in expected_tokens.iter_mut().take(expected_count) {
+                if !entry.2 && entry.0 == resource && entry.1 == token_id {
+                    entry.2 = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Err(EmbedError::TokenConservationViolation);
+            }
+        }
+        SlotVal::Sum {
+            sum_idx,
+            tag,
+            field_off,
+            field_len,
+        } => {
+            let sdef = image.sum_def(sum_idx)?;
+            if (tag as usize) >= (sdef.variant_len as usize) {
+                return Err(EmbedError::BadSumTag);
+            }
+            let variant = &sdef.variants[tag as usize];
+            let n = field_len as usize;
+            if n != variant.len as usize || (field_off as usize) + n > scratch.sum_used {
+                return Err(EmbedError::TypeMismatch { pc: 0 });
+            }
+            for i in 0..n {
+                let child = scratch.sum_fields[field_off as usize + i];
+                verify_return_slot(
+                    child,
+                    variant.fields[i],
+                    image,
+                    scratch,
+                    expected_tokens,
+                    expected_count,
+                    returned_cap_count,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn slot_to_host_result<'img, 'out, const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    image: &'out XipImage<'img>,
+    scratch: &'out VmScratch<REGS, STR_BUF>,
+    sum_pool: &mut [HostResult<'out>; MAX_OUTPUT_SUM_POOL],
+    sum_len: &mut usize,
+) -> Result<HostResult<'out>, EmbedError> {
+    match slot {
+        SlotVal::I64(v) => Ok(HostResult::I64(v)),
+        SlotVal::Bool(v) => Ok(HostResult::Bool(v)),
+        SlotVal::ConstStr(idx) => Ok(HostResult::Str(image.str_at(idx)?)),
+        SlotVal::ArenaStr { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            let s = str::from_utf8(&scratch.str_arena[start..end])
+                .map_err(|_| EmbedError::InvalidUtf8)?;
+            Ok(HostResult::Str(s))
+        }
+        SlotVal::ConstBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            Ok(HostResult::Bytes(&image.bytes[start..end]))
+        }
+        SlotVal::ArenaBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            Ok(HostResult::Bytes(&scratch.str_arena[start..end]))
+        }
+        SlotVal::Cap { resource, .. } => Ok(HostResult::Cap(resource)),
+        SlotVal::Sum {
+            sum_idx,
+            tag,
+            field_off,
+            field_len,
+        } => {
+            let n = field_len as usize;
+            if n > MAX_SUM_FIELDS || (field_off as usize) + n > scratch.sum_used {
+                return Err(EmbedError::SumPoolOverflow { pc: 0 });
+            }
+            let mut converted = [HostResult::I64(0); MAX_SUM_FIELDS];
+            for (i, dst) in converted.iter_mut().take(n).enumerate() {
+                let child = scratch.sum_fields[field_off as usize + i];
+                *dst = slot_to_host_result(child, image, scratch, sum_pool, sum_len)?;
+            }
+            let off = *sum_len;
+            let end = off + n;
+            if end > MAX_OUTPUT_SUM_POOL || off > u8::MAX as usize {
+                return Err(EmbedError::SumPoolOverflow { pc: 0 });
+            }
+            sum_pool[off..end].copy_from_slice(&converted[..n]);
+            *sum_len = end;
+            Ok(HostResult::Sum {
+                sum_idx,
+                tag,
+                field_off: off as u8,
+                field_len,
+            })
+        }
+        SlotVal::Empty => Err(EmbedError::UninitializedReg { pc: 0 }),
     }
 }
 
@@ -2130,34 +2762,21 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
     scratch.reset_frame();
 
     let mut next_token_id: u64 = 1;
-    let mut expected_tokens: [(ResourceId, u64, bool); MAX_ARGS] =
-        [(ResourceId::Stdout, 0, false); MAX_ARGS];
+    let mut expected_tokens: [(ResourceId, u64, bool); MAX_ARGS * 2] =
+        [(ResourceId::Stdout, 0, false); MAX_ARGS * 2];
     let mut expected_count: usize = 0;
 
     let mut init_slots = [SlotVal::Empty; MAX_ARGS];
     for (idx, arg) in args.iter().enumerate() {
-        if arg.ty() != image.arg_types[idx] {
-            return Err(EmbedError::ArgMismatch);
-        }
-        init_slots[idx] = match *arg {
-            HostArg::I64(v) => SlotVal::I64(v),
-            HostArg::Bool(v) => SlotVal::Bool(v),
-            HostArg::Str(s) => {
-                let (off, len) = scratch.alloc_str_bytes(s.as_bytes(), 0)?;
-                SlotVal::ArenaStr { off, len }
-            }
-            HostArg::Bytes(b) => {
-                let (off, len) = scratch.alloc_str_bytes(b, 0)?;
-                SlotVal::ArenaBytes { off, len }
-            }
-            HostArg::Cap(resource) => {
-                let token_id = next_token_id;
-                next_token_id += 1;
-                expected_tokens[expected_count] = (resource, token_id, false);
-                expected_count += 1;
-                SlotVal::Cap { resource, token_id }
-            }
-        };
+        init_slots[idx] = mint_embed_arg(
+            arg,
+            image.arg_types[idx],
+            image,
+            scratch,
+            &mut next_token_id,
+            &mut expected_tokens,
+            &mut expected_count,
+        )?;
     }
 
     let raw = run_frame(
@@ -2181,61 +2800,37 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
     // Verify exact linear capability token conservation (bijection).
     let mut returned_cap_count = 0usize;
     for i in 0..raw.len {
-        let slot = raw.vals[i];
-        if slot.ty() != Some(image.result_types[i]) {
-            return Err(EmbedError::TypeMismatch { pc: 0 });
-        }
-        if let SlotVal::Cap { resource, token_id } = slot {
-            returned_cap_count += 1;
-            let mut matched = false;
-            for entry in expected_tokens.iter_mut().take(expected_count) {
-                if !entry.2 && entry.0 == resource && entry.1 == token_id {
-                    entry.2 = true;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                return Err(EmbedError::TokenConservationViolation);
-            }
-        }
+        verify_return_slot(
+            raw.vals[i],
+            image.result_types[i],
+            image,
+            scratch,
+            &mut expected_tokens,
+            expected_count,
+            &mut returned_cap_count,
+        )?;
     }
     if returned_cap_count != expected_count {
         return Err(EmbedError::TokenConservationViolation);
     }
 
-    let mut out_vals = [HostResult::I64(0); MAX_ARGS];
-    for (slot_out, &raw_val) in out_vals.iter_mut().zip(raw.vals.iter()).take(raw.len) {
-        *slot_out = match raw_val {
-            SlotVal::I64(v) => HostResult::I64(v),
-            SlotVal::Bool(v) => HostResult::Bool(v),
-            SlotVal::ConstStr(idx) => HostResult::Str(image.str_at(idx)?),
-            SlotVal::ArenaStr { off, len } => {
-                let start = off as usize;
-                let end = start + len as usize;
-                let s = str::from_utf8(&scratch.str_arena[start..end])
-                    .map_err(|_| EmbedError::InvalidUtf8)?;
-                HostResult::Str(s)
-            }
-            SlotVal::ConstBytes { off, len } => {
-                let start = off as usize;
-                let end = start + len as usize;
-                HostResult::Bytes(&image.bytes[start..end])
-            }
-            SlotVal::ArenaBytes { off, len } => {
-                let start = off as usize;
-                let end = start + len as usize;
-                HostResult::Bytes(&scratch.str_arena[start..end])
-            }
-            SlotVal::Cap { resource, .. } => HostResult::Cap(resource),
-            SlotVal::Empty => return Err(EmbedError::UninitializedReg { pc: 0 }),
-        };
+    let mut outputs = ExecOutputs {
+        vals: [HostResult::I64(0); MAX_ARGS],
+        len: raw.len,
+        sum_pool: [HostResult::I64(0); MAX_OUTPUT_SUM_POOL],
+        sum_len: 0,
+    };
+    for (i, &raw_val) in raw.vals.iter().take(raw.len).enumerate() {
+        outputs.vals[i] = slot_to_host_result(
+            raw_val,
+            image,
+            scratch,
+            &mut outputs.sum_pool,
+            &mut outputs.sum_len,
+        )?;
     }
 
-    Ok(ExecOutputs {
-        vals: out_vals,
-        len: raw.len,
-    })
+    Ok(outputs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2473,6 +3068,7 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
                             HostResult::Cap(r) => SummaryVal::Cap(r),
                             HostResult::Str(s) => SummaryVal::StrLen(s.len()),
                             HostResult::Bytes(b) => SummaryVal::BytesLen(b.len()),
+                            HostResult::Sum { tag, .. } => SummaryVal::SumTag(tag),
                         };
                     }
                     ExecSummary {

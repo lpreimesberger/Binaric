@@ -62,6 +62,9 @@ pub enum Instr {
     StreamWrite { cap_dst: u16, ok_dst: u16, n_dst: u16, cap_src: u16, data: u16 },
     StderrWrite { cap_dst: u16, ok_dst: u16, n_dst: u16, cap_src: u16, data: u16 },
     StreamRead { cap_dst: u16, ok_dst: u16, data_dst: u16, err_dst: u16, cap_src: u16, max_len: u16 },
+    Inject { dst: u16, sum_idx: u16, tag: u16, args: Vec<u16> },
+    SwitchTag { scrutinee: u16, targets: Vec<u32> },
+    UnpackSum { scrutinee: u16, expected_tag: u16, dsts: Vec<u16> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +74,8 @@ pub struct BytecodeImage {
     pub arg_types: Vec<Type>,
     pub result_types: Vec<Type>,
     pub num_regs: u16,
+    #[serde(default)]
+    pub sum_defs: Vec<Vec<Vec<Type>>>,
     pub const_strs: Vec<String>,
     #[serde(default)]
     pub const_bytes: Vec<Vec<u8>>,
@@ -110,6 +115,8 @@ struct Compiler<'a> {
     ir: &'a Program,
     subgraph_hash: SubgraphHash,
     next_reg: u16,
+    sum_defs: Vec<Vec<Vec<Type>>>,
+    sum_intern: HashMap<Vec<Vec<Type>>, u16>,
     const_strs: Vec<String>,
     str_intern: HashMap<String, u16>,
     const_bytes: Vec<Vec<u8>>,
@@ -126,6 +133,8 @@ impl<'a> Compiler<'a> {
             ir: &prog.program,
             subgraph_hash: SubgraphHash(prog.hash),
             next_reg: 0,
+            sum_defs: Vec::new(),
+            sum_intern: HashMap::new(),
             const_strs: Vec::new(),
             str_intern: HashMap::new(),
             const_bytes: Vec::new(),
@@ -135,6 +144,29 @@ impl<'a> Compiler<'a> {
             source_map: Vec::new(),
             port_regs: HashMap::new(),
         }
+    }
+
+    fn intern_type(&mut self, ty: &Type) {
+        if let Type::Sum(variants) = ty {
+            let _ = self.intern_sum(variants);
+        }
+    }
+
+    fn intern_sum(&mut self, variants: &[Vec<Type>]) -> u16 {
+        if let Some(&idx) = self.sum_intern.get(variants) {
+            return idx;
+        }
+        // Topological order: intern all nested field sums BEFORE assigning parent index.
+        for fields in variants {
+            for field_ty in fields {
+                self.intern_type(field_ty);
+            }
+        }
+        let idx = u16::try_from(self.sum_defs.len()).expect("sum_defs exceeded u16::MAX");
+        let owned = variants.to_vec();
+        self.sum_defs.push(owned.clone());
+        self.sum_intern.insert(owned, idx);
+        idx
     }
 
     fn alloc_reg(&mut self) -> u16 {
@@ -702,6 +734,95 @@ impl<'a> Compiler<'a> {
                     self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), dst);
                 }
             }
+            NodeKind::Inject { variants, tag } => {
+                let sum_idx = self.intern_sum(variants);
+                let dst = self.alloc_reg();
+                self.emit(
+                    Instr::Inject {
+                        dst,
+                        sum_idx,
+                        tag: *tag,
+                        args: in_regs,
+                    },
+                    region_id,
+                    Some(nid),
+                );
+                self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
+            }
+            NodeKind::Match {
+                variants,
+                arms,
+                output_types,
+                ..
+            } => {
+                let _ = self.intern_sum(variants);
+                for ty in output_types {
+                    self.intern_type(ty);
+                }
+                let scrut_reg = in_regs[0];
+                let fwd_regs = &in_regs[1..];
+                let match_out_regs = self.alloc_regs(output_types.len());
+
+                let switch_pc = self.emit(
+                    Instr::SwitchTag {
+                        scrutinee: scrut_reg,
+                        targets: vec![0; arms.len()],
+                    },
+                    region_id,
+                    Some(nid),
+                );
+
+                let mut arm_pcs = Vec::with_capacity(arms.len());
+                let mut end_jumps = Vec::with_capacity(arms.len());
+                for (tag_idx, &arm_rid) in arms.iter().enumerate() {
+                    let arm_pc =
+                        u32::try_from(self.code.len()).expect("code len exceeded u32::MAX");
+                    arm_pcs.push(arm_pc);
+
+                    let payload_len = variants[tag_idx].len();
+                    let payload_regs = self.alloc_regs(payload_len);
+                    self.emit(
+                        Instr::UnpackSum {
+                            scrutinee: scrut_reg,
+                            expected_tag: u16::try_from(tag_idx).expect("arm tag exceeded u16::MAX"),
+                            dsts: payload_regs.clone(),
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    for (i, &r) in payload_regs.iter().enumerate() {
+                        self.port_regs
+                            .insert(SrcPort::RegionArg(arm_rid, i as u16), r);
+                    }
+                    for (i, &r) in fwd_regs.iter().enumerate() {
+                        self.port_regs
+                            .insert(SrcPort::RegionArg(arm_rid, (payload_len + i) as u16), r);
+                    }
+
+                    let arm_res = self.lower_region(arm_rid);
+                    for (&dst, &src) in match_out_regs.iter().zip(arm_res.iter()) {
+                        self.emit(Instr::Move { dst, src }, region_id, Some(nid));
+                    }
+                    if tag_idx + 1 < arms.len() {
+                        let jump_pc = self.emit(Instr::Jump { target_pc: 0 }, region_id, Some(nid));
+                        end_jumps.push(jump_pc);
+                    }
+                }
+
+                let end_pc = u32::try_from(self.code.len()).expect("code len exceeded u32::MAX");
+                if let Instr::SwitchTag { targets, .. } = &mut self.code[switch_pc] {
+                    *targets = arm_pcs;
+                }
+                for jump_pc in end_jumps {
+                    if let Instr::Jump { target_pc } = &mut self.code[jump_pc] {
+                        *target_pc = end_pc;
+                    }
+                }
+
+                for (i, dst) in match_out_regs.into_iter().enumerate() {
+                    self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), dst);
+                }
+            }
             NodeKind::Hole(_) => {
                 panic!("cannot compile uncommitted Hole node {nid:?}");
             }
@@ -714,6 +835,29 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
     let body = &prog.program.regions[&body_id];
 
     let mut compiler = Compiler::new(prog);
+    for ty in &body.args {
+        compiler.intern_type(ty);
+    }
+    for ty in &body.results {
+        compiler.intern_type(ty);
+    }
+    for reg in prog.program.regions.values() {
+        for ty in &reg.args {
+            compiler.intern_type(ty);
+        }
+        for ty in &reg.results {
+            compiler.intern_type(ty);
+        }
+    }
+    for node in prog.program.nodes.values() {
+        for ty in node.input_types() {
+            compiler.intern_type(&ty);
+        }
+        for ty in node.output_types() {
+            compiler.intern_type(&ty);
+        }
+    }
+
     let arg_regs = compiler.alloc_regs(body.args.len());
     for (i, reg) in arg_regs.into_iter().enumerate() {
         compiler
@@ -730,6 +874,7 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
         arg_types: body.args.clone(),
         result_types: body.results.clone(),
         num_regs: compiler.next_reg,
+        sum_defs: compiler.sum_defs,
         const_strs: compiler.const_strs,
         const_bytes: compiler.const_bytes,
         call_targets: compiler.call_targets,
@@ -749,8 +894,9 @@ const BIRC_MAGIC: &[u8; 4] = b"BIRC";
 const BIRC_VERSION: u8 = 1;
 const FLAG_SOURCE_MAP: u8 = 1;
 const FLAG_BYTES_POOL: u8 = 1 << 1;
+const FLAG_SUM_TYPES: u8 = 1 << 2;
 
-fn encode_type(out: &mut Vec<u8>, ty: Type) {
+fn encode_type(out: &mut Vec<u8>, ty: &Type, sum_index: &HashMap<&[Vec<Type>], u16>) {
     match ty {
         Type::I64 => out.push(0),
         Type::Bool => out.push(1),
@@ -788,14 +934,21 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
             out.push(3);
             out.push(7);
         }
+        Type::Sum(variants) => {
+            out.push(5);
+            let idx = *sum_index
+                .get(variants.as_slice())
+                .expect("sum type must be interned before encoding");
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
     }
 }
 
-fn encode_type_list(out: &mut Vec<u8>, types: &[Type]) {
+fn encode_type_list(out: &mut Vec<u8>, types: &[Type], sum_index: &HashMap<&[Vec<Type>], u16>) {
     let len = u16::try_from(types.len()).expect("type list exceeded u16::MAX");
     out.extend_from_slice(&len.to_le_bytes());
-    for &ty in types {
-        encode_type(out, ty);
+    for ty in types {
+        encode_type(out, ty, sum_index);
     }
 }
 
@@ -1114,6 +1267,37 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
             out.extend_from_slice(&cap_src.to_le_bytes());
             out.extend_from_slice(&max_len.to_le_bytes());
         }
+        Instr::Inject {
+            dst,
+            sum_idx,
+            tag,
+            args,
+        } => {
+            out.push(28);
+            out.extend_from_slice(&dst.to_le_bytes());
+            out.extend_from_slice(&sum_idx.to_le_bytes());
+            out.extend_from_slice(&tag.to_le_bytes());
+            encode_u16_list(out, args);
+        }
+        Instr::SwitchTag { scrutinee, targets } => {
+            out.push(29);
+            out.extend_from_slice(&scrutinee.to_le_bytes());
+            let len = u16::try_from(targets.len()).expect("SwitchTag targets exceeded u16::MAX");
+            out.extend_from_slice(&len.to_le_bytes());
+            for &t in targets {
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+        }
+        Instr::UnpackSum {
+            scrutinee,
+            expected_tag,
+            dsts,
+        } => {
+            out.push(30);
+            out.extend_from_slice(&scrutinee.to_le_bytes());
+            out.extend_from_slice(&expected_tag.to_le_bytes());
+            encode_u16_list(out, dsts);
+        }
     }
 }
 
@@ -1125,13 +1309,30 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
     if !image.const_bytes.is_empty() {
         flags |= FLAG_BYTES_POOL;
     }
+    if !image.sum_defs.is_empty() {
+        flags |= FLAG_SUM_TYPES;
+    }
     out.push(flags);
     out.extend_from_slice(&image.core_hash.0);
     out.extend_from_slice(&image.declared_effects.bits().to_le_bytes());
     out.extend_from_slice(&image.num_regs.to_le_bytes());
 
-    encode_type_list(&mut out, &image.arg_types);
-    encode_type_list(&mut out, &image.result_types);
+    let mut sum_index: HashMap<&[Vec<Type>], u16> = HashMap::new();
+    if !image.sum_defs.is_empty() {
+        let sum_count = u16::try_from(image.sum_defs.len()).expect("sum_defs exceeded u16::MAX");
+        out.extend_from_slice(&sum_count.to_le_bytes());
+        for (sidx, variants) in image.sum_defs.iter().enumerate() {
+            let vcount = u16::try_from(variants.len()).expect("sum variants exceeded u16::MAX");
+            out.extend_from_slice(&vcount.to_le_bytes());
+            for fields in variants {
+                encode_type_list(&mut out, fields, &sum_index);
+            }
+            sum_index.insert(variants.as_slice(), sidx as u16);
+        }
+    }
+
+    encode_type_list(&mut out, &image.arg_types, &sum_index);
+    encode_type_list(&mut out, &image.result_types, &sum_index);
 
     let str_count = u16::try_from(image.const_strs.len()).expect("const_strs exceeded u16::MAX");
     out.extend_from_slice(&str_count.to_le_bytes());
@@ -1157,8 +1358,8 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
     out.extend_from_slice(&call_count.to_le_bytes());
     for meta in &image.call_targets {
         out.extend_from_slice(&meta.target.0);
-        encode_type_list(&mut out, &meta.arg_types);
-        encode_type_list(&mut out, &meta.result_types);
+        encode_type_list(&mut out, &meta.arg_types, &sum_index);
+        encode_type_list(&mut out, &meta.result_types, &sum_index);
         out.extend_from_slice(&meta.effects.bits().to_le_bytes());
     }
 
@@ -1258,7 +1459,7 @@ impl<'a> Reader<'a> {
         Ok(SubgraphHash(b))
     }
 
-    fn read_type(&mut self) -> Result<Type, BytecodeError> {
+    fn read_type(&mut self, sum_defs: &[Vec<Vec<Type>>]) -> Result<Type, BytecodeError> {
         match self.read_u8("type tag")? {
             0 => Ok(Type::I64),
             1 => Ok(Type::Bool),
@@ -1275,15 +1476,29 @@ impl<'a> Reader<'a> {
                 7 => Ok(Type::Cap(ResourceId::Stderr)),
                 r => Err(BytecodeError::Malformed(format!("unknown resource id {r}"))),
             },
+            5 => {
+                let sidx = self.read_u16("sum_idx")? as usize;
+                let variants = sum_defs.get(sidx).ok_or_else(|| {
+                    BytecodeError::Malformed(format!(
+                        "sum_idx {sidx} out of bounds (sum_defs len={})",
+                        sum_defs.len()
+                    ))
+                })?;
+                Ok(Type::Sum(variants.clone()))
+            }
             t => Err(BytecodeError::Malformed(format!("unknown type tag {t}"))),
         }
     }
 
-    fn read_type_list(&mut self, what: &str) -> Result<Vec<Type>, BytecodeError> {
+    fn read_type_list(
+        &mut self,
+        what: &str,
+        sum_defs: &[Vec<Vec<Type>>],
+    ) -> Result<Vec<Type>, BytecodeError> {
         let len = self.read_u16(what)? as usize;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
-            out.push(self.read_type()?);
+            out.push(self.read_type(sum_defs)?);
         }
         Ok(out)
     }
@@ -1313,6 +1528,7 @@ impl<'a> Reader<'a> {
         num_strs: usize,
         num_bytes: usize,
         num_calls: usize,
+        sum_defs: &[Vec<Vec<Type>>],
     ) -> Result<Instr, BytecodeError> {
         match self.read_u8("opcode")? {
             0 => Ok(Instr::ConstI64 {
@@ -1484,6 +1700,61 @@ impl<'a> Reader<'a> {
                 cap_src: self.read_reg(num_regs, "StreamRead.cap_src")?,
                 max_len: self.read_reg(num_regs, "StreamRead.max_len")?,
             }),
+            28 => {
+                let dst = self.read_reg(num_regs, "Inject.dst")?;
+                let sum_idx = self.read_u16("Inject.sum_idx")?;
+                let tag = self.read_u16("Inject.tag")?;
+                let args = self.read_reg_list(num_regs, "Inject.args")?;
+                let variants = sum_defs.get(sum_idx as usize).ok_or_else(|| {
+                    BytecodeError::Malformed(format!(
+                        "Inject.sum_idx {sum_idx} out of bounds (len={})",
+                        sum_defs.len()
+                    ))
+                })?;
+                let expected_fields = variants.get(tag as usize).ok_or_else(|| {
+                    BytecodeError::Malformed(format!(
+                        "Inject.tag {tag} out of bounds for sum_idx {sum_idx} (variants={})",
+                        variants.len()
+                    ))
+                })?;
+                if args.len() != expected_fields.len() {
+                    return Err(BytecodeError::Malformed(format!(
+                        "Inject args len ({}) != expected ({})",
+                        args.len(),
+                        expected_fields.len()
+                    )));
+                }
+                Ok(Instr::Inject {
+                    dst,
+                    sum_idx,
+                    tag,
+                    args,
+                })
+            }
+            29 => {
+                let scrutinee = self.read_reg(num_regs, "SwitchTag.scrutinee")?;
+                let len = self.read_u16("SwitchTag.targets len")? as usize;
+                if len == 0 {
+                    return Err(BytecodeError::Malformed(
+                        "SwitchTag requires at least 1 target".to_string(),
+                    ));
+                }
+                let mut targets = Vec::with_capacity(len);
+                for _ in 0..len {
+                    targets.push(self.read_u32("SwitchTag.target_pc")?);
+                }
+                Ok(Instr::SwitchTag { scrutinee, targets })
+            }
+            30 => {
+                let scrutinee = self.read_reg(num_regs, "UnpackSum.scrutinee")?;
+                let expected_tag = self.read_u16("UnpackSum.expected_tag")?;
+                let dsts = self.read_reg_list(num_regs, "UnpackSum.dsts")?;
+                Ok(Instr::UnpackSum {
+                    scrutinee,
+                    expected_tag,
+                    dsts,
+                })
+            }
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
         }
     }
@@ -1521,7 +1792,7 @@ impl BytecodeImage {
         }
 
         let flags = r.read_u8("flags")?;
-        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL) != 0 {
+        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL | FLAG_SUM_TYPES) != 0 {
             return Err(BytecodeError::Malformed(format!(
                 "unsupported BIRC flags 0x{flags:02x}"
             )));
@@ -1530,8 +1801,30 @@ impl BytecodeImage {
         let core_hash = r.read_hash("core_hash")?;
         let declared_effects = EffectMask(r.read_u64("declared_effects")?);
         let num_regs = r.read_u16("num_regs")?;
-        let arg_types = r.read_type_list("arg_types")?;
-        let result_types = r.read_type_list("result_types")?;
+
+        let sum_defs = if flags & FLAG_SUM_TYPES != 0 {
+            let sum_count = r.read_u16("sum_defs len")? as usize;
+            let mut defs: Vec<Vec<Vec<Type>>> = Vec::with_capacity(sum_count);
+            for sidx in 0..sum_count {
+                let vcount = r.read_u16("sum variant count")? as usize;
+                if vcount == 0 {
+                    return Err(BytecodeError::Malformed(format!(
+                        "sum_defs[{sidx}] has 0 variants"
+                    )));
+                }
+                let mut variants = Vec::with_capacity(vcount);
+                for _ in 0..vcount {
+                    variants.push(r.read_type_list("sum variant fields", &defs)?);
+                }
+                defs.push(variants);
+            }
+            defs
+        } else {
+            Vec::new()
+        };
+
+        let arg_types = r.read_type_list("arg_types", &sum_defs)?;
+        let result_types = r.read_type_list("result_types", &sum_defs)?;
 
         if arg_types.len() > num_regs as usize {
             return Err(BytecodeError::Malformed(format!(
@@ -1567,8 +1860,8 @@ impl BytecodeImage {
         let mut call_targets = Vec::with_capacity(call_count);
         for _ in 0..call_count {
             let target = r.read_hash("CallSiteMeta.target")?;
-            let ct_args = r.read_type_list("CallSiteMeta.arg_types")?;
-            let ct_results = r.read_type_list("CallSiteMeta.result_types")?;
+            let ct_args = r.read_type_list("CallSiteMeta.arg_types", &sum_defs)?;
+            let ct_results = r.read_type_list("CallSiteMeta.result_types", &sum_defs)?;
             let effects = EffectMask(r.read_u64("CallSiteMeta.effects")?);
             call_targets.push(CallSiteMeta {
                 target,
@@ -1586,23 +1879,33 @@ impl BytecodeImage {
                 const_strs.len(),
                 const_bytes.len(),
                 call_targets.len(),
+                &sum_defs,
             )?);
         }
 
         for (pc, instr) in code.iter().enumerate() {
-            let target = match instr {
+            match instr {
                 Instr::JumpIfFalse { target_pc, .. }
                 | Instr::JumpIfTrue { target_pc, .. }
-                | Instr::Jump { target_pc } => Some(*target_pc),
-                _ => None,
-            };
-            if let Some(t) = target {
-                if (t as usize) >= code.len() {
-                    return Err(BytecodeError::Malformed(format!(
-                        "jump at pc {pc} targets out-of-bounds pc {t} (code len={})",
-                        code.len()
-                    )));
+                | Instr::Jump { target_pc } => {
+                    if (*target_pc as usize) >= code.len() {
+                        return Err(BytecodeError::Malformed(format!(
+                            "jump at pc {pc} targets out-of-bounds pc {target_pc} (code len={})",
+                            code.len()
+                        )));
+                    }
                 }
+                Instr::SwitchTag { targets, .. } => {
+                    for &t in targets {
+                        if (t as usize) >= code.len() {
+                            return Err(BytecodeError::Malformed(format!(
+                                "switch_tag at pc {pc} targets out-of-bounds pc {t} (code len={})",
+                                code.len()
+                            )));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1655,6 +1958,7 @@ impl BytecodeImage {
             arg_types,
             result_types,
             num_regs,
+            sum_defs,
             const_strs,
             const_bytes,
             call_targets,
@@ -1671,6 +1975,7 @@ fn value_ty(val: &Value) -> Type {
         Value::Str(_) => Type::Str,
         Value::Bytes(_) => Type::Bytes,
         Value::Cap { resource, .. } => Type::Cap(*resource),
+        Value::Sum { variants, .. } => Type::Sum(variants.clone()),
     }
 }
 
@@ -1681,6 +1986,7 @@ fn host_arg_ty(arg: &HostArg) -> Type {
         HostArg::Str(_) => Type::Str,
         HostArg::Bytes(_) => Type::Bytes,
         HostArg::Cap(r) => Type::Cap(*r),
+        HostArg::Sum { variants, .. } => Type::Sum(variants.clone()),
     }
 }
 
@@ -2399,11 +2705,11 @@ fn vm_run_frame(
                 }
 
                 let mut call_args = Vec::with_capacity(arg_regs.len());
-                for (i, (&r, &expected_ty)) in
+                for (i, (&r, expected_ty)) in
                     arg_regs.iter().zip(meta.arg_types.iter()).enumerate()
                 {
                     let val = read_reg(&regs, r, image, pc)?;
-                    if value_ty(&val) != expected_ty {
+                    if value_ty(&val) != *expected_ty {
                         return Err(vm_err(
                             image,
                             pc,
@@ -2538,6 +2844,231 @@ fn vm_run_frame(
                 }
                 return Ok(results);
             }
+            Instr::Inject {
+                dst,
+                sum_idx,
+                tag,
+                args,
+            } => {
+                let variants = image.sum_defs.get(*sum_idx as usize).ok_or_else(|| {
+                    vm_err(image, pc, format!("Inject sum_idx {sum_idx} out of bounds"))
+                })?;
+                let expected_fields = variants.get(*tag as usize).ok_or_else(|| {
+                    vm_err(
+                        image,
+                        pc,
+                        format!("Inject tag {tag} out of bounds for sum_idx {sum_idx}"),
+                    )
+                })?;
+                if args.len() != expected_fields.len() {
+                    return Err(vm_err(
+                        image,
+                        pc,
+                        format!(
+                            "Inject args len ({}) != expected ({})",
+                            args.len(),
+                            expected_fields.len()
+                        ),
+                    ));
+                }
+                let mut fields = Vec::with_capacity(args.len());
+                for (i, (&src, exp_ty)) in args.iter().zip(expected_fields.iter()).enumerate() {
+                    let v = read_reg(&regs, src, image, pc)?;
+                    let actual_ty = value_ty(&v);
+                    if actual_ty != *exp_ty {
+                        return Err(vm_err(
+                            image,
+                            pc,
+                            format!("Inject field {i}: expected {exp_ty:?}, got {actual_ty:?}"),
+                        ));
+                    }
+                    fields.push(v);
+                }
+                write_reg(
+                    &mut regs,
+                    *dst,
+                    Value::Sum {
+                        variants: variants.clone(),
+                        tag: *tag,
+                        fields,
+                    },
+                    image,
+                    pc,
+                )?;
+                pc += 1;
+            }
+            Instr::SwitchTag { scrutinee, targets } => {
+                let tag = match read_reg(&regs, *scrutinee, image, pc)? {
+                    Value::Sum { tag, .. } => tag as usize,
+                    other => {
+                        return Err(vm_err(
+                            image,
+                            pc,
+                            format!("SwitchTag expected Sum, got {other:?}"),
+                        ));
+                    }
+                };
+                let target_pc = *targets.get(tag).ok_or_else(|| {
+                    vm_err(
+                        image,
+                        pc,
+                        format!("SwitchTag tag {tag} out of bounds (len={})", targets.len()),
+                    )
+                })?;
+                pc = target_pc as usize;
+            }
+            Instr::UnpackSum {
+                scrutinee,
+                expected_tag,
+                dsts,
+            } => {
+                let (tag, fields) = match read_reg(&regs, *scrutinee, image, pc)? {
+                    Value::Sum { tag, fields, .. } => (tag, fields),
+                    other => {
+                        return Err(vm_err(
+                            image,
+                            pc,
+                            format!("UnpackSum expected Sum, got {other:?}"),
+                        ));
+                    }
+                };
+                if tag != *expected_tag {
+                    return Err(vm_err(
+                        image,
+                        pc,
+                        format!("UnpackSum tag mismatch: expected {expected_tag}, got {tag}"),
+                    ));
+                }
+                if fields.len() != dsts.len() {
+                    return Err(vm_err(
+                        image,
+                        pc,
+                        format!(
+                            "UnpackSum dst len ({}) != payload len ({})",
+                            dsts.len(),
+                            fields.len()
+                        ),
+                    ));
+                }
+                for (&dst, val) in dsts.iter().zip(fields.into_iter()) {
+                    write_reg(&mut regs, dst, val, image, pc)?;
+                }
+                pc += 1;
+            }
+        }
+    }
+}
+
+fn mint_vm_host_arg(
+    arg: HostArg,
+    expected_ty: &Type,
+    idx: usize,
+    next_token_id: &mut u64,
+    expected_tokens: &mut BTreeMap<(ResourceId, u64), usize>,
+) -> Result<Value, VmError> {
+    let actual_ty = host_arg_ty(&arg);
+    if actual_ty != *expected_ty {
+        return Err(VmError::ArgMismatch(format!(
+            "argument {idx}: expected {expected_ty:?}, got {actual_ty:?}"
+        )));
+    }
+    match arg {
+        HostArg::I64(v) => Ok(Value::I64(v)),
+        HostArg::Bool(v) => Ok(Value::Bool(v)),
+        HostArg::Str(s) => Ok(Value::Str(s)),
+        HostArg::Bytes(b) => Ok(Value::Bytes(b)),
+        HostArg::Cap(resource) => {
+            let token_id = *next_token_id;
+            *next_token_id += 1;
+            *expected_tokens.entry((resource, token_id)).or_insert(0) += 1;
+            Ok(Value::Cap { resource, token_id })
+        }
+        HostArg::Sum {
+            variants,
+            tag,
+            fields,
+        } => {
+            let expected_fields = variants.get(tag as usize).ok_or_else(|| {
+                VmError::ArgMismatch(format!(
+                    "argument {idx}: sum tag {tag} out of bounds for {} variant(s)",
+                    variants.len()
+                ))
+            })?;
+            if fields.len() != expected_fields.len() {
+                return Err(VmError::ArgMismatch(format!(
+                    "argument {idx}: sum variant {tag} expected {} field(s), got {}",
+                    expected_fields.len(),
+                    fields.len()
+                )));
+            }
+            let mut minted = Vec::with_capacity(fields.len());
+            for (field, field_ty) in fields.into_iter().zip(expected_fields.iter()) {
+                minted.push(mint_vm_host_arg(
+                    field,
+                    field_ty,
+                    idx,
+                    next_token_id,
+                    expected_tokens,
+                )?);
+            }
+            Ok(Value::Sum {
+                variants,
+                tag,
+                fields: minted,
+            })
+        }
+    }
+}
+
+fn collect_vm_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64), usize>) {
+    match val {
+        Value::Cap { resource, token_id } => {
+            *actual_tokens.entry((*resource, *token_id)).or_insert(0) += 1;
+        }
+        Value::Sum { fields, .. } => {
+            for f in fields {
+                collect_vm_tokens(f, actual_tokens);
+            }
+        }
+        Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) => {}
+    }
+}
+
+fn vm_value_to_host_result(val: Value, expected_ty: &Type, idx: usize) -> Result<HostResult, VmError> {
+    let actual_ty = value_ty(&val);
+    if actual_ty != *expected_ty {
+        return Err(VmError::RuntimeError {
+            message: format!("result {idx}: expected {expected_ty:?}, got {actual_ty:?}"),
+            provenance: None,
+        });
+    }
+    match val {
+        Value::I64(v) => Ok(HostResult::I64(v)),
+        Value::Bool(v) => Ok(HostResult::Bool(v)),
+        Value::Str(s) => Ok(HostResult::Str(s)),
+        Value::Bytes(b) => Ok(HostResult::Bytes(b)),
+        Value::Cap { resource, .. } => Ok(HostResult::Cap(resource)),
+        Value::Sum {
+            variants,
+            tag,
+            fields,
+        } => {
+            let expected_fields = variants.get(tag as usize).ok_or_else(|| VmError::RuntimeError {
+                message: format!(
+                    "result {idx}: sum tag {tag} out of bounds for {} variant(s)",
+                    variants.len()
+                ),
+                provenance: None,
+            })?;
+            let mut host_fields = Vec::with_capacity(fields.len());
+            for (field, field_ty) in fields.into_iter().zip(expected_fields.iter()) {
+                host_fields.push(vm_value_to_host_result(field, field_ty, idx)?);
+            }
+            Ok(HostResult::Sum {
+                variants,
+                tag,
+                fields: host_fields,
+            })
         }
     }
 }
@@ -2561,26 +3092,14 @@ pub fn vm_exec(
     let mut expected_tokens: BTreeMap<(ResourceId, u64), usize> = BTreeMap::new();
     let mut init_values = Vec::with_capacity(args.len());
 
-    for (idx, (arg, &expected_ty)) in args.into_iter().zip(image.arg_types.iter()).enumerate() {
-        let actual_ty = host_arg_ty(&arg);
-        if actual_ty != expected_ty {
-            return Err(VmError::ArgMismatch(format!(
-                "argument {idx}: expected {expected_ty:?}, got {actual_ty:?}"
-            )));
-        }
-        let val = match arg {
-            HostArg::I64(v) => Value::I64(v),
-            HostArg::Bool(v) => Value::Bool(v),
-            HostArg::Str(s) => Value::Str(s),
-            HostArg::Bytes(b) => Value::Bytes(b),
-            HostArg::Cap(resource) => {
-                let token_id = next_token_id;
-                next_token_id += 1;
-                *expected_tokens.entry((resource, token_id)).or_insert(0) += 1;
-                Value::Cap { resource, token_id }
-            }
-        };
-        init_values.push(val);
+    for (idx, (arg, expected_ty)) in args.into_iter().zip(image.arg_types.iter()).enumerate() {
+        init_values.push(mint_vm_host_arg(
+            arg,
+            expected_ty,
+            idx,
+            &mut next_token_id,
+            &mut expected_tokens,
+        )?);
     }
 
     let results = vm_run_frame(image, &init_values, host, resolver, &mut fuel)?;
@@ -2598,9 +3117,7 @@ pub fn vm_exec(
 
     let mut actual_tokens: BTreeMap<(ResourceId, u64), usize> = BTreeMap::new();
     for val in &results {
-        if let Value::Cap { resource, token_id } = val {
-            *actual_tokens.entry((*resource, *token_id)).or_insert(0) += 1;
-        }
+        collect_vm_tokens(val, &mut actual_tokens);
     }
     if actual_tokens != expected_tokens {
         return Err(VmError::TokenMismatch(format!(
@@ -2609,22 +3126,8 @@ pub fn vm_exec(
     }
 
     let mut host_results = Vec::with_capacity(results.len());
-    for (idx, (val, &expected_ty)) in results.into_iter().zip(image.result_types.iter()).enumerate()
-    {
-        let actual_ty = value_ty(&val);
-        if actual_ty != expected_ty {
-            return Err(VmError::RuntimeError {
-                message: format!("result {idx}: expected {expected_ty:?}, got {actual_ty:?}"),
-                provenance: None,
-            });
-        }
-        host_results.push(match val {
-            Value::I64(v) => HostResult::I64(v),
-            Value::Bool(v) => HostResult::Bool(v),
-            Value::Str(s) => HostResult::Str(s),
-            Value::Bytes(b) => HostResult::Bytes(b),
-            Value::Cap { resource, .. } => HostResult::Cap(resource),
-        });
+    for (idx, (val, expected_ty)) in results.into_iter().zip(image.result_types.iter()).enumerate() {
+        host_results.push(vm_value_to_host_result(val, expected_ty, idx)?);
     }
 
     Ok(host_results)
@@ -2640,6 +3143,8 @@ fn summarize_node(node: &Node) -> String {
             format!("Gamma({:?}, {:?})", branches[0], branches[1])
         }
         NodeKind::Theta { body, .. } => format!("Theta({body:?})"),
+        NodeKind::Inject { tag, .. } => format!("Inject({tag})"),
+        NodeKind::Match { arms, .. } => format!("Match(arms={})", arms.len()),
         NodeKind::Hole(ty) => format!("Hole({ty:?})"),
     }
 }

@@ -6,7 +6,7 @@ use binaric::ir::{
     BedrockId, DstPort, EffectMask, NodeBlueprint, ResourceId, SrcPort, SubgraphHash, Type,
 };
 use binaric::sexpr::{parse_program, print_program};
-use binaric::store::{merge_manifests, Manifest, Store, StoreError};
+use binaric::store::{merge_manifests, Manifest, Store, StoreError, CURRENT_HASH_VERSION};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -309,16 +309,19 @@ fn test_manifest_three_way_merge() {
     let h4 = SubgraphHash([0x04; 32]);
 
     let base = Manifest {
+        hash_version: CURRENT_HASH_VERSION,
         names: BTreeMap::from([("alpha".into(), h1), ("beta".into(), h1)]),
         history: BTreeMap::from([("alpha".into(), vec![h1]), ("beta".into(), vec![h1])]),
     };
 
     // Disjoint updates merge with 0 conflicts
     let ours_disjoint = Manifest {
+        hash_version: CURRENT_HASH_VERSION,
         names: BTreeMap::from([("alpha".into(), h2), ("beta".into(), h1)]),
         history: BTreeMap::from([("alpha".into(), vec![h1, h2]), ("beta".into(), vec![h1])]),
     };
     let theirs_disjoint = Manifest {
+        hash_version: CURRENT_HASH_VERSION,
         names: BTreeMap::from([("alpha".into(), h1), ("beta".into(), h3)]),
         history: BTreeMap::from([("alpha".into(), vec![h1]), ("beta".into(), vec![h1, h3])]),
     };
@@ -336,6 +339,7 @@ fn test_manifest_three_way_merge() {
 
     // Divergent updates on same name emit a ManifestConflict
     let theirs_conflict = Manifest {
+        hash_version: CURRENT_HASH_VERSION,
         names: BTreeMap::from([("alpha".into(), h4), ("beta".into(), h3)]),
         history: BTreeMap::from([
             ("alpha".into(), vec![h1, h4]),

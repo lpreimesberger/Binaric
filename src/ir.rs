@@ -59,18 +59,23 @@ pub enum ResourceId {
     Stderr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Type {
     I64,
     Bool,
     Str,
     Cap(ResourceId),
     Bytes,
+    Sum(Vec<Vec<Type>>),
 }
 
 impl Type {
     pub fn is_linear(&self) -> bool {
-        matches!(self, Type::Cap(_))
+        match self {
+            Type::Cap(_) => true,
+            Type::Sum(variants) => variants.iter().any(|fields| fields.iter().any(Type::is_linear)),
+            Type::I64 | Type::Bool | Type::Str | Type::Bytes => false,
+        }
     }
 }
 
@@ -228,6 +233,24 @@ pub enum BedrockId {
 }
 
 impl BedrockId {
+    pub fn contract_id(&self) -> &'static str {
+        match self {
+            BedrockId::StdoutWrite => "binaric.stdout.write/1",
+            BedrockId::KvGet => "binaric.kv.get/1",
+            BedrockId::KvPut => "binaric.kv.put/1",
+            BedrockId::SecretGet => "binaric.secret.get/1",
+            BedrockId::ClockNowMs => "binaric.clock.now_ms/1",
+            BedrockId::HttpRespond => "binaric.http.respond/1",
+            BedrockId::KvLookup => "binaric.kv.lookup/1",
+            BedrockId::SecretEq => "binaric.secret.eq/1",
+            BedrockId::MonoNowNs => "binaric.mono.now_ns/1",
+            BedrockId::SleepMs => "binaric.mono.sleep_ms/1",
+            BedrockId::StreamWrite => "binaric.stream.write/1",
+            BedrockId::StderrWrite => "binaric.stderr.write/1",
+            BedrockId::StreamRead => "binaric.stream.read/1",
+        }
+    }
+
     pub fn input_types(&self) -> Vec<Type> {
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout), Type::Str],
@@ -323,6 +346,16 @@ pub enum NodeKind {
         body: RegionId,
         loop_types: Vec<Type>,
     },
+    Inject {
+        variants: Vec<Vec<Type>>,
+        tag: u16,
+    },
+    Match {
+        variants: Vec<Vec<Type>>,
+        arms: Vec<RegionId>,
+        forwarded_types: Vec<Type>,
+        output_types: Vec<Type>,
+    },
     Hole(Type),
 }
 
@@ -344,6 +377,15 @@ pub enum NodeBlueprint {
     Theta {
         loop_types: Vec<Type>,
     },
+    Inject {
+        variants: Vec<Vec<Type>>,
+        tag: u16,
+    },
+    Match {
+        variants: Vec<Vec<Type>>,
+        forwarded_types: Vec<Type>,
+        output_types: Vec<Type>,
+    },
 }
 
 impl NodeBlueprint {
@@ -356,10 +398,23 @@ impl NodeBlueprint {
             NodeBlueprint::Gamma { forwarded_types, .. } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
                 v.push(Type::Bool);
-                v.extend_from_slice(forwarded_types);
+                v.extend(forwarded_types.iter().cloned());
                 v
             }
             NodeBlueprint::Theta { loop_types } => loop_types.clone(),
+            NodeBlueprint::Inject { variants, tag } => {
+                variants.get(*tag as usize).cloned().unwrap_or_default()
+            }
+            NodeBlueprint::Match {
+                variants,
+                forwarded_types,
+                ..
+            } => {
+                let mut v = Vec::with_capacity(1 + forwarded_types.len());
+                v.push(Type::Sum(variants.clone()));
+                v.extend(forwarded_types.iter().cloned());
+                v
+            }
         }
     }
 
@@ -371,6 +426,8 @@ impl NodeBlueprint {
             NodeBlueprint::Call { result_types, .. } => result_types.clone(),
             NodeBlueprint::Gamma { output_types, .. } => output_types.clone(),
             NodeBlueprint::Theta { loop_types } => loop_types.clone(),
+            NodeBlueprint::Inject { variants, .. } => vec![Type::Sum(variants.clone())],
+            NodeBlueprint::Match { output_types, .. } => output_types.clone(),
         }
     }
 
@@ -402,10 +459,23 @@ impl Node {
             NodeKind::Gamma { forwarded_types, .. } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
                 v.push(Type::Bool);
-                v.extend_from_slice(forwarded_types);
+                v.extend(forwarded_types.iter().cloned());
                 v
             }
             NodeKind::Theta { loop_types, .. } => loop_types.clone(),
+            NodeKind::Inject { variants, tag } => {
+                variants.get(*tag as usize).cloned().unwrap_or_default()
+            }
+            NodeKind::Match {
+                variants,
+                forwarded_types,
+                ..
+            } => {
+                let mut v = Vec::with_capacity(1 + forwarded_types.len());
+                v.push(Type::Sum(variants.clone()));
+                v.extend(forwarded_types.iter().cloned());
+                v
+            }
         }
     }
 
@@ -417,7 +487,9 @@ impl Node {
             NodeKind::Call { result_types, .. } => result_types.clone(),
             NodeKind::Gamma { output_types, .. } => output_types.clone(),
             NodeKind::Theta { loop_types, .. } => loop_types.clone(),
-            NodeKind::Hole(ty) => vec![*ty],
+            NodeKind::Inject { variants, .. } => vec![Type::Sum(variants.clone())],
+            NodeKind::Match { output_types, .. } => output_types.clone(),
+            NodeKind::Hole(ty) => vec![ty.clone()],
         }
     }
 
@@ -433,6 +505,7 @@ impl Node {
         match &self.kind {
             NodeKind::Gamma { branches, .. } => vec![branches[0], branches[1]],
             NodeKind::Theta { body, .. } => vec![*body],
+            NodeKind::Match { arms, .. } => arms.clone(),
             _ => Vec::new(),
         }
     }
@@ -469,7 +542,7 @@ impl Program {
         let mut body_nodes = Vec::with_capacity(results.len());
         let mut result_srcs = Vec::with_capacity(results.len());
 
-        for &ty in &results {
+        for ty in &results {
             let hid = NodeId(next_node_id);
             next_node_id += 1;
             nodes.insert(
@@ -477,7 +550,7 @@ impl Program {
                 Node {
                     id: hid,
                     region: body,
-                    kind: NodeKind::Hole(ty),
+                    kind: NodeKind::Hole(ty.clone()),
                     inputs: Vec::new(),
                 },
             );
@@ -556,12 +629,12 @@ impl Program {
     pub fn type_of_src(&self, src: SrcPort) -> Option<Type> {
         match src {
             SrcPort::RegionArg(r, idx) => {
-                self.regions.get(&r).and_then(|reg| reg.args.get(idx as usize).copied())
+                self.regions.get(&r).and_then(|reg| reg.args.get(idx as usize).cloned())
             }
             SrcPort::NodeOut(nid, idx) => self
                 .nodes
                 .get(&nid)
-                .and_then(|n| n.output_types().get(idx as usize).copied()),
+                .and_then(|n| n.output_types().get(idx as usize).cloned()),
         }
     }
 
@@ -570,9 +643,9 @@ impl Program {
             DstPort::NodeIn(nid, idx) => self
                 .nodes
                 .get(&nid)
-                .and_then(|n| n.input_types().get(idx as usize).copied()),
+                .and_then(|n| n.input_types().get(idx as usize).cloned()),
             DstPort::RegionResult(r, idx) => {
-                self.regions.get(&r).and_then(|reg| reg.results.get(idx as usize).copied())
+                self.regions.get(&r).and_then(|reg| reg.results.get(idx as usize).cloned())
             }
         }
     }
@@ -634,13 +707,19 @@ impl Program {
             return EffectMask::PURE;
         };
         match &node.kind {
-            NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => EffectMask::PURE,
+            NodeKind::Const(_)
+            | NodeKind::PrimOp(_)
+            | NodeKind::Hole(_)
+            | NodeKind::Inject { .. } => EffectMask::PURE,
             NodeKind::BedrockCall(id) => id.effect(),
             NodeKind::Call { effects, .. } => *effects,
             NodeKind::Gamma { branches, .. } => self
                 .region_effect(branches[0])
                 .union(self.region_effect(branches[1])),
             NodeKind::Theta { body, .. } => self.region_effect(*body),
+            NodeKind::Match { arms, .. } => arms
+                .iter()
+                .fold(EffectMask::PURE, |acc, &rid| acc.union(self.region_effect(rid))),
         }
     }
 

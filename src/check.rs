@@ -39,6 +39,32 @@ pub enum CheckError {
     Structural(String),
 }
 
+fn check_type_well_formed(ty: &Type) -> Result<(), CheckError> {
+    if let Type::Sum(variants) = ty {
+        if variants.is_empty() {
+            return Err(CheckError::Structural(
+                "sum type must have at least 1 variant".to_string(),
+            ));
+        }
+        if variants.len() > u16::MAX as usize {
+            return Err(CheckError::Structural(format!(
+                "sum type exceeds u16 variant count limit ({})",
+                variants.len()
+            )));
+        }
+        for fields in variants {
+            for field_ty in fields {
+                check_type_well_formed(field_ty)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_linear_sum(ty: &Type) -> bool {
+    matches!(ty, Type::Sum(_)) && ty.is_linear()
+}
+
 /// Enforces all `⊢_edit` invariants from SPEC_v0.1.md §4.
 pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
     let body_reg = prog
@@ -85,6 +111,12 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 rid
             )));
         }
+        for ty in &reg.args {
+            check_type_well_formed(ty)?;
+        }
+        for ty in &reg.results {
+            check_type_well_formed(ty)?;
+        }
 
         for &nid in &reg.nodes {
             let node = prog.nodes.get(&nid).ok_or(CheckError::MissingNode(nid))?;
@@ -109,6 +141,12 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
 
             let expected_in_types = node.input_types();
             let expected_out_types = node.output_types();
+            for ty in &expected_in_types {
+                check_type_well_formed(ty)?;
+            }
+            for ty in &expected_out_types {
+                check_type_well_formed(ty)?;
+            }
             if node.inputs.len() != expected_in_types.len() {
                 return Err(CheckError::Structural(format!(
                     "node {:?} inputs len {} != expected {}",
@@ -242,10 +280,93 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                     }
                     region_queue.push_back(*body);
                 }
+                NodeKind::Inject { variants, tag } => {
+                    check_type_well_formed(&Type::Sum(variants.clone()))?;
+                    if (*tag as usize) >= variants.len() {
+                        return Err(CheckError::Structural(format!(
+                            "inject {:?} tag {} out of bounds for {} variant(s)",
+                            nid,
+                            tag,
+                            variants.len()
+                        )));
+                    }
+                }
+                NodeKind::Match {
+                    variants,
+                    arms,
+                    forwarded_types,
+                    output_types,
+                } => {
+                    check_type_well_formed(&Type::Sum(variants.clone()))?;
+                    if arms.len() != variants.len() {
+                        return Err(CheckError::Structural(format!(
+                            "match {:?} arm count {} != variant count {}",
+                            nid,
+                            arms.len(),
+                            variants.len()
+                        )));
+                    }
+                    if expected_in_types.first() != Some(&Type::Sum(variants.clone())) {
+                        return Err(CheckError::Structural(format!(
+                            "match {:?} input 0 must match Sum variants",
+                            nid
+                        )));
+                    }
+                    for (idx, &arm_id) in arms.iter().enumerate() {
+                        let arm_reg = prog
+                            .regions
+                            .get(&arm_id)
+                            .ok_or(CheckError::MissingRegion(arm_id))?;
+                        if arm_reg.parent != Some(nid) {
+                            return Err(CheckError::Structural(format!(
+                                "match {:?} arm {} region {:?} has parent {:?}, expected Some({:?})",
+                                nid, idx, arm_id, arm_reg.parent, nid
+                            )));
+                        }
+                        let mut expected_args = variants[idx].clone();
+                        expected_args.extend(forwarded_types.iter().cloned());
+                        if arm_reg.args != expected_args {
+                            return Err(CheckError::Structural(format!(
+                                "match {:?} arm {} args {:?} != expected {:?}",
+                                nid, idx, arm_reg.args, expected_args
+                            )));
+                        }
+                        if &arm_reg.results != output_types {
+                            return Err(CheckError::Structural(format!(
+                                "match {:?} arm {} results {:?} != output_types {:?}",
+                                nid, idx, arm_reg.results, output_types
+                            )));
+                        }
+                        if !visited_regions.insert(arm_id) {
+                            return Err(CheckError::Structural(format!(
+                                "duplicate or shared region {:?} referenced by match {:?}",
+                                arm_id, nid
+                            )));
+                        }
+                        region_queue.push_back(arm_id);
+                    }
+                }
                 NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => {}
             }
 
-            if !node.is_hole() {
+            let enforce_flat_cap_conservation = match &node.kind {
+                NodeKind::BedrockCall(_)
+                | NodeKind::PrimOp(_)
+                | NodeKind::Const(_)
+                | NodeKind::Theta { .. } => true,
+                NodeKind::Call {
+                    arg_types,
+                    result_types,
+                    ..
+                } => {
+                    !arg_types.iter().any(has_linear_sum) && !result_types.iter().any(has_linear_sum)
+                }
+                NodeKind::Inject { .. }
+                | NodeKind::Match { .. }
+                | NodeKind::Gamma { .. }
+                | NodeKind::Hole(_) => false,
+            };
+            if enforce_flat_cap_conservation {
                 let in_caps = Program::linear_multiset(&expected_in_types);
                 let out_caps = Program::linear_multiset(&expected_out_types);
                 if in_caps != out_caps {
@@ -398,7 +519,7 @@ fn check_edge(
                 .regions
                 .get(&sr)
                 .ok_or(CheckError::MissingRegion(sr))?;
-            let ty = *sreg.args.get(idx as usize).ok_or_else(|| {
+            let ty = sreg.args.get(idx as usize).cloned().ok_or_else(|| {
                 CheckError::Structural(format!(
                     "source port {:?} out of bounds for region {:?} (args len {})",
                     src,
@@ -414,7 +535,7 @@ fn check_edge(
                 .get(&snid)
                 .ok_or(CheckError::MissingNode(snid))?;
             let out_types = snode.output_types();
-            let ty = *out_types.get(idx as usize).ok_or_else(|| {
+            let ty = out_types.get(idx as usize).cloned().ok_or_else(|| {
                 CheckError::Structural(format!(
                     "source port {:?} out of bounds for node {:?} (outputs len {})",
                     src,

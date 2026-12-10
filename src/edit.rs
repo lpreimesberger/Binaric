@@ -158,9 +158,11 @@ impl Editor {
 
         let mut in_region = Vec::new();
         if let Some(reg) = self.prog.regions.get(&target_region) {
-            for (idx, &arg_ty) in reg.args.iter().enumerate() {
+            for (idx, arg_ty) in reg.args.iter().enumerate() {
                 let src = SrcPort::RegionArg(target_region, idx as u16);
-                if arg_ty == target_ty && self.is_legal_in_region_src(src, dst, target_ty) {
+                if *arg_ty == target_ty
+                    && self.is_legal_in_region_src(src, dst, &target_ty)
+                {
                     in_region.push(src);
                 }
             }
@@ -173,7 +175,7 @@ impl Editor {
                 }
                 for (idx, out_ty) in node.output_types().into_iter().enumerate() {
                     let src = SrcPort::NodeOut(nid, idx as u16);
-                    if out_ty == target_ty && self.is_legal_in_region_src(src, dst, target_ty) {
+                    if out_ty == target_ty && self.is_legal_in_region_src(src, dst, &target_ty) {
                         in_region.push(src);
                     }
                 }
@@ -185,10 +187,10 @@ impl Editor {
             let Some(reg) = self.prog.regions.get(&ancestor_region) else {
                 continue;
             };
-            for (idx, &arg_ty) in reg.args.iter().enumerate() {
+            for (idx, arg_ty) in reg.args.iter().enumerate() {
                 let src = SrcPort::RegionArg(ancestor_region, idx as u16);
-                if arg_ty == target_ty
-                    && self.is_legal_capture_src(src, top_struct_node, target_ty)
+                if *arg_ty == target_ty
+                    && self.is_legal_capture_src(src, top_struct_node, &target_ty)
                 {
                     capture_outer.push(src);
                 }
@@ -203,7 +205,7 @@ impl Editor {
                 for (idx, out_ty) in node.output_types().into_iter().enumerate() {
                     let src = SrcPort::NodeOut(nid, idx as u16);
                     if out_ty == target_ty
-                        && self.is_legal_capture_src(src, top_struct_node, target_ty)
+                        && self.is_legal_capture_src(src, top_struct_node, &target_ty)
                     {
                         capture_outer.push(src);
                     }
@@ -222,7 +224,7 @@ impl Editor {
         let Some(node) = self.prog.nodes.get(&hole) else {
             return Vec::new();
         };
-        let NodeKind::Hole(hole_ty) = node.kind else {
+        let NodeKind::Hole(ref hole_ty) = node.kind else {
             return Vec::new();
         };
 
@@ -236,6 +238,16 @@ impl Editor {
             Type::Str => candidates.push(NodeBlueprint::Const(Lit::Str(String::new()))),
             Type::Bytes => candidates.push(NodeBlueprint::Const(Lit::Bytes(Vec::new()))),
             Type::Cap(_) => {}
+            Type::Sum(variants) => {
+                for tag in 0..variants.len() {
+                    if let Ok(tag_u16) = u16::try_from(tag) {
+                        candidates.push(NodeBlueprint::Inject {
+                            variants: variants.clone(),
+                            tag: tag_u16,
+                        });
+                    }
+                }
+            }
         }
 
         for op in [
@@ -288,16 +300,16 @@ impl Editor {
         }
 
         let gamma_forwarded = if hole_ty.is_linear() {
-            vec![hole_ty]
+            vec![hole_ty.clone()]
         } else {
             Vec::new()
         };
         candidates.push(NodeBlueprint::Gamma {
             forwarded_types: gamma_forwarded,
-            output_types: vec![hole_ty],
+            output_types: vec![hole_ty.clone()],
         });
         candidates.push(NodeBlueprint::Theta {
-            loop_types: vec![hole_ty],
+            loop_types: vec![hole_ty.clone()],
         });
 
         let mut templates = Vec::new();
@@ -309,7 +321,7 @@ impl Editor {
                 .output_types()
                 .into_iter()
                 .enumerate()
-                .filter_map(|(idx, ty)| (ty == hole_ty).then_some(idx as u16))
+                .filter_map(|(idx, ty)| (ty == *hole_ty).then_some(idx as u16))
                 .collect();
             if !matching_out_ports.is_empty() {
                 templates.push(LegalOpTemplate {
@@ -324,9 +336,9 @@ impl Editor {
     pub fn open_holes(&self) -> Vec<(NodeId, Type, DstPort)> {
         let mut out = Vec::new();
         for (&nid, node) in &self.prog.nodes {
-            if let NodeKind::Hole(ty) = node.kind {
+            if let NodeKind::Hole(ty) = &node.kind {
                 for dst in self.prog.uses_of_src(SrcPort::NodeOut(nid, 0)) {
-                    out.push((nid, ty, dst));
+                    out.push((nid, ty.clone(), dst));
                 }
             }
         }
@@ -336,11 +348,11 @@ impl Editor {
     pub fn open_linear_obligations(&self) -> Vec<(SrcPort, ResourceId)> {
         let mut out = Vec::new();
         for (&rid, reg) in &self.prog.regions {
-            for (idx, &ty) in reg.args.iter().enumerate() {
+            for (idx, ty) in reg.args.iter().enumerate() {
                 if let Type::Cap(res) = ty {
                     let src = SrcPort::RegionArg(rid, idx as u16);
                     if self.prog.uses_of_src(src).is_empty() {
-                        out.push((src, res));
+                        out.push((src, *res));
                     }
                 }
             }
@@ -504,9 +516,10 @@ impl Editor {
         let Some(hole_node) = self.prog.nodes.get(&hole) else {
             return Err(simple_rejection(format!("missing hole node {hole:?}")));
         };
-        let NodeKind::Hole(hole_ty) = hole_node.kind else {
+        let NodeKind::Hole(hole_ty) = &hole_node.kind else {
             return Err(simple_rejection(format!("node {hole:?} is not a hole")));
         };
+        let hole_ty = hole_ty.clone();
         let region_id = hole_node.region;
 
         let uses = self.prog.uses_of_src(SrcPort::NodeOut(hole, 0));
@@ -696,9 +709,9 @@ impl Editor {
                 } => {
                     let [b0, b1] = *branches;
                     let new_arg_idx = forwarded_types.len() as u16;
-                    forwarded_types.push(ty);
+                    forwarded_types.push(ty.clone());
                     if ty.is_linear() {
-                        output_types.push(ty);
+                        output_types.push(ty.clone());
                     }
 
                     for branch_rid in [b0, b1] {
@@ -707,15 +720,15 @@ impl Editor {
                             .get_mut(&branch_rid)
                             .expect("gamma branch region must exist")
                             .args
-                            .push(ty);
+                            .push(ty.clone());
                         if ty.is_linear() {
-                            let hid = alloc_hole(&mut candidate, branch_rid, ty);
+                            let hid = alloc_hole(&mut candidate, branch_rid, ty.clone());
                             created_holes.push(hid);
                             let branch_reg = candidate
                                 .regions
                                 .get_mut(&branch_rid)
                                 .expect("gamma branch region must exist");
-                            branch_reg.results.push(ty);
+                            branch_reg.results.push(ty.clone());
                             branch_reg.result_srcs.push(SrcPort::NodeOut(hid, 0));
                         }
                     }
@@ -725,25 +738,25 @@ impl Editor {
                 NodeKind::Theta { body, loop_types } => {
                     let body_rid = *body;
                     let new_arg_idx = loop_types.len() as u16;
-                    loop_types.push(ty);
+                    loop_types.push(ty.clone());
 
                     if ty.is_linear() {
-                        let hid = alloc_hole(&mut candidate, body_rid, ty);
+                        let hid = alloc_hole(&mut candidate, body_rid, ty.clone());
                         created_holes.push(hid);
                         let body_reg = candidate
                             .regions
                             .get_mut(&body_rid)
                             .expect("theta body region must exist");
-                        body_reg.args.push(ty);
-                        body_reg.results.push(ty);
+                        body_reg.args.push(ty.clone());
+                        body_reg.results.push(ty.clone());
                         body_reg.result_srcs.push(SrcPort::NodeOut(hid, 0));
                     } else {
                         let body_reg = candidate
                             .regions
                             .get_mut(&body_rid)
                             .expect("theta body region must exist");
-                        body_reg.args.push(ty);
-                        body_reg.results.push(ty);
+                        body_reg.args.push(ty.clone());
+                        body_reg.results.push(ty.clone());
                         body_reg
                             .result_srcs
                             .push(SrcPort::RegionArg(body_rid, new_arg_idx));
@@ -751,9 +764,53 @@ impl Editor {
 
                     current_src = SrcPort::RegionArg(body_rid, new_arg_idx);
                 }
+                NodeKind::Match {
+                    variants,
+                    arms,
+                    forwarded_types,
+                    output_types,
+                } => {
+                    let entered_arm_idx = arms
+                        .iter()
+                        .position(|&r| r == entered_child)
+                        .ok_or_else(|| {
+                            simple_rejection(format!(
+                                "entered region {entered_child:?} is not an arm of match {parent_nid:?}"
+                            ))
+                        })?;
+                    let old_fwd_len = forwarded_types.len();
+                    forwarded_types.push(ty.clone());
+                    if ty.is_linear() {
+                        output_types.push(ty.clone());
+                    }
+                    let arms_snapshot = arms.clone();
+                    let payload_len = variants[entered_arm_idx].len();
+
+                    for arm_rid in arms_snapshot {
+                        candidate
+                            .regions
+                            .get_mut(&arm_rid)
+                            .expect("match arm region must exist")
+                            .args
+                            .push(ty.clone());
+                        if ty.is_linear() {
+                            let hid = alloc_hole(&mut candidate, arm_rid, ty.clone());
+                            created_holes.push(hid);
+                            let arm_reg = candidate
+                                .regions
+                                .get_mut(&arm_rid)
+                                .expect("match arm region must exist");
+                            arm_reg.results.push(ty.clone());
+                            arm_reg.result_srcs.push(SrcPort::NodeOut(hid, 0));
+                        }
+                    }
+
+                    current_src =
+                        SrcPort::RegionArg(entered_child, (payload_len + old_fwd_len) as u16);
+                }
                 _ => {
                     return Err(simple_rejection(format!(
-                        "ancestor node {parent_nid:?} is not a Gamma or Theta"
+                        "ancestor node {parent_nid:?} is not a Gamma, Theta, or Match"
                     )));
                 }
             }
@@ -790,7 +847,7 @@ impl Editor {
             let src = SrcPort::NodeOut(node, out_idx as u16);
             let consumers = candidate.uses_of_src(src);
             for dst in consumers {
-                let hid = alloc_hole(&mut candidate, region_id, out_ty);
+                let hid = alloc_hole(&mut candidate, region_id, out_ty.clone());
                 created_holes.push(hid);
                 candidate.set_src_of_dst(dst, SrcPort::NodeOut(hid, 0));
             }
@@ -872,7 +929,7 @@ impl Editor {
         matches!(src, SrcPort::NodeOut(nid, _) if self.prog.nodes.get(&nid).is_some_and(Node::is_hole))
     }
 
-    fn is_legal_in_region_src(&self, src: SrcPort, dst: DstPort, ty: Type) -> bool {
+    fn is_legal_in_region_src(&self, src: SrcPort, dst: DstPort, ty: &Type) -> bool {
         if let (SrcPort::NodeOut(src_nid, _), DstPort::NodeIn(dst_nid, _)) = (src, dst) {
             if self.prog.can_reach_in_region(dst_nid, src_nid) {
                 return false;
@@ -884,7 +941,7 @@ impl Editor {
         true
     }
 
-    fn is_legal_capture_src(&self, src: SrcPort, top_struct_node: NodeId, ty: Type) -> bool {
+    fn is_legal_capture_src(&self, src: SrcPort, top_struct_node: NodeId, ty: &Type) -> bool {
         if ty.is_linear() && !self.prog.uses_of_src(src).is_empty() {
             return false;
         }
@@ -1089,7 +1146,7 @@ fn instantiate_blueprint(
         NodeBlueprint::Theta { loop_types } => {
             let mut body_results = Vec::with_capacity(1 + loop_types.len());
             body_results.push(Type::Bool);
-            body_results.extend_from_slice(&loop_types);
+            body_results.extend(loop_types.iter().cloned());
             let body_rid = create_child_region_with_holes(
                 prog,
                 new_nid,
@@ -1100,6 +1157,32 @@ fn instantiate_blueprint(
             NodeKind::Theta {
                 body: body_rid,
                 loop_types,
+            }
+        }
+        NodeBlueprint::Inject { variants, tag } => NodeKind::Inject { variants, tag },
+        NodeBlueprint::Match {
+            variants,
+            forwarded_types,
+            output_types,
+        } => {
+            let mut arms = Vec::with_capacity(variants.len());
+            for fields in &variants {
+                let mut arm_args = fields.clone();
+                arm_args.extend(forwarded_types.iter().cloned());
+                let arm_rid = create_child_region_with_holes(
+                    prog,
+                    new_nid,
+                    arm_args,
+                    output_types.clone(),
+                    &mut created_holes,
+                );
+                arms.push(arm_rid);
+            }
+            NodeKind::Match {
+                variants,
+                arms,
+                forwarded_types,
+                output_types,
             }
         }
     };
@@ -1141,14 +1224,14 @@ fn create_child_region_with_holes(
     let mut nodes = Vec::with_capacity(results.len());
     let mut result_srcs = Vec::with_capacity(results.len());
 
-    for &ty in &results {
+    for ty in &results {
         let hid = prog.alloc_node_id();
         prog.nodes.insert(
             hid,
             Node {
                 id: hid,
                 region: rid,
-                kind: NodeKind::Hole(ty),
+                kind: NodeKind::Hole(ty.clone()),
                 inputs: Vec::new(),
             },
         );

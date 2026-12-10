@@ -12,6 +12,27 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CLOUD_FUEL: u64 = 50_000;
 
+fn format_cloud_host_result(r: &HostResult) -> String {
+    match r {
+        HostResult::I64(v) => v.to_string(),
+        HostResult::Bool(b) => b.to_string(),
+        HostResult::Str(s) => s.clone(),
+        HostResult::Bytes(b) => {
+            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            format!("#x\"{hex}\"")
+        }
+        HostResult::Cap(r) => format!("(cap {r:?})"),
+        HostResult::Sum { tag, fields, .. } => {
+            if fields.is_empty() {
+                format!("(sum {tag})")
+            } else {
+                let parts: Vec<String> = fields.iter().map(format_cloud_host_result).collect();
+                format!("(sum {tag} {})", parts.join(" "))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CloudEngine {
@@ -621,6 +642,7 @@ impl CloudRuntime {
                             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
                             Some(format!("#x\"{hex}\""))
                         }
+                        HostResult::Sum { .. } => Some(format_cloud_host_result(r)),
                         HostResult::Cap(_) => None,
                     })
                     .collect();
@@ -679,9 +701,9 @@ fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<Host
         req.query.get("api_key").cloned().unwrap_or_default()
     };
 
-    for &ty in &body.args {
+    for ty in &body.args {
         match ty {
-            Type::Cap(res) => host_args.push(HostArg::Cap(res)),
+            Type::Cap(res) => host_args.push(HostArg::Cap(*res)),
             Type::Str => {
                 let v = match non_cap_idx {
                     0 => req.path.clone(),
@@ -715,6 +737,9 @@ fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<Host
                 };
                 non_cap_idx += 1;
                 host_args.push(HostArg::Bytes(v));
+            }
+            Type::Sum(_) => {
+                return Err("sum type HTTP query arguments are not supported".to_string());
             }
         }
     }

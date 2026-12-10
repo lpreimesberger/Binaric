@@ -1,0 +1,907 @@
+{
+  "editor": {
+    "prog": {
+      "declared_effects": 1,
+      "body": 0,
+      "regions": {
+        "0": {
+          "id": 0,
+          "parent": null,
+          "args": [
+            "I64",
+            {
+              "Cap": "Stdout"
+            }
+          ],
+          "results": [
+            {
+              "Cap": "Stdout"
+            }
+          ],
+          "nodes": [
+            8,
+            7,
+            4,
+            1
+          ],
+          "result_srcs": [
+            {
+              "NodeOut": [
+                1,
+                0
+              ]
+            }
+          ]
+        },
+        "1": {
+          "id": 1,
+          "parent": 1,
+          "args": [
+            "I64",
+            {
+              "Cap": "Stdout"
+            }
+          ],
+          "results": [
+            {
+              "Cap": "Stdout"
+            }
+          ],
+          "nodes": [
+            5
+          ],
+          "result_srcs": [
+            {
+              "NodeOut": [
+                5,
+                0
+              ]
+            }
+          ]
+        },
+        "2": {
+          "id": 2,
+          "parent": 1,
+          "args": [
+            "I64",
+            {
+              "Cap": "Stdout"
+            }
+          ],
+          "results": [
+            {
+              "Cap": "Stdout"
+            }
+          ],
+          "nodes": [
+            6
+          ],
+          "result_srcs": [
+            {
+              "NodeOut": [
+                6,
+                0
+              ]
+            }
+          ]
+        }
+      },
+      "nodes": {
+        "1": {
+          "id": 1,
+          "region": 0,
+          "kind": {
+            "Gamma": {
+              "branches": [
+                1,
+                2
+              ],
+              "forwarded_types": [
+                "I64",
+                {
+                  "Cap": "Stdout"
+                }
+              ],
+              "output_types": [
+                {
+                  "Cap": "Stdout"
+                }
+              ]
+            }
+          },
+          "inputs": [
+            {
+              "NodeOut": [
+                7,
+                0
+              ]
+            },
+            {
+              "RegionArg": [
+                0,
+                0
+              ]
+            },
+            {
+              "NodeOut": [
+                4,
+                0
+              ]
+            }
+          ]
+        },
+        "4": {
+          "id": 4,
+          "region": 0,
+          "kind": {
+            "Hole": {
+              "Cap": "Stdout"
+            }
+          },
+          "inputs": []
+        },
+        "5": {
+          "id": 5,
+          "region": 1,
+          "kind": {
+            "Hole": {
+              "Cap": "Stdout"
+            }
+          },
+          "inputs": []
+        },
+        "6": {
+          "id": 6,
+          "region": 2,
+          "kind": {
+            "Hole": {
+              "Cap": "Stdout"
+            }
+          },
+          "inputs": []
+        },
+        "7": {
+          "id": 7,
+          "region": 0,
+          "kind": {
+            "PrimOp": "Lt"
+          },
+          "inputs": [
+            {
+              "NodeOut": [
+                8,
+                0
+              ]
+            },
+            {
+              "RegionArg": [
+                0,
+                0
+              ]
+            }
+          ]
+        },
+        "8": {
+          "id": 8,
+          "region": 0,
+          "kind": {
+            "Hole": "I64"
+          },
+          "inputs": []
+        }
+      },
+      "next_region_id": 3,
+      "next_node_id": 10
+    },
+    "history": [
+      {
+        "declared_effects": 1,
+        "body": 0,
+        "regions": {
+          "0": {
+            "id": 0,
+            "parent": null,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              0
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  0,
+                  0
+                ]
+              }
+            ]
+          }
+        },
+        "nodes": {
+          "0": {
+            "id": 0,
+            "region": 0,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          }
+        },
+        "next_region_id": 1,
+        "next_node_id": 1
+      },
+      {
+        "declared_effects": 1,
+        "body": 0,
+        "regions": {
+          "0": {
+            "id": 0,
+            "parent": null,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              2,
+              3,
+              4,
+              1
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  1,
+                  0
+                ]
+              }
+            ]
+          },
+          "1": {
+            "id": 1,
+            "parent": 1,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              5
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  5,
+                  0
+                ]
+              }
+            ]
+          },
+          "2": {
+            "id": 2,
+            "parent": 1,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              6
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  6,
+                  0
+                ]
+              }
+            ]
+          }
+        },
+        "nodes": {
+          "1": {
+            "id": 1,
+            "region": 0,
+            "kind": {
+              "Gamma": {
+                "branches": [
+                  1,
+                  2
+                ],
+                "forwarded_types": [
+                  "I64",
+                  {
+                    "Cap": "Stdout"
+                  }
+                ],
+                "output_types": [
+                  {
+                    "Cap": "Stdout"
+                  }
+                ]
+              }
+            },
+            "inputs": [
+              {
+                "NodeOut": [
+                  2,
+                  0
+                ]
+              },
+              {
+                "NodeOut": [
+                  3,
+                  0
+                ]
+              },
+              {
+                "NodeOut": [
+                  4,
+                  0
+                ]
+              }
+            ]
+          },
+          "2": {
+            "id": 2,
+            "region": 0,
+            "kind": {
+              "Hole": "Bool"
+            },
+            "inputs": []
+          },
+          "3": {
+            "id": 3,
+            "region": 0,
+            "kind": {
+              "Hole": "I64"
+            },
+            "inputs": []
+          },
+          "4": {
+            "id": 4,
+            "region": 0,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "5": {
+            "id": 5,
+            "region": 1,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "6": {
+            "id": 6,
+            "region": 2,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          }
+        },
+        "next_region_id": 3,
+        "next_node_id": 7
+      },
+      {
+        "declared_effects": 1,
+        "body": 0,
+        "regions": {
+          "0": {
+            "id": 0,
+            "parent": null,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              8,
+              9,
+              7,
+              3,
+              4,
+              1
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  1,
+                  0
+                ]
+              }
+            ]
+          },
+          "1": {
+            "id": 1,
+            "parent": 1,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              5
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  5,
+                  0
+                ]
+              }
+            ]
+          },
+          "2": {
+            "id": 2,
+            "parent": 1,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              6
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  6,
+                  0
+                ]
+              }
+            ]
+          }
+        },
+        "nodes": {
+          "1": {
+            "id": 1,
+            "region": 0,
+            "kind": {
+              "Gamma": {
+                "branches": [
+                  1,
+                  2
+                ],
+                "forwarded_types": [
+                  "I64",
+                  {
+                    "Cap": "Stdout"
+                  }
+                ],
+                "output_types": [
+                  {
+                    "Cap": "Stdout"
+                  }
+                ]
+              }
+            },
+            "inputs": [
+              {
+                "NodeOut": [
+                  7,
+                  0
+                ]
+              },
+              {
+                "NodeOut": [
+                  3,
+                  0
+                ]
+              },
+              {
+                "NodeOut": [
+                  4,
+                  0
+                ]
+              }
+            ]
+          },
+          "3": {
+            "id": 3,
+            "region": 0,
+            "kind": {
+              "Hole": "I64"
+            },
+            "inputs": []
+          },
+          "4": {
+            "id": 4,
+            "region": 0,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "5": {
+            "id": 5,
+            "region": 1,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "6": {
+            "id": 6,
+            "region": 2,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "7": {
+            "id": 7,
+            "region": 0,
+            "kind": {
+              "PrimOp": "Lt"
+            },
+            "inputs": [
+              {
+                "NodeOut": [
+                  8,
+                  0
+                ]
+              },
+              {
+                "NodeOut": [
+                  9,
+                  0
+                ]
+              }
+            ]
+          },
+          "8": {
+            "id": 8,
+            "region": 0,
+            "kind": {
+              "Hole": "I64"
+            },
+            "inputs": []
+          },
+          "9": {
+            "id": 9,
+            "region": 0,
+            "kind": {
+              "Hole": "I64"
+            },
+            "inputs": []
+          }
+        },
+        "next_region_id": 3,
+        "next_node_id": 10
+      },
+      {
+        "declared_effects": 1,
+        "body": 0,
+        "regions": {
+          "0": {
+            "id": 0,
+            "parent": null,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              8,
+              9,
+              7,
+              4,
+              1
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  1,
+                  0
+                ]
+              }
+            ]
+          },
+          "1": {
+            "id": 1,
+            "parent": 1,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              5
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  5,
+                  0
+                ]
+              }
+            ]
+          },
+          "2": {
+            "id": 2,
+            "parent": 1,
+            "args": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "results": [
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "nodes": [
+              6
+            ],
+            "result_srcs": [
+              {
+                "NodeOut": [
+                  6,
+                  0
+                ]
+              }
+            ]
+          }
+        },
+        "nodes": {
+          "1": {
+            "id": 1,
+            "region": 0,
+            "kind": {
+              "Gamma": {
+                "branches": [
+                  1,
+                  2
+                ],
+                "forwarded_types": [
+                  "I64",
+                  {
+                    "Cap": "Stdout"
+                  }
+                ],
+                "output_types": [
+                  {
+                    "Cap": "Stdout"
+                  }
+                ]
+              }
+            },
+            "inputs": [
+              {
+                "NodeOut": [
+                  7,
+                  0
+                ]
+              },
+              {
+                "RegionArg": [
+                  0,
+                  0
+                ]
+              },
+              {
+                "NodeOut": [
+                  4,
+                  0
+                ]
+              }
+            ]
+          },
+          "4": {
+            "id": 4,
+            "region": 0,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "5": {
+            "id": 5,
+            "region": 1,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "6": {
+            "id": 6,
+            "region": 2,
+            "kind": {
+              "Hole": {
+                "Cap": "Stdout"
+              }
+            },
+            "inputs": []
+          },
+          "7": {
+            "id": 7,
+            "region": 0,
+            "kind": {
+              "PrimOp": "Lt"
+            },
+            "inputs": [
+              {
+                "NodeOut": [
+                  8,
+                  0
+                ]
+              },
+              {
+                "NodeOut": [
+                  9,
+                  0
+                ]
+              }
+            ]
+          },
+          "8": {
+            "id": 8,
+            "region": 0,
+            "kind": {
+              "Hole": "I64"
+            },
+            "inputs": []
+          },
+          "9": {
+            "id": 9,
+            "region": 0,
+            "kind": {
+              "Hole": "I64"
+            },
+            "inputs": []
+          }
+        },
+        "next_region_id": 3,
+        "next_node_id": 10
+      }
+    ]
+  },
+  "ops": [
+    {
+      "SpliceHole": {
+        "hole": 0,
+        "blueprint": {
+          "Gamma": {
+            "forwarded_types": [
+              "I64",
+              {
+                "Cap": "Stdout"
+              }
+            ],
+            "output_types": [
+              {
+                "Cap": "Stdout"
+              }
+            ]
+          }
+        },
+        "out_port": 0
+      }
+    },
+    {
+      "SpliceHole": {
+        "hole": 2,
+        "blueprint": {
+          "PrimOp": "Lt"
+        },
+        "out_port": 0
+      }
+    },
+    {
+      "Wire": {
+        "src": {
+          "RegionArg": [
+            0,
+            0
+          ]
+        },
+        "dst": {
+          "NodeIn": [
+            1,
+            1
+          ]
+        }
+      }
+    },
+    {
+      "Wire": {
+        "src": {
+          "RegionArg": [
+            0,
+            0
+          ]
+        },
+        "dst": {
+          "NodeIn": [
+            7,
+            1
+          ]
+        }
+      }
+    }
+  ],
+  "attempts": 4,
+  "accepted": 4,
+  "rejected": 0,
+  "rollbacks": 0,
+  "rejections": []
+}

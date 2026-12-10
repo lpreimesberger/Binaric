@@ -1,0 +1,552 @@
+{
+  "schema_version": 1,
+  "source_kind": "session",
+  "entry": null,
+  "subgraphs": [
+    {
+      "hash": null,
+      "name": null,
+      "is_root": true,
+      "declared_effects": 1,
+      "declared_effect_names": [
+        "io"
+      ],
+      "derived_effects": null,
+      "derived_effect_names": [],
+      "body_region": 0,
+      "sexpr": "(program [io] ((%r0_a0 i64) (%r0_a1 (cap stdout))) -> ((cap stdout)) ; r0\n  (?h8 (hole i64))\n  (%n7 (prim lt ?h8 %r0_a0))\n  (?h4 (hole (cap stdout)))\n  (%n1\n    (gamma %n7 ((%g1_a0 i64 %r0_a0) (%g1_a1 (cap stdout) ?h4)) -> ((cap stdout))\n      (branch false ((%r1_a0 i64) (%r1_a1 (cap stdout))) -> ((cap stdout)) ; r1\n        (?h5 (hole (cap stdout)))\n        (results ?h5))\n      (branch true ((%r2_a0 i64) (%r2_a1 (cap stdout))) -> ((cap stdout)) ; r2\n        (?h6 (hole (cap stdout)))\n        (results ?h6))))\n  (results %n1))",
+      "call_targets": [],
+      "regions": [
+        {
+          "id": 0,
+          "parent_node": null,
+          "role": "body",
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ],
+          "nodes": [
+            {
+              "id": 8,
+              "kind": "hole",
+              "label": "?h8 : i64",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": null,
+                "region": 0,
+                "node": 8
+              },
+              "hole_type": "i64"
+            },
+            {
+              "id": 7,
+              "kind": "prim",
+              "label": "prim lt",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": null,
+                "region": 0,
+                "node": 7
+              },
+              "prim": "lt"
+            },
+            {
+              "id": 4,
+              "kind": "hole",
+              "label": "?h4 : (cap stdout)",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": null,
+                "region": 0,
+                "node": 4
+              },
+              "hole_type": "(cap stdout)"
+            },
+            {
+              "id": 1,
+              "kind": "gamma",
+              "label": "gamma",
+              "child_regions": [
+                1,
+                2
+              ],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": null,
+                "region": 0,
+                "node": 1
+              }
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 8,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 0
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 7,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 0
+              },
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 4,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 2
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 0
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "parent_node": 1,
+          "role": "gamma_false",
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ],
+          "nodes": [
+            {
+              "id": 5,
+              "kind": "hole",
+              "label": "?h5 : (cap stdout)",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": null,
+                "region": 1,
+                "node": 5
+              },
+              "hole_type": "(cap stdout)"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 5,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 0
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "parent_node": 1,
+          "role": "gamma_true",
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ],
+          "nodes": [
+            {
+              "id": 6,
+              "kind": "hole",
+              "label": "?h6 : (cap stdout)",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": null,
+                "region": 2,
+                "node": 6
+              },
+              "hole_type": "(cap stdout)"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 6,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 0
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "open_holes": [
+    {
+      "hole_id": 4,
+      "region": 0,
+      "type": "(cap stdout)",
+      "dst": {
+        "kind": "node_in",
+        "node": 1,
+        "port": 2
+      },
+      "legal_sources": {
+        "dst": {
+          "NodeIn": [
+            1,
+            2
+          ]
+        },
+        "in_region": [
+          {
+            "RegionArg": [
+              0,
+              1
+            ]
+          }
+        ],
+        "capture_outer": []
+      }
+    },
+    {
+      "hole_id": 5,
+      "region": 1,
+      "type": "(cap stdout)",
+      "dst": {
+        "kind": "region_result",
+        "region": 1,
+        "port": 0
+      },
+      "legal_sources": {
+        "dst": {
+          "RegionResult": [
+            1,
+            0
+          ]
+        },
+        "in_region": [
+          {
+            "RegionArg": [
+              1,
+              1
+            ]
+          }
+        ],
+        "capture_outer": [
+          {
+            "RegionArg": [
+              0,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "hole_id": 6,
+      "region": 2,
+      "type": "(cap stdout)",
+      "dst": {
+        "kind": "region_result",
+        "region": 2,
+        "port": 0
+      },
+      "legal_sources": {
+        "dst": {
+          "RegionResult": [
+            2,
+            0
+          ]
+        },
+        "in_region": [
+          {
+            "RegionArg": [
+              2,
+              1
+            ]
+          }
+        ],
+        "capture_outer": [
+          {
+            "RegionArg": [
+              0,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "hole_id": 8,
+      "region": 0,
+      "type": "i64",
+      "dst": {
+        "kind": "node_in",
+        "node": 7,
+        "port": 0
+      },
+      "legal_sources": {
+        "dst": {
+          "NodeIn": [
+            7,
+            0
+          ]
+        },
+        "in_region": [
+          {
+            "RegionArg": [
+              0,
+              0
+            ]
+          }
+        ],
+        "capture_outer": []
+      }
+    }
+  ],
+  "open_linear_obligations": [
+    {
+      "src": {
+        "kind": "region_arg",
+        "region": 0,
+        "port": 1
+      },
+      "resource": "stdout"
+    },
+    {
+      "src": {
+        "kind": "region_arg",
+        "region": 1,
+        "port": 1
+      },
+      "resource": "stdout"
+    },
+    {
+      "src": {
+        "kind": "region_arg",
+        "region": 2,
+        "port": 1
+      },
+      "resource": "stdout"
+    }
+  ]
+}

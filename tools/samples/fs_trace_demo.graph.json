@@ -1,0 +1,1008 @@
+{
+  "schema_version": 1,
+  "source_kind": "bundle",
+  "bundle": {
+    "bundle_id": "1c6de909349904c68d42bffa676b355b665eaa919092ba706db6319d11a95227",
+    "bundle_version": 1,
+    "hash_version": 2,
+    "file_bytes": 1177,
+    "signature_status": "unsigned",
+    "meta": "fs_trace_demo: Cap<FsRoot> + Cap<Log> + match + trace_emit",
+    "sidecars_present": [
+      "meta"
+    ],
+    "roots": [
+      {
+        "name": "fs_trace_demo",
+        "hash": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+        "imports": {
+          "contracts": [
+            "binaric.fs.close/1",
+            "binaric.fs.open/1",
+            "binaric.fs.write/1",
+            "binaric.trace.emit/1"
+          ],
+          "entry_caps": [
+            "fs_root",
+            "log"
+          ],
+          "effects": 33
+        }
+      }
+    ],
+    "names": []
+  },
+  "entry": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+  "subgraphs": [
+    {
+      "hash": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+      "name": "fs_trace_demo",
+      "is_root": true,
+      "declared_effects": 33,
+      "declared_effect_names": [
+        "io",
+        "fs"
+      ],
+      "derived_effects": 33,
+      "derived_effect_names": [
+        "io",
+        "fs"
+      ],
+      "body_region": 0,
+      "sexpr": "(program [io fs] ((%r0_a0 (cap fs_root)) (%r0_a1 (cap log)) (%r0_a2 bytes) (%r0_a3 bytes)) -> ((cap fs_root) (cap log) (sum () ((cap file) i64)) i64) ; r0\n  (%n0 (const i64 7))\n  ((%n1_0 %n1_1) (bedrock fs_open %r0_a0 %r0_a2 %n0))\n  ((%n2_0 %n2_1 %n2_2)\n    (match %n1_1 ((%m2_a0 bytes %r0_a3) (%m2_a1 (cap log) %r0_a1)) -> ((cap log) (sum () ((cap file) i64)) i64)\n      (arm 0 ((%r1_a0 (cap file)) (%r1_a1 bytes) (%r1_a2 (cap log))) -> ((cap log) (sum () ((cap file) i64)) i64) ; r1\n        (%n3 (const i64 2))\n        (%n4 (const bytes #x\"77726f7465\"))\n        ((%n5_0 %n5_1 %n5_2) (bedrock fs_write %r1_a0 %r1_a1))\n        (%n6 (bedrock fs_close %n5_0))\n        (%n7 (bedrock trace_emit %r1_a2 %n3 %n4))\n        (results %n7 %n6 %n5_2))\n      (arm 1 ((%r2_a0 i64) (%r2_a1 bytes) (%r2_a2 (cap log))) -> ((cap log) (sum () ((cap file) i64)) i64) ; r2\n        (%n8 (const i64 4))\n        (%n9 (const bytes #x\"6f70656e5f657272\"))\n        (%n10 (bedrock trace_emit %r2_a2 %n8 %n9))\n        (%n11 (inject (sum () ((cap file) i64)) 0))\n        (results %n10 %n11 %r2_a0))))\n  (results %n1_0 %n2_0 %n2_1 %n2_2))",
+      "call_targets": [],
+      "regions": [
+        {
+          "id": 0,
+          "parent_node": null,
+          "role": "body",
+          "args": [
+            {
+              "index": 0,
+              "type": "(cap fs_root)",
+              "is_linear": true,
+              "cap_resource": "fs_root"
+            },
+            {
+              "index": 1,
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "index": 2,
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 3,
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap fs_root)",
+              "is_linear": true,
+              "cap_resource": "fs_root"
+            },
+            {
+              "index": 1,
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "index": 2,
+              "type": "(sum () ((cap file) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "index": 3,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 0,
+              "kind": "const",
+              "label": "const 7",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 0,
+                "node": 0
+              },
+              "lit_kind": "i64",
+              "lit_value": "7"
+            },
+            {
+              "id": 1,
+              "kind": "bedrock",
+              "label": "bedrock fs_open",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap fs_root)",
+                  "is_linear": true,
+                  "cap_resource": "fs_root"
+                },
+                {
+                  "index": 1,
+                  "type": "bytes",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap fs_root)",
+                  "is_linear": true,
+                  "cap_resource": "fs_root"
+                },
+                {
+                  "index": 1,
+                  "type": "(sum ((cap file)) (i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 0,
+                "node": 1
+              },
+              "bedrock": "fs_open",
+              "contract_id": "binaric.fs.open/1",
+              "cap_law": "mint_derived(fs_root->file)",
+              "effect": "fs"
+            },
+            {
+              "id": 2,
+              "kind": "match",
+              "label": "match (2 arms)",
+              "child_regions": [
+                1,
+                2
+              ],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(sum ((cap file)) (i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "bytes",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "(cap log)",
+                  "is_linear": true,
+                  "cap_resource": "log"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap log)",
+                  "is_linear": true,
+                  "cap_resource": "log"
+                },
+                {
+                  "index": 1,
+                  "type": "(sum () ((cap file) i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 0,
+                "node": 2
+              },
+              "sum_type": "(sum ((cap file)) (i64))"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 0
+              },
+              "type": "(cap fs_root)",
+              "is_linear": true,
+              "cap_resource": "fs_root"
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 2
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 1
+              },
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 2
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 2,
+                "port": 0
+              },
+              "type": "(sum ((cap file)) (i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 3
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 2,
+                "port": 1
+              },
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 2,
+                "port": 2
+              },
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 0
+              },
+              "type": "(cap fs_root)",
+              "is_linear": true,
+              "cap_resource": "fs_root"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 2,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 1
+              },
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 2,
+                "port": 1
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 2
+              },
+              "type": "(sum () ((cap file) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 2,
+                "port": 2
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 3
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "parent_node": 2,
+          "role": "match_arm",
+          "arm_index": 0,
+          "args": [
+            {
+              "index": 0,
+              "type": "(cap file)",
+              "is_linear": true,
+              "cap_resource": "file"
+            },
+            {
+              "index": 1,
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "index": 1,
+              "type": "(sum () ((cap file) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 3,
+              "kind": "const",
+              "label": "const 2",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 1,
+                "node": 3
+              },
+              "lit_kind": "i64",
+              "lit_value": "2"
+            },
+            {
+              "id": 4,
+              "kind": "const",
+              "label": "const #x\"77726f7465\"",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "bytes",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 1,
+                "node": 4
+              },
+              "lit_kind": "bytes",
+              "lit_value": "#x\"77726f7465\""
+            },
+            {
+              "id": 5,
+              "kind": "bedrock",
+              "label": "bedrock fs_write",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap file)",
+                  "is_linear": true,
+                  "cap_resource": "file"
+                },
+                {
+                  "index": 1,
+                  "type": "bytes",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap file)",
+                  "is_linear": true,
+                  "cap_resource": "file"
+                },
+                {
+                  "index": 1,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 1,
+                "node": 5
+              },
+              "bedrock": "fs_write",
+              "contract_id": "binaric.fs.write/1",
+              "cap_law": "preserve",
+              "effect": "fs"
+            },
+            {
+              "id": 6,
+              "kind": "bedrock",
+              "label": "bedrock fs_close",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap file)",
+                  "is_linear": true,
+                  "cap_resource": "file"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap file) i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 1,
+                "node": 6
+              },
+              "bedrock": "fs_close",
+              "contract_id": "binaric.fs.close/1",
+              "cap_law": "destroy(file)",
+              "effect": "fs"
+            },
+            {
+              "id": 7,
+              "kind": "bedrock",
+              "label": "bedrock trace_emit",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap log)",
+                  "is_linear": true,
+                  "cap_resource": "log"
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "bytes",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap log)",
+                  "is_linear": true,
+                  "cap_resource": "log"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 1,
+                "node": 7
+              },
+              "bedrock": "trace_emit",
+              "contract_id": "binaric.trace.emit/1",
+              "cap_law": "preserve",
+              "effect": "io"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 5,
+                "port": 0
+              },
+              "type": "(cap file)",
+              "is_linear": true,
+              "cap_resource": "file"
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 5,
+                "port": 1
+              },
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 5,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 6,
+                "port": 0
+              },
+              "type": "(cap file)",
+              "is_linear": true,
+              "cap_resource": "file"
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 2
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 0
+              },
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 3,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 4,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 2
+              },
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 7,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 0
+              },
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 6,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 1
+              },
+              "type": "(sum () ((cap file) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 5,
+                "port": 2
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 2
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "parent_node": 2,
+          "role": "match_arm",
+          "arm_index": 1,
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "index": 1,
+              "type": "(sum () ((cap file) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 8,
+              "kind": "const",
+              "label": "const 4",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 2,
+                "node": 8
+              },
+              "lit_kind": "i64",
+              "lit_value": "4"
+            },
+            {
+              "id": 9,
+              "kind": "const",
+              "label": "const #x\"6f70656e5f657272\"",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "bytes",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 2,
+                "node": 9
+              },
+              "lit_kind": "bytes",
+              "lit_value": "#x\"6f70656e5f657272\""
+            },
+            {
+              "id": 10,
+              "kind": "bedrock",
+              "label": "bedrock trace_emit",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap log)",
+                  "is_linear": true,
+                  "cap_resource": "log"
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "bytes",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap log)",
+                  "is_linear": true,
+                  "cap_resource": "log"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 2,
+                "node": 10
+              },
+              "bedrock": "trace_emit",
+              "contract_id": "binaric.trace.emit/1",
+              "cap_law": "preserve",
+              "effect": "io"
+            },
+            {
+              "id": 11,
+              "kind": "inject",
+              "label": "inject 0",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap file) i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "region": 2,
+                "node": 11
+              },
+              "inject_tag": 0,
+              "sum_type": "(sum () ((cap file) i64))"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 2,
+                "port": 2
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 10,
+                "port": 0
+              },
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 8,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 10,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 9,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 10,
+                "port": 2
+              },
+              "type": "bytes",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 10,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 0
+              },
+              "type": "(cap log)",
+              "is_linear": true,
+              "cap_resource": "log"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 11,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 1
+              },
+              "type": "(sum () ((cap file) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 2,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 2
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

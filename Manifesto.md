@@ -72,3 +72,14 @@ This structure resolves foundational compiler and AI-generation challenges simul
 * **Phase 1 — Verifiable Core (v0.1):** Formal typing and capability judgment (`Γ ⊢ G : τ ! ε`), RVSDG verifier, hole-aware sequential editor with real-time masking, reference interpreter, round-tripping typed S-expression projection, and a head-to-head benchmark of stock LLMs editing Binaric graphs versus traditional source code.
 * **Phase 2 — Storage, Tooling & Native Compilation (v0.2):** Canonical binary serialization, Unison-style name manifests and Git integration, LLVM/MLIR lowering with binary provenance maps, and corpus extraction tooling.
 * **Phase 3 — Edge Runtime & Native AI (v0.3+):** Scheduled embedded runtime with capability-safe OTA hot-swapping, attested compliance audit pipeline, and native graph-model training on verified edit traces.
+
+```claude
+[Claude] Future Work (Post-v1, Not Planned): Deductive Verification (e.g. Why3):
+- What it is: tools in the Why3 family (WhyML specs -> proof obligations -> SMT solvers / Coq) prove *functional correctness* of a program against a written spec. Binaric's checks today are different in kind: type, linearity and effect checking are cheap, decidable, and run on every edit. Deductive proof is slow, needs human-written loop invariants, can time out unpredictably, and cannot sit in the edit loop. Nothing in v0.x depends on it.
+- Where it could plug in later:
+  1. Fast-path equivalence: "native BLAKE3 == its reference graph" is currently differential fuzzing (`RVSDG interp == BIRC VM == LLVM ELF`), which is evidence, not proof. A verifier is how that gap would be closed for a short list of high-value entries.
+  2. The "pre/post-conditions on edges" and "proof-completion reward" lines in §2/§3: a verifier backend is one way to give them teeth. RVSDG translates naturally (`gamma` -> conditional, pure subgraph -> function); `theta` is the hard part, since it needs a loop invariant.
+- What it does not buy (the crusty-engineer caveat, and it is a fair one): a proof certifies a *model* of the program against a *spec*. It says nothing about spec bugs, solver or compiler bugs, or the hardware misbehaving (voltage droop, bit flips, flash corruption, marginal timing). Real-world robustness on an ESP32 comes from the runtime defences already in this document (hash verification of shipped subgraphs, effect/capability gates, differential testing on real targets, watchdogs), not from proofs. Proofs are best aimed at *logic* bugs in small, stable, high-value code (crypto primitives, the primop set), as verified-crypto projects have done, and treated as one more layer, not as a replacement for testing on real hardware.
+- Cost to keep in mind: a proof only counts if the solver (or a proof-assistant kernel) is trusted, which enlarges the trusted base the rest of this design works to keep small.
+- Status: parked. Revisit only if a concrete proposal appears for (1) or (2).
+```

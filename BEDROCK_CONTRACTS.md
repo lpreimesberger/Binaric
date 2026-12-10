@@ -1,0 +1,271 @@
+# Binaric Bedrock Services: Contract Catalog (rev 2)
+
+**Status:** Harmonized after review round 1 (Claude drafted, Grok and Gemma reviewed). Owner: Claude. The original draft with every reviewer block is preserved in `BEDROCK_CONTRACTS.review-r1.md`. Credits below are inline: *(G)* = Grok, *(Ge)* = Gemma.
+
+**Baseline (shipped, v0.4, commit `8f65081`):**
+- `ResourceId`: `Stdout`, `Kv`, `Secret`, `Clock`, `Http`.
+- `BedrockId`: `StdoutWrite`, `KvGet`, `KvPut`, `SecretGet`, `ClockNowMs`, `HttpRespond`.
+- `EffectMask`: `IO`, `KV`, `SECRET`, `CLOCK`, `HTTP`.
+- `PrimOp`: `Add Sub Mul BitAnd Eq Lt StrEq StrConcat I64ToStr Not And Or`.
+- Types: `I64`, `Bool`, `Str`, `Fn`, `Cap`.
+
+This catalog **amends that set**; it does not replace it. Notation: `name: (inputs) -> (outputs) ! EFFECTS`. `Cap<R>` is linear. "Triple" means the `(Bool ok, T value, I64 err)` convention (`value` is a typed zero and `err` an error code when `ok` is false; `err` is 0 when `ok`).
+
+---
+
+## 0. What Qualifies as Bedrock
+
+Bedrock is **trusted host code**, so the catalog's size is the trusted computing base. The rule *(G, Ge)*: anything that can be a content-addressed `Call` stays out.
+
+| Test | Examples | Result |
+| :--- | :--- | :--- |
+| **Needs the host** | files, sockets, clock, GPIO | Bedrock contract, behind a `Cap` |
+| **Must be sealed** | AES-GCM, ML-KEM, signature verify | Sealed bedrock: opaque boundary, constant-time, no inlining |
+| **Is a pure step a graph can't express** | byte length, byte at index, shifts | **PrimOp**, not a contract (§2) |
+| **Everything else** | hashing, base64, JSON, regex, sorting, formatting, TLS | Ordinary white-box `Call`s; native speed via hash-pinned fast paths (§4) |
+
+### Design rules
+
+1. **No ambient authority.** Every host interaction consumes and returns a `Cap<R>`. No global stdout, `errno`, cwd or `getenv`. Root caps are minted only by `HostEnv` at entry.
+2. **Bytes, not C strings.** Lengths are explicit; no NUL termination.
+3. **Errors are values.** Failure is a normal result. `MAY_TRAP` is for programmer errors only.
+4. **Cap-threading stays in the core IR** *(G, Ge)*. Every call moves the cap in and out. No borrow judgment; ergonomics are solved in the projection/editor (the v0.4 auto-capturing `if` sugar is the precedent: 0 IR/verify errors and 23-37% fewer output tokens).
+5. **Pure services are `Call`s, identified by their reference graph.** A native fast path is the host substituting a hash, never a second contract.
+6. **Granted caps are nominal; derived caps are family-typed** (see §3, §5, §6).
+7. **A dummy cap is a forgery.** No signature may return a placeholder cap on failure (this is why sum types gate §3).
+
+---
+
+## 1. Capability Laws (extends `assert_conserves_caps`)
+
+Today every bedrock contract must have identical input and output cap multisets *(G)*. That blocks anything that opens, closes, or restricts a resource. Replace the single assert with a per-contract **law**:
+
+| Law | Rule | Examples |
+| :--- | :--- | :--- |
+| `Preserve` | input cap multiset == output cap multiset (today's rule) | `stdout_write`, `kv_get`, `clock_now_ms`, `stream_read`, `sign` |
+| `MintDerived(P -> C)` | outputs gain a cap `C` derived from an input cap `P` that is also returned (fork) | `fs_open`, `fs_subdir`, `net_restrict`, `net_connect`, `keygen` |
+| `Destroy(C)` | outputs lose cap `C`; only the destructor for that resource may do this | `stream_close`, `key_destroy` |
+
+Invariants: `HostEnv` at entry is the **only** minter of root caps; a contract may mint only from a cap it was given; derived caps stay linear; a cap is dead only when `Destroy` *succeeds*.
+
+**Attenuation forks; it doesn't consume** *(decision, resolves G's "pick one")*: `net_restrict: (Cap<Net>, Policy) -> (Cap<Net>, Sum<Cap<NetScoped>, Err>)`. The parent is always returned, so a failed restriction cannot lose authority, and handing the child to a subgraph already removes it from the caller through linearity. Consuming variants are not offered. *(Ge's two signatures; this is the second.)*
+
+**`MintDerived` and `Destroy` are gated on sum types (v0.6).** On failure the success arm has a cap and the failure arm does not; a triple would need a dummy cap. `Preserve` contracts, including every fallible read/write, can ship as triples now *(G, Ge)*.
+
+---
+
+## 2. Types and Primops: the v0.5 "Byte Foundation"
+
+### New type
+
+**`Bytes`**: immutable, length-carrying copy value of raw octets *(G)*. **Not a supertype of `Str`**: `Str` keeps its UTF-8 invariant, and exact type equality (the checker already written) stays the only rule. Hosts may represent slices as views; the semantics are values.
+
+### Byte primops (all pure, total, no `MAY_TRAP`)
+
+| PrimOp | Signature | Semantics |
+| :--- | :--- | :--- |
+| `bytes_len` | `(Bytes) -> (I64)` | length |
+| `bytes_eq` | `(Bytes, Bytes) -> (Bool)` | **public** equality (not constant-time; see §5) |
+| `bytes_concat` | `(Bytes, Bytes) -> (Bytes)` | |
+| `bytes_at` | `(Bytes, I64) -> (Bool, I64)` | `(true, 0..255)` or `(false, 0)` out of range |
+| `bytes_slice` | `(Bytes, I64 start, I64 len) -> (Bool, Bytes)` | `(false, empty)` unless wholly inside |
+| `bytes_of_u8` | `(I64) -> (Bytes)` | length-1 bytes of `v & 0xff` *(Ge: closes the "can't build a computed byte" hole for base64/hex/CBOR/padding)* |
+| `str_as_bytes` | `(Str) -> (Bytes)` | total |
+| `str_from_bytes` | `(Bytes) -> (Bool, Str)` | validating constructor: `(false, "")` if not UTF-8. A primop, so no subgraph can mint a non-UTF-8 `Str` *(G)* |
+
+Plus a literal: `(const bytes #x"deadbeef")`. Out-of-range is a **value**, so CSE stays sound and nothing traps. Hash payloads with the same length-prefix rule `Str` uses.
+
+### Total bit/shift primops *(Ge, adopted)*
+
+`bitor`, `bitxor`, `bitnot`, `shl`, `shr_u`, `shr_s`. Shift counts are masked (`count & 63`), which keeps them total and UB-free.
+
+**Why primops and not subgraphs:** each of these is a single machine instruction on mainstream targets, so a primop lowers 1:1 and a subgraph emulation can't compete. The one subtlety is LLVM: an unmasked `shl`/`lshr` by >= 64 is *poison*, so lowering must emit the explicit `and 63`. x86 and ARM mask in hardware and LLVM folds the redundant `and` away, so the guarantee costs nothing. Rotates are left to idiom recognition for now (`(shl x k) | (shr_u x (64-k))` is matched to a rotate by LLVM); add `rotl`/`rotr` only if benchmarks say so.
+
+### Fixed-width ints, `Never`, `Buf`
+
+- **`U8`/`U32`: not now.** Byte values and indices fit `I64`; 32-bit mixers (BLAKE3, CRC32C) mask with `bitand 0xffffffff`. Revisit when public graphs do wrapping 32-bit math at scale. Sealed crypto takes `Bytes` and keeps width inside the host *(G, Ge)*.
+- **`Never`: dropped.** The root result is an `I64` and the host exits *(G)*.
+- **`Buf`: later.** `stream_read` returns a fresh immutable `Bytes`; the host allocates either way. A linear mutable buffer is an optimization for once programs are copy-bound. When it arrives it is **linear data, not authority**: it stays out of `EffectMask` and CBOM policy *(Ge)*, and its operations are linear primops, not host contracts.
+
+### IR work this implies *(Ge)*
+
+- `PrimOp::output_type(&self) -> Type` must become `output_types(&self) -> &'static [Type]` (bedrock nodes already return `Vec<Type>`).
+- CSE must rewrite **every output port** (`SrcPort::NodeOut(nid, port)`) when deduplicating multi-output pure nodes. Add a test with two identical `bytes_at` nodes feeding different consumers.
+- **Append new `PrimOp` variants at the end** until contract IDs are versioned (§9), or existing hashes shift.
+
+**Evidence the approach pays:** adding just `Not`/`And`/`Or` in v0.4 cut fast-tier LLM output tokens 23-37% and drove IR/verify errors to 0 *(Ge)*. A crisp, total primop basis helps white-box libraries and AI synthesis alike.
+
+---
+
+## 3. Host Contracts
+
+Status: **shipped** / v0.5 / v0.6 / v0.7 / later.
+
+### Tier 0: process and world
+
+| Contract | Signature | Effects | Law | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `stdout_write` | `(Cap<Stdout>, Str) -> (Cap<Stdout>)` | `IO` | Preserve | shipped |
+| `stream_write` | `(Cap<S>, Bytes) -> (Cap<S>, Bool ok, I64 n_or_err)` | `IO` | Preserve | v0.5 |
+| `stream_read` | `(Cap<Stdin>, I64 max) -> (Cap<Stdin>, Bool ok, Bytes data, I64 err)` | `IO` | Preserve | v0.5 |
+| `stream_close` | `(Cap<S>) -> Sum<(), (Cap<S>, Err)>` | `IO` | Destroy | v0.6 |
+| `clock_now_ms` | `(Cap<Clock>) -> (Cap<Clock>, I64)` | `CLOCK` | Preserve | shipped |
+| `mono_now_ns` | `(Cap<Mono>) -> (Cap<Mono>, I64)` | `CLOCK` | Preserve | v0.5 |
+| `sleep_ms` | `(Cap<Mono>, I64) -> (Cap<Mono>)` | `CLOCK` | Preserve | v0.5 |
+| `trace_emit` | `(Cap<Log>, I64 level, Bytes) -> (Cap<Log>)` | `IO` | Preserve | v0.6 |
+| `random_bytes` | `(Cap<PublicRng>, I64 n) -> (Cap<PublicRng>, Bytes)` | `CRYPTO` | Preserve | v0.7 |
+
+Notes:
+- `S` is a nominal stream family (`Stdout`, `Stderr`, `Stdin`, later files and sockets), granted by `HostEnv`. Short writes are legal.
+- `stream_read` returns EOF as `ok` with empty `data`.
+- **Dropped:** `exit` *(G)*; `args_get`-as-capability: arguments are immutable, so they arrive as an **entry `Bytes` value** *(G, Ge)*. Framing for vectors (args, `fs_list`, DNS answers) is length-prefixed `Bytes`, **defined by the contract**; "encoded blob" is not a framing.
+- `sleep_ms` is on the monotonic cap; wall-clock sleep is a footgun *(G)*.
+- `trace_emit` attaches `(subgraph_hash, region, node_id)` from `CrashProvenance`/LLVM provenance to every record at no extra cost *(Ge)*.
+- `random_bytes` is **non-secret** randomness only (request IDs, jitter, UUIDv4), and takes a cap distinct from the one `keygen` takes, so key entropy can never be read out *(Ge)*. `entropy_fill` into a buffer is removed because it would put secret bytes in a copyable value *(G)*. Non-crypto randomness otherwise is a white-box PRNG seeded with explicit `Bytes`.
+- `env_get`: optional and read-only, v-later, only if a real need appears. It is the classic ambient leak.
+
+### Amendments to shipped contracts *(G, Ge)*
+
+| Contract | Problem | Amendment |
+| :--- | :--- | :--- |
+| `kv_get` | returns `0` for "missing" and for "stored 0" | new `kv_lookup: (Cap<Kv>, Str) -> (Cap<Kv>, Bool hit, I64 val)` |
+| `secret_get` | returns a copyable `Str`, the opposite of the key-handle model | keep as a **temporary config read**; key material must never follow this shape |
+| `secret_eq` *(Ge, new)* | | `(Cap<Secret>, Bytes name, Bytes provided) -> (Cap<Secret>, Bool) ! SECRET`. Compare inside `HostEnv` (constant-time) so a token never enters a graph value |
+| `http_respond` | | stays a response port `(Cap<Http>, I64 status, Str body)`; **not** a client. No client stack until `net_*` exists |
+
+**Don't mutate shipped contracts in place.** `kv_get` programs are baked into the Lambda LLM benchmark corpus, and changing the signature would invalidate those baselines (and their hashes). Add `kv_lookup` beside it, deprecate `kv_get`, and migrate benchmarks deliberately. This is the first user of versioned contract IDs (§9).
+
+### Tier 1: files, network, processes (v0.6, needs sum types)
+
+| Contract | Signature | Effects | Law |
+| :--- | :--- | :--- | :--- |
+| `fs_open` | `(Cap<FsRoot>, Bytes path, I64 flags) -> (Cap<FsRoot>, Sum<Cap<File>, Err>)` | `FS` | MintDerived |
+| `fs_subdir` | `(Cap<FsRoot>, Bytes path) -> (Cap<FsRoot>, Sum<Cap<FsRoot>, Err>)` | `FS` | MintDerived |
+| `fs_stat` / `fs_list` / `fs_remove` / `fs_rename` / `fs_mkdir` | rooted; results are triples (copy values) | `FS` | Preserve |
+| `fs_sync` | `(Cap<File>) -> (Cap<File>, Bool, I64)` | `FS` | Preserve |
+| `net_resolve` | `(Cap<Dns>, Bytes name) -> (Cap<Dns>, Bool, Bytes addrs, I64)` | `NET` | Preserve |
+| `net_connect` | `(Cap<Net>, Bytes host, I64 port) -> (Cap<Net>, Sum<Cap<Conn>, Err>)` | `NET` | MintDerived |
+| `net_listen` / `net_accept` | listener is a derived cap | `NET` | MintDerived |
+| `net_restrict` | `(Cap<Net>, Policy) -> (Cap<Net>, Sum<Cap<NetScoped>, Err>)` | `NET` | MintDerived |
+| `udp_send` / `udp_recv` | datagram variants | `NET` | Preserve |
+
+**Containment is part of the contract** *(G, Ge)*. A path on `Cap<FsRoot>` that uses `..`, is absolute, or reaches a symlink that leaves the root is an **error result**, never silently clamped; otherwise the root cap is documentary. Linux: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`; other OSes need canonical containment. Lexical `..` filtering alone is not enough: it races and loses to symlinks.
+
+**Removed:** `tls_wrap` (see §5, sealed library). **Later:** `proc_spawn` (its argument vector needs the length-prefix rule or a real array type); keep it behind its own cap.
+
+### Tier 3: embedded / ESP32 (v0.7)
+
+Each peripheral is a **nominal, host-minted** cap, one per pin or channel actually granted *(G)*. Not `Named(String)` (an open string in the type is the hole v0.1 closed on purpose), and not an `I64` index on a shared bank (a runtime index lets two nodes own pin 5).
+
+| Contract | Signature | Law |
+| :--- | :--- | :--- |
+| `gpio_set` / `gpio_get` | `(Cap<Pin>, Bool) -> (Cap<Pin>)` / `... -> (Cap<Pin>, Bool)` | Preserve |
+| `adc_read`, `pwm_set` | per channel cap | Preserve |
+| `i2c_xfer` / `spi_xfer` / `uart_*` | `(Cap<Bus>, Bytes) -> (Cap<Bus>, Bool, Bytes, I64)` | Preserve |
+| `timer_wait` | monotonic, hardware-backed | Preserve |
+| `nvs_get` / `nvs_set` | `Cap<Nvs>`, triples | Preserve |
+| `ota_apply` | `(Cap<Ota>, Bytes subgraph) -> (Cap<Ota>, Bool, I64)`; verifies BLAKE3 + effect mask against policy, then hot-swaps | Preserve |
+| `wifi_*`, `ble_*` | yields `Cap<Net>` | MintDerived (needs sums) |
+| `watchdog_feed`, `deep_sleep`, `reset` | | Preserve |
+
+**BIRC wire impact** *(Ge)*: `Type::Cap(ResourceId)` is a single `u8` today (`0..=4` used). When indexed hardware caps arrive, widen to `(family: u8, instance: u16)`, a fixed 3 bytes, keeping ESP32 payloads sub-kilobyte. Version the BIRC format when this lands.
+
+---
+
+## 4. Pure Services: Not Bedrock
+
+Hashing, text, parsing and search are **ordinary `Call`s**. What was "Tier 2 native-fast bedrock" in rev 1 is now a **hash-pinned fast-path table**, not a contract list.
+
+- **Identity is the reference graph's `SubgraphHash`** *(G)*. BLAKE3, CRC32C, UTF-8 handling, base64, JSON, regex are white-box graphs built from the §2 primops. There is no second signature next to them to collide.
+- **A native fast path is the host substituting by exact hash** *(Ge)*. Any single-node edit to the reference changes the hash, misses the table, and falls back to executing the new graph. The graph *is* the specification.
+- **CI keeps fast paths honest** *(Ge)*: the existing differential harness (`RVSDG interp == BIRC VM == LLVM ELF`) can fuzz each native fast path against its reference graph. Note this is differential testing, not proof, and every entry in the table is still trusted code. The table is part of the TCB, so keep it short and justified by benchmarks.
+- **Specifics:** `utf8_validate` *is* `str_from_bytes`. Unicode tables (case-fold, NFC) are const blobs, not authority, and can wait. **Compression decoders** are the exception worth sealing, on CVE grounds, but they still get test vectors pinned to a reference graph and are not primops. Regex stays linear-time only (RE2 semantics); backtracking engines are a DoS class.
+
+---
+
+## 5. Sealed Cryptography (v0.7)
+
+Tied to the manifesto's FIPS/CBOM section. Sealed contracts carry `CRYPTO` and `OPAQUE_BOUNDARY` (no inlining, no LLVM rewriting, constant-time preserved). **No reference-graph substitution.** Identity is a versioned name + test-vector hash + CMVP certificate id where one exists (§9).
+
+| Group | Algorithms (FIPS-leaning set) |
+| :--- | :--- |
+| **Hash** | SHA-256, SHA-384/512, SHA3-256/512, SHAKE (compliance contexts; BLAKE3 stays a white-box `Call`) |
+| **MAC / KDF** | HMAC-SHA2, KMAC, HKDF, PBKDF2, Argon2id |
+| **AEAD** | AES-256-GCM, ChaCha20-Poly1305 |
+| **Signatures** | Ed25519, ECDSA P-256, **ML-DSA (FIPS 204)**, SLH-DSA (FIPS 205) |
+| **KEM / key agreement** | **ML-KEM (FIPS 203)**, X25519, ECDH P-256 (hybrid X25519+ML-KEM for TLS) |
+
+Design points, all agreed *(G, Ge)*:
+
+- **Keys are linear opaque handles that stay in the host.** `keygen: (Cap<KeyRng>) -> (Cap<KeyRng>, Sum<Cap<Key<alg>>, Err>)` (MintDerived), `sign: (Cap<Key<alg>>, Bytes) -> (Cap<Key<alg>>, Bytes)` (Preserve), `key_destroy` (Destroy, zeroizes). Key material never exists as graph `Bytes`. Export/import is separately gated (`key_export` needs `Cap<KeyExport>`). Because keys are minted at runtime, `Key<alg>` is **family-typed** (algorithm in the type, instance a runtime handle). That differs from granted caps like pins, which are nominal per instance; the type system needs both.
+- **Constant-time comparison lives inside the sealed contract.** A standalone `ct_eq -> Bool` is removed: branching on its result in a `Gamma` reintroduces a control-flow side channel. Tag comparison belongs inside `*_verify`, `aead_open` and `secret_eq`. Public equality is `bytes_eq`.
+- **Nonces are not caller-supplied.** AES-GCM takes a linear `Cap<NonceCounter>` (or the host generates the nonce). A caller-supplied nonce makes repeated-nonce failure an ordinary program.
+- **Randomness is split by cap:** `Cap<KeyRng>` is consumed only by key generation; `Cap<PublicRng>` backs `random_bytes` (§3). Secrets cannot leak out of key generation.
+- **TLS is a sealed library**, not a bedrock contract *(unanimous)*: a subgraph over `Cap<Stream>`/`Cap<Conn>` plus the crypto contracts above. Its error path must either return or deterministically close the underlying stream cap (never drop it). Not before v0.7.
+
+---
+
+## 6. Concurrency and Accelerators (later)
+
+- **Async I/O:** blocking calls are fine through v0.7. Later: `submit` -> linear `Cap<Pending<T>>` -> `await`. `Pending` is a **derived cap** (`MintDerived`), so v0.6's mint rule must not assume every cap is an entry argument *(G)*. "Forgot to await" becomes a commit-time error.
+- **Tasks/channels:** RVSDG already exposes data parallelism; explicit `spawn` is only for effectful concurrency, with `Send`-style rules (caps move, copies copy). **Atomics:** avoid; channels first.
+- **GPU/SIMD/audio/graphics:** sealed library subgraphs with their own caps, not bedrock.
+
+---
+
+## 7. The libc Graveyard
+
+| Habit | Replacement |
+| :--- | :--- |
+| `puts` / `printf` / `sprintf` | Format in graph (pure) -> `stream_write`. Formatting is not an effect. |
+| `strlen` / `memcpy` / `memset` | **Primops**: `bytes_len`, `bytes_slice`, `bytes_concat`; threading `buf_set` once `Buf` exists. If these shipped as bedrock contracts this table would just be renamed libc *(G)*. |
+| `strcmp` / `strcpy` | `StrEq`/`bytes_eq` primops, `bytes_concat` |
+| `malloc` / `free` / `realloc` | Not exposed. Values are values; `Buf` (later) is the only mutable memory. |
+| `qsort` / `bsearch` / `atoi` / `strtol` | White-box `Call`s (parsers return triples, unlike `atoi`) |
+| `errno` / `perror` | Triples now; `Sum` later |
+| `getenv` / `setenv` | Entry values; optional read-only `Cap<Env>`; mutation is out |
+| `fopen` / `FILE*` | `fs_open` + `Cap<File>` |
+| `signal` / `setjmp` / `longjmp` | Not supported; non-local exits are what `Gamma`/`Sum` are for |
+| `time` / `rand` / `srand` | `Cap<Clock>` / `Cap<Mono>` / `Cap<PublicRng>`; no hidden state. `rand()` never. |
+| `system` / `fork` / `exec` | Gone. `proc_spawn` behind its own cap if truly needed. |
+| `exit` | Root `I64` result; the host exits |
+
+---
+
+## 8. Decisions
+
+Resolved in review round 1 *(G, Ge, Claude)*:
+
+| # | Question | Decision |
+| :-: | :--- | :--- |
+| 1 | Contract identity | **Two identities.** Pure service = reference graph's `Call` hash. Sealed service = versioned name + test-vector hash + CMVP id. The type-and-effect hash only detects signature drift. |
+| 2 | Effect bits | **One bit per resource family.** Existing `KV SECRET CLOCK HTTP`; add `FS`, `NET`, `HW`, `CRYPTO`. `IO` becomes the stream family's bit. **No `NONDET`**: CSE already skips `BedrockCall`, and `cloud audit --deny clock,net,crypto` gives replay certification. |
+| 3 | Borrowed caps | **No**, not in core IR. Thread caps; fix ergonomics in the projection. |
+| 4 | Results | Triples for copy results now; sum types before any `MintDerived`/`Destroy`. |
+| 5 | TLS | Sealed library over `Cap<Stream>` + crypto contracts. |
+| 6 | TCB size | Primops + host contracts only; anything that can be a `Call` stays out. |
+| 7 | Attenuation | **Fork** (return the parent and a `Sum<child, Err>`). |
+| 8 | Shipped-contract changes | Add new versioned contracts; don't mutate (`kv_lookup` beside `kv_get`). |
+
+**Still open (needs design before v0.6):**
+
+1. **Sum types.** *(Ge)* proposes generalizing `Gamma` to `Match` over tagged variants (`Bool` becomes `Tag(2)`) with per-variant payload bindings. Needs: hash and canonicalization rules for variants, how linearity composes across arms (each arm must account for the same caps, now with differing payload caps), and how the surface `if`/auto-capture sugar extends to `match`. This is the gate for all minting and destroying.
+2. **`Key<alg>` / `Pending<T>` typing.** Derived caps are family-typed with a runtime handle; confirm the checker and BIRC encoding can express a parameterized `Cap` type without making `ResourceId` an open string.
+3. **Versioned contract IDs.** `src/hash.rs` hashes `BedrockId` as a single `u8` ordinal *(Ge)*. Move to canonical IDs (`binaric.kv.lookup/1`) before the catalog grows, so enum ordering never becomes identity. Until then, append-only.
+4. **`bytes_slice` cost model.** Value semantics permit views, but the LLVM and BIRC backends must agree on lifetime. Decide whether `Bytes` is refcounted or arena-allocated before v0.5 ships.
+
+---
+
+## 9. Roadmap *(rebased on shipped v0.4; agreed by G and Ge)*
+
+| Release | Scope |
+| :--- | :--- |
+| **Shipped v0.1-v0.4** | `stdout_write`, `kv_get`/`kv_put`, `secret_get`, `clock_now_ms`, `http_respond`; `Not/And/Or`; auto-capturing `if`; `@name`/`@prev` store calls; BIRC VM; LLVM 18 ELF; `binaric cloud` CBOM audit + HTTP runner |
+| **v0.5: Byte Foundation** | `Bytes`, the 8 byte/str primops + hex literal, 6 bit/shift primops, multi-output `PrimOp` + CSE port rewriting, `kv_lookup`, `secret_eq`, `Cap<Mono>` + `mono_now_ns` + `sleep_ms`, cap-preserving `stream_read`/`stream_write` triples |
+| **v0.6: Sums, Minting, Reference Graphs** | Tagged `Gamma`/`Match` sum types, `MintDerived`/`Destroy` laws, `stream_close`, rooted `fs_*`, `net_*`, BLAKE3 reference graph + hash-pinned fast-path table, versioned contract IDs, `trace_emit` wired to `CrashProvenance` |
+| **v0.7: Sealed and Embedded** | Sealed crypto, `Cap<Key<_>>`, `Cap<NonceCounter>`, `Cap<PublicRng>`/`KeyRng`, `random_bytes`, TLS sealed library, ESP32 nominal peripheral caps + `ota_apply`, BIRC `(family, instance)` cap encoding |
+| **later** | `Buf`, async/`Pending`, tasks/channels, `proc_spawn`, `env_get`, GPU/audio |
+
+**The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
+
+The v0.5 set is enough for a useful CLI/Lambda tool (read input, parse and transform bytes, compare a secret safely, log), and it exercises multi-output primops, the new cap-preserving triples and the versioned-contract mechanism before any minting machinery lands.

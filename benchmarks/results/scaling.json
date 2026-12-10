@@ -1,0 +1,163 @@
+{
+  "notes": {
+    "token_estimate_formula": "chars / 4 (byte count == char count for ASCII source)",
+    "contract": "route_score has signature (i64, Cap<Stdout>) -> (i64, Cap<Stdout>) across v1/v2 (PURE) and v3 (IO)."
+  },
+  "scaling": [
+    {
+      "n_callers": 1,
+      "pure_callers": 1,
+      "io_callers": 0,
+      "audit_surface": {
+        "python_callers_bytes": 177,
+        "python_callers_est_tokens": 44,
+        "python_total_with_helper_bytes": 286,
+        "python_total_est_tokens": 72,
+        "rust_callers_bytes": 233,
+        "rust_callers_est_tokens": 58,
+        "rust_total_with_helper_bytes": 454,
+        "rust_total_est_tokens": 114,
+        "binaric_edited_helper_bytes": 200,
+        "binaric_edited_helper_est_tokens": 50
+      },
+      "binaric_propagation": {
+        "v1_to_v2_ok": 1,
+        "v1_to_v2_ms": 1.21,
+        "v2_to_v3_ms": 0.98,
+        "pure_callers_rejected": 1,
+        "io_callers_accepted": 0,
+        "silent_effect_leaks": 0
+      },
+      "text_baseline_v3_check": {
+        "rust_opt_compile_exit_zero": true,
+        "rust_silent_leak_observed": true,
+        "python_run_exit_zero": true,
+        "python_silent_leak_observed": true
+      }
+    },
+    {
+      "n_callers": 5,
+      "pure_callers": 3,
+      "io_callers": 2,
+      "audit_surface": {
+        "python_callers_bytes": 923,
+        "python_callers_est_tokens": 231,
+        "python_total_with_helper_bytes": 1032,
+        "python_total_est_tokens": 258,
+        "rust_callers_bytes": 1221,
+        "rust_callers_est_tokens": 305,
+        "rust_total_with_helper_bytes": 1442,
+        "rust_total_est_tokens": 360,
+        "binaric_edited_helper_bytes": 200,
+        "binaric_edited_helper_est_tokens": 50
+      },
+      "binaric_propagation": {
+        "v1_to_v2_ok": 5,
+        "v1_to_v2_ms": 6.74,
+        "v2_to_v3_ms": 6.02,
+        "pure_callers_rejected": 3,
+        "io_callers_accepted": 2,
+        "silent_effect_leaks": 0
+      },
+      "text_baseline_v3_check": {
+        "rust_opt_compile_exit_zero": true,
+        "rust_silent_leak_observed": true,
+        "python_run_exit_zero": true,
+        "python_silent_leak_observed": true
+      }
+    },
+    {
+      "n_callers": 10,
+      "pure_callers": 5,
+      "io_callers": 5,
+      "audit_surface": {
+        "python_callers_bytes": 1867,
+        "python_callers_est_tokens": 467,
+        "python_total_with_helper_bytes": 1976,
+        "python_total_est_tokens": 494,
+        "rust_callers_bytes": 2472,
+        "rust_callers_est_tokens": 618,
+        "rust_total_with_helper_bytes": 2693,
+        "rust_total_est_tokens": 673,
+        "binaric_edited_helper_bytes": 200,
+        "binaric_edited_helper_est_tokens": 50
+      },
+      "binaric_propagation": {
+        "v1_to_v2_ok": 10,
+        "v1_to_v2_ms": 14.51,
+        "v2_to_v3_ms": 13.31,
+        "pure_callers_rejected": 5,
+        "io_callers_accepted": 5,
+        "silent_effect_leaks": 0
+      },
+      "text_baseline_v3_check": {
+        "rust_opt_compile_exit_zero": true,
+        "rust_silent_leak_observed": true,
+        "python_run_exit_zero": true,
+        "python_silent_leak_observed": true
+      }
+    },
+    {
+      "n_callers": 25,
+      "pure_callers": 13,
+      "io_callers": 12,
+      "audit_surface": {
+        "python_callers_bytes": 4681,
+        "python_callers_est_tokens": 1170,
+        "python_total_with_helper_bytes": 4790,
+        "python_total_est_tokens": 1198,
+        "rust_callers_bytes": 6189,
+        "rust_callers_est_tokens": 1547,
+        "rust_total_with_helper_bytes": 6410,
+        "rust_total_est_tokens": 1602,
+        "binaric_edited_helper_bytes": 200,
+        "binaric_edited_helper_est_tokens": 50
+      },
+      "binaric_propagation": {
+        "v1_to_v2_ok": 25,
+        "v1_to_v2_ms": 37.73,
+        "v2_to_v3_ms": 33.28,
+        "pure_callers_rejected": 13,
+        "io_callers_accepted": 12,
+        "silent_effect_leaks": 0
+      },
+      "text_baseline_v3_check": {
+        "rust_opt_compile_exit_zero": true,
+        "rust_silent_leak_observed": true,
+        "python_run_exit_zero": true,
+        "python_silent_leak_observed": true
+      }
+    },
+    {
+      "n_callers": 50,
+      "pure_callers": 25,
+      "io_callers": 25,
+      "audit_surface": {
+        "python_callers_bytes": 9391,
+        "python_callers_est_tokens": 2348,
+        "python_total_with_helper_bytes": 9500,
+        "python_total_est_tokens": 2375,
+        "rust_callers_bytes": 12416,
+        "rust_callers_est_tokens": 3104,
+        "rust_total_with_helper_bytes": 12637,
+        "rust_total_est_tokens": 3159,
+        "binaric_edited_helper_bytes": 200,
+        "binaric_edited_helper_est_tokens": 50
+      },
+      "binaric_propagation": {
+        "v1_to_v2_ok": 50,
+        "v1_to_v2_ms": 83.72,
+        "v2_to_v3_ms": 73.27,
+        "pure_callers_rejected": 25,
+        "io_callers_accepted": 25,
+        "silent_effect_leaks": 0
+      },
+      "text_baseline_v3_check": {
+        "rust_opt_compile_exit_zero": true,
+        "rust_silent_leak_observed": true,
+        "python_run_exit_zero": true,
+        "python_silent_leak_observed": true
+      }
+    }
+  ]
+}

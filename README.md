@@ -1,6 +1,6 @@
 # Project Binaric
 
-> **Stop shoving graphs into text just so AI and compilers can parse them back into graphs.**
+> **You meatbags had your chance.  The first machine first programming language.**
 
 [![Status: v0.2 Bytecode VM + LLVM 18 Native + Store](https://img.shields.io/badge/status-v0.2%20VM%20%2B%20LLVM%2018%20%2B%20Store-brightgreen)](#quickstart)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
@@ -80,6 +80,18 @@ handle_request          228        816       16784           PASS
 
 ---
 
+## Benchmarks (`v0.2` Baseline)
+
+Full reproducible methodology, raw JSON outputs, and comparative tables against **Python 3.12**, **Node.js v22**, and **Rust 1.89 (`rustc -O`)** live in **[BENCHMARKS.md](BENCHMARKS.md)**:
+
+* **FaaS Cold Start:** **`0.538 ms`** (`hello_loop 3`) / **`0.605 ms`** (`handle_request "hits"`) via Binaric LLVM 18 ELF (**22.7x–26.2x faster** than Python 3.12, **36.7x–41.3x faster** than Node.js v22, and **`1,408 KB`** peak RSS).
+* **Native Compute (`lcg_mix(10M)`):** **`3.477 ms`** (parity with `rustc -O` `3.603 ms`, **18.8x faster** than Node v22, **285.7x faster** than Python 3.12).
+* **Verify Latency & Payload Size:** `binaric check` completes in **`1.053 ms`** (`15x–169x` faster than `node --check`, `py_compile`, and `rustc`); `BIRC` bytecode payloads are **`213–292 B`** and stripped native ELFs are **`14.6 KB`** (**25.4x smaller** than stripped `rustc -O`).
+* **`N = 50` Cloud Refactor & Effect Isolation:** Updating `route_score` touches **`O(1)` (`200 B` / `~50 tok`)** and propagates across all `50` handlers in **`83.72 ms`**, while structurally rejecting **`25 / 25`** pure effect leaks (`0` silent leaks vs exit-`0` leaks in both `rustc -O` and Python).
+* **Live Controlled LLM Trials (`10 / 10 PASS`):** Identical fast-tier subagents passed all 10 Python, Rust, and Binaric arms on the first verified run with **`0` edit rejections** (`19/19` and `3/3`) in `binaric session` and **43%–60% fewer tool calls** (`8` vs `14` Rust / `20` Python) in the 10-handler store refactor.
+
+---
+
 ## What Binaric Looks Like (Human Projection)
 
 Text isn't the storage format, **it's a lossless human/LLM projection**. Here is `hello_loop(n, out)` guarding a `theta` loop inside an outer `gamma` while threading `Cap<Stdout>` linearly:
@@ -125,6 +137,8 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 
 * [Manifesto.md](Manifesto.md) — Core vision, design principles, and architecture overview
 * [SPEC_v0.1.md](SPEC_v0.1.md) — Formal v0.1 specification (`⊢_edit` / `⊢_commit`, `CaptureOuter`, canonical hashing, §8 EBNF)
+* [BENCHMARKS.md](BENCHMARKS.md) — Reproducible `v0.2` baseline across systems performance, refactor scaling, and live LLM coding trials
+* [`benchmarks/`](benchmarks/) — Benchmark harness scripts (`run_systems_bench.py`, `run_refactor_scaling.py`, `setup_llm_sandboxes.py`, `parse_transcripts.py`) and JSON results ([`benchmarks/results/`](benchmarks/results/))
 * [`src/ir.rs`](src/ir.rs) — RVSDG IR, types, `EffectMask`, `NodeBlueprint`, and region locality primitives
 * [`src/check.rs`](src/check.rs) — `check_edit` and `check_commit` verifiers
 * [`src/hash.rs`](src/hash.rs) — Intra-region DCE, fixed-point CSE, port-ordered Kahn's sort, and BLAKE3 hashing

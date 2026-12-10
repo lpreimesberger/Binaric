@@ -54,6 +54,9 @@ pub enum ResourceId {
     Secret,
     Clock,
     Http,
+    Mono,
+    Stdin,
+    Stderr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -62,6 +65,7 @@ pub enum Type {
     Bool,
     Str,
     Cap(ResourceId),
+    Bytes,
 }
 
 impl Type {
@@ -103,6 +107,7 @@ pub enum Lit {
     I64(i64),
     Bool(bool),
     Str(String),
+    Bytes(Vec<u8>),
 }
 
 impl Lit {
@@ -111,6 +116,7 @@ impl Lit {
             Lit::I64(_) => Type::I64,
             Lit::Bool(_) => Type::Bool,
             Lit::Str(_) => Type::Str,
+            Lit::Bytes(_) => Type::Bytes,
         }
     }
 }
@@ -129,28 +135,73 @@ pub enum PrimOp {
     Not,
     And,
     Or,
+    BytesLen,
+    BytesEq,
+    BytesConcat,
+    BytesAt,
+    BytesSlice,
+    BytesOfU8,
+    StrAsBytes,
+    StrFromBytes,
+    BitOr,
+    BitXor,
+    BitNot,
+    Shl,
+    ShrU,
+    ShrS,
 }
 
 impl PrimOp {
     pub fn input_types(&self) -> &'static [Type] {
         match self {
-            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd | PrimOp::Eq | PrimOp::Lt => {
-                &[Type::I64, Type::I64]
-            }
+            PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::BitAnd
+            | PrimOp::Eq
+            | PrimOp::Lt
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::Shl
+            | PrimOp::ShrU
+            | PrimOp::ShrS => &[Type::I64, Type::I64],
             PrimOp::StrEq | PrimOp::StrConcat => &[Type::Str, Type::Str],
-            PrimOp::I64ToStr => &[Type::I64],
+            PrimOp::I64ToStr | PrimOp::BytesOfU8 | PrimOp::BitNot => &[Type::I64],
             PrimOp::Not => &[Type::Bool],
             PrimOp::And | PrimOp::Or => &[Type::Bool, Type::Bool],
+            PrimOp::BytesLen | PrimOp::StrFromBytes => &[Type::Bytes],
+            PrimOp::BytesEq | PrimOp::BytesConcat => &[Type::Bytes, Type::Bytes],
+            PrimOp::BytesAt => &[Type::Bytes, Type::I64],
+            PrimOp::BytesSlice => &[Type::Bytes, Type::I64, Type::I64],
+            PrimOp::StrAsBytes => &[Type::Str],
         }
     }
 
-    pub fn output_type(&self) -> Type {
+    pub fn output_types(&self) -> &'static [Type] {
         match self {
-            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd => Type::I64,
-            PrimOp::Eq | PrimOp::Lt | PrimOp::StrEq | PrimOp::Not | PrimOp::And | PrimOp::Or => {
-                Type::Bool
-            }
-            PrimOp::StrConcat | PrimOp::I64ToStr => Type::Str,
+            PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::BitAnd
+            | PrimOp::BytesLen
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::Shl
+            | PrimOp::ShrU
+            | PrimOp::ShrS => &[Type::I64],
+            PrimOp::Eq
+            | PrimOp::Lt
+            | PrimOp::StrEq
+            | PrimOp::Not
+            | PrimOp::And
+            | PrimOp::Or
+            | PrimOp::BytesEq => &[Type::Bool],
+            PrimOp::StrConcat | PrimOp::I64ToStr => &[Type::Str],
+            PrimOp::BytesConcat | PrimOp::BytesOfU8 | PrimOp::StrAsBytes => &[Type::Bytes],
+            PrimOp::BytesAt => &[Type::Bool, Type::I64],
+            PrimOp::BytesSlice => &[Type::Bool, Type::Bytes],
+            PrimOp::StrFromBytes => &[Type::Bool, Type::Str],
         }
     }
 
@@ -167,17 +218,32 @@ pub enum BedrockId {
     SecretGet,
     ClockNowMs,
     HttpRespond,
+    KvLookup,
+    SecretEq,
+    MonoNowNs,
+    SleepMs,
+    StreamWrite,
+    StderrWrite,
+    StreamRead,
 }
 
 impl BedrockId {
     pub fn input_types(&self) -> Vec<Type> {
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout), Type::Str],
-            BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::Str],
+            BedrockId::KvGet | BedrockId::KvLookup => vec![Type::Cap(ResourceId::Kv), Type::Str],
             BedrockId::KvPut => vec![Type::Cap(ResourceId::Kv), Type::Str, Type::I64],
             BedrockId::SecretGet => vec![Type::Cap(ResourceId::Secret), Type::Str],
+            BedrockId::SecretEq => {
+                vec![Type::Cap(ResourceId::Secret), Type::Bytes, Type::Bytes]
+            }
             BedrockId::ClockNowMs => vec![Type::Cap(ResourceId::Clock)],
             BedrockId::HttpRespond => vec![Type::Cap(ResourceId::Http), Type::I64, Type::Str],
+            BedrockId::MonoNowNs => vec![Type::Cap(ResourceId::Mono)],
+            BedrockId::SleepMs => vec![Type::Cap(ResourceId::Mono), Type::I64],
+            BedrockId::StreamWrite => vec![Type::Cap(ResourceId::Stdout), Type::Bytes],
+            BedrockId::StderrWrite => vec![Type::Cap(ResourceId::Stderr), Type::Bytes],
+            BedrockId::StreamRead => vec![Type::Cap(ResourceId::Stdin), Type::I64],
         }
     }
 
@@ -185,19 +251,31 @@ impl BedrockId {
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout)],
             BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::I64],
+            BedrockId::KvLookup => vec![Type::Cap(ResourceId::Kv), Type::Bool, Type::I64],
             BedrockId::KvPut => vec![Type::Cap(ResourceId::Kv)],
             BedrockId::SecretGet => vec![Type::Cap(ResourceId::Secret), Type::Str],
+            BedrockId::SecretEq => vec![Type::Cap(ResourceId::Secret), Type::Bool],
             BedrockId::ClockNowMs => vec![Type::Cap(ResourceId::Clock), Type::I64],
             BedrockId::HttpRespond => vec![Type::Cap(ResourceId::Http)],
+            BedrockId::MonoNowNs => vec![Type::Cap(ResourceId::Mono), Type::I64],
+            BedrockId::SleepMs => vec![Type::Cap(ResourceId::Mono)],
+            BedrockId::StreamWrite => vec![Type::Cap(ResourceId::Stdout), Type::Bool, Type::I64],
+            BedrockId::StderrWrite => vec![Type::Cap(ResourceId::Stderr), Type::Bool, Type::I64],
+            BedrockId::StreamRead => {
+                vec![Type::Cap(ResourceId::Stdin), Type::Bool, Type::Bytes, Type::I64]
+            }
         }
     }
 
     pub fn effect(&self) -> EffectMask {
         match self {
-            BedrockId::StdoutWrite => EffectMask::IO,
-            BedrockId::KvGet | BedrockId::KvPut => EffectMask::KV,
-            BedrockId::SecretGet => EffectMask::SECRET,
-            BedrockId::ClockNowMs => EffectMask::CLOCK,
+            BedrockId::StdoutWrite
+            | BedrockId::StreamWrite
+            | BedrockId::StderrWrite
+            | BedrockId::StreamRead => EffectMask::IO,
+            BedrockId::KvGet | BedrockId::KvPut | BedrockId::KvLookup => EffectMask::KV,
+            BedrockId::SecretGet | BedrockId::SecretEq => EffectMask::SECRET,
+            BedrockId::ClockNowMs | BedrockId::MonoNowNs | BedrockId::SleepMs => EffectMask::CLOCK,
             BedrockId::HttpRespond => EffectMask::HTTP,
         }
     }
@@ -288,7 +366,7 @@ impl NodeBlueprint {
     pub fn output_types(&self) -> Vec<Type> {
         match self {
             NodeBlueprint::Const(lit) => vec![lit.ty()],
-            NodeBlueprint::PrimOp(op) => vec![op.output_type()],
+            NodeBlueprint::PrimOp(op) => op.output_types().to_vec(),
             NodeBlueprint::BedrockCall(id) => id.output_types(),
             NodeBlueprint::Call { result_types, .. } => result_types.clone(),
             NodeBlueprint::Gamma { output_types, .. } => output_types.clone(),
@@ -334,7 +412,7 @@ impl Node {
     pub fn output_types(&self) -> Vec<Type> {
         match &self.kind {
             NodeKind::Const(lit) => vec![lit.ty()],
-            NodeKind::PrimOp(op) => vec![op.output_type()],
+            NodeKind::PrimOp(op) => op.output_types().to_vec(),
             NodeKind::BedrockCall(id) => id.output_types(),
             NodeKind::Call { result_types, .. } => result_types.clone(),
             NodeKind::Gamma { output_types, .. } => output_types.clone(),

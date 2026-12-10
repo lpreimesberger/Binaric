@@ -44,6 +44,15 @@ fn render_results(stdout: &[String], results: &[HostResult]) -> String {
             HostResult::I64(v) => lines.push(v.to_string()),
             HostResult::Bool(b) => lines.push(b.to_string()),
             HostResult::Str(s) => lines.push(s.clone()),
+            HostResult::Bytes(b) => {
+                use std::fmt::Write as _;
+                let mut hex = String::from("#x\"");
+                for &byte in b {
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                hex.push('"');
+                lines.push(hex);
+            }
             HostResult::Cap(_) => {}
         }
     }

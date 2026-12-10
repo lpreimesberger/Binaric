@@ -52,6 +52,16 @@ pub enum Instr {
     ClockNowMs { cap_dst: u16, ts_dst: u16, cap_src: u16 },
     HttpRespond { cap_dst: u16, cap_src: u16, status: u16, body: u16 },
     Not { dst: u16, src: u16 },
+    ConstBytes { dst: u16, bytes_idx: u16 },
+    PrimUnary { op: PrimOp, dst: u16, src: u16 },
+    PrimMulti { op: PrimOp, args: Vec<u16>, dsts: Vec<u16> },
+    KvLookup { cap_dst: u16, hit_dst: u16, val_dst: u16, cap_src: u16, key: u16 },
+    SecretEq { cap_dst: u16, eq_dst: u16, cap_src: u16, name: u16, provided: u16 },
+    MonoNowNs { cap_dst: u16, ns_dst: u16, cap_src: u16 },
+    SleepMs { cap_dst: u16, cap_src: u16, ms: u16 },
+    StreamWrite { cap_dst: u16, ok_dst: u16, n_dst: u16, cap_src: u16, data: u16 },
+    StderrWrite { cap_dst: u16, ok_dst: u16, n_dst: u16, cap_src: u16, data: u16 },
+    StreamRead { cap_dst: u16, ok_dst: u16, data_dst: u16, err_dst: u16, cap_src: u16, max_len: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +72,8 @@ pub struct BytecodeImage {
     pub result_types: Vec<Type>,
     pub num_regs: u16,
     pub const_strs: Vec<String>,
+    #[serde(default)]
+    pub const_bytes: Vec<Vec<u8>>,
     pub call_targets: Vec<CallSiteMeta>,
     pub code: Vec<Instr>,
     pub source_map: Vec<SourceMapEntry>,
@@ -100,6 +112,8 @@ struct Compiler<'a> {
     next_reg: u16,
     const_strs: Vec<String>,
     str_intern: HashMap<String, u16>,
+    const_bytes: Vec<Vec<u8>>,
+    bytes_intern: HashMap<Vec<u8>, u16>,
     call_targets: Vec<CallSiteMeta>,
     code: Vec<Instr>,
     source_map: Vec<SourceMapEntry>,
@@ -114,6 +128,8 @@ impl<'a> Compiler<'a> {
             next_reg: 0,
             const_strs: Vec::new(),
             str_intern: HashMap::new(),
+            const_bytes: Vec::new(),
+            bytes_intern: HashMap::new(),
             call_targets: Vec::new(),
             code: Vec::new(),
             source_map: Vec::new(),
@@ -142,6 +158,18 @@ impl<'a> Compiler<'a> {
             .expect("const string pool exceeded u16::MAX");
         self.const_strs.push(s.to_owned());
         self.str_intern.insert(s.to_owned(), idx);
+        idx
+    }
+
+    fn intern_bytes(&mut self, b: &[u8]) -> u16 {
+        if let Some(&idx) = self.bytes_intern.get(b) {
+            return idx;
+        }
+        let idx = u16::try_from(self.const_bytes.len())
+            .expect("const bytes pool exceeded u16::MAX");
+        let owned = b.to_vec();
+        self.const_bytes.push(owned.clone());
+        self.bytes_intern.insert(owned, idx);
         idx
     }
 
@@ -256,13 +284,17 @@ impl<'a> Compiler<'a> {
                         let str_idx = self.intern_str(s);
                         Instr::ConstStr { dst, str_idx }
                     }
+                    Lit::Bytes(b) => {
+                        let bytes_idx = self.intern_bytes(b);
+                        Instr::ConstBytes { dst, bytes_idx }
+                    }
                 };
                 self.emit(instr, region_id, Some(nid));
                 self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
             }
             NodeKind::PrimOp(op) => {
-                let dst = self.alloc_reg();
                 if *op == PrimOp::I64ToStr {
+                    let dst = self.alloc_reg();
                     self.emit(
                         Instr::I64ToStr {
                             dst,
@@ -271,7 +303,9 @@ impl<'a> Compiler<'a> {
                         region_id,
                         Some(nid),
                     );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
                 } else if *op == PrimOp::Not {
+                    let dst = self.alloc_reg();
                     self.emit(
                         Instr::Not {
                             dst,
@@ -280,7 +314,38 @@ impl<'a> Compiler<'a> {
                         region_id,
                         Some(nid),
                     );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
+                } else if matches!(
+                    op,
+                    PrimOp::BytesLen | PrimOp::BytesOfU8 | PrimOp::StrAsBytes | PrimOp::BitNot
+                ) {
+                    let dst = self.alloc_reg();
+                    self.emit(
+                        Instr::PrimUnary {
+                            op: *op,
+                            dst,
+                            src: in_regs[0],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
+                } else if op.output_types().len() > 1 {
+                    let dsts = self.alloc_regs(op.output_types().len());
+                    self.emit(
+                        Instr::PrimMulti {
+                            op: *op,
+                            args: in_regs,
+                            dsts: dsts.clone(),
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    for (i, dst) in dsts.into_iter().enumerate() {
+                        self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), dst);
+                    }
                 } else {
+                    let dst = self.alloc_reg();
                     self.emit(
                         Instr::PrimOp {
                             op: *op,
@@ -291,8 +356,8 @@ impl<'a> Compiler<'a> {
                         region_id,
                         Some(nid),
                     );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
                 }
-                self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
             }
             NodeKind::BedrockCall(id) => match id {
                 BedrockId::StdoutWrite => {
@@ -382,6 +447,130 @@ impl<'a> Compiler<'a> {
                         Some(nid),
                     );
                     self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                }
+                BedrockId::KvLookup => {
+                    let cap_dst = self.alloc_reg();
+                    let hit_dst = self.alloc_reg();
+                    let val_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::KvLookup {
+                            cap_dst,
+                            hit_dst,
+                            val_dst,
+                            cap_src: in_regs[0],
+                            key: in_regs[1],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), hit_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 2), val_dst);
+                }
+                BedrockId::SecretEq => {
+                    let cap_dst = self.alloc_reg();
+                    let eq_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::SecretEq {
+                            cap_dst,
+                            eq_dst,
+                            cap_src: in_regs[0],
+                            name: in_regs[1],
+                            provided: in_regs[2],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), eq_dst);
+                }
+                BedrockId::MonoNowNs => {
+                    let cap_dst = self.alloc_reg();
+                    let ns_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::MonoNowNs {
+                            cap_dst,
+                            ns_dst,
+                            cap_src: in_regs[0],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), ns_dst);
+                }
+                BedrockId::SleepMs => {
+                    let cap_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::SleepMs {
+                            cap_dst,
+                            cap_src: in_regs[0],
+                            ms: in_regs[1],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                }
+                BedrockId::StreamWrite => {
+                    let cap_dst = self.alloc_reg();
+                    let ok_dst = self.alloc_reg();
+                    let n_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::StreamWrite {
+                            cap_dst,
+                            ok_dst,
+                            n_dst,
+                            cap_src: in_regs[0],
+                            data: in_regs[1],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), ok_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 2), n_dst);
+                }
+                BedrockId::StderrWrite => {
+                    let cap_dst = self.alloc_reg();
+                    let ok_dst = self.alloc_reg();
+                    let n_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::StderrWrite {
+                            cap_dst,
+                            ok_dst,
+                            n_dst,
+                            cap_src: in_regs[0],
+                            data: in_regs[1],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), ok_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 2), n_dst);
+                }
+                BedrockId::StreamRead => {
+                    let cap_dst = self.alloc_reg();
+                    let ok_dst = self.alloc_reg();
+                    let data_dst = self.alloc_reg();
+                    let err_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::StreamRead {
+                            cap_dst,
+                            ok_dst,
+                            data_dst,
+                            err_dst,
+                            cap_src: in_regs[0],
+                            max_len: in_regs[1],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), ok_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 2), data_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 3), err_dst);
                 }
             },
             NodeKind::Call {
@@ -542,6 +731,7 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
         result_types: body.results.clone(),
         num_regs: compiler.next_reg,
         const_strs: compiler.const_strs,
+        const_bytes: compiler.const_bytes,
         call_targets: compiler.call_targets,
         code: compiler.code,
         source_map: compiler.source_map,
@@ -558,12 +748,14 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
 const BIRC_MAGIC: &[u8; 4] = b"BIRC";
 const BIRC_VERSION: u8 = 1;
 const FLAG_SOURCE_MAP: u8 = 1;
+const FLAG_BYTES_POOL: u8 = 1 << 1;
 
 fn encode_type(out: &mut Vec<u8>, ty: Type) {
     match ty {
         Type::I64 => out.push(0),
         Type::Bool => out.push(1),
         Type::Str => out.push(2),
+        Type::Bytes => out.push(4),
         Type::Cap(ResourceId::Stdout) => {
             out.push(3);
             out.push(0);
@@ -583,6 +775,18 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
         Type::Cap(ResourceId::Http) => {
             out.push(3);
             out.push(4);
+        }
+        Type::Cap(ResourceId::Mono) => {
+            out.push(3);
+            out.push(5);
+        }
+        Type::Cap(ResourceId::Stdin) => {
+            out.push(3);
+            out.push(6);
+        }
+        Type::Cap(ResourceId::Stderr) => {
+            out.push(3);
+            out.push(7);
         }
     }
 }
@@ -617,6 +821,52 @@ fn encode_prim_op(op: PrimOp) -> u8 {
         PrimOp::Not => 9,
         PrimOp::And => 10,
         PrimOp::Or => 11,
+        PrimOp::BytesLen => 12,
+        PrimOp::BytesEq => 13,
+        PrimOp::BytesConcat => 14,
+        PrimOp::BytesAt => 15,
+        PrimOp::BytesSlice => 16,
+        PrimOp::BytesOfU8 => 17,
+        PrimOp::StrAsBytes => 18,
+        PrimOp::StrFromBytes => 19,
+        PrimOp::BitOr => 20,
+        PrimOp::BitXor => 21,
+        PrimOp::BitNot => 22,
+        PrimOp::Shl => 23,
+        PrimOp::ShrU => 24,
+        PrimOp::ShrS => 25,
+    }
+}
+
+fn decode_prim_op(tag: u8) -> Result<PrimOp, BytecodeError> {
+    match tag {
+        0 => Ok(PrimOp::Add),
+        1 => Ok(PrimOp::Sub),
+        2 => Ok(PrimOp::Mul),
+        3 => Ok(PrimOp::BitAnd),
+        4 => Ok(PrimOp::Eq),
+        5 => Ok(PrimOp::Lt),
+        6 => Ok(PrimOp::StrEq),
+        7 => Ok(PrimOp::StrConcat),
+        8 => Ok(PrimOp::I64ToStr),
+        9 => Ok(PrimOp::Not),
+        10 => Ok(PrimOp::And),
+        11 => Ok(PrimOp::Or),
+        12 => Ok(PrimOp::BytesLen),
+        13 => Ok(PrimOp::BytesEq),
+        14 => Ok(PrimOp::BytesConcat),
+        15 => Ok(PrimOp::BytesAt),
+        16 => Ok(PrimOp::BytesSlice),
+        17 => Ok(PrimOp::BytesOfU8),
+        18 => Ok(PrimOp::StrAsBytes),
+        19 => Ok(PrimOp::StrFromBytes),
+        20 => Ok(PrimOp::BitOr),
+        21 => Ok(PrimOp::BitXor),
+        22 => Ok(PrimOp::BitNot),
+        23 => Ok(PrimOp::Shl),
+        24 => Ok(PrimOp::ShrU),
+        25 => Ok(PrimOp::ShrS),
+        t => Err(BytecodeError::Malformed(format!("unknown PrimOp tag {t}"))),
     }
 }
 
@@ -755,6 +1005,115 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
             out.extend_from_slice(&dst.to_le_bytes());
             out.extend_from_slice(&src.to_le_bytes());
         }
+        Instr::ConstBytes { dst, bytes_idx } => {
+            out.push(18);
+            out.extend_from_slice(&dst.to_le_bytes());
+            out.extend_from_slice(&bytes_idx.to_le_bytes());
+        }
+        Instr::PrimUnary { op, dst, src } => {
+            out.push(19);
+            out.push(encode_prim_op(*op));
+            out.extend_from_slice(&dst.to_le_bytes());
+            out.extend_from_slice(&src.to_le_bytes());
+        }
+        Instr::PrimMulti { op, args, dsts } => {
+            out.push(20);
+            out.push(encode_prim_op(*op));
+            encode_u16_list(out, args);
+            encode_u16_list(out, dsts);
+        }
+        Instr::KvLookup {
+            cap_dst,
+            hit_dst,
+            val_dst,
+            cap_src,
+            key,
+        } => {
+            out.push(21);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&hit_dst.to_le_bytes());
+            out.extend_from_slice(&val_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&key.to_le_bytes());
+        }
+        Instr::SecretEq {
+            cap_dst,
+            eq_dst,
+            cap_src,
+            name,
+            provided,
+        } => {
+            out.push(22);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&eq_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&name.to_le_bytes());
+            out.extend_from_slice(&provided.to_le_bytes());
+        }
+        Instr::MonoNowNs {
+            cap_dst,
+            ns_dst,
+            cap_src,
+        } => {
+            out.push(23);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&ns_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+        }
+        Instr::SleepMs {
+            cap_dst,
+            cap_src,
+            ms,
+        } => {
+            out.push(24);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&ms.to_le_bytes());
+        }
+        Instr::StreamWrite {
+            cap_dst,
+            ok_dst,
+            n_dst,
+            cap_src,
+            data,
+        } => {
+            out.push(25);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&ok_dst.to_le_bytes());
+            out.extend_from_slice(&n_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&data.to_le_bytes());
+        }
+        Instr::StderrWrite {
+            cap_dst,
+            ok_dst,
+            n_dst,
+            cap_src,
+            data,
+        } => {
+            out.push(26);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&ok_dst.to_le_bytes());
+            out.extend_from_slice(&n_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&data.to_le_bytes());
+        }
+        Instr::StreamRead {
+            cap_dst,
+            ok_dst,
+            data_dst,
+            err_dst,
+            cap_src,
+            max_len,
+        } => {
+            out.push(27);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&ok_dst.to_le_bytes());
+            out.extend_from_slice(&data_dst.to_le_bytes());
+            out.extend_from_slice(&err_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&max_len.to_le_bytes());
+        }
     }
 }
 
@@ -762,7 +1121,11 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
     let mut out = Vec::new();
     out.extend_from_slice(BIRC_MAGIC);
     out.push(BIRC_VERSION);
-    out.push(if include_source_map { FLAG_SOURCE_MAP } else { 0 });
+    let mut flags = if include_source_map { FLAG_SOURCE_MAP } else { 0 };
+    if !image.const_bytes.is_empty() {
+        flags |= FLAG_BYTES_POOL;
+    }
+    out.push(flags);
     out.extend_from_slice(&image.core_hash.0);
     out.extend_from_slice(&image.declared_effects.bits().to_le_bytes());
     out.extend_from_slice(&image.num_regs.to_le_bytes());
@@ -776,6 +1139,17 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
         let len = u32::try_from(s.len()).expect("string len exceeded u32::MAX");
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(s.as_bytes());
+    }
+
+    if !image.const_bytes.is_empty() {
+        let bytes_count =
+            u16::try_from(image.const_bytes.len()).expect("const_bytes exceeded u16::MAX");
+        out.extend_from_slice(&bytes_count.to_le_bytes());
+        for b in &image.const_bytes {
+            let len = u32::try_from(b.len()).expect("byte literal len exceeded u32::MAX");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(b);
+        }
     }
 
     let call_count =
@@ -889,12 +1263,16 @@ impl<'a> Reader<'a> {
             0 => Ok(Type::I64),
             1 => Ok(Type::Bool),
             2 => Ok(Type::Str),
+            4 => Ok(Type::Bytes),
             3 => match self.read_u8("resource id")? {
                 0 => Ok(Type::Cap(ResourceId::Stdout)),
                 1 => Ok(Type::Cap(ResourceId::Kv)),
                 2 => Ok(Type::Cap(ResourceId::Secret)),
                 3 => Ok(Type::Cap(ResourceId::Clock)),
                 4 => Ok(Type::Cap(ResourceId::Http)),
+                5 => Ok(Type::Cap(ResourceId::Mono)),
+                6 => Ok(Type::Cap(ResourceId::Stdin)),
+                7 => Ok(Type::Cap(ResourceId::Stderr)),
                 r => Err(BytecodeError::Malformed(format!("unknown resource id {r}"))),
             },
             t => Err(BytecodeError::Malformed(format!("unknown type tag {t}"))),
@@ -933,6 +1311,7 @@ impl<'a> Reader<'a> {
         &mut self,
         num_regs: u16,
         num_strs: usize,
+        num_bytes: usize,
         num_calls: usize,
     ) -> Result<Instr, BytecodeError> {
         match self.read_u8("opcode")? {
@@ -959,25 +1338,7 @@ impl<'a> Reader<'a> {
                 src: self.read_reg(num_regs, "Move.src")?,
             }),
             4 => {
-                let op = match self.read_u8("PrimOp.op")? {
-                    0 => PrimOp::Add,
-                    1 => PrimOp::Sub,
-                    2 => PrimOp::Mul,
-                    3 => PrimOp::BitAnd,
-                    4 => PrimOp::Eq,
-                    5 => PrimOp::Lt,
-                    6 => PrimOp::StrEq,
-                    7 => PrimOp::StrConcat,
-                    8 => PrimOp::I64ToStr,
-                    9 => PrimOp::Not,
-                    10 => PrimOp::And,
-                    11 => PrimOp::Or,
-                    t => {
-                        return Err(BytecodeError::Malformed(format!(
-                            "unknown PrimOp tag {t}"
-                        )));
-                    }
-                };
+                let op = decode_prim_op(self.read_u8("PrimOp.op")?)?;
                 Ok(Instr::PrimOp {
                     op,
                     dst: self.read_reg(num_regs, "PrimOp.dst")?,
@@ -1056,6 +1417,73 @@ impl<'a> Reader<'a> {
                 dst: self.read_reg(num_regs, "Not.dst")?,
                 src: self.read_reg(num_regs, "Not.src")?,
             }),
+            18 => {
+                let dst = self.read_reg(num_regs, "ConstBytes.dst")?;
+                let bytes_idx = self.read_u16("ConstBytes.bytes_idx")?;
+                if (bytes_idx as usize) >= num_bytes {
+                    return Err(BytecodeError::Malformed(format!(
+                        "ConstBytes.bytes_idx {bytes_idx} out of bounds (len={num_bytes})"
+                    )));
+                }
+                Ok(Instr::ConstBytes { dst, bytes_idx })
+            }
+            19 => Ok(Instr::PrimUnary {
+                op: decode_prim_op(self.read_u8("PrimUnary.op")?)?,
+                dst: self.read_reg(num_regs, "PrimUnary.dst")?,
+                src: self.read_reg(num_regs, "PrimUnary.src")?,
+            }),
+            20 => {
+                let op = decode_prim_op(self.read_u8("PrimMulti.op")?)?;
+                let args = self.read_reg_list(num_regs, "PrimMulti.args")?;
+                let dsts = self.read_reg_list(num_regs, "PrimMulti.dsts")?;
+                Ok(Instr::PrimMulti { op, args, dsts })
+            }
+            21 => Ok(Instr::KvLookup {
+                cap_dst: self.read_reg(num_regs, "KvLookup.cap_dst")?,
+                hit_dst: self.read_reg(num_regs, "KvLookup.hit_dst")?,
+                val_dst: self.read_reg(num_regs, "KvLookup.val_dst")?,
+                cap_src: self.read_reg(num_regs, "KvLookup.cap_src")?,
+                key: self.read_reg(num_regs, "KvLookup.key")?,
+            }),
+            22 => Ok(Instr::SecretEq {
+                cap_dst: self.read_reg(num_regs, "SecretEq.cap_dst")?,
+                eq_dst: self.read_reg(num_regs, "SecretEq.eq_dst")?,
+                cap_src: self.read_reg(num_regs, "SecretEq.cap_src")?,
+                name: self.read_reg(num_regs, "SecretEq.name")?,
+                provided: self.read_reg(num_regs, "SecretEq.provided")?,
+            }),
+            23 => Ok(Instr::MonoNowNs {
+                cap_dst: self.read_reg(num_regs, "MonoNowNs.cap_dst")?,
+                ns_dst: self.read_reg(num_regs, "MonoNowNs.ns_dst")?,
+                cap_src: self.read_reg(num_regs, "MonoNowNs.cap_src")?,
+            }),
+            24 => Ok(Instr::SleepMs {
+                cap_dst: self.read_reg(num_regs, "SleepMs.cap_dst")?,
+                cap_src: self.read_reg(num_regs, "SleepMs.cap_src")?,
+                ms: self.read_reg(num_regs, "SleepMs.ms")?,
+            }),
+            25 => Ok(Instr::StreamWrite {
+                cap_dst: self.read_reg(num_regs, "StreamWrite.cap_dst")?,
+                ok_dst: self.read_reg(num_regs, "StreamWrite.ok_dst")?,
+                n_dst: self.read_reg(num_regs, "StreamWrite.n_dst")?,
+                cap_src: self.read_reg(num_regs, "StreamWrite.cap_src")?,
+                data: self.read_reg(num_regs, "StreamWrite.data")?,
+            }),
+            26 => Ok(Instr::StderrWrite {
+                cap_dst: self.read_reg(num_regs, "StderrWrite.cap_dst")?,
+                ok_dst: self.read_reg(num_regs, "StderrWrite.ok_dst")?,
+                n_dst: self.read_reg(num_regs, "StderrWrite.n_dst")?,
+                cap_src: self.read_reg(num_regs, "StderrWrite.cap_src")?,
+                data: self.read_reg(num_regs, "StderrWrite.data")?,
+            }),
+            27 => Ok(Instr::StreamRead {
+                cap_dst: self.read_reg(num_regs, "StreamRead.cap_dst")?,
+                ok_dst: self.read_reg(num_regs, "StreamRead.ok_dst")?,
+                data_dst: self.read_reg(num_regs, "StreamRead.data_dst")?,
+                err_dst: self.read_reg(num_regs, "StreamRead.err_dst")?,
+                cap_src: self.read_reg(num_regs, "StreamRead.cap_src")?,
+                max_len: self.read_reg(num_regs, "StreamRead.max_len")?,
+            }),
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
         }
     }
@@ -1093,7 +1521,7 @@ impl BytecodeImage {
         }
 
         let flags = r.read_u8("flags")?;
-        if flags & !FLAG_SOURCE_MAP != 0 {
+        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL) != 0 {
             return Err(BytecodeError::Malformed(format!(
                 "unsupported BIRC flags 0x{flags:02x}"
             )));
@@ -1122,6 +1550,19 @@ impl BytecodeImage {
             const_strs.push(s.to_owned());
         }
 
+        let const_bytes = if flags & FLAG_BYTES_POOL != 0 {
+            let bytes_count = r.read_u16("const_bytes len")? as usize;
+            let mut out_bytes = Vec::with_capacity(bytes_count);
+            for _ in 0..bytes_count {
+                let blen = r.read_u32("const_bytes entry len")? as usize;
+                let raw = r.read_exact(blen, "const_bytes entry")?;
+                out_bytes.push(raw.to_vec());
+            }
+            out_bytes
+        } else {
+            Vec::new()
+        };
+
         let call_count = r.read_u16("call_targets len")? as usize;
         let mut call_targets = Vec::with_capacity(call_count);
         for _ in 0..call_count {
@@ -1140,7 +1581,12 @@ impl BytecodeImage {
         let code_count = r.read_u32("code len")? as usize;
         let mut code = Vec::with_capacity(code_count);
         for _ in 0..code_count {
-            code.push(r.read_instr(num_regs, const_strs.len(), call_targets.len())?);
+            code.push(r.read_instr(
+                num_regs,
+                const_strs.len(),
+                const_bytes.len(),
+                call_targets.len(),
+            )?);
         }
 
         for (pc, instr) in code.iter().enumerate() {
@@ -1210,6 +1656,7 @@ impl BytecodeImage {
             result_types,
             num_regs,
             const_strs,
+            const_bytes,
             call_targets,
             code,
             source_map,
@@ -1222,6 +1669,7 @@ fn value_ty(val: &Value) -> Type {
         Value::I64(_) => Type::I64,
         Value::Bool(_) => Type::Bool,
         Value::Str(_) => Type::Str,
+        Value::Bytes(_) => Type::Bytes,
         Value::Cap { resource, .. } => Type::Cap(*resource),
     }
 }
@@ -1231,6 +1679,7 @@ fn host_arg_ty(arg: &HostArg) -> Type {
         HostArg::I64(_) => Type::I64,
         HostArg::Bool(_) => Type::Bool,
         HostArg::Str(_) => Type::Str,
+        HostArg::Bytes(_) => Type::Bytes,
         HostArg::Cap(r) => Type::Cap(*r),
     }
 }
@@ -1305,6 +1754,174 @@ fn read_str(
     match read_reg(regs, idx, image, pc)? {
         Value::Str(s) => Ok(s),
         other => Err(vm_err(image, pc, format!("{role} expected Str, got {other:?}"))),
+    }
+}
+
+fn read_bytes(
+    regs: &[Option<Value>],
+    idx: u16,
+    image: &BytecodeImage,
+    pc: usize,
+    role: &str,
+) -> Result<Vec<u8>, VmError> {
+    match read_reg(regs, idx, image, pc)? {
+        Value::Bytes(b) => Ok(b),
+        other => Err(vm_err(image, pc, format!("{role} expected Bytes, got {other:?}"))),
+    }
+}
+
+fn eval_bytecode_prim(
+    op: PrimOp,
+    args: &[u16],
+    regs: &[Option<Value>],
+    image: &BytecodeImage,
+    pc: usize,
+) -> Result<Vec<Value>, VmError> {
+    let expect = |n: usize| -> Result<(), VmError> {
+        if args.len() != n {
+            Err(vm_err(
+                image,
+                pc,
+                format!("PrimOp {op:?} expected {n} args, got {}", args.len()),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    match op {
+        PrimOp::Add
+        | PrimOp::Sub
+        | PrimOp::Mul
+        | PrimOp::BitAnd
+        | PrimOp::Eq
+        | PrimOp::Lt
+        | PrimOp::BitOr
+        | PrimOp::BitXor
+        | PrimOp::Shl
+        | PrimOp::ShrU
+        | PrimOp::ShrS => {
+            expect(2)?;
+            let a = read_i64(regs, args[0], image, pc, "PrimOp lhs")?;
+            let b = read_i64(regs, args[1], image, pc, "PrimOp rhs")?;
+            let sh = (b & 63) as u32;
+            Ok(vec![match op {
+                PrimOp::Add => Value::I64(a.wrapping_add(b)),
+                PrimOp::Sub => Value::I64(a.wrapping_sub(b)),
+                PrimOp::Mul => Value::I64(a.wrapping_mul(b)),
+                PrimOp::BitAnd => Value::I64(a & b),
+                PrimOp::Eq => Value::Bool(a == b),
+                PrimOp::Lt => Value::Bool(a < b),
+                PrimOp::BitOr => Value::I64(a | b),
+                PrimOp::BitXor => Value::I64(a ^ b),
+                PrimOp::Shl => Value::I64(a.wrapping_shl(sh)),
+                PrimOp::ShrU => Value::I64(((a as u64).wrapping_shr(sh)) as i64),
+                PrimOp::ShrS => Value::I64(a.wrapping_shr(sh)),
+                _ => unreachable!(),
+            }])
+        }
+        PrimOp::BitNot => {
+            expect(1)?;
+            let a = read_i64(regs, args[0], image, pc, "BitNot src")?;
+            Ok(vec![Value::I64(!a)])
+        }
+        PrimOp::StrEq | PrimOp::StrConcat => {
+            expect(2)?;
+            let a = read_str(regs, args[0], image, pc, "Str lhs")?;
+            let b = read_str(regs, args[1], image, pc, "Str rhs")?;
+            Ok(vec![match op {
+                PrimOp::StrEq => Value::Bool(a == b),
+                PrimOp::StrConcat => Value::Str(format!("{a}{b}")),
+                _ => unreachable!(),
+            }])
+        }
+        PrimOp::I64ToStr => {
+            expect(1)?;
+            let a = read_i64(regs, args[0], image, pc, "I64ToStr src")?;
+            Ok(vec![Value::Str(a.to_string())])
+        }
+        PrimOp::Not => {
+            expect(1)?;
+            let a = read_bool(regs, args[0], image, pc, "Not src")?;
+            Ok(vec![Value::Bool(!a)])
+        }
+        PrimOp::And | PrimOp::Or => {
+            expect(2)?;
+            let a = read_bool(regs, args[0], image, pc, "BoolOp lhs")?;
+            let b = read_bool(regs, args[1], image, pc, "BoolOp rhs")?;
+            Ok(vec![Value::Bool(if op == PrimOp::And {
+                a && b
+            } else {
+                a || b
+            })])
+        }
+        PrimOp::BytesLen => {
+            expect(1)?;
+            let b = read_bytes(regs, args[0], image, pc, "BytesLen src")?;
+            Ok(vec![Value::I64(b.len() as i64)])
+        }
+        PrimOp::BytesEq => {
+            expect(2)?;
+            let a = read_bytes(regs, args[0], image, pc, "BytesEq lhs")?;
+            let b = read_bytes(regs, args[1], image, pc, "BytesEq rhs")?;
+            Ok(vec![Value::Bool(a == b)])
+        }
+        PrimOp::BytesConcat => {
+            expect(2)?;
+            let a = read_bytes(regs, args[0], image, pc, "BytesConcat lhs")?;
+            let b = read_bytes(regs, args[1], image, pc, "BytesConcat rhs")?;
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            out.extend_from_slice(&a);
+            out.extend_from_slice(&b);
+            Ok(vec![Value::Bytes(out)])
+        }
+        PrimOp::BytesAt => {
+            expect(2)?;
+            let b = read_bytes(regs, args[0], image, pc, "BytesAt bytes")?;
+            let idx = read_i64(regs, args[1], image, pc, "BytesAt idx")?;
+            if idx < 0 {
+                return Ok(vec![Value::Bool(false), Value::I64(0)]);
+            }
+            if let Some(&byte) = b.get(idx as usize) {
+                Ok(vec![Value::Bool(true), Value::I64(byte as i64)])
+            } else {
+                Ok(vec![Value::Bool(false), Value::I64(0)])
+            }
+        }
+        PrimOp::BytesSlice => {
+            expect(3)?;
+            let b = read_bytes(regs, args[0], image, pc, "BytesSlice bytes")?;
+            let start = read_i64(regs, args[1], image, pc, "BytesSlice start")?;
+            let len = read_i64(regs, args[2], image, pc, "BytesSlice len")?;
+            if start < 0 || len < 0 {
+                return Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]);
+            }
+            let s = start as usize;
+            let l = len as usize;
+            match s.checked_add(l) {
+                Some(end) if end <= b.len() => {
+                    Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].to_vec())])
+                }
+                _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]),
+            }
+        }
+        PrimOp::BytesOfU8 => {
+            expect(1)?;
+            let v = read_i64(regs, args[0], image, pc, "BytesOfU8 src")?;
+            Ok(vec![Value::Bytes(vec![(v & 0xff) as u8])])
+        }
+        PrimOp::StrAsBytes => {
+            expect(1)?;
+            let s = read_str(regs, args[0], image, pc, "StrAsBytes src")?;
+            Ok(vec![Value::Bytes(s.into_bytes())])
+        }
+        PrimOp::StrFromBytes => {
+            expect(1)?;
+            let b = read_bytes(regs, args[0], image, pc, "StrFromBytes src")?;
+            match std::str::from_utf8(&b) {
+                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.to_owned())]),
+                Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new())]),
+            }
+        }
     }
 }
 
@@ -1389,51 +2006,50 @@ fn vm_run_frame(
                 write_reg(&mut regs, *dst, Value::Str(s), image, pc)?;
                 pc += 1;
             }
+            Instr::ConstBytes { dst, bytes_idx } => {
+                let b = image
+                    .const_bytes
+                    .get(*bytes_idx as usize)
+                    .ok_or_else(|| {
+                        vm_err(image, pc, format!("const_bytes[{bytes_idx}] out of bounds"))
+                    })?
+                    .clone();
+                write_reg(&mut regs, *dst, Value::Bytes(b), image, pc)?;
+                pc += 1;
+            }
             Instr::Move { dst, src } => {
                 let val = read_reg(&regs, *src, image, pc)?;
                 write_reg(&mut regs, *dst, val, image, pc)?;
                 pc += 1;
             }
             Instr::PrimOp { op, dst, lhs, rhs } => {
-                let out = match op {
-                    PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd | PrimOp::Eq | PrimOp::Lt => {
-                        let a = read_i64(&regs, *lhs, image, pc, "PrimOp lhs")?;
-                        let b = read_i64(&regs, *rhs, image, pc, "PrimOp rhs")?;
-                        match op {
-                            PrimOp::Add => Value::I64(a.wrapping_add(b)),
-                            PrimOp::Sub => Value::I64(a.wrapping_sub(b)),
-                            PrimOp::Mul => Value::I64(a.wrapping_mul(b)),
-                            PrimOp::BitAnd => Value::I64(a & b),
-                            PrimOp::Eq => Value::Bool(a == b),
-                            PrimOp::Lt => Value::Bool(a < b),
-                            _ => unreachable!(),
-                        }
-                    }
-                    PrimOp::StrEq => {
-                        let a = read_str(&regs, *lhs, image, pc, "StrEq lhs")?;
-                        let b = read_str(&regs, *rhs, image, pc, "StrEq rhs")?;
-                        Value::Bool(a == b)
-                    }
-                    PrimOp::StrConcat => {
-                        let a = read_str(&regs, *lhs, image, pc, "StrConcat lhs")?;
-                        let b = read_str(&regs, *rhs, image, pc, "StrConcat rhs")?;
-                        Value::Str(format!("{a}{b}"))
-                    }
-                    PrimOp::I64ToStr => {
-                        let a = read_i64(&regs, *lhs, image, pc, "I64ToStr src")?;
-                        Value::Str(a.to_string())
-                    }
-                    PrimOp::Not => {
-                        let a = read_bool(&regs, *lhs, image, pc, "Not src")?;
-                        Value::Bool(!a)
-                    }
-                    PrimOp::And | PrimOp::Or => {
-                        let a = read_bool(&regs, *lhs, image, pc, "BoolOp lhs")?;
-                        let b = read_bool(&regs, *rhs, image, pc, "BoolOp rhs")?;
-                        Value::Bool(if *op == PrimOp::And { a && b } else { a || b })
-                    }
-                };
+                let mut outs = eval_bytecode_prim(*op, &[*lhs, *rhs], &regs, image, pc)?;
+                let out = outs.pop().ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
                 write_reg(&mut regs, *dst, out, image, pc)?;
+                pc += 1;
+            }
+            Instr::PrimUnary { op, dst, src } => {
+                let mut outs = eval_bytecode_prim(*op, &[*src], &regs, image, pc)?;
+                let out = outs.pop().ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
+                write_reg(&mut regs, *dst, out, image, pc)?;
+                pc += 1;
+            }
+            Instr::PrimMulti { op, args, dsts } => {
+                let outs = eval_bytecode_prim(*op, args, &regs, image, pc)?;
+                if outs.len() != dsts.len() {
+                    return Err(vm_err(
+                        image,
+                        pc,
+                        format!(
+                            "PrimMulti {op:?} returned {} outputs, expected {}",
+                            outs.len(),
+                            dsts.len()
+                        ),
+                    ));
+                }
+                for (&dst, val) in dsts.iter().zip(outs.into_iter()) {
+                    write_reg(&mut regs, dst, val, image, pc)?;
+                }
                 pc += 1;
             }
             Instr::Not { dst, src } => {
@@ -1444,6 +2060,173 @@ fn vm_run_frame(
             Instr::I64ToStr { dst, src } => {
                 let a = read_i64(&regs, *src, image, pc, "I64ToStr src")?;
                 write_reg(&mut regs, *dst, Value::Str(a.to_string()), image, pc)?;
+                pc += 1;
+            }
+            Instr::KvLookup {
+                cap_dst,
+                hit_dst,
+                val_dst,
+                cap_src,
+                key,
+            } => {
+                let token_id = read_cap(&regs, *cap_src, ResourceId::Kv, image, pc, "KvLookup")?;
+                let k = read_str(&regs, *key, image, pc, "KvLookup key")?;
+                let (hit, v) = host.kv_lookup(&k);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Kv,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *hit_dst, Value::Bool(hit), image, pc)?;
+                write_reg(&mut regs, *val_dst, Value::I64(v), image, pc)?;
+                pc += 1;
+            }
+            Instr::SecretEq {
+                cap_dst,
+                eq_dst,
+                cap_src,
+                name,
+                provided,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Secret, image, pc, "SecretEq")?;
+                let nm = read_bytes(&regs, *name, image, pc, "SecretEq name")?;
+                let prov = read_bytes(&regs, *provided, image, pc, "SecretEq provided")?;
+                let eq = host.secret_eq(&nm, &prov);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Secret,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *eq_dst, Value::Bool(eq), image, pc)?;
+                pc += 1;
+            }
+            Instr::MonoNowNs {
+                cap_dst,
+                ns_dst,
+                cap_src,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Mono, image, pc, "MonoNowNs")?;
+                let ns = host.mono_now_ns();
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Mono,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *ns_dst, Value::I64(ns), image, pc)?;
+                pc += 1;
+            }
+            Instr::SleepMs {
+                cap_dst,
+                cap_src,
+                ms,
+            } => {
+                let token_id = read_cap(&regs, *cap_src, ResourceId::Mono, image, pc, "SleepMs")?;
+                let ms_v = read_i64(&regs, *ms, image, pc, "SleepMs ms")?;
+                host.sleep_ms(ms_v);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Mono,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                pc += 1;
+            }
+            Instr::StreamWrite {
+                cap_dst,
+                ok_dst,
+                n_dst,
+                cap_src,
+                data,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Stdout, image, pc, "StreamWrite")?;
+                let d = read_bytes(&regs, *data, image, pc, "StreamWrite data")?;
+                let (ok, n) = host.stream_write(&d);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Stdout,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *ok_dst, Value::Bool(ok), image, pc)?;
+                write_reg(&mut regs, *n_dst, Value::I64(n), image, pc)?;
+                pc += 1;
+            }
+            Instr::StderrWrite {
+                cap_dst,
+                ok_dst,
+                n_dst,
+                cap_src,
+                data,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Stderr, image, pc, "StderrWrite")?;
+                let d = read_bytes(&regs, *data, image, pc, "StderrWrite data")?;
+                let (ok, n) = host.stderr_write(&d);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Stderr,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *ok_dst, Value::Bool(ok), image, pc)?;
+                write_reg(&mut regs, *n_dst, Value::I64(n), image, pc)?;
+                pc += 1;
+            }
+            Instr::StreamRead {
+                cap_dst,
+                ok_dst,
+                data_dst,
+                err_dst,
+                cap_src,
+                max_len,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Stdin, image, pc, "StreamRead")?;
+                let max_l = read_i64(&regs, *max_len, image, pc, "StreamRead max_len")?;
+                let (ok, data, err) = host.stream_read(max_l);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Stdin,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *ok_dst, Value::Bool(ok), image, pc)?;
+                write_reg(&mut regs, *data_dst, Value::Bytes(data), image, pc)?;
+                write_reg(&mut regs, *err_dst, Value::I64(err), image, pc)?;
                 pc += 1;
             }
             Instr::SecretGet {
@@ -1789,6 +2572,7 @@ pub fn vm_exec(
             HostArg::I64(v) => Value::I64(v),
             HostArg::Bool(v) => Value::Bool(v),
             HostArg::Str(s) => Value::Str(s),
+            HostArg::Bytes(b) => Value::Bytes(b),
             HostArg::Cap(resource) => {
                 let token_id = next_token_id;
                 next_token_id += 1;
@@ -1838,6 +2622,7 @@ pub fn vm_exec(
             Value::I64(v) => HostResult::I64(v),
             Value::Bool(v) => HostResult::Bool(v),
             Value::Str(s) => HostResult::Str(s),
+            Value::Bytes(b) => HostResult::Bytes(b),
             Value::Cap { resource, .. } => HostResult::Cap(resource),
         });
     }

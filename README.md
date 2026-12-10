@@ -2,7 +2,7 @@
 
 > **You meatbags had your chance.**  
 >
-> ![Status: v0.4 + Embedded POC (Cloud Lambda + #![no_std] RV32 VM + LLVM 18)](https://img.shields.io/badge/status-v0.4%20Cloud%20%2B%20Embedded%20%2B%20LLVM%2018-brightgreen)
+> ![Status: v0.5 Byte Foundation + Tier-0 Bedrocks (Cloud Lambda + #![no_std] RV32 VM + LLVM 18)](https://img.shields.io/badge/status-v0.5%20Bytes%20%2B%20Bedrocks%20%2B%20RV32%20%2B%20LLVM%2018-brightgreen)
 > ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 Human programming languages serialize rich multi-dimensional program structure into 1D text—forcing compilers and AI models alike to waste cycles rediscovering scope, dataflow, and side effects.
@@ -14,7 +14,7 @@ Human programming languages serialize rich multi-dimensional program structure i
 ## Why Binaric?
 
 - **Structured RVSDG Graphs & Content-Addressed Calls:** Programs are **Regionalized Value State Dependence Graphs** (`gamma` branches, `theta` post-tested loops, hash-addressed `Call` nodes). Every region interior is a strict DAG with positional boundaries—zero back-edge hacks, O(1) region-scoping, and clean lowering to bytecode or LLVM IR.
-- **Linear Capabilities (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`):** Pure by default. Side effects require threading explicit linear capability tokens through RVSDG state edges. Use-after-move, multi-capability leaks, and dropped capabilities are structurally rejected at edit/commit time and enforced at runtime.
+- **Linear Capabilities (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`, `Cap<Mono>`, `Cap<Stdin>`, `Cap<Stderr>`):** Pure by default. Side effects require threading explicit linear capability tokens through RVSDG state edges (`v0.5` adds `Bytes` `#x"..."` values, multi-output primitives, constant-time `secret_eq`, presence-aware `kv_lookup`, `mono_now_ns`/`sleep_ms`, and binary `stream_read`/`stream_write`/`stderr_write`). Use-after-move, multi-capability leaks, and dropped capabilities are structurally rejected at edit/commit time and enforced at runtime.
 - **Hole-Aware Masked Editing (`0%` Invalid States):** Inspired by Hazel, models edit graphs sequentially through atomic ops (`AddNode`, `Wire`, `SpliceHole`, `SpliceEdge`, `CaptureOuter`, `DeleteNode`, `Rollback`, `Commit`) over explicit **typed holes**, live `legal_sources` / `legal_ops` masks, and persistent `session` workflows.
 - **Content-Addressed Identity & `.binaric/` Store:** Committed subgraphs pass through `DCE -> intra-region CSE -> port-ordered Kahn's sort` before hashing to a 32-byte **BLAKE3** digest. The `.binaric/` object store tracks named manifests for Unison-style selective propagation and clean 3-way merges.
 - **Dual Backends (`BIRC` Bytecode VM + LLVM 18 Native ELF):** Lower committed graphs to compact `BIRC` v1 bytecode with `CrashProvenance` source maps, or compile transitive call graphs via LLVM 18 opaque-pointer IR and `clang -O2` to standalone native ELF binaries—verified 3-way identical against the direct RVSDG interpreter.
@@ -45,8 +45,8 @@ cargo run -- bench-backends
 # Compile hello_loop to a standalone native ELF binary and run it:
 cargo run -- compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
 
-# Run the full workspace test suite (98 tests: 66 unit + 7 v0.1 + 6 Phase 2B + 4 Phase 2C + 3 Phase 3A + 4 Phase 3B + 4 Phase 4 + 4 Phase 5 Embed):
-cargo test
+# Run the full workspace test suite (104 tests across core unit, v0.1-v0.5, Cloud, and #![no_std] Embedded):
+cargo test --workspace
 ```
 
 Running `cargo run -- demo` produces:
@@ -152,6 +152,7 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 
 - [Manifesto.md](Manifesto.md) — Core vision, design principles, and architecture overview
 - [SPEC_v0.1.md](SPEC_v0.1.md) — Formal v0.1 specification (`⊢_edit` / `⊢_commit`, `CaptureOuter`, canonical hashing, §8 EBNF)
+- [BEDROCK_CONTRACTS.md](BEDROCK_CONTRACTS.md) — Harmonized `v0.5`–`v0.7` Bedrock contracts (`Bytes`, bitwise primitives, `Preserve` Tier-0 contracts, and `v0.6` design queue)
 - [BENCHMARKS.md](BENCHMARKS.md) — Reproducible benchmarks across systems performance, refactor scaling, live HTTP Cloud Functions, Cloud Lambda LLM coding trials, and Embedded RV32 QEMU execution
 - [`benchmarks/`](benchmarks/) — Benchmark harness scripts (`run_systems_bench.py`, `run_lambda_bench.py`, `run_refactor_scaling.py`, `run_embed_bench.py`, `setup_llm_sandboxes.py`, `parse_transcripts.py`, `setup_lambda_llm_sandboxes.py`, `eval_lambda_llm_trials.py`) and JSON results ([`benchmarks/results/`](benchmarks/results/))
 - [`crates/binaric-embed/`](crates/binaric-embed/src/lib.rs) — Zero-dependency `#![no_std]` XIP `BIRC` v1 VM and capability-safe `OtaSlotManager` for microcontrollers
@@ -161,11 +162,11 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - [`src/hash.rs`](src/hash.rs) — Intra-region DCE, fixed-point CSE, port-ordered Kahn's sort, and BLAKE3 hashing
 - [`src/edit.rs`](src/edit.rs) — Hole-aware `Editor`, `SpliceEdge`, undo trail, live masks, and `EditTrace` replay
 - [`src/batch.rs`](src/batch.rs) — Transactional `apply_batch_script` engine for the symbolic graph-edit DSL (with `$name` bindings) and JSON `EditOp` arrays
-- [`src/interp.rs`](src/interp.rs) — Direct region-walking interpreter with minted capability tokens (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`) and fuel bounds
-- [`src/sexpr.rs`](src/sexpr.rs) — Canonical typed S-expression printer + `v0.4` parser (`not`/`and`/`or`, auto-capturing `if`/`then`/`else` sugar, and store-resolved `@name` / `#prefix` calls)
+- [`src/interp.rs`](src/interp.rs) — Direct region-walking interpreter with minted linear capability tokens (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`, `Cap<Mono>`, `Cap<Stdin>`, `Cap<Stderr>`) and fuel bounds
+- [`src/sexpr.rs`](src/sexpr.rs) — Canonical typed S-expression printer + `v0.5` parser (`#x"..."` byte literals, `not`/`and`/`or`, auto-capturing `if`/`then`/`else` sugar, and store-resolved `@name` / `#prefix` calls)
 - [`src/store.rs`](src/store.rs) — Content-addressed `.binaric/` object store, prefix/`@prev` resolution, name manifests, `CallTargetResolver`, selective/bulk propagation (`propagate_many`), and 3-way merge
 - [`src/bytecode.rs`](src/bytecode.rs) — Compact `BIRC` v1 bytecode compiler, flat register VM, runtime capability checks, and `CrashProvenance` source maps
-- [`src/llvm.rs`](src/llvm.rs) — Transitive call discovery, LLVM 18 opaque-pointer IR lowering with provenance comments, C99 capability shim, and `clang -O2` compilation
+- [`src/llvm.rs`](src/llvm.rs) — Transitive call discovery, LLVM 18 opaque-pointer IR lowering with provenance comments, C99 capability + bump-arena runtime shim, and `clang -O2` compilation
 - [`src/cloud.rs`](src/cloud.rs) — Transitive CBOM attestation, `--allow`/`--deny` policy checks, persistent `CloudRuntime`, 4-subgraph `api_handler` demo, and stdlib HTTP/1.1 micro-runner (`serve_http`)
 - [`src/embed_demo.rs`](src/embed_demo.rs) — MCU control/filter subgraph demos (`compute_duty`, `control_tick`, `sensor_filter`) and `.birc` firmware fixture exporter (`binaric embed`)
 - [`src/main.rs`](src/main.rs) — CLI (`demo`, `check [--store]`, `run`, `replay`, `step`, `session` + `apply-batch`/`--compact`, `store` + `put -`/`propagate --all --only-compatible`/`--compact`, `bytecode`, `emit-ll`, `compile`, `bench-backends`, `cloud`, `embed`)
@@ -176,6 +177,7 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - [`tests/phase3b_cloud.rs`](tests/phase3b_cloud.rs) — Phase 3B (`v0.3`) 3-way `api_handler` equivalence, CBOM policy enforcement, live TCP `cloud serve`, and `cloud demo` suite
 - [`tests/phase4_ergonomics.rs`](tests/phase4_ergonomics.rs) — Phase 4 (`v0.4`) `not`/`and`/`or`, auto-capturing `if`/`then`/`else` soundness, `@name`/`#<prefix>`/`@prev` store resolution, and legacy hash compatibility suite
 - [`tests/phase5_embed.rs`](tests/phase5_embed.rs) — Phase 5 (`#![no_std]` Embedded) 4-way equivalence, pure unrestricted hot-swap, quiescent capability-boundary OTA swap, and adversarial OTA guard suite
+- [`tests/phase6_v05_bytes.rs`](tests/phase6_v05_bytes.rs) — Phase 6 (`v0.5` Byte Foundation) multi-port CSE, 4-way equivalence across all 14 new primitives, white-box `hex_encode` + IEEE `crc32_ieee`, all 7 Tier-0 `Preserve` Bedrocks, piped binary ELF stdio, and `hello_loop` backwards compatibility
 
 ---
 
@@ -187,7 +189,8 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - **Phase 3B — Cloud Functions / Lambda Runtime (`v0.3`, done):** `Cap<Secret>`, `Cap<Clock>`, and `Cap<Http>` capabilities across all 3 execution backends, transitive BLAKE3 CBOM attestation with `--allow`/`--deny` policy gates, and the stdlib HTTP/1.1 micro-runner (`binaric cloud`).
 - **Phase 4 — Language & Agent Ergonomics (`v0.4`, done):** Boolean prims (`not`/`and`/`or`), auto-capturing `if`/`then`/`else` `Gamma` sugar, `@name` / `#prefix` store calls, and `<name>@prev` propagation — driving `fast_tier` Cloud Lambda IR/verify errors to **`0`** (`-23%` to `-37%` `OutTok`).
 - **Phase 5 — Embedded `#![no_std]` XIP VM & Quiescent OTA Hot-Swap (`done`):** Zero-alloc `#![no_std]` `binaric-embed` crate (`25.3 KB` Flash / `4.6 KB` static SRAM on `riscv32imc`), bare-metal `qemu-system-riscv32` firmware (`rv32imac`), `242–393 B` pure/quiescent-boundary OTA swaps, and Pillar 6 benchmark vs freestanding C (`-Os`).
-- **Phase 6+ — Fine-Tuned Models, `v0.5+` Bedrock & Hardware Flashes (next):** `v0.5+` binary Bedrock contracts, synthetic verified `EditTrace` fine-tuning corpus, physical ESP32-S3/C3 Wi-Fi/MQTT OTA runner, DWARF native crash provenance, and native hierarchical graph models.
+- **Phase 6 — `v0.5` Byte Foundation & Tier-0 `Preserve` Bedrocks (`done`):** `Type::Bytes` (`#x"..."` hex literals), multi-output CSE + 14 bitwise/bytes/UTF-8 prims (`bitor`/`bitxor`/`bitnot`/`shl`/`shr_u`/`shr_s`, `bytes_*`, `str_as_bytes`/`str_from_bytes`), white-box `hex_encode` & IEEE `crc32_ieee` (`0xCBF43926`) verified 4-way identical (`Interp == std BIRC == LLVM 18 ELF + C99 bump-arena == #![no_std] XIP VM`), and all 7 `Preserve` Bedrock contracts (`kv_lookup`, constant-time `secret_eq`, `mono_now_ns`, `sleep_ms`, `stream_read`, `stream_write`, `stderr_write`).
+- **Phase 7+ — `v0.6` Bedrocks, Fine-Tuned Models & Hardware Flashes (next):** `v0.6` Sum Types (`Gamma`/`Match`), family-typed derived caps (`Key<alg>`/`Pending<T>`), synthetic verified `EditTrace` fine-tuning corpus, physical ESP32-S3/C3 Wi-Fi/MQTT OTA runner, DWARF native crash provenance, and native hierarchical graph models.
 
 ---
 

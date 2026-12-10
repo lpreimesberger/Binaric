@@ -259,12 +259,16 @@ pub fn to_host_arg(arg: EmbedHostArg<'_>) -> HostArg {
         EmbedHostArg::I64(v) => HostArg::I64(v),
         EmbedHostArg::Bool(b) => HostArg::Bool(b),
         EmbedHostArg::Str(s) => HostArg::Str(s.to_string()),
+        EmbedHostArg::Bytes(b) => HostArg::Bytes(b.to_vec()),
         EmbedHostArg::Cap(r) => HostArg::Cap(match r {
             binaric_embed::ResourceId::Stdout => ResourceId::Stdout,
             binaric_embed::ResourceId::Kv => ResourceId::Kv,
             binaric_embed::ResourceId::Secret => ResourceId::Secret,
             binaric_embed::ResourceId::Clock => ResourceId::Clock,
             binaric_embed::ResourceId::Http => ResourceId::Http,
+            binaric_embed::ResourceId::Mono => ResourceId::Mono,
+            binaric_embed::ResourceId::Stdin => ResourceId::Stdin,
+            binaric_embed::ResourceId::Stderr => ResourceId::Stderr,
         }),
     }
 }
@@ -274,12 +278,16 @@ pub fn embed_res_to_host(res: EmbedHostResult<'_>) -> HostResult {
         EmbedHostResult::I64(v) => HostResult::I64(v),
         EmbedHostResult::Bool(b) => HostResult::Bool(b),
         EmbedHostResult::Str(s) => HostResult::Str(s.to_string()),
+        EmbedHostResult::Bytes(b) => HostResult::Bytes(b.to_vec()),
         EmbedHostResult::Cap(r) => HostResult::Cap(match r {
             binaric_embed::ResourceId::Stdout => ResourceId::Stdout,
             binaric_embed::ResourceId::Kv => ResourceId::Kv,
             binaric_embed::ResourceId::Secret => ResourceId::Secret,
             binaric_embed::ResourceId::Clock => ResourceId::Clock,
             binaric_embed::ResourceId::Http => ResourceId::Http,
+            binaric_embed::ResourceId::Mono => ResourceId::Mono,
+            binaric_embed::ResourceId::Stdin => ResourceId::Stdin,
+            binaric_embed::ResourceId::Stderr => ResourceId::Stderr,
         }),
     }
 }

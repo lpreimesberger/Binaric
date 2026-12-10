@@ -9,6 +9,7 @@ use core::str;
 pub const BIRC_MAGIC: [u8; 4] = *b"BIRC";
 pub const BIRC_VERSION: u8 = 1;
 pub const FLAG_SOURCE_MAP: u8 = 1;
+pub const FLAG_BYTES_POOL: u8 = 1 << 1;
 
 pub const EFFECT_PURE: u64 = 0;
 pub const EFFECT_IO: u64 = 1 << 0;
@@ -19,6 +20,7 @@ pub const EFFECT_HTTP: u64 = 1 << 4;
 
 pub const MAX_INSTRS: usize = 256;
 pub const MAX_STRS: usize = 32;
+pub const MAX_BYTES: usize = 16;
 pub const MAX_CALLS: usize = 8;
 pub const MAX_ARGS: usize = 16;
 pub const MAX_CALL_ARGS: usize = 8;
@@ -32,6 +34,9 @@ pub enum ResourceId {
     Secret = 2,
     Clock = 3,
     Http = 4,
+    Mono = 5,
+    Stdin = 6,
+    Stderr = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +45,7 @@ pub enum ValType {
     Bool,
     Str,
     Cap(ResourceId),
+    Bytes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +63,20 @@ pub enum PrimOpTag {
     Not = 9,
     And = 10,
     Or = 11,
+    BytesLen = 12,
+    BytesEq = 13,
+    BytesConcat = 14,
+    BytesAt = 15,
+    BytesSlice = 16,
+    BytesOfU8 = 17,
+    StrAsBytes = 18,
+    StrFromBytes = 19,
+    BitOr = 20,
+    BitXor = 21,
+    BitNot = 22,
+    Shl = 23,
+    ShrU = 24,
+    ShrS = 25,
 }
 
 impl PrimOpTag {
@@ -74,6 +94,20 @@ impl PrimOpTag {
             9 => Ok(Self::Not),
             10 => Ok(Self::And),
             11 => Ok(Self::Or),
+            12 => Ok(Self::BytesLen),
+            13 => Ok(Self::BytesEq),
+            14 => Ok(Self::BytesConcat),
+            15 => Ok(Self::BytesAt),
+            16 => Ok(Self::BytesSlice),
+            17 => Ok(Self::BytesOfU8),
+            18 => Ok(Self::StrAsBytes),
+            19 => Ok(Self::StrFromBytes),
+            20 => Ok(Self::BitOr),
+            21 => Ok(Self::BitXor),
+            22 => Ok(Self::BitNot),
+            23 => Ok(Self::Shl),
+            24 => Ok(Self::ShrU),
+            25 => Ok(Self::ShrS),
             other => Err(EmbedError::BadPrimOp(other)),
         }
     }
@@ -92,6 +126,7 @@ pub enum EmbedError {
     BadPrimOp(u8),
     RegOutOfBounds,
     StrIdxOutOfBounds,
+    BytesIdxOutOfBounds,
     CallIdxOutOfBounds,
     JumpOutOfBounds,
     InvalidUtf8,
@@ -262,8 +297,12 @@ impl<'a> Reader<'a> {
                 2 => Ok(ValType::Cap(ResourceId::Secret)),
                 3 => Ok(ValType::Cap(ResourceId::Clock)),
                 4 => Ok(ValType::Cap(ResourceId::Http)),
+                5 => Ok(ValType::Cap(ResourceId::Mono)),
+                6 => Ok(ValType::Cap(ResourceId::Stdin)),
+                7 => Ok(ValType::Cap(ResourceId::Stderr)),
                 r => Err(EmbedError::BadResourceId(r)),
             },
+            4 => Ok(ValType::Bytes),
             t => Err(EmbedError::BadTypeTag(t)),
         }
     }
@@ -291,6 +330,22 @@ impl<'a> Reader<'a> {
         Ok(r)
     }
 
+    fn read_reg_list_into<const N: usize>(
+        &mut self,
+        dst: &mut [u16; N],
+        num_regs: u16,
+        cap_name: &'static str,
+    ) -> Result<usize, EmbedError> {
+        let len = self.read_u16()? as usize;
+        if len > N {
+            return Err(EmbedError::CapacityExceeded(cap_name));
+        }
+        for slot in dst.iter_mut().take(len) {
+            *slot = self.read_reg(num_regs)?;
+        }
+        Ok(len)
+    }
+
     fn skip_reg_list(&mut self, num_regs: u16) -> Result<(), EmbedError> {
         let len = self.read_u16()? as usize;
         for _ in 0..len {
@@ -312,6 +367,8 @@ pub struct XipImage<'a> {
     pub result_len: u8,
     str_slices: [(u16, u16); MAX_STRS],
     str_len: u16,
+    byte_slices: [(u16, u16); MAX_BYTES],
+    bytes_len: u16,
     call_targets: [CallTargetMeta; MAX_CALLS],
     call_len: u8,
     code_offsets: [u16; MAX_INSTRS],
@@ -345,6 +402,16 @@ impl<'a> XipImage<'a> {
         str::from_utf8(&self.bytes[start..end]).map_err(|_| EmbedError::InvalidUtf8)
     }
 
+    pub fn bytes_at(&self, idx: u16) -> Result<&'a [u8], EmbedError> {
+        if idx >= self.bytes_len {
+            return Err(EmbedError::BytesIdxOutOfBounds);
+        }
+        let (off, len) = self.byte_slices[idx as usize];
+        let start = off as usize;
+        let end = start + len as usize;
+        Ok(&self.bytes[start..end])
+    }
+
     /// Validates a `BIRC` binary slice in place (Flash/ROM XIP) and enforces `allowed_effects`.
     pub fn validate(bytes: &'a [u8], allowed_effects: u64) -> Result<Self, EmbedError> {
         if bytes.len() > u16::MAX as usize {
@@ -369,7 +436,7 @@ impl<'a> XipImage<'a> {
         }
 
         let flags = r.read_u8()?;
-        if flags & !FLAG_SOURCE_MAP != 0 {
+        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL) != 0 {
             return Err(EmbedError::UnsupportedFlags(flags));
         }
 
@@ -406,6 +473,23 @@ impl<'a> XipImage<'a> {
             let _ = str::from_utf8(raw).map_err(|_| EmbedError::InvalidUtf8)?;
             *slot = (start as u16, slen as u16);
         }
+
+        let mut byte_slices = [(0u16, 0u16); MAX_BYTES];
+        let bytes_count = if (flags & FLAG_BYTES_POOL) != 0 {
+            let count = r.read_u16()? as usize;
+            if count > MAX_BYTES {
+                return Err(EmbedError::CapacityExceeded("const_bytes"));
+            }
+            for slot in byte_slices.iter_mut().take(count) {
+                let blen = r.read_u32()? as usize;
+                let start = r.pos;
+                let _ = r.read_exact(blen)?;
+                *slot = (start as u16, blen as u16);
+            }
+            count
+        } else {
+            0
+        };
 
         let call_count = r.read_u16()? as usize;
         if call_count > MAX_CALLS {
@@ -535,6 +619,39 @@ impl<'a> XipImage<'a> {
                     let _ = r.read_reg(num_regs)?;
                     let _ = r.read_reg(num_regs)?;
                 }
+                18 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let idx = r.read_u16()? as usize;
+                    if idx >= bytes_count {
+                        return Err(EmbedError::BytesIdxOutOfBounds);
+                    }
+                }
+                19 => {
+                    let _ = PrimOpTag::from_u8(r.read_u8()?)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                20 => {
+                    let _ = PrimOpTag::from_u8(r.read_u8()?)?;
+                    let mut tmp = [0u16; MAX_CALL_ARGS];
+                    let _ = r.read_reg_list_into(&mut tmp, num_regs, "PrimMulti.args")?;
+                    let _ = r.read_reg_list_into(&mut tmp, num_regs, "PrimMulti.dsts")?;
+                }
+                21 | 22 | 25 | 26 => {
+                    for _ in 0..5 {
+                        let _ = r.read_reg(num_regs)?;
+                    }
+                }
+                23 | 24 => {
+                    for _ in 0..3 {
+                        let _ = r.read_reg(num_regs)?;
+                    }
+                }
+                27 => {
+                    for _ in 0..6 {
+                        let _ = r.read_reg(num_regs)?;
+                    }
+                }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
         }
@@ -574,6 +691,8 @@ impl<'a> XipImage<'a> {
             result_len,
             str_slices,
             str_len: str_count as u16,
+            byte_slices,
+            bytes_len: bytes_count as u16,
             call_targets,
             call_len: call_count as u8,
             code_offsets,
@@ -591,6 +710,10 @@ enum SlotVal {
     ConstStr(u16),
     /// Slice inside `VmScratch::str_arena` (for formatted/concat/cross-frame strings).
     ArenaStr { off: u16, len: u16 },
+    /// Slice inside the current frame's `XipImage` Flash buffer (zero-copy).
+    ConstBytes { off: u16, len: u16 },
+    /// Slice inside `VmScratch::str_arena` (for allocated/concat/host byte slices).
+    ArenaBytes { off: u16, len: u16 },
     Cap { resource: ResourceId, token_id: u64 },
 }
 
@@ -601,6 +724,7 @@ impl SlotVal {
             Self::I64(_) => Some(ValType::I64),
             Self::Bool(_) => Some(ValType::Bool),
             Self::ConstStr(_) | Self::ArenaStr { .. } => Some(ValType::Str),
+            Self::ConstBytes { .. } | Self::ArenaBytes { .. } => Some(ValType::Bytes),
             Self::Cap { resource, .. } => Some(ValType::Cap(*resource)),
         }
     }
@@ -611,6 +735,7 @@ pub enum HostArg<'a> {
     I64(i64),
     Bool(bool),
     Str(&'a str),
+    Bytes(&'a [u8]),
     Cap(ResourceId),
 }
 
@@ -620,6 +745,7 @@ impl<'a> HostArg<'a> {
             Self::I64(_) => ValType::I64,
             Self::Bool(_) => ValType::Bool,
             Self::Str(_) => ValType::Str,
+            Self::Bytes(_) => ValType::Bytes,
             Self::Cap(r) => ValType::Cap(*r),
         }
     }
@@ -630,6 +756,7 @@ pub enum HostResult<'a> {
     I64(i64),
     Bool(bool),
     Str(&'a str),
+    Bytes(&'a [u8]),
     Cap(ResourceId),
 }
 
@@ -650,6 +777,7 @@ pub enum SummaryVal {
     Bool(bool),
     Cap(ResourceId),
     StrLen(usize),
+    BytesLen(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -770,6 +898,56 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
         })
     }
 
+    fn push_bytes_concat(
+        &mut self,
+        image: &XipImage<'_>,
+        lhs: SlotVal,
+        rhs: SlotVal,
+        pc: u32,
+    ) -> Result<SlotVal, EmbedError> {
+        let (l_start, l_len, l_from_img) = match lhs {
+            SlotVal::ConstBytes { off, len } => (off as usize, len as usize, true),
+            SlotVal::ArenaBytes { off, len } => (off as usize, len as usize, false),
+            _ => return Err(EmbedError::TypeMismatch { pc }),
+        };
+        let (r_start, r_len, r_from_img) = match rhs {
+            SlotVal::ConstBytes { off, len } => (off as usize, len as usize, true),
+            SlotVal::ArenaBytes { off, len } => (off as usize, len as usize, false),
+            _ => return Err(EmbedError::TypeMismatch { pc }),
+        };
+        let total = l_len
+            .checked_add(r_len)
+            .ok_or(EmbedError::StringArenaOverflow { pc })?;
+        let off = self.str_used;
+        let end = off
+            .checked_add(total)
+            .ok_or(EmbedError::StringArenaOverflow { pc })?;
+        if end > STR_BUF || end > u16::MAX as usize {
+            return Err(EmbedError::StringArenaOverflow { pc });
+        }
+        if l_from_img {
+            self.str_arena[off..off + l_len]
+                .copy_from_slice(&image.bytes[l_start..l_start + l_len]);
+        } else {
+            self.str_arena.copy_within(l_start..l_start + l_len, off);
+        }
+        if r_from_img {
+            self.str_arena[off + l_len..end]
+                .copy_from_slice(&image.bytes[r_start..r_start + r_len]);
+        } else {
+            self.str_arena
+                .copy_within(r_start..r_start + r_len, off + l_len);
+        }
+        self.str_used = end;
+        if end > self.peak_str_used {
+            self.peak_str_used = end;
+        }
+        Ok(SlotVal::ArenaBytes {
+            off: off as u16,
+            len: total as u16,
+        })
+    }
+
     fn push_i64_decimal(&mut self, val: i64, pc: u32) -> Result<SlotVal, EmbedError> {
         let mut buf = [0u8; 24];
         let mut idx = buf.len();
@@ -803,6 +981,25 @@ pub trait EmbedHost {
         0
     }
     fn http_respond(&mut self, _status: i64, _body: &str) {}
+    fn kv_lookup(&mut self, _key: &str) -> (bool, i64) {
+        (false, 0)
+    }
+    fn secret_eq(&mut self, _name: &[u8], _provided: &[u8]) -> bool {
+        false
+    }
+    fn mono_now_ns(&mut self) -> i64 {
+        0
+    }
+    fn sleep_ms(&mut self, _ms: i64) {}
+    fn stream_write(&mut self, data: &[u8]) -> (bool, i64) {
+        (true, data.len() as i64)
+    }
+    fn stderr_write(&mut self, data: &[u8]) -> (bool, i64) {
+        (true, data.len() as i64)
+    }
+    fn stream_read(&mut self, _max_len: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+        (true, 0, 0)
+    }
 }
 
 pub trait EmbedResolver {
@@ -919,6 +1116,27 @@ fn resolve_str_ref<'x, const REGS: usize, const STR_BUF: usize>(
     }
 }
 
+fn resolve_bytes_ref<'x, const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    image: &'x XipImage<'_>,
+    scratch: &'x VmScratch<REGS, STR_BUF>,
+    pc: u32,
+) -> Result<&'x [u8], EmbedError> {
+    match slot {
+        SlotVal::ConstBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            Ok(&image.bytes[start..end])
+        }
+        SlotVal::ArenaBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            Ok(&scratch.str_arena[start..end])
+        }
+        _ => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ReturnedVals {
     vals: [SlotVal; MAX_ARGS],
@@ -937,8 +1155,296 @@ fn promote_for_parent<const REGS: usize, const STR_BUF: usize>(
             let (off, len) = scratch.alloc_str_bytes(s.as_bytes(), pc)?;
             Ok(SlotVal::ArenaStr { off, len })
         }
+        SlotVal::ConstBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            let (new_off, new_len) = scratch.alloc_str_bytes(&callee.bytes[start..end], pc)?;
+            Ok(SlotVal::ArenaBytes {
+                off: new_off,
+                len: new_len,
+            })
+        }
         other => Ok(other),
     }
+}
+
+#[derive(Clone, Copy)]
+struct FrameWindow {
+    reg_base: usize,
+    nregs: u16,
+    pc_u32: u32,
+}
+
+fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
+    ptag: PrimOpTag,
+    arg_regs: &[u16],
+    dst_regs: &[u16],
+    image: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fw: FrameWindow,
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    match ptag {
+        PrimOpTag::Add
+        | PrimOpTag::Sub
+        | PrimOpTag::Mul
+        | PrimOpTag::BitAnd
+        | PrimOpTag::Eq
+        | PrimOpTag::Lt
+        | PrimOpTag::BitOr
+        | PrimOpTag::BitXor
+        | PrimOpTag::Shl
+        | PrimOpTag::ShrU
+        | PrimOpTag::ShrS => {
+            if arg_regs.len() != 2 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let a = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let b = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let sh = (b & 63) as u32;
+            let out = match ptag {
+                PrimOpTag::Add => SlotVal::I64(a.wrapping_add(b)),
+                PrimOpTag::Sub => SlotVal::I64(a.wrapping_sub(b)),
+                PrimOpTag::Mul => SlotVal::I64(a.wrapping_mul(b)),
+                PrimOpTag::BitAnd => SlotVal::I64(a & b),
+                PrimOpTag::Eq => SlotVal::Bool(a == b),
+                PrimOpTag::Lt => SlotVal::Bool(a < b),
+                PrimOpTag::BitOr => SlotVal::I64(a | b),
+                PrimOpTag::BitXor => SlotVal::I64(a ^ b),
+                PrimOpTag::Shl => SlotVal::I64(a.wrapping_shl(sh)),
+                PrimOpTag::ShrU => SlotVal::I64(((a as u64).wrapping_shr(sh)) as i64),
+                PrimOpTag::ShrS => SlotVal::I64(a.wrapping_shr(sh)),
+                _ => unreachable!(),
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], out)?;
+        }
+        PrimOpTag::BitNot => {
+            if arg_regs.len() != 1 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let a = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::I64(!a))?;
+        }
+        PrimOpTag::StrEq => {
+            if arg_regs.len() != 2 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let sa_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let sb_slot = read_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let a = resolve_str_ref(sa_slot, image, scratch, pc_u32)?;
+            let b = resolve_str_ref(sb_slot, image, scratch, pc_u32)?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(a == b))?;
+        }
+        PrimOpTag::StrConcat => {
+            if arg_regs.len() != 2 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let sa_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let sb_slot = read_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let out = scratch.push_concat(image, sa_slot, sb_slot, pc_u32)?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], out)?;
+        }
+        PrimOpTag::I64ToStr => {
+            if arg_regs.is_empty() || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let a = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let out = scratch.push_i64_decimal(a, pc_u32)?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], out)?;
+        }
+        PrimOpTag::Not => {
+            if arg_regs.is_empty() || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let a = read_bool_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(!a))?;
+        }
+        PrimOpTag::And | PrimOpTag::Or => {
+            if arg_regs.len() != 2 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let a = read_bool_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let b = read_bool_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let out = if matches!(ptag, PrimOpTag::And) {
+                a && b
+            } else {
+                a || b
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(out))?;
+        }
+        PrimOpTag::BytesLen => {
+            if arg_regs.len() != 1 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let len = resolve_bytes_ref(slot, image, scratch, pc_u32)?.len();
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                dst_regs[0],
+                SlotVal::I64(len as i64),
+            )?;
+        }
+        PrimOpTag::BytesEq => {
+            if arg_regs.len() != 2 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let sa = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let sb = read_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let a = resolve_bytes_ref(sa, image, scratch, pc_u32)?;
+            let b = resolve_bytes_ref(sb, image, scratch, pc_u32)?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(a == b))?;
+        }
+        PrimOpTag::BytesConcat => {
+            if arg_regs.len() != 2 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let sa = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let sb = read_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let out = scratch.push_bytes_concat(image, sa, sb, pc_u32)?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], out)?;
+        }
+        PrimOpTag::BytesAt => {
+            if arg_regs.len() != 2 || dst_regs.len() != 2 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let b_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let idx = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let bytes = resolve_bytes_ref(b_slot, image, scratch, pc_u32)?;
+            let (ok, val) = if idx >= 0 {
+                if let Ok(iu) = usize::try_from(idx) {
+                    if let Some(&byte) = bytes.get(iu) {
+                        (true, byte as i64)
+                    } else {
+                        (false, 0)
+                    }
+                } else {
+                    (false, 0)
+                }
+            } else {
+                (false, 0)
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, dst_regs[1], SlotVal::I64(val))?;
+        }
+        PrimOpTag::BytesSlice => {
+            if arg_regs.len() != 3 || dst_regs.len() != 2 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let b_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let start = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let len = read_i64_slot(scratch, reg_base, nregs, arg_regs[2], pc_u32)?;
+            let empty = SlotVal::ArenaBytes { off: 0, len: 0 };
+            let (blen, is_const, base_off) = match b_slot {
+                SlotVal::ConstBytes { off, len: l } => (l as usize, true, off),
+                SlotVal::ArenaBytes { off, len: l } => (l as usize, false, off),
+                _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+            };
+            let (ok, slice_slot) = if start >= 0 && len >= 0 {
+                if let (Ok(su), Ok(lu)) = (usize::try_from(start), usize::try_from(len)) {
+                    if let Some(end) = su.checked_add(lu) {
+                        if end <= blen {
+                            let out = if is_const {
+                                SlotVal::ConstBytes {
+                                    off: base_off + su as u16,
+                                    len: lu as u16,
+                                }
+                            } else {
+                                SlotVal::ArenaBytes {
+                                    off: base_off + su as u16,
+                                    len: lu as u16,
+                                }
+                            };
+                            (true, out)
+                        } else {
+                            (false, empty)
+                        }
+                    } else {
+                        (false, empty)
+                    }
+                } else {
+                    (false, empty)
+                }
+            } else {
+                (false, empty)
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, dst_regs[1], slice_slot)?;
+        }
+        PrimOpTag::BytesOfU8 => {
+            if arg_regs.len() != 1 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let v = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let byte = [(v & 0xff) as u8];
+            let (off, len) = scratch.alloc_str_bytes(&byte, pc_u32)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                dst_regs[0],
+                SlotVal::ArenaBytes { off, len },
+            )?;
+        }
+        PrimOpTag::StrAsBytes => {
+            if arg_regs.len() != 1 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let s_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let out = match s_slot {
+                SlotVal::ConstStr(idx) => {
+                    let _ = image.str_at(idx)?;
+                    let (off, len) = image.str_slices[idx as usize];
+                    SlotVal::ConstBytes { off, len }
+                }
+                SlotVal::ArenaStr { off, len } => SlotVal::ArenaBytes { off, len },
+                _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], out)?;
+        }
+        PrimOpTag::StrFromBytes => {
+            if arg_regs.len() != 1 || dst_regs.len() != 2 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let b_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let (ok, str_slot) = match b_slot {
+                SlotVal::ConstBytes { off, len } => {
+                    let start = off as usize;
+                    let end = start + len as usize;
+                    if str::from_utf8(&image.bytes[start..end]).is_ok() {
+                        let (aoff, alen) = scratch.alloc_str_bytes(&image.bytes[start..end], pc_u32)?;
+                        (
+                            true,
+                            SlotVal::ArenaStr {
+                                off: aoff,
+                                len: alen,
+                            },
+                        )
+                    } else {
+                        (false, SlotVal::ArenaStr { off: 0, len: 0 })
+                    }
+                }
+                SlotVal::ArenaBytes { off, len } => {
+                    let start = off as usize;
+                    let end = start + len as usize;
+                    if str::from_utf8(&scratch.str_arena[start..end]).is_ok() {
+                        (true, SlotVal::ArenaStr { off, len })
+                    } else {
+                        (false, SlotVal::ArenaStr { off: 0, len: 0 })
+                    }
+                }
+                _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, dst_regs[1], str_slot)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1028,69 +1534,18 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 let dst = r.read_u16()?;
                 let lhs = r.read_u16()?;
                 let rhs = r.read_u16()?;
-                let out = match ptag {
-                    PrimOpTag::Add => {
-                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::I64(a.wrapping_add(b))
-                    }
-                    PrimOpTag::Sub => {
-                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::I64(a.wrapping_sub(b))
-                    }
-                    PrimOpTag::Mul => {
-                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::I64(a.wrapping_mul(b))
-                    }
-                    PrimOpTag::BitAnd => {
-                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::I64(a & b)
-                    }
-                    PrimOpTag::Eq => {
-                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::Bool(a == b)
-                    }
-                    PrimOpTag::Lt => {
-                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::Bool(a < b)
-                    }
-                    PrimOpTag::StrEq => {
-                        let sa_slot = read_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let sb_slot = read_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        let a = resolve_str_ref(sa_slot, image, scratch, pc_u32)?;
-                        let b = resolve_str_ref(sb_slot, image, scratch, pc_u32)?;
-                        SlotVal::Bool(a == b)
-                    }
-                    PrimOpTag::StrConcat => {
-                        let sa_slot = read_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let sb_slot = read_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        scratch.push_concat(image, sa_slot, sb_slot, pc_u32)?
-                    }
-                    PrimOpTag::I64ToStr => {
-                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        scratch.push_i64_decimal(a, pc_u32)?
-                    }
-                    PrimOpTag::Not => {
-                        let a = read_bool_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        SlotVal::Bool(!a)
-                    }
-                    PrimOpTag::And => {
-                        let a = read_bool_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_bool_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::Bool(a && b)
-                    }
-                    PrimOpTag::Or => {
-                        let a = read_bool_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
-                        let b = read_bool_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
-                        SlotVal::Bool(a || b)
-                    }
-                };
-                write_slot(scratch, reg_base, nregs, dst, out)?;
+                eval_embed_prim(
+                    ptag,
+                    &[lhs, rhs],
+                    &[dst],
+                    image,
+                    scratch,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                )?;
                 pc += 1;
             }
             5 => {
@@ -1400,6 +1855,260 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 write_slot(scratch, reg_base, nregs, dst, SlotVal::Bool(!v))?;
                 pc += 1;
             }
+            18 => {
+                // ConstBytes (zero-copy slice into XIP image)
+                let dst = r.read_u16()?;
+                let bytes_idx = r.read_u16()?;
+                if bytes_idx >= image.bytes_len {
+                    return Err(EmbedError::BytesIdxOutOfBounds);
+                }
+                let (off, len) = image.byte_slices[bytes_idx as usize];
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    dst,
+                    SlotVal::ConstBytes { off, len },
+                )?;
+                pc += 1;
+            }
+            19 => {
+                // PrimUnary
+                let ptag = PrimOpTag::from_u8(r.read_u8()?)?;
+                let dst = r.read_u16()?;
+                let src = r.read_u16()?;
+                eval_embed_prim(
+                    ptag,
+                    &[src],
+                    &[dst],
+                    image,
+                    scratch,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                )?;
+                pc += 1;
+            }
+            20 => {
+                // PrimMulti
+                let ptag = PrimOpTag::from_u8(r.read_u8()?)?;
+                let mut arg_regs = [0u16; MAX_CALL_ARGS];
+                let argc = r.read_reg_list_into(&mut arg_regs, nregs, "PrimMulti.args")?;
+                let mut dst_regs = [0u16; MAX_CALL_ARGS];
+                let dstc = r.read_reg_list_into(&mut dst_regs, nregs, "PrimMulti.dsts")?;
+                eval_embed_prim(
+                    ptag,
+                    &arg_regs[..argc],
+                    &dst_regs[..dstc],
+                    image,
+                    scratch,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                )?;
+                pc += 1;
+            }
+            21 => {
+                // KvLookup
+                let cap_dst = r.read_u16()?;
+                let hit_dst = r.read_u16()?;
+                let val_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let key = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Kv, pc_u32)?;
+                let key_slot = read_slot(scratch, reg_base, nregs, key, pc_u32)?;
+                let k = resolve_str_ref(key_slot, image, scratch, pc_u32)?;
+                let (hit, v) = host.kv_lookup(k);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Kv,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, hit_dst, SlotVal::Bool(hit))?;
+                write_slot(scratch, reg_base, nregs, val_dst, SlotVal::I64(v))?;
+                pc += 1;
+            }
+            22 => {
+                // SecretEq
+                let cap_dst = r.read_u16()?;
+                let eq_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let name = r.read_u16()?;
+                let provided = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Secret, pc_u32)?;
+                let name_slot = read_slot(scratch, reg_base, nregs, name, pc_u32)?;
+                let prov_slot = read_slot(scratch, reg_base, nregs, provided, pc_u32)?;
+                let nm = resolve_bytes_ref(name_slot, image, scratch, pc_u32)?;
+                let prov = resolve_bytes_ref(prov_slot, image, scratch, pc_u32)?;
+                let eq = host.secret_eq(nm, prov);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Secret,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, eq_dst, SlotVal::Bool(eq))?;
+                pc += 1;
+            }
+            23 => {
+                // MonoNowNs
+                let cap_dst = r.read_u16()?;
+                let ns_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Mono, pc_u32)?;
+                let ns = host.mono_now_ns();
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Mono,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, ns_dst, SlotVal::I64(ns))?;
+                pc += 1;
+            }
+            24 => {
+                // SleepMs
+                let cap_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let ms = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Mono, pc_u32)?;
+                let ms_v = read_i64_slot(scratch, reg_base, nregs, ms, pc_u32)?;
+                host.sleep_ms(ms_v);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Mono,
+                        token_id,
+                    },
+                )?;
+                pc += 1;
+            }
+            25 => {
+                // StreamWrite
+                let cap_dst = r.read_u16()?;
+                let ok_dst = r.read_u16()?;
+                let n_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let data = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stdout, pc_u32)?;
+                let data_slot = read_slot(scratch, reg_base, nregs, data, pc_u32)?;
+                let d = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+                let (ok, n) = host.stream_write(d);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Stdout,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, ok_dst, SlotVal::Bool(ok))?;
+                write_slot(scratch, reg_base, nregs, n_dst, SlotVal::I64(n))?;
+                pc += 1;
+            }
+            26 => {
+                // StderrWrite
+                let cap_dst = r.read_u16()?;
+                let ok_dst = r.read_u16()?;
+                let n_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let data = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stderr, pc_u32)?;
+                let data_slot = read_slot(scratch, reg_base, nregs, data, pc_u32)?;
+                let d = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+                let (ok, n) = host.stderr_write(d);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Stderr,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, ok_dst, SlotVal::Bool(ok))?;
+                write_slot(scratch, reg_base, nregs, n_dst, SlotVal::I64(n))?;
+                pc += 1;
+            }
+            27 => {
+                // StreamRead
+                let cap_dst = r.read_u16()?;
+                let ok_dst = r.read_u16()?;
+                let data_dst = r.read_u16()?;
+                let err_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let max_len = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stdin, pc_u32)?;
+                let max_l = read_i64_slot(scratch, reg_base, nregs, max_len, pc_u32)?;
+                let off = scratch.str_used;
+                let max_avail = STR_BUF.saturating_sub(off);
+                let req_cap = if max_l <= 0 {
+                    0
+                } else {
+                    usize::try_from(max_l).unwrap_or(max_avail).min(max_avail)
+                };
+                let (ok, written, err_code) =
+                    host.stream_read(max_l, &mut scratch.str_arena[off..off + req_cap]);
+                if written > req_cap {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                let data_slot = if ok {
+                    scratch.str_used = off + written;
+                    if scratch.str_used > scratch.peak_str_used {
+                        scratch.peak_str_used = scratch.str_used;
+                    }
+                    SlotVal::ArenaBytes {
+                        off: off as u16,
+                        len: written as u16,
+                    }
+                } else {
+                    SlotVal::ArenaBytes { off: 0, len: 0 }
+                };
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Stdin,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, ok_dst, SlotVal::Bool(ok))?;
+                write_slot(scratch, reg_base, nregs, data_dst, data_slot)?;
+                write_slot(scratch, reg_base, nregs, err_dst, SlotVal::I64(err_code))?;
+                pc += 1;
+            }
             other => return Err(EmbedError::BadOpcode(other)),
         }
     }
@@ -1436,6 +2145,10 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
             HostArg::Str(s) => {
                 let (off, len) = scratch.alloc_str_bytes(s.as_bytes(), 0)?;
                 SlotVal::ArenaStr { off, len }
+            }
+            HostArg::Bytes(b) => {
+                let (off, len) = scratch.alloc_str_bytes(b, 0)?;
+                SlotVal::ArenaBytes { off, len }
             }
             HostArg::Cap(resource) => {
                 let token_id = next_token_id;
@@ -1503,6 +2216,16 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
                 let s = str::from_utf8(&scratch.str_arena[start..end])
                     .map_err(|_| EmbedError::InvalidUtf8)?;
                 HostResult::Str(s)
+            }
+            SlotVal::ConstBytes { off, len } => {
+                let start = off as usize;
+                let end = start + len as usize;
+                HostResult::Bytes(&image.bytes[start..end])
+            }
+            SlotVal::ArenaBytes { off, len } => {
+                let start = off as usize;
+                let end = start + len as usize;
+                HostResult::Bytes(&scratch.str_arena[start..end])
             }
             SlotVal::Cap { resource, .. } => HostResult::Cap(resource),
             SlotVal::Empty => return Err(EmbedError::UninitializedReg { pc: 0 }),
@@ -1749,6 +2472,7 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
                             HostResult::Bool(b) => SummaryVal::Bool(b),
                             HostResult::Cap(r) => SummaryVal::Cap(r),
                             HostResult::Str(s) => SummaryVal::StrLen(s.len()),
+                            HostResult::Bytes(b) => SummaryVal::BytesLen(b.len()),
                         };
                     }
                     ExecSummary {

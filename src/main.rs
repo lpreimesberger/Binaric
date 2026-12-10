@@ -397,13 +397,17 @@ fn parse_type_token(raw: &str) -> Result<Type, String> {
         "i64" => Ok(Type::I64),
         "bool" => Ok(Type::Bool),
         "str" => Ok(Type::Str),
+        "bytes" => Ok(Type::Bytes),
         "cap:stdout" | "cap(stdout)" | "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
         "cap:kv" | "cap(kv)" | "kv" => Ok(Type::Cap(ResourceId::Kv)),
         "cap:secret" | "cap(secret)" | "secret" => Ok(Type::Cap(ResourceId::Secret)),
         "cap:clock" | "cap(clock)" | "clock" => Ok(Type::Cap(ResourceId::Clock)),
         "cap:http" | "cap(http)" | "http" => Ok(Type::Cap(ResourceId::Http)),
+        "cap:mono" | "cap(mono)" | "mono" => Ok(Type::Cap(ResourceId::Mono)),
+        "cap:stdin" | "cap(stdin)" | "stdin" => Ok(Type::Cap(ResourceId::Stdin)),
+        "cap:stderr" | "cap(stderr)" | "stderr" => Ok(Type::Cap(ResourceId::Stderr)),
         other => Err(format!(
-            "unknown type '{other}' (expected i64, bool, str, cap:stdout, cap:kv, cap:secret, cap:clock, or cap:http)"
+            "unknown type '{other}' (expected i64, bool, str, bytes, cap:stdout, cap:kv, cap:secret, cap:clock, cap:http, cap:mono, cap:stdin, or cap:stderr)"
         )),
     }
 }
@@ -414,6 +418,30 @@ fn parse_type_csv(raw: &str) -> Result<Vec<Type>, String> {
         return Ok(Vec::new());
     }
     trimmed.split(',').map(parse_type_token).collect()
+}
+
+fn decode_hex_str(hex: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(format!("hex byte literal must have even length: '{hex}'"));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+        let b = u8::from_str_radix(s, 16)
+            .map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 fn parse_host_arg(raw: &str, expected: Type, idx: usize) -> Result<HostArg, String> {
@@ -428,6 +456,18 @@ fn parse_host_arg(raw: &str, expected: Type, idx: usize) -> Result<HostArg, Stri
             _ => Err(format!("arg {idx} expected bool (true/false), got '{raw}'")),
         },
         Type::Str => Ok(HostArg::Str(raw.to_string())),
+        Type::Bytes => {
+            if let Some(rest) = raw.strip_prefix("#x\"") {
+                let Some(hex) = rest.strip_suffix('"') else {
+                    return Err(format!("arg {idx} unterminated #x\"...\" bytes literal"));
+                };
+                decode_hex_str(hex).map(HostArg::Bytes)
+            } else if let Some(hex) = raw.strip_prefix("0x") {
+                decode_hex_str(hex).map(HostArg::Bytes)
+            } else {
+                Ok(HostArg::Bytes(raw.as_bytes().to_vec()))
+            }
+        }
         Type::Cap(ResourceId::Stdout) => match raw.trim().to_ascii_lowercase().as_str() {
             "cap:stdout" | "cap(stdout)" | "stdout" => Ok(HostArg::Cap(ResourceId::Stdout)),
             _ => Err(format!("arg {idx} expected cap:stdout, got '{raw}'")),
@@ -448,6 +488,18 @@ fn parse_host_arg(raw: &str, expected: Type, idx: usize) -> Result<HostArg, Stri
             "cap:http" | "cap(http)" | "http" => Ok(HostArg::Cap(ResourceId::Http)),
             _ => Err(format!("arg {idx} expected cap:http, got '{raw}'")),
         },
+        Type::Cap(ResourceId::Mono) => match raw.trim().to_ascii_lowercase().as_str() {
+            "cap:mono" | "cap(mono)" | "mono" => Ok(HostArg::Cap(ResourceId::Mono)),
+            _ => Err(format!("arg {idx} expected cap:mono, got '{raw}'")),
+        },
+        Type::Cap(ResourceId::Stdin) => match raw.trim().to_ascii_lowercase().as_str() {
+            "cap:stdin" | "cap(stdin)" | "stdin" => Ok(HostArg::Cap(ResourceId::Stdin)),
+            _ => Err(format!("arg {idx} expected cap:stdin, got '{raw}'")),
+        },
+        Type::Cap(ResourceId::Stderr) => match raw.trim().to_ascii_lowercase().as_str() {
+            "cap:stderr" | "cap(stderr)" | "stderr" => Ok(HostArg::Cap(ResourceId::Stderr)),
+            _ => Err(format!("arg {idx} expected cap:stderr, got '{raw}'")),
+        },
     }
 }
 
@@ -458,11 +510,15 @@ fn format_host_results(results: &[HostResult]) -> Vec<String> {
             HostResult::I64(v) => format!("I64({v})"),
             HostResult::Bool(b) => format!("Bool({b})"),
             HostResult::Str(s) => format!("Str({s:?})"),
+            HostResult::Bytes(b) => format!("Bytes(#x\"{}\")", format_hex_bytes(b)),
             HostResult::Cap(ResourceId::Stdout) => "Cap(Stdout)".to_string(),
             HostResult::Cap(ResourceId::Kv) => "Cap(Kv)".to_string(),
             HostResult::Cap(ResourceId::Secret) => "Cap(Secret)".to_string(),
             HostResult::Cap(ResourceId::Clock) => "Cap(Clock)".to_string(),
             HostResult::Cap(ResourceId::Http) => "Cap(Http)".to_string(),
+            HostResult::Cap(ResourceId::Mono) => "Cap(Mono)".to_string(),
+            HostResult::Cap(ResourceId::Stdin) => "Cap(Stdin)".to_string(),
+            HostResult::Cap(ResourceId::Stderr) => "Cap(Stderr)".to_string(),
         })
         .collect()
 }
@@ -492,11 +548,15 @@ fn format_type_compact(ty: Type) -> &'static str {
         Type::I64 => "i64",
         Type::Bool => "bool",
         Type::Str => "str",
+        Type::Bytes => "bytes",
         Type::Cap(ResourceId::Stdout) => "cap:stdout",
         Type::Cap(ResourceId::Kv) => "cap:kv",
         Type::Cap(ResourceId::Secret) => "cap:secret",
         Type::Cap(ResourceId::Clock) => "cap:clock",
         Type::Cap(ResourceId::Http) => "cap:http",
+        Type::Cap(ResourceId::Mono) => "cap:mono",
+        Type::Cap(ResourceId::Stdin) => "cap:stdin",
+        Type::Cap(ResourceId::Stderr) => "cap:stderr",
     }
 }
 
@@ -1708,6 +1768,7 @@ fn format_combined_output(stdout_lines: &[String], results: &[HostResult]) -> St
             HostResult::I64(v) => lines.push(v.to_string()),
             HostResult::Bool(b) => lines.push(b.to_string()),
             HostResult::Str(s) => lines.push(s.clone()),
+            HostResult::Bytes(b) => lines.push(format!("#x\"{}\"", format_hex_bytes(b))),
             HostResult::Cap(_) => {}
         }
     }

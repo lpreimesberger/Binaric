@@ -350,6 +350,11 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
                     payload.extend_from_slice(&(s.len() as u32).to_le_bytes());
                     payload.extend_from_slice(s.as_bytes());
                 }
+                Lit::Bytes(b) => {
+                    payload.push(3u8);
+                    payload.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(b);
+                }
             }
             (0u8, payload)
         }
@@ -367,6 +372,20 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
                 PrimOp::Not => 9u8,
                 PrimOp::And => 10u8,
                 PrimOp::Or => 11u8,
+                PrimOp::BytesLen => 12u8,
+                PrimOp::BytesEq => 13u8,
+                PrimOp::BytesConcat => 14u8,
+                PrimOp::BytesAt => 15u8,
+                PrimOp::BytesSlice => 16u8,
+                PrimOp::BytesOfU8 => 17u8,
+                PrimOp::StrAsBytes => 18u8,
+                PrimOp::StrFromBytes => 19u8,
+                PrimOp::BitOr => 20u8,
+                PrimOp::BitXor => 21u8,
+                PrimOp::BitNot => 22u8,
+                PrimOp::Shl => 23u8,
+                PrimOp::ShrU => 24u8,
+                PrimOp::ShrS => 25u8,
             });
             (1u8, payload)
         }
@@ -378,6 +397,13 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
                 BedrockId::SecretGet => 3u8,
                 BedrockId::ClockNowMs => 4u8,
                 BedrockId::HttpRespond => 5u8,
+                BedrockId::KvLookup => 6u8,
+                BedrockId::SecretEq => 7u8,
+                BedrockId::MonoNowNs => 8u8,
+                BedrockId::SleepMs => 9u8,
+                BedrockId::StreamWrite => 10u8,
+                BedrockId::StderrWrite => 11u8,
+                BedrockId::StreamRead => 12u8,
             });
             (2u8, payload)
         }
@@ -470,6 +496,7 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
         Type::I64 => out.push(0u8),
         Type::Bool => out.push(1u8),
         Type::Str => out.push(2u8),
+        Type::Bytes => out.push(4u8),
         Type::Cap(ResourceId::Stdout) => {
             out.push(3u8);
             out.push(0u8);
@@ -489,6 +516,18 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
         Type::Cap(ResourceId::Http) => {
             out.push(3u8);
             out.push(4u8);
+        }
+        Type::Cap(ResourceId::Mono) => {
+            out.push(3u8);
+            out.push(5u8);
+        }
+        Type::Cap(ResourceId::Stdin) => {
+            out.push(3u8);
+            out.push(6u8);
+        }
+        Type::Cap(ResourceId::Stderr) => {
+            out.push(3u8);
+            out.push(7u8);
         }
     }
 }
@@ -1193,5 +1232,49 @@ mod tests {
         let c_kv = canonicalize_and_hash(&kv_prog).unwrap();
         assert_eq!(c_kv.derived_effects, EffectMask::KV);
         assert_eq!(c_kv.program.regions[&body].nodes, vec![k_val, k_str, put, get]);
+    }
+
+    #[test]
+    fn multi_output_primop_cse_rewrites_all_ports() {
+        let mut prog = Program::new_with_holes(
+            EffectMask::PURE,
+            vec![Type::Bytes, Type::I64],
+            vec![Type::Bool, Type::I64],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+
+        let n_at1 = NodeId(0);
+        let n_at2 = NodeId(1);
+        let inputs = vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)];
+        prog.nodes.insert(
+            n_at1,
+            Node {
+                id: n_at1,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::BytesAt),
+                inputs: inputs.clone(),
+            },
+        );
+        prog.nodes.insert(
+            n_at2,
+            Node {
+                id: n_at2,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::BytesAt),
+                inputs,
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![n_at1, n_at2];
+        reg.result_srcs = vec![SrcPort::NodeOut(n_at1, 0), SrcPort::NodeOut(n_at2, 1)];
+
+        let committed = canonicalize_and_hash(&prog).expect("multi-output CSE succeeds");
+        assert_eq!(committed.program.regions[&body].nodes.len(), 1);
+        let winner = committed.program.regions[&body].nodes[0];
+        assert_eq!(
+            committed.program.regions[&body].result_srcs,
+            vec![SrcPort::NodeOut(winner, 0), SrcPort::NodeOut(winner, 1)]
+        );
     }
 }

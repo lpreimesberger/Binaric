@@ -81,11 +81,15 @@ fn format_type(ty: Type) -> &'static str {
         Type::I64 => "i64",
         Type::Bool => "bool",
         Type::Str => "str",
+        Type::Bytes => "bytes",
         Type::Cap(ResourceId::Stdout) => "(cap stdout)",
         Type::Cap(ResourceId::Kv) => "(cap kv)",
         Type::Cap(ResourceId::Secret) => "(cap secret)",
         Type::Cap(ResourceId::Clock) => "(cap clock)",
         Type::Cap(ResourceId::Http) => "(cap http)",
+        Type::Cap(ResourceId::Mono) => "(cap mono)",
+        Type::Cap(ResourceId::Stdin) => "(cap stdin)",
+        Type::Cap(ResourceId::Stderr) => "(cap stderr)",
     }
 }
 
@@ -247,6 +251,15 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 Lit::I64(v) => format!("i64 {v}"),
                 Lit::Bool(b) => format!("bool {b}"),
                 Lit::Str(s) => format!("str {}", escape_str(s)),
+                Lit::Bytes(b) => {
+                    let mut hex = String::with_capacity(b.len() * 2 + 4);
+                    hex.push_str("#x\"");
+                    for byte in b {
+                        let _ = write!(hex, "{byte:02x}");
+                    }
+                    hex.push('"');
+                    format!("bytes {hex}")
+                }
             };
             let _ = write!(out, "({lhs} (const {lit_str}))");
         }
@@ -264,6 +277,20 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 PrimOp::Not => "not",
                 PrimOp::And => "and",
                 PrimOp::Or => "or",
+                PrimOp::BytesLen => "bytes_len",
+                PrimOp::BytesEq => "bytes_eq",
+                PrimOp::BytesConcat => "bytes_concat",
+                PrimOp::BytesAt => "bytes_at",
+                PrimOp::BytesSlice => "bytes_slice",
+                PrimOp::BytesOfU8 => "bytes_of_u8",
+                PrimOp::StrAsBytes => "str_as_bytes",
+                PrimOp::StrFromBytes => "str_from_bytes",
+                PrimOp::BitOr => "bitor",
+                PrimOp::BitXor => "bitxor",
+                PrimOp::BitNot => "bitnot",
+                PrimOp::Shl => "shl",
+                PrimOp::ShrU => "shr_u",
+                PrimOp::ShrS => "shr_s",
             };
             let args: Vec<String> = node
                 .inputs
@@ -303,6 +330,41 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 let status = format_src(prog, node.inputs[1]);
                 let body = format_src(prog, node.inputs[2]);
                 let _ = write!(out, "({lhs} (bedrock http_respond {cap} {status} {body}))");
+            }
+            BedrockId::KvLookup => {
+                let cap = format_src(prog, node.inputs[0]);
+                let key = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock kv_lookup {cap} {key}))");
+            }
+            BedrockId::SecretEq => {
+                let cap = format_src(prog, node.inputs[0]);
+                let name = format_src(prog, node.inputs[1]);
+                let provided = format_src(prog, node.inputs[2]);
+                let _ = write!(out, "({lhs} (bedrock secret_eq {cap} {name} {provided}))");
+            }
+            BedrockId::MonoNowNs => {
+                let cap = format_src(prog, node.inputs[0]);
+                let _ = write!(out, "({lhs} (bedrock mono_now_ns {cap}))");
+            }
+            BedrockId::SleepMs => {
+                let cap = format_src(prog, node.inputs[0]);
+                let ms = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock sleep_ms {cap} {ms}))");
+            }
+            BedrockId::StreamWrite => {
+                let cap = format_src(prog, node.inputs[0]);
+                let data = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock stream_write {cap} {data}))");
+            }
+            BedrockId::StderrWrite => {
+                let cap = format_src(prog, node.inputs[0]);
+                let data = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock stderr_write {cap} {data}))");
+            }
+            BedrockId::StreamRead => {
+                let cap = format_src(prog, node.inputs[0]);
+                let max_len = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock stream_read {cap} {max_len}))");
             }
         },
         NodeKind::Call {
@@ -411,6 +473,7 @@ enum TokenKind {
     RBracket,
     Arrow,
     Str(String),
+    HexBytes(Vec<u8>),
     Atom(String),
 }
 
@@ -580,6 +643,61 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 }
                 tokens.push(Token {
                     kind: TokenKind::Str(s),
+                    line: tok_line,
+                    col: tok_col,
+                });
+            }
+            _ if ch == '#' && input[idx..].starts_with("#x\"") => {
+                chars.next();
+                advance_pos('#', &mut line, &mut col);
+                chars.next();
+                advance_pos('x', &mut line, &mut col);
+                chars.next();
+                advance_pos('"', &mut line, &mut col);
+                let mut hex = String::new();
+                let mut closed = false;
+                for (_, c) in chars.by_ref() {
+                    advance_pos(c, &mut line, &mut col);
+                    if c == '"' {
+                        closed = true;
+                        break;
+                    }
+                    hex.push(c);
+                }
+                if !closed {
+                    return Err(ParseError::at(
+                        tok_line,
+                        tok_col,
+                        "unterminated #x\"...\" hex bytes literal",
+                    ));
+                }
+                if !hex.len().is_multiple_of(2) {
+                    return Err(ParseError::at(
+                        tok_line,
+                        tok_col,
+                        format!("hex literal #x\"{hex}\" must have an even number of digits"),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(hex.len() / 2);
+                for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+                    let hi = (pair[0] as char).to_digit(16).ok_or_else(|| {
+                        ParseError::at(
+                            tok_line,
+                            tok_col,
+                            format!("invalid hex digit at byte {i} in #x\"{hex}\""),
+                        )
+                    })?;
+                    let lo = (pair[1] as char).to_digit(16).ok_or_else(|| {
+                        ParseError::at(
+                            tok_line,
+                            tok_col,
+                            format!("invalid hex digit at byte {i} in #x\"{hex}\""),
+                        )
+                    })?;
+                    bytes.push(((hi << 4) | lo) as u8);
+                }
+                tokens.push(Token {
+                    kind: TokenKind::HexBytes(bytes),
                     line: tok_line,
                     col: tok_col,
                 });
@@ -896,6 +1014,7 @@ impl<'a> Parser<'a> {
                 "i64" => Ok(Type::I64),
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
+                "bytes" => Ok(Type::Bytes),
                 other => Err(ParseError::at(
                     tok.line,
                     tok.col,
@@ -911,6 +1030,9 @@ impl<'a> Parser<'a> {
                     "secret" => ResourceId::Secret,
                     "clock" => ResourceId::Clock,
                     "http" => ResourceId::Http,
+                    "mono" => ResourceId::Mono,
+                    "stdin" => ResourceId::Stdin,
+                    "stderr" => ResourceId::Stderr,
                     other => {
                         return Err(ParseError::at(
                             line,
@@ -1283,6 +1405,21 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
+                    "bytes" => {
+                        let tok = self.next("hex bytes literal (#x\"...\")")?;
+                        match tok.kind {
+                            TokenKind::HexBytes(b) => Lit::Bytes(b),
+                            other => {
+                                return Err(ParseError::at(
+                                    tok.line,
+                                    tok.col,
+                                    format!(
+                                        "expected #x\"...\" hex bytes literal, found {other:?}"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     other => {
                         return Err(ParseError::at(
                             tline,
@@ -1309,6 +1446,20 @@ impl<'a> Parser<'a> {
                     "not" => PrimOp::Not,
                     "and" => PrimOp::And,
                     "or" => PrimOp::Or,
+                    "bytes_len" => PrimOp::BytesLen,
+                    "bytes_eq" => PrimOp::BytesEq,
+                    "bytes_concat" => PrimOp::BytesConcat,
+                    "bytes_at" => PrimOp::BytesAt,
+                    "bytes_slice" => PrimOp::BytesSlice,
+                    "bytes_of_u8" => PrimOp::BytesOfU8,
+                    "str_as_bytes" => PrimOp::StrAsBytes,
+                    "str_from_bytes" => PrimOp::StrFromBytes,
+                    "bitor" => PrimOp::BitOr,
+                    "bitxor" => PrimOp::BitXor,
+                    "bitnot" => PrimOp::BitNot,
+                    "shl" => PrimOp::Shl,
+                    "shr_u" => PrimOp::ShrU,
+                    "shr_s" => PrimOp::ShrS,
                     other => {
                         return Err(ParseError::at(
                             oline,
@@ -1343,6 +1494,13 @@ impl<'a> Parser<'a> {
                     "secret_get" => BedrockId::SecretGet,
                     "clock_now_ms" => BedrockId::ClockNowMs,
                     "http_respond" => BedrockId::HttpRespond,
+                    "kv_lookup" => BedrockId::KvLookup,
+                    "secret_eq" => BedrockId::SecretEq,
+                    "mono_now_ns" => BedrockId::MonoNowNs,
+                    "sleep_ms" => BedrockId::SleepMs,
+                    "stream_write" => BedrockId::StreamWrite,
+                    "stderr_write" => BedrockId::StderrWrite,
+                    "stream_read" => BedrockId::StreamRead,
                     other => {
                         return Err(ParseError::at(
                             bline,

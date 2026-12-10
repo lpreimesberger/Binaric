@@ -234,6 +234,7 @@ impl Editor {
                 candidates.push(NodeBlueprint::Const(Lit::Bool(true)));
             }
             Type::Str => candidates.push(NodeBlueprint::Const(Lit::Str(String::new()))),
+            Type::Bytes => candidates.push(NodeBlueprint::Const(Lit::Bytes(Vec::new()))),
             Type::Cap(_) => {}
         }
 
@@ -250,16 +251,41 @@ impl Editor {
             PrimOp::Not,
             PrimOp::And,
             PrimOp::Or,
+            PrimOp::BytesLen,
+            PrimOp::BytesEq,
+            PrimOp::BytesConcat,
+            PrimOp::BytesAt,
+            PrimOp::BytesSlice,
+            PrimOp::BytesOfU8,
+            PrimOp::StrAsBytes,
+            PrimOp::StrFromBytes,
+            PrimOp::BitOr,
+            PrimOp::BitXor,
+            PrimOp::BitNot,
+            PrimOp::Shl,
+            PrimOp::ShrU,
+            PrimOp::ShrS,
         ] {
             candidates.push(NodeBlueprint::PrimOp(op));
         }
 
-        candidates.push(NodeBlueprint::BedrockCall(BedrockId::StdoutWrite));
-        candidates.push(NodeBlueprint::BedrockCall(BedrockId::KvGet));
-        candidates.push(NodeBlueprint::BedrockCall(BedrockId::KvPut));
-        candidates.push(NodeBlueprint::BedrockCall(BedrockId::SecretGet));
-        candidates.push(NodeBlueprint::BedrockCall(BedrockId::ClockNowMs));
-        candidates.push(NodeBlueprint::BedrockCall(BedrockId::HttpRespond));
+        for id in [
+            BedrockId::StdoutWrite,
+            BedrockId::KvGet,
+            BedrockId::KvPut,
+            BedrockId::SecretGet,
+            BedrockId::ClockNowMs,
+            BedrockId::HttpRespond,
+            BedrockId::KvLookup,
+            BedrockId::SecretEq,
+            BedrockId::MonoNowNs,
+            BedrockId::SleepMs,
+            BedrockId::StreamWrite,
+            BedrockId::StderrWrite,
+            BedrockId::StreamRead,
+        ] {
+            candidates.push(NodeBlueprint::BedrockCall(id));
+        }
 
         let gamma_forwarded = if hole_ty.is_linear() {
             vec![hole_ty]

@@ -136,6 +136,9 @@ pub fn resource_name(res: ResourceId) -> &'static str {
         ResourceId::Secret => "secret",
         ResourceId::Clock => "clock",
         ResourceId::Http => "http",
+        ResourceId::Mono => "mono",
+        ResourceId::Stdin => "stdin",
+        ResourceId::Stderr => "stderr",
     }
 }
 
@@ -147,6 +150,13 @@ fn bedrock_name(id: BedrockId) -> &'static str {
         BedrockId::SecretGet => "secret_get",
         BedrockId::ClockNowMs => "clock_now_ms",
         BedrockId::HttpRespond => "http_respond",
+        BedrockId::KvLookup => "kv_lookup",
+        BedrockId::SecretEq => "secret_eq",
+        BedrockId::MonoNowNs => "mono_now_ns",
+        BedrockId::SleepMs => "sleep_ms",
+        BedrockId::StreamWrite => "stream_write",
+        BedrockId::StderrWrite => "stderr_write",
+        BedrockId::StreamRead => "stream_read",
     }
 }
 
@@ -607,6 +617,10 @@ impl CloudRuntime {
                         HostResult::I64(v) => Some(v.to_string()),
                         HostResult::Bool(b) => Some(b.to_string()),
                         HostResult::Str(s) => Some(s.clone()),
+                        HostResult::Bytes(b) => {
+                            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                            Some(format!("#x\"{hex}\""))
+                        }
                         HostResult::Cap(_) => None,
                     })
                     .collect();
@@ -691,6 +705,16 @@ fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<Host
                 let v = raw == "true" || raw == "1";
                 non_cap_idx += 1;
                 host_args.push(HostArg::Bool(v));
+            }
+            Type::Bytes => {
+                let v = match non_cap_idx {
+                    0 => req.path.as_bytes().to_vec(),
+                    1 => key_val.as_bytes().to_vec(),
+                    2 => api_key_val.as_bytes().to_vec(),
+                    _ => req.body.as_bytes().to_vec(),
+                };
+                non_cap_idx += 1;
+                host_args.push(HostArg::Bytes(v));
             }
         }
     }

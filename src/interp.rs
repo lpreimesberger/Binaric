@@ -9,6 +9,7 @@ pub enum Value {
     I64(i64),
     Bool(bool),
     Str(String),
+    Bytes(Vec<u8>),
     Cap { resource: ResourceId, token_id: u64 },
 }
 
@@ -18,6 +19,7 @@ impl Value {
             Value::I64(_) => Type::I64,
             Value::Bool(_) => Type::Bool,
             Value::Str(_) => Type::Str,
+            Value::Bytes(_) => Type::Bytes,
             Value::Cap { resource, .. } => Type::Cap(*resource),
         }
     }
@@ -28,6 +30,7 @@ pub enum HostArg {
     I64(i64),
     Bool(bool),
     Str(String),
+    Bytes(Vec<u8>),
     Cap(ResourceId),
 }
 
@@ -37,6 +40,7 @@ impl HostArg {
             HostArg::I64(_) => Type::I64,
             HostArg::Bool(_) => Type::Bool,
             HostArg::Str(_) => Type::Str,
+            HostArg::Bytes(_) => Type::Bytes,
             HostArg::Cap(r) => Type::Cap(*r),
         }
     }
@@ -47,6 +51,7 @@ pub enum HostResult {
     I64(i64),
     Bool(bool),
     Str(String),
+    Bytes(Vec<u8>),
     Cap(ResourceId),
 }
 
@@ -96,6 +101,30 @@ pub trait HostEnv {
     fn http_respond(&mut self, status: i64, body: &str) {
         let _ = (status, body);
     }
+    fn kv_lookup(&mut self, key: &str) -> (bool, i64) {
+        let _ = key;
+        (false, 0)
+    }
+    fn secret_eq(&mut self, name: &[u8], provided: &[u8]) -> bool {
+        let _ = (name, provided);
+        false
+    }
+    fn mono_now_ns(&mut self) -> i64 {
+        0
+    }
+    fn sleep_ms(&mut self, ms: i64) {
+        let _ = ms;
+    }
+    fn stream_write(&mut self, data: &[u8]) -> (bool, i64) {
+        (true, data.len() as i64)
+    }
+    fn stderr_write(&mut self, data: &[u8]) -> (bool, i64) {
+        (true, data.len() as i64)
+    }
+    fn stream_read(&mut self, max_len: i64) -> (bool, Vec<u8>, i64) {
+        let _ = max_len;
+        (true, Vec::new(), 0)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -104,6 +133,11 @@ pub struct RecordingHost {
     pub kv: BTreeMap<String, i64>,
     pub secrets: BTreeMap<String, String>,
     pub clock_ms: i64,
+    pub mono_ns: i64,
+    pub stdin_buf: Vec<u8>,
+    pub stdin_pos: usize,
+    pub stdout_stream: Vec<u8>,
+    pub stderr_stream: Vec<u8>,
     pub http_response: Option<(i64, String)>,
 }
 
@@ -130,6 +164,62 @@ impl HostEnv for RecordingHost {
 
     fn http_respond(&mut self, status: i64, body: &str) {
         self.http_response = Some((status, body.to_string()));
+    }
+
+    fn kv_lookup(&mut self, key: &str) -> (bool, i64) {
+        match self.kv.get(key).copied() {
+            Some(v) => (true, v),
+            None => (false, 0),
+        }
+    }
+
+    fn secret_eq(&mut self, name: &[u8], provided: &[u8]) -> bool {
+        let Ok(name_str) = std::str::from_utf8(name) else {
+            return false;
+        };
+        let Some(exp_str) = self.secrets.get(name_str) else {
+            return false;
+        };
+        let exp = exp_str.as_bytes();
+        let len = exp.len().max(provided.len());
+        let mut diff = (exp.len() != provided.len()) as u8;
+        for i in 0..len {
+            let a = exp.get(i).copied().unwrap_or(0);
+            let b = provided.get(i).copied().unwrap_or(0);
+            diff |= a ^ b;
+        }
+        std::hint::black_box(diff) == 0
+    }
+
+    fn mono_now_ns(&mut self) -> i64 {
+        self.mono_ns
+    }
+
+    fn sleep_ms(&mut self, ms: i64) {
+        if ms > 0 {
+            self.mono_ns = self.mono_ns.saturating_add(ms.saturating_mul(1_000_000));
+        }
+    }
+
+    fn stream_write(&mut self, data: &[u8]) -> (bool, i64) {
+        self.stdout_stream.extend_from_slice(data);
+        (true, data.len() as i64)
+    }
+
+    fn stderr_write(&mut self, data: &[u8]) -> (bool, i64) {
+        self.stderr_stream.extend_from_slice(data);
+        (true, data.len() as i64)
+    }
+
+    fn stream_read(&mut self, max_len: i64) -> (bool, Vec<u8>, i64) {
+        if max_len < 0 {
+            return (false, Vec::new(), 22);
+        }
+        let avail = self.stdin_buf.len().saturating_sub(self.stdin_pos);
+        let n = avail.min(max_len as usize);
+        let chunk = self.stdin_buf[self.stdin_pos..self.stdin_pos + n].to_vec();
+        self.stdin_pos += n;
+        (true, chunk, 0)
     }
 }
 
@@ -180,6 +270,7 @@ pub fn exec_with_resolver(
             HostArg::I64(v) => Value::I64(v),
             HostArg::Bool(v) => Value::Bool(v),
             HostArg::Str(s) => Value::Str(s),
+            HostArg::Bytes(b) => Value::Bytes(b),
             HostArg::Cap(resource) => {
                 let token_id = next_token_id;
                 next_token_id += 1;
@@ -225,6 +316,7 @@ pub fn exec_with_resolver(
             Value::I64(v) => HostResult::I64(v),
             Value::Bool(v) => HostResult::Bool(v),
             Value::Str(s) => HostResult::Str(s),
+            Value::Bytes(b) => HostResult::Bytes(b),
             Value::Cap { resource, .. } => HostResult::Cap(resource),
         });
     }
@@ -365,6 +457,7 @@ fn eval_region(
                 Lit::I64(v) => Value::I64(*v),
                 Lit::Bool(v) => Value::Bool(*v),
                 Lit::Str(s) => Value::Str(s.clone()),
+                Lit::Bytes(b) => Value::Bytes(b.clone()),
             }],
             NodeKind::PrimOp(op) => eval_prim_op(*op, &inputs)?,
             NodeKind::BedrockCall(id) => eval_bedrock_call(*id, &inputs, host)?,
@@ -563,6 +656,24 @@ fn extract_str<'a>(val: &'a Value, op_name: &str, arg_idx: usize) -> Result<&'a 
     }
 }
 
+fn extract_bytes<'a>(val: &'a Value, op_name: &str, arg_idx: usize) -> Result<&'a [u8], InterpError> {
+    match val {
+        Value::Bytes(b) => Ok(b),
+        other => Err(InterpError::RuntimeError(format!(
+            "{op_name} arg {arg_idx} expected Bytes, got {other:?}"
+        ))),
+    }
+}
+
+fn extract_i64(val: &Value, op_name: &str, arg_idx: usize) -> Result<i64, InterpError> {
+    match val {
+        Value::I64(v) => Ok(*v),
+        other => Err(InterpError::RuntimeError(format!(
+            "{op_name} arg {arg_idx} expected I64, got {other:?}"
+        ))),
+    }
+}
+
 fn eval_bedrock_call(
     id: BedrockId,
     inputs: &[Value],
@@ -668,20 +779,141 @@ fn eval_bedrock_call(
                 )));
             }
             let token_id = extract_cap(&inputs[0], ResourceId::Http, "HttpRespond")?;
-            let status = match inputs[1] {
-                Value::I64(v) => v,
-                ref other => {
-                    return Err(InterpError::RuntimeError(format!(
-                        "HttpRespond status expected I64, got {other:?}"
-                    )));
-                }
-            };
+            let status = extract_i64(&inputs[1], "HttpRespond", 1)?;
             let body = extract_str(&inputs[2], "HttpRespond", 2)?;
             host.http_respond(status, body);
             Ok(vec![Value::Cap {
                 resource: ResourceId::Http,
                 token_id,
             }])
+        }
+        BedrockId::KvLookup => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "KvLookup expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Kv, "KvLookup")?;
+            let key = extract_str(&inputs[1], "KvLookup", 1)?;
+            let (hit, val) = host.kv_lookup(key);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Kv,
+                    token_id,
+                },
+                Value::Bool(hit),
+                Value::I64(val),
+            ])
+        }
+        BedrockId::SecretEq => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "SecretEq expected 3 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Secret, "SecretEq")?;
+            let name = extract_bytes(&inputs[1], "SecretEq", 1)?;
+            let provided = extract_bytes(&inputs[2], "SecretEq", 2)?;
+            let ok = host.secret_eq(name, provided);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Secret,
+                    token_id,
+                },
+                Value::Bool(ok),
+            ])
+        }
+        BedrockId::MonoNowNs => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(format!(
+                    "MonoNowNs expected 1 input, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Mono, "MonoNowNs")?;
+            let ns = host.mono_now_ns();
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Mono,
+                    token_id,
+                },
+                Value::I64(ns),
+            ])
+        }
+        BedrockId::SleepMs => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "SleepMs expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Mono, "SleepMs")?;
+            let ms = extract_i64(&inputs[1], "SleepMs", 1)?;
+            host.sleep_ms(ms);
+            Ok(vec![Value::Cap {
+                resource: ResourceId::Mono,
+                token_id,
+            }])
+        }
+        BedrockId::StreamWrite => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "StreamWrite expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Stdout, "StreamWrite")?;
+            let data = extract_bytes(&inputs[1], "StreamWrite", 1)?;
+            let (ok, n_or_err) = host.stream_write(data);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Stdout,
+                    token_id,
+                },
+                Value::Bool(ok),
+                Value::I64(n_or_err),
+            ])
+        }
+        BedrockId::StderrWrite => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "StderrWrite expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Stderr, "StderrWrite")?;
+            let data = extract_bytes(&inputs[1], "StderrWrite", 1)?;
+            let (ok, n_or_err) = host.stderr_write(data);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Stderr,
+                    token_id,
+                },
+                Value::Bool(ok),
+                Value::I64(n_or_err),
+            ])
+        }
+        BedrockId::StreamRead => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "StreamRead expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Stdin, "StreamRead")?;
+            let max_len = extract_i64(&inputs[1], "StreamRead", 1)?;
+            let (ok, data, err) = host.stream_read(max_len);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Stdin,
+                    token_id,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
         }
     }
 }
@@ -694,53 +926,54 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
             inputs.len()
         )));
     }
-    let out = match op {
-        PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd | PrimOp::Eq | PrimOp::Lt => {
-            let a = match inputs[0] {
-                Value::I64(v) => v,
-                ref other => {
-                    return Err(InterpError::RuntimeError(format!(
-                        "PrimOp {op:?} lhs expected I64, got {other:?}"
-                    )));
-                }
-            };
-            let b = match inputs[1] {
-                Value::I64(v) => v,
-                ref other => {
-                    return Err(InterpError::RuntimeError(format!(
-                        "PrimOp {op:?} rhs expected I64, got {other:?}"
-                    )));
-                }
-            };
-            match op {
+    match op {
+        PrimOp::Add
+        | PrimOp::Sub
+        | PrimOp::Mul
+        | PrimOp::BitAnd
+        | PrimOp::Eq
+        | PrimOp::Lt
+        | PrimOp::BitOr
+        | PrimOp::BitXor
+        | PrimOp::Shl
+        | PrimOp::ShrU
+        | PrimOp::ShrS => {
+            let a = extract_i64(&inputs[0], "PrimOp", 0)?;
+            let b = extract_i64(&inputs[1], "PrimOp", 1)?;
+            let sh = (b & 63) as u32;
+            let v = match op {
                 PrimOp::Add => Value::I64(a.wrapping_add(b)),
                 PrimOp::Sub => Value::I64(a.wrapping_sub(b)),
                 PrimOp::Mul => Value::I64(a.wrapping_mul(b)),
                 PrimOp::BitAnd => Value::I64(a & b),
                 PrimOp::Eq => Value::Bool(a == b),
                 PrimOp::Lt => Value::Bool(a < b),
+                PrimOp::BitOr => Value::I64(a | b),
+                PrimOp::BitXor => Value::I64(a ^ b),
+                PrimOp::Shl => Value::I64(a.wrapping_shl(sh)),
+                PrimOp::ShrU => Value::I64(((a as u64).wrapping_shr(sh)) as i64),
+                PrimOp::ShrS => Value::I64(a.wrapping_shr(sh)),
                 _ => unreachable!(),
-            }
+            };
+            Ok(vec![v])
+        }
+        PrimOp::BitNot => {
+            let a = extract_i64(&inputs[0], "BitNot", 0)?;
+            Ok(vec![Value::I64(!a)])
         }
         PrimOp::StrEq | PrimOp::StrConcat => {
             let a = extract_str(&inputs[0], "PrimOp", 0)?;
             let b = extract_str(&inputs[1], "PrimOp", 1)?;
-            match op {
+            let v = match op {
                 PrimOp::StrEq => Value::Bool(a == b),
                 PrimOp::StrConcat => Value::Str(format!("{a}{b}")),
                 _ => unreachable!(),
-            }
+            };
+            Ok(vec![v])
         }
         PrimOp::I64ToStr => {
-            let a = match inputs[0] {
-                Value::I64(v) => v,
-                ref other => {
-                    return Err(InterpError::RuntimeError(format!(
-                        "PrimOp I64ToStr input expected I64, got {other:?}"
-                    )));
-                }
-            };
-            Value::Str(a.to_string())
+            let a = extract_i64(&inputs[0], "I64ToStr", 0)?;
+            Ok(vec![Value::Str(a.to_string())])
         }
         PrimOp::Not => {
             let a = match inputs[0] {
@@ -751,7 +984,7 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
                     )));
                 }
             };
-            Value::Bool(!a)
+            Ok(vec![Value::Bool(!a)])
         }
         PrimOp::And | PrimOp::Or => {
             let a = match inputs[0] {
@@ -770,14 +1003,74 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
                     )));
                 }
             };
-            match op {
-                PrimOp::And => Value::Bool(a && b),
-                PrimOp::Or => Value::Bool(a || b),
-                _ => unreachable!(),
+            Ok(vec![Value::Bool(if op == PrimOp::And {
+                a && b
+            } else {
+                a || b
+            })])
+        }
+        PrimOp::BytesLen => {
+            let b = extract_bytes(&inputs[0], "BytesLen", 0)?;
+            Ok(vec![Value::I64(b.len() as i64)])
+        }
+        PrimOp::BytesEq => {
+            let a = extract_bytes(&inputs[0], "BytesEq", 0)?;
+            let b = extract_bytes(&inputs[1], "BytesEq", 1)?;
+            Ok(vec![Value::Bool(a == b)])
+        }
+        PrimOp::BytesConcat => {
+            let a = extract_bytes(&inputs[0], "BytesConcat", 0)?;
+            let b = extract_bytes(&inputs[1], "BytesConcat", 1)?;
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            Ok(vec![Value::Bytes(out)])
+        }
+        PrimOp::BytesAt => {
+            let b = extract_bytes(&inputs[0], "BytesAt", 0)?;
+            let idx = extract_i64(&inputs[1], "BytesAt", 1)?;
+            if idx < 0 {
+                return Ok(vec![Value::Bool(false), Value::I64(0)]);
+            }
+            let u = idx as usize;
+            if let Some(&byte) = b.get(u) {
+                Ok(vec![Value::Bool(true), Value::I64(byte as i64)])
+            } else {
+                Ok(vec![Value::Bool(false), Value::I64(0)])
             }
         }
-    };
-    Ok(vec![out])
+        PrimOp::BytesSlice => {
+            let b = extract_bytes(&inputs[0], "BytesSlice", 0)?;
+            let start = extract_i64(&inputs[1], "BytesSlice", 1)?;
+            let len = extract_i64(&inputs[2], "BytesSlice", 2)?;
+            if start < 0 || len < 0 {
+                return Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]);
+            }
+            let s = start as usize;
+            let l = len as usize;
+            match s.checked_add(l) {
+                Some(end) if end <= b.len() => {
+                    Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].to_vec())])
+                }
+                _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]),
+            }
+        }
+        PrimOp::BytesOfU8 => {
+            let v = extract_i64(&inputs[0], "BytesOfU8", 0)?;
+            Ok(vec![Value::Bytes(vec![(v & 0xff) as u8])])
+        }
+        PrimOp::StrAsBytes => {
+            let s = extract_str(&inputs[0], "StrAsBytes", 0)?;
+            Ok(vec![Value::Bytes(s.as_bytes().to_vec())])
+        }
+        PrimOp::StrFromBytes => {
+            let b = extract_bytes(&inputs[0], "StrFromBytes", 0)?;
+            match std::str::from_utf8(b) {
+                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.to_owned())]),
+                Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new())]),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

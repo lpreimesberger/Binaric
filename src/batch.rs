@@ -141,7 +141,25 @@ enum Tok {
     RBracket,
     Arrow,
     Str(String),
+    HexBytes(Vec<u8>),
     Word(String),
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(format!("hex literal #x\"{hex}\" must have an even number of digits"));
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex digit at byte {i} in #x\"{hex}\""))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex digit at byte {i} in #x\"{hex}\""))?;
+        bytes.push(((hi << 4) | lo) as u8);
+    }
+    Ok(bytes)
 }
 
 fn tokenize_dsl_line(line: &str) -> Result<Vec<Tok>, String> {
@@ -158,6 +176,25 @@ fn tokenize_dsl_line(line: &str) -> Result<Vec<Tok>, String> {
         }
         if ch == '/' && line[idx..].starts_with("//") {
             break;
+        }
+        if ch == '#' && line[idx..].starts_with("#x\"") {
+            chars.next(); // #
+            chars.next(); // x
+            chars.next(); // "
+            let mut hex = String::new();
+            let mut closed = false;
+            for (_, c) in chars.by_ref() {
+                if c == '"' {
+                    closed = true;
+                    break;
+                }
+                hex.push(c);
+            }
+            if !closed {
+                return Err("unterminated #x\"...\" hex bytes literal".to_string());
+            }
+            tokens.push(Tok::HexBytes(decode_hex_bytes(&hex)?));
+            continue;
         }
         if ch == '#' {
             // Treat `#` as a comment ONLY if empty/followed by whitespace or `#`
@@ -577,6 +614,20 @@ fn parse_prim_name(w: &str) -> Option<PrimOp> {
         "not" => Some(PrimOp::Not),
         "and" => Some(PrimOp::And),
         "or" => Some(PrimOp::Or),
+        "bytes_len" | "byteslen" => Some(PrimOp::BytesLen),
+        "bytes_eq" | "byteseq" => Some(PrimOp::BytesEq),
+        "bytes_concat" | "bytesconcat" => Some(PrimOp::BytesConcat),
+        "bytes_at" | "bytesat" => Some(PrimOp::BytesAt),
+        "bytes_slice" | "bytesslice" => Some(PrimOp::BytesSlice),
+        "bytes_of_u8" | "bytesofu8" => Some(PrimOp::BytesOfU8),
+        "str_as_bytes" | "strasbytes" => Some(PrimOp::StrAsBytes),
+        "str_from_bytes" | "strfrombytes" => Some(PrimOp::StrFromBytes),
+        "bitor" => Some(PrimOp::BitOr),
+        "bitxor" => Some(PrimOp::BitXor),
+        "bitnot" => Some(PrimOp::BitNot),
+        "shl" => Some(PrimOp::Shl),
+        "shr_u" | "shru" => Some(PrimOp::ShrU),
+        "shr_s" | "shrs" => Some(PrimOp::ShrS),
         _ => None,
     }
 }
@@ -589,6 +640,13 @@ fn parse_bedrock_name(w: &str) -> Option<BedrockId> {
         "secret_get" | "secretget" => Some(BedrockId::SecretGet),
         "clock_now_ms" | "clocknowms" => Some(BedrockId::ClockNowMs),
         "http_respond" | "httprespond" => Some(BedrockId::HttpRespond),
+        "kv_lookup" | "kvlookup" => Some(BedrockId::KvLookup),
+        "secret_eq" | "secreteq" => Some(BedrockId::SecretEq),
+        "mono_now_ns" | "mononowns" => Some(BedrockId::MonoNowNs),
+        "sleep_ms" | "sleepms" => Some(BedrockId::SleepMs),
+        "stream_write" | "streamwrite" => Some(BedrockId::StreamWrite),
+        "stderr_write" | "stderrwrite" => Some(BedrockId::StderrWrite),
+        "stream_read" | "streamread" => Some(BedrockId::StreamRead),
         _ => None,
     }
 }
@@ -635,6 +693,9 @@ fn parse_cap_resource(res: &str) -> Result<Type, String> {
         "secret" => Ok(Type::Cap(ResourceId::Secret)),
         "clock" => Ok(Type::Cap(ResourceId::Clock)),
         "http" => Ok(Type::Cap(ResourceId::Http)),
+        "mono" => Ok(Type::Cap(ResourceId::Mono)),
+        "stdin" => Ok(Type::Cap(ResourceId::Stdin)),
+        "stderr" => Ok(Type::Cap(ResourceId::Stderr)),
         other => Err(format!("unknown capability resource '{other}'")),
     }
 }
@@ -644,11 +705,15 @@ fn parse_single_type(w: &str) -> Result<Type, String> {
         "i64" => Ok(Type::I64),
         "bool" => Ok(Type::Bool),
         "str" => Ok(Type::Str),
+        "bytes" => Ok(Type::Bytes),
         "cap:stdout" | "cap(stdout)" | "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
         "cap:kv" | "cap(kv)" | "kv" => Ok(Type::Cap(ResourceId::Kv)),
         "cap:secret" | "cap(secret)" | "secret" => Ok(Type::Cap(ResourceId::Secret)),
         "cap:clock" | "cap(clock)" | "clock" => Ok(Type::Cap(ResourceId::Clock)),
         "cap:http" | "cap(http)" | "http" => Ok(Type::Cap(ResourceId::Http)),
+        "cap:mono" | "cap(mono)" | "mono" => Ok(Type::Cap(ResourceId::Mono)),
+        "cap:stdin" | "cap(stdin)" | "stdin" => Ok(Type::Cap(ResourceId::Stdin)),
+        "cap:stderr" | "cap(stderr)" | "stderr" => Ok(Type::Cap(ResourceId::Stderr)),
         other => Err(format!("unknown type '{other}'")),
     }
 }
@@ -710,6 +775,13 @@ fn parse_blueprint(tokens: &[Tok], pos: &mut usize) -> Result<NodeBlueprint, Str
                         Ok(NodeBlueprint::Const(Lit::Str(s.clone())))
                     }
                     other => Err(format!("expected quoted string literal, got {other:?}")),
+                },
+                "bytes" => match tokens.get(*pos) {
+                    Some(Tok::HexBytes(b)) => {
+                        *pos += 1;
+                        Ok(NodeBlueprint::Const(Lit::Bytes(b.clone())))
+                    }
+                    other => Err(format!("expected #x\"...\" hex bytes literal, got {other:?}")),
                 },
                 other => Err(format!("unknown const type '{other}'")),
             }

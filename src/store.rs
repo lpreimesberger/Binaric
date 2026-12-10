@@ -1,5 +1,8 @@
 use crate::check::CheckError;
-use crate::hash::{canonicalize_and_hash, CommittedProgram, HashError, HASH_FORMAT_VERSION};
+use crate::hash::{
+    canonicalize_and_hash, decode_and_verify_canonical, decode_canonical_bytes, CommittedProgram,
+    HashError, HASH_DOMAIN_TAG, HASH_FORMAT_VERSION,
+};
 use crate::interp::{InterpError, SubgraphResolver};
 use crate::ir::{EffectMask, NodeKind, Program, SubgraphHash};
 use crate::sexpr::{
@@ -67,6 +70,7 @@ pub struct Manifest {
     #[serde(default = "default_legacy_hash_version")]
     pub hash_version: u32,
     pub names: BTreeMap<String, SubgraphHash>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history: BTreeMap<String, Vec<SubgraphHash>>,
 }
 
@@ -112,6 +116,10 @@ impl Store {
 
     fn objects_dir(&self) -> PathBuf {
         self.root.join("objects")
+    }
+
+    pub fn history_dir(&self) -> PathBuf {
+        self.root.join("history")
     }
 
     fn bin_path(&self, hash: SubgraphHash) -> PathBuf {
@@ -192,22 +200,29 @@ impl Store {
             let _ = self.load_manifest()?;
         }
         let bin_path = self.bin_path(hash);
-        let sexpr_path = self.sexpr_path(hash);
-        if !bin_path.exists() || !sexpr_path.exists() {
+        if !bin_path.exists() {
             return Err(StoreError::NotFound(hash.to_hex()));
         }
 
         let bin = std::fs::read(&bin_path)?;
-        let sexpr_text = std::fs::read_to_string(&sexpr_path)?;
-
         if *blake3::hash(&bin).as_bytes() != hash.0 {
             return Err(StoreError::Tampered(hash.to_hex()));
         }
 
-        let prog = parse_program(&sexpr_text)?;
-        let committed = canonicalize_and_hash(&prog)?;
-        if committed.canonical_bytes != bin || committed.hash != hash.0 {
+        let committed = decode_and_verify_canonical(CURRENT_HASH_VERSION, &bin)
+            .map_err(|_| StoreError::Tampered(hash.to_hex()))?;
+        if committed.hash != hash.0 {
             return Err(StoreError::Tampered(hash.to_hex()));
+        }
+
+        let sexpr_path = self.sexpr_path(hash);
+        if sexpr_path.exists() {
+            let sexpr_text = std::fs::read_to_string(&sexpr_path)?;
+            let prog = parse_program(&sexpr_text)?;
+            let from_sexpr = canonicalize_and_hash(&prog)?;
+            if from_sexpr.canonical_bytes != bin || from_sexpr.hash != hash.0 {
+                return Err(StoreError::Tampered(hash.to_hex()));
+            }
         }
 
         Ok(committed)
@@ -312,11 +327,43 @@ impl Store {
 
     fn load_manifest_raw(&self) -> Result<Manifest, StoreError> {
         let path = self.manifest_path();
-        if !path.exists() {
-            return Ok(Manifest::default());
+        let mut manifest = if path.exists() {
+            let bytes = std::fs::read(&path)?;
+            serde_json::from_slice(&bytes)?
+        } else {
+            Manifest::default()
+        };
+        let hist_dir = self.history_dir();
+        if hist_dir.exists() {
+            let mut entries: Vec<_> = std::fs::read_dir(&hist_dir)?
+                .flatten()
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                let Some(stem) = s.strip_suffix(".log") else {
+                    continue;
+                };
+                let Some(name) = decode_history_name(stem) else {
+                    return Err(StoreError::Tampered(format!("invalid history filename '{s}'")));
+                };
+                let content = std::fs::read_to_string(entry.path())?;
+                let mut vec = Vec::new();
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let h = SubgraphHash::from_hex(trimmed).map_err(|e| {
+                        StoreError::Tampered(format!("corrupt history entry in '{s}': {e}"))
+                    })?;
+                    push_dedup(&mut vec, h);
+                }
+                manifest.history.insert(name, vec);
+            }
         }
-        let bytes = std::fs::read(&path)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(manifest)
     }
 
     pub fn load_manifest(&self) -> Result<Manifest, StoreError> {
@@ -331,12 +378,43 @@ impl Store {
     }
 
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec_pretty(manifest)?;
+        let hist_dir = self.history_dir();
+        std::fs::create_dir_all(&hist_dir)?;
+
+        let mut wanted = BTreeSet::new();
+        for (name, hist) in &manifest.history {
+            let fname = format!("{}.log", encode_history_name(name));
+            let path = hist_dir.join(&fname);
+            let mut body = String::new();
+            for h in hist {
+                body.push_str(&h.to_hex());
+                body.push('\n');
+            }
+            atomic_write(&path, body.as_bytes())?;
+            wanted.insert(fname);
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&hist_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if s.ends_with(".log") && !wanted.contains(s.as_ref()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        let slim = Manifest {
+            hash_version: manifest.hash_version,
+            names: manifest.names.clone(),
+            history: BTreeMap::new(),
+        };
+        let bytes = serde_json::to_vec_pretty(&slim)?;
         atomic_write(&self.manifest_path(), &bytes)?;
         Ok(())
     }
 
-    /// Re-hashes all `.sexpr` objects and updates `manifest.json` (`names`, `history`, `hash_version`).
+    /// Re-hashes all `.sexpr` (and `.bin`-only v2) objects and updates `manifest.json` + split `.binaric/history/*.log`.
     pub fn migrate(&self) -> Result<MigrateReport, StoreError> {
         let mut manifest = self.load_manifest_raw()?;
         let from_version = manifest.hash_version;
@@ -352,6 +430,25 @@ impl Store {
                         let sexpr_text = std::fs::read_to_string(entry.path())?;
                         let prog = parse_program(&sexpr_text)?;
                         programs.insert(old_hash, prog);
+                    }
+                }
+            }
+            for entry in std::fs::read_dir(self.objects_dir())? {
+                let entry = entry?;
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if let Some(stem) = s.strip_suffix(".bin") {
+                    if let Ok(old_hash) = SubgraphHash::from_hex(stem) {
+                        if let std::collections::btree_map::Entry::Vacant(e) =
+                            programs.entry(old_hash)
+                        {
+                            let bin = std::fs::read(entry.path())?;
+                            if bin.starts_with(HASH_DOMAIN_TAG) {
+                                let prog = decode_canonical_bytes(CURRENT_HASH_VERSION, &bin)
+                                    .map_err(|_| StoreError::Tampered(old_hash.to_hex()))?;
+                                e.insert(prog);
+                            }
+                        }
                     }
                 }
             }
@@ -654,6 +751,40 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+fn encode_history_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02x}"));
+        }
+    }
+    out
+}
+
+fn decode_history_name(stem: &str) -> Option<String> {
+    let raw = stem.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            if i + 2 >= raw.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            bytes.push(val);
+            i += 3;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn push_dedup(out: &mut Vec<SubgraphHash>, h: SubgraphHash) {

@@ -1,3 +1,4 @@
+use crate::bundle::derive_root_imports;
 use crate::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use crate::hash::{canonicalize_and_hash, CommittedProgram};
 use crate::interp::{exec_with_resolver, HostArg, HostEnv, HostResult, InterpError, SubgraphResolver};
@@ -166,28 +167,6 @@ fn bedrock_name(id: BedrockId) -> &'static str {
 
 fn capabilities_from_program(prog: &CommittedProgram) -> Vec<String> {
     let mut caps = BTreeSet::new();
-    let eff = prog.derived_effects;
-    if eff.contains(EffectMask::IO) {
-        caps.insert("stdout".to_string());
-    }
-    if eff.contains(EffectMask::KV) {
-        caps.insert("kv".to_string());
-    }
-    if eff.contains(EffectMask::SECRET) {
-        caps.insert("secret".to_string());
-    }
-    if eff.contains(EffectMask::CLOCK) {
-        caps.insert("clock".to_string());
-    }
-    if eff.contains(EffectMask::HTTP) {
-        caps.insert("http".to_string());
-    }
-    if eff.contains(EffectMask::FS) {
-        caps.insert("fs".to_string());
-    }
-    if eff.contains(EffectMask::NET) {
-        caps.insert("net".to_string());
-    }
     if let Some(body) = prog.program.regions.get(&prog.program.body) {
         for ty in &body.args {
             if let Type::Cap(res) = ty {
@@ -298,6 +277,7 @@ pub fn audit_cloud_function(
     known_names: Option<&BTreeMap<SubgraphHash, String>>,
 ) -> Result<CloudCbom, String> {
     let mem = MemoryResolver::from_root(root, resolver)?;
+    let root_imports = derive_root_imports(root, &mem)?;
     let root_hash = SubgraphHash(root.hash);
 
     let mut queue = VecDeque::new();
@@ -306,18 +286,12 @@ pub fn audit_cloud_function(
     visited.insert(root_hash);
 
     let mut subgraphs = Vec::new();
-    let mut combined_effects = EffectMask::PURE;
-    let mut all_caps = BTreeSet::new();
     let mut all_bedrock = BTreeSet::new();
     let mut total_birc_exec_bytes = 0usize;
 
     while let Some(curr) = queue.pop_front() {
         let prog = &mem.programs[&curr];
-        combined_effects = combined_effects.union(prog.derived_effects);
         let caps = capabilities_from_program(prog);
-        for c in &caps {
-            all_caps.insert(c.clone());
-        }
 
         let mut local_bedrock = BTreeSet::new();
         let mut local_deps = BTreeSet::new();
@@ -360,11 +334,18 @@ pub fn audit_cloud_function(
         });
     }
 
+    let required_capabilities: Vec<String> = root_imports
+        .entry_caps
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
     Ok(CloudCbom {
         root_hash,
         root_name: root_name.map(str::to_string),
-        combined_effects,
-        required_capabilities: all_caps.into_iter().collect(),
+        combined_effects: root_imports.effects,
+        required_capabilities,
         all_bedrock_calls: all_bedrock.into_iter().collect(),
         total_birc_exec_bytes,
         subgraphs,

@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[repr(C)]
 struct OpenHow {
@@ -132,6 +132,9 @@ pub struct OsHost {
     pub stdin_pos: usize,
     pub traces: Vec<TraceRecord>,
     pub fail_close_resources: BTreeSet<ResourceId>,
+    pub http_response: Option<(i64, String)>,
+    pub fixed_clock_ms: Option<i64>,
+    pub root_net_policy: Option<NetPolicy>,
     fs_roots: BTreeMap<u64, OwnedFd>,
     open_files: BTreeMap<u64, File>,
     listeners: BTreeMap<u64, TcpListener>,
@@ -159,6 +162,9 @@ impl OsHost {
             stdin_pos: 0,
             traces: Vec::new(),
             fail_close_resources: BTreeSet::new(),
+            http_response: None,
+            fixed_clock_ms: None,
+            root_net_policy: None,
             fs_roots: BTreeMap::new(),
             open_files: BTreeMap::new(),
             listeners: BTreeMap::new(),
@@ -221,6 +227,20 @@ impl HostEnv for OsHost {
 
     fn secret_get(&mut self, key: &str) -> String {
         self.secrets.get(key).cloned().unwrap_or_default()
+    }
+
+    fn clock_now_ms(&mut self) -> i64 {
+        if let Some(ms) = self.fixed_clock_ms {
+            ms
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        }
+    }
+
+    fn http_respond(&mut self, status: i64, body: &str) {
+        self.http_response = Some((status, body.to_string()));
     }
 
     fn kv_lookup(&mut self, key: &str) -> (bool, i64) {
@@ -650,6 +670,11 @@ impl HostEnv for OsHost {
         let Ok(host_str) = std::str::from_utf8(host) else {
             return (false, 22);
         };
+        if let Some(ref pol) = self.root_net_policy {
+            if !pol.allows(host_str, port) {
+                return (false, 13);
+            }
+        }
         match TcpStream::connect((host_str, port as u16)) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
@@ -764,6 +789,11 @@ impl HostEnv for OsHost {
         let Ok(host_str) = std::str::from_utf8(host) else {
             return (false, 22);
         };
+        if let Some(ref pol) = self.root_net_policy {
+            if !pol.allows(host_str, port) {
+                return (false, 13);
+            }
+        }
         if let std::collections::btree_map::Entry::Vacant(e) = self.udp_socks.entry(net_tok) {
             let bind_addr = if host_str.contains(':') {
                 "[::]:0"

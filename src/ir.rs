@@ -108,6 +108,28 @@ impl ResourceId {
         }
     }
 
+    pub const fn from_wire_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(ResourceId::Stdout),
+            1 => Some(ResourceId::Kv),
+            2 => Some(ResourceId::Secret),
+            3 => Some(ResourceId::Clock),
+            4 => Some(ResourceId::Http),
+            5 => Some(ResourceId::Mono),
+            6 => Some(ResourceId::Stdin),
+            7 => Some(ResourceId::Stderr),
+            8 => Some(ResourceId::Log),
+            9 => Some(ResourceId::FsRoot),
+            10 => Some(ResourceId::File),
+            11 => Some(ResourceId::Dns),
+            12 => Some(ResourceId::Net),
+            13 => Some(ResourceId::NetScoped),
+            14 => Some(ResourceId::Conn),
+            15 => Some(ResourceId::Listener),
+            _ => None,
+        }
+    }
+
     pub const fn name(&self) -> &'static str {
         match self {
             ResourceId::Stdout => "stdout",
@@ -184,6 +206,13 @@ impl EffectMask {
     pub const HTTP: Self = Self(1 << 4);
     pub const FS: Self = Self(1 << 5);
     pub const NET: Self = Self(1 << 6);
+    pub const ALL_KNOWN_BITS: u64 = Self::IO.0
+        | Self::KV.0
+        | Self::SECRET.0
+        | Self::CLOCK.0
+        | Self::HTTP.0
+        | Self::FS.0
+        | Self::NET.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -307,6 +336,69 @@ impl PrimOp {
 
     pub fn is_pure(&self) -> bool {
         true
+    }
+
+    pub const fn wire_code(&self) -> u8 {
+        match self {
+            PrimOp::Add => 0,
+            PrimOp::Sub => 1,
+            PrimOp::Mul => 2,
+            PrimOp::BitAnd => 3,
+            PrimOp::Eq => 4,
+            PrimOp::Lt => 5,
+            PrimOp::StrEq => 6,
+            PrimOp::StrConcat => 7,
+            PrimOp::I64ToStr => 8,
+            PrimOp::Not => 9,
+            PrimOp::And => 10,
+            PrimOp::Or => 11,
+            PrimOp::BytesLen => 12,
+            PrimOp::BytesEq => 13,
+            PrimOp::BytesConcat => 14,
+            PrimOp::BytesAt => 15,
+            PrimOp::BytesSlice => 16,
+            PrimOp::BytesOfU8 => 17,
+            PrimOp::StrAsBytes => 18,
+            PrimOp::StrFromBytes => 19,
+            PrimOp::BitOr => 20,
+            PrimOp::BitXor => 21,
+            PrimOp::BitNot => 22,
+            PrimOp::Shl => 23,
+            PrimOp::ShrU => 24,
+            PrimOp::ShrS => 25,
+        }
+    }
+
+    pub const fn from_wire_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(PrimOp::Add),
+            1 => Some(PrimOp::Sub),
+            2 => Some(PrimOp::Mul),
+            3 => Some(PrimOp::BitAnd),
+            4 => Some(PrimOp::Eq),
+            5 => Some(PrimOp::Lt),
+            6 => Some(PrimOp::StrEq),
+            7 => Some(PrimOp::StrConcat),
+            8 => Some(PrimOp::I64ToStr),
+            9 => Some(PrimOp::Not),
+            10 => Some(PrimOp::And),
+            11 => Some(PrimOp::Or),
+            12 => Some(PrimOp::BytesLen),
+            13 => Some(PrimOp::BytesEq),
+            14 => Some(PrimOp::BytesConcat),
+            15 => Some(PrimOp::BytesAt),
+            16 => Some(PrimOp::BytesSlice),
+            17 => Some(PrimOp::BytesOfU8),
+            18 => Some(PrimOp::StrAsBytes),
+            19 => Some(PrimOp::StrFromBytes),
+            20 => Some(PrimOp::BitOr),
+            21 => Some(PrimOp::BitXor),
+            22 => Some(PrimOp::BitNot),
+            23 => Some(PrimOp::Shl),
+            24 => Some(PrimOp::ShrU),
+            25 => Some(PrimOp::ShrS),
+            _ => None,
+        }
     }
 }
 
@@ -523,6 +615,10 @@ impl BedrockId {
             BedrockId::UdpSend => "binaric.udp.send/1",
             BedrockId::UdpRecv => "binaric.udp.recv/1",
         }
+    }
+
+    pub fn from_contract_id(cid: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|id| id.contract_id() == cid)
     }
 
     pub const fn cap_law(&self) -> CapLaw {

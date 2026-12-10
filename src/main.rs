@@ -1,4 +1,5 @@
 use binaric::batch::{apply_batch_script, BatchError};
+use binaric::bundle::{is_bundle_bytes, Bundle};
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::cloud::{
     audit_cloud_function, check_policy, format_effect_names, init_cloud_demo_store,
@@ -11,10 +12,12 @@ use binaric::embed_demo::run_embed_cli;
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
 use binaric::hello_loop_trace;
 use binaric::interp::{
-    exec, exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost, SubgraphResolver,
+    exec, exec_with_resolver, EmptyResolver, HostArg, HostResult, NetPolicy, RecordingHost,
+    SubgraphResolver,
 };
 use binaric::ir::{DstPort, EffectMask, NodeId, RegionId, ResourceId, SrcPort, SubgraphHash, Type};
 use binaric::llvm::{compile_to_native, emit_llvm_module};
+use binaric::os_host::OsHost;
 use binaric::sexpr::{
     parse_program, parse_program_with_resolver, print_program, CallTargetResolver,
 };
@@ -51,15 +54,10 @@ fn run_cli() -> Result<(), String> {
             cmd_check(path, store_dir.as_deref())
         }
         Some("run") => {
-            let path = args
-                .get(2)
-                .ok_or_else(|| "usage: binaric run <file.sexpr> <n>".to_string())?;
-            let n: i64 = args
-                .get(3)
-                .ok_or_else(|| "usage: binaric run <file.sexpr> <n>".to_string())?
-                .parse()
-                .map_err(|e| format!("invalid integer <n>: {e}"))?;
-            cmd_run(path, n)
+            let path = args.get(2).ok_or_else(|| {
+                "usage: binaric run <file.sexpr> <n>  OR  binaric run <file.bnr> [--root <name>] [grants...] [args...]".to_string()
+            })?;
+            cmd_run(path, &args[3..])
         }
         Some("replay") => {
             let path = args
@@ -77,6 +75,7 @@ fn run_cli() -> Result<(), String> {
         Some("step") => cmd_step(),
         Some("session") => cmd_session(&args[2..]),
         Some("store") => cmd_store(&args[2..]),
+        Some("bundle") => cmd_bundle(&args[2..]),
         Some("bytecode") => cmd_bytecode(&args[2..]),
         Some("emit-ll") => cmd_emit_ll(&args[2..]),
         Some("compile") => cmd_compile(&args[2..]),
@@ -93,10 +92,12 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>]",
         "  binaric run <file.sexpr> <n>",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
-        "  binaric store <put|list|show|run|propagate|demo-cloud|help> [--store <dir>] ...",
+        "  binaric store <put|list|show|run|propagate|migrate|export|import|demo-cloud|help> [--store <dir>] ...",
+        "  binaric bundle <verify|inspect|help> ...",
         "  binaric bytecode <file.sexpr|demo> [--store <dir>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|demo> [--store <dir>]",
         "  binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]",
@@ -116,6 +117,8 @@ fn store_help() -> String {
         "  binaric store run <name_or_hash_or_prefix> [args...] [--store <dir>]",
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
         "  binaric store migrate [--store <dir>] [--compact]",
+        "  binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]",
+        "  binaric store import <file.bnr> [--as <ns>] [--store <dir>]",
         "  binaric store demo-cloud",
     ]
     .join("\n")
@@ -188,9 +191,27 @@ fn cmd_check(path: &str, store_dir: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_run(path: &str, n: i64) -> Result<(), String> {
-    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-    let prog = parse_program(&src).map_err(|e| e.to_string())?;
+fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
+    let p = Path::new(path);
+    if p.is_dir() {
+        return Err(format!(
+            "'{path}' is a directory (expected a .sexpr or .bnr bundle file)"
+        ));
+    }
+    let raw = fs::read(p).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    if is_bundle_bytes(&raw) {
+        return cmd_run_bundle(&raw, rest);
+    }
+
+    if rest.len() != 1 {
+        return Err("usage: binaric run <file.sexpr> <n>".to_string());
+    }
+    let n: i64 = rest[0]
+        .parse()
+        .map_err(|e| format!("invalid integer <n>: {e}"))?;
+    let src = std::str::from_utf8(&raw)
+        .map_err(|e| format!("failed to read '{path}' as UTF-8 S-expression: {e}"))?;
+    let prog = parse_program(src).map_err(|e| e.to_string())?;
     let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
 
     let mut host = RecordingHost::default();
@@ -204,6 +225,248 @@ fn cmd_run(path: &str, n: i64) -> Result<(), String> {
 
     for line in &host.lines {
         println!("{line}");
+    }
+    eprintln!("results={results:?}");
+    Ok(())
+}
+
+fn bundle_grant_hint(cap: &str) -> &'static str {
+    match cap {
+        "fs_root" => "--fs-root <dir>",
+        "net" => "--allow-net <policy|any>",
+        "dns" => "--allow-dns",
+        "secret" => "--secret KEY=VALUE",
+        "kv" => "--kv <path|:memory:>",
+        "http" => "--allow-http",
+        _ => "(no grant flag supported in this runtime)",
+    }
+}
+
+fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
+    let mut root_name: Option<String> = None;
+    let mut engine = CloudEngine::Birc;
+    let mut fs_root: Option<PathBuf> = None;
+    let mut grant_net = false;
+    let mut root_net_policy: Option<NetPolicy> = None;
+    let mut grant_dns = false;
+    let mut grant_secret = false;
+    let mut secrets: BTreeMap<String, String> = BTreeMap::new();
+    let mut kv_spec: Option<String> = None;
+    let mut grant_http = false;
+    let mut fixed_clock_ms: Option<i64> = None;
+    let mut trace_out: Option<PathBuf> = None;
+    let mut pos_args: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                let r = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--root requires a root name".to_string())?;
+                root_name = Some(r.clone());
+                i += 2;
+            }
+            "--engine" => {
+                let r = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--engine requires birc or interp".to_string())?;
+                engine = parse_cloud_engine(r)?;
+                i += 2;
+            }
+            "--fs-root" => {
+                let d = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--fs-root requires a directory path".to_string())?;
+                fs_root = Some(PathBuf::from(d));
+                i += 2;
+            }
+            "--allow-net" => {
+                let pol_raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--allow-net requires a policy or 'any'".to_string())?;
+                grant_net = true;
+                if pol_raw != "any" && pol_raw != "*" {
+                    let parsed = NetPolicy::parse(pol_raw.as_bytes()).map_err(|_| {
+                        format!(
+                            "invalid --allow-net policy '{pol_raw}' (expected 'any', '*', or 'host:...;port:...')"
+                        )
+                    })?;
+                    root_net_policy = Some(parsed);
+                } else {
+                    root_net_policy = None;
+                }
+                i += 2;
+            }
+            "--allow-dns" => {
+                grant_dns = true;
+                i += 1;
+            }
+            "--secret" => {
+                let kv_raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--secret requires KEY=VALUE".to_string())?;
+                let (k, v) = parse_secret_kv(kv_raw)?;
+                grant_secret = true;
+                secrets.insert(k, v);
+                i += 2;
+            }
+            "--kv" => {
+                let path_raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--kv requires <path> or ':memory:'".to_string())?;
+                kv_spec = Some(path_raw.clone());
+                i += 2;
+            }
+            "--allow-http" => {
+                grant_http = true;
+                i += 1;
+            }
+            "--clock-ms" => {
+                let raw_ms = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--clock-ms requires an integer".to_string())?;
+                fixed_clock_ms = Some(
+                    raw_ms
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid --clock-ms '{raw_ms}': {e}"))?,
+                );
+                i += 2;
+            }
+            "--trace-out" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--trace-out requires a file path".to_string())?;
+                trace_out = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--" => {
+                for a in &args[i + 1..] {
+                    pos_args.push(a.as_str());
+                }
+                break;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown option '{flag}' for bundle run"));
+            }
+            arg => {
+                pos_args.push(arg);
+                i += 1;
+            }
+        }
+    }
+
+    let bundle = Bundle::from_bytes(raw).map_err(|e| e.to_string())?;
+    let (_root_meta, committed, imports) = bundle
+        .select_root(root_name.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    // Step 11: Default-deny authority check against entry caps.
+    let mut granted: BTreeSet<&'static str> =
+        BTreeSet::from(["stdout", "stderr", "stdin", "log", "clock", "mono"]);
+    if fs_root.is_some() {
+        granted.insert("fs_root");
+    }
+    if grant_net {
+        granted.insert("net");
+    }
+    if grant_dns {
+        granted.insert("dns");
+    }
+    if grant_secret {
+        granted.insert("secret");
+    }
+    if kv_spec.is_some() {
+        granted.insert("kv");
+    }
+    if grant_http {
+        granted.insert("http");
+    }
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_missing = BTreeSet::new();
+    for cap in &imports.entry_caps {
+        if !granted.contains(cap.as_str()) && seen_missing.insert(cap.clone()) {
+            missing.push(format!("{cap} (pass {})", bundle_grant_hint(cap)));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "permission denied: bundle requires explicit capability grant(s): {}",
+            missing.join(", ")
+        ));
+    }
+
+    let body_args = &committed.program.regions[&committed.program.body].args;
+    let non_cap_types: Vec<&Type> = body_args
+        .iter()
+        .filter(|ty| !matches!(ty, Type::Cap(_)))
+        .collect();
+    if pos_args.len() != non_cap_types.len() {
+        return Err(format!(
+            "root expects {} positional value argument(s) ({:?}), got {}",
+            non_cap_types.len(),
+            non_cap_types,
+            pos_args.len()
+        ));
+    }
+
+    let mut host_args = Vec::with_capacity(body_args.len());
+    let mut pos_cursor = 0usize;
+    for ty in body_args {
+        match ty {
+            Type::Cap(res) => host_args.push(HostArg::Cap(*res)),
+            other => {
+                host_args.push(parse_host_arg(pos_args[pos_cursor], other, pos_cursor)?);
+                pos_cursor += 1;
+            }
+        }
+    }
+
+    let mut host = OsHost::new();
+    host.fs_root_path = fs_root;
+    host.root_net_policy = root_net_policy;
+    host.secrets = secrets;
+    host.fixed_clock_ms = fixed_clock_ms;
+    host.trace_out_path = trace_out;
+    if let Some(ref kv_path) = kv_spec {
+        if kv_path != ":memory:" && Path::new(kv_path).exists() {
+            let kv_raw = fs::read(kv_path)
+                .map_err(|e| format!("failed to read --kv file '{kv_path}': {e}"))?;
+            host.kv = serde_json::from_slice(&kv_raw)
+                .map_err(|e| format!("invalid --kv JSON '{kv_path}': {e}"))?;
+        }
+    }
+
+    let results = match engine {
+        CloudEngine::Birc => {
+            let image = compile_to_bytecode(committed);
+            vm_exec(&image, host_args, &mut host, &bundle, DEFAULT_FUEL)
+                .map_err(|e| format!("{e}"))?
+        }
+        CloudEngine::Interp => exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
+            .map_err(|e| e.to_string())?,
+    };
+
+    if let Some(ref kv_path) = kv_spec {
+        if kv_path != ":memory:" {
+            let bytes = serde_json::to_vec_pretty(&host.kv).map_err(|e| e.to_string())?;
+            fs::write(kv_path, bytes)
+                .map_err(|e| format!("failed to write --kv file '{kv_path}': {e}"))?;
+        }
+    }
+
+    for line in &host.lines {
+        println!("{line}");
+    }
+    if let Some((status, ref body)) = host.http_response {
+        println!("HTTP {status}");
+        println!("{body}");
+    }
+    for r in &results {
+        if !matches!(r, HostResult::Cap(_)) {
+            println!("{}", format_host_result_cli(r));
+        }
     }
     eprintln!("results={results:?}");
     Ok(())
@@ -1355,8 +1618,233 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("export") => {
+            let mut root_names: Vec<String> = Vec::new();
+            let mut out_path: Option<PathBuf> = None;
+            let mut strip = false;
+            let mut meta: Option<String> = None;
+            let mut i = 1usize;
+            while i < pos.len() {
+                match pos[i].as_str() {
+                    "-o" | "--out" => {
+                        let p = pos
+                            .get(i + 1)
+                            .ok_or_else(|| "-o requires an output .bnr file path".to_string())?;
+                        out_path = Some(PathBuf::from(p));
+                        i += 2;
+                    }
+                    "--strip" => {
+                        strip = true;
+                        i += 1;
+                    }
+                    "--meta" => {
+                        let m = pos
+                            .get(i + 1)
+                            .ok_or_else(|| "--meta requires a UTF-8 string".to_string())?;
+                        meta = Some(m.clone());
+                        i += 2;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown option '{flag}' for store export"));
+                    }
+                    name => {
+                        root_names.push(name.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            if root_names.is_empty() {
+                return Err(store_help());
+            }
+            let out_path = out_path.ok_or_else(|| {
+                "usage: binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]"
+                    .to_string()
+            })?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let (raw, bundle) =
+                Bundle::export_from_store(&store, &root_names, strip, meta.as_deref())
+                    .map_err(|e| e.to_string())?;
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create parent directory: {e}"))?;
+                }
+            }
+            fs::write(&out_path, &raw)
+                .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+
+            #[derive(Serialize)]
+            struct ExportOut {
+                output: String,
+                bundle_id: String,
+                roots: usize,
+                objects: usize,
+                bytes: usize,
+            }
+            let out = ExportOut {
+                output: out_path.display().to_string(),
+                bundle_id: bundle.bundle_id_hex(),
+                roots: bundle.roots.len(),
+                objects: bundle.index.len(),
+                bytes: raw.len(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("import") => {
+            let mut file_path: Option<String> = None;
+            let mut ns: Option<String> = None;
+            let mut i = 1usize;
+            while i < pos.len() {
+                match pos[i].as_str() {
+                    "--as" => {
+                        let v = pos
+                            .get(i + 1)
+                            .ok_or_else(|| "--as requires a namespace prefix".to_string())?;
+                        ns = Some(v.clone());
+                        i += 2;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown option '{flag}' for store import"));
+                    }
+                    p if file_path.is_none() => {
+                        file_path = Some(p.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for store import"));
+                    }
+                }
+            }
+            let file_path = file_path.ok_or_else(|| {
+                "usage: binaric store import <file.bnr> [--as <ns>] [--store <dir>]".to_string()
+            })?;
+            let raw = fs::read(&file_path)
+                .map_err(|e| format!("failed to read '{file_path}': {e}"))?;
+            let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let report = bundle
+                .import_into_store(&store, ns.as_deref())
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Some("demo-cloud") => cmd_store_demo_cloud(),
         _ => Err(store_help()),
+    }
+}
+
+fn bundle_help() -> String {
+    [
+        "usage: binaric bundle <subcommand> [options]",
+        "  verify <file.bnr>",
+        "      Verify header, hygiene, object hashes, canonical fixed points, closure, and IMPORTS",
+        "  inspect <file.bnr> [--sexpr <name_or_hash>]",
+        "      Print roots, recomputed IMPORTS, object sizes, sidecars, and signature status (or S-expr)",
+    ]
+    .join("\n")
+}
+
+fn cmd_bundle(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", bundle_help());
+            Ok(())
+        }
+        Some("verify") => {
+            let path = args
+                .get(1)
+                .filter(|_| args.len() == 2)
+                .ok_or_else(|| "usage: binaric bundle verify <file.bnr>".to_string())?;
+            let p = Path::new(path);
+            if p.is_dir() {
+                return Err(format!("'{path}' is a directory, not a .bnr bundle"));
+            }
+            let raw = fs::read(p).map_err(|e| format!("failed to read '{path}': {e}"))?;
+            let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+
+            #[derive(Serialize)]
+            struct VerifyOut {
+                status: &'static str,
+                bundle_id: String,
+                bundle_version: u16,
+                hash_version: u32,
+                object_count: usize,
+                roots: Vec<String>,
+                signature_status: String,
+            }
+            let out = VerifyOut {
+                status: "PASS",
+                bundle_id: bundle.bundle_id_hex(),
+                bundle_version: bundle.bundle_version,
+                hash_version: bundle.hash_version,
+                object_count: bundle.index.len(),
+                roots: bundle.roots.iter().map(|r| r.name.clone()).collect(),
+                signature_status: bundle.signature_status().to_string(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("inspect") => {
+            let mut path: Option<&str> = None;
+            let mut sexpr_target: Option<&str> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sexpr" => {
+                        let name = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--sexpr requires a name or hash".to_string())?;
+                        sexpr_target = Some(name.as_str());
+                        i += 2;
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("unknown option '{flag}' for bundle inspect"));
+                    }
+                    p if path.is_none() => {
+                        path = Some(p);
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for bundle inspect"));
+                    }
+                }
+            }
+            let path = path
+                .ok_or_else(|| "usage: binaric bundle inspect <file.bnr> [--sexpr <name>]".to_string())?;
+            let p = Path::new(path);
+            if p.is_dir() {
+                return Err(format!("'{path}' is a directory, not a .bnr bundle"));
+            }
+            let raw = fs::read(p).map_err(|e| format!("failed to read '{path}': {e}"))?;
+            let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+            if let Some(spec) = sexpr_target {
+                let hash = bundle
+                    .resolve_name_or_hash(spec)
+                    .map_err(|e| e.to_string())?;
+                println!("{}", print_program(&bundle.objects[&hash].program));
+            } else {
+                let report = bundle.inspect_report();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown bundle subcommand '{other}'\n{}",
+            bundle_help()
+        )),
     }
 }
 
@@ -1983,11 +2471,11 @@ fn cloud_help() -> String {
         "usage: binaric cloud <subcommand> [options]",
         "  init-demo [--store <dir>]",
         "      Initialize auth_check, bump_counter, format_hit_json, and api_handler (default store: .binaric)",
-        "  audit <target> [--store <dir>] [--allow <effects>] [--deny <effects>]",
-        "      Produce transitive CBOM attestation & enforce effect policies (default store: .binaric)",
-        "  invoke <target> [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>]",
+        "  audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>]",
+        "      Produce transitive CBOM attestation & enforce effect policies (.bnr bundle, store name, or .sexpr)",
+        "  invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>]",
         "      [--api-key <k>] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
-        "  serve <target> [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp]",
+        "  serve <target> [--root <name>] [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp]",
         "      [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]",
         "  demo",
         "      Run end-to-end CBOM policy audit, persistent KV/secret invocation, and 3-way equivalence",
@@ -1999,18 +2487,37 @@ fn cloud_help() -> String {
 fn load_cloud_target(
     target: &str,
     store_dir: Option<&Path>,
+    root_name: Option<&str>,
 ) -> Result<
     (
         CommittedProgram,
         Option<String>,
-        Option<Store>,
+        Box<dyn SubgraphResolver>,
         BTreeMap<SubgraphHash, String>,
     ),
     String,
 > {
+    let target_path = Path::new(target);
+    if target_path.is_file() {
+        let raw = fs::read(target_path).map_err(|e| format!("failed to read '{target}': {e}"))?;
+        if is_bundle_bytes(&raw) {
+            let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+            let (root_meta, committed, _) = bundle
+                .select_root(root_name)
+                .map_err(|e| e.to_string())?;
+            let known_names = bundle.known_names_map();
+            return Ok((
+                committed.clone(),
+                Some(root_meta.name.clone()),
+                Box::new(bundle),
+                known_names,
+            ));
+        }
+    }
+
     let effective_store = match store_dir {
         Some(dir) => Some(dir.to_path_buf()),
-        None if target != "demo" && !Path::new(target).exists() && Path::new(".binaric").exists() => {
+        None if target != "demo" && !target_path.exists() && Path::new(".binaric").exists() => {
             Some(PathBuf::from(".binaric"))
         }
         None => None,
@@ -2018,21 +2525,25 @@ fn load_cloud_target(
 
     let (committed, store_opt) = load_target_and_resolver(target, effective_store.as_deref())?;
     let mut known_names = BTreeMap::new();
-    if let Some(ref st) = store_opt {
-        if let Ok(names) = st.list_names() {
-            for (name, hash) in names {
-                known_names.entry(hash).or_insert(name);
+    let resolver: Box<dyn SubgraphResolver> = match store_opt {
+        Some(st) => {
+            if let Ok(names) = st.list_names() {
+                for (name, hash) in names {
+                    known_names.entry(hash).or_insert(name);
+                }
             }
+            Box::new(st)
         }
-    }
+        None => Box::new(EmptyResolver),
+    };
 
-    let root_name = if target != "demo" && !Path::new(target).exists() {
+    let resolved_root = if target != "demo" && !target_path.exists() {
         Some(target.to_string())
     } else {
         known_names.get(&SubgraphHash(committed.hash)).cloned()
     };
 
-    Ok((committed, root_name, store_opt, known_names))
+    Ok((committed, resolved_root, resolver, known_names))
 }
 
 fn parse_cloud_engine(raw: &str) -> Result<CloudEngine, String> {
@@ -2102,11 +2613,19 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
         Some("audit") => {
             let (store_dir, rest) = split_optional_store(&args[1..])?;
             let mut target: Option<String> = None;
+            let mut root_opt: Option<String> = None;
             let mut allow: Option<EffectMask> = None;
             let mut deny = EffectMask::PURE;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    "--root" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--root requires a bundle root name".to_string())?;
+                        root_opt = Some(raw.clone());
+                        i += 2;
+                    }
                     "--allow" => {
                         let raw = rest
                             .get(i + 1)
@@ -2135,19 +2654,15 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                 }
             }
             let target = target.ok_or_else(|| {
-                "usage: binaric cloud audit <target> [--store <dir>] [--allow <effects>] [--deny <effects>]"
+                "usage: binaric cloud audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>]"
                     .to_string()
             })?;
-            let (committed, root_name, store_opt, known_names) =
-                load_cloud_target(&target, store_dir.as_deref())?;
-            let resolver: &dyn SubgraphResolver = match &store_opt {
-                Some(st) => st,
-                None => &EmptyResolver,
-            };
+            let (committed, root_name, resolver, known_names) =
+                load_cloud_target(&target, store_dir.as_deref(), root_opt.as_deref())?;
             let cbom = audit_cloud_function(
                 &committed,
                 root_name.as_deref(),
-                resolver,
+                resolver.as_ref(),
                 Some(&known_names),
             )?;
             check_policy(&cbom, allow, deny)?;
@@ -2173,6 +2688,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
         Some("invoke") => {
             let (store_dir, rest) = split_optional_store(&args[1..])?;
             let mut target: Option<String> = None;
+            let mut root_opt: Option<String> = None;
             let mut engine = CloudEngine::Birc;
             let mut path = "/".to_string();
             let mut query_raw = String::new();
@@ -2185,6 +2701,13 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    "--root" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--root requires a bundle root name".to_string())?;
+                        root_opt = Some(raw.clone());
+                        i += 2;
+                    }
                     "--engine" => {
                         let raw = rest
                             .get(i + 1)
@@ -2260,19 +2783,15 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             }
 
             let target = target.ok_or_else(|| {
-                "usage: binaric cloud invoke <target> [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"
+                "usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"
                     .to_string()
             })?;
-            let (committed, root_name, store_opt, known_names) =
-                load_cloud_target(&target, store_dir.as_deref())?;
-            let resolver: &dyn SubgraphResolver = match &store_opt {
-                Some(st) => st,
-                None => &EmptyResolver,
-            };
+            let (committed, root_name, resolver, known_names) =
+                load_cloud_target(&target, store_dir.as_deref(), root_opt.as_deref())?;
             let mut runtime = CloudRuntime::new(
                 committed,
                 root_name.as_deref(),
-                resolver,
+                resolver.as_ref(),
                 Some(&known_names),
                 engine,
                 secrets,
@@ -2297,11 +2816,19 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
         Some("serve") => {
             let (store_dir, rest) = split_optional_store(&args[1..])?;
             let mut target: Option<String> = None;
+            let mut root_opt: Option<String> = None;
             let mut cfg = ServeConfig::default();
 
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    "--root" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--root requires a bundle root name".to_string())?;
+                        root_opt = Some(raw.clone());
+                        i += 2;
+                    }
                     "--host" => {
                         cfg.host = rest
                             .get(i + 1)
@@ -2382,19 +2909,15 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             }
 
             let target = target.ok_or_else(|| {
-                "usage: binaric cloud serve <target> [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]"
+                "usage: binaric cloud serve <target> [--root <name>] [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]"
                     .to_string()
             })?;
-            let (committed, root_name, store_opt, known_names) =
-                load_cloud_target(&target, store_dir.as_deref())?;
-            let resolver: &dyn SubgraphResolver = match &store_opt {
-                Some(st) => st,
-                None => &EmptyResolver,
-            };
+            let (committed, root_name, resolver, known_names) =
+                load_cloud_target(&target, store_dir.as_deref(), root_opt.as_deref())?;
             serve_http(
                 committed,
                 root_name.as_deref(),
-                resolver,
+                resolver.as_ref(),
                 Some(&known_names),
                 cfg,
             )

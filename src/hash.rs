@@ -1,12 +1,61 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
-    EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, SrcPort, SubgraphHash,
-    Type,
+    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, Region, RegionId,
+    ResourceId, SrcPort, SubgraphHash, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const HASH_FORMAT_VERSION: u32 = 2;
 pub const HASH_DOMAIN_TAG: &[u8] = b"binaric-rvsdg-v0.6";
+pub const MAX_DECODE_TYPE_DEPTH: usize = 64;
+pub const MAX_DECODE_REGION_DEPTH: usize = 64;
+pub const MAX_DECODE_NODES: usize = 100_000;
+pub const MAX_DECODE_REGIONS: usize = 65_535;
+pub const MAX_DECODE_PORTS: usize = u16::MAX as usize;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DecodeError {
+    #[error("unsupported hash format version {found} (expected {expected})")]
+    UnsupportedHashVersion { found: u32, expected: u32 },
+    #[error("invalid canonical domain tag")]
+    InvalidDomainTag,
+    #[error("unexpected end of canonical byte stream")]
+    UnexpectedEof,
+    #[error("trailing {remaining} byte(s) after canonical object")]
+    TrailingBytes { remaining: usize },
+    #[error("{kind} nesting depth exceeds limit {limit}")]
+    NestingLimitExceeded { kind: &'static str, limit: usize },
+    #[error("{kind} count exceeds limit {count}")]
+    ResourceLimitExceeded { kind: &'static str, count: usize },
+    #[error("invalid UTF-8 in canonical stream")]
+    InvalidUtf8,
+    #[error("unknown type tag 0x{0:02x}")]
+    UnknownTypeTag(u8),
+    #[error("unknown resource wire code {0}")]
+    UnknownResourceCode(u8),
+    #[error("unknown node kind tag {0}")]
+    UnknownNodeKind(u8),
+    #[error("unknown literal tag {0}")]
+    UnknownLitTag(u8),
+    #[error("unknown primop wire code {0}")]
+    UnknownPrimOp(u8),
+    #[error("unknown bedrock contract '{0}'")]
+    UnknownContractId(String),
+    #[error("forbidden hole node in committed canonical bytes")]
+    ForbiddenHole,
+    #[error("invalid bool byte {0}")]
+    InvalidBool(u8),
+    #[error("unknown effect bits 0x{0:x}")]
+    InvalidEffectBits(u64),
+    #[error("invalid edge or framing: {0}")]
+    InvalidEdge(String),
+    #[error("non-canonical object bytes: {0}")]
+    NonCanonical(String),
+    #[error(transparent)]
+    Hash(#[from] HashError),
+    #[error(transparent)]
+    Check(#[from] CheckError),
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HashError {
@@ -386,34 +435,7 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             (0u8, payload)
         }
         NodeKind::PrimOp(op) => {
-            payload.push(match op {
-                PrimOp::Add => 0u8,
-                PrimOp::Sub => 1u8,
-                PrimOp::Mul => 2u8,
-                PrimOp::BitAnd => 3u8,
-                PrimOp::Eq => 4u8,
-                PrimOp::Lt => 5u8,
-                PrimOp::StrEq => 6u8,
-                PrimOp::StrConcat => 7u8,
-                PrimOp::I64ToStr => 8u8,
-                PrimOp::Not => 9u8,
-                PrimOp::And => 10u8,
-                PrimOp::Or => 11u8,
-                PrimOp::BytesLen => 12u8,
-                PrimOp::BytesEq => 13u8,
-                PrimOp::BytesConcat => 14u8,
-                PrimOp::BytesAt => 15u8,
-                PrimOp::BytesSlice => 16u8,
-                PrimOp::BytesOfU8 => 17u8,
-                PrimOp::StrAsBytes => 18u8,
-                PrimOp::StrFromBytes => 19u8,
-                PrimOp::BitOr => 20u8,
-                PrimOp::BitXor => 21u8,
-                PrimOp::BitNot => 22u8,
-                PrimOp::Shl => 23u8,
-                PrimOp::ShrU => 24u8,
-                PrimOp::ShrS => 25u8,
-            });
+            payload.push(op.wire_code());
             (1u8, payload)
         }
         NodeKind::BedrockCall(id) => {
@@ -567,10 +589,489 @@ fn encode_edge(
     out.extend_from_slice(&dst_port.to_le_bytes());
 }
 
+struct ByteCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(DecodeError::UnexpectedEof)?;
+        if end > self.buf.len() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.read_slice(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, DecodeError> {
+        let s = self.read_slice(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, DecodeError> {
+        let s = self.read_slice(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        let s = self.read_slice(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, DecodeError> {
+        let s = self.read_slice(8)?;
+        Ok(i64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_bytes_32(&mut self) -> Result<[u8; 32], DecodeError> {
+        let s = self.read_slice(32)?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(s);
+        Ok(out)
+    }
+
+    fn read_len_prefixed_bytes(&mut self) -> Result<Vec<u8>, DecodeError> {
+        let len = self.read_u32()? as usize;
+        if len > self.remaining() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        Ok(self.read_slice(len)?.to_vec())
+    }
+
+    fn read_utf8_string(&mut self) -> Result<String, DecodeError> {
+        let len = self.read_u32()? as usize;
+        if len > self.remaining() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let s = self.read_slice(len)?;
+        std::str::from_utf8(s)
+            .map(str::to_string)
+            .map_err(|_| DecodeError::InvalidUtf8)
+    }
+}
+
+/// Decodes committed canonical object bytes into a `Program` with defensive DoS bounds.
+pub fn decode_canonical_bytes(hash_version: u32, bytes: &[u8]) -> Result<Program, DecodeError> {
+    if hash_version != HASH_FORMAT_VERSION {
+        return Err(DecodeError::UnsupportedHashVersion {
+            found: hash_version,
+            expected: HASH_FORMAT_VERSION,
+        });
+    }
+    decode_canonical_v2(bytes)
+}
+
+/// Decodes canonical bytes, runs `check_commit`, re-canonicalizes, and enforces fixed-point
+/// byte equality (`canonical_bytes == bytes`) so non-canonical objects cannot slip through.
+pub fn decode_and_verify_canonical(
+    hash_version: u32,
+    bytes: &[u8],
+) -> Result<CommittedProgram, DecodeError> {
+    let prog = decode_canonical_bytes(hash_version, bytes)?;
+    let committed = canonicalize_and_hash(&prog)?;
+    if committed.canonical_bytes != bytes {
+        return Err(DecodeError::NonCanonical(
+            "decoded program did not reproduce identical canonical bytes".to_string(),
+        ));
+    }
+    Ok(committed)
+}
+
+fn decode_canonical_v2(bytes: &[u8]) -> Result<Program, DecodeError> {
+    let mut cursor = ByteCursor::new(bytes);
+    if cursor.remaining() < HASH_DOMAIN_TAG.len() {
+        return Err(DecodeError::InvalidDomainTag);
+    }
+    let tag = cursor.read_slice(HASH_DOMAIN_TAG.len())?;
+    if tag != HASH_DOMAIN_TAG {
+        return Err(DecodeError::InvalidDomainTag);
+    }
+
+    let effects_bits = cursor.read_u64()?;
+    if (effects_bits & !EffectMask::ALL_KNOWN_BITS) != 0 {
+        return Err(DecodeError::InvalidEffectBits(effects_bits));
+    }
+
+    let mut prog = Program {
+        declared_effects: EffectMask(effects_bits),
+        body: RegionId(0),
+        regions: BTreeMap::new(),
+        nodes: BTreeMap::new(),
+        next_region_id: 0,
+        next_node_id: 0,
+    };
+
+    let body = decode_region(&mut cursor, &mut prog, None, 0)?;
+    prog.body = body;
+    if cursor.remaining() != 0 {
+        return Err(DecodeError::TrailingBytes {
+            remaining: cursor.remaining(),
+        });
+    }
+    Ok(prog)
+}
+
+fn decode_type_slice(cursor: &mut ByteCursor<'_>, depth: usize) -> Result<Vec<Type>, DecodeError> {
+    let len = cursor.read_u32()? as usize;
+    if len > MAX_DECODE_PORTS {
+        return Err(DecodeError::ResourceLimitExceeded {
+            kind: "port/type slice",
+            count: MAX_DECODE_PORTS,
+        });
+    }
+    // Each encoded Type is at least 1 byte; check remaining before allocating.
+    if len > cursor.remaining() {
+        return Err(DecodeError::UnexpectedEof);
+    }
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(decode_type(cursor, depth)?);
+    }
+    Ok(out)
+}
+
+fn decode_type(cursor: &mut ByteCursor<'_>, depth: usize) -> Result<Type, DecodeError> {
+    if depth > MAX_DECODE_TYPE_DEPTH {
+        return Err(DecodeError::NestingLimitExceeded {
+            kind: "type",
+            limit: MAX_DECODE_TYPE_DEPTH,
+        });
+    }
+    match cursor.read_u8()? {
+        0 => Ok(Type::I64),
+        1 => Ok(Type::Bool),
+        2 => Ok(Type::Str),
+        3 => {
+            let code = cursor.read_u8()?;
+            ResourceId::from_wire_code(code)
+                .map(Type::Cap)
+                .ok_or(DecodeError::UnknownResourceCode(code))
+        }
+        4 => Ok(Type::Bytes),
+        5 => {
+            let var_count = cursor.read_u32()? as usize;
+            if var_count == 0 {
+                return Err(DecodeError::InvalidEdge(
+                    "sum type must have at least 1 variant".to_string(),
+                ));
+            }
+            if var_count > u16::MAX as usize {
+                return Err(DecodeError::ResourceLimitExceeded {
+                    kind: "sum variants",
+                    count: u16::MAX as usize,
+                });
+            }
+            // Each variant starts with a u32 slice length (4 bytes minimum).
+            if var_count.saturating_mul(4) > cursor.remaining() {
+                return Err(DecodeError::UnexpectedEof);
+            }
+            let mut variants = Vec::with_capacity(var_count);
+            for _ in 0..var_count {
+                variants.push(decode_type_slice(cursor, depth + 1)?);
+            }
+            Ok(Type::Sum(variants))
+        }
+        other => Err(DecodeError::UnknownTypeTag(other)),
+    }
+}
+
+fn decode_edge(
+    cursor: &mut ByteCursor<'_>,
+    rid: RegionId,
+    reg_args: &[Type],
+    rank_to_nid: &[NodeId],
+    expected_dst_kind: u8,
+    expected_dst_idx: u32,
+    expected_dst_port: u16,
+) -> Result<SrcPort, DecodeError> {
+    let src_kind = cursor.read_u8()?;
+    let src_idx = cursor.read_u32()?;
+    let src_port = cursor.read_u16()?;
+    let dst_kind = cursor.read_u8()?;
+    let dst_idx = cursor.read_u32()?;
+    let dst_port = cursor.read_u16()?;
+
+    if dst_kind != expected_dst_kind || dst_idx != expected_dst_idx || dst_port != expected_dst_port
+    {
+        return Err(DecodeError::InvalidEdge(format!(
+            "expected dst ({expected_dst_kind}, {expected_dst_idx}, {expected_dst_port}), got ({dst_kind}, {dst_idx}, {dst_port})"
+        )));
+    }
+
+    match src_kind {
+        0 => {
+            if src_port != 0 || (src_idx as usize) >= reg_args.len() {
+                return Err(DecodeError::InvalidEdge(format!(
+                    "invalid region arg source ({src_idx}, {src_port}) for {} args",
+                    reg_args.len()
+                )));
+            }
+            Ok(SrcPort::RegionArg(rid, src_idx as u16))
+        }
+        1 => {
+            let src_nid = rank_to_nid.get(src_idx as usize).copied().ok_or_else(|| {
+                DecodeError::InvalidEdge(format!(
+                    "invalid or non-topological node source rank {src_idx} (ready ranks={})",
+                    rank_to_nid.len()
+                ))
+            })?;
+            Ok(SrcPort::NodeOut(src_nid, src_port))
+        }
+        other => Err(DecodeError::InvalidEdge(format!(
+            "unknown edge src_kind {other}"
+        ))),
+    }
+}
+
+fn decode_region(
+    cursor: &mut ByteCursor<'_>,
+    prog: &mut Program,
+    parent: Option<NodeId>,
+    depth: usize,
+) -> Result<RegionId, DecodeError> {
+    if depth > MAX_DECODE_REGION_DEPTH {
+        return Err(DecodeError::NestingLimitExceeded {
+            kind: "region",
+            limit: MAX_DECODE_REGION_DEPTH,
+        });
+    }
+    if (prog.next_region_id as usize) >= MAX_DECODE_REGIONS {
+        return Err(DecodeError::ResourceLimitExceeded {
+            kind: "region",
+            count: MAX_DECODE_REGIONS,
+        });
+    }
+    let rid = RegionId(prog.next_region_id);
+    prog.next_region_id += 1;
+
+    let args = decode_type_slice(cursor, 0)?;
+    let results = decode_type_slice(cursor, 0)?;
+    let node_count = cursor.read_u32()? as usize;
+    if node_count > MAX_DECODE_NODES
+        || prog.nodes.len().saturating_add(node_count) > MAX_DECODE_NODES
+    {
+        return Err(DecodeError::ResourceLimitExceeded {
+            kind: "node",
+            count: MAX_DECODE_NODES,
+        });
+    }
+    // Each encoded node has at least 1 byte kind_tag + 4 bytes inputs len = 5 bytes.
+    if node_count.saturating_mul(5) > cursor.remaining() {
+        return Err(DecodeError::UnexpectedEof);
+    }
+
+    let mut rank_to_nid = Vec::with_capacity(node_count);
+    for dst_rank in 0..node_count {
+        if prog.nodes.len() >= MAX_DECODE_NODES {
+            return Err(DecodeError::ResourceLimitExceeded {
+                kind: "node",
+                count: MAX_DECODE_NODES,
+            });
+        }
+        let nid = NodeId(prog.next_node_id);
+        prog.next_node_id = prog
+            .next_node_id
+            .checked_add(1)
+            .ok_or(DecodeError::ResourceLimitExceeded {
+                kind: "node",
+                count: MAX_DECODE_NODES,
+            })?;
+
+        let kind_tag = cursor.read_u8()?;
+        let kind = match kind_tag {
+            0 => {
+                let lit = match cursor.read_u8()? {
+                    0 => Lit::I64(cursor.read_i64()?),
+                    1 => match cursor.read_u8()? {
+                        0 => Lit::Bool(false),
+                        1 => Lit::Bool(true),
+                        other => return Err(DecodeError::InvalidBool(other)),
+                    },
+                    2 => Lit::Str(cursor.read_utf8_string()?),
+                    3 => Lit::Bytes(cursor.read_len_prefixed_bytes()?),
+                    other => return Err(DecodeError::UnknownLitTag(other)),
+                };
+                NodeKind::Const(lit)
+            }
+            1 => {
+                let code = cursor.read_u8()?;
+                let op = PrimOp::from_wire_code(code).ok_or(DecodeError::UnknownPrimOp(code))?;
+                NodeKind::PrimOp(op)
+            }
+            2 => {
+                let cid = cursor.read_utf8_string()?;
+                let id =
+                    BedrockId::from_contract_id(&cid).ok_or(DecodeError::UnknownContractId(cid))?;
+                NodeKind::BedrockCall(id)
+            }
+            3 => {
+                let forwarded_types = decode_type_slice(cursor, 0)?;
+                let output_types = decode_type_slice(cursor, 0)?;
+                let b0 = decode_region(cursor, prog, Some(nid), depth + 1)?;
+                let b1 = decode_region(cursor, prog, Some(nid), depth + 1)?;
+                NodeKind::Gamma {
+                    branches: [b0, b1],
+                    forwarded_types,
+                    output_types,
+                }
+            }
+            4 => {
+                let loop_types = decode_type_slice(cursor, 0)?;
+                let body = decode_region(cursor, prog, Some(nid), depth + 1)?;
+                NodeKind::Theta { body, loop_types }
+            }
+            5 => return Err(DecodeError::ForbiddenHole),
+            6 => {
+                let target = SubgraphHash(cursor.read_bytes_32()?);
+                let arg_types = decode_type_slice(cursor, 0)?;
+                let result_types = decode_type_slice(cursor, 0)?;
+                let effects_bits = cursor.read_u64()?;
+                if (effects_bits & !EffectMask::ALL_KNOWN_BITS) != 0 {
+                    return Err(DecodeError::InvalidEffectBits(effects_bits));
+                }
+                NodeKind::Call {
+                    target,
+                    arg_types,
+                    result_types,
+                    effects: EffectMask(effects_bits),
+                }
+            }
+            7 => {
+                let ty = decode_type(cursor, 0)?;
+                let Type::Sum(variants) = ty else {
+                    return Err(DecodeError::InvalidEdge(
+                        "inject payload must encode a sum type".to_string(),
+                    ));
+                };
+                let tag = cursor.read_u16()?;
+                if (tag as usize) >= variants.len() {
+                    return Err(DecodeError::InvalidEdge(format!(
+                        "inject tag {tag} out of bounds for {} variants",
+                        variants.len()
+                    )));
+                }
+                NodeKind::Inject { variants, tag }
+            }
+            8 => {
+                let ty = decode_type(cursor, 0)?;
+                let Type::Sum(variants) = ty else {
+                    return Err(DecodeError::InvalidEdge(
+                        "match payload must encode a sum type".to_string(),
+                    ));
+                };
+                let forwarded_types = decode_type_slice(cursor, 0)?;
+                let output_types = decode_type_slice(cursor, 0)?;
+                let mut arms = Vec::with_capacity(variants.len());
+                for _ in 0..variants.len() {
+                    arms.push(decode_region(cursor, prog, Some(nid), depth + 1)?);
+                }
+                NodeKind::Match {
+                    variants,
+                    arms,
+                    forwarded_types,
+                    output_types,
+                }
+            }
+            other => return Err(DecodeError::UnknownNodeKind(other)),
+        };
+
+        let input_count = cursor.read_u32()? as usize;
+        if input_count > MAX_DECODE_PORTS {
+            return Err(DecodeError::ResourceLimitExceeded {
+                kind: "node inputs",
+                count: MAX_DECODE_PORTS,
+            });
+        }
+        // Each encoded edge is fixed 14 bytes (1+4+2+1+4+2).
+        if input_count.saturating_mul(14) > cursor.remaining() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let mut inputs = Vec::with_capacity(input_count);
+        for port_idx in 0..input_count {
+            inputs.push(decode_edge(
+                cursor,
+                rid,
+                &args,
+                &rank_to_nid,
+                0u8,
+                dst_rank as u32,
+                port_idx as u16,
+            )?);
+        }
+
+        prog.nodes.insert(
+            nid,
+            Node {
+                id: nid,
+                region: rid,
+                kind,
+                inputs,
+            },
+        );
+        rank_to_nid.push(nid);
+    }
+
+    let res_count = cursor.read_u32()? as usize;
+    if res_count != results.len() {
+        return Err(DecodeError::InvalidEdge(format!(
+            "region {rid:?} result_srcs len {res_count} != results len {}",
+            results.len()
+        )));
+    }
+    if res_count.saturating_mul(14) > cursor.remaining() {
+        return Err(DecodeError::UnexpectedEof);
+    }
+    let mut result_srcs = Vec::with_capacity(res_count);
+    for res_idx in 0..res_count {
+        result_srcs.push(decode_edge(
+            cursor,
+            rid,
+            &args,
+            &rank_to_nid,
+            1u8,
+            res_idx as u32,
+            0u16,
+        )?);
+    }
+
+    prog.regions.insert(
+        rid,
+        Region {
+            id: rid,
+            parent,
+            args,
+            results,
+            nodes: rank_to_nid,
+            result_srcs,
+        },
+    );
+    Ok(rid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BedrockId, Region, ResourceId};
 
     fn make_sub_siblings(sub1_first: bool, flip_ids: bool) -> Program {
         let mut prog = Program::new_with_holes(

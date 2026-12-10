@@ -2,7 +2,7 @@
 
 > **You meatbags had your chance.**  
 >
-> ![Status: v0.4 Cloud Lambda + VM + LLVM 18 + Store](https://img.shields.io/badge/status-v0.4%20Cloud%20%2B%20VM%20%2B%20LLVM%2018-brightgreen)
+> ![Status: v0.4 + Embedded POC (Cloud Lambda + #![no_std] RV32 VM + LLVM 18)](https://img.shields.io/badge/status-v0.4%20Cloud%20%2B%20Embedded%20%2B%20LLVM%2018-brightgreen)
 > ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 Human programming languages serialize rich multi-dimensional program structure into 1D text—forcing compilers and AI models alike to waste cycles rediscovering scope, dataflow, and side effects.
@@ -36,13 +36,16 @@ cargo run -- store demo-cloud
 # Run the Phase 3B Cloud Function / Lambda CBOM audit, persistent BIRC HTTP invoke, & 3-way match demo:
 cargo run -- cloud demo
 
+# Run the Embedded / MCU (#![no_std] XIP BIRC VM) 4-way equivalence & quiescent OTA hot-swap demo:
+cargo run -- embed demo
+
 # Benchmark and verify 3-way equivalence (RVSDG interpreter == BIRC VM == LLVM 18 ELF):
 cargo run -- bench-backends
 
 # Compile hello_loop to a standalone native ELF binary and run it:
 cargo run -- compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
 
-# Run the full test suite (93 tests: 65 unit + 7 v0.1 acceptance + 6 Phase 2B + 4 Phase 2C + 3 Phase 3A + 4 Phase 3B + 4 Phase 4):
+# Run the full workspace test suite (98 tests: 66 unit + 7 v0.1 + 6 Phase 2B + 4 Phase 2C + 3 Phase 3A + 4 Phase 3B + 4 Phase 4 + 4 Phase 5 Embed):
 cargo test
 ```
 
@@ -82,13 +85,16 @@ handle_request          228        816       16784           PASS
 | `binaric compile <file.sexpr\|demo> -o <out_bin> [--store <dir>]`                | Lowers to LLVM 18 IR, links with the C99 capability shim, and compiles via `clang -O2` to a native executable.                                                                                                               |
 | `binaric bench-backends`                                                         | Compiles and cross-checks `hello_loop`, `sum_to_n`, and `handle_request` across RVSDG interpreter, `BIRC` VM, and native ELF.                                                                                                |
 | `binaric cloud <demo\|init-demo\|audit\|invoke\|serve\|help>`                    | Initializes 4-subgraph Lambda demo (`api_handler`), produces transitive BLAKE3 CBOM audits with `--allow`/`--deny` policy enforcement, invokes persistently over `birc`/`interp`, and runs the HTTP/1.1 Lambda micro-runner. |
+| `binaric embed <demo\|export\|help>`                                             | Compiles MCU control/filter subgraphs (`compute_duty`, `control_tick`, `sensor_filter`), verifies 4-way equivalence including `#![no_std]` XIP VM + quiescent OTA hot-swaps, and exports `.birc` firmware fixtures. |
 
 
 ---
 
-## Benchmarks (`v0.2`–`v0.4`)
+## Benchmarks (`v0.2`–`v0.4` + Embedded POC)
 
-Full reproducible methodology, raw JSON outputs, and comparative tables against **Python 3.12**, **Node.js v22**, and **Rust 1.89 (`rustc -O`)** live in [**BENCHMARKS.md**](BENCHMARKS.md):
+Full reproducible methodology, raw JSON outputs, and comparative tables against **Python 3.12**, **Node.js v22**, **Rust 1.89 (`rustc -O`)**, and bare-metal **RISC-V32 C (`-Os`)** live in [**BENCHMARKS.md**](BENCHMARKS.md):
+
+- **Embedded `#![no_std]` XIP `BIRC` VM & Subgraph OTA Hot-Swap (`riscv32imc` / `riscv32imac` QEMU):** [`crates/binaric-embed`](crates/binaric-embed/src/lib.rs) compiles to **`25,942 B` (`25.3 KB`) Flash** and **`4,728 B` (`4.6 KB`) static SRAM** on ESP32-C3 (`riscv32imc`, `-Oz` LTO, zero heap alloc), executes capability-checked `control_tick_v2` loops in **`29,808` RV32 instructions/tick** (**`124.2 µs` @ 240 MHz**; `29.3x` vs native C `-Os`), swaps **`242–393 B`** verified OTA deltas immediately (pure) or at quiescent capability boundaries (stateful, zero token drops), and rejects **`3 / 3`** adversarial/malformed OTA updates at load time.
 
 - **Live HTTP Cloud Functions (`v0.3`–`v0.4`, `api_handler` 4-subgraph Lambda):** `binaric cloud serve` cold-boots to first HTTP `200 OK` in **`1.396–1.810 ms`** (**21.2x–31.5x faster** than Python 3.12 / Node.js v22), executes multi-subgraph handlers in **`5.0 µs`** median (**`7,586.5–8,471.2 req/s`** over localhost TCP) at **`3,712 KB`** peak RSS (**5.5x–15.2x smaller** than Python/Node) from **`780–1,314 B`** `BIRC` payloads with transitive CBOM policy attestation (`--allow`/`--deny`).
 - **FaaS Cold Start:** **`0.538 ms`** (`hello_loop 3`) / **`0.605 ms`** (`handle_request "hits"`) via Binaric LLVM 18 ELF (**22.7x–26.2x faster** than Python 3.12, **36.7x–41.3x faster** than Node.js v22, and **`1,408 KB`** peak RSS).
@@ -146,8 +152,10 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 
 - [Manifesto.md](Manifesto.md) — Core vision, design principles, and architecture overview
 - [SPEC_v0.1.md](SPEC_v0.1.md) — Formal v0.1 specification (`⊢_edit` / `⊢_commit`, `CaptureOuter`, canonical hashing, §8 EBNF)
-- [BENCHMARKS.md](BENCHMARKS.md) — Reproducible `v0.2`–`v0.4` benchmarks across systems performance, refactor scaling, live HTTP Cloud Functions, and Cloud Lambda LLM coding trials
-- [`benchmarks/`](benchmarks/) — Benchmark harness scripts (`run_systems_bench.py`, `run_lambda_bench.py`, `run_refactor_scaling.py`, `setup_llm_sandboxes.py`, `parse_transcripts.py`, `setup_lambda_llm_sandboxes.py`, `eval_lambda_llm_trials.py`) and JSON results ([`benchmarks/results/`](benchmarks/results/))
+- [BENCHMARKS.md](BENCHMARKS.md) — Reproducible benchmarks across systems performance, refactor scaling, live HTTP Cloud Functions, Cloud Lambda LLM coding trials, and Embedded RV32 QEMU execution
+- [`benchmarks/`](benchmarks/) — Benchmark harness scripts (`run_systems_bench.py`, `run_lambda_bench.py`, `run_refactor_scaling.py`, `run_embed_bench.py`, `setup_llm_sandboxes.py`, `parse_transcripts.py`, `setup_lambda_llm_sandboxes.py`, `eval_lambda_llm_trials.py`) and JSON results ([`benchmarks/results/`](benchmarks/results/))
+- [`crates/binaric-embed/`](crates/binaric-embed/src/lib.rs) — Zero-dependency `#![no_std]` XIP `BIRC` v1 VM and capability-safe `OtaSlotManager` for microcontrollers
+- [`firmware/`](firmware/) — Bare-metal RISC-V32 QEMU Rust firmware (`rv32-qemu` + `vm_size_probe`) and freestanding native C (`-Os`) baseline (`c-baseline`)
 - [`src/ir.rs`](src/ir.rs) — RVSDG IR, types, `EffectMask`, `NodeBlueprint`, and region locality primitives
 - [`src/check.rs`](src/check.rs) — `check_edit` and `check_commit` verifiers
 - [`src/hash.rs`](src/hash.rs) — Intra-region DCE, fixed-point CSE, port-ordered Kahn's sort, and BLAKE3 hashing
@@ -159,13 +167,15 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - [`src/bytecode.rs`](src/bytecode.rs) — Compact `BIRC` v1 bytecode compiler, flat register VM, runtime capability checks, and `CrashProvenance` source maps
 - [`src/llvm.rs`](src/llvm.rs) — Transitive call discovery, LLVM 18 opaque-pointer IR lowering with provenance comments, C99 capability shim, and `clang -O2` compilation
 - [`src/cloud.rs`](src/cloud.rs) — Transitive CBOM attestation, `--allow`/`--deny` policy checks, persistent `CloudRuntime`, 4-subgraph `api_handler` demo, and stdlib HTTP/1.1 micro-runner (`serve_http`)
-- [`src/main.rs`](src/main.rs) — CLI (`demo`, `check [--store]`, `run`, `replay`, `step`, `session` + `apply-batch`/`--compact`, `store` + `put -`/`propagate --all --only-compatible`/`--compact`, `bytecode`, `emit-ll`, `compile`, `bench-backends`, `cloud`)
+- [`src/embed_demo.rs`](src/embed_demo.rs) — MCU control/filter subgraph demos (`compute_duty`, `control_tick`, `sensor_filter`) and `.birc` firmware fixture exporter (`binaric embed`)
+- [`src/main.rs`](src/main.rs) — CLI (`demo`, `check [--store]`, `run`, `replay`, `step`, `session` + `apply-batch`/`--compact`, `store` + `put -`/`propagate --all --only-compatible`/`--compact`, `bytecode`, `emit-ll`, `compile`, `bench-backends`, `cloud`, `embed`)
 - [`tests/acceptance.rs`](tests/acceptance.rs) — v0.1 acceptance suite
 - [`tests/phase2b.rs`](tests/phase2b.rs) — Phase 2B store, selective propagation, multi-capability isolation, and 3-way merge suite
 - [`tests/phase2c.rs`](tests/phase2c.rs) — Phase 2C 3-way differential equivalence, `BIRC` roundtrip, crash provenance, and native compile suite
 - [`tests/phase2d_ergonomics.rs`](tests/phase2d_ergonomics.rs) — Phase 3A (`v0.3-alpha`) CLI batch DSL, compact mode, stdin store, and bulk propagation suite
 - [`tests/phase3b_cloud.rs`](tests/phase3b_cloud.rs) — Phase 3B (`v0.3`) 3-way `api_handler` equivalence, CBOM policy enforcement, live TCP `cloud serve`, and `cloud demo` suite
 - [`tests/phase4_ergonomics.rs`](tests/phase4_ergonomics.rs) — Phase 4 (`v0.4`) `not`/`and`/`or`, auto-capturing `if`/`then`/`else` soundness, `@name`/`#<prefix>`/`@prev` store resolution, and legacy hash compatibility suite
+- [`tests/phase5_embed.rs`](tests/phase5_embed.rs) — Phase 5 (`#![no_std]` Embedded) 4-way equivalence, pure unrestricted hot-swap, quiescent capability-boundary OTA swap, and adversarial OTA guard suite
 
 ---
 
@@ -176,7 +186,8 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - **Phase 3A — Agent Graph-Edit Ergonomics (`v0.3-alpha`, done):** Transactional symbolic batch DSL (`session apply-batch`), `--compact` snapshots, stdin S-expr input (`store put -`), and bulk `--only-compatible` propagation (`-48.9%` greenfield LLM session tokens).
 - **Phase 3B — Cloud Functions / Lambda Runtime (`v0.3`, done):** `Cap<Secret>`, `Cap<Clock>`, and `Cap<Http>` capabilities across all 3 execution backends, transitive BLAKE3 CBOM attestation with `--allow`/`--deny` policy gates, and the stdlib HTTP/1.1 micro-runner (`binaric cloud`).
 - **Phase 4 — Language & Agent Ergonomics (`v0.4`, done):** Boolean prims (`not`/`and`/`or`), auto-capturing `if`/`then`/`else` `Gamma` sugar, `@name` / `#prefix` store calls, and `<name>@prev` propagation — driving `fast_tier` Cloud Lambda IR/verify errors to **`0`** (`-23%` to `-37%` `OutTok`).
-- **Phase 5+ — Fine-Tuned Models, Edge Runtime & Native Tooling (next):** Synthetic verified `EditTrace` / S-expr fine-tuning corpus, `#![no_std]` ESP32 XIP bytecode VM + capability-safe OTA hot-swaps, binary DWARF / FlatBuffers serialization, and native hierarchical graph models.
+- **Phase 5 — Embedded `#![no_std]` XIP VM & Quiescent OTA Hot-Swap (`done`):** Zero-alloc `#![no_std]` `binaric-embed` crate (`25.3 KB` Flash / `4.6 KB` static SRAM on `riscv32imc`), bare-metal `qemu-system-riscv32` firmware (`rv32imac`), `242–393 B` pure/quiescent-boundary OTA swaps, and Pillar 6 benchmark vs freestanding C (`-Os`).
+- **Phase 6+ — Fine-Tuned Models, `v0.5+` Bedrock & Hardware Flashes (next):** `v0.5+` binary Bedrock contracts, synthetic verified `EditTrace` fine-tuning corpus, physical ESP32-S3/C3 Wi-Fi/MQTT OTA runner, DWARF native crash provenance, and native hierarchical graph models.
 
 ---
 

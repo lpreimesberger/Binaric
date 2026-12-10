@@ -12,11 +12,16 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 name = "binaric"
 version = "0.1.0"
 dependencies = [
+ "binaric-embed",
  "blake3",
  "serde",
  "serde_json",
  "thiserror",
 ]
+
+[[package]]
+name = "binaric-embed"
+version = "0.1.0"
 
 [[package]]
 name = "blake3"

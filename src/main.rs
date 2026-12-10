@@ -7,6 +7,7 @@ use binaric::cloud::{
 use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
+use binaric::embed_demo::run_embed_cli;
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
 use binaric::hello_loop_trace;
 use binaric::interp::{
@@ -81,6 +82,7 @@ fn run_cli() -> Result<(), String> {
         Some("compile") => cmd_compile(&args[2..]),
         Some("bench-backends") => cmd_bench_backends(),
         Some("cloud") => cmd_cloud(&args[2..]),
+        Some("embed") => run_embed_cli(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -100,6 +102,7 @@ fn usage() -> String {
         "  binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]",
         "  binaric bench-backends",
         "  binaric cloud <demo|init-demo|audit|invoke|serve|help> ...",
+        "  binaric embed <demo|export|help> ...",
     ]
     .join("\n")
 }

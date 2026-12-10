@@ -1,0 +1,217 @@
+{
+  "target_host_tools": {
+    "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)",
+    "gcc": "riscv64-unknown-elf-gcc (13.2.0-11ubuntu1+12) 13.2.0",
+    "targets": [
+      "riscv32imc-unknown-none-elf",
+      "riscv32imac-unknown-none-elf"
+    ],
+    "note": "No physical Espressif USB device was enumerated on the host during this run; live execution used qemu-system-riscv32 (-machine virt -icount shift=0), and RV32IMC sizes were measured with riscv64-unknown-elf-size."
+  },
+  "fixtures": {
+    "artifacts": [
+      {
+        "name": "compute_duty_v1",
+        "hash": "88223c7497d03083deafce5ff5bc81a4669e764061ec0830781504f9c0c752a8",
+        "exec_bytes": 177,
+        "full_bytes": 961,
+        "effects": [],
+        "effects_mask": 0
+      },
+      {
+        "name": "compute_duty_v2",
+        "hash": "f194b960972e5ba6268ffc8378e646aee86b5ab1c10f09fbd2a27dc81ad81f66",
+        "exec_bytes": 242,
+        "full_bytes": 1467,
+        "effects": [],
+        "effects_mask": 0
+      },
+      {
+        "name": "control_tick_v1",
+        "hash": "e5e72591dc12f3380a4c3fa6a8a4c926e389f9e5dfe96fa3f53e956a8f3ac792",
+        "exec_bytes": 325,
+        "full_bytes": 1256,
+        "effects": [
+          "io",
+          "kv",
+          "clock"
+        ],
+        "effects_mask": 11
+      },
+      {
+        "name": "control_tick_v2",
+        "hash": "eda7a7b61a6e6623fb27074db8bc80e34570a1b7fd1ea6c2cc0f6ac3b594d781",
+        "exec_bytes": 393,
+        "full_bytes": 1716,
+        "effects": [
+          "io",
+          "kv",
+          "clock"
+        ],
+        "effects_mask": 11
+      },
+      {
+        "name": "sensor_filter",
+        "hash": "843bd9fee92efd9fc90d6efccbc261cf12dc2cde782ebc1bd73339f82f6a7160",
+        "exec_bytes": 257,
+        "full_bytes": 1678,
+        "effects": [],
+        "effects_mask": 0
+      },
+      {
+        "name": "rogue_exfil",
+        "hash": "66c7b754884a932436376b1392ab023413351f569eeee70fb7afd82c87e69ebc",
+        "exec_bytes": 104,
+        "full_bytes": 251,
+        "effects": [
+          "secret"
+        ],
+        "effects_mask": 4
+      }
+    ],
+    "golden_duty_v1": {
+      "temp_20_sp_25": 0,
+      "temp_26_sp_25": 10,
+      "temp_30_sp_25": 50,
+      "temp_85_sp_25": 100
+    },
+    "golden_duty_v2": {
+      "temp_20_sp_25": 0,
+      "temp_26_sp_25": 0,
+      "temp_30_sp_25": 60,
+      "temp_85_sp_25": 100
+    },
+    "golden_sensor_filter_42_1000": 36468,
+    "golden_control_tick_v1_85_duty": 100,
+    "golden_control_tick_v2_30_duty": 60,
+    "golden_control_tick_v2_85_duty": 100
+  },
+  "elf_sizes": {
+    "vm_size_probe_rv32imc": {
+      "path": "firmware/rv32-qemu/target/riscv32imc-unknown-none-elf/release/vm_size_probe",
+      "text": 23056,
+      "rodata": 750,
+      "data": 2136,
+      "bss": 2592,
+      "stack_reserved": 32768,
+      "flash_bytes": 25942,
+      "static_sram_bytes": 4728
+    },
+    "vm_size_probe_rv32imac": {
+      "path": "firmware/rv32-qemu/target/riscv32imac-unknown-none-elf/release/vm_size_probe",
+      "text": 23056,
+      "rodata": 750,
+      "data": 2136,
+      "bss": 2592,
+      "stack_reserved": 32768,
+      "flash_bytes": 25942,
+      "static_sram_bytes": 4728
+    },
+    "binaric_rv32_bench": {
+      "path": "firmware/rv32-qemu/target/riscv32imac-unknown-none-elf/release/rv32-qemu",
+      "text": 27746,
+      "rodata": 3526,
+      "data": 4272,
+      "bss": 2592,
+      "stack_reserved": 32768,
+      "flash_bytes": 35544,
+      "static_sram_bytes": 6864
+    },
+    "c_baseline_rv32imc": {
+      "path": "firmware/c-baseline/build/c_bench_rv32imc.elf",
+      "text": 3704,
+      "rodata": 668,
+      "data": 0,
+      "bss": 0,
+      "stack_reserved": 32768,
+      "flash_bytes": 4372,
+      "static_sram_bytes": 0
+    },
+    "c_baseline_rv32imac": {
+      "path": "firmware/c-baseline/build/c_bench_rv32imac.elf",
+      "text": 3304,
+      "rodata": 668,
+      "data": 0,
+      "bss": 0,
+      "stack_reserved": 32768,
+      "flash_bytes": 3972,
+      "static_sram_bytes": 0
+    }
+  },
+  "qemu_runs": {
+    "binaric_rv32imac": {
+      "runs": 5,
+      "qemu_wall_ms_median": 101.773,
+      "qemu_wall_ms_p95": 104.029,
+      "metrics": {
+        "target": "binaric-embed-rv32imac",
+        "status": "PASS",
+        "duty_v1_bytes": 177,
+        "duty_v2_bytes": 242,
+        "ctrl_v1_bytes": 325,
+        "ctrl_v2_bytes": 393,
+        "filter_bytes": 257,
+        "pure_ota_mtime_ticks": 235,
+        "pure_ota_minstret": 23479,
+        "stateful_midframe_plus_ota_mtime_ticks": 707,
+        "stateful_midframe_plus_ota_minstret": 70637,
+        "guards_rejected": 3,
+        "ctrl_1000_mtime_ticks": 298080,
+        "ctrl_1000_minstret": 29808014,
+        "ctrl_1000_vm_instrs": 41000,
+        "filter_mtime_ticks": 92522,
+        "filter_minstret": 9252104,
+        "filter_vm_instrs": 18010,
+        "filter_result": 36468,
+        "peak_regs": 44,
+        "peak_str_bytes": 0,
+        "peak_stack_bytes": 14868
+      }
+    },
+    "c_baseline_rv32imac": {
+      "runs": 5,
+      "qemu_wall_ms_median": 38.07,
+      "qemu_wall_ms_p95": 42.186,
+      "metrics": {
+        "target": "c-baseline-rv32imac",
+        "status": "PASS",
+        "ctrl_1000_mtime_ticks": 10160,
+        "ctrl_1000_minstret": 1016009,
+        "filter_mtime_ticks": 90,
+        "filter_minstret": 9028,
+        "filter_result": 36468,
+        "peak_stack_bytes": 400
+      }
+    }
+  },
+  "derived_comparisons": {
+    "vm_probe_rv32imc_flash_bytes": 25942,
+    "vm_probe_rv32imc_static_sram_bytes": 4728,
+    "binaric_bench_total_sram_with_peak_stack_bytes": 21732,
+    "c_bench_total_sram_with_peak_stack_bytes": 400,
+    "ctrl_tick_v2_binaric_minstret_per_tick": 29808.014,
+    "ctrl_tick_v2_c_minstret_per_tick": 1016.009,
+    "ctrl_tick_v2_ratio_vm_vs_c": 29.34,
+    "ctrl_tick_v2_binaric_us_160mhz_1ipc": 186.3,
+    "ctrl_tick_v2_binaric_us_240mhz_1ipc": 124.2,
+    "ctrl_tick_v2_c_us_240mhz_1ipc": 4.233,
+    "sensor_filter_binaric_minstret": 9252104,
+    "sensor_filter_c_minstret": 9028,
+    "sensor_filter_ratio_vm_vs_c": 1024.8,
+    "sensor_filter_binaric_ms_240mhz_1ipc": 38.55,
+    "sensor_filter_c_us_240mhz_1ipc": 37.617,
+    "pure_ota_duty_v2_bytes": 242,
+    "pure_ota_validate_swap_minstret": 23479,
+    "pure_ota_validate_swap_us_240mhz_1ipc": 97.829,
+    "stateful_ota_ctrl_v2_bytes": 393,
+    "stateful_midframe_plus_ota_minstret": 70637,
+    "stateful_midframe_plus_ota_us_240mhz_1ipc": 294.321,
+    "ota_delta_reduction_vs_minimal_c_elf_duty_v2": 18.1,
+    "ota_delta_reduction_vs_minimal_c_elf_ctrl_v2": 11.1
+  },
+  "published_external_references": {
+    "micropython_esp32_flash_approx_bytes": "600000-1500000 (standard ESP32 MicroPython binary image)",
+    "wamr_classic_interp_flash_approx_bytes": "50000-85000 (WebAssembly Micro Runtime classic interpreter)",
+    "esp_idf_ota_app_partition_approx_bytes": "250000-1048576 (full ESP-IDF FreeRTOS + Wi-Fi/OTA firmware image)"
+  }
+}

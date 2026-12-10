@@ -1,0 +1,78 @@
+{
+  "artifacts": [
+    {
+      "name": "compute_duty_v1",
+      "hash": "88223c7497d03083deafce5ff5bc81a4669e764061ec0830781504f9c0c752a8",
+      "exec_bytes": 177,
+      "full_bytes": 961,
+      "effects": [],
+      "effects_mask": 0
+    },
+    {
+      "name": "compute_duty_v2",
+      "hash": "f194b960972e5ba6268ffc8378e646aee86b5ab1c10f09fbd2a27dc81ad81f66",
+      "exec_bytes": 242,
+      "full_bytes": 1467,
+      "effects": [],
+      "effects_mask": 0
+    },
+    {
+      "name": "control_tick_v1",
+      "hash": "e5e72591dc12f3380a4c3fa6a8a4c926e389f9e5dfe96fa3f53e956a8f3ac792",
+      "exec_bytes": 325,
+      "full_bytes": 1256,
+      "effects": [
+        "io",
+        "kv",
+        "clock"
+      ],
+      "effects_mask": 11
+    },
+    {
+      "name": "control_tick_v2",
+      "hash": "eda7a7b61a6e6623fb27074db8bc80e34570a1b7fd1ea6c2cc0f6ac3b594d781",
+      "exec_bytes": 393,
+      "full_bytes": 1716,
+      "effects": [
+        "io",
+        "kv",
+        "clock"
+      ],
+      "effects_mask": 11
+    },
+    {
+      "name": "sensor_filter",
+      "hash": "843bd9fee92efd9fc90d6efccbc261cf12dc2cde782ebc1bd73339f82f6a7160",
+      "exec_bytes": 257,
+      "full_bytes": 1678,
+      "effects": [],
+      "effects_mask": 0
+    },
+    {
+      "name": "rogue_exfil",
+      "hash": "66c7b754884a932436376b1392ab023413351f569eeee70fb7afd82c87e69ebc",
+      "exec_bytes": 104,
+      "full_bytes": 251,
+      "effects": [
+        "secret"
+      ],
+      "effects_mask": 4
+    }
+  ],
+  "golden_duty_v1": {
+    "temp_20_sp_25": 0,
+    "temp_26_sp_25": 10,
+    "temp_30_sp_25": 50,
+    "temp_85_sp_25": 100
+  },
+  "golden_duty_v2": {
+    "temp_20_sp_25": 0,
+    "temp_26_sp_25": 0,
+    "temp_30_sp_25": 60,
+    "temp_85_sp_25": 100
+  },
+  "golden_sensor_filter_42_1000": 36468,
+  "golden_control_tick_v1_85_duty": 100,
+  "golden_control_tick_v2_30_duty": 60,
+  "golden_control_tick_v2_85_duty": 100
+}

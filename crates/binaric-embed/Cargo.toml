@@ -1,0 +1,8 @@
+[package]
+name = "binaric-embed"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-alloc #![no_std] XIP BIRC bytecode VM and capability-safe OTA slot manager for microcontrollers"
+
+[dependencies]

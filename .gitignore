@@ -1,1 +1,3 @@
 /target
+/firmware/rv32-qemu/target
+/firmware/c-baseline/build

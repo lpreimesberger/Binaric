@@ -1,0 +1,1788 @@
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+use core::fmt;
+use core::str;
+
+pub const BIRC_MAGIC: [u8; 4] = *b"BIRC";
+pub const BIRC_VERSION: u8 = 1;
+pub const FLAG_SOURCE_MAP: u8 = 1;
+
+pub const EFFECT_PURE: u64 = 0;
+pub const EFFECT_IO: u64 = 1 << 0;
+pub const EFFECT_KV: u64 = 1 << 1;
+pub const EFFECT_SECRET: u64 = 1 << 2;
+pub const EFFECT_CLOCK: u64 = 1 << 3;
+pub const EFFECT_HTTP: u64 = 1 << 4;
+
+pub const MAX_INSTRS: usize = 256;
+pub const MAX_STRS: usize = 32;
+pub const MAX_CALLS: usize = 8;
+pub const MAX_ARGS: usize = 16;
+pub const MAX_CALL_ARGS: usize = 8;
+pub const MAX_CALL_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResourceId {
+    Stdout = 0,
+    Kv = 1,
+    Secret = 2,
+    Clock = 3,
+    Http = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValType {
+    I64,
+    Bool,
+    Str,
+    Cap(ResourceId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PrimOpTag {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    BitAnd = 3,
+    Eq = 4,
+    Lt = 5,
+    StrEq = 6,
+    StrConcat = 7,
+    I64ToStr = 8,
+    Not = 9,
+    And = 10,
+    Or = 11,
+}
+
+impl PrimOpTag {
+    fn from_u8(b: u8) -> Result<Self, EmbedError> {
+        match b {
+            0 => Ok(Self::Add),
+            1 => Ok(Self::Sub),
+            2 => Ok(Self::Mul),
+            3 => Ok(Self::BitAnd),
+            4 => Ok(Self::Eq),
+            5 => Ok(Self::Lt),
+            6 => Ok(Self::StrEq),
+            7 => Ok(Self::StrConcat),
+            8 => Ok(Self::I64ToStr),
+            9 => Ok(Self::Not),
+            10 => Ok(Self::And),
+            11 => Ok(Self::Or),
+            other => Err(EmbedError::BadPrimOp(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedError {
+    InvalidMagic,
+    UnsupportedVersion(u8),
+    UnsupportedFlags(u8),
+    Truncated,
+    BadTypeTag(u8),
+    BadResourceId(u8),
+    BadBool(u8),
+    BadOpcode(u8),
+    BadPrimOp(u8),
+    RegOutOfBounds,
+    StrIdxOutOfBounds,
+    CallIdxOutOfBounds,
+    JumpOutOfBounds,
+    InvalidUtf8,
+    TrailingBytes,
+    CapacityExceeded(&'static str),
+    EffectPolicyDenied { declared: u64, allowed: u64 },
+    SignatureMismatch,
+    HashMismatch,
+    CalleeNotFound,
+    OutOfFuel { pc: u32 },
+    TokenConservationViolation,
+    ArgMismatch,
+    TypeMismatch { pc: u32 },
+    UninitializedReg { pc: u32 },
+    StringArenaOverflow { pc: u32 },
+    CallDepthExceeded { pc: u32 },
+    HotSwapBusy,
+    NoActiveImage,
+}
+
+impl fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallTargetMeta {
+    pub target: [u8; 32],
+    pub effects: u64,
+    pub arg_types: [ValType; MAX_CALL_ARGS],
+    pub arg_len: u8,
+    pub result_types: [ValType; MAX_CALL_ARGS],
+    pub result_len: u8,
+}
+
+impl CallTargetMeta {
+    const EMPTY: Self = Self {
+        target: [0u8; 32],
+        effects: 0,
+        arg_types: [ValType::I64; MAX_CALL_ARGS],
+        arg_len: 0,
+        result_types: [ValType::I64; MAX_CALL_ARGS],
+        result_len: 0,
+    };
+
+    pub fn arg_slice(&self) -> &[ValType] {
+        &self.arg_types[..self.arg_len as usize]
+    }
+
+    pub fn result_slice(&self) -> &[ValType] {
+        &self.result_types[..self.result_len as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotSignature {
+    pub arg_types: [ValType; MAX_ARGS],
+    pub arg_len: u8,
+    pub result_types: [ValType; MAX_ARGS],
+    pub result_len: u8,
+    pub effects_subset_mask: Option<u64>,
+}
+
+impl SlotSignature {
+    pub fn from_image(img: &XipImage<'_>) -> Self {
+        Self {
+            arg_types: img.arg_types,
+            arg_len: img.arg_len,
+            result_types: img.result_types,
+            result_len: img.result_len,
+            effects_subset_mask: None,
+        }
+    }
+
+    pub fn matches(&self, img: &XipImage<'_>) -> bool {
+        if self.arg_len != img.arg_len || self.result_len != img.result_len {
+            return false;
+        }
+        if self.arg_types[..self.arg_len as usize] != img.arg_types[..img.arg_len as usize] {
+            return false;
+        }
+        if self.result_types[..self.result_len as usize]
+            != img.result_types[..img.result_len as usize]
+        {
+            return false;
+        }
+        if let Some(mask) = self.effects_subset_mask {
+            if (img.declared_effects & !mask) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], EmbedError> {
+        let end = self.pos.checked_add(n).ok_or(EmbedError::Truncated)?;
+        if end > self.bytes.len() {
+            return Err(EmbedError::Truncated);
+        }
+        let s = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, EmbedError> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, EmbedError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            b => Err(EmbedError::BadBool(b)),
+        }
+    }
+
+    fn read_u16(&mut self) -> Result<u16, EmbedError> {
+        let s = self.read_exact(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, EmbedError> {
+        let s = self.read_exact(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, EmbedError> {
+        let s = self.read_exact(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, EmbedError> {
+        let s = self.read_exact(8)?;
+        Ok(i64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_hash(&mut self) -> Result<[u8; 32], EmbedError> {
+        let s = self.read_exact(32)?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(s);
+        Ok(h)
+    }
+
+    fn read_type(&mut self) -> Result<ValType, EmbedError> {
+        match self.read_u8()? {
+            0 => Ok(ValType::I64),
+            1 => Ok(ValType::Bool),
+            2 => Ok(ValType::Str),
+            3 => match self.read_u8()? {
+                0 => Ok(ValType::Cap(ResourceId::Stdout)),
+                1 => Ok(ValType::Cap(ResourceId::Kv)),
+                2 => Ok(ValType::Cap(ResourceId::Secret)),
+                3 => Ok(ValType::Cap(ResourceId::Clock)),
+                4 => Ok(ValType::Cap(ResourceId::Http)),
+                r => Err(EmbedError::BadResourceId(r)),
+            },
+            t => Err(EmbedError::BadTypeTag(t)),
+        }
+    }
+
+    fn read_type_list_into<const N: usize>(
+        &mut self,
+        dst: &mut [ValType; N],
+        cap_name: &'static str,
+    ) -> Result<u8, EmbedError> {
+        let len = self.read_u16()? as usize;
+        if len > N {
+            return Err(EmbedError::CapacityExceeded(cap_name));
+        }
+        for slot in dst.iter_mut().take(len) {
+            *slot = self.read_type()?;
+        }
+        Ok(len as u8)
+    }
+
+    fn read_reg(&mut self, num_regs: u16) -> Result<u16, EmbedError> {
+        let r = self.read_u16()?;
+        if r >= num_regs {
+            return Err(EmbedError::RegOutOfBounds);
+        }
+        Ok(r)
+    }
+
+    fn skip_reg_list(&mut self, num_regs: u16) -> Result<(), EmbedError> {
+        let len = self.read_u16()? as usize;
+        for _ in 0..len {
+            let _ = self.read_reg(num_regs)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XipImage<'a> {
+    pub bytes: &'a [u8],
+    pub core_hash: [u8; 32],
+    pub declared_effects: u64,
+    pub num_regs: u16,
+    pub arg_types: [ValType; MAX_ARGS],
+    pub arg_len: u8,
+    pub result_types: [ValType; MAX_ARGS],
+    pub result_len: u8,
+    str_slices: [(u16, u16); MAX_STRS],
+    str_len: u16,
+    call_targets: [CallTargetMeta; MAX_CALLS],
+    call_len: u8,
+    code_offsets: [u16; MAX_INSTRS],
+    code_len: u16,
+}
+
+impl<'a> XipImage<'a> {
+    pub fn arg_slice(&self) -> &[ValType] {
+        &self.arg_types[..self.arg_len as usize]
+    }
+
+    pub fn result_slice(&self) -> &[ValType] {
+        &self.result_types[..self.result_len as usize]
+    }
+
+    pub fn call_targets_slice(&self) -> &[CallTargetMeta] {
+        &self.call_targets[..self.call_len as usize]
+    }
+
+    pub fn code_len(&self) -> u16 {
+        self.code_len
+    }
+
+    pub fn str_at(&self, idx: u16) -> Result<&'a str, EmbedError> {
+        if idx >= self.str_len {
+            return Err(EmbedError::StrIdxOutOfBounds);
+        }
+        let (off, len) = self.str_slices[idx as usize];
+        let start = off as usize;
+        let end = start + len as usize;
+        str::from_utf8(&self.bytes[start..end]).map_err(|_| EmbedError::InvalidUtf8)
+    }
+
+    /// Validates a `BIRC` binary slice in place (Flash/ROM XIP) and enforces `allowed_effects`.
+    pub fn validate(bytes: &'a [u8], allowed_effects: u64) -> Result<Self, EmbedError> {
+        if bytes.len() > u16::MAX as usize {
+            return Err(EmbedError::CapacityExceeded("image exceeds 64 KiB"));
+        }
+        if bytes.len() < 4 {
+            if !bytes.is_empty() && !BIRC_MAGIC.starts_with(bytes) {
+                return Err(EmbedError::InvalidMagic);
+            }
+            return Err(EmbedError::Truncated);
+        }
+        if bytes[..4] != BIRC_MAGIC {
+            return Err(EmbedError::InvalidMagic);
+        }
+
+        let mut r = Reader::new(bytes);
+        r.pos = 4;
+
+        let version = r.read_u8()?;
+        if version != BIRC_VERSION {
+            return Err(EmbedError::UnsupportedVersion(version));
+        }
+
+        let flags = r.read_u8()?;
+        if flags & !FLAG_SOURCE_MAP != 0 {
+            return Err(EmbedError::UnsupportedFlags(flags));
+        }
+
+        let core_hash = r.read_hash()?;
+        let declared_effects = r.read_u64()?;
+        if (declared_effects & !allowed_effects) != 0 {
+            return Err(EmbedError::EffectPolicyDenied {
+                declared: declared_effects,
+                allowed: allowed_effects,
+            });
+        }
+
+        let num_regs = r.read_u16()?;
+
+        let mut arg_types = [ValType::I64; MAX_ARGS];
+        let arg_len = r.read_type_list_into(&mut arg_types, "arg_types")?;
+
+        let mut result_types = [ValType::I64; MAX_ARGS];
+        let result_len = r.read_type_list_into(&mut result_types, "result_types")?;
+
+        if (arg_len as usize) > (num_regs as usize) {
+            return Err(EmbedError::RegOutOfBounds);
+        }
+
+        let str_count = r.read_u16()? as usize;
+        if str_count > MAX_STRS {
+            return Err(EmbedError::CapacityExceeded("const_strs"));
+        }
+        let mut str_slices = [(0u16, 0u16); MAX_STRS];
+        for slot in str_slices.iter_mut().take(str_count) {
+            let slen = r.read_u32()? as usize;
+            let start = r.pos;
+            let raw = r.read_exact(slen)?;
+            let _ = str::from_utf8(raw).map_err(|_| EmbedError::InvalidUtf8)?;
+            *slot = (start as u16, slen as u16);
+        }
+
+        let call_count = r.read_u16()? as usize;
+        if call_count > MAX_CALLS {
+            return Err(EmbedError::CapacityExceeded("call_targets"));
+        }
+        let mut call_targets = [CallTargetMeta::EMPTY; MAX_CALLS];
+        for slot in call_targets.iter_mut().take(call_count) {
+            let target = r.read_hash()?;
+            let mut ct_args = [ValType::I64; MAX_CALL_ARGS];
+            let ct_arg_len = r.read_type_list_into(&mut ct_args, "call_arg_types")?;
+            let mut ct_results = [ValType::I64; MAX_CALL_ARGS];
+            let ct_result_len = r.read_type_list_into(&mut ct_results, "call_result_types")?;
+            let effects = r.read_u64()?;
+            if (effects & !allowed_effects) != 0 {
+                return Err(EmbedError::EffectPolicyDenied {
+                    declared: effects,
+                    allowed: allowed_effects,
+                });
+            }
+            *slot = CallTargetMeta {
+                target,
+                effects,
+                arg_types: ct_args,
+                arg_len: ct_arg_len,
+                result_types: ct_results,
+                result_len: ct_result_len,
+            };
+        }
+
+        let code_count = r.read_u32()? as usize;
+        if code_count > MAX_INSTRS {
+            return Err(EmbedError::CapacityExceeded("code instructions"));
+        }
+        let mut code_offsets = [0u16; MAX_INSTRS];
+        for slot in code_offsets.iter_mut().take(code_count) {
+            *slot = r.pos as u16;
+            let op = r.read_u8()?;
+            match op {
+                0 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_i64()?;
+                }
+                1 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_bool()?;
+                }
+                2 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let idx = r.read_u16()? as usize;
+                    if idx >= str_count {
+                        return Err(EmbedError::StrIdxOutOfBounds);
+                    }
+                }
+                3 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                4 => {
+                    let _ = PrimOpTag::from_u8(r.read_u8()?)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                5 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                6 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                7 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                8 => {
+                    let tidx = r.read_u16()? as usize;
+                    if tidx >= call_count {
+                        return Err(EmbedError::CallIdxOutOfBounds);
+                    }
+                    r.skip_reg_list(num_regs)?;
+                    r.skip_reg_list(num_regs)?;
+                }
+                9 | 10 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let target_pc = r.read_u32()? as usize;
+                    if target_pc >= code_count {
+                        return Err(EmbedError::JumpOutOfBounds);
+                    }
+                }
+                11 => {
+                    let target_pc = r.read_u32()? as usize;
+                    if target_pc >= code_count {
+                        return Err(EmbedError::JumpOutOfBounds);
+                    }
+                }
+                12 => {
+                    r.skip_reg_list(num_regs)?;
+                }
+                13 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                14 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                15 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                16 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                17 => {
+                    let _ = r.read_reg(num_regs)?;
+                    let _ = r.read_reg(num_regs)?;
+                }
+                other => return Err(EmbedError::BadOpcode(other)),
+            }
+        }
+
+        if (flags & FLAG_SOURCE_MAP) != 0 {
+            let sm_count = r.read_u32()? as usize;
+            for _ in 0..sm_count {
+                let pc = r.read_u32()? as usize;
+                if code_count > 0 && pc >= code_count {
+                    return Err(EmbedError::JumpOutOfBounds);
+                }
+                let _ = r.read_u32()?; // byte_offset
+                let _ = r.read_hash()?;
+                let _ = r.read_u32()?; // region
+                match r.read_u8()? {
+                    0 => {}
+                    1 => {
+                        let _ = r.read_u32()?;
+                    }
+                    b => return Err(EmbedError::BadBool(b)),
+                }
+            }
+        }
+
+        if r.pos != bytes.len() {
+            return Err(EmbedError::TrailingBytes);
+        }
+
+        Ok(Self {
+            bytes,
+            core_hash,
+            declared_effects,
+            num_regs,
+            arg_types,
+            arg_len,
+            result_types,
+            result_len,
+            str_slices,
+            str_len: str_count as u16,
+            call_targets,
+            call_len: call_count as u8,
+            code_offsets,
+            code_len: code_count as u16,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotVal {
+    Empty,
+    I64(i64),
+    Bool(bool),
+    /// Index into the current frame's `XipImage` constant string table (zero-copy).
+    ConstStr(u16),
+    /// Slice inside `VmScratch::str_arena` (for formatted/concat/cross-frame strings).
+    ArenaStr { off: u16, len: u16 },
+    Cap { resource: ResourceId, token_id: u64 },
+}
+
+impl SlotVal {
+    fn ty(&self) -> Option<ValType> {
+        match self {
+            Self::Empty => None,
+            Self::I64(_) => Some(ValType::I64),
+            Self::Bool(_) => Some(ValType::Bool),
+            Self::ConstStr(_) | Self::ArenaStr { .. } => Some(ValType::Str),
+            Self::Cap { resource, .. } => Some(ValType::Cap(*resource)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostArg<'a> {
+    I64(i64),
+    Bool(bool),
+    Str(&'a str),
+    Cap(ResourceId),
+}
+
+impl<'a> HostArg<'a> {
+    pub fn ty(&self) -> ValType {
+        match self {
+            Self::I64(_) => ValType::I64,
+            Self::Bool(_) => ValType::Bool,
+            Self::Str(_) => ValType::Str,
+            Self::Cap(r) => ValType::Cap(*r),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostResult<'a> {
+    I64(i64),
+    Bool(bool),
+    Str(&'a str),
+    Cap(ResourceId),
+}
+
+pub struct ExecOutputs<'a> {
+    vals: [HostResult<'a>; MAX_ARGS],
+    len: usize,
+}
+
+impl<'a> ExecOutputs<'a> {
+    pub fn as_slice(&self) -> &[HostResult<'a>] {
+        &self.vals[..self.len]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryVal {
+    I64(i64),
+    Bool(bool),
+    Cap(ResourceId),
+    StrLen(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecSummary {
+    pub vals: [SummaryVal; MAX_ARGS],
+    pub len: usize,
+}
+
+impl ExecSummary {
+    pub fn as_slice(&self) -> &[SummaryVal] {
+        &self.vals[..self.len]
+    }
+}
+
+pub struct VmScratch<const REGS: usize = 128, const STR_BUF: usize = 1024> {
+    regs: [SlotVal; REGS],
+    str_arena: [u8; STR_BUF],
+    str_used: usize,
+    pub peak_regs_used: usize,
+    pub peak_str_used: usize,
+    pub instrs_executed: u64,
+    pub calls_executed: u64,
+}
+
+impl<const REGS: usize, const STR_BUF: usize> Default for VmScratch<REGS, STR_BUF> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
+    pub const fn new() -> Self {
+        Self {
+            regs: [SlotVal::Empty; REGS],
+            str_arena: [0u8; STR_BUF],
+            str_used: 0,
+            peak_regs_used: 0,
+            peak_str_used: 0,
+            instrs_executed: 0,
+            calls_executed: 0,
+        }
+    }
+
+    pub fn reset_frame(&mut self) {
+        self.str_used = 0;
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.peak_regs_used = 0;
+        self.peak_str_used = 0;
+        self.instrs_executed = 0;
+        self.calls_executed = 0;
+    }
+
+    fn alloc_str_bytes(&mut self, bytes: &[u8], pc: u32) -> Result<(u16, u16), EmbedError> {
+        let off = self.str_used;
+        let end = off
+            .checked_add(bytes.len())
+            .ok_or(EmbedError::StringArenaOverflow { pc })?;
+        if end > STR_BUF || end > u16::MAX as usize {
+            return Err(EmbedError::StringArenaOverflow { pc });
+        }
+        self.str_arena[off..end].copy_from_slice(bytes);
+        self.str_used = end;
+        if end > self.peak_str_used {
+            self.peak_str_used = end;
+        }
+        Ok((off as u16, bytes.len() as u16))
+    }
+
+    fn push_concat(
+        &mut self,
+        image: &XipImage<'_>,
+        lhs: SlotVal,
+        rhs: SlotVal,
+        pc: u32,
+    ) -> Result<SlotVal, EmbedError> {
+        let (l_off, l_len, l_const) = match lhs {
+            SlotVal::ConstStr(idx) => (0, 0, Some(image.str_at(idx)?)),
+            SlotVal::ArenaStr { off, len } => (off as usize, len as usize, None),
+            _ => return Err(EmbedError::TypeMismatch { pc }),
+        };
+        let (r_off, r_len, r_const) = match rhs {
+            SlotVal::ConstStr(idx) => (0, 0, Some(image.str_at(idx)?)),
+            SlotVal::ArenaStr { off, len } => (off as usize, len as usize, None),
+            _ => return Err(EmbedError::TypeMismatch { pc }),
+        };
+        let total_l = l_const.map_or(l_len, str::len);
+        let total_r = r_const.map_or(r_len, str::len);
+        let total = total_l
+            .checked_add(total_r)
+            .ok_or(EmbedError::StringArenaOverflow { pc })?;
+        let off = self.str_used;
+        let end = off
+            .checked_add(total)
+            .ok_or(EmbedError::StringArenaOverflow { pc })?;
+        if end > STR_BUF || end > u16::MAX as usize {
+            return Err(EmbedError::StringArenaOverflow { pc });
+        }
+        if let Some(s) = l_const {
+            self.str_arena[off..off + total_l].copy_from_slice(s.as_bytes());
+        } else {
+            self.str_arena.copy_within(l_off..l_off + l_len, off);
+        }
+        if let Some(s) = r_const {
+            self.str_arena[off + total_l..end].copy_from_slice(s.as_bytes());
+        } else {
+            self.str_arena
+                .copy_within(r_off..r_off + r_len, off + total_l);
+        }
+        self.str_used = end;
+        if end > self.peak_str_used {
+            self.peak_str_used = end;
+        }
+        Ok(SlotVal::ArenaStr {
+            off: off as u16,
+            len: total as u16,
+        })
+    }
+
+    fn push_i64_decimal(&mut self, val: i64, pc: u32) -> Result<SlotVal, EmbedError> {
+        let mut buf = [0u8; 24];
+        let mut idx = buf.len();
+        let neg = val < 0;
+        let mut mag = val.unsigned_abs();
+        if mag == 0 {
+            idx -= 1;
+            buf[idx] = b'0';
+        } else {
+            while mag > 0 {
+                idx -= 1;
+                buf[idx] = b'0' + (mag % 10) as u8;
+                mag /= 10;
+            }
+            if neg {
+                idx -= 1;
+                buf[idx] = b'-';
+            }
+        }
+        let (off, len) = self.alloc_str_bytes(&buf[idx..], pc)?;
+        Ok(SlotVal::ArenaStr { off, len })
+    }
+}
+
+pub trait EmbedHost {
+    fn stdout_write(&mut self, msg: &str);
+    fn kv_get(&mut self, key: &str) -> i64;
+    fn kv_put(&mut self, key: &str, val: i64);
+    fn clock_now_ms(&mut self) -> i64;
+    fn secret_get(&mut self, _key: &str, _out: &mut [u8]) -> usize {
+        0
+    }
+    fn http_respond(&mut self, _status: i64, _body: &str) {}
+}
+
+pub trait EmbedResolver {
+    fn resolve(&self, hash: &[u8; 32]) -> Option<&XipImage<'_>>;
+}
+
+pub struct NoResolver;
+
+impl EmbedResolver for NoResolver {
+    fn resolve(&self, _hash: &[u8; 32]) -> Option<&XipImage<'_>> {
+        None
+    }
+}
+
+pub struct SliceResolver<'a, 'b>(pub &'b [XipImage<'a>]);
+
+impl<'a, 'b> EmbedResolver for SliceResolver<'a, 'b> {
+    fn resolve(&self, hash: &[u8; 32]) -> Option<&XipImage<'_>> {
+        self.0.iter().find(|img| &img.core_hash == hash)
+    }
+}
+
+fn read_slot<const REGS: usize, const STR_BUF: usize>(
+    scratch: &VmScratch<REGS, STR_BUF>,
+    reg_base: usize,
+    num_regs: u16,
+    idx: u16,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    if idx >= num_regs {
+        return Err(EmbedError::RegOutOfBounds);
+    }
+    let slot = scratch
+        .regs
+        .get(reg_base + idx as usize)
+        .copied()
+        .ok_or(EmbedError::RegOutOfBounds)?;
+    if matches!(slot, SlotVal::Empty) {
+        return Err(EmbedError::UninitializedReg { pc });
+    }
+    Ok(slot)
+}
+
+fn write_slot<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    reg_base: usize,
+    num_regs: u16,
+    idx: u16,
+    val: SlotVal,
+) -> Result<(), EmbedError> {
+    if idx >= num_regs {
+        return Err(EmbedError::RegOutOfBounds);
+    }
+    let abs = reg_base + idx as usize;
+    let slot = scratch.regs.get_mut(abs).ok_or(EmbedError::RegOutOfBounds)?;
+    *slot = val;
+    Ok(())
+}
+
+fn read_i64_slot<const REGS: usize, const STR_BUF: usize>(
+    scratch: &VmScratch<REGS, STR_BUF>,
+    reg_base: usize,
+    num_regs: u16,
+    idx: u16,
+    pc: u32,
+) -> Result<i64, EmbedError> {
+    match read_slot(scratch, reg_base, num_regs, idx, pc)? {
+        SlotVal::I64(v) => Ok(v),
+        _ => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
+fn read_bool_slot<const REGS: usize, const STR_BUF: usize>(
+    scratch: &VmScratch<REGS, STR_BUF>,
+    reg_base: usize,
+    num_regs: u16,
+    idx: u16,
+    pc: u32,
+) -> Result<bool, EmbedError> {
+    match read_slot(scratch, reg_base, num_regs, idx, pc)? {
+        SlotVal::Bool(v) => Ok(v),
+        _ => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
+fn read_cap_slot<const REGS: usize, const STR_BUF: usize>(
+    scratch: &VmScratch<REGS, STR_BUF>,
+    reg_base: usize,
+    num_regs: u16,
+    idx: u16,
+    expected: ResourceId,
+    pc: u32,
+) -> Result<u64, EmbedError> {
+    match read_slot(scratch, reg_base, num_regs, idx, pc)? {
+        SlotVal::Cap { resource, token_id } if resource == expected => Ok(token_id),
+        _ => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
+fn resolve_str_ref<'x, const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    image: &'x XipImage<'_>,
+    scratch: &'x VmScratch<REGS, STR_BUF>,
+    pc: u32,
+) -> Result<&'x str, EmbedError> {
+    match slot {
+        SlotVal::ConstStr(idx) => image.str_at(idx),
+        SlotVal::ArenaStr { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            str::from_utf8(&scratch.str_arena[start..end]).map_err(|_| EmbedError::InvalidUtf8)
+        }
+        _ => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReturnedVals {
+    vals: [SlotVal; MAX_ARGS],
+    len: usize,
+}
+
+fn promote_for_parent<const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    callee: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    match slot {
+        SlotVal::ConstStr(idx) => {
+            let s = callee.str_at(idx)?;
+            let (off, len) = scratch.alloc_str_bytes(s.as_bytes(), pc)?;
+            Ok(SlotVal::ArenaStr { off, len })
+        }
+        other => Ok(other),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrameCfg {
+    reg_base: usize,
+    depth: usize,
+    keep_const_str_index_on_return: bool,
+}
+
+fn run_frame<const REGS: usize, const STR_BUF: usize>(
+    image: &XipImage<'_>,
+    args: &[SlotVal],
+    cfg: FrameCfg,
+    host: &mut dyn EmbedHost,
+    resolver: &dyn EmbedResolver,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+) -> Result<ReturnedVals, EmbedError> {
+    let reg_base = cfg.reg_base;
+    if cfg.depth > MAX_CALL_DEPTH {
+        return Err(EmbedError::CallDepthExceeded { pc: 0 });
+    }
+    let needed_end = reg_base + image.num_regs as usize;
+    if needed_end > REGS {
+        return Err(EmbedError::CapacityExceeded("VmScratch register file"));
+    }
+    if needed_end > scratch.peak_regs_used {
+        scratch.peak_regs_used = needed_end;
+    }
+    if args.len() > image.num_regs as usize {
+        return Err(EmbedError::ArgMismatch);
+    }
+
+    for r in &mut scratch.regs[reg_base..needed_end] {
+        *r = SlotVal::Empty;
+    }
+    for (i, &val) in args.iter().enumerate() {
+        scratch.regs[reg_base + i] = val;
+    }
+
+    let nregs = image.num_regs;
+    let mut pc: usize = 0;
+
+    loop {
+        if pc >= image.code_len as usize {
+            return Err(EmbedError::JumpOutOfBounds);
+        }
+        scratch.instrs_executed += 1;
+        let pc_u32 = pc as u32;
+        let mut r = Reader::new(image.bytes);
+        r.pos = image.code_offsets[pc] as usize;
+        let op = r.read_u8()?;
+
+        match op {
+            0 => {
+                // ConstI64
+                let dst = r.read_u16()?;
+                let val = r.read_i64()?;
+                write_slot(scratch, reg_base, nregs, dst, SlotVal::I64(val))?;
+                pc += 1;
+            }
+            1 => {
+                // ConstBool
+                let dst = r.read_u16()?;
+                let val = r.read_bool()?;
+                write_slot(scratch, reg_base, nregs, dst, SlotVal::Bool(val))?;
+                pc += 1;
+            }
+            2 => {
+                // ConstStr (zero-copy handle into XIP image)
+                let dst = r.read_u16()?;
+                let str_idx = r.read_u16()?;
+                write_slot(scratch, reg_base, nregs, dst, SlotVal::ConstStr(str_idx))?;
+                pc += 1;
+            }
+            3 => {
+                // Move
+                let dst = r.read_u16()?;
+                let src = r.read_u16()?;
+                let val = read_slot(scratch, reg_base, nregs, src, pc_u32)?;
+                write_slot(scratch, reg_base, nregs, dst, val)?;
+                pc += 1;
+            }
+            4 => {
+                // PrimOp
+                let ptag = PrimOpTag::from_u8(r.read_u8()?)?;
+                let dst = r.read_u16()?;
+                let lhs = r.read_u16()?;
+                let rhs = r.read_u16()?;
+                let out = match ptag {
+                    PrimOpTag::Add => {
+                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::I64(a.wrapping_add(b))
+                    }
+                    PrimOpTag::Sub => {
+                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::I64(a.wrapping_sub(b))
+                    }
+                    PrimOpTag::Mul => {
+                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::I64(a.wrapping_mul(b))
+                    }
+                    PrimOpTag::BitAnd => {
+                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::I64(a & b)
+                    }
+                    PrimOpTag::Eq => {
+                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::Bool(a == b)
+                    }
+                    PrimOpTag::Lt => {
+                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_i64_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::Bool(a < b)
+                    }
+                    PrimOpTag::StrEq => {
+                        let sa_slot = read_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let sb_slot = read_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        let a = resolve_str_ref(sa_slot, image, scratch, pc_u32)?;
+                        let b = resolve_str_ref(sb_slot, image, scratch, pc_u32)?;
+                        SlotVal::Bool(a == b)
+                    }
+                    PrimOpTag::StrConcat => {
+                        let sa_slot = read_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let sb_slot = read_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        scratch.push_concat(image, sa_slot, sb_slot, pc_u32)?
+                    }
+                    PrimOpTag::I64ToStr => {
+                        let a = read_i64_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        scratch.push_i64_decimal(a, pc_u32)?
+                    }
+                    PrimOpTag::Not => {
+                        let a = read_bool_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        SlotVal::Bool(!a)
+                    }
+                    PrimOpTag::And => {
+                        let a = read_bool_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_bool_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::Bool(a && b)
+                    }
+                    PrimOpTag::Or => {
+                        let a = read_bool_slot(scratch, reg_base, nregs, lhs, pc_u32)?;
+                        let b = read_bool_slot(scratch, reg_base, nregs, rhs, pc_u32)?;
+                        SlotVal::Bool(a || b)
+                    }
+                };
+                write_slot(scratch, reg_base, nregs, dst, out)?;
+                pc += 1;
+            }
+            5 => {
+                // StdoutWrite
+                let cap_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let msg = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stdout, pc_u32)?;
+                let msg_slot = read_slot(scratch, reg_base, nregs, msg, pc_u32)?;
+                let s = resolve_str_ref(msg_slot, image, scratch, pc_u32)?;
+                host.stdout_write(s);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Stdout,
+                        token_id,
+                    },
+                )?;
+                pc += 1;
+            }
+            6 => {
+                // KvGet
+                let cap_dst = r.read_u16()?;
+                let val_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let key = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Kv, pc_u32)?;
+                let key_slot = read_slot(scratch, reg_base, nregs, key, pc_u32)?;
+                let k = resolve_str_ref(key_slot, image, scratch, pc_u32)?;
+                let v = host.kv_get(k);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Kv,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, val_dst, SlotVal::I64(v))?;
+                pc += 1;
+            }
+            7 => {
+                // KvPut
+                let cap_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let key = r.read_u16()?;
+                let val = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Kv, pc_u32)?;
+                let key_slot = read_slot(scratch, reg_base, nregs, key, pc_u32)?;
+                let k = resolve_str_ref(key_slot, image, scratch, pc_u32)?;
+                let v = read_i64_slot(scratch, reg_base, nregs, val, pc_u32)?;
+                host.kv_put(k, v);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Kv,
+                        token_id,
+                    },
+                )?;
+                pc += 1;
+            }
+            8 => {
+                // Call
+                if *fuel == 0 {
+                    return Err(EmbedError::OutOfFuel { pc: pc_u32 });
+                }
+                *fuel -= 1;
+                scratch.calls_executed += 1;
+
+                let target_idx = r.read_u16()? as usize;
+                if target_idx >= image.call_len as usize {
+                    return Err(EmbedError::CallIdxOutOfBounds);
+                }
+                let meta = &image.call_targets[target_idx];
+
+                let argc = r.read_u16()? as usize;
+                if argc != meta.arg_len as usize {
+                    return Err(EmbedError::ArgMismatch);
+                }
+                let mut call_args = [SlotVal::Empty; MAX_CALL_ARGS];
+                for (i, slot) in call_args.iter_mut().take(argc).enumerate() {
+                    let arg_reg = r.read_u16()?;
+                    let val = read_slot(scratch, reg_base, nregs, arg_reg, pc_u32)?;
+                    if val.ty() != Some(meta.arg_types[i]) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                    // Promote ConstStr from caller before entering callee frame so callee
+                    // never indexes callee's string table with caller's str_idx.
+                    *slot = promote_for_parent(val, image, scratch, pc_u32)?;
+                }
+
+                let dstc = r.read_u16()? as usize;
+                if dstc != meta.result_len as usize || dstc > MAX_CALL_ARGS {
+                    return Err(EmbedError::ArgMismatch);
+                }
+                let mut dst_regs = [0u16; MAX_CALL_ARGS];
+                for d in dst_regs.iter_mut().take(dstc) {
+                    *d = r.read_u16()?;
+                }
+
+                let callee = resolver
+                    .resolve(&meta.target)
+                    .ok_or(EmbedError::CalleeNotFound)?;
+                if callee.core_hash != meta.target {
+                    return Err(EmbedError::HashMismatch);
+                }
+                if callee.declared_effects != meta.effects
+                    || callee.arg_slice() != meta.arg_slice()
+                    || callee.result_slice() != meta.result_slice()
+                {
+                    return Err(EmbedError::SignatureMismatch);
+                }
+
+                let child_out = run_frame(
+                    callee,
+                    &call_args[..argc],
+                    FrameCfg {
+                        reg_base: needed_end,
+                        depth: cfg.depth + 1,
+                        keep_const_str_index_on_return: false,
+                    },
+                    host,
+                    resolver,
+                    scratch,
+                    fuel,
+                )?;
+                if child_out.len != dstc {
+                    return Err(EmbedError::ArgMismatch);
+                }
+                for (i, &dst_reg) in dst_regs.iter().take(dstc).enumerate() {
+                    write_slot(scratch, reg_base, nregs, dst_reg, child_out.vals[i])?;
+                }
+                pc += 1;
+            }
+            9 => {
+                // JumpIfFalse
+                let cond = r.read_u16()?;
+                let target_pc = r.read_u32()? as usize;
+                let b = read_bool_slot(scratch, reg_base, nregs, cond, pc_u32)?;
+                if !b {
+                    pc = target_pc;
+                } else {
+                    pc += 1;
+                }
+            }
+            10 => {
+                // JumpIfTrue
+                let cond = r.read_u16()?;
+                let target_pc = r.read_u32()? as usize;
+                if target_pc <= pc {
+                    if *fuel == 0 {
+                        return Err(EmbedError::OutOfFuel { pc: pc_u32 });
+                    }
+                    *fuel -= 1;
+                }
+                let b = read_bool_slot(scratch, reg_base, nregs, cond, pc_u32)?;
+                if b {
+                    pc = target_pc;
+                } else {
+                    pc += 1;
+                }
+            }
+            11 => {
+                // Jump
+                pc = r.read_u32()? as usize;
+            }
+            12 => {
+                // Return
+                let len = r.read_u16()? as usize;
+                if len > MAX_ARGS {
+                    return Err(EmbedError::CapacityExceeded("Return srcs"));
+                }
+                let mut vals = [SlotVal::Empty; MAX_ARGS];
+                for slot in vals.iter_mut().take(len) {
+                    let src = r.read_u16()?;
+                    let raw = read_slot(scratch, reg_base, nregs, src, pc_u32)?;
+                    *slot = if cfg.keep_const_str_index_on_return {
+                        raw
+                    } else {
+                        promote_for_parent(raw, image, scratch, pc_u32)?
+                    };
+                }
+                return Ok(ReturnedVals { vals, len });
+            }
+            13 => {
+                // I64ToStr
+                let dst = r.read_u16()?;
+                let src = r.read_u16()?;
+                let v = read_i64_slot(scratch, reg_base, nregs, src, pc_u32)?;
+                let out = scratch.push_i64_decimal(v, pc_u32)?;
+                write_slot(scratch, reg_base, nregs, dst, out)?;
+                pc += 1;
+            }
+            14 => {
+                // SecretGet
+                let cap_dst = r.read_u16()?;
+                let val_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let key = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Secret, pc_u32)?;
+                let key_slot = read_slot(scratch, reg_base, nregs, key, pc_u32)?;
+                let k = resolve_str_ref(key_slot, image, scratch, pc_u32)?;
+                let off = scratch.str_used;
+                let max_avail = STR_BUF.saturating_sub(off);
+                let mut key_copy = [0u8; 64];
+                if k.len() > key_copy.len() {
+                    return Err(EmbedError::CapacityExceeded("secret key len"));
+                }
+                key_copy[..k.len()].copy_from_slice(k.as_bytes());
+                let key_str =
+                    str::from_utf8(&key_copy[..k.len()]).map_err(|_| EmbedError::InvalidUtf8)?;
+                let written = host.secret_get(key_str, &mut scratch.str_arena[off..off + max_avail]);
+                if written > max_avail {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                if str::from_utf8(&scratch.str_arena[off..off + written]).is_err() {
+                    return Err(EmbedError::InvalidUtf8);
+                }
+                scratch.str_used = off + written;
+                if scratch.str_used > scratch.peak_str_used {
+                    scratch.peak_str_used = scratch.str_used;
+                }
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Secret,
+                        token_id,
+                    },
+                )?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    val_dst,
+                    SlotVal::ArenaStr {
+                        off: off as u16,
+                        len: written as u16,
+                    },
+                )?;
+                pc += 1;
+            }
+            15 => {
+                // ClockNowMs
+                let cap_dst = r.read_u16()?;
+                let ts_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Clock, pc_u32)?;
+                let ms = host.clock_now_ms();
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Clock,
+                        token_id,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, ts_dst, SlotVal::I64(ms))?;
+                pc += 1;
+            }
+            16 => {
+                // HttpRespond
+                let cap_dst = r.read_u16()?;
+                let cap_src = r.read_u16()?;
+                let status = r.read_u16()?;
+                let body = r.read_u16()?;
+                let token_id =
+                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Http, pc_u32)?;
+                let st = read_i64_slot(scratch, reg_base, nregs, status, pc_u32)?;
+                let b_slot = read_slot(scratch, reg_base, nregs, body, pc_u32)?;
+                let b = resolve_str_ref(b_slot, image, scratch, pc_u32)?;
+                host.http_respond(st, b);
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_dst,
+                    SlotVal::Cap {
+                        resource: ResourceId::Http,
+                        token_id,
+                    },
+                )?;
+                pc += 1;
+            }
+            17 => {
+                // Not
+                let dst = r.read_u16()?;
+                let src = r.read_u16()?;
+                let v = read_bool_slot(scratch, reg_base, nregs, src, pc_u32)?;
+                write_slot(scratch, reg_base, nregs, dst, SlotVal::Bool(!v))?;
+                pc += 1;
+            }
+            other => return Err(EmbedError::BadOpcode(other)),
+        }
+    }
+}
+
+/// Executes a pre-validated XIP `BIRC` image without heap allocation.
+pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
+    image: &'out XipImage<'img>,
+    args: &[HostArg<'_>],
+    host: &mut dyn EmbedHost,
+    resolver: &dyn EmbedResolver,
+    scratch: &'out mut VmScratch<REGS, STR_BUF>,
+    mut fuel: u64,
+) -> Result<ExecOutputs<'out>, EmbedError> {
+    if args.len() != image.arg_len as usize {
+        return Err(EmbedError::ArgMismatch);
+    }
+
+    scratch.reset_frame();
+
+    let mut next_token_id: u64 = 1;
+    let mut expected_tokens: [(ResourceId, u64, bool); MAX_ARGS] =
+        [(ResourceId::Stdout, 0, false); MAX_ARGS];
+    let mut expected_count: usize = 0;
+
+    let mut init_slots = [SlotVal::Empty; MAX_ARGS];
+    for (idx, arg) in args.iter().enumerate() {
+        if arg.ty() != image.arg_types[idx] {
+            return Err(EmbedError::ArgMismatch);
+        }
+        init_slots[idx] = match *arg {
+            HostArg::I64(v) => SlotVal::I64(v),
+            HostArg::Bool(v) => SlotVal::Bool(v),
+            HostArg::Str(s) => {
+                let (off, len) = scratch.alloc_str_bytes(s.as_bytes(), 0)?;
+                SlotVal::ArenaStr { off, len }
+            }
+            HostArg::Cap(resource) => {
+                let token_id = next_token_id;
+                next_token_id += 1;
+                expected_tokens[expected_count] = (resource, token_id, false);
+                expected_count += 1;
+                SlotVal::Cap { resource, token_id }
+            }
+        };
+    }
+
+    let raw = run_frame(
+        image,
+        &init_slots[..args.len()],
+        FrameCfg {
+            reg_base: 0,
+            depth: 0,
+            keep_const_str_index_on_return: true,
+        },
+        host,
+        resolver,
+        scratch,
+        &mut fuel,
+    )?;
+
+    if raw.len != image.result_len as usize {
+        return Err(EmbedError::ArgMismatch);
+    }
+
+    // Verify exact linear capability token conservation (bijection).
+    let mut returned_cap_count = 0usize;
+    for i in 0..raw.len {
+        let slot = raw.vals[i];
+        if slot.ty() != Some(image.result_types[i]) {
+            return Err(EmbedError::TypeMismatch { pc: 0 });
+        }
+        if let SlotVal::Cap { resource, token_id } = slot {
+            returned_cap_count += 1;
+            let mut matched = false;
+            for entry in expected_tokens.iter_mut().take(expected_count) {
+                if !entry.2 && entry.0 == resource && entry.1 == token_id {
+                    entry.2 = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Err(EmbedError::TokenConservationViolation);
+            }
+        }
+    }
+    if returned_cap_count != expected_count {
+        return Err(EmbedError::TokenConservationViolation);
+    }
+
+    let mut out_vals = [HostResult::I64(0); MAX_ARGS];
+    for (slot_out, &raw_val) in out_vals.iter_mut().zip(raw.vals.iter()).take(raw.len) {
+        *slot_out = match raw_val {
+            SlotVal::I64(v) => HostResult::I64(v),
+            SlotVal::Bool(v) => HostResult::Bool(v),
+            SlotVal::ConstStr(idx) => HostResult::Str(image.str_at(idx)?),
+            SlotVal::ArenaStr { off, len } => {
+                let start = off as usize;
+                let end = start + len as usize;
+                let s = str::from_utf8(&scratch.str_arena[start..end])
+                    .map_err(|_| EmbedError::InvalidUtf8)?;
+                HostResult::Str(s)
+            }
+            SlotVal::Cap { resource, .. } => HostResult::Cap(resource),
+            SlotVal::Empty => return Err(EmbedError::UninitializedReg { pc: 0 }),
+        };
+    }
+
+    Ok(ExecOutputs {
+        vals: out_vals,
+        len: raw.len,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtaMeta {
+    pub core_hash: [u8; 32],
+    pub declared_effects: u64,
+    pub bytes_len: usize,
+    pub instrs_len: u16,
+    pub num_regs: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtaApplyOutcome {
+    SwappedImmediately(OtaMeta),
+    DeferredUntilQuiescent(OtaMeta),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidframeExecReport {
+    pub outputs: ExecSummary,
+    pub swapped_at_boundary: bool,
+    pub midframe_ota: Option<Result<OtaApplyOutcome, EmbedError>>,
+}
+
+/// Ping-pong Flash/SRAM OTA slot manager enforcing capability policies, ABI signatures,
+/// unrestricted pure subgraph hot-swaps, and quiescent-boundary swaps for stateful subgraphs.
+pub struct OtaSlotManager<const SLOT_BYTES: usize = 2048> {
+    slots: [[u8; SLOT_BYTES]; 2],
+    slot_lens: [usize; 2],
+    active_idx: usize,
+    active_valid: bool,
+    staged_valid: bool,
+    allowed_effects: u64,
+    expected_sig: Option<SlotSignature>,
+    in_flight: bool,
+    pub swap_count: u32,
+    pub rejected_count: u32,
+}
+
+impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
+    pub const fn new(allowed_effects: u64) -> Self {
+        Self {
+            slots: [[0u8; SLOT_BYTES]; 2],
+            slot_lens: [0, 0],
+            active_idx: 0,
+            active_valid: false,
+            staged_valid: false,
+            allowed_effects,
+            expected_sig: None,
+            in_flight: false,
+            swap_count: 0,
+            rejected_count: 0,
+        }
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    pub fn has_staged(&self) -> bool {
+        self.staged_valid
+    }
+
+    pub fn allowed_effects(&self) -> u64 {
+        self.allowed_effects
+    }
+
+    fn meta_of(img: &XipImage<'_>, bytes_len: usize) -> OtaMeta {
+        OtaMeta {
+            core_hash: img.core_hash,
+            declared_effects: img.declared_effects,
+            bytes_len,
+            instrs_len: img.code_len,
+            num_regs: img.num_regs,
+        }
+    }
+
+    pub fn install_initial(&mut self, birc: &[u8]) -> Result<OtaMeta, EmbedError> {
+        if birc.len() > SLOT_BYTES {
+            self.rejected_count += 1;
+            return Err(EmbedError::CapacityExceeded("OTA slot"));
+        }
+        let meta = match XipImage::validate(birc, self.allowed_effects) {
+            Ok(img) => {
+                if let Some(sig) = &self.expected_sig {
+                    if !sig.matches(&img) {
+                        self.rejected_count += 1;
+                        return Err(EmbedError::SignatureMismatch);
+                    }
+                } else {
+                    self.expected_sig = Some(SlotSignature::from_image(&img));
+                }
+                Self::meta_of(&img, birc.len())
+            }
+            Err(e) => {
+                self.rejected_count += 1;
+                return Err(e);
+            }
+        };
+
+        self.slots[0][..birc.len()].copy_from_slice(birc);
+        self.slot_lens[0] = birc.len();
+        self.active_idx = 0;
+        self.active_valid = true;
+        self.staged_valid = false;
+        self.in_flight = false;
+        Ok(meta)
+    }
+
+    pub fn active_bytes(&self) -> Result<&[u8], EmbedError> {
+        if !self.active_valid {
+            return Err(EmbedError::NoActiveImage);
+        }
+        let len = self.slot_lens[self.active_idx];
+        Ok(&self.slots[self.active_idx][..len])
+    }
+
+    pub fn active_image(&self) -> Result<XipImage<'_>, EmbedError> {
+        let bytes = self.active_bytes()?;
+        XipImage::validate(bytes, self.allowed_effects)
+    }
+
+    pub fn begin_frame(&mut self) -> Result<(), EmbedError> {
+        if !self.active_valid {
+            return Err(EmbedError::NoActiveImage);
+        }
+        self.in_flight = true;
+        Ok(())
+    }
+
+    /// Ends an active frame at a quiescent capability boundary and commits any staged OTA.
+    pub fn end_frame_quiescent(&mut self) -> bool {
+        self.in_flight = false;
+        if self.staged_valid {
+            self.active_idx = 1 - self.active_idx;
+            self.staged_valid = false;
+            self.swap_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn try_commit_staged(&mut self) -> Result<bool, EmbedError> {
+        if self.in_flight {
+            return Err(EmbedError::HotSwapBusy);
+        }
+        if self.staged_valid {
+            self.active_idx = 1 - self.active_idx;
+            self.staged_valid = false;
+            self.swap_count += 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn apply_ota(&mut self, birc: &[u8]) -> Result<OtaApplyOutcome, EmbedError> {
+        if !self.active_valid {
+            let meta = self.install_initial(birc)?;
+            return Ok(OtaApplyOutcome::SwappedImmediately(meta));
+        }
+        if birc.len() > SLOT_BYTES {
+            self.rejected_count += 1;
+            return Err(EmbedError::CapacityExceeded("OTA slot"));
+        }
+
+        let new_img = match XipImage::validate(birc, self.allowed_effects) {
+            Ok(img) => img,
+            Err(e) => {
+                self.rejected_count += 1;
+                return Err(e);
+            }
+        };
+
+        if let Some(sig) = &self.expected_sig {
+            if !sig.matches(&new_img) {
+                self.rejected_count += 1;
+                return Err(EmbedError::SignatureMismatch);
+            }
+        }
+        let meta = Self::meta_of(&new_img, birc.len());
+
+        let active_is_pure = {
+            let active_img = self.active_image()?;
+            active_img.declared_effects == EFFECT_PURE
+        };
+
+        let staging_idx = 1 - self.active_idx;
+        self.slots[staging_idx][..birc.len()].copy_from_slice(birc);
+        self.slot_lens[staging_idx] = birc.len();
+
+        let immediate = !self.in_flight || (active_is_pure && new_img.declared_effects == EFFECT_PURE);
+        if immediate {
+            self.active_idx = staging_idx;
+            self.staged_valid = false;
+            self.swap_count += 1;
+            Ok(OtaApplyOutcome::SwappedImmediately(meta))
+        } else {
+            self.staged_valid = true;
+            Ok(OtaApplyOutcome::DeferredUntilQuiescent(meta))
+        }
+    }
+
+    /// Runs a single active frame while allowing an explicit mid-frame OTA test hook to stage
+    /// into the inactive slot without violating aliasing or interrupting capability tokens.
+    pub fn exec_frame_with_midframe_ota<const REGS: usize, const STR_BUF: usize>(
+        &mut self,
+        args: &[HostArg<'_>],
+        host: &mut dyn EmbedHost,
+        resolver: &dyn EmbedResolver,
+        scratch: &mut VmScratch<REGS, STR_BUF>,
+        fuel: u64,
+        midframe_ota: Option<&[u8]>,
+    ) -> Result<MidframeExecReport, EmbedError> {
+        self.begin_frame()?;
+
+        let mut midframe_result = None;
+        if let Some(candidate) = midframe_ota {
+            midframe_result = Some(self.apply_ota(candidate));
+        }
+
+        let summary = {
+            let active_bytes = &self.slots[self.active_idx][..self.slot_lens[self.active_idx]];
+            let img = XipImage::validate(active_bytes, self.allowed_effects)?;
+            let exec_res = vm_exec(&img, args, host, resolver, scratch, fuel);
+            match exec_res {
+                Ok(outs) => {
+                    let mut vals = [SummaryVal::I64(0); MAX_ARGS];
+                    let slice = outs.as_slice();
+                    for (dst, &res) in vals.iter_mut().zip(slice.iter()) {
+                        *dst = match res {
+                            HostResult::I64(v) => SummaryVal::I64(v),
+                            HostResult::Bool(b) => SummaryVal::Bool(b),
+                            HostResult::Cap(r) => SummaryVal::Cap(r),
+                            HostResult::Str(s) => SummaryVal::StrLen(s.len()),
+                        };
+                    }
+                    ExecSummary {
+                        vals,
+                        len: slice.len(),
+                    }
+                }
+                Err(e) => {
+                    self.in_flight = false;
+                    return Err(e);
+                }
+            }
+        };
+
+        let committed_at_boundary = self.end_frame_quiescent();
+        Ok(MidframeExecReport {
+            outputs: summary,
+            swapped_at_boundary: committed_at_boundary,
+            midframe_ota: midframe_result,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_invalid_magic_and_truncated() {
+        assert_eq!(XipImage::validate(&[], 0), Err(EmbedError::Truncated));
+        assert_eq!(XipImage::validate(b"BI", 0), Err(EmbedError::Truncated));
+        assert_eq!(
+            XipImage::validate(b"NOPE1234", 0),
+            Err(EmbedError::InvalidMagic)
+        );
+    }
+}

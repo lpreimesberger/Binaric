@@ -1,14 +1,15 @@
-# Project Binaric — Benchmarks (`v0.2`–`v0.4`)
+# Project Binaric — Benchmarks (`v0.2`–`v0.4` + Embedded POC)
 
-Empirical benchmarks evaluating **Project Binaric (`v0.2`–`v0.4`)** against **Python 3.12**, **Node.js v22**, and **Rust 1.89 (`rustc -O`)** across five pillars:
+Empirical benchmarks evaluating **Project Binaric** across six pillars — comparing against **Python 3.12**, **Node.js v22**, **Rust 1.89 (`rustc -O`)**, and bare-metal **RISC-V32 freestanding C (`-Os`)**:
 
 1. **Systems & Cloud-Function Runtime Performance** (`benchmarks/run_systems_bench.py`)
 2. **Multi-Caller Cloud Refactor & Effect-Leak Scaling** (`benchmarks/run_refactor_scaling.py`)
 3. **Live Controlled LLM Coding Trials (`v0.2`–`v0.3-alpha`)** (`benchmarks/setup_llm_sandboxes.py` + `benchmarks/parse_transcripts.py`)
 4. **Live HTTP Cloud Function / Lambda Runtime & CBOM Attestation** (`benchmarks/run_lambda_bench.py`)
 5. **Real-World Cloud Lambda LLM Benchmark across 2 Model Tiers (`v0.3` & `v0.4`)** (`benchmarks/setup_lambda_llm_sandboxes.py` + `benchmarks/eval_lambda_llm_trials.py`)
+6. **Embedded / ESP32-Class `#![no_std]` XIP `BIRC` VM, Bare-Metal RV32 QEMU Execution & Subgraph OTA Hot-Swap** (`benchmarks/run_embed_bench.py`)
 
-Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json) (full 10-arm `v0.2` baseline, archived identically in [`benchmarks/results/llm_trials_v02.json`](benchmarks/results/llm_trials_v02.json)), [`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json) (`v0.3-alpha` batch & compact CLI re-benchmark), [`benchmarks/results/lambda.json`](benchmarks/results/lambda.json) (`v0.3` live HTTP Cloud Function / Lambda benchmark), [`benchmarks/results/lambda_llm_trials.json`](benchmarks/results/lambda_llm_trials.json) (`v0.3` 15-arm Node vs Python vs Binaric Cloud Lambda LLM benchmark), and [`benchmarks/results/lambda_llm_trials_v04.json`](benchmarks/results/lambda_llm_trials_v04.json) (`v0.4` boolean prims, auto-capturing `if` sugar, `@name` calls, and `@prev` propagation re-benchmark).
+Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json) (full 10-arm `v0.2` baseline, archived identically in [`benchmarks/results/llm_trials_v02.json`](benchmarks/results/llm_trials_v02.json)), [`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json) (`v0.3-alpha` batch & compact CLI re-benchmark), [`benchmarks/results/lambda.json`](benchmarks/results/lambda.json) (`v0.3` live HTTP Cloud Function / Lambda benchmark), [`benchmarks/results/lambda_llm_trials.json`](benchmarks/results/lambda_llm_trials.json) (`v0.3` 15-arm Node vs Python vs Binaric Cloud Lambda LLM benchmark), [`benchmarks/results/lambda_llm_trials_v04.json`](benchmarks/results/lambda_llm_trials_v04.json) (`v0.4` boolean prims, auto-capturing `if` sugar, `@name` calls, and `@prev` propagation re-benchmark), and [`benchmarks/results/embed.json`](benchmarks/results/embed.json) (Pillar 6 bare-metal RISC-V32 XIP VM + OTA hot-swap vs native C `-Os`).
 
 ---
 
@@ -327,13 +328,62 @@ Phase 4 (`v0.4`) added pure boolean primitives (`not`, `and`, `or`), auto-captur
 
 ---
 
-## Honest Takeaways & Next Roadmap (`v0.4+`)
+## Pillar 6 — Embedded / ESP32-Class `#![no_std]` XIP `BIRC` VM, Bare-Metal RV32 QEMU Execution & Subgraph OTA Hot-Swap
 
-1. **Where Binaric Wins Decisively Today (`v0.2`–`v0.4`):**
+To prove Binaric's Manifesto §7 "Cloud to Microcontroller" portability and capability-safe OTA hot-swapping without heap allocation, we implemented a zero-dependency `#![no_std]` XIP bytecode VM + ping-pong OTA slot manager ([`crates/binaric-embed`](crates/binaric-embed/src/lib.rs)) and executed **live bare-metal RISC-V32 firmware** in `qemu-system-riscv32` (`-machine virt -bios none -icount shift=0`) alongside exact **ESP32-C3 (`riscv32imc-unknown-none-elf`)** and **ESP32-C6 (`riscv32imac-unknown-none-elf`)** section measurements via `riscv64-unknown-elf-size -A` and head-to-head execution against freestanding bare-metal C (`riscv64-unknown-elf-gcc 13.2.0 -Os`).
+
+Reproduce locally (`python3 benchmarks/run_embed_bench.py`; raw results in [`benchmarks/results/embed.json`](benchmarks/results/embed.json)):
+
+> **Environment Note:** No physical Espressif USB device was enumerated on the host during this benchmark (`lsusb` / `/dev/tty*`), so all live execution used `qemu-system-riscv32` (`8.2.2`) with `-icount shift=0` for exact deterministic retired instruction counts (`minstret`), and all Flash/SRAM section footprints were measured directly from compiled RV32IMC / RV32IMAC ELFs. Silicon latencies below marked `@ 160 MHz` / `@ 240 MHz` are computed directly from exact `minstret` at 1.0 IPC (`minstret / MHz`).
+
+### 6.1 Bare-Metal Flash & SRAM Footprint (`riscv32imc` ESP32-C3 / `riscv32imac` ESP32-C6)
+
+| Runtime / ELF Target | `.text` | `.rodata` | `.data` | `.bss` | Total Flash (`.text+.rodata+.data`) | Static SRAM (`.data+.bss`) | Measured Peak Stack | Provenance |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`binaric-embed` VM + OTA Probe** (`rv32imc` ESP32-C3, `-Oz` LTO) | `23,056 B` | `750 B` | `2,136 B` | `2,592 B` | **`25,942 B`** (`25.3 KB`) | **`4,728 B`** (`4.6 KB`) | — | Measured (`vm_size_probe`) |
+| **`binaric-embed` VM + OTA Probe** (`rv32imac` ESP32-C6, `-Oz` LTO) | `23,056 B` | `750 B` | `2,136 B` | `2,592 B` | **`25,942 B`** (`25.3 KB`) | **`4,728 B`** (`4.6 KB`) | — | Measured (`vm_size_probe`) |
+| **`rv32-qemu` Full Suite** (VM + 2x1KB OTA + 6 `.birc` fixtures) | `27,746 B` | `3,526 B` | `4,272 B` | `2,592 B` | `35,544 B` (`34.7 KB`) | `6,864 B` (`6.7 KB`) | `14,868 B` (`21,732 B` total SRAM) | Measured (`qemu` + `size`) |
+| **Freestanding C Baseline** (`rv32imc -Os`, no VM/OTA engine) | `3,704 B` | `668 B` | `0 B` | `0 B` | `4,372 B` (`4.3 KB`) | `0 B` | `400 B` | Measured (`c_bench_rv32imc.elf`) |
+| *WAMR Classic Interpreter (reference)* | — | — | — | — | *~`50–85 KB` Flash* | *VM heap + stack* | — | *Published upstream range* |
+| *MicroPython ESP32 Firmware (reference)* | — | — | — | — | *~`600 KB–1.5 MB` Flash* | *~`100 KB+` heap/RAM* | — | *Published upstream range* |
+
+Inside `binaric-embed`, peak runtime resource consumption across the nested `control_tick_v2` -> `compute_duty_v2` workload was **`44` register slots**, **`0 B` dynamic string arena** (constant keys live XIP zero-copy in Flash `.rodata`), and **zero heap allocations (`alloc` not linked)**.
+
+### 6.2 Subgraph OTA Payload Size, Quiescent Hot-Swap Safety & Policy Guards
+
+| Subgraph / Firmware Payload | Capability Effects | Stripped `BIRC` (`to_exec_bytes`) | With `CrashProvenance` | Notes / Hot-Swap Mode |
+| :--- | :--- | ---: | ---: | :--- |
+| **`compute_duty_v1` -> `compute_duty_v2`** (fan control law) | `[]` (`PURE`) | `177 B` -> **`242 B`** | `961 B` -> `1,467 B` | **Unrestricted immediate swap** (`23,479` RV32 insns = `~97.8 µs` @ 240 MHz) |
+| **`control_tick_v1` -> `control_tick_v2`** (ADC/KV/Clock/Alert) | `[io, kv, clock]` | `325 B` -> **`393 B`** | `1,256 B` -> `1,716 B` | **Quiescent boundary swap**: mid-frame OTA -> `DeferredUntilQuiescent`, `HotSwapBusy` mid-flight, commits atomically at frame end (`70,637` insns for full tick+stage+commit = `~294.3 µs` @ 240 MHz) |
+| **`sensor_filter`** (`theta` DSP loop, 1,000 iters) | `[]` (`PURE`) | **`257 B`** | `1,678 B` | Tight `Theta` loop benchmark (`36468`) |
+| **`rogue_exfil`** (`wifi_psk` exfiltration attempt) | `[secret, kv]` | `104 B` | `251 B` | **Rejected at load gate (`EffectPolicyDenied`)** against `[io, kv, clock]` policy (`3 / 3` adversarial/malformed OTAs rejected, active slot untouched) |
+| **Freestanding Minimal C ELF** (`c_bench_rv32imc.elf`, no Wi-Fi/OTA) | Native whole image | `4,372 B` | — | **`11.1x–18.1x` larger** than `ctrl_v2` / `duty_v2` `BIRC` deltas (`>600x–2,500x` smaller than typical `~250 KB–1 MB` full ESP-IDF OTA partitions) |
+
+### 6.3 Bare-Metal RV32 Execution Performance (`binaric-embed` XIP vs Native C `-Os`)
+
+Executed `5` deterministic runs per ELF under `qemu-system-riscv32 -machine virt -bios none -icount shift=0` (all golden outputs verified bit-identical across host interpreter, host `std` `BIRC` VM, LLVM 18 ELF, QEMU Rust VM, and QEMU C `-Os`):
+
+| Workload | Runtime (`rv32imac`) | Total `minstret` | Per-Tick / Loop Cost | Computed `@ 240 MHz` (`1 IPC`) | QEMU Wall Time (`med / p95`) | VM vs Native C Ratio |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **`control_tick_v2` (`1,000` ticks)** *(multi-subgraph Call + KV + Clock)* | **Native C (`-Os`)** | `1,016,009` | `1,016.0` insns/tick | `4.233 µs/tick` | `37.41 / 38.71 ms` | `1.0x` |
+| **`control_tick_v2` (`1,000` ticks)** *(multi-subgraph Call + KV + Clock)* | **Binaric XIP VM (`-Oz`)** | `29,808,014` | **`29,808.0` insns/tick** (`41` VM ops) | **`124.2 µs/tick`** (`186.3 µs` @ 160 MHz) | `101.40 / 107.10 ms` | **`29.34x`** (supports >5 kHz control loops) |
+| **`sensor_filter(42, 1000)`** *(1,000-iter pure `Theta` arithmetic loop)* | **Native C (`-Os`)** | `9,028` | `~9.0` insns/iter | `37.62 µs` total | *(same run)* | `1.0x` |
+| **`sensor_filter(42, 1000)`** *(1,000-iter pure `Theta` arithmetic loop)* | **Binaric XIP VM (`-Oz`)** | `9,252,104` | `9,252.1` insns/iter (`18` VM ops) | `38.55 ms` total | *(same run)* | **`1,024.8x`** (bytecode dispatch overhead) |
+
+**What Pillar 6 Proved:**
+* **Control Loops Win Big on Flexibility & Bandwidth:** A `25.3 KB` `#![no_std]` zero-alloc VM executes genuine multi-subgraph capability-safe control loops (`control_tick_v2`) in **`124.2 µs/tick`** (`@ 240 MHz`) with **zero heap allocation**, while shrinking OTA updates from full firmware images to **`242–393 B` signed/effect-checked deltas** (`~98 µs` validate+swap).
+* **Honest Compute Tradeoff:** Pure tight 64-bit integer loops running XIP on 32-bit RISC-V bytecode (`sensor_filter`) incur expected interpreter dispatch overhead (`~1,025x` vs `-Os` C), reinforcing Manifesto §7's architecture: run high-frequency DSP primitives natively behind capability-typed Bedrock contracts while orchestrating policy, control laws, and hot-swappable glue safely in `BIRC`.
+
+---
+
+## Honest Takeaways & Next Roadmap (`v0.4+` / Post-POC)
+
+1. **Where Binaric Wins Decisively Today (`v0.2`–`v0.4` + Embedded POC):**
    * **Cloud / Edge / Lambda Runtimes:** On the exact Lambdas authored live by LLMs, Binaric booted in **`1.396–1.810 ms`** (**21.2x–31.5x faster** than Python/Node) at **`3,584–3,712 KB` RSS** (**5.5x–15.6x smaller** than Python/Node) and **`780–1,314 B`** `BIRC` payloads. Standalone ELFs cold-start in **`0.538–0.670 ms`**.
+   * **Microcontroller / Edge IoT (`#![no_std]` XIP `BIRC`):** The **`25.3 KB` Flash / `4.6 KB` SRAM** XIP VM (`riscv32imc` & `riscv32imac`) executes capability-checked control loops at **`124.2 µs/tick` (@ 240 MHz)**, validates and swaps `242–393 B` subgraphs at quiescent capability boundaries without losing linear tokens, and enforces capability policies at OTA load time (`3/3` adversarial images rejected).
    * **Fleet Tooling, CBOM & Effect Safety:** In the 12-Lambda `fast_tier` fleet refactor (**Trial E**), Binaric cut tool calls by **~30%–36%** (`14`–`15` vs `21` Node / `22` Python) with **`0` errors** on `v0.4`, while structurally rejecting **`25/25`** effect leaks (Pillar 2) and rejecting `public_01` `[io kv]` counter contamination via `EffectViolation` (Pillar 5) alongside `cloud audit --allow`/`--deny` CBOM gates.
    * **Zero-Error Graph Authoring on `fast_tier` (`v0.4`):** With `not`/`and`/`or`, `(if (then ...) (else ...))` auto-capture, `(call @name ...)`, and `<name>@prev`, stock fast models achieved **`100% PASS`** with **`0` IR/verification errors** across all 3 real Lambda tasks (`-23%` to `-37%` `OutTok`, `-35.1%` Trial D `WorkTok`).
 
-2. **Remaining Gap & Next Milestones (`v0.4+`):**
+2. **Remaining Gap & Post-POC Roadmap (`v0.5+`):**
    * **Zero-Shot Pre-Training Asymmetry:** Even after `v0.4` cut `fast_tier` output tokens by ~35%, stock weights still give Node.js/Python ~`15.4K–27.5K` `WorkTok` (vs Binaric `27.3K–43.5K`) and protect Node/Python on tiny `lite_tier` models because LLMs memorize `http.createServer` / `HTTPServer` from billions of training tokens. Binaric's own fast deterministic checker (`~1 ms`) makes generating a clean, synthetic verified graph/trace fine-tuning corpus straightforward.
-   * **Next Milestones:** Synthetic `EditTrace` / `(if ...)` fine-tuning corpus generator, `#![no_std]` ESP32 XIP bytecode VM + OTA hot-swaps, keep-alive / pooled HTTP worker mode, and DWARF native crash provenance.
+   * **Next Milestones (`v0.5+`):** Binary Bedrock contracts + algebraic data/buffer primitives, synthetic verified `EditTrace` / `v0.4` fine-tuning corpus generator, hardware ESP32-S3/C3 Xtensa/RISC-V Wi-Fi/MQTT OTA transport integration, keep-alive/pooled HTTP worker mode, and DWARF native crash provenance.

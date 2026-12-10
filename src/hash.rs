@@ -364,6 +364,9 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
                 PrimOp::StrEq => 6u8,
                 PrimOp::StrConcat => 7u8,
                 PrimOp::I64ToStr => 8u8,
+                PrimOp::Not => 9u8,
+                PrimOp::And => 10u8,
+                PrimOp::Or => 11u8,
             });
             (1u8, payload)
         }

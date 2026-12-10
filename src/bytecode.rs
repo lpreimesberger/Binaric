@@ -51,6 +51,7 @@ pub enum Instr {
     SecretGet { cap_dst: u16, val_dst: u16, cap_src: u16, key: u16 },
     ClockNowMs { cap_dst: u16, ts_dst: u16, cap_src: u16 },
     HttpRespond { cap_dst: u16, cap_src: u16, status: u16, body: u16 },
+    Not { dst: u16, src: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +265,15 @@ impl<'a> Compiler<'a> {
                 if *op == PrimOp::I64ToStr {
                     self.emit(
                         Instr::I64ToStr {
+                            dst,
+                            src: in_regs[0],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                } else if *op == PrimOp::Not {
+                    self.emit(
+                        Instr::Not {
                             dst,
                             src: in_regs[0],
                         },
@@ -604,6 +614,9 @@ fn encode_prim_op(op: PrimOp) -> u8 {
         PrimOp::StrEq => 6,
         PrimOp::StrConcat => 7,
         PrimOp::I64ToStr => 8,
+        PrimOp::Not => 9,
+        PrimOp::And => 10,
+        PrimOp::Or => 11,
     }
 }
 
@@ -736,6 +749,11 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
             out.extend_from_slice(&cap_src.to_le_bytes());
             out.extend_from_slice(&status.to_le_bytes());
             out.extend_from_slice(&body.to_le_bytes());
+        }
+        Instr::Not { dst, src } => {
+            out.push(17);
+            out.extend_from_slice(&dst.to_le_bytes());
+            out.extend_from_slice(&src.to_le_bytes());
         }
     }
 }
@@ -951,6 +969,9 @@ impl<'a> Reader<'a> {
                     6 => PrimOp::StrEq,
                     7 => PrimOp::StrConcat,
                     8 => PrimOp::I64ToStr,
+                    9 => PrimOp::Not,
+                    10 => PrimOp::And,
+                    11 => PrimOp::Or,
                     t => {
                         return Err(BytecodeError::Malformed(format!(
                             "unknown PrimOp tag {t}"
@@ -1030,6 +1051,10 @@ impl<'a> Reader<'a> {
                 cap_src: self.read_reg(num_regs, "HttpRespond.cap_src")?,
                 status: self.read_reg(num_regs, "HttpRespond.status")?,
                 body: self.read_reg(num_regs, "HttpRespond.body")?,
+            }),
+            17 => Ok(Instr::Not {
+                dst: self.read_reg(num_regs, "Not.dst")?,
+                src: self.read_reg(num_regs, "Not.src")?,
             }),
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
         }
@@ -1398,8 +1423,22 @@ fn vm_run_frame(
                         let a = read_i64(&regs, *lhs, image, pc, "I64ToStr src")?;
                         Value::Str(a.to_string())
                     }
+                    PrimOp::Not => {
+                        let a = read_bool(&regs, *lhs, image, pc, "Not src")?;
+                        Value::Bool(!a)
+                    }
+                    PrimOp::And | PrimOp::Or => {
+                        let a = read_bool(&regs, *lhs, image, pc, "BoolOp lhs")?;
+                        let b = read_bool(&regs, *rhs, image, pc, "BoolOp rhs")?;
+                        Value::Bool(if *op == PrimOp::And { a && b } else { a || b })
+                    }
                 };
                 write_reg(&mut regs, *dst, out, image, pc)?;
+                pc += 1;
+            }
+            Instr::Not { dst, src } => {
+                let a = read_bool(&regs, *src, image, pc, "Not src")?;
+                write_reg(&mut regs, *dst, Value::Bool(!a), image, pc)?;
                 pc += 1;
             }
             Instr::I64ToStr { dst, src } => {

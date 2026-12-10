@@ -574,6 +574,9 @@ fn parse_prim_name(w: &str) -> Option<PrimOp> {
         "str_eq" | "streq" => Some(PrimOp::StrEq),
         "str_concat" | "strconcat" => Some(PrimOp::StrConcat),
         "i64_to_str" | "i64tostr" => Some(PrimOp::I64ToStr),
+        "not" => Some(PrimOp::Not),
+        "and" => Some(PrimOp::And),
+        "or" => Some(PrimOp::Or),
         _ => None,
     }
 }

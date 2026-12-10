@@ -1,0 +1,152 @@
+{
+  "methodology": {
+    "fast_tier_all_same_model": true,
+    "lite_tier_all_same_model": true,
+    "sandbox_isolation": "Dedicated workspace per arm under /tmp; zero repo source access.",
+    "token_definitions": {
+      "turn1_system_input_tokens": "Initial uncached prompt + system instructions on Turn 1",
+      "task_delta_input_tokens": "Fresh uncached input tokens on Turns 2..K (tool outputs & edits)",
+      "round_trip_work_tokens": "task_delta_input_tokens + output_tokens",
+      "cache_read_tokens": "Prompt-cached prefix tokens reused across turns"
+    }
+  },
+  "arms": [
+    {
+      "tier": "fast_tier",
+      "trial": "trial_d",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 8,
+      "turns_to_pass": 6,
+      "total_tool_calls": 11,
+      "work_tool_calls": 10,
+      "turn1_system_input_tokens": 18197,
+      "task_delta_input_tokens": 20891,
+      "total_fresh_input_tokens": 39088,
+      "cache_read_tokens": 165345,
+      "output_tokens": 6417,
+      "round_trip_work_tokens": 27308,
+      "wall_seconds": 36.0,
+      "guide_bytes": 1787,
+      "guide_est_tokens": 447
+    },
+    {
+      "tier": "fast_tier",
+      "trial": "trial_e",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 14,
+      "turns_to_pass": 12,
+      "total_tool_calls": 16,
+      "work_tool_calls": 15,
+      "turn1_system_input_tokens": 18195,
+      "task_delta_input_tokens": 36585,
+      "total_fresh_input_tokens": 54780,
+      "cache_read_tokens": 357595,
+      "output_tokens": 6904,
+      "round_trip_work_tokens": 43489,
+      "wall_seconds": 54.0,
+      "guide_bytes": 1626,
+      "guide_est_tokens": 406
+    },
+    {
+      "tier": "fast_tier",
+      "trial": "trial_f",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 11,
+      "turns_to_pass": 8,
+      "total_tool_calls": 14,
+      "work_tool_calls": 13,
+      "turn1_system_input_tokens": 18189,
+      "task_delta_input_tokens": 32091,
+      "total_fresh_input_tokens": 50280,
+      "cache_read_tokens": 241866,
+      "output_tokens": 7876,
+      "round_trip_work_tokens": 39967,
+      "wall_seconds": 49.0,
+      "guide_bytes": 1985,
+      "guide_est_tokens": 496
+    },
+    {
+      "tier": "lite_tier",
+      "trial": "trial_d",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 90,
+      "turns_to_pass": 83,
+      "total_tool_calls": 89,
+      "work_tool_calls": 88,
+      "turn1_system_input_tokens": 17677,
+      "task_delta_input_tokens": 299608,
+      "total_fresh_input_tokens": 317285,
+      "cache_read_tokens": 4368701,
+      "output_tokens": 105107,
+      "round_trip_work_tokens": 404715,
+      "wall_seconds": 250.0,
+      "guide_bytes": 1787,
+      "guide_est_tokens": 447
+    },
+    {
+      "tier": "lite_tier",
+      "trial": "trial_e",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 258,
+      "turns_to_pass": 256,
+      "total_tool_calls": 257,
+      "work_tool_calls": 256,
+      "turn1_system_input_tokens": 17676,
+      "task_delta_input_tokens": 790188,
+      "total_fresh_input_tokens": 807864,
+      "cache_read_tokens": 13225989,
+      "output_tokens": 88569,
+      "round_trip_work_tokens": 878757,
+      "wall_seconds": 366.0,
+      "guide_bytes": 1626,
+      "guide_est_tokens": 406
+    }
+  ],
+  "deployed_runtime_fast_tier": [
+    {
+      "trial": "trial_d",
+      "arm": "binaric",
+      "http_cold_boot": {
+        "runs": 5,
+        "min_ms": 1.57,
+        "median_ms": 1.81,
+        "p95_ms": 1.891,
+        "max_ms": 1.891
+      },
+      "server_peak_rss_kb": {
+        "runs": 3,
+        "median_kb": 3712,
+        "min_kb": 3712,
+        "max_kb": 3840
+      },
+      "birc_total_exec_bytes": 1314,
+      "cbom_subgraphs": 4,
+      "cbom_policy": "PASS"
+    },
+    {
+      "trial": "trial_f",
+      "arm": "binaric",
+      "http_cold_boot": {
+        "runs": 5,
+        "min_ms": 1.297,
+        "median_ms": 1.396,
+        "p95_ms": 1.527,
+        "max_ms": 1.527
+      },
+      "server_peak_rss_kb": {
+        "runs": 3,
+        "median_kb": 3712,
+        "min_kb": 3584,
+        "max_kb": 3712
+      },
+      "birc_total_exec_bytes": 780,
+      "cbom_subgraphs": 1,
+      "cbom_policy": "PASS"
+    }
+  ]
+}

@@ -247,6 +247,9 @@ impl Editor {
             PrimOp::StrEq,
             PrimOp::StrConcat,
             PrimOp::I64ToStr,
+            PrimOp::Not,
+            PrimOp::And,
+            PrimOp::Or,
         ] {
             candidates.push(NodeBlueprint::PrimOp(op));
         }

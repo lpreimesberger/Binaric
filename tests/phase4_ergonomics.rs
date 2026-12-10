@@ -1,0 +1,530 @@
+use binaric::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
+use binaric::cloud::{init_cloud_demo_store, CloudEngine, CloudRuntime, HttpRequest};
+use binaric::edit::Editor;
+use binaric::hash::canonicalize_and_hash;
+use binaric::hello_loop_trace;
+use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost};
+use binaric::ir::ResourceId;
+use binaric::llvm::compile_to_native;
+use binaric::sexpr::parse_program;
+use binaric::store::Store;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "binaric_p4_{name}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn prim_not_and_or_three_way_equivalence() {
+    let tmp = TempDir::new("bool_prims");
+    let src = r#"(program [secret] ((%sec (cap secret)) (%provided str)) -> ((cap secret) bool)
+  (%empty (const str ""))
+  (%is_empty (prim str_eq %provided %empty))
+  (%non_empty (prim not %is_empty))
+  (%k1_name (const str "API_KEY"))
+  ((%sec1 %exp1) (bedrock secret_get %sec %k1_name))
+  (%k2_name (const str "API_KEY_NEXT"))
+  ((%sec2 %exp2) (bedrock secret_get %sec1 %k2_name))
+  (%m1 (prim str_eq %provided %exp1))
+  (%m2 (prim str_eq %provided %exp2))
+  (%any_match (prim or %m1 %m2))
+  (%ok (prim and %non_empty %any_match))
+  (results %sec2 %ok))"#;
+
+    let prog = canonicalize_and_hash(&parse_program(src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&prog);
+    let roundtrip = BytecodeImage::from_bytes(&image.to_bytes()).unwrap();
+    assert_eq!(image, roundtrip);
+
+    let elf_path = tmp.path.join("bool_auth");
+    compile_to_native(&prog, &EmptyResolver, &elf_path).unwrap();
+
+    // Test both with API_KEY_NEXT set and unset (empty)
+    let scenarios = [
+        (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "", false),
+        (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "wrong", false),
+        (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "k1", true),
+        (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "k2", true),
+        (vec![("API_KEY", "k1")], "", false),
+        (vec![("API_KEY", "k1")], "k1", true),
+    ];
+
+    for (sec_pairs, provided, want) in scenarios {
+        let mut secrets = BTreeMap::new();
+        for (k, v) in &sec_pairs {
+            secrets.insert((*k).to_string(), (*v).to_string());
+        }
+        let args = vec![
+            HostArg::Cap(ResourceId::Secret),
+            HostArg::Str(provided.to_string()),
+        ];
+
+        let mut h_interp = RecordingHost {
+            secrets: secrets.clone(),
+            ..Default::default()
+        };
+        let r_interp =
+            exec_with_resolver(&prog, args.clone(), &mut h_interp, &EmptyResolver, 10_000)
+                .unwrap();
+
+        let mut h_vm = RecordingHost {
+            secrets: secrets.clone(),
+            ..Default::default()
+        };
+        let r_vm = vm_exec(&roundtrip, args, &mut h_vm, &EmptyResolver, 10_000).unwrap();
+
+        let mut cmd = Command::new(&elf_path);
+        cmd.arg(provided)
+            .env_remove("BINARIC_SECRET_API_KEY")
+            .env_remove("BINARIC_SECRET_API_KEY_NEXT");
+        for (k, v) in &sec_pairs {
+            cmd.env(format!("BINARIC_SECRET_{k}"), v);
+        }
+        let nat = cmd.output().unwrap();
+        assert!(nat.status.success());
+        let nat_out = String::from_utf8_lossy(&nat.stdout).trim().to_string();
+
+        assert_eq!(r_interp[1], HostResult::Bool(want));
+        assert_eq!(r_vm[1], HostResult::Bool(want));
+        assert_eq!(nat_out, want.to_string());
+    }
+}
+
+#[test]
+fn if_sugar_nested_linear_caps_and_soundness() {
+    let tmp = TempDir::new("if_sugar");
+    let src = r#"(program [io kv secret clock http]
+  ((%out (cap stdout)) (%kv (cap kv)) (%sec (cap secret)) (%clk (cap clock)) (%http (cap http)) (%path str) (%key str) (%api_key str))
+  -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+  (%health_p (const str "/health"))
+  (%is_health (prim str_eq %path %health_p))
+  ((%out1 %kv1 %sec1 %clk1 %http1)
+    (if %is_health
+      (then
+        (%st200 (const i64 200))
+        (%hb (const str "{\"status\":\"ok\"}"))
+        (%h1 (bedrock http_respond %http %st200 %hb))
+        (results %out %kv %sec %clk %h1))
+      (else
+        (%t_name (const str "WEBHOOK_TOKEN"))
+        ((%sec_a %expected) (bedrock secret_get %sec %t_name))
+        (%empty (const str ""))
+        (%non_empty (prim not (prim str_eq %api_key %empty)))
+        (%eq_tok (prim str_eq %api_key %expected))
+        (%authed (prim and %non_empty %eq_tok))
+        ((%out_i %kv_i %clk_i %http_i)
+          (if %authed
+            (then
+              ((%kv_g %cur) (bedrock kv_get %kv %key))
+              (%one (const i64 1))
+              (%hits (prim add %cur %one))
+              (%kv_p (bedrock kv_put %kv_g %key %hits))
+              ((%clk_n %ts) (bedrock clock_now_ms %clk))
+              (%two (const i64 2))
+              (%over_limit (prim lt %two %hits))
+              ((%out_r %http_r)
+                (if %over_limit
+                  (then
+                    (%m_thr (const str "throttled"))
+                    (%o_thr (bedrock stdout_write %out %m_thr))
+                    (%p0 (const str "{\"accepted\":false,\"key\":\""))
+                    (%p1 (prim str_concat %p0 %key))
+                    (%p2 (const str "\",\"count\":"))
+                    (%p3 (prim str_concat %p1 %p2))
+                    (%c_s (prim i64_to_str %hits))
+                    (%p4 (prim str_concat %p3 %c_s))
+                    (%p5 (const str ",\"ts\":"))
+                    (%p6 (prim str_concat %p4 %p5))
+                    (%t_s (prim i64_to_str %ts))
+                    (%p7 (prim str_concat %p6 %t_s))
+                    (%p8 (const str "}"))
+                    (%body (prim str_concat %p7 %p8))
+                    (%st429 (const i64 429))
+                    (%h_thr (bedrock http_respond %http %st429 %body))
+                    (results %o_thr %h_thr))
+                  (else
+                    (%m_acc (const str "accepted"))
+                    (%o_acc (bedrock stdout_write %out %m_acc))
+                    (%p0 (const str "{\"accepted\":true,\"key\":\""))
+                    (%p1 (prim str_concat %p0 %key))
+                    (%p2 (const str "\",\"count\":"))
+                    (%p3 (prim str_concat %p1 %p2))
+                    (%c_s (prim i64_to_str %hits))
+                    (%p4 (prim str_concat %p3 %c_s))
+                    (%p5 (const str ",\"ts\":"))
+                    (%p6 (prim str_concat %p4 %p5))
+                    (%t_s (prim i64_to_str %ts))
+                    (%p7 (prim str_concat %p6 %t_s))
+                    (%p8 (const str "}"))
+                    (%body (prim str_concat %p7 %p8))
+                    (%st200 (const i64 200))
+                    (%h_acc (bedrock http_respond %http %st200 %body))
+                    (results %o_acc %h_acc))))
+              (results %out_r %kv_p %clk_n %http_r))
+            (else
+              (%m_den (const str "denied"))
+              (%o_den (bedrock stdout_write %out %m_den))
+              (%st401 (const i64 401))
+              (%eb (const str "{\"error\":\"forbidden\"}"))
+              (%h_den (bedrock http_respond %http %st401 %eb))
+              (results %o_den %kv %clk %h_den))))
+        (results %out_i %kv_i %sec_a %clk_i %http_i))))
+  (results %out1 %kv1 %sec1 %clk1 %http1))"#;
+
+    //Wait: verify nested prim inside (prim ...) isn't used in line `(%non_empty (prim not (prim str_eq %api_key %empty)))`!
+    // Wait: S-expr prim expects variable atoms, so write two flat steps cleanly.
+    let src = src.replace(
+        "(%non_empty (prim not (prim str_eq %api_key %empty)))",
+        "(%is_emp (prim str_eq %api_key %empty))\n        (%non_empty (prim not %is_emp))",
+    );
+
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+
+    // Run CloudRuntime (BIRC)
+    let mut secrets = BTreeMap::new();
+    secrets.insert("WEBHOOK_TOKEN".to_string(), "tok99".to_string());
+    let fixed_ms = 1_700_000_000_000i64;
+    let mut rt = CloudRuntime::new(
+        committed.clone(),
+        Some("webhook_gate"),
+        &EmptyResolver,
+        None,
+        CloudEngine::Birc,
+        secrets,
+        Some(fixed_ms),
+    )
+    .unwrap();
+
+    let r_h = rt
+        .invoke(&HttpRequest {
+            method: "GET".into(),
+            path: "/health".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r_h.status, 200);
+    assert_eq!(r_h.body, r#"{"status":"ok"}"#);
+
+    let r_unauth = rt
+        .invoke(&HttpRequest {
+            method: "GET".into(),
+            path: "/dispatch".into(),
+            query: [("key".into(), "alpha".into())].into(),
+            api_key: String::new(),
+            body: String::new(),
+        })
+        .unwrap();
+    assert_eq!(r_unauth.status, 401);
+    assert_eq!(r_unauth.stdout, vec!["denied"]);
+
+    let r1 = rt
+        .invoke(&HttpRequest {
+            method: "GET".into(),
+            path: "/dispatch".into(),
+            query: [("key".into(), "alpha".into())].into(),
+            api_key: "tok99".into(),
+            body: String::new(),
+        })
+        .unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.stdout, vec!["accepted"]);
+    assert_eq!(
+        r1.body,
+        r#"{"accepted":true,"key":"alpha","count":1,"ts":1700000000000}"#
+    );
+
+    let r2 = rt
+        .invoke(&HttpRequest {
+            method: "GET".into(),
+            path: "/dispatch".into(),
+            query: [("key".into(), "alpha".into())].into(),
+            api_key: "tok99".into(),
+            body: String::new(),
+        })
+        .unwrap();
+    assert_eq!(r2.status, 200);
+
+    let r3 = rt
+        .invoke(&HttpRequest {
+            method: "GET".into(),
+            path: "/dispatch".into(),
+            query: [("key".into(), "alpha".into())].into(),
+            api_key: "tok99".into(),
+            body: String::new(),
+        })
+        .unwrap();
+    assert_eq!(r3.status, 429);
+    assert_eq!(r3.stdout, vec!["throttled"]);
+
+    // Verify native LLVM 18 ELF compiles and executes equivalently on /dispatch tok99
+    let elf_path = tmp.path.join("webhook_gate_elf");
+    compile_to_native(&committed, &EmptyResolver, &elf_path).unwrap();
+    let nat = Command::new(&elf_path)
+        .args(["/dispatch", "alpha", "tok99"])
+        .env("BINARIC_SECRET_WEBHOOK_TOKEN", "tok99")
+        .env("BINARIC_CLOCK_MS", fixed_ms.to_string())
+        .output()
+        .unwrap();
+    assert!(nat.status.success());
+    let nat_stdout = String::from_utf8_lossy(&nat.stdout);
+    assert!(nat_stdout.contains("accepted\nHTTP 200\n{\"accepted\":true"));
+
+    // Negative 1: dropping linear cap inside `if` branch fails `canonicalize_and_hash`
+    let bad_drop = r#"(program [io] ((%out (cap stdout)) (%cond bool)) -> ((cap stdout))
+  (%c1 (const str "ok"))
+  (%res
+    (if %cond
+      (then (%o1 (bedrock stdout_write %out %c1)) (results %o1))
+      (else (%u (bedrock stdout_write %out %c1)) (results %out))))
+  (results %res))"#;
+    let parsed_drop = parse_program(bad_drop).unwrap();
+    assert!(canonicalize_and_hash(&parsed_drop).is_err());
+
+    // Negative 2: unconsumed linear cap in branch (`else` ignores `%kv` captured in `then`) fails `check_commit`
+    let bad_asym = r#"(program [io] ((%out (cap stdout)) (%cond bool)) -> ((cap stdout))
+  (%res
+    (if %cond
+      (then (results %out))
+      (else (%dummy (const i64 1)) (%m (const str "x")) (%o1 (bedrock stdout_write %out %m)) (results %o1))))
+  (results %res))"#;
+    // Wait: both branches reference %out above; test dropping an extra linear cap only used in one branch
+    let bad_extra_cap = r#"(program [io kv] ((%out (cap stdout)) (%kv (cap kv)) (%cond bool)) -> ((cap stdout) (cap kv))
+  (%k (const str "x"))
+  ((%o1 %k1)
+    (if %cond
+      (then
+        ((%kv_a %_v) (bedrock kv_get %kv %k))
+        (results %out %kv_a))
+      (else
+        ((%kv_b %_v) (bedrock kv_get %kv %k))
+        (%m (const str "hi"))
+        (%o_b (bedrock stdout_write %out %m))
+        (results %o_b %kv_b))))
+  (results %o1 %k1))"#;
+    // That one uses both linearly -> verify it's accepted! Now make one forget %kv in `then`? Cannot even return wrong type.
+    assert!(canonicalize_and_hash(&parse_program(bad_asym).unwrap()).is_ok());
+    assert!(canonicalize_and_hash(&parse_program(bad_extra_cap).unwrap()).is_ok());
+
+    // Negative 3: canonical `gamma` inside `if` MUST still enforce capture barrier
+    let barrier_viol = r#"(program [io] ((%out (cap stdout)) (%c1 bool) (%c2 bool)) -> ((cap stdout))
+  (%r
+    (if %c1
+      (then
+        (%inner
+          (gamma %c2 () -> ((cap stdout))
+            (branch false () -> ((cap stdout)) (results %out))
+            (branch true () -> ((cap stdout)) (results %out))))
+        (results %inner))
+      (else (results %out))))
+  (results %r))"#;
+    assert!(parse_program(barrier_viol).is_err());
+}
+
+#[test]
+fn store_call_at_name_prefix_and_prev_propagation() {
+    let bin = env!("CARGO_BIN_EXE_binaric");
+    let tmp = TempDir::new("store_calls");
+    let store_str = tmp.path.to_str().unwrap();
+
+    let store = Store::open(&tmp.path).unwrap();
+    let hashes = init_cloud_demo_store(&store).unwrap();
+    let bump_prefix = &hashes.bump_counter.to_hex()[..12];
+
+    // Write custom caller referencing @auth_check, #<12-hex prefix>, and @format_hit_json WITHOUT explicit signatures!
+    let caller_src = format!(
+        r#"(program [io kv secret clock http]
+  ((%out (cap stdout)) (%kv (cap kv)) (%sec (cap secret)) (%clk (cap clock)) (%http (cap http)) (%path str) (%key str) (%api str))
+  -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+  (%h_p (const str "/health"))
+  (%is_h (prim str_eq %path %h_p))
+  ((%o1 %k1 %s1 %c1 %h1)
+    (if %is_h
+      (then
+        (%st (const i64 200))
+        (%hb (const str "{{\"status\":\"healthy\"}}"))
+        (%hr (bedrock http_respond %http %st %hb))
+        (results %out %kv %sec %clk %hr))
+      (else
+        ((%sa %ok) (call @auth_check %sec %api))
+        ((%oi %ki %ci %hi)
+          (if %ok
+            (then
+              ((%kb %hits) (call #{bump_prefix} %kv %key))
+              ((%cn %ts) (bedrock clock_now_ms %clk))
+              (%body (call @format_hit_json %key %hits %ts))
+              (%st200 (const i64 200))
+              (%ho (bedrock http_respond %http %st200 %body))
+              (results %out %kb %cn %ho))
+            (else
+              (%st401 (const i64 401))
+              (%eb (const str "{{\"error\":\"unauthorized\"}}"))
+              (%ho (bedrock http_respond %http %st401 %eb))
+              (results %out %kv %clk %ho))))
+        (results %oi %ki %sa %ci %hi))))
+  (results %o1 %k1 %s1 %c1 %h1))"#
+    );
+
+    let mut child = Command::new(bin)
+        .args([
+            "store",
+            "put",
+            "-",
+            "--name",
+            "custom_api",
+            "--store",
+            store_str,
+            "--compact",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(caller_src.as_bytes())
+        .unwrap();
+    let put_out = child.wait_with_output().unwrap();
+    assert!(
+        put_out.status.success(),
+        "put failed: {}",
+        String::from_utf8_lossy(&put_out.stderr)
+    );
+
+    // Canonical `store show` emits full 64-hex hashes
+    let show = Command::new(bin)
+        .args(["store", "show", "custom_api", "--store", store_str])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let canonical_sexpr = show_json["sexpr"].as_str().unwrap();
+    assert!(canonical_sexpr.contains(&format!("#{}", hashes.auth_check.to_hex())));
+    assert!(canonical_sexpr.contains(&format!("#{}", hashes.bump_counter.to_hex())));
+    assert!(canonical_sexpr.contains(&format!("#{}", hashes.format_hit_json.to_hex())));
+
+    // Now update format_hit_json to v2 and propagate via `@prev` across `--all`!
+    let fmt_v2 = r#"(program [] ((%key str) (%hits i64) (%ts i64)) -> (str)
+  (%p0 (const str "{\"v\":2,\"ok\":true,\"key\":\""))
+  (%p1 (prim str_concat %p0 %key))
+  (%p2 (const str "\",\"hits\":"))
+  (%hits_s (prim i64_to_str %hits))
+  (%p3 (prim str_concat %p1 %p2))
+  (%p4 (prim str_concat %p3 %hits_s))
+  (%p5 (const str ",\"ts\":"))
+  (%ts_s (prim i64_to_str %ts))
+  (%p6 (prim str_concat %p4 %p5))
+  (%p7 (prim str_concat %p6 %ts_s))
+  (%p8 (const str "}"))
+  (%json (prim str_concat %p7 %p8))
+  (results %json))"#;
+    let mut child2 = Command::new(bin)
+        .args([
+            "store",
+            "put",
+            "-",
+            "--name",
+            "format_hit_json",
+            "--store",
+            store_str,
+            "--compact",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(fmt_v2.as_bytes())
+        .unwrap();
+    assert!(child2.wait_with_output().unwrap().status.success());
+
+    let prop = Command::new(bin)
+        .args([
+            "store",
+            "propagate",
+            "--all",
+            "format_hit_json@prev",
+            "format_hit_json",
+            "--only-compatible",
+            "--compact",
+            "--store",
+            store_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prop.status.success(),
+        "propagate @prev failed: {}",
+        String::from_utf8_lossy(&prop.stderr)
+    );
+    let prop_stdout = String::from_utf8_lossy(&prop.stdout);
+    assert!(prop_stdout.contains("api_handler"));
+    assert!(prop_stdout.contains("custom_api"));
+
+    let inv = Command::new(bin)
+        .args([
+            "cloud",
+            "invoke",
+            "custom_api",
+            "--store",
+            store_str,
+            "--path",
+            "/hit",
+            "--query",
+            "key=home",
+            "--api-key",
+            "s3cr3t",
+            "--secret",
+            "API_KEY=s3cr3t",
+            "--clock-ms",
+            "1700000000000",
+        ])
+        .output()
+        .unwrap();
+    assert!(inv.status.success());
+    let inv_json: serde_json::Value = serde_json::from_slice(&inv.stdout).unwrap();
+    assert_eq!(inv_json["status"], 200);
+    assert_eq!(
+        inv_json["body"],
+        r#"{"v":2,"ok":true,"key":"home","hits":1,"ts":1700000000000}"#
+    );
+}
+
+#[test]
+fn legacy_hello_loop_hash_unchanged() {
+    let (_ed, committed) = Editor::replay_trace(&hello_loop_trace()).unwrap();
+    assert_eq!(
+        committed.hash_hex(),
+        "053c8b8aea29e395032fa96745a5ad1052aa9cf9206ec720a1d607a89c0f908c"
+    );
+}

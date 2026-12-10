@@ -2,7 +2,9 @@ use crate::check::CheckError;
 use crate::hash::{canonicalize_and_hash, CommittedProgram, HashError};
 use crate::interp::{InterpError, SubgraphResolver};
 use crate::ir::{EffectMask, NodeKind, SubgraphHash};
-use crate::sexpr::{parse_program, print_program, ParseError};
+use crate::sexpr::{
+    parse_program, print_program, CallTargetResolver, ParseError, ResolvedCallTarget,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -193,6 +195,14 @@ impl Store {
 
     pub fn resolve_name(&self, name_or_hash: &str) -> Result<SubgraphHash, StoreError> {
         let manifest = self.load_manifest()?;
+        if let Some(base) = name_or_hash.strip_suffix("@prev") {
+            if let Some(hist) = manifest.history.get(base) {
+                if hist.len() >= 2 {
+                    return Ok(hist[hist.len() - 2]);
+                }
+            }
+            return Err(StoreError::NotFound(name_or_hash.to_string()));
+        }
         if let Some(&hash) = manifest.names.get(name_or_hash) {
             return Ok(hash);
         }
@@ -426,6 +436,24 @@ impl SubgraphResolver for Store {
     fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
         self.get(hash)
             .map_err(|e| InterpError::RuntimeError(e.to_string()))
+    }
+}
+
+impl CallTargetResolver for Store {
+    fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String> {
+        let hash = self.resolve_name(spec).map_err(|e| e.to_string())?;
+        let committed = self.get(hash).map_err(|e| e.to_string())?;
+        let body = committed
+            .program
+            .regions
+            .get(&committed.program.body)
+            .ok_or_else(|| format!("callee #{} missing root body", hash.to_hex()))?;
+        Ok(ResolvedCallTarget {
+            hash,
+            effects: committed.program.declared_effects,
+            arg_types: body.args.clone(),
+            result_types: body.results.clone(),
+        })
     }
 }
 

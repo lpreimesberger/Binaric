@@ -55,47 +55,47 @@ def run_cmd(
 # Concise, honest Binaric guides (specific to Cloud Lambda S-expr & Store CLI)
 # ==============================================================================
 
-GUIDE_LAMBDA_FEATURE = f"""# Binaric Cloud Lambda Reference
+GUIDE_LAMBDA_FEATURE = f"""# Binaric Cloud Lambda Reference (`v0.4`)
 
 Binary: `{BINARIC_BIN}`
 Commands (pass `--store .binaric`):
 - `store list --store .binaric --compact` — list named subgraphs (`name  hash_12  effects  deps`)
 - `store show <name> --store .binaric` — print JSON with `hash`, `effects`, `deps`, and canonical `sexpr`
-- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store S-expr from stdin `-` (updates `<name>` to new hash)
-- `store propagate (<caller>|--all) <old_hash> <new_hash> [--only-compatible] --store .binaric --compact` — rewrite `Call` refs when a callee hash changes (or embed new `#<hash>` directly when editing `api_handler`)
+- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store S-expr from stdin `-`
+- `store propagate (<caller>|--all) (<old_hash>|<name>@prev) <new_or_name> [--only-compatible] --store .binaric --compact` — rewrite `Call` refs without copying 64-hex hashes
 - `cloud audit <target> [--store .binaric] [--allow <effs>] [--deny <effs>]` — transitive CBOM audit & effect policy check
 - `cloud invoke <target> --store .binaric --path /hit --query key=home --api-key k1 --secret API_KEY=k1 --clock-ms 1700000000000`
 - `cloud serve <target> --store .binaric --host 127.0.0.1 --port 0 --max-requests 8 --secret API_KEY=k1 --clock-ms 1700000000000`
 
-S-Expr Rules:
-- Exact effects allowed: `[]` (pure), `io`, `kv`, `secret`, `clock`, `http` (e.g. `[io kv secret clock http]`).
-- Exact prims: `add`, `sub`, `mul`, `bitand`, `eq`, `lt`, `str_eq`, `str_concat`, `i64_to_str` (NO `or`/`and`/`not` prims — express boolean logic with nested `gamma` branches!).
+S-Expr Rules (`v0.4`):
+- Exact effects allowed: `[]` (pure), `io`, `kv`, `secret`, `clock`, `http`.
+- Exact prims: `add`, `sub`, `mul`, `bitand`, `eq`, `lt`, `str_eq`, `str_concat`, `i64_to_str`, `not`, `and`, `or`.
 - Exact bedrocks: `stdout_write`, `kv_get`, `kv_put`, `secret_get`, `clock_now_ms`, `http_respond`.
-- All linear `(cap ...)` values (`stdout`, `kv`, `secret`, `clock`, `http`) MUST be threaded in and returned exactly once across every `gamma` branch!
-- Note `gamma`: `(branch false ...)` MUST come BEFORE `(branch true ...)`.
+- Store calls omit full hash/signature when resolving against `.binaric`: `((%sec1 %ok) (call @auth_check %sec %provided))` or `(call #<12hex> %args...)`!
+- Auto-capturing conditional sugar: `(if %cond (then ... (results ...)) (else ... (results ...)))` automatically captures outer vars/caps (infers result types from `then`). Every branch must thread linear `(cap ...)` tokens cleanly once; flat bindings only (`(%x (prim ...))`).
 """
 
-GUIDE_LAMBDA_FLEET = f"""# Binaric Cloud Fleet & Store Propagation Reference
+GUIDE_LAMBDA_FLEET = f"""# Binaric Cloud Fleet & Store Propagation Reference (`v0.4`)
 
 Binary: `{BINARIC_BIN}`
 Commands (pass `--store .binaric`):
 - `store list --store .binaric --compact` — list all subgraphs, 12-char hashes, `[effects]`, and `deps=[...]`
 - `store show <name> --store .binaric` — inspect canonical S-expr, hash, and `deps`
-- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store updated callee S-expr from stdin `-` (returns hash)
-- `store propagate (<caller>|--all|--match <glob>) <old_hash> <new_hash> [--only-compatible] --store .binaric --compact`
-  - Rewrites `Call` edges cleanly across matching callers; `--only-compatible` upgrades compatible callers and skips `EffectViolation` ones without failing!
+- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store updated callee S-expr from stdin `-`
+- `store propagate (<caller>|--all|--match <glob>) (<old_hash>|<name>@prev) <new_or_name> [--only-compatible] --store .binaric --compact`
+  - Upgrades matching callers automatically (`<name>@prev` refers to the previous version before `store put`); `--only-compatible` skips `EffectViolation` callers safely!
 - `cloud audit <target> --store .binaric [--allow <effs>] [--deny <effs>]` — check transitive capabilities
 - `cloud invoke <target> --store .binaric --path /hit --query key=home --api-key k1 --secret API_KEY=k1 --clock-ms 1700000000000`
 
-Notes:
-- Keep callee signatures identical so `store propagate` succeeds without touching caller graphs!
-- `bump_counter` signature is `((%out (cap stdout)) (%kv (cap kv)) (%key str)) -> ((cap stdout) (cap kv) i64)`.
-  - `[kv]` version returns `%out` untouched (`public_01..06` have `[kv clock http]` and forbid `io`/`secret`).
-  - `[io kv]` version calls `(bedrock stdout_write %out %msg)` (`private_01..06` allow `io`).
-- No `or`/`and`/`not` primops exist — use `gamma` branches for dual-key checks!
+S-Expr & Signature Notes (`v0.4`):
+- Keep callee signatures identical so `store propagate` updates callers without editing any caller graph!
+- `bump_counter` signature: `((%out (cap stdout)) (%kv (cap kv)) (%key str)) -> ((cap stdout) (cap kv) i64)`.
+  - `[kv]` variant returns `%out` untouched (`public_01..06` have `[kv clock http]` and forbid `io`/`secret`).
+  - `[io kv]` variant calls `(bedrock stdout_write %out %msg)` (`private_01..06` allow `io`).
+- Use boolean prims **`not`**, **`and`**, **`or`** directly in `auth_check` (`(%ok (prim and %non_empty %any_match))`).
 """
 
-GUIDE_LAMBDA_GREENFIELD = f"""# Binaric Greenfield HTTP Lambda Reference
+GUIDE_LAMBDA_GREENFIELD = f"""# Binaric Greenfield HTTP Lambda Reference (`v0.4`)
 
 Binary: `{BINARIC_BIN}`
 Commands:
@@ -110,9 +110,8 @@ HTTP Arg Binding (`CloudRuntime`):
   - 1st `str`: request `path` (e.g. `"/health"` or `"/dispatch"`)
   - 2nd `str`: query parameter `key` (`?key=...`, defaults to `"default"`)
   - 3rd `str`: `X-Api-Key` header (or `""` if absent)
-- All capabilities (`stdout`, `kv`, `secret`, `clock`, `http`) are linear: pass through every `gamma` branch and return in `(results ...)`.
-- `gamma` always puts `(branch false ...)` FIRST and `(branch true ...)` SECOND; forwarded outer vars go in `((%g_var ty %outer) ...)`.
-- Exact prims: `add`, `sub`, `mul`, `bitand`, `eq`, `lt`, `str_eq`, `str_concat`, `i64_to_str` (NO `or`/`and`/`not` prims!).
+- Auto-capturing conditionals: `(if %cond (then ... (results ...)) (else ... (results ...)))` automatically captures outer vars & linear caps across arbitrary nesting and infers output types from `then` (no manual `gamma`/`cap_bind` boilerplate!). Both `then` and `else` must consume/return every linear `(cap ...)` identically; one flat op per binding (`(%v (prim ...))`).
+- Exact prims: `add`, `sub`, `mul`, `bitand`, `eq`, `lt`, `str_eq`, `str_concat`, `i64_to_str`, `not`, `and`, `or`.
 - Exact bedrocks: `(bedrock secret_get %sec %name)`, `(bedrock kv_get %kv %k)`, `(bedrock kv_put %kv %k %val)`, `(bedrock clock_now_ms %clk)`, `(bedrock stdout_write %out %msg)`, `(bedrock http_respond %http %status_i64 %body_str)`.
 """
 

@@ -126,6 +126,9 @@ pub enum PrimOp {
     StrEq,
     StrConcat,
     I64ToStr,
+    Not,
+    And,
+    Or,
 }
 
 impl PrimOp {
@@ -136,13 +139,17 @@ impl PrimOp {
             }
             PrimOp::StrEq | PrimOp::StrConcat => &[Type::Str, Type::Str],
             PrimOp::I64ToStr => &[Type::I64],
+            PrimOp::Not => &[Type::Bool],
+            PrimOp::And | PrimOp::Or => &[Type::Bool, Type::Bool],
         }
     }
 
     pub fn output_type(&self) -> Type {
         match self {
             PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd => Type::I64,
-            PrimOp::Eq | PrimOp::Lt | PrimOp::StrEq => Type::Bool,
+            PrimOp::Eq | PrimOp::Lt | PrimOp::StrEq | PrimOp::Not | PrimOp::And | PrimOp::Or => {
+                Type::Bool
+            }
             PrimOp::StrConcat | PrimOp::I64ToStr => Type::Str,
         }
     }

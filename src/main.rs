@@ -14,7 +14,9 @@ use binaric::interp::{
 };
 use binaric::ir::{DstPort, EffectMask, NodeId, RegionId, ResourceId, SrcPort, SubgraphHash, Type};
 use binaric::llvm::{compile_to_native, emit_llvm_module};
-use binaric::sexpr::{parse_program, print_program};
+use binaric::sexpr::{
+    parse_program, parse_program_with_resolver, print_program, CallTargetResolver,
+};
 use binaric::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,10 +40,14 @@ fn run_cli() -> Result<(), String> {
     match args.get(1).map(String::as_str) {
         Some("demo") => cmd_demo(),
         Some("check") => {
-            let path = args
-                .get(2)
-                .ok_or_else(|| "usage: binaric check <file.sexpr>".to_string())?;
-            cmd_check(path)
+            let (store_dir, rest) = split_optional_store(&args[2..])?;
+            let path = rest
+                .first()
+                .ok_or_else(|| "usage: binaric check <file.sexpr> [--store <dir>]".to_string())?;
+            if rest.len() > 1 {
+                return Err("usage: binaric check <file.sexpr> [--store <dir>]".to_string());
+            }
+            cmd_check(path, store_dir.as_deref())
         }
         Some("run") => {
             let path = args
@@ -83,7 +89,7 @@ fn usage() -> String {
     [
         "usage:",
         "  binaric demo",
-        "  binaric check <file.sexpr>",
+        "  binaric check <file.sexpr> [--store <dir>]",
         "  binaric run <file.sexpr> <n>",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
@@ -156,9 +162,22 @@ fn cmd_demo() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_check(path: &str) -> Result<(), String> {
+fn cmd_check(path: &str, store_dir: Option<&Path>) -> Result<(), String> {
     let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-    let prog = parse_program(&src).map_err(|e| e.to_string())?;
+    let effective_store = match store_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None if Path::new(".binaric").exists() => Some(PathBuf::from(".binaric")),
+        None => None,
+    };
+    let store_opt = match effective_store {
+        Some(dir) => Some(Store::open(&dir).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let prog = parse_program_with_resolver(
+        &src,
+        store_opt.as_ref().map(|s| s as &dyn CallTargetResolver),
+    )
+    .map_err(|e| e.to_string())?;
     let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
     println!("BLAKE3: {}", committed.hash_hex());
     println!("{}", print_program(&committed.program));
@@ -980,9 +999,9 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             } else {
                 fs::read_to_string(file).map_err(|e| format!("failed to read '{file}': {e}"))?
             };
-            let prog = parse_program(&src).map_err(|e| e.to_string())?;
-            let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let prog = parse_program_with_resolver(&src, Some(&store)).map_err(|e| e.to_string())?;
+            let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
             let hash = store.put(&committed).map_err(|e| e.to_string())?;
             if let Some(name_str) = name {
                 store.bind_name(name_str, hash).map_err(|e| e.to_string())?;
@@ -1496,7 +1515,11 @@ fn load_target_and_resolver(
 
     let src =
         fs::read_to_string(target).map_err(|e| format!("failed to read '{target}': {e}"))?;
-    let prog = parse_program(&src).map_err(|e| e.to_string())?;
+    let prog = parse_program_with_resolver(
+        &src,
+        store.as_ref().map(|s| s as &dyn CallTargetResolver),
+    )
+    .map_err(|e| e.to_string())?;
     let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
     Ok((committed, store))
 }

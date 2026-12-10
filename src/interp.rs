@@ -742,6 +742,40 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
             };
             Value::Str(a.to_string())
         }
+        PrimOp::Not => {
+            let a = match inputs[0] {
+                Value::Bool(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "PrimOp Not input expected Bool, got {other:?}"
+                    )));
+                }
+            };
+            Value::Bool(!a)
+        }
+        PrimOp::And | PrimOp::Or => {
+            let a = match inputs[0] {
+                Value::Bool(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "PrimOp {op:?} lhs expected Bool, got {other:?}"
+                    )));
+                }
+            };
+            let b = match inputs[1] {
+                Value::Bool(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "PrimOp {op:?} rhs expected Bool, got {other:?}"
+                    )));
+                }
+            };
+            match op {
+                PrimOp::And => Value::Bool(a && b),
+                PrimOp::Or => Value::Bool(a || b),
+                _ => unreachable!(),
+            }
+        }
     };
     Ok(vec![out])
 }

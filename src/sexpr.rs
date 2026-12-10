@@ -18,6 +18,18 @@ impl ParseError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCallTarget {
+    pub hash: SubgraphHash,
+    pub effects: EffectMask,
+    pub arg_types: Vec<Type>,
+    pub result_types: Vec<Type>,
+}
+
+pub trait CallTargetResolver {
+    fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String>;
+}
+
 // ============================================================================
 // Pretty-Printer
 // ============================================================================
@@ -249,6 +261,9 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 PrimOp::StrEq => "str_eq",
                 PrimOp::StrConcat => "str_concat",
                 PrimOp::I64ToStr => "i64_to_str",
+                PrimOp::Not => "not",
+                PrimOp::And => "and",
+                PrimOp::Or => "or",
             };
             let args: Vec<String> = node
                 .inputs
@@ -600,18 +615,28 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
 
 type Scope = HashMap<String, (SrcPort, Type)>;
 type CapBind = (String, Type, SrcPort, usize, usize);
+type ParsedRegion = (Vec<NodeId>, Vec<SrcPort>, Vec<Type>);
 
-struct Parser {
+struct IfCaptureFrame {
+    outer_scope: Scope,
+    captured: Vec<(String, SrcPort, Type)>,
+    captured_idx: HashMap<String, usize>,
+    active_branch: RegionId,
+}
+
+struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     regions: BTreeMap<RegionId, Region>,
     nodes: BTreeMap<NodeId, Node>,
     next_region_id: u32,
     next_node_id: u32,
+    call_resolver: Option<&'a dyn CallTargetResolver>,
+    if_captures: Vec<Option<IfCaptureFrame>>,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
+impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token>, call_resolver: Option<&'a dyn CallTargetResolver>) -> Self {
         Self {
             tokens,
             pos: 0,
@@ -619,7 +644,58 @@ impl Parser {
             nodes: BTreeMap::new(),
             next_region_id: 0,
             next_node_id: 0,
+            call_resolver,
+            if_captures: Vec::new(),
         }
+    }
+
+    fn resolve_in_capture_stack(
+        &mut self,
+        depth: usize,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Result<(SrcPort, Type), ParseError> {
+        let Some(frame_ref) = self.if_captures[depth].as_ref() else {
+            return Err(ParseError::at(line, col, format!("unbound value '{name}'")));
+        };
+        if let Some(&idx) = frame_ref.captured_idx.get(name) {
+            let ty = frame_ref.captured[idx].2;
+            return Ok((SrcPort::RegionArg(frame_ref.active_branch, idx as u16), ty));
+        }
+
+        let (outer_src, ty) = match frame_ref.outer_scope.get(name).copied() {
+            Some(hit) => hit,
+            None => {
+                if depth == 0 {
+                    return Err(ParseError::at(line, col, format!("unbound value '{name}'")));
+                }
+                self.resolve_in_capture_stack(depth - 1, name, line, col)?
+            }
+        };
+
+        let frame = self.if_captures[depth].as_mut().unwrap();
+        let idx = frame.captured.len();
+        frame.captured.push((name.to_string(), outer_src, ty));
+        frame.captured_idx.insert(name.to_string(), idx);
+        Ok((SrcPort::RegionArg(frame.active_branch, idx as u16), ty))
+    }
+
+    fn resolve_val(
+        &mut self,
+        scope: &Scope,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Result<(SrcPort, Type), ParseError> {
+        if let Some(&hit) = scope.get(name) {
+            return Ok(hit);
+        }
+        if !self.if_captures.is_empty() {
+            let top = self.if_captures.len() - 1;
+            return self.resolve_in_capture_stack(top, name, line, col);
+        }
+        Err(ParseError::at(line, col, format!("unbound value '{name}'")))
     }
 
     fn alloc_region_id(&mut self) -> RegionId {
@@ -896,7 +972,7 @@ impl Parser {
             let (var, line, col) = self.expect_var()?;
             let ty = self.parse_type()?;
             let (val_name, vline, vcol) = self.expect_val()?;
-            let (src, actual_ty) = resolve_val(outer_scope, &val_name, vline, vcol)?;
+            let (src, actual_ty) = self.resolve_val(outer_scope, &val_name, vline, vcol)?;
             if actual_ty != ty {
                 return Err(ParseError::at(
                     vline,
@@ -921,8 +997,8 @@ impl Parser {
         let result_types = self.parse_type_list()?;
 
         let body_id = self.alloc_region_id();
-        let (region_nodes, result_srcs) =
-            self.parse_region_contents(body_id, &bindings, &result_types)?;
+        let (region_nodes, result_srcs, _) =
+            self.parse_region_contents(body_id, &bindings, Some(&result_types))?;
         self.expect_rparen()?;
 
         if let Some(extra) = self.peek() {
@@ -960,8 +1036,8 @@ impl Parser {
         &mut self,
         region_id: RegionId,
         bindings: &[(String, Type, usize, usize)],
-        expected_results: &[Type],
-    ) -> Result<(Vec<NodeId>, Vec<SrcPort>), ParseError> {
+        expected_results: Option<&[Type]>,
+    ) -> Result<ParsedRegion, ParseError> {
         let mut scope: Scope = HashMap::new();
         for (i, (var, ty, line, col)) in bindings.iter().enumerate() {
             if scope
@@ -978,6 +1054,7 @@ impl Parser {
 
         let mut region_nodes = Vec::new();
         let result_srcs;
+        let mut inferred_types = Vec::new();
 
         loop {
             let open = self.expect_lparen()?;
@@ -993,40 +1070,47 @@ impl Parser {
                             break;
                         }
                         let (val_name, vline, vcol) = self.expect_val()?;
-                        let (src, actual_ty) = resolve_val(&scope, &val_name, vline, vcol)?;
+                        let (src, actual_ty) = self.resolve_val(&scope, &val_name, vline, vcol)?;
                         let idx = srcs.len();
-                        let expected_ty = expected_results.get(idx).ok_or_else(|| {
-                            ParseError::at(
-                                vline,
-                                vcol,
-                                format!(
-                                    "too many results: expected {}, got at least {}",
-                                    expected_results.len(),
-                                    idx + 1
-                                ),
-                            )
-                        })?;
-                        if actual_ty != *expected_ty {
-                            return Err(ParseError::at(
-                                vline,
-                                vcol,
-                                format!(
-                                    "result {idx} type mismatch: expected {expected_ty:?}, got {actual_ty:?}"
-                                ),
-                            ));
+                        if let Some(exp) = expected_results {
+                            let expected_ty = exp.get(idx).ok_or_else(|| {
+                                ParseError::at(
+                                    vline,
+                                    vcol,
+                                    format!(
+                                        "too many results: expected {}, got at least {}",
+                                        exp.len(),
+                                        idx + 1
+                                    ),
+                                )
+                            })?;
+                            if actual_ty != *expected_ty {
+                                return Err(ParseError::at(
+                                    vline,
+                                    vcol,
+                                    format!(
+                                        "result {idx} type mismatch: expected {expected_ty:?}, got {actual_ty:?}"
+                                    ),
+                                ));
+                            }
+                        } else {
+                            inferred_types.push(actual_ty);
                         }
                         srcs.push(src);
                     }
-                    if srcs.len() != expected_results.len() {
-                        return Err(ParseError::at(
-                            open.line,
-                            open.col,
-                            format!(
-                                "results arity mismatch: expected {}, got {}",
-                                expected_results.len(),
-                                srcs.len()
-                            ),
-                        ));
+                    if let Some(exp) = expected_results {
+                        if srcs.len() != exp.len() {
+                            return Err(ParseError::at(
+                                open.line,
+                                open.col,
+                                format!(
+                                    "results arity mismatch: expected {}, got {}",
+                                    exp.len(),
+                                    srcs.len()
+                                ),
+                            ));
+                        }
+                        inferred_types = exp.to_vec();
                     }
                     result_srcs = srcs;
                     break;
@@ -1108,7 +1192,7 @@ impl Parser {
             }
         }
 
-        Ok((region_nodes, result_srcs))
+        Ok((region_nodes, result_srcs, inferred_types))
     }
 
     fn bind_node_outputs(
@@ -1222,6 +1306,9 @@ impl Parser {
                     "str_eq" => PrimOp::StrEq,
                     "str_concat" => PrimOp::StrConcat,
                     "i64_to_str" => PrimOp::I64ToStr,
+                    "not" => PrimOp::Not,
+                    "and" => PrimOp::And,
+                    "or" => PrimOp::Or,
                     other => {
                         return Err(ParseError::at(
                             oline,
@@ -1234,7 +1321,7 @@ impl Parser {
                 let mut inputs = Vec::with_capacity(expected_tys.len());
                 for (idx, &expected_ty) in expected_tys.iter().enumerate() {
                     let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = resolve_val(scope, &v, l, c)?;
+                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
                     if actual_ty != expected_ty {
                         return Err(ParseError::at(
                             l,
@@ -1268,7 +1355,7 @@ impl Parser {
                 let mut inputs = Vec::with_capacity(expected_tys.len());
                 for (idx, expected_ty) in expected_tys.into_iter().enumerate() {
                     let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = resolve_val(scope, &v, l, c)?;
+                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
                     if actual_ty != expected_ty {
                         return Err(ParseError::at(
                             l,
@@ -1282,21 +1369,66 @@ impl Parser {
                 (NodeKind::BedrockCall(id), inputs)
             }
             "call" => {
-                let (target_atom, tline, tcol) = self.expect_atom("subgraph hash (#<64-hex>)")?;
-                let hex_str = target_atom.strip_prefix('#').ok_or_else(|| {
-                    ParseError::at(
+                let (target_atom, tline, tcol) =
+                    self.expect_atom("subgraph ref (#<hash_or_prefix> or @name)")?;
+                let (prefix_ch, spec) = if let Some(rest) = target_atom.strip_prefix('#') {
+                    ('#', rest)
+                } else if let Some(rest) = target_atom.strip_prefix('@') {
+                    ('@', rest)
+                } else {
+                    return Err(ParseError::at(
                         tline,
                         tcol,
-                        format!("call target must start with '#', found '{target_atom}'"),
-                    )
-                })?;
-                let target = SubgraphHash::from_hex(hex_str).map_err(|e| {
-                    ParseError::at(tline, tcol, format!("invalid call target '#{hex_str}': {e}"))
-                })?;
-                let effects = self.parse_effects()?;
-                let arg_types = self.parse_type_list()?;
-                self.expect_arrow()?;
-                let result_types = self.parse_type_list()?;
+                        format!("call target must start with '#' or '@', found '{target_atom}'"),
+                    ));
+                };
+
+                let is_canonical = prefix_ch == '#'
+                    && spec.len() == 64
+                    && spec.chars().all(|c| c.is_ascii_hexdigit())
+                    && matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket));
+
+                let (target, effects, arg_types, result_types) = if is_canonical {
+                    let target = SubgraphHash::from_hex(spec).map_err(|e| {
+                        ParseError::at(tline, tcol, format!("invalid call target '{target_atom}': {e}"))
+                    })?;
+                    let effects = self.parse_effects()?;
+                    let arg_types = self.parse_type_list()?;
+                    self.expect_arrow()?;
+                    let result_types = self.parse_type_list()?;
+                    (target, effects, arg_types, result_types)
+                } else {
+                    let resolver = self.call_resolver.ok_or_else(|| {
+                        ParseError::at(
+                            tline,
+                            tcol,
+                            format!(
+                                "call target '{target_atom}' requires a store resolver (--store <dir>)"
+                            ),
+                        )
+                    })?;
+                    let resolved = resolver.resolve_call_target(spec).map_err(|e| {
+                        ParseError::at(
+                            tline,
+                            tcol,
+                            format!("failed to resolve call target '{target_atom}': {e}"),
+                        )
+                    })?;
+                    if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+                        let effects = self.parse_effects()?;
+                        let arg_types = self.parse_type_list()?;
+                        self.expect_arrow()?;
+                        let result_types = self.parse_type_list()?;
+                        (resolved.hash, effects, arg_types, result_types)
+                    } else {
+                        (
+                            resolved.hash,
+                            resolved.effects,
+                            resolved.arg_types,
+                            resolved.result_types,
+                        )
+                    }
+                };
 
                 let mut inputs = Vec::with_capacity(arg_types.len());
                 while let Some(tok) = self.peek() {
@@ -1304,7 +1436,7 @@ impl Parser {
                         break;
                     }
                     let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = resolve_val(scope, &v, l, c)?;
+                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
                     let idx = inputs.len();
                     let expected_ty = arg_types.get(idx).ok_or_else(|| {
                         ParseError::at(
@@ -1350,7 +1482,7 @@ impl Parser {
             }
             "gamma" => {
                 let (pred_name, pline, pcol) = self.expect_val()?;
-                let (pred_src, pred_ty) = resolve_val(scope, &pred_name, pline, pcol)?;
+                let (pred_src, pred_ty) = self.resolve_val(scope, &pred_name, pline, pcol)?;
                 if pred_ty != Type::Bool {
                     return Err(ParseError::at(
                         pline,
@@ -1412,6 +1544,103 @@ impl Parser {
                     inputs,
                 )
             }
+            "if" => {
+                let (pred_name, pline, pcol) = self.expect_val()?;
+                let (pred_src, pred_ty) = self.resolve_val(scope, &pred_name, pline, pcol)?;
+                if pred_ty != Type::Bool {
+                    return Err(ParseError::at(
+                        pline,
+                        pcol,
+                        format!("if condition expects Bool, got {pred_ty:?}"),
+                    ));
+                }
+
+                let then_reg_id = self.alloc_region_id();
+                let else_reg_id = self.alloc_region_id();
+                self.if_captures.push(Some(IfCaptureFrame {
+                    outer_scope: scope.clone(),
+                    captured: Vec::new(),
+                    captured_idx: HashMap::new(),
+                    active_branch: then_reg_id,
+                }));
+
+                self.expect_lparen()?;
+                self.expect_keyword("then")?;
+                let then_res = self.parse_region_contents(then_reg_id, &[], None);
+                if let Err(err) = then_res {
+                    self.if_captures.pop();
+                    return Err(err);
+                }
+                let (then_nodes, then_result_srcs, output_types) = then_res?;
+                if let Err(err) = self.expect_rparen() {
+                    self.if_captures.pop();
+                    return Err(err);
+                }
+
+                if let Some(Some(frame)) = self.if_captures.last_mut() {
+                    frame.active_branch = else_reg_id;
+                }
+
+                if let Err(err) = self.expect_lparen().and_then(|_| self.expect_keyword("else")) {
+                    self.if_captures.pop();
+                    return Err(err);
+                }
+                let else_res = self.parse_region_contents(else_reg_id, &[], Some(&output_types));
+                if let Err(err) = else_res {
+                    self.if_captures.pop();
+                    return Err(err);
+                }
+                let (else_nodes, else_result_srcs, _) = else_res?;
+                if let Err(err) = self.expect_rparen().and_then(|_| self.expect_rparen()) {
+                    self.if_captures.pop();
+                    return Err(err);
+                }
+
+                let frame = self
+                    .if_captures
+                    .pop()
+                    .flatten()
+                    .expect("if capture frame must exist");
+                let mut forwarded_types = Vec::with_capacity(frame.captured.len());
+                let mut inputs = Vec::with_capacity(1 + frame.captured.len());
+                inputs.push(pred_src);
+                for (_, src, ty) in frame.captured {
+                    forwarded_types.push(ty);
+                    inputs.push(src);
+                }
+
+                self.regions.insert(
+                    else_reg_id,
+                    Region {
+                        id: else_reg_id,
+                        parent: Some(nid),
+                        args: forwarded_types.clone(),
+                        results: output_types.clone(),
+                        nodes: else_nodes,
+                        result_srcs: else_result_srcs,
+                    },
+                );
+                self.regions.insert(
+                    then_reg_id,
+                    Region {
+                        id: then_reg_id,
+                        parent: Some(nid),
+                        args: forwarded_types.clone(),
+                        results: output_types.clone(),
+                        nodes: then_nodes,
+                        result_srcs: then_result_srcs,
+                    },
+                );
+
+                (
+                    NodeKind::Gamma {
+                        branches: [else_reg_id, then_reg_id],
+                        forwarded_types,
+                        output_types,
+                    },
+                    inputs,
+                )
+            }
             "theta" => {
                 let cap_binds = self.parse_cap_binds(scope)?;
                 let body_id = self.alloc_region_id();
@@ -1429,8 +1658,14 @@ impl Parser {
                 body_expected_results.push(Type::Bool);
                 body_expected_results.extend_from_slice(&loop_types);
 
-                let (body_nodes, body_result_srcs) =
-                    self.parse_region_contents(body_id, &body_bindings, &body_expected_results)?;
+                self.if_captures.push(None);
+                let body_res = self.parse_region_contents(
+                    body_id,
+                    &body_bindings,
+                    Some(&body_expected_results),
+                );
+                self.if_captures.pop();
+                let (body_nodes, body_result_srcs, _) = body_res?;
                 self.expect_rparen()?;
 
                 self.regions.insert(
@@ -1520,8 +1755,10 @@ impl Parser {
         }
 
         let reg_id = self.alloc_region_id();
-        let (nodes, result_srcs) =
-            self.parse_region_contents(reg_id, &bindings, expected_results)?;
+        self.if_captures.push(None);
+        let reg_res = self.parse_region_contents(reg_id, &bindings, Some(expected_results));
+        self.if_captures.pop();
+        let (nodes, result_srcs, _) = reg_res?;
         self.expect_rparen()?;
 
         self.regions.insert(
@@ -1548,23 +1785,18 @@ fn is_valid_hole_id(s: &str) -> bool {
     s.starts_with('?') && s.len() > 1
 }
 
-fn resolve_val(
-    scope: &Scope,
-    name: &str,
-    line: usize,
-    col: usize,
-) -> Result<(SrcPort, Type), ParseError> {
-    scope
-        .get(name)
-        .copied()
-        .ok_or_else(|| ParseError::at(line, col, format!("unbound value '{name}'")))
+pub fn parse_program_with_resolver(
+    input: &str,
+    resolver: Option<&dyn CallTargetResolver>,
+) -> Result<Program, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(tokens, resolver);
+    parser.parse_program()
 }
 
 /// Parses an S-expression string into a `Program` per SPEC §8 EBNF.
 pub fn parse_program(input: &str) -> Result<Program, ParseError> {
-    let tokens = tokenize(input)?;
-    let mut parser = Parser::new(tokens);
-    parser.parse_program()
+    parse_program_with_resolver(input, None)
 }
 
 #[cfg(test)]

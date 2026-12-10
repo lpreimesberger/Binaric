@@ -294,6 +294,15 @@ fn lower_region(
                             inputs[0]
                         );
                     }
+                    PrimOp::Not => {
+                        let _ = writeln!(out, "  {reg} = xor i1 {}, true", inputs[0]);
+                    }
+                    PrimOp::And => {
+                        let _ = writeln!(out, "  {reg} = and i1 {}, {}", inputs[0], inputs[1]);
+                    }
+                    PrimOp::Or => {
+                        let _ = writeln!(out, "  {reg} = or i1 {}, {}", inputs[0], inputs[1]);
+                    }
                 }
                 vec![reg]
             }

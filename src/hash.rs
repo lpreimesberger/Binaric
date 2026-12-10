@@ -1,7 +1,7 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
     BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
-    SrcPort, Type,
+    SrcPort, SubgraphHash, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -82,7 +82,7 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
     for &nid in &reg.nodes {
         let node = &work.nodes[&nid];
         let intrinsically_live = match &node.kind {
-            NodeKind::BedrockCall(_) | NodeKind::Theta { .. } => true,
+            NodeKind::BedrockCall(_) | NodeKind::Theta { .. } | NodeKind::Call { .. } => true,
             NodeKind::Gamma { .. } => !work.direct_node_effect(nid).is_pure(),
             NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => false,
         };
@@ -142,6 +142,12 @@ fn delete_region_recursive(work: &mut Program, region_id: RegionId) {
 enum CseKey {
     Const(Lit),
     PrimOp(PrimOp, Vec<SrcPort>),
+    PureCall {
+        target: SubgraphHash,
+        arg_types: Vec<Type>,
+        result_types: Vec<Type>,
+        inputs: Vec<SrcPort>,
+    },
 }
 
 fn cse_region(work: &mut Program, region_id: RegionId) {
@@ -155,6 +161,19 @@ fn cse_region(work: &mut Program, region_id: RegionId) {
             let key = match &node.kind {
                 NodeKind::Const(lit) => CseKey::Const(lit.clone()),
                 NodeKind::PrimOp(op) => CseKey::PrimOp(*op, node.inputs.clone()),
+                NodeKind::Call {
+                    target,
+                    arg_types,
+                    result_types,
+                    effects,
+                } if effects.is_pure() && !arg_types.iter().any(Type::is_linear) => {
+                    CseKey::PureCall {
+                        target: *target,
+                        arg_types: arg_types.clone(),
+                        result_types: result_types.clone(),
+                        inputs: node.inputs.clone(),
+                    }
+                }
                 _ => continue,
             };
             if let Some(&winner) = seen.get(&key) {
@@ -348,6 +367,8 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
         NodeKind::BedrockCall(id) => {
             payload.push(match id {
                 BedrockId::StdoutWrite => 0u8,
+                BedrockId::KvGet => 1u8,
+                BedrockId::KvPut => 2u8,
             });
             (2u8, payload)
         }
@@ -367,6 +388,18 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
         NodeKind::Hole(ty) => {
             encode_type(&mut payload, *ty);
             (5u8, payload)
+        }
+        NodeKind::Call {
+            target,
+            arg_types,
+            result_types,
+            effects,
+        } => {
+            payload.extend_from_slice(&target.0);
+            encode_type_slice(&mut payload, arg_types);
+            encode_type_slice(&mut payload, result_types);
+            payload.extend_from_slice(&effects.bits().to_le_bytes());
+            (6u8, payload)
         }
     }
 }
@@ -431,6 +464,10 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
         Type::Cap(ResourceId::Stdout) => {
             out.push(3u8);
             out.push(0u8);
+        }
+        Type::Cap(ResourceId::Kv) => {
+            out.push(3u8);
+            out.push(1u8);
         }
     }
 }
@@ -907,5 +944,233 @@ mod tests {
         assert_eq!(committed.derived_effects, EffectMask::IO);
         assert_eq!(committed.program.regions[&body].nodes, vec![s, w]);
         assert_eq!(committed.hash_hex().len(), 64);
+    }
+
+    #[test]
+    fn pure_call_cse_merges_duplicate_calls_with_identical_args() {
+        let target = SubgraphHash([0xAB; 32]);
+        let mut prog =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let body = prog.body;
+        prog.nodes.clear();
+
+        let k1 = NodeId(10);
+        let k2 = NodeId(11);
+        let c1 = NodeId(12);
+        let c2 = NodeId(13);
+        let add = NodeId(14);
+
+        prog.nodes.insert(
+            k1,
+            Node {
+                id: k1,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(2)),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            k2,
+            Node {
+                id: k2,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(2)),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            c1,
+            Node {
+                id: c1,
+                region: body,
+                kind: NodeKind::Call {
+                    target,
+                    arg_types: vec![Type::I64, Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(k1, 0)],
+            },
+        );
+        prog.nodes.insert(
+            c2,
+            Node {
+                id: c2,
+                region: body,
+                kind: NodeKind::Call {
+                    target,
+                    arg_types: vec![Type::I64, Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(k2, 0)],
+            },
+        );
+        prog.nodes.insert(
+            add,
+            Node {
+                id: add,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::NodeOut(c1, 0), SrcPort::NodeOut(c2, 0)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![add, c2, k2, c1, k1];
+        reg.result_srcs = vec![SrcPort::NodeOut(add, 0)];
+
+        let committed_dup = canonicalize_and_hash(&prog).unwrap();
+        assert_eq!(committed_dup.program.nodes.len(), 3); // k1, c1, add
+
+        // Build minimal single-call version and compare hashes.
+        let mut min_prog =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let mbody = min_prog.body;
+        min_prog.nodes.clear();
+        let mk = NodeId(0);
+        let mc = NodeId(1);
+        let madd = NodeId(2);
+        min_prog.nodes.insert(
+            mk,
+            Node {
+                id: mk,
+                region: mbody,
+                kind: NodeKind::Const(Lit::I64(2)),
+                inputs: vec![],
+            },
+        );
+        min_prog.nodes.insert(
+            mc,
+            Node {
+                id: mc,
+                region: mbody,
+                kind: NodeKind::Call {
+                    target,
+                    arg_types: vec![Type::I64, Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(mbody, 0), SrcPort::NodeOut(mk, 0)],
+            },
+        );
+        min_prog.nodes.insert(
+            madd,
+            Node {
+                id: madd,
+                region: mbody,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::NodeOut(mc, 0), SrcPort::NodeOut(mc, 0)],
+            },
+        );
+        let mreg = min_prog.regions.get_mut(&mbody).unwrap();
+        mreg.nodes = vec![mk, mc, madd];
+        mreg.result_srcs = vec![SrcPort::NodeOut(madd, 0)];
+
+        let committed_min = canonicalize_and_hash(&min_prog).unwrap();
+        assert_eq!(committed_dup.hash, committed_min.hash);
+        assert_eq!(committed_dup.canonical_bytes, committed_min.canonical_bytes);
+    }
+
+    #[test]
+    fn call_canonical_hashing_and_kv_bedrock() {
+        let make_call = |target: SubgraphHash, effects: EffectMask| -> Program {
+            let mut prog = Program::new_with_holes(
+                effects,
+                vec![Type::Cap(ResourceId::Kv), Type::I64],
+                vec![Type::Cap(ResourceId::Kv), Type::I64],
+            );
+            let body = prog.body;
+            prog.nodes.clear();
+            let cid = NodeId(0);
+            prog.nodes.insert(
+                cid,
+                Node {
+                    id: cid,
+                    region: body,
+                    kind: NodeKind::Call {
+                        target,
+                        arg_types: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                        result_types: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                        effects,
+                    },
+                    inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)],
+                },
+            );
+            let reg = prog.regions.get_mut(&body).unwrap();
+            reg.nodes = vec![cid];
+            reg.result_srcs = vec![SrcPort::NodeOut(cid, 0), SrcPort::NodeOut(cid, 1)];
+            prog
+        };
+
+        let c_a_kv = canonicalize_and_hash(&make_call(SubgraphHash([1u8; 32]), EffectMask::KV)).unwrap();
+        let c_b_kv = canonicalize_and_hash(&make_call(SubgraphHash([2u8; 32]), EffectMask::KV)).unwrap();
+        let c_a_io_kv = canonicalize_and_hash(&make_call(
+            SubgraphHash([1u8; 32]),
+            EffectMask::IO.union(EffectMask::KV),
+        ))
+        .unwrap();
+
+        assert_ne!(c_a_kv.hash, c_b_kv.hash);
+        assert_ne!(c_a_kv.hash, c_a_io_kv.hash);
+
+        // Also test KvPut + KvGet canonicalization
+        let mut kv_prog = Program::new_with_holes(
+            EffectMask::KV,
+            vec![Type::Cap(ResourceId::Kv)],
+            vec![Type::Cap(ResourceId::Kv), Type::I64],
+        );
+        let body = kv_prog.body;
+        kv_prog.nodes.clear();
+        let k_str = NodeId(5);
+        let k_val = NodeId(6);
+        let put = NodeId(7);
+        let get = NodeId(8);
+        kv_prog.nodes.insert(
+            k_str,
+            Node {
+                id: k_str,
+                region: body,
+                kind: NodeKind::Const(Lit::Str("x".into())),
+                inputs: vec![],
+            },
+        );
+        kv_prog.nodes.insert(
+            k_val,
+            Node {
+                id: k_val,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(9)),
+                inputs: vec![],
+            },
+        );
+        kv_prog.nodes.insert(
+            put,
+            Node {
+                id: put,
+                region: body,
+                kind: NodeKind::BedrockCall(BedrockId::KvPut),
+                inputs: vec![
+                    SrcPort::RegionArg(body, 0),
+                    SrcPort::NodeOut(k_str, 0),
+                    SrcPort::NodeOut(k_val, 0),
+                ],
+            },
+        );
+        kv_prog.nodes.insert(
+            get,
+            Node {
+                id: get,
+                region: body,
+                kind: NodeKind::BedrockCall(BedrockId::KvGet),
+                inputs: vec![SrcPort::NodeOut(put, 0), SrcPort::NodeOut(k_str, 0)],
+            },
+        );
+        let reg = kv_prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![get, put, k_val, k_str];
+        reg.result_srcs = vec![SrcPort::NodeOut(get, 0), SrcPort::NodeOut(get, 1)];
+
+        let c_kv = canonicalize_and_hash(&kv_prog).unwrap();
+        assert_eq!(c_kv.derived_effects, EffectMask::KV);
+        assert_eq!(c_kv.program.regions[&body].nodes, vec![k_val, k_str, put, get]);
     }
 }

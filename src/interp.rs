@@ -1,5 +1,7 @@
 use crate::hash::CommittedProgram;
-use crate::ir::{BedrockId, Lit, NodeId, NodeKind, PrimOp, RegionId, ResourceId, SrcPort, Type};
+use crate::ir::{
+    BedrockId, Lit, NodeId, NodeKind, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash, Type,
+};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,18 +62,49 @@ pub enum InterpError {
     RuntimeError(String),
 }
 
+pub trait SubgraphResolver {
+    fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError>;
+}
+
+pub struct EmptyResolver;
+
+impl SubgraphResolver for EmptyResolver {
+    fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
+        Err(InterpError::RuntimeError(format!(
+            "unresolved subgraph call #{}",
+            hash.to_hex()
+        )))
+    }
+}
+
 pub trait HostEnv {
     fn stdout_write(&mut self, msg: &str);
+    fn kv_get(&mut self, key: &str) -> i64 {
+        let _ = key;
+        0
+    }
+    fn kv_put(&mut self, key: &str, val: i64) {
+        let _ = (key, val);
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecordingHost {
     pub lines: Vec<String>,
+    pub kv: BTreeMap<String, i64>,
 }
 
 impl HostEnv for RecordingHost {
     fn stdout_write(&mut self, msg: &str) {
         self.lines.push(msg.to_string());
+    }
+
+    fn kv_get(&mut self, key: &str) -> i64 {
+        self.kv.get(key).copied().unwrap_or(0)
+    }
+
+    fn kv_put(&mut self, key: &str, val: i64) {
+        self.kv.insert(key.to_string(), val);
     }
 }
 
@@ -80,6 +113,17 @@ pub fn exec(
     prog: &CommittedProgram,
     args: Vec<HostArg>,
     host: &mut dyn HostEnv,
+    fuel: u64,
+) -> Result<Vec<HostResult>, InterpError> {
+    exec_with_resolver(prog, args, host, &EmptyResolver, fuel)
+}
+
+/// Executes a committed RVSDG program with an external subgraph resolver for `NodeKind::Call`.
+pub fn exec_with_resolver(
+    prog: &CommittedProgram,
+    args: Vec<HostArg>,
+    host: &mut dyn HostEnv,
+    resolver: &dyn SubgraphResolver,
     mut fuel: u64,
 ) -> Result<Vec<HostResult>, InterpError> {
     let ir = &prog.program;
@@ -121,7 +165,7 @@ pub fn exec(
         init_values.push(val);
     }
 
-    let results = eval_region(ir, ir.body, &init_values, host, &mut fuel)?;
+    let results = eval_region(ir, ir.body, &init_values, host, resolver, &mut fuel)?;
 
     if results.len() != body.results.len() {
         return Err(InterpError::RuntimeError(format!(
@@ -262,6 +306,7 @@ fn eval_region(
     region_id: RegionId,
     args: &[Value],
     host: &mut dyn HostEnv,
+    resolver: &dyn SubgraphResolver,
     fuel: &mut u64,
 ) -> Result<Vec<Value>, InterpError> {
     let region = prog
@@ -297,37 +342,87 @@ fn eval_region(
                 Lit::Str(s) => Value::Str(s.clone()),
             }],
             NodeKind::PrimOp(op) => eval_prim_op(*op, &inputs)?,
-            NodeKind::BedrockCall(BedrockId::StdoutWrite) => {
-                if inputs.len() != 2 {
+            NodeKind::BedrockCall(id) => eval_bedrock_call(*id, &inputs, host)?,
+            NodeKind::Call {
+                target,
+                arg_types,
+                result_types,
+                effects,
+            } => {
+                if *fuel == 0 {
+                    return Err(InterpError::OutOfFuel);
+                }
+                *fuel -= 1;
+
+                if inputs.len() != arg_types.len() {
                     return Err(InterpError::RuntimeError(format!(
-                        "StdoutWrite expected 2 inputs, got {}",
+                        "Call {nid:?} expected {} inputs, got {}",
+                        arg_types.len(),
                         inputs.len()
                     )));
                 }
-                let token_id = match &inputs[0] {
-                    Value::Cap {
-                        resource: ResourceId::Stdout,
-                        token_id,
-                    } => *token_id,
-                    other => {
+                for (idx, (val, &expected_ty)) in inputs.iter().zip(arg_types.iter()).enumerate() {
+                    if val.ty() != expected_ty {
                         return Err(InterpError::RuntimeError(format!(
-                            "StdoutWrite expected Cap<Stdout>, got {other:?}"
+                            "Call {nid:?} arg {idx}: expected {expected_ty:?}, got {:?}",
+                            val.ty()
                         )));
                     }
-                };
-                let s = match &inputs[1] {
-                    Value::Str(s) => s,
-                    other => {
-                        return Err(InterpError::RuntimeError(format!(
-                            "StdoutWrite expected Str, got {other:?}"
-                        )));
-                    }
-                };
-                host.stdout_write(s);
-                vec![Value::Cap {
-                    resource: ResourceId::Stdout,
-                    token_id,
-                }]
+                }
+
+                let callee = resolver.resolve(*target)?;
+                if callee.hash != target.0 {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Call {nid:?} hash mismatch: expected #{}, got #{}",
+                        target.to_hex(),
+                        callee.hash_hex()
+                    )));
+                }
+                if callee.program.declared_effects != *effects {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Call {nid:?} effects mismatch: expected {:?}, got {:?}",
+                        effects, callee.program.declared_effects
+                    )));
+                }
+                let callee_body = callee
+                    .program
+                    .regions
+                    .get(&callee.program.body)
+                    .ok_or_else(|| {
+                        InterpError::RuntimeError(format!(
+                            "Call {nid:?} callee missing root region {:?}",
+                            callee.program.body
+                        ))
+                    })?;
+                if callee_body.args != *arg_types {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Call {nid:?} arg types mismatch: expected {:?}, got {:?}",
+                        arg_types, callee_body.args
+                    )));
+                }
+                if callee_body.results != *result_types {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Call {nid:?} result types mismatch: expected {:?}, got {:?}",
+                        result_types, callee_body.results
+                    )));
+                }
+
+                let call_outs = eval_region(
+                    &callee.program,
+                    callee.program.body,
+                    &inputs,
+                    host,
+                    resolver,
+                    fuel,
+                )?;
+                if call_outs.len() != result_types.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Call {nid:?} returned {} outputs, expected {}",
+                        call_outs.len(),
+                        result_types.len()
+                    )));
+                }
+                call_outs
             }
             NodeKind::Gamma {
                 branches,
@@ -350,7 +445,8 @@ fn eval_region(
                     }
                 };
                 let branch_region = branches[if pred { 1 } else { 0 }];
-                let branch_outs = eval_region(prog, branch_region, &inputs[1..], host, fuel)?;
+                let branch_outs =
+                    eval_region(prog, branch_region, &inputs[1..], host, resolver, fuel)?;
                 if branch_outs.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} branch returned {} outputs, expected {}",
@@ -375,7 +471,7 @@ fn eval_region(
                     }
                     *fuel -= 1;
 
-                    let body_results = eval_region(prog, *body, &state, host, fuel)?;
+                    let body_results = eval_region(prog, *body, &state, host, resolver, fuel)?;
                     if body_results.len() != 1 + loop_types.len() {
                         return Err(InterpError::RuntimeError(format!(
                             "Theta {nid:?} body returned {} results, expected {}",
@@ -422,6 +518,89 @@ fn eval_region(
         results.push(resolve_src(region_id, args, &node_outputs, src)?);
     }
     Ok(results)
+}
+
+fn extract_cap(val: &Value, expected: ResourceId, op_name: &str) -> Result<u64, InterpError> {
+    match val {
+        Value::Cap { resource, token_id } if *resource == expected => Ok(*token_id),
+        other => Err(InterpError::RuntimeError(format!(
+            "{op_name} expected Cap<{expected:?}>, got {other:?}"
+        ))),
+    }
+}
+
+fn extract_str<'a>(val: &'a Value, op_name: &str, arg_idx: usize) -> Result<&'a str, InterpError> {
+    match val {
+        Value::Str(s) => Ok(s),
+        other => Err(InterpError::RuntimeError(format!(
+            "{op_name} arg {arg_idx} expected Str, got {other:?}"
+        ))),
+    }
+}
+
+fn eval_bedrock_call(
+    id: BedrockId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+) -> Result<Vec<Value>, InterpError> {
+    match id {
+        BedrockId::StdoutWrite => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "StdoutWrite expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Stdout, "StdoutWrite")?;
+            let s = extract_str(&inputs[1], "StdoutWrite", 1)?;
+            host.stdout_write(s);
+            Ok(vec![Value::Cap {
+                resource: ResourceId::Stdout,
+                token_id,
+            }])
+        }
+        BedrockId::KvGet => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "KvGet expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Kv, "KvGet")?;
+            let key = extract_str(&inputs[1], "KvGet", 1)?;
+            let val = host.kv_get(key);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Kv,
+                    token_id,
+                },
+                Value::I64(val),
+            ])
+        }
+        BedrockId::KvPut => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "KvPut expected 3 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Kv, "KvPut")?;
+            let key = extract_str(&inputs[1], "KvPut", 1)?;
+            let val = match inputs[2] {
+                Value::I64(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "KvPut arg 2 expected I64, got {other:?}"
+                    )));
+                }
+            };
+            host.kv_put(key, val);
+            Ok(vec![Value::Cap {
+                resource: ResourceId::Kv,
+                token_id,
+            }])
+        }
+    }
 }
 
 fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError> {
@@ -844,5 +1023,509 @@ mod tests {
         .unwrap();
         assert_eq!(res2, vec![HostResult::Cap(ResourceId::Stdout)]);
         assert_eq!(host.lines, vec!["no", "yes"]);
+    }
+
+    impl SubgraphResolver for HashMap<SubgraphHash, CommittedProgram> {
+        fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
+            self.get(&hash).cloned().ok_or_else(|| {
+                InterpError::RuntimeError(format!("unresolved subgraph call #{}", hash.to_hex()))
+            })
+        }
+    }
+
+    fn committed_with_hash(program: Program, hash_byte: u8) -> CommittedProgram {
+        CommittedProgram {
+            derived_effects: program.declared_effects,
+            program,
+            canonical_bytes: Vec::new(),
+            hash: [hash_byte; 32],
+        }
+    }
+
+    #[test]
+    fn kv_get_and_kv_put_preserve_tokens_and_state() {
+        let r0 = RegionId(0);
+        let k_missing = NodeId(0);
+        let g_missing = NodeId(1);
+        let k_key = NodeId(2);
+        let v_put = NodeId(3);
+        let p_op = NodeId(4);
+        let g_present = NodeId(5);
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            k_missing,
+            Node {
+                id: k_missing,
+                region: r0,
+                kind: NodeKind::Const(Lit::Str("missing".into())),
+                inputs: vec![],
+            },
+        );
+        nodes.insert(
+            g_missing,
+            Node {
+                id: g_missing,
+                region: r0,
+                kind: NodeKind::BedrockCall(BedrockId::KvGet),
+                inputs: vec![SrcPort::RegionArg(r0, 0), SrcPort::NodeOut(k_missing, 0)],
+            },
+        );
+        nodes.insert(
+            k_key,
+            Node {
+                id: k_key,
+                region: r0,
+                kind: NodeKind::Const(Lit::Str("counter".into())),
+                inputs: vec![],
+            },
+        );
+        nodes.insert(
+            v_put,
+            Node {
+                id: v_put,
+                region: r0,
+                kind: NodeKind::Const(Lit::I64(99)),
+                inputs: vec![],
+            },
+        );
+        nodes.insert(
+            p_op,
+            Node {
+                id: p_op,
+                region: r0,
+                kind: NodeKind::BedrockCall(BedrockId::KvPut),
+                inputs: vec![
+                    SrcPort::NodeOut(g_missing, 0),
+                    SrcPort::NodeOut(k_key, 0),
+                    SrcPort::NodeOut(v_put, 0),
+                ],
+            },
+        );
+        nodes.insert(
+            g_present,
+            Node {
+                id: g_present,
+                region: r0,
+                kind: NodeKind::BedrockCall(BedrockId::KvGet),
+                inputs: vec![SrcPort::NodeOut(p_op, 0), SrcPort::NodeOut(k_key, 0)],
+            },
+        );
+
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::Cap(ResourceId::Kv)],
+                results: vec![Type::Cap(ResourceId::Kv), Type::I64, Type::I64],
+                nodes: vec![k_missing, g_missing, k_key, v_put, p_op, g_present],
+                result_srcs: vec![
+                    SrcPort::NodeOut(g_present, 0),
+                    SrcPort::NodeOut(g_missing, 1),
+                    SrcPort::NodeOut(g_present, 1),
+                ],
+            },
+        );
+
+        let prog = dummy_committed(Program {
+            declared_effects: EffectMask::KV,
+            body: r0,
+            regions,
+            nodes,
+            next_region_id: 1,
+            next_node_id: 6,
+        });
+
+        let mut host = RecordingHost::default();
+        let res = exec(&prog, vec![HostArg::Cap(ResourceId::Kv)], &mut host, 10).unwrap();
+        assert_eq!(
+            res,
+            vec![HostResult::Cap(ResourceId::Kv), HostResult::I64(0), HostResult::I64(99)]
+        );
+        assert_eq!(host.kv.get("counter"), Some(&99));
+    }
+
+    fn make_kv_put_callee(key: &str, hash_byte: u8) -> CommittedProgram {
+        let r0 = RegionId(0);
+        let k_node = NodeId(0);
+        let put_node = NodeId(1);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            k_node,
+            Node {
+                id: k_node,
+                region: r0,
+                kind: NodeKind::Const(Lit::Str(key.into())),
+                inputs: vec![],
+            },
+        );
+        nodes.insert(
+            put_node,
+            Node {
+                id: put_node,
+                region: r0,
+                kind: NodeKind::BedrockCall(BedrockId::KvPut),
+                inputs: vec![
+                    SrcPort::RegionArg(r0, 0),
+                    SrcPort::NodeOut(k_node, 0),
+                    SrcPort::RegionArg(r0, 1),
+                ],
+            },
+        );
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                results: vec![Type::Cap(ResourceId::Kv)],
+                nodes: vec![k_node, put_node],
+                result_srcs: vec![SrcPort::NodeOut(put_node, 0)],
+            },
+        );
+        committed_with_hash(
+            Program {
+                declared_effects: EffectMask::KV,
+                body: r0,
+                regions,
+                nodes,
+                next_region_id: 1,
+                next_node_id: 2,
+            },
+            hash_byte,
+        )
+    }
+
+    #[test]
+    fn call_subgraph_resolves_and_forwards_linear_caps() {
+        let callee = make_kv_put_callee("x", 0x11);
+        let callee_hash = SubgraphHash(callee.hash);
+
+        let r0 = RegionId(0);
+        let call_node = NodeId(0);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            call_node,
+            Node {
+                id: call_node,
+                region: r0,
+                kind: NodeKind::Call {
+                    target: callee_hash,
+                    arg_types: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                    result_types: vec![Type::Cap(ResourceId::Kv)],
+                    effects: EffectMask::KV,
+                },
+                inputs: vec![SrcPort::RegionArg(r0, 0), SrcPort::RegionArg(r0, 1)],
+            },
+        );
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                results: vec![Type::Cap(ResourceId::Kv)],
+                nodes: vec![call_node],
+                result_srcs: vec![SrcPort::NodeOut(call_node, 0)],
+            },
+        );
+        let caller = committed_with_hash(
+            Program {
+                declared_effects: EffectMask::KV,
+                body: r0,
+                regions,
+                nodes,
+                next_region_id: 1,
+                next_node_id: 1,
+            },
+            0x22,
+        );
+
+        let mut resolver = HashMap::new();
+        resolver.insert(callee_hash, callee);
+
+        let mut host = RecordingHost::default();
+        let res = exec_with_resolver(
+            &caller,
+            vec![HostArg::Cap(ResourceId::Kv), HostArg::I64(77)],
+            &mut host,
+            &resolver,
+            10,
+        )
+        .unwrap();
+        assert_eq!(res, vec![HostResult::Cap(ResourceId::Kv)]);
+        assert_eq!(host.kv.get("x"), Some(&77));
+
+        // EmptyResolver rejects unresolved subgraph call
+        assert!(matches!(
+            exec(
+                &caller,
+                vec![HostArg::Cap(ResourceId::Kv), HostArg::I64(77)],
+                &mut host,
+                10
+            ),
+            Err(InterpError::RuntimeError(_))
+        ));
+    }
+
+    #[test]
+    fn call_fuel_exhaustion_across_recursive_and_repeated_calls() {
+        // Recursive self-call (infinite recursion via Call to self).
+        let self_hash = SubgraphHash([0x33; 32]);
+        let r0 = RegionId(0);
+        let call_node = NodeId(0);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            call_node,
+            Node {
+                id: call_node,
+                region: r0,
+                kind: NodeKind::Call {
+                    target: self_hash,
+                    arg_types: vec![Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(r0, 0)],
+            },
+        );
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![call_node],
+                result_srcs: vec![SrcPort::NodeOut(call_node, 0)],
+            },
+        );
+        let rec_prog = committed_with_hash(
+            Program {
+                declared_effects: EffectMask::PURE,
+                body: r0,
+                regions,
+                nodes,
+                next_region_id: 1,
+                next_node_id: 1,
+            },
+            0x33,
+        );
+
+        let mut resolver = HashMap::new();
+        resolver.insert(self_hash, rec_prog.clone());
+
+        let mut host = RecordingHost::default();
+        assert_eq!(
+            exec_with_resolver(&rec_prog, vec![HostArg::I64(1)], &mut host, &resolver, 4),
+            Err(InterpError::OutOfFuel)
+        );
+
+        // Repeated calls in sequence: 2 calls need fuel >= 2; fuel = 1 runs out on second call.
+        let leaf_hash = SubgraphHash([0x44; 32]);
+        let mut leaf_regions = BTreeMap::new();
+        leaf_regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![],
+                result_srcs: vec![SrcPort::RegionArg(r0, 0)],
+            },
+        );
+        let leaf = committed_with_hash(
+            Program {
+                declared_effects: EffectMask::PURE,
+                body: r0,
+                regions: leaf_regions,
+                nodes: BTreeMap::new(),
+                next_region_id: 1,
+                next_node_id: 0,
+            },
+            0x44,
+        );
+
+        let c1 = NodeId(0);
+        let c2 = NodeId(1);
+        let mut rep_nodes = BTreeMap::new();
+        for (cid, src) in [(c1, SrcPort::RegionArg(r0, 0)), (c2, SrcPort::NodeOut(c1, 0))] {
+            rep_nodes.insert(
+                cid,
+                Node {
+                    id: cid,
+                    region: r0,
+                    kind: NodeKind::Call {
+                        target: leaf_hash,
+                        arg_types: vec![Type::I64],
+                        result_types: vec![Type::I64],
+                        effects: EffectMask::PURE,
+                    },
+                    inputs: vec![src],
+                },
+            );
+        }
+        let mut rep_regions = BTreeMap::new();
+        rep_regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![c1, c2],
+                result_srcs: vec![SrcPort::NodeOut(c2, 0)],
+            },
+        );
+        let rep_caller = committed_with_hash(
+            Program {
+                declared_effects: EffectMask::PURE,
+                body: r0,
+                regions: rep_regions,
+                nodes: rep_nodes,
+                next_region_id: 1,
+                next_node_id: 2,
+            },
+            0x45,
+        );
+
+        resolver.insert(leaf_hash, leaf);
+        assert_eq!(
+            exec_with_resolver(&rep_caller, vec![HostArg::I64(5)], &mut host, &resolver, 1),
+            Err(InterpError::OutOfFuel)
+        );
+        assert_eq!(
+            exec_with_resolver(&rep_caller, vec![HostArg::I64(5)], &mut host, &resolver, 2),
+            Ok(vec![HostResult::I64(5)])
+        );
+    }
+
+    #[test]
+    fn call_signature_and_hash_mismatch_protection() {
+        let r0 = RegionId(0);
+        let target_hash = SubgraphHash([0x55; 32]);
+
+        let make_caller = |arg_types, result_types: Vec<Type>, effects, input_tys: Vec<Type>| {
+            let call_id = NodeId(0);
+            let mut nodes = BTreeMap::new();
+            let inputs = (0..input_tys.len())
+                .map(|i| SrcPort::RegionArg(r0, i as u16))
+                .collect();
+            nodes.insert(
+                call_id,
+                Node {
+                    id: call_id,
+                    region: r0,
+                    kind: NodeKind::Call {
+                        target: target_hash,
+                        arg_types,
+                        result_types: result_types.clone(),
+                        effects,
+                    },
+                    inputs,
+                },
+            );
+            let mut regions = BTreeMap::new();
+            regions.insert(
+                r0,
+                Region {
+                    id: r0,
+                    parent: None,
+                    args: input_tys,
+                    results: result_types.clone(),
+                    nodes: vec![call_id],
+                    result_srcs: (0..result_types.len())
+                        .map(|i| SrcPort::NodeOut(call_id, i as u16))
+                        .collect(),
+                },
+            );
+            committed_with_hash(
+                Program {
+                    declared_effects: effects,
+                    body: r0,
+                    regions,
+                    nodes,
+                    next_region_id: 1,
+                    next_node_id: 1,
+                },
+                0x66,
+            )
+        };
+
+        let caller = make_caller(
+            vec![Type::I64],
+            vec![Type::I64],
+            EffectMask::PURE,
+            vec![Type::I64],
+        );
+
+        let mut base_callee_regions = BTreeMap::new();
+        base_callee_regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![],
+                result_srcs: vec![SrcPort::RegionArg(r0, 0)],
+            },
+        );
+        let valid_callee = committed_with_hash(
+            Program {
+                declared_effects: EffectMask::PURE,
+                body: r0,
+                regions: base_callee_regions.clone(),
+                nodes: BTreeMap::new(),
+                next_region_id: 1,
+                next_node_id: 0,
+            },
+            0x55,
+        );
+
+        let mut host = RecordingHost::default();
+
+        // 1. Hash mismatch
+        let mut wrong_hash_callee = valid_callee.clone();
+        wrong_hash_callee.hash = [0x99; 32];
+        let mut res_map = HashMap::new();
+        res_map.insert(target_hash, wrong_hash_callee);
+        assert!(matches!(
+            exec_with_resolver(&caller, vec![HostArg::I64(1)], &mut host, &res_map, 10),
+            Err(InterpError::RuntimeError(_))
+        ));
+
+        // 2. Effects mismatch
+        let mut wrong_eff_callee = valid_callee.clone();
+        wrong_eff_callee.program.declared_effects = EffectMask::KV;
+        res_map.insert(target_hash, wrong_eff_callee);
+        assert!(matches!(
+            exec_with_resolver(&caller, vec![HostArg::I64(1)], &mut host, &res_map, 10),
+            Err(InterpError::RuntimeError(_))
+        ));
+
+        // 3. Arg types mismatch
+        let mut wrong_arg_callee = valid_callee.clone();
+        wrong_arg_callee.program.regions.get_mut(&r0).unwrap().args = vec![Type::Bool];
+        res_map.insert(target_hash, wrong_arg_callee);
+        assert!(matches!(
+            exec_with_resolver(&caller, vec![HostArg::I64(1)], &mut host, &res_map, 10),
+            Err(InterpError::RuntimeError(_))
+        ));
+
+        // 4. Result types mismatch
+        let mut wrong_res_callee = valid_callee;
+        wrong_res_callee.program.regions.get_mut(&r0).unwrap().results = vec![Type::Bool];
+        res_map.insert(target_hash, wrong_res_callee);
+        assert!(matches!(
+            exec_with_resolver(&caller, vec![HostArg::I64(1)], &mut host, &res_map, 10),
+            Err(InterpError::RuntimeError(_))
+        ));
     }
 }

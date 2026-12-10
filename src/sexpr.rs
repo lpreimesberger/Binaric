@@ -1,6 +1,6 @@
 use crate::ir::{
     BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, Region, RegionId,
-    ResourceId, SrcPort, Type,
+    ResourceId, SrcPort, SubgraphHash, Type,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -25,11 +25,7 @@ impl ParseError {
 /// Formats a `Program` (committed or mid-edit with holes) into typed S-expression syntax per SPEC §8.
 pub fn print_program(prog: &Program) -> String {
     let mut out = String::new();
-    let effects = if prog.declared_effects.contains(EffectMask::IO) {
-        "[io]"
-    } else {
-        "[]"
-    };
+    let effects = format_effects(prog.declared_effects);
 
     let Some(root) = prog.regions.get(&prog.body) else {
         return format!("(program {effects} () -> () (results))");
@@ -48,12 +44,24 @@ pub fn print_program(prog: &Program) -> String {
     out
 }
 
+fn format_effects(effects: EffectMask) -> String {
+    let mut flags = Vec::new();
+    if effects.contains(EffectMask::IO) {
+        flags.push("io");
+    }
+    if effects.contains(EffectMask::KV) {
+        flags.push("kv");
+    }
+    format!("[{}]", flags.join(" "))
+}
+
 fn format_type(ty: Type) -> &'static str {
     match ty {
         Type::I64 => "i64",
         Type::Bool => "bool",
         Type::Str => "str",
         Type::Cap(ResourceId::Stdout) => "(cap stdout)",
+        Type::Cap(ResourceId::Kv) => "(cap kv)",
     }
 }
 
@@ -231,10 +239,52 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             let b = format_src(prog, node.inputs[1]);
             let _ = write!(out, "({lhs} (prim {op_str} {a} {b}))");
         }
-        NodeKind::BedrockCall(BedrockId::StdoutWrite) => {
-            let cap = format_src(prog, node.inputs[0]);
-            let msg = format_src(prog, node.inputs[1]);
-            let _ = write!(out, "({lhs} (bedrock stdout_write {cap} {msg}))");
+        NodeKind::BedrockCall(id) => match id {
+            BedrockId::StdoutWrite => {
+                let cap = format_src(prog, node.inputs[0]);
+                let msg = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock stdout_write {cap} {msg}))");
+            }
+            BedrockId::KvGet => {
+                let cap = format_src(prog, node.inputs[0]);
+                let key = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock kv_get {cap} {key}))");
+            }
+            BedrockId::KvPut => {
+                let cap = format_src(prog, node.inputs[0]);
+                let key = format_src(prog, node.inputs[1]);
+                let val = format_src(prog, node.inputs[2]);
+                let _ = write!(out, "({lhs} (bedrock kv_put {cap} {key} {val}))");
+            }
+        },
+        NodeKind::Call {
+            target,
+            arg_types,
+            result_types,
+            effects,
+        } => {
+            let eff_str = format_effects(*effects);
+            let arg_tys_str = format_type_list(arg_types);
+            let res_tys_str = format_type_list(result_types);
+            let vals: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&src| format_src(prog, src))
+                .collect();
+            if vals.is_empty() {
+                let _ = write!(
+                    out,
+                    "({lhs} (call #{} {eff_str} ({arg_tys_str}) -> ({res_tys_str})))",
+                    target.to_hex()
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "({lhs} (call #{} {eff_str} ({arg_tys_str}) -> ({res_tys_str}) {}))",
+                    target.to_hex(),
+                    vals.join(" ")
+                );
+            }
         }
         NodeKind::Gamma {
             branches,
@@ -699,6 +749,9 @@ impl Parser {
                 TokenKind::Atom(ref flag) if flag == "io" => {
                     mask = mask.union(EffectMask::IO);
                 }
+                TokenKind::Atom(ref flag) if flag == "kv" => {
+                    mask = mask.union(EffectMask::KV);
+                }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(
                         tok.line,
@@ -734,15 +787,19 @@ impl Parser {
             TokenKind::LParen => {
                 self.expect_keyword("cap")?;
                 let (res, line, col) = self.expect_atom("capability resource")?;
-                if res != "stdout" {
-                    return Err(ParseError::at(
-                        line,
-                        col,
-                        format!("unknown capability resource '{res}'"),
-                    ));
-                }
+                let resource = match res.as_str() {
+                    "stdout" => ResourceId::Stdout,
+                    "kv" => ResourceId::Kv,
+                    other => {
+                        return Err(ParseError::at(
+                            line,
+                            col,
+                            format!("unknown capability resource '{other}'"),
+                        ));
+                    }
+                };
                 self.expect_rparen()?;
-                Ok(Type::Cap(ResourceId::Stdout))
+                Ok(Type::Cap(resource))
             }
             other => Err(ParseError::at(
                 tok.line,
@@ -1148,33 +1205,101 @@ impl Parser {
             }
             "bedrock" => {
                 let (b_str, bline, bcol) = self.expect_atom("bedrock op")?;
-                if b_str != "stdout_write" {
-                    return Err(ParseError::at(
-                        bline,
-                        bcol,
-                        format!("unknown bedrock op '{b_str}'"),
-                    ));
+                let id = match b_str.as_str() {
+                    "stdout_write" => BedrockId::StdoutWrite,
+                    "kv_get" => BedrockId::KvGet,
+                    "kv_put" => BedrockId::KvPut,
+                    other => {
+                        return Err(ParseError::at(
+                            bline,
+                            bcol,
+                            format!("unknown bedrock op '{other}'"),
+                        ));
+                    }
+                };
+                let expected_tys = id.input_types();
+                let mut inputs = Vec::with_capacity(expected_tys.len());
+                for (idx, expected_ty) in expected_tys.into_iter().enumerate() {
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, actual_ty) = resolve_val(scope, &v, l, c)?;
+                    if actual_ty != expected_ty {
+                        return Err(ParseError::at(
+                            l,
+                            c,
+                            format!("{b_str} arg {idx} expects {expected_ty:?}, got {actual_ty:?}"),
+                        ));
+                    }
+                    inputs.push(src);
                 }
-                let (v0, l0, c0) = self.expect_val()?;
-                let (s0, t0) = resolve_val(scope, &v0, l0, c0)?;
-                if t0 != Type::Cap(ResourceId::Stdout) {
-                    return Err(ParseError::at(
-                        l0,
-                        c0,
-                        format!("stdout_write arg 0 expects Cap<Stdout>, got {t0:?}"),
-                    ));
+                self.expect_rparen()?;
+                (NodeKind::BedrockCall(id), inputs)
+            }
+            "call" => {
+                let (target_atom, tline, tcol) = self.expect_atom("subgraph hash (#<64-hex>)")?;
+                let hex_str = target_atom.strip_prefix('#').ok_or_else(|| {
+                    ParseError::at(
+                        tline,
+                        tcol,
+                        format!("call target must start with '#', found '{target_atom}'"),
+                    )
+                })?;
+                let target = SubgraphHash::from_hex(hex_str).map_err(|e| {
+                    ParseError::at(tline, tcol, format!("invalid call target '#{hex_str}': {e}"))
+                })?;
+                let effects = self.parse_effects()?;
+                let arg_types = self.parse_type_list()?;
+                self.expect_arrow()?;
+                let result_types = self.parse_type_list()?;
+
+                let mut inputs = Vec::with_capacity(arg_types.len());
+                while let Some(tok) = self.peek() {
+                    if tok.kind == TokenKind::RParen {
+                        break;
+                    }
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, actual_ty) = resolve_val(scope, &v, l, c)?;
+                    let idx = inputs.len();
+                    let expected_ty = arg_types.get(idx).ok_or_else(|| {
+                        ParseError::at(
+                            l,
+                            c,
+                            format!(
+                                "call arity mismatch: expected {} argument(s), got at least {}",
+                                arg_types.len(),
+                                idx + 1
+                            ),
+                        )
+                    })?;
+                    if actual_ty != *expected_ty {
+                        return Err(ParseError::at(
+                            l,
+                            c,
+                            format!("call arg {idx} expects {expected_ty:?}, got {actual_ty:?}"),
+                        ));
+                    }
+                    inputs.push(src);
                 }
-                let (v1, l1, c1) = self.expect_val()?;
-                let (s1, t1) = resolve_val(scope, &v1, l1, c1)?;
-                if t1 != Type::Str {
+                if inputs.len() != arg_types.len() {
                     return Err(ParseError::at(
-                        l1,
-                        c1,
-                        format!("stdout_write arg 1 expects Str, got {t1:?}"),
+                        open.line,
+                        open.col,
+                        format!(
+                            "call arity mismatch: expected {} argument(s), got {}",
+                            arg_types.len(),
+                            inputs.len()
+                        ),
                     ));
                 }
                 self.expect_rparen()?;
-                (NodeKind::BedrockCall(BedrockId::StdoutWrite), vec![s0, s1])
+                (
+                    NodeKind::Call {
+                        target,
+                        arg_types,
+                        result_types,
+                        effects,
+                    },
+                    inputs,
+                )
             }
             "gamma" => {
                 let (pred_name, pline, pcol) = self.expect_val()?;
@@ -1592,5 +1717,116 @@ mod tests {
         // Unbound var -> ParseError
         let unbound = r#"(program [] () -> (i64) (results %missing))"#;
         assert!(parse_program(unbound).is_err());
+    }
+
+    #[test]
+    fn kv_bedrock_and_io_kv_effects_round_trip() {
+        let src = r#"(program [io kv] ((%out (cap stdout)) (%kv (cap kv)) (%val i64)) -> ((cap stdout) (cap kv) i64)
+  (%msg (const str "updating"))
+  (%out2 (bedrock stdout_write %out %msg))
+  (%key (const str "count"))
+  (%kv2 (bedrock kv_put %kv %key %val))
+  ((%kv3 %loaded) (bedrock kv_get %kv2 %key))
+  (results %out2 %kv3 %loaded))"#;
+
+        let prog = parse_program(src).expect("kv + io program should parse");
+        assert_eq!(prog.declared_effects, EffectMask::IO.union(EffectMask::KV));
+        let printed = print_program(&prog);
+        assert!(printed.starts_with("(program [io kv] "));
+        assert!(printed.contains("(cap kv)"));
+        assert!(printed.contains("(bedrock kv_put "));
+        assert!(printed.contains("(bedrock kv_get "));
+        let reparsed = parse_program(&printed).expect("printed kv + io program should reparse");
+        assert_eq!(prog, reparsed);
+
+        let committed = CommittedProgram {
+            derived_effects: prog.declared_effects,
+            program: prog,
+            canonical_bytes: Vec::new(),
+            hash: [0u8; 32],
+        };
+        let mut host = RecordingHost::default();
+        let res = exec(
+            &committed,
+            vec![
+                HostArg::Cap(ResourceId::Stdout),
+                HostArg::Cap(ResourceId::Kv),
+                HostArg::I64(123),
+            ],
+            &mut host,
+            20,
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            vec![
+                HostResult::Cap(ResourceId::Stdout),
+                HostResult::Cap(ResourceId::Kv),
+                HostResult::I64(123),
+            ]
+        );
+        assert_eq!(host.lines, vec!["updating"]);
+        assert_eq!(host.kv.get("count"), Some(&123));
+    }
+
+    #[test]
+    fn call_node_round_trip_and_errors() {
+        let hash_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let zero_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        let src = format!(
+            r#"(program [io kv] ((%kv (cap kv)) (%x i64)) -> ((cap kv) i64)
+  (() (call #{zero_hex} [] () -> ()))
+  (%single (call #{hash_hex} [io] (i64) -> (i64) %x))
+  ((%kv2 %res) (call #{hash_hex} [kv] ((cap kv) i64) -> ((cap kv) i64) %kv %single))
+  (results %kv2 %res))"#
+        );
+
+        let prog = parse_program(&src).expect("call program should parse");
+        let printed = print_program(&prog);
+        assert!(printed.contains(&format!("(() (call #{zero_hex} [] () -> ()))")));
+        assert!(printed.contains(&format!("(call #{hash_hex} [io] (i64) -> (i64) %r0_a1)")));
+        assert!(printed.contains(&format!(
+            "(call #{hash_hex} [kv] ((cap kv) i64) -> ((cap kv) i64) %r0_a0 %n1)"
+        )));
+
+        let reparsed = parse_program(&printed).expect("printed call program should reparse");
+        assert_eq!(prog, reparsed);
+
+        // Bad arity (too few / too many)
+        let too_few = format!(
+            r#"(program [] ((%x i64)) -> (i64)
+  (%r (call #{hash_hex} [] (i64 i64) -> (i64) %x))
+  (results %r))"#
+        );
+        assert!(parse_program(&too_few).is_err());
+
+        let too_many = format!(
+            r#"(program [] ((%x i64)) -> (i64)
+  (%r (call #{hash_hex} [] (i64) -> (i64) %x %x))
+  (results %r))"#
+        );
+        assert!(parse_program(&too_many).is_err());
+
+        // Type mismatch on call arg
+        let bad_arg_ty = format!(
+            r#"(program [] ((%b bool)) -> (i64)
+  (%r (call #{hash_hex} [] (i64) -> (i64) %b))
+  (results %r))"#
+        );
+        assert!(parse_program(&bad_arg_ty).is_err());
+
+        // Bad target hash (missing '#' or wrong hex len)
+        let missing_hash = format!(
+            r#"(program [] ((%x i64)) -> (i64)
+  (%r (call {hash_hex} [] (i64) -> (i64) %x))
+  (results %r))"#
+        );
+        assert!(parse_program(&missing_hash).is_err());
+
+        let short_hash = r#"(program [] ((%x i64)) -> (i64)
+  (%r (call #abcd [] (i64) -> (i64) %x))
+  (results %r))"#;
+        assert!(parse_program(short_hash).is_err());
     }
 }

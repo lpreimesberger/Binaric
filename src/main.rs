@@ -3,13 +3,16 @@ use binaric::edit::{
 };
 use binaric::hash::canonicalize_and_hash;
 use binaric::hello_loop_trace;
-use binaric::interp::{exec, HostArg, HostResult, RecordingHost};
-use binaric::ir::{DstPort, EffectMask, NodeId, RegionId, ResourceId, SrcPort, Type};
+use binaric::interp::{exec, exec_with_resolver, HostArg, HostResult, RecordingHost};
+use binaric::ir::{DstPort, EffectMask, NodeId, RegionId, ResourceId, SrcPort, SubgraphHash, Type};
 use binaric::sexpr::{parse_program, print_program};
+use binaric::store::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::process;
 
 const DEFAULT_FUEL: u64 = 10_000;
@@ -57,6 +60,7 @@ fn run_cli() -> Result<(), String> {
         }
         Some("step") => cmd_step(),
         Some("session") => cmd_session(&args[2..]),
+        Some("store") => cmd_store(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -70,6 +74,20 @@ fn usage() -> String {
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|inspect|run|help> ...",
+        "  binaric store <put|list|show|run|propagate|demo-cloud|help> [--store <dir>] ...",
+    ]
+    .join("\n")
+}
+
+fn store_help() -> String {
+    [
+        "binaric store commands (optional --store <dir>, default .binaric):",
+        "  binaric store put <file.sexpr> [--name <name>] [--store <dir>]",
+        "  binaric store list [--store <dir>]",
+        "  binaric store show <name_or_hash> [--store <dir>]",
+        "  binaric store run <name_or_hash> [args...] [--store <dir>]",
+        "  binaric store propagate <caller_name> <old_name_or_hash> <new_name_or_hash> [--store <dir>]",
+        "  binaric store demo-cloud",
     ]
     .join("\n")
 }
@@ -77,20 +95,22 @@ fn usage() -> String {
 fn session_help() -> String {
     [
         "binaric session commands:",
-        "  binaric session new <file> <pure|io> <args_csv_or_-> <results_csv_or_->",
+        "  binaric session new <file> <pure|io|kv|io,kv> <args_csv_or_-> <results_csv_or_->",
         "  binaric session from-demo <file>",
         "  binaric session show <file> [--verbose]",
         "  binaric session apply <file> '<EditOp JSON>' [--verbose]",
         "  binaric session inspect <file> <hole_id>",
         "  binaric session run <file> [arg1 arg2...]",
         "",
-        "Types: i64, bool, str, cap:stdout (comma-separated, or '-' for empty)",
-        "Run args: integer, true/false, cap:stdout, or raw string",
+        "Types: i64, bool, str, cap:stdout, cap:kv (comma-separated, or '-' for empty)",
+        "Run args: integer, true/false, cap:stdout, cap:kv, or raw string",
         "",
         "EditOp JSON examples:",
         r#"  {"AddNode":{"region":0,"blueprint":{"Const":{"I64":1}}}}"#,
         r#"  {"AddNode":{"region":0,"blueprint":{"PrimOp":"Add"}}}"#,
         r#"  {"AddNode":{"region":0,"blueprint":{"BedrockCall":"StdoutWrite"}}}"#,
+        r#"  {"AddNode":{"region":0,"blueprint":{"BedrockCall":"KvGet"}}}"#,
+        r#"  {"AddNode":{"region":0,"blueprint":{"BedrockCall":"KvPut"}}}"#,
         r#"  {"AddNode":{"region":0,"blueprint":{"Gamma":{"forwarded_types":["I64"],"output_types":["I64"]}}}}"#,
         r#"  {"AddNode":{"region":0,"blueprint":{"Theta":{"loop_types":["I64","I64"]}}}}"#,
         r#"  {"SpliceHole":{"hole":0,"blueprint":{"PrimOp":"Add"},"out_port":0}}"#,
@@ -320,11 +340,23 @@ fn save_session(path: &str, session: &SessionFile) -> Result<(), String> {
 }
 
 fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
-    match raw.to_ascii_lowercase().as_str() {
-        "pure" => Ok(EffectMask::PURE),
-        "io" => Ok(EffectMask::IO),
-        other => Err(format!("unknown effect flag '{other}' (expected pure or io)")),
+    let mut mask = EffectMask::PURE;
+    for part in raw.split(',') {
+        let flag = part.trim().to_ascii_lowercase();
+        if flag.is_empty() || flag == "pure" {
+            continue;
+        }
+        match flag.as_str() {
+            "io" => mask = mask.union(EffectMask::IO),
+            "kv" => mask = mask.union(EffectMask::KV),
+            other => {
+                return Err(format!(
+                    "unknown effect flag '{other}' (expected pure, io, kv, or io,kv)"
+                ))
+            }
+        }
     }
+    Ok(mask)
 }
 
 fn parse_type_token(raw: &str) -> Result<Type, String> {
@@ -333,8 +365,9 @@ fn parse_type_token(raw: &str) -> Result<Type, String> {
         "bool" => Ok(Type::Bool),
         "str" => Ok(Type::Str),
         "cap:stdout" | "cap(stdout)" | "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
+        "cap:kv" | "cap(kv)" | "kv" => Ok(Type::Cap(ResourceId::Kv)),
         other => Err(format!(
-            "unknown type '{other}' (expected i64, bool, str, or cap:stdout)"
+            "unknown type '{other}' (expected i64, bool, str, cap:stdout, or cap:kv)"
         )),
     }
 }
@@ -361,9 +394,11 @@ fn parse_host_arg(raw: &str, expected: Type, idx: usize) -> Result<HostArg, Stri
         Type::Str => Ok(HostArg::Str(raw.to_string())),
         Type::Cap(ResourceId::Stdout) => match raw.trim().to_ascii_lowercase().as_str() {
             "cap:stdout" | "cap(stdout)" | "stdout" => Ok(HostArg::Cap(ResourceId::Stdout)),
-            _ => Err(format!(
-                "arg {idx} expected cap:stdout, got '{raw}'"
-            )),
+            _ => Err(format!("arg {idx} expected cap:stdout, got '{raw}'")),
+        },
+        Type::Cap(ResourceId::Kv) => match raw.trim().to_ascii_lowercase().as_str() {
+            "cap:kv" | "cap(kv)" | "kv" => Ok(HostArg::Cap(ResourceId::Kv)),
+            _ => Err(format!("arg {idx} expected cap:kv, got '{raw}'")),
         },
     }
 }
@@ -376,6 +411,7 @@ fn format_host_results(results: &[HostResult]) -> Vec<String> {
             HostResult::Bool(b) => format!("Bool({b})"),
             HostResult::Str(s) => format!("Str({s:?})"),
             HostResult::Cap(ResourceId::Stdout) => "Cap(Stdout)".to_string(),
+            HostResult::Cap(ResourceId::Kv) => "Cap(Kv)".to_string(),
         })
         .collect()
 }
@@ -562,6 +598,333 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
         }
         _ => Err(session_help()),
     }
+}
+
+fn extract_store_dir(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+    let mut store_dir = PathBuf::from(".binaric");
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--store" {
+            let dir = args
+                .get(i + 1)
+                .ok_or_else(|| "--store requires a directory path".to_string())?;
+            store_dir = PathBuf::from(dir);
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    Ok((store_dir, rest))
+}
+
+fn cmd_store(args: &[String]) -> Result<(), String> {
+    let (store_dir, pos) = extract_store_dir(args)?;
+    match pos.first().map(String::as_str) {
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", store_help());
+            Ok(())
+        }
+        Some("put") => {
+            let mut file: Option<&str> = None;
+            let mut name: Option<&str> = None;
+            let mut i = 1;
+            while i < pos.len() {
+                if pos[i] == "--name" {
+                    let n = pos
+                        .get(i + 1)
+                        .ok_or_else(|| "--name requires a name".to_string())?;
+                    name = Some(n.as_str());
+                    i += 2;
+                } else if file.is_none() {
+                    file = Some(pos[i].as_str());
+                    i += 1;
+                } else {
+                    return Err(store_help());
+                }
+            }
+            let file = file.ok_or_else(store_help)?;
+            let src =
+                fs::read_to_string(file).map_err(|e| format!("failed to read '{file}': {e}"))?;
+            let prog = parse_program(&src).map_err(|e| e.to_string())?;
+            let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let hash = store.put(&committed).map_err(|e| e.to_string())?;
+            if let Some(name_str) = name {
+                store.bind_name(name_str, hash).map_err(|e| e.to_string())?;
+            }
+
+            #[derive(Serialize)]
+            struct PutOut<'a> {
+                hash: String,
+                name: Option<&'a str>,
+                effects: EffectMask,
+            }
+            let out = PutOut {
+                hash: hash.to_hex(),
+                name,
+                effects: committed.derived_effects,
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("list") => {
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let names = store.list_names().map_err(|e| e.to_string())?;
+            #[derive(Serialize)]
+            struct ListOut {
+                store: String,
+                names: BTreeMap<String, SubgraphHash>,
+            }
+            let out = ListOut {
+                store: store_dir.display().to_string(),
+                names,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("show") => {
+            let target = pos.get(1).ok_or_else(store_help)?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let hash = store.resolve_name(target).map_err(|e| e.to_string())?;
+            let committed = store.get(hash).map_err(|e| e.to_string())?;
+            let deps = store.deps_of(hash).map_err(|e| e.to_string())?;
+            #[derive(Serialize)]
+            struct ShowOut {
+                hash: String,
+                effects: EffectMask,
+                deps: BTreeSet<SubgraphHash>,
+                sexpr: String,
+            }
+            let out = ShowOut {
+                hash: hash.to_hex(),
+                effects: committed.derived_effects,
+                deps,
+                sexpr: print_program(&committed.program),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("run") => {
+            let target = pos.get(1).ok_or_else(store_help)?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let hash = store.resolve_name(target).map_err(|e| e.to_string())?;
+            let committed = store.get(hash).map_err(|e| e.to_string())?;
+            let body_args = &committed.program.regions[&committed.program.body].args;
+            let raw_args = &pos[2..];
+            if raw_args.len() != body_args.len() {
+                return Err(format!(
+                    "program expects {} argument(s) ({:?}), got {}",
+                    body_args.len(),
+                    body_args,
+                    raw_args.len()
+                ));
+            }
+            let host_args = raw_args
+                .iter()
+                .zip(body_args.iter())
+                .enumerate()
+                .map(|(i, (raw, &ty))| parse_host_arg(raw, ty, i))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut host = RecordingHost::default();
+            let results = exec_with_resolver(&committed, host_args, &mut host, &store, DEFAULT_FUEL)
+                .map_err(|e| e.to_string())?;
+
+            #[derive(Serialize)]
+            struct StoreRunOut {
+                hash: String,
+                stdout: Vec<String>,
+                kv: BTreeMap<String, i64>,
+                results: Vec<String>,
+            }
+            let out = StoreRunOut {
+                hash: hash.to_hex(),
+                stdout: host.lines,
+                kv: host.kv,
+                results: format_host_results(&results),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("propagate") => {
+            let caller = pos.get(1).ok_or_else(store_help)?;
+            let old_ref = pos.get(2).ok_or_else(store_help)?;
+            let new_ref = pos.get(3).ok_or_else(store_help)?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let old_hash = store.resolve_name(old_ref).map_err(|e| e.to_string())?;
+            let new_hash = store.resolve_name(new_ref).map_err(|e| e.to_string())?;
+            let updated = store
+                .propagate(caller, old_hash, new_hash)
+                .map_err(|e| e.to_string())?;
+            #[derive(Serialize)]
+            struct PropagateOut<'a> {
+                caller: &'a str,
+                old_target: String,
+                new_target: String,
+                new_caller_hash: String,
+            }
+            let out = PropagateOut {
+                caller,
+                old_target: old_hash.to_hex(),
+                new_target: new_hash.to_hex(),
+                new_caller_hash: updated.hash_hex(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("demo-cloud") => cmd_store_demo_cloud(),
+        _ => Err(store_help()),
+    }
+}
+
+fn cmd_store_demo_cloud() -> Result<(), String> {
+    let tmp_dir = std::env::temp_dir().join(format!("binaric_demo_cloud_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let store = Store::open(&tmp_dir).map_err(|e| e.to_string())?;
+
+    let bump_v1_src = r#"(program [kv] ((%kv (cap kv)) (%key str)) -> ((cap kv) i64)
+  ((%kv1 %cur) (bedrock kv_get %kv %key))
+  (%one (const i64 1))
+  (%next (prim add %cur %one))
+  (%kv2 (bedrock kv_put %kv1 %key %next))
+  (results %kv2 %next))"#;
+    let bump_v1 = canonicalize_and_hash(&parse_program(bump_v1_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let v1_hash = store.put(&bump_v1).map_err(|e| e.to_string())?;
+    store
+        .bind_name("bump_counter", v1_hash)
+        .map_err(|e| e.to_string())?;
+
+    let handler_src = format!(
+        r#"(program [io kv] ((%out (cap stdout)) (%kv (cap kv)) (%key str)) -> ((cap stdout) (cap kv) i64)
+  ((%kv1 %cnt) (call #{v1_hex} [kv] ((cap kv) str) -> ((cap kv) i64) %kv %key))
+  (%one (const i64 1))
+  (%is_repeat (prim lt %one %cnt))
+  (%out1
+    (gamma %is_repeat ((%g_out (cap stdout) %out)) -> ((cap stdout))
+      (branch false ((%f_out (cap stdout))) -> ((cap stdout))
+        (%msg_f (const str "first"))
+        (%w_f (bedrock stdout_write %f_out %msg_f))
+        (results %w_f))
+      (branch true ((%t_out (cap stdout))) -> ((cap stdout))
+        (%msg_t (const str "repeat"))
+        (%w_t (bedrock stdout_write %t_out %msg_t))
+        (results %w_t))))
+  (results %out1 %kv1 %cnt))"#,
+        v1_hex = v1_hash.to_hex()
+    );
+    let handler_v1 =
+        canonicalize_and_hash(&parse_program(&handler_src).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let hr_v1_hash = store.put(&handler_v1).map_err(|e| e.to_string())?;
+    store
+        .bind_name("handle_request", hr_v1_hash)
+        .map_err(|e| e.to_string())?;
+
+    let mut host = RecordingHost::default();
+    let req_args = || {
+        vec![
+            HostArg::Cap(ResourceId::Stdout),
+            HostArg::Cap(ResourceId::Kv),
+            HostArg::Str("hits".to_string()),
+        ]
+    };
+
+    let r1 = exec_with_resolver(&handler_v1, req_args(), &mut host, &store, DEFAULT_FUEL)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "call 1 (pinned_v1): stdout={:?} kv={:?} results={:?}",
+        host.lines,
+        host.kv,
+        format_host_results(&r1)
+    );
+    host.lines.clear();
+
+    let r2 = exec_with_resolver(&handler_v1, req_args(), &mut host, &store, DEFAULT_FUEL)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "call 2 (pinned_v1): stdout={:?} kv={:?} results={:?}",
+        host.lines,
+        host.kv,
+        format_host_results(&r2)
+    );
+    host.lines.clear();
+
+    // Publish bump_counter_v2 (+10 instead of +1) and rebind "bump_counter"
+    let bump_v2_src = r#"(program [kv] ((%kv (cap kv)) (%key str)) -> ((cap kv) i64)
+  ((%kv1 %cur) (bedrock kv_get %kv %key))
+  (%ten (const i64 10))
+  (%next (prim add %cur %ten))
+  (%kv2 (bedrock kv_put %kv1 %key %next))
+  (results %kv2 %next))"#;
+    let bump_v2 = canonicalize_and_hash(&parse_program(bump_v2_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let v2_hash = store.put(&bump_v2).map_err(|e| e.to_string())?;
+    store
+        .bind_name("bump_counter", v2_hash)
+        .map_err(|e| e.to_string())?;
+
+    // Before propagation: handle_request stays pinned to v1_hash!
+    let pinned_hash = store
+        .resolve_name("handle_request")
+        .map_err(|e| e.to_string())?;
+    let pinned_prog = store.get(pinned_hash).map_err(|e| e.to_string())?;
+    let r3 = exec_with_resolver(&pinned_prog, req_args(), &mut host, &store, DEFAULT_FUEL)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "call 3 (still pinned_v1 after v2 publish): stdout={:?} kv={:?} results={:?}",
+        host.lines,
+        host.kv,
+        format_host_results(&r3)
+    );
+    host.lines.clear();
+
+    // Explicit selective propagation -> handle_request updates to v2_hash
+    let handler_v2 = store
+        .propagate("handle_request", v1_hash, v2_hash)
+        .map_err(|e| e.to_string())?;
+    let r4 = exec_with_resolver(&handler_v2, req_args(), &mut host, &store, DEFAULT_FUEL)
+        .map_err(|e| e.to_string())?;
+
+    println!("bump_counter_v1: {}", v1_hash.to_hex());
+    println!("bump_counter_v2: {}", v2_hash.to_hex());
+    println!("handle_request@v1: {}", hr_v1_hash.to_hex());
+    println!("handle_request@v2 (propagated_v2): {}", handler_v2.hash_hex());
+    println!(
+        "deps_of(handle_request@v2): {:?}",
+        store
+            .deps_of(SubgraphHash(handler_v2.hash))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|h| h.to_hex())
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "call 4 (propagated_v2): stdout={:?} kv={:?} results={:?}",
+        host.lines,
+        host.kv,
+        format_host_results(&r4)
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
 }
 
 fn cmd_step() -> Result<(), String> {

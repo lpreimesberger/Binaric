@@ -130,6 +130,21 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 NodeKind::BedrockCall(id) => {
                     id.assert_conserves_caps();
                 }
+                NodeKind::Call {
+                    target: _,
+                    arg_types,
+                    result_types,
+                    effects: _,
+                } => {
+                    if arg_types.len() > u16::MAX as usize
+                        || result_types.len() > u16::MAX as usize
+                    {
+                        return Err(CheckError::Structural(format!(
+                            "call node {:?} exceeds u16 port index limit",
+                            nid
+                        )));
+                    }
+                }
                 NodeKind::Gamma {
                     branches,
                     forwarded_types,
@@ -937,5 +952,102 @@ mod tests {
                 derived: EffectMask::IO,
             })
         );
+    }
+
+    #[test]
+    fn call_and_kv_bedrock_checks() {
+        use crate::ir::SubgraphHash;
+
+        // Valid Call with Cap(Kv) and EffectMask::KV, plus BedrockId::KvPut and KvGet
+        let mut prog = Program::new_with_holes(
+            EffectMask::KV,
+            vec![Type::Cap(ResourceId::Kv)],
+            vec![Type::Cap(ResourceId::Kv), Type::I64],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+        let k_key = NodeId(0);
+        let k_val = NodeId(1);
+        let put_id = NodeId(2);
+        let get_id = NodeId(3);
+        let call_id = NodeId(4);
+
+        prog.nodes.insert(
+            k_key,
+            Node {
+                id: k_key,
+                region: body,
+                kind: NodeKind::Const(Lit::Str("k".into())),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            k_val,
+            Node {
+                id: k_val,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(42)),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            put_id,
+            Node {
+                id: put_id,
+                region: body,
+                kind: NodeKind::BedrockCall(BedrockId::KvPut),
+                inputs: vec![
+                    SrcPort::RegionArg(body, 0),
+                    SrcPort::NodeOut(k_key, 0),
+                    SrcPort::NodeOut(k_val, 0),
+                ],
+            },
+        );
+        prog.nodes.insert(
+            get_id,
+            Node {
+                id: get_id,
+                region: body,
+                kind: NodeKind::BedrockCall(BedrockId::KvGet),
+                inputs: vec![SrcPort::NodeOut(put_id, 0), SrcPort::NodeOut(k_key, 0)],
+            },
+        );
+        prog.nodes.insert(
+            call_id,
+            Node {
+                id: call_id,
+                region: body,
+                kind: NodeKind::Call {
+                    target: SubgraphHash([7u8; 32]),
+                    arg_types: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                    result_types: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                    effects: EffectMask::KV,
+                },
+                inputs: vec![SrcPort::NodeOut(get_id, 0), SrcPort::NodeOut(get_id, 1)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![k_key, k_val, put_id, get_id, call_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(call_id, 0), SrcPort::NodeOut(call_id, 1)];
+
+        assert_eq!(check_commit(&prog), Ok(EffectMask::KV));
+
+        // Effect violation when declared_effects omits KV
+        prog.declared_effects = EffectMask::IO;
+        assert_eq!(
+            check_commit(&prog),
+            Err(CheckError::EffectViolation {
+                declared: EffectMask::IO,
+                derived: EffectMask::KV,
+            })
+        );
+
+        // Linear capability conservation violation on Call
+        prog.declared_effects = EffectMask::KV;
+        if let NodeKind::Call { result_types, .. } = &mut prog.nodes.get_mut(&call_id).unwrap().kind
+        {
+            *result_types = vec![Type::I64];
+        }
+        assert!(matches!(check_edit(&prog), Err(CheckError::Structural(_))));
     }
 }

@@ -1,5 +1,45 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubgraphHash(pub [u8; 32]);
+
+impl SubgraphHash {
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        if s.len() != 64 {
+            return Err(format!("expected 64 hex chars, got {}", s.len()));
+        }
+        let mut bytes = [0u8; 32];
+        for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+            let hi = (chunk[0] as char)
+                .to_digit(16)
+                .ok_or_else(|| format!("invalid hex digit at byte {i}"))?;
+            let lo = (chunk[1] as char)
+                .to_digit(16)
+                .ok_or_else(|| format!("invalid hex digit at byte {i}"))?;
+            bytes[i] = ((hi << 4) | lo) as u8;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl Serialize for SubgraphHash {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for SubgraphHash {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_hex(&s).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RegionId(pub u32);
@@ -10,6 +50,7 @@ pub struct NodeId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
     Stdout,
+    Kv,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -32,6 +73,7 @@ pub struct EffectMask(pub u64);
 impl EffectMask {
     pub const PURE: Self = Self(0);
     pub const IO: Self = Self(1 << 0);
+    pub const KV: Self = Self(1 << 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -97,24 +139,31 @@ impl PrimOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BedrockId {
     StdoutWrite,
+    KvGet,
+    KvPut,
 }
 
 impl BedrockId {
     pub fn input_types(&self) -> Vec<Type> {
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout), Type::Str],
+            BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::Str],
+            BedrockId::KvPut => vec![Type::Cap(ResourceId::Kv), Type::Str, Type::I64],
         }
     }
 
     pub fn output_types(&self) -> Vec<Type> {
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout)],
+            BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::I64],
+            BedrockId::KvPut => vec![Type::Cap(ResourceId::Kv)],
         }
     }
 
     pub fn effect(&self) -> EffectMask {
         match self {
             BedrockId::StdoutWrite => EffectMask::IO,
+            BedrockId::KvGet | BedrockId::KvPut => EffectMask::KV,
         }
     }
 
@@ -146,6 +195,12 @@ pub enum NodeKind {
     Const(Lit),
     PrimOp(PrimOp),
     BedrockCall(BedrockId),
+    Call {
+        target: SubgraphHash,
+        arg_types: Vec<Type>,
+        result_types: Vec<Type>,
+        effects: EffectMask,
+    },
     Gamma {
         branches: [RegionId; 2],
         forwarded_types: Vec<Type>,
@@ -163,6 +218,12 @@ pub enum NodeBlueprint {
     Const(Lit),
     PrimOp(PrimOp),
     BedrockCall(BedrockId),
+    Call {
+        target: SubgraphHash,
+        arg_types: Vec<Type>,
+        result_types: Vec<Type>,
+        effects: EffectMask,
+    },
     Gamma {
         forwarded_types: Vec<Type>,
         output_types: Vec<Type>,
@@ -178,6 +239,7 @@ impl NodeBlueprint {
             NodeBlueprint::Const(_) => Vec::new(),
             NodeBlueprint::PrimOp(op) => op.input_types().to_vec(),
             NodeBlueprint::BedrockCall(id) => id.input_types(),
+            NodeBlueprint::Call { arg_types, .. } => arg_types.clone(),
             NodeBlueprint::Gamma { forwarded_types, .. } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
                 v.push(Type::Bool);
@@ -193,6 +255,7 @@ impl NodeBlueprint {
             NodeBlueprint::Const(lit) => vec![lit.ty()],
             NodeBlueprint::PrimOp(op) => vec![op.output_type()],
             NodeBlueprint::BedrockCall(id) => id.output_types(),
+            NodeBlueprint::Call { result_types, .. } => result_types.clone(),
             NodeBlueprint::Gamma { output_types, .. } => output_types.clone(),
             NodeBlueprint::Theta { loop_types } => loop_types.clone(),
         }
@@ -202,6 +265,7 @@ impl NodeBlueprint {
     pub fn leaf_effect(&self) -> EffectMask {
         match self {
             NodeBlueprint::BedrockCall(id) => id.effect(),
+            NodeBlueprint::Call { effects, .. } => *effects,
             _ => EffectMask::PURE,
         }
     }
@@ -221,6 +285,7 @@ impl Node {
             NodeKind::Const(_) | NodeKind::Hole(_) => Vec::new(),
             NodeKind::PrimOp(op) => op.input_types().to_vec(),
             NodeKind::BedrockCall(id) => id.input_types(),
+            NodeKind::Call { arg_types, .. } => arg_types.clone(),
             NodeKind::Gamma { forwarded_types, .. } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
                 v.push(Type::Bool);
@@ -236,6 +301,7 @@ impl Node {
             NodeKind::Const(lit) => vec![lit.ty()],
             NodeKind::PrimOp(op) => vec![op.output_type()],
             NodeKind::BedrockCall(id) => id.output_types(),
+            NodeKind::Call { result_types, .. } => result_types.clone(),
             NodeKind::Gamma { output_types, .. } => output_types.clone(),
             NodeKind::Theta { loop_types, .. } => loop_types.clone(),
             NodeKind::Hole(ty) => vec![*ty],
@@ -457,6 +523,7 @@ impl Program {
         match &node.kind {
             NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => EffectMask::PURE,
             NodeKind::BedrockCall(id) => id.effect(),
+            NodeKind::Call { effects, .. } => *effects,
             NodeKind::Gamma { branches, .. } => self
                 .region_effect(branches[0])
                 .union(self.region_effect(branches[1])),
@@ -549,5 +616,16 @@ impl Program {
             }
         }
         false
+    }
+
+    /// Returns all unique `SubgraphHash` targets referenced by `NodeKind::Call` nodes.
+    pub fn call_targets(&self) -> BTreeSet<SubgraphHash> {
+        let mut out = BTreeSet::new();
+        for node in self.nodes.values() {
+            if let NodeKind::Call { target, .. } = &node.kind {
+                out.insert(*target);
+            }
+        }
+        out
     }
 }

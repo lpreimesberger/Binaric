@@ -249,6 +249,8 @@ impl Editor {
         }
 
         candidates.push(NodeBlueprint::BedrockCall(BedrockId::StdoutWrite));
+        candidates.push(NodeBlueprint::BedrockCall(BedrockId::KvGet));
+        candidates.push(NodeBlueprint::BedrockCall(BedrockId::KvPut));
 
         let gamma_forwarded = if hole_ty.is_linear() {
             vec![hole_ty]
@@ -1014,6 +1016,17 @@ fn instantiate_blueprint(
         NodeBlueprint::Const(lit) => NodeKind::Const(lit),
         NodeBlueprint::PrimOp(op) => NodeKind::PrimOp(op),
         NodeBlueprint::BedrockCall(id) => NodeKind::BedrockCall(id),
+        NodeBlueprint::Call {
+            target,
+            arg_types,
+            result_types,
+            effects,
+        } => NodeKind::Call {
+            target,
+            arg_types,
+            result_types,
+            effects,
+        },
         NodeBlueprint::Gamma {
             forwarded_types,
             output_types,
@@ -1241,5 +1254,304 @@ mod tests {
             })
             .unwrap();
         editor.commit().expect("spliced linear graph commits cleanly");
+    }
+
+    #[test]
+    fn test_multi_capability_isolation_and_kv_legal_ops() {
+        // 1. Cap(Stdout) and Cap(Kv) never leak into each other's legal_sources.
+        let mut both_editor = Editor::new(
+            EffectMask::IO.union(EffectMask::KV),
+            vec![
+                Type::Cap(ResourceId::Stdout),
+                Type::Cap(ResourceId::Kv),
+                Type::Str,
+            ],
+            vec![Type::Cap(ResourceId::Stdout), Type::Cap(ResourceId::Kv)],
+        );
+        let root = both_editor.program().body;
+
+        let stdout_sources = both_editor.legal_sources(DstPort::RegionResult(root, 0));
+        assert_eq!(stdout_sources.in_region, vec![SrcPort::RegionArg(root, 0)]);
+        assert!(stdout_sources.capture_outer.is_empty());
+
+        let kv_sources = both_editor.legal_sources(DstPort::RegionResult(root, 1));
+        assert_eq!(kv_sources.in_region, vec![SrcPort::RegionArg(root, 1)]);
+        assert!(kv_sources.capture_outer.is_empty());
+
+        // Cross-capability wiring is rejected and reports only matching capability sources.
+        let cross_err = both_editor
+            .apply(EditOp::Wire {
+                src: SrcPort::RegionArg(root, 1),
+                dst: DstPort::RegionResult(root, 0),
+            })
+            .unwrap_err();
+        assert_eq!(
+            cross_err.legal_sources.unwrap().in_region,
+            vec![SrcPort::RegionArg(root, 0)]
+        );
+
+        // Add KvGet and StdoutWrite nodes and check their outputs remain capability-isolated.
+        let kv_get_nid = match both_editor
+            .apply(EditOp::AddNode {
+                region: root,
+                blueprint: NodeBlueprint::BedrockCall(BedrockId::KvGet),
+            })
+            .unwrap()
+        {
+            EditOutcome::Edited { created_nodes, .. } => created_nodes[0],
+            _ => panic!("expected Edited"),
+        };
+        let stdout_nid = match both_editor
+            .apply(EditOp::AddNode {
+                region: root,
+                blueprint: NodeBlueprint::BedrockCall(BedrockId::StdoutWrite),
+            })
+            .unwrap()
+        {
+            EditOutcome::Edited { created_nodes, .. } => created_nodes[0],
+            _ => panic!("expected Edited"),
+        };
+
+        let stdout_sources_after = both_editor.legal_sources(DstPort::RegionResult(root, 0));
+        assert!(stdout_sources_after
+            .in_region
+            .contains(&SrcPort::NodeOut(stdout_nid, 0)));
+        assert!(!stdout_sources_after
+            .in_region
+            .contains(&SrcPort::NodeOut(kv_get_nid, 0)));
+
+        let kv_sources_after = both_editor.legal_sources(DstPort::RegionResult(root, 1));
+        assert!(kv_sources_after
+            .in_region
+            .contains(&SrcPort::NodeOut(kv_get_nid, 0)));
+        assert!(!kv_sources_after
+            .in_region
+            .contains(&SrcPort::NodeOut(stdout_nid, 0)));
+
+        // 2. KvGet / KvPut appear in legal_ops ONLY when EffectMask::KV is declared.
+        for effects in [EffectMask::PURE, EffectMask::IO] {
+            let editor = Editor::new(
+                effects,
+                vec![Type::Cap(ResourceId::Kv), Type::Cap(ResourceId::Stdout)],
+                vec![
+                    Type::Cap(ResourceId::Kv),
+                    Type::I64,
+                    Type::Cap(ResourceId::Stdout),
+                ],
+            );
+            let holes = editor.open_holes();
+            for (hid, hole_ty, _) in holes {
+                let ops = editor.legal_ops(hid);
+                assert!(
+                    ops.iter().all(|t| !matches!(
+                        t.blueprint,
+                        NodeBlueprint::BedrockCall(BedrockId::KvGet | BedrockId::KvPut)
+                    )),
+                    "KV ops leaked into {effects:?} for hole type {hole_ty:?}"
+                );
+                if effects == EffectMask::IO && hole_ty == Type::Cap(ResourceId::Stdout) {
+                    assert!(ops.iter().any(|t| {
+                        t.blueprint == NodeBlueprint::BedrockCall(BedrockId::StdoutWrite)
+                            && t.matching_out_ports == vec![0]
+                    }));
+                } else {
+                    assert!(ops
+                        .iter()
+                        .all(|t| t.blueprint != NodeBlueprint::BedrockCall(BedrockId::StdoutWrite)));
+                }
+            }
+        }
+
+        // With EffectMask::KV declared:
+        let kv_editor = Editor::new(
+            EffectMask::KV,
+            vec![Type::Cap(ResourceId::Kv)],
+            vec![
+                Type::Cap(ResourceId::Kv),
+                Type::I64,
+                Type::Cap(ResourceId::Stdout),
+            ],
+        );
+        let holes = kv_editor.open_holes();
+        let kv_hole = holes.iter().find(|h| h.1 == Type::Cap(ResourceId::Kv)).unwrap().0;
+        let i64_hole = holes.iter().find(|h| h.1 == Type::I64).unwrap().0;
+        let stdout_hole = holes
+            .iter()
+            .find(|h| h.1 == Type::Cap(ResourceId::Stdout))
+            .unwrap()
+            .0;
+
+        let kv_hole_ops = kv_editor.legal_ops(kv_hole);
+        assert!(kv_hole_ops.iter().any(|t| {
+            t.blueprint == NodeBlueprint::BedrockCall(BedrockId::KvGet)
+                && t.matching_out_ports == vec![0]
+        }));
+        assert!(kv_hole_ops.iter().any(|t| {
+            t.blueprint == NodeBlueprint::BedrockCall(BedrockId::KvPut)
+                && t.matching_out_ports == vec![0]
+        }));
+        assert!(kv_hole_ops
+            .iter()
+            .all(|t| t.blueprint != NodeBlueprint::BedrockCall(BedrockId::StdoutWrite)));
+
+        let i64_hole_ops = kv_editor.legal_ops(i64_hole);
+        assert!(i64_hole_ops.iter().any(|t| {
+            t.blueprint == NodeBlueprint::BedrockCall(BedrockId::KvGet)
+                && t.matching_out_ports == vec![1]
+        }));
+        assert!(i64_hole_ops
+            .iter()
+            .all(|t| t.blueprint != NodeBlueprint::BedrockCall(BedrockId::KvPut)));
+
+        let stdout_hole_ops = kv_editor.legal_ops(stdout_hole);
+        assert!(stdout_hole_ops
+            .iter()
+            .all(|t| !matches!(t.blueprint, NodeBlueprint::BedrockCall(_))));
+    }
+
+    #[test]
+    fn test_add_node_and_splice_hole_with_call_blueprint() {
+        use crate::ir::SubgraphHash;
+
+        // AddNode with NodeBlueprint::Call creates typed input holes and wires cleanly.
+        let mut editor = Editor::new(
+            EffectMask::KV,
+            vec![Type::Cap(ResourceId::Kv), Type::Str],
+            vec![Type::Cap(ResourceId::Kv), Type::I64],
+        );
+        let root = editor.program().body;
+        let target = SubgraphHash([0xab; 32]);
+        let call_bp = NodeBlueprint::Call {
+            target,
+            arg_types: vec![Type::Cap(ResourceId::Kv), Type::Str],
+            result_types: vec![Type::Cap(ResourceId::Kv), Type::I64],
+            effects: EffectMask::KV,
+        };
+
+        let (call_nid, created_holes) = match editor
+            .apply(EditOp::AddNode {
+                region: root,
+                blueprint: call_bp,
+            })
+            .unwrap()
+        {
+            EditOutcome::Edited {
+                created_nodes,
+                created_holes,
+                ..
+            } => {
+                assert_eq!(created_nodes.len(), 1);
+                (created_nodes[0], created_holes)
+            }
+            _ => panic!("expected Edited"),
+        };
+
+        assert_eq!(created_holes.len(), 2);
+        assert_eq!(
+            editor.program().nodes[&created_holes[0]].kind,
+            NodeKind::Hole(Type::Cap(ResourceId::Kv))
+        );
+        assert_eq!(
+            editor.program().nodes[&created_holes[1]].kind,
+            NodeKind::Hole(Type::Str)
+        );
+        assert_eq!(
+            editor.program().nodes[&call_nid].kind,
+            NodeKind::Call {
+                target,
+                arg_types: vec![Type::Cap(ResourceId::Kv), Type::Str],
+                result_types: vec![Type::Cap(ResourceId::Kv), Type::I64],
+                effects: EffectMask::KV,
+            }
+        );
+
+        // Wire inputs and outputs of the Call node cleanly.
+        editor
+            .apply(EditOp::Wire {
+                src: SrcPort::RegionArg(root, 0),
+                dst: DstPort::NodeIn(call_nid, 0),
+            })
+            .unwrap();
+        editor
+            .apply(EditOp::Wire {
+                src: SrcPort::RegionArg(root, 1),
+                dst: DstPort::NodeIn(call_nid, 1),
+            })
+            .unwrap();
+        editor
+            .apply(EditOp::Wire {
+                src: SrcPort::NodeOut(call_nid, 0),
+                dst: DstPort::RegionResult(root, 0),
+            })
+            .unwrap();
+        editor
+            .apply(EditOp::Wire {
+                src: SrcPort::NodeOut(call_nid, 1),
+                dst: DstPort::RegionResult(root, 1),
+            })
+            .unwrap();
+        assert!(editor.open_holes().is_empty());
+        assert!(editor.open_linear_obligations().is_empty());
+
+        // SpliceHole with NodeBlueprint::Call replaces the hole and creates typed input holes.
+        let mut splice_editor = Editor::new(
+            EffectMask::PURE,
+            vec![Type::I64, Type::Bool],
+            vec![Type::I64],
+        );
+        let splice_root = splice_editor.program().body;
+        let initial_hole = splice_editor.open_holes()[0].0;
+        let pure_target = SubgraphHash([0x11; 32]);
+        let (spliced_nid, spliced_holes) = match splice_editor
+            .apply(EditOp::SpliceHole {
+                hole: initial_hole,
+                blueprint: NodeBlueprint::Call {
+                    target: pure_target,
+                    arg_types: vec![Type::I64, Type::Bool],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                out_port: 0,
+            })
+            .unwrap()
+        {
+            EditOutcome::Edited {
+                created_nodes,
+                created_holes,
+                ..
+            } => {
+                assert_eq!(created_nodes.len(), 1);
+                (created_nodes[0], created_holes)
+            }
+            _ => panic!("expected Edited"),
+        };
+
+        assert_eq!(spliced_holes.len(), 2);
+        assert_eq!(
+            splice_editor.program().nodes[&spliced_holes[0]].kind,
+            NodeKind::Hole(Type::I64)
+        );
+        assert_eq!(
+            splice_editor.program().nodes[&spliced_holes[1]].kind,
+            NodeKind::Hole(Type::Bool)
+        );
+        assert_eq!(
+            splice_editor.program().src_of_dst(DstPort::RegionResult(splice_root, 0)),
+            Some(SrcPort::NodeOut(spliced_nid, 0))
+        );
+
+        splice_editor
+            .apply(EditOp::Wire {
+                src: SrcPort::RegionArg(splice_root, 0),
+                dst: DstPort::NodeIn(spliced_nid, 0),
+            })
+            .unwrap();
+        splice_editor
+            .apply(EditOp::Wire {
+                src: SrcPort::RegionArg(splice_root, 1),
+                dst: DstPort::NodeIn(spliced_nid, 1),
+            })
+            .unwrap();
+        assert!(splice_editor.open_holes().is_empty());
     }
 }

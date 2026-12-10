@@ -4,6 +4,7 @@ pub mod hash;
 pub mod interp;
 pub mod ir;
 pub mod sexpr;
+pub mod store;
 
 use edit::{EditOp, EditOutcome, EditTrace, Editor};
 use ir::{

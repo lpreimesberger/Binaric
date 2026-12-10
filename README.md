@@ -2,7 +2,7 @@
 
 > **Stop shoving graphs into text just so AI and compilers can parse them back into graphs.**
 
-[![Status: v0.1 Vertical Slice](https://img.shields.io/badge/status-v0.1%20working%20vertical%20slice-brightgreen)](#quickstart)
+[![Status: v0.2 Bytecode VM + LLVM 18 Native + Store](https://img.shields.io/badge/status-v0.2%20VM%20%2B%20LLVM%2018%20%2B%20Store-brightgreen)](#quickstart)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
 Human programming languages serialize rich multi-dimensional program structure into 1D text—forcing compilers and AI models alike to waste cycles rediscovering scope, dataflow, and side effects.
@@ -13,23 +13,33 @@ Human programming languages serialize rich multi-dimensional program structure i
 
 ## Why Binaric?
 
-* **Structured RVSDG Graphs, Not Spaghetti Text:** Programs are **Regionalized Value State Dependence Graphs** (`gamma` branches, `theta` post-tested loops). Every region interior is a strict DAG with positional boundaries—zero back-edge hacks, O(1) region-scoping, and clean lowering to interpreters or LLVM/MLIR.
-* **Linear Capabilities (`Cap<Stdout>`):** Pure by default. Side effects require threading explicit linear capability tokens through RVSDG state edges. Use-after-move and dropped capabilities are structurally rejected—not caught at 3am in prod.
-* **Hole-Aware Masked Editing (`0%` Invalid States):** Inspired by Hazel, models edit graphs sequentially through atomic ops (`AddNode`, `Wire`, `SpliceHole`, `CaptureOuter`, `DeleteNode`, `Rollback`, `Commit`) over explicit **typed holes** and live `legal_sources` / `legal_ops` masks.
-* **Deterministic Content-Addressed Identity:** Committed subgraphs pass through `DCE -> intra-region CSE -> port-ordered Kahn's sort` before hashing to a 32-byte **BLAKE3** digest. Permute independent nodes or insert dead code and you get the exact same canonical bytes and hash.
+* **Structured RVSDG Graphs & Content-Addressed Calls:** Programs are **Regionalized Value State Dependence Graphs** (`gamma` branches, `theta` post-tested loops, hash-addressed `Call` nodes). Every region interior is a strict DAG with positional boundaries—zero back-edge hacks, O(1) region-scoping, and clean lowering to bytecode or LLVM IR.
+* **Linear Capabilities (`Cap<Stdout>`, `Cap<Kv>`):** Pure by default. Side effects require threading explicit linear capability tokens through RVSDG state edges. Use-after-move, multi-capability leaks, and dropped capabilities are structurally rejected at edit/commit time and enforced at runtime.
+* **Hole-Aware Masked Editing (`0%` Invalid States):** Inspired by Hazel, models edit graphs sequentially through atomic ops (`AddNode`, `Wire`, `SpliceHole`, `SpliceEdge`, `CaptureOuter`, `DeleteNode`, `Rollback`, `Commit`) over explicit **typed holes**, live `legal_sources` / `legal_ops` masks, and persistent `session` workflows.
+* **Content-Addressed Identity & `.binaric/` Store:** Committed subgraphs pass through `DCE -> intra-region CSE -> port-ordered Kahn's sort` before hashing to a 32-byte **BLAKE3** digest. The `.binaric/` object store tracks named manifests for Unison-style selective propagation and clean 3-way merges.
+* **Dual Backends (`BIRC` Bytecode VM + LLVM 18 Native ELF):** Lower committed graphs to compact `BIRC` v1 bytecode with `CrashProvenance` source maps, or compile transitive call graphs via LLVM 18 opaque-pointer IR and `clang -O2` to standalone native ELF binaries—verified 3-way identical against the direct RVSDG interpreter.
 
 ---
 
 ## Quickstart
 
-Requires Rust (`1.89+` tested).
+Requires Rust (`1.89+` tested) and `clang` (`18+` tested) + `llc` for native LLVM ELF compilation (`emit-ll`, `compile`, `bench-backends`).
 
 ```bash
 # Synthesize hello_loop from a single typed Hole via masked Editor ops,
 # print its canonical S-expression + BLAKE3 hash, and execute n=0 and n=3:
 cargo run -- demo
 
-# Run the full suite (33 unit tests + 6 end-to-end acceptance tests):
+# Run the Phase 2B content-addressed cloud-function store & propagation demo:
+cargo run -- store demo-cloud
+
+# Benchmark and verify 3-way equivalence (RVSDG interpreter == BIRC VM == LLVM 18 ELF):
+cargo run -- bench-backends
+
+# Compile hello_loop to a standalone native ELF binary and run it:
+cargo run -- compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
+
+# Run the full test suite (75 tests: 58 unit + 7 v0.1 acceptance + 6 Phase 2B + 4 Phase 2C):
 cargo test
 ```
 
@@ -43,6 +53,15 @@ run(n=0) -> stdout=[], results=[Cap(Stdout)]
 run(n=3) -> stdout=["hello", "world", "hello"], results=[Cap(Stdout)]
 ```
 
+Running `cargo run -- bench-backends` verifies exact 3-way execution parity across all backends:
+
+```text
+Program          BIRC(exec) BIRC(full)  ELF(bytes)    3-Way Match
+hello_loop              292       1860       16704           PASS
+sum_to_n                213       1242       16688           PASS
+handle_request          228        816       16784           PASS
+```
+
 ### CLI Commands
 
 | Command | What it does |
@@ -52,6 +71,12 @@ run(n=3) -> stdout=["hello", "world", "hello"], results=[Cap(Stdout)]
 | `binaric run <file.sexpr> <n>` | Parses, commits, and executes on the direct RVSDG interpreter (fuel-bounded). |
 | `binaric replay <trace.json> [n]` | Replays a serialized JSON `EditTrace` deterministically and optionally executes the committed program. |
 | `binaric step` | Interactive JSON-line stepping loop emitting S-expr, open holes, open linear obligations, and `legal_sources`/`legal_ops` after every edit—ready to drop straight into an LLM tool-call loop. |
+| `binaric session <new\|from-demo\|show\|apply\|inspect\|run\|help>` | Persistent stateful `Editor` sessions saved across invocations for incremental multi-turn editing. |
+| `binaric store <put\|list\|show\|run\|propagate\|demo-cloud\|help>` | Content-addressed `.binaric/` object store, named manifests, selective dependency propagation, and cloud-function demo. |
+| `binaric bytecode <file.sexpr\|demo> [--store <dir>] [--run <args...>]` | Compiles a committed graph (with transitive `.binaric/` callees) into `BIRC` v1 bytecode and optionally executes it on the bytecode VM. |
+| `binaric emit-ll <file.sexpr\|demo> [--store <dir>]` | Lowers a committed graph and its transitive callees to LLVM 18 opaque-pointer IR with provenance comments. |
+| `binaric compile <file.sexpr\|demo> -o <out_bin> [--store <dir>]` | Lowers to LLVM 18 IR, links with the C99 capability shim, and compiles via `clang -O2` to a native executable. |
+| `binaric bench-backends` | Compiles and cross-checks `hello_loop`, `sum_to_n`, and `handle_request` across RVSDG interpreter, `BIRC` VM, and native ELF. |
 
 ---
 
@@ -103,19 +128,24 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 * [`src/ir.rs`](src/ir.rs) — RVSDG IR, types, `EffectMask`, `NodeBlueprint`, and region locality primitives
 * [`src/check.rs`](src/check.rs) — `check_edit` and `check_commit` verifiers
 * [`src/hash.rs`](src/hash.rs) — Intra-region DCE, fixed-point CSE, port-ordered Kahn's sort, and BLAKE3 hashing
-* [`src/edit.rs`](src/edit.rs) — Hole-aware `Editor`, undo trail, live masks, and `EditTrace` replay
-* [`src/interp.rs`](src/interp.rs) — Direct region-walking interpreter with minted capability tokens and fuel bounds
+* [`src/edit.rs`](src/edit.rs) — Hole-aware `Editor`, `SpliceEdge`, undo trail, live masks, and `EditTrace` replay
+* [`src/interp.rs`](src/interp.rs) — Direct region-walking interpreter with minted capability tokens (`Cap<Stdout>`, `Cap<Kv>`) and fuel bounds
 * [`src/sexpr.rs`](src/sexpr.rs) — Round-tripping typed S-expression printer and parser
-* [`src/main.rs`](src/main.rs) — CLI (`demo`, `check`, `run`, `replay`, `step`)
+* [`src/store.rs`](src/store.rs) — Content-addressed `.binaric/` object store, name manifests, selective propagation, and 3-way merge
+* [`src/bytecode.rs`](src/bytecode.rs) — Compact `BIRC` v1 bytecode compiler, flat register VM, runtime capability checks, and `CrashProvenance` source maps
+* [`src/llvm.rs`](src/llvm.rs) — Transitive call discovery, LLVM 18 opaque-pointer IR lowering with provenance comments, C99 capability shim, and `clang -O2` compilation
+* [`src/main.rs`](src/main.rs) — CLI (`demo`, `check`, `run`, `replay`, `step`, `session`, `store`, `bytecode`, `emit-ll`, `compile`, `bench-backends`)
 * [`tests/acceptance.rs`](tests/acceptance.rs) — v0.1 acceptance suite
+* [`tests/phase2b.rs`](tests/phase2b.rs) — Phase 2B store, selective propagation, multi-capability isolation, and 3-way merge suite
+* [`tests/phase2c.rs`](tests/phase2c.rs) — Phase 2C 3-way differential equivalence, `BIRC` roundtrip, crash provenance, and native compile suite
 
 ---
 
 ## Roadmap
 
 * **Phase 1 — Verifiable Core (`v0.1`, done):** RVSDG core IR, `⊢_edit` / `⊢_commit`, masked hole-aware editor, deterministic BLAKE3 hashing, direct interpreter, round-tripping typed S-expressions, and interactive `step` harness.
-* **Phase 2 — Storage, Tooling & Native Compilation (`v0.2`):** Canonical binary serialization, Unison-style unhashed name manifests for selective propagation and clean Git merges, LLVM/MLIR lowering with binary-to-node provenance source maps, and LLM graph-vs-text edit benchmarks.
-* **Phase 3 — Edge Runtime & Native AI (`v0.3+`):** Scheduled microcontroller bytecode (ESP32 XIP + capability-safe OTA hot-swaps), attested compliance/CBOM queries, and native hierarchical graph models trained on verified edit traces.
+* **Phase 2 — Storage, Tooling & Native Compilation (`v0.2`, done):** `.binaric/` content-addressed object store with Unison-style selective propagation and 3-way manifest merges, stateful `session` editing with `SpliceEdge`, multi-capability isolation (`Cap<Stdout>` + `Cap<Kv>`), compact `BIRC` v1 bytecode VM with `CrashProvenance` source maps, and LLVM 18 opaque-pointer native ELF compilation verified 3-way equivalent.
+* **Phase 3 — Edge Runtime & Native AI (`v0.3+`):** `#![no_std]` ESP32 XIP bytecode VM + capability-safe OTA hot-swaps, attested crypto/CBOM provenance audit pipelines, binary DWARF / FlatBuffers serialization, and native hierarchical graph models trained on verified edit traces.
 
 ---
 

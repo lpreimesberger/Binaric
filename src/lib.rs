@@ -1,8 +1,10 @@
+pub mod bytecode;
 pub mod check;
 pub mod edit;
 pub mod hash;
 pub mod interp;
 pub mod ir;
+pub mod llvm;
 pub mod sexpr;
 pub mod store;
 

@@ -1,10 +1,14 @@
+use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
-use binaric::hash::canonicalize_and_hash;
+use binaric::hash::{canonicalize_and_hash, CommittedProgram};
 use binaric::hello_loop_trace;
-use binaric::interp::{exec, exec_with_resolver, HostArg, HostResult, RecordingHost};
+use binaric::interp::{
+    exec, exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost, SubgraphResolver,
+};
 use binaric::ir::{DstPort, EffectMask, NodeId, RegionId, ResourceId, SrcPort, SubgraphHash, Type};
+use binaric::llvm::{compile_to_native, emit_llvm_module};
 use binaric::sexpr::{parse_program, print_program};
 use binaric::store::Store;
 use serde::{Deserialize, Serialize};
@@ -12,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
-use std::process;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
 
 const DEFAULT_FUEL: u64 = 10_000;
 
@@ -61,6 +65,10 @@ fn run_cli() -> Result<(), String> {
         Some("step") => cmd_step(),
         Some("session") => cmd_session(&args[2..]),
         Some("store") => cmd_store(&args[2..]),
+        Some("bytecode") => cmd_bytecode(&args[2..]),
+        Some("emit-ll") => cmd_emit_ll(&args[2..]),
+        Some("compile") => cmd_compile(&args[2..]),
+        Some("bench-backends") => cmd_bench_backends(),
         _ => Err(usage()),
     }
 }
@@ -75,6 +83,10 @@ fn usage() -> String {
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|inspect|run|help> ...",
         "  binaric store <put|list|show|run|propagate|demo-cloud|help> [--store <dir>] ...",
+        "  binaric bytecode <file.sexpr|demo> [--store <dir>] [--run <args...>]",
+        "  binaric emit-ll <file.sexpr|demo> [--store <dir>]",
+        "  binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]",
+        "  binaric bench-backends",
     ]
     .join("\n")
 }
@@ -1004,5 +1016,391 @@ fn cmd_step() -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+fn load_target_and_resolver(
+    target: &str,
+    store_dir: Option<&Path>,
+) -> Result<(CommittedProgram, Option<Store>), String> {
+    let store = match store_dir {
+        Some(dir) => Some(Store::open(dir).map_err(|e| e.to_string())?),
+        None => None,
+    };
+
+    if target == "demo" {
+        let trace = hello_loop_trace();
+        let (_ed, committed) = Editor::replay_trace(&trace)
+            .map_err(|rej| format!("demo replay failed: {}", rej.reason))?;
+        return Ok((committed, store));
+    }
+
+    if let Some(ref st) = store {
+        if !Path::new(target).exists() {
+            if let Ok(hash) = st.resolve_name(target) {
+                let committed = st.get(hash).map_err(|e| e.to_string())?;
+                return Ok((committed, store));
+            }
+        }
+    }
+
+    let src =
+        fs::read_to_string(target).map_err(|e| format!("failed to read '{target}': {e}"))?;
+    let prog = parse_program(&src).map_err(|e| e.to_string())?;
+    let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
+    Ok((committed, store))
+}
+
+fn split_optional_store(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    let mut store_dir = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--store" {
+            let dir = args
+                .get(i + 1)
+                .ok_or_else(|| "--store requires a directory path".to_string())?;
+            store_dir = Some(PathBuf::from(dir));
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    Ok((store_dir, rest))
+}
+
+fn cmd_bytecode(args: &[String]) -> Result<(), String> {
+    let (store_dir, rest) = split_optional_store(args)?;
+    let target = rest
+        .first()
+        .ok_or_else(|| "usage: binaric bytecode <file.sexpr|demo> [--store <dir>] [--run <args...>]".to_string())?;
+
+    let (committed, store_opt) = load_target_and_resolver(target, store_dir.as_deref())?;
+    let image = compile_to_bytecode(&committed);
+    let exec_bytes = image.to_exec_bytes();
+    let full_bytes = image.to_bytes();
+
+    let run_pos = rest.iter().position(|a| a == "--run");
+    if let Some(idx) = run_pos {
+        let raw_args = &rest[idx + 1..];
+        if raw_args.len() != image.arg_types.len() {
+            return Err(format!(
+                "program expects {} argument(s) ({:?}), got {}",
+                image.arg_types.len(),
+                image.arg_types,
+                raw_args.len()
+            ));
+        }
+        let host_args = raw_args
+            .iter()
+            .zip(image.arg_types.iter())
+            .enumerate()
+            .map(|(i, (raw, &ty))| parse_host_arg(raw, ty, i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let resolver: &dyn SubgraphResolver = match &store_opt {
+            Some(st) => st,
+            None => &EmptyResolver,
+        };
+        let mut host = RecordingHost::default();
+        let results = vm_exec(&image, host_args, &mut host, resolver, DEFAULT_FUEL)
+            .map_err(|e| format!("{e}"))?;
+
+        #[derive(Serialize)]
+        struct BytecodeRunOut {
+            hash: String,
+            exec_bytes: usize,
+            full_bytes_with_sourcemap: usize,
+            num_instrs: usize,
+            num_regs: u16,
+            stdout: Vec<String>,
+            kv: BTreeMap<String, i64>,
+            results: Vec<String>,
+        }
+        let out = BytecodeRunOut {
+            hash: committed.hash_hex(),
+            exec_bytes: exec_bytes.len(),
+            full_bytes_with_sourcemap: full_bytes.len(),
+            num_instrs: image.code.len(),
+            num_regs: image.num_regs,
+            stdout: host.lines,
+            kv: host.kv,
+            results: format_host_results(&results),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        #[derive(Serialize)]
+        struct BytecodeOut {
+            hash: String,
+            exec_bytes: usize,
+            full_bytes_with_sourcemap: usize,
+            num_instrs: usize,
+            num_regs: u16,
+        }
+        let out = BytecodeOut {
+            hash: committed.hash_hex(),
+            exec_bytes: exec_bytes.len(),
+            full_bytes_with_sourcemap: full_bytes.len(),
+            num_instrs: image.code.len(),
+            num_regs: image.num_regs,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
+}
+
+fn cmd_emit_ll(args: &[String]) -> Result<(), String> {
+    let (store_dir, rest) = split_optional_store(args)?;
+    let target = rest
+        .first()
+        .ok_or_else(|| "usage: binaric emit-ll <file.sexpr|demo> [--store <dir>]".to_string())?;
+    let (committed, store_opt) = load_target_and_resolver(target, store_dir.as_deref())?;
+    let resolver: &dyn SubgraphResolver = match &store_opt {
+        Some(st) => st,
+        None => &EmptyResolver,
+    };
+    let module = emit_llvm_module(&committed, resolver).map_err(|e| e.to_string())?;
+    print!("{}", module.ir_text);
+    Ok(())
+}
+
+fn cmd_compile(args: &[String]) -> Result<(), String> {
+    let (store_dir, rest) = split_optional_store(args)?;
+    let mut target: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "-o" {
+            let p = rest
+                .get(i + 1)
+                .ok_or_else(|| "-o requires an output path".to_string())?;
+            out_path = Some(p.as_str());
+            i += 2;
+        } else if target.is_none() {
+            target = Some(rest[i].as_str());
+            i += 1;
+        } else {
+            return Err("usage: binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]".to_string());
+        }
+    }
+
+    let target = target
+        .ok_or_else(|| "usage: binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]".to_string())?;
+    let out_path = out_path
+        .ok_or_else(|| "usage: binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]".to_string())?;
+
+    let (committed, store_opt) = load_target_and_resolver(target, store_dir.as_deref())?;
+    let resolver: &dyn SubgraphResolver = match &store_opt {
+        Some(st) => st,
+        None => &EmptyResolver,
+    };
+    let report =
+        compile_to_native(&committed, resolver, Path::new(out_path)).map_err(|e| e.to_string())?;
+
+    #[derive(Serialize)]
+    struct CompileReportJson {
+        root_hash: String,
+        output_path: String,
+        ir_lines: usize,
+        binary_bytes: u64,
+        functions_compiled: usize,
+    }
+    let json_out = CompileReportJson {
+        root_hash: report.root_hash.to_hex(),
+        output_path: report.output_path.display().to_string(),
+        ir_lines: report.ir_lines,
+        binary_bytes: report.binary_bytes,
+        functions_compiled: report.functions_compiled,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json_out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn format_combined_output(stdout_lines: &[String], results: &[HostResult]) -> String {
+    let mut lines = stdout_lines.to_vec();
+    for r in results {
+        match r {
+            HostResult::I64(v) => lines.push(v.to_string()),
+            HostResult::Bool(b) => lines.push(b.to_string()),
+            HostResult::Str(s) => lines.push(s.clone()),
+            HostResult::Cap(_) => {}
+        }
+    }
+    lines.join("\n")
+}
+
+fn cmd_bench_backends() -> Result<(), String> {
+    let tmp_dir = std::env::temp_dir().join(format!("binaric_bench_backends_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let store = Store::open(&tmp_dir).map_err(|e| e.to_string())?;
+
+    // 1. hello_loop
+    let trace = hello_loop_trace();
+    let (_ed, hello_prog) = Editor::replay_trace(&trace)
+        .map_err(|rej| format!("hello_loop replay failed: {}", rej.reason))?;
+
+    // 2. sum_to_n
+    let sum_src = r#"(program [] ((%n i64)) -> (i64)
+  (%zero (const i64 0))
+  (%pos (prim lt %zero %n))
+  (%res
+    (gamma %pos ((%g_n i64 %n)) -> (i64)
+      (branch false ((%f_n i64)) -> (i64)
+        (%z (const i64 0))
+        (results %z))
+      (branch true ((%t_n i64)) -> (i64)
+        (%acc0 (const i64 0))
+        ((%out_n %out_acc)
+          (theta ((%l_n i64 %t_n) (%l_acc i64 %acc0))
+            (%z0 (const i64 0))
+            (%one (const i64 1))
+            (%next_n (prim sub %l_n %one))
+            (%cont (prim lt %z0 %next_n))
+            (%next_acc (prim add %l_acc %l_n))
+            (results %cont %next_n %next_acc)))
+        (results %out_acc))))
+  (results %res))"#;
+    let sum_prog = canonicalize_and_hash(&parse_program(sum_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+
+    // 3. Multi-subgraph cloud handler + bump_counter
+    let bump_src = r#"(program [kv] ((%kv (cap kv)) (%key str)) -> ((cap kv) i64)
+  ((%kv1 %cur) (bedrock kv_get %kv %key))
+  (%one (const i64 1))
+  (%next (prim add %cur %one))
+  (%kv2 (bedrock kv_put %kv1 %key %next))
+  (results %kv2 %next))"#;
+    let bump_prog = canonicalize_and_hash(&parse_program(bump_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let bump_hash = store.put(&bump_prog).map_err(|e| e.to_string())?;
+
+    let req_src = format!(
+        r#"(program [io kv] ((%out (cap stdout)) (%kv (cap kv)) (%key str)) -> ((cap stdout) (cap kv) i64)
+  ((%kv1 %cnt) (call #{} [kv] ((cap kv) str) -> ((cap kv) i64) %kv %key))
+  (%one (const i64 1))
+  (%is_repeat (prim lt %one %cnt))
+  (%out1
+    (gamma %is_repeat ((%g_out (cap stdout) %out)) -> ((cap stdout))
+      (branch false ((%f_out (cap stdout))) -> ((cap stdout))
+        (%m0 (const str "first"))
+        (%w0 (bedrock stdout_write %f_out %m0))
+        (results %w0))
+      (branch true ((%t_out (cap stdout))) -> ((cap stdout))
+        (%m1 (const str "repeat"))
+        (%w1 (bedrock stdout_write %t_out %m1))
+        (results %w1))))
+  (results %out1 %kv1 %cnt))"#,
+        bump_hash.to_hex()
+    );
+    let req_prog = canonicalize_and_hash(&parse_program(&req_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    store.put(&req_prog).map_err(|e| e.to_string())?;
+
+    struct BenchCase<'a> {
+        name: &'a str,
+        prog: &'a CommittedProgram,
+        cases: Vec<(Vec<HostArg>, Vec<&'a str>)>,
+    }
+
+    let cases = vec![
+        BenchCase {
+            name: "hello_loop",
+            prog: &hello_prog,
+            cases: vec![
+                (
+                    vec![HostArg::I64(0), HostArg::Cap(ResourceId::Stdout)],
+                    vec!["0"],
+                ),
+                (
+                    vec![HostArg::I64(3), HostArg::Cap(ResourceId::Stdout)],
+                    vec!["3"],
+                ),
+            ],
+        },
+        BenchCase {
+            name: "sum_to_n",
+            prog: &sum_prog,
+            cases: vec![
+                (vec![HostArg::I64(0)], vec!["0"]),
+                (vec![HostArg::I64(10)], vec!["10"]),
+            ],
+        },
+        BenchCase {
+            name: "handle_request",
+            prog: &req_prog,
+            cases: vec![(
+                vec![
+                    HostArg::Cap(ResourceId::Stdout),
+                    HostArg::Cap(ResourceId::Kv),
+                    HostArg::Str("hits".to_string()),
+                ],
+                vec!["hits"],
+            )],
+        },
+    ];
+
+    println!(
+        "{:<16} {:>10} {:>10} {:>11} {:>14}",
+        "Program", "BIRC(exec)", "BIRC(full)", "ELF(bytes)", "3-Way Match"
+    );
+    for bench in cases {
+        let image = compile_to_bytecode(bench.prog);
+        let exec_len = image.to_exec_bytes().len();
+        let full_len = image.to_bytes().len();
+        let elf_path = tmp_dir.join(format!("{}_native", bench.name));
+        let native_rep =
+            compile_to_native(bench.prog, &store, &elf_path).map_err(|e| e.to_string())?;
+
+        for (host_args, cli_args) in bench.cases {
+            let mut h_interp = RecordingHost::default();
+            let r_interp =
+                exec_with_resolver(bench.prog, host_args.clone(), &mut h_interp, &store, DEFAULT_FUEL)
+                    .map_err(|e| e.to_string())?;
+            let out_interp = format_combined_output(&h_interp.lines, &r_interp);
+
+            let mut h_vm = RecordingHost::default();
+            let r_vm = vm_exec(&image, host_args, &mut h_vm, &store, DEFAULT_FUEL)
+                .map_err(|e| format!("{e}"))?;
+            let out_vm = format_combined_output(&h_vm.lines, &r_vm);
+
+            let native_out = Command::new(&elf_path)
+                .args(&cli_args)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !native_out.status.success() {
+                return Err(format!(
+                    "native binary '{}' failed: {}",
+                    bench.name,
+                    String::from_utf8_lossy(&native_out.stderr)
+                ));
+            }
+            let out_native = String::from_utf8_lossy(&native_out.stdout)
+                .trim_end_matches('\n')
+                .to_string();
+
+            if out_interp != out_vm || out_interp != out_native {
+                return Err(format!(
+                    "3-way mismatch on {}: interp={:?}, vm={:?}, native={:?}",
+                    bench.name, out_interp, out_vm, out_native
+                ));
+            }
+        }
+
+        println!(
+            "{:<16} {:>10} {:>10} {:>11} {:>14}",
+            bench.name, exec_len, full_len, native_rep.binary_bytes, "PASS"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }

@@ -1,12 +1,13 @@
-# Project Binaric — `v0.2` Baseline Benchmarks
+# Project Binaric — Benchmarks (`v0.2`–`v0.3`)
 
-Empirical baseline evaluating **Project Binaric (`v0.2`)** against **Python 3.12**, **Node.js v22**, and **Rust 1.89 (`rustc -O`)** across three pillars:
+Empirical benchmarks evaluating **Project Binaric (`v0.2`–`v0.3`)** against **Python 3.12**, **Node.js v22**, and **Rust 1.89 (`rustc -O`)** across four pillars:
 
 1. **Systems & Cloud-Function Runtime Performance** (`benchmarks/run_systems_bench.py`)
 2. **Multi-Caller Cloud Refactor & Effect-Leak Scaling** (`benchmarks/run_refactor_scaling.py`)
 3. **Live Controlled LLM Coding Trials** (`benchmarks/setup_llm_sandboxes.py` + `benchmarks/parse_transcripts.py`)
+4. **Live HTTP Cloud Function / Lambda Runtime & CBOM Attestation** (`benchmarks/run_lambda_bench.py`)
 
-Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json) (full 10-arm `v0.2` baseline, archived identically in [`benchmarks/results/llm_trials_v02.json`](benchmarks/results/llm_trials_v02.json)), and [`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json) (`v0.3-alpha` batch & compact CLI re-benchmark).
+Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json) (full 10-arm `v0.2` baseline, archived identically in [`benchmarks/results/llm_trials_v02.json`](benchmarks/results/llm_trials_v02.json)), [`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json) (`v0.3-alpha` batch & compact CLI re-benchmark), and [`benchmarks/results/lambda.json`](benchmarks/results/lambda.json) (`v0.3` live HTTP Cloud Function / Lambda benchmark).
 
 ---
 
@@ -202,14 +203,66 @@ Adding transactional symbolic batches (`session apply-batch` + `$name` bindings)
 
 ---
 
+## Pillar 4 — Live HTTP Cloud Function / Lambda Benchmark (`v0.3`)
+
+Reproduce locally:
+
+```bash
+cargo build --release
+cargo run --release -- cloud demo
+/usr/bin/python3.12 benchmarks/run_lambda_bench.py
+```
+
+Raw results: [`benchmarks/results/lambda.json`](benchmarks/results/lambda.json).
+
+**Workload (`api_handler`, 4 content-addressed subgraphs):**
+1. `/health` -> `200 OK` (`{"status":"healthy"}`)
+2. `/hit?key=home` (invalid `X-Api-Key`) -> logs `auth_denied` via `Cap<Stdout>`, responds `401 Unauthorized` (`{"error":"unauthorized"}`)
+3. `/hit?key=home` (valid `X-Api-Key`) -> verifies secret via `auth_check` (`[secret]`), increments persistent KV counter via `bump_counter` (`[kv]`), reads host clock via `Cap<Clock>`, formats JSON purely in `format_hit_json` (`[]`), logs `hit_ok`, and responds `200 OK` (`{"ok":true,"key":"home","hits":N,"ts":...}`).
+
+All four HTTP servers and all three single-shot runtimes passed strict status + JSON body equivalence assertions prior to timing.
+
+### 4.1 HTTP Server Cold-Boot & Single-Shot Cold Start
+
+| Metric | Binaric (`cloud serve --engine birc`) | Binaric (`cloud serve --engine interp`) | Binaric LLVM 18 ELF | Python 3.12 (`HTTPServer`) | Node.js v22 (`http`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **HTTP Cold-Boot -> First `200 OK` (`10` runs, median / p95)** | **`1.635 ms`** / `1.999 ms` | **`1.813 ms`** / `2.012 ms` | — | `35.928 ms` / `37.681 ms` | `39.906 ms` / `41.386 ms` |
+| **Single-Shot `/hit` Cold Start (`20` runs, median / p95)** | — | — | **`0.670 ms`** / `0.754 ms` | `13.159 ms` / `14.291 ms` | `19.212 ms` / `20.920 ms` |
+
+`binaric cloud serve` boots and serves its first live HTTP `200 OK` in **`1.635 ms`** (**22.0x faster** than Python 3.12, **24.4x faster** than Node.js v22), while single-shot native `api_handler` invocations cold-start in **`0.670 ms`** (**19.6x faster** than Python, **28.7x faster** than Node.js v22).
+
+### 4.2 Warm HTTP/1.1 Latency, Throughput & In-Process Graph Execution (`200` reqs)
+
+| Runtime | End-to-End Median | End-to-End p95 | Throughput (`req/s`) | In-Process `X-Binaric-Exec-Us` |
+| :--- | ---: | ---: | ---: | :--- |
+| **Binaric `cloud serve` (`interp`)** | **`0.118 ms`** | **`0.133 ms`** | **`8,471.2`** | **`5.0 µs`** med (`13 µs` p95) |
+| **Binaric `cloud serve` (`birc`)** | **`0.128 ms`** | **`0.161 ms`** | **`7,586.5`** | **`5.0 µs`** med (`16 µs` p95) |
+| Python 3.12 (`HTTPServer`) | `0.182 ms` | `0.195 ms` | `5,539.6` | — |
+| Node.js v22 (`http.createServer`) | `0.224 ms` | `0.290 ms` | `4,235.4` | — |
+
+Over localhost TCP, ~96% of HTTP request wall time is kernel loopback + socket teardown (`Connection: close`); inside the process, Binaric executes the entire multi-subgraph graph in **`5.0 µs`** median and emits `X-Binaric-Hash`, `X-Binaric-Effects`, and `X-Binaric-Exec-Us` attestation headers on every response.
+
+### 4.3 Deployable Payload Size, Live Server Peak RSS & CBOM Policy Attestation
+
+| Runtime / Artifact | Payload / Code Size | Live HTTP Server Peak RSS (`5` runs, median) | Supply-Chain Attestation (`cloud audit`) |
+| :--- | :--- | ---: | :--- |
+| **`BIRC` 4-Subgraph Exec Payload** | **`1,018 B`** (`605` + `197` + `110` + `106 B`) | **`3,712 KB`** (`birc`) / `3,840 KB` (`interp`) | Transitive BLAKE3 CBOM (`5` capabilities, `--deny secret` rejected) |
+| **Binaric LLVM 18 ELF (`api_handler`)** | **`17,504 B`** (`14,608 B` stripped) | — | Same verified graph compiled to standalone ELF |
+| **Python 3.12 (`HTTPServer`)** | `2,461 B` script (+ CPython runtime) | `20,420 KB` (**5.5x larger**) | None (manual inspection only) |
+| **Node.js v22 (`http`)** | `2,017 B` script (+ V8/Node runtime) | `56,284 KB` (**15.2x larger**) | None (manual inspection only) |
+
+Running `binaric cloud audit` traces every transitive subgraph hash from `api_handler` and proves at load/deploy time which helper holds which capability (`format_hit_json` passes `--allow pure`; `bump_counter` passes `--deny secret`; `api_handler --deny secret` exits non-zero citing both `api_handler` and `auth_check`).
+
+---
+
 ## Honest Takeaways & Next Roadmap (`v0.3+`)
 
-1. **Where Binaric Wins Decisively Today (`v0.2` + `v0.3-alpha`):**
-   * **Cloud / Edge Runtimes:** `0.54–0.61 ms` native cold starts, `1.4 MB` RSS, `213–292 B` `BIRC` payloads, `3.48 ms` native compute parity with `rustc -O`, and `1.05 ms` static verification.
-   * **Safety & Scaling:** Static capability linearity + bottom-up `EffectMask` enforcement caught **25/25** pure effect leaks where both `rustc -O` and Python silently shipped buggy side effects, while refactoring `50` callers took `83.7 ms` and `O(1)` helper edit tokens.
+1. **Where Binaric Wins Decisively Today (`v0.2`–`v0.3`):**
+   * **Cloud / Edge / Lambda Runtimes:** **`1.635 ms`** live HTTP cold-boot (**22x–24.4x faster** than Python/Node), **`0.538–0.670 ms`** native ELF cold starts, **`3.6 MB`** HTTP server RSS (**5.5x–15.2x lower** than Python/Node), **`1,018 B`** 4-subgraph `BIRC` Lambda payloads, **`3.48 ms`** native compute parity with `rustc -O`, and **`1.05 ms`** static verification.
+   * **Safety, CBOM & Scaling:** Static capability linearity (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`) + bottom-up `EffectMask` enforcement caught **25/25** pure effect leaks where both `rustc -O` and Python silently shipped buggy side effects, enforced transitive `cloud audit --allow`/`--deny` policies across subgraph trees, and refactored `50` callers in `83.7 ms` with `O(1)` helper edit tokens.
    * **Graph Editing Parity (`v0.3-alpha`):** Symbolic `apply-batch` + `--compact` cut greenfield session `WorkTok` by **`48.9%`** and brought surgical linear-capability edits down to **5 turns / `12.0s` / `0` rejections**.
 
 2. **Remaining Optimization Targets (`v0.3+`):**
    * **Reasoning & Zero-Shot Overhead on Greenfield DSL (`OutTok`):** Greenfield graph assembly in `trial_a/binaric_session` still used `4,393` `OutTok` (vs Rust `1,246`, Python `768`) because stock models have billions of Python/Rust tokens in pre-training weights and reason step-by-step over unfamiliar port/region wiring. Multi-op macros (e.g., counted loop templates) or fine-tuning on verified `EditTrace`s would close that remaining gap.
    * **Single-Transaction Propagation Plans:** Allowing multi-target propagation specs (or `--dry-run` plans) in one `store propagate` invocation avoids splitting `--only-compatible` fallback passes across multiple turns.
-   * **Phase 3 Runtime Milestones:** `#![no_std]` ESP32 XIP bytecode VM + OTA hot-swaps, DWARF native crash provenance, and richer cloud capabilities (`Cap<Http>`, `Cap<Secret>`, `Cap<Clock>`).
+   * **Next Runtime Milestones:** `#![no_std]` ESP32 XIP bytecode VM + OTA hot-swaps, keep-alive / pooled HTTP worker mode, and DWARF native crash provenance.

@@ -249,23 +249,52 @@ fn lower_region(
                 vec![reg]
             }
             NodeKind::PrimOp(op) => {
-                if inputs.len() != 2 {
+                let expected = op.input_types().len();
+                if inputs.len() != expected {
                     return Err(InterpError::RuntimeError(format!(
-                        "PrimOp {op:?} expected 2 inputs, got {}",
+                        "PrimOp {op:?} expected {expected} inputs, got {}",
                         inputs.len()
                     ))
                     .into());
                 }
                 let reg = format!("%n{id}_0");
-                let instr = match op {
-                    PrimOp::Add => "add",
-                    PrimOp::Sub => "sub",
-                    PrimOp::Mul => "mul",
-                    PrimOp::BitAnd => "and",
-                    PrimOp::Eq => "icmp eq",
-                    PrimOp::Lt => "icmp slt",
-                };
-                let _ = writeln!(out, "  {reg} = {instr} i64 {}, {}", inputs[0], inputs[1]);
+                match op {
+                    PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd | PrimOp::Eq | PrimOp::Lt => {
+                        let instr = match op {
+                            PrimOp::Add => "add",
+                            PrimOp::Sub => "sub",
+                            PrimOp::Mul => "mul",
+                            PrimOp::BitAnd => "and",
+                            PrimOp::Eq => "icmp eq",
+                            PrimOp::Lt => "icmp slt",
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(out, "  {reg} = {instr} i64 {}, {}", inputs[0], inputs[1]);
+                    }
+                    PrimOp::StrEq => {
+                        let raw = format!("%streq_{id}_i64");
+                        let _ = writeln!(
+                            out,
+                            "  {raw} = call i64 @binaric_str_eq(ptr {}, ptr {})",
+                            inputs[0], inputs[1]
+                        );
+                        let _ = writeln!(out, "  {reg} = icmp ne i64 {raw}, 0");
+                    }
+                    PrimOp::StrConcat => {
+                        let _ = writeln!(
+                            out,
+                            "  {reg} = call ptr @binaric_str_concat(ptr {}, ptr {})",
+                            inputs[0], inputs[1]
+                        );
+                    }
+                    PrimOp::I64ToStr => {
+                        let _ = writeln!(
+                            out,
+                            "  {reg} = call ptr @binaric_i64_to_str(i64 {})",
+                            inputs[0]
+                        );
+                    }
+                }
                 vec![reg]
             }
             NodeKind::BedrockCall(bedrock) => match bedrock {
@@ -315,6 +344,58 @@ fn lower_region(
                     let _ = writeln!(
                         out,
                         "  {reg} = call i64 @binaric_kv_put(i64 {}, ptr {}, i64 {})",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    vec![reg]
+                }
+                BedrockId::SecretGet => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "SecretGet expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let val_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_secret_get(i64 {}, ptr {}, ptr %sec{id}_out)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {val_reg} = load ptr, ptr %sec{id}_out");
+                    vec![cap_reg, val_reg]
+                }
+                BedrockId::ClockNowMs => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ClockNowMs expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ms_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_clock_now_ms(i64 {}, ptr %clk{id}_out)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {ms_reg} = load i64, ptr %clk{id}_out");
+                    vec![cap_reg, ms_reg]
+                }
+                BedrockId::HttpRespond => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "HttpRespond expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {reg} = call i64 @binaric_http_respond(i64 {}, i64 {}, ptr {})",
                         inputs[0], inputs[1], inputs[2]
                     );
                     vec![reg]
@@ -572,6 +653,12 @@ fn lower_function(
             }
             NodeKind::BedrockCall(BedrockId::KvGet) => {
                 let _ = writeln!(out, "  %kv{id}_out = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::SecretGet) => {
+                let _ = writeln!(out, "  %sec{id}_out = alloca ptr");
+            }
+            NodeKind::BedrockCall(BedrockId::ClockNowMs) => {
+                let _ = writeln!(out, "  %clk{id}_out = alloca i64");
             }
             _ => {}
         }
@@ -849,6 +936,12 @@ pub fn emit_llvm_module(
     let _ = writeln!(ir_text, "declare i64 @binaric_stdout_write(i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_kv_get(i64, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_kv_put(i64, ptr, i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_str_eq(ptr, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_str_concat(ptr, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_i64_to_str(i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_secret_get(i64, ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_clock_now_ms(i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_http_respond(i64, i64, ptr)");
 
     if !string_pool.entries.is_empty() {
         ir_text.push('\n');
@@ -900,16 +993,77 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     }
 
     let mut c = String::new();
+    let _ = writeln!(c, "#define _POSIX_C_SOURCE 200809L");
     let _ = writeln!(c, "#include <inttypes.h>");
     let _ = writeln!(c, "#include <stdint.h>");
     let _ = writeln!(c, "#include <stdio.h>");
     let _ = writeln!(c, "#include <stdlib.h>");
     let _ = writeln!(c, "#include <string.h>");
+    let _ = writeln!(c, "#include <time.h>");
     let _ = writeln!(c);
     let _ = writeln!(
         c,
         "extern void binaric_entry(int64_t *args_i64, const char **args_str, int64_t *outs_i64, const char **outs_str);"
     );
+    let _ = writeln!(c);
+    let _ = writeln!(c, "int64_t binaric_str_eq(const char *a, const char *b) {{");
+    let _ = writeln!(c, "    return strcmp(a ? a : \"\", b ? b : \"\") == 0 ? 1 : 0;");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "const char *binaric_str_concat(const char *a, const char *b) {{");
+    let _ = writeln!(c, "    const char *sa = a ? a : \"\";");
+    let _ = writeln!(c, "    const char *sb = b ? b : \"\";");
+    let _ = writeln!(c, "    size_t la = strlen(sa);");
+    let _ = writeln!(c, "    size_t lb = strlen(sb);");
+    let _ = writeln!(c, "    char *buf = (char *)malloc(la + lb + 1);");
+    let _ = writeln!(c, "    if (!buf) {{ return \"\"; }}");
+    let _ = writeln!(c, "    memcpy(buf, sa, la);");
+    let _ = writeln!(c, "    memcpy(buf + la, sb, lb);");
+    let _ = writeln!(c, "    buf[la + lb] = '\\0';");
+    let _ = writeln!(c, "    return buf;");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "const char *binaric_i64_to_str(int64_t val) {{");
+    let _ = writeln!(c, "    char *buf = (char *)malloc(32);");
+    let _ = writeln!(c, "    if (!buf) {{ return \"\"; }}");
+    let _ = writeln!(c, "    snprintf(buf, 32, \"%\" PRId64, val);");
+    let _ = writeln!(c, "    return buf;");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "int64_t binaric_secret_get(int64_t cap, const char *key, const char **out_val) {{");
+    let _ = writeln!(c, "    const char *k = key ? key : \"\";");
+    let _ = writeln!(c, "    const char *found = NULL;");
+    let _ = writeln!(c, "    char prefixed[512];");
+    let _ = writeln!(c, "    size_t klen = strlen(k);");
+    let _ = writeln!(c, "    if (klen < sizeof(prefixed) - 16) {{");
+    let _ = writeln!(c, "        memcpy(prefixed, \"BINARIC_SECRET_\", 15);");
+    let _ = writeln!(c, "        memcpy(prefixed + 15, k, klen + 1);");
+    let _ = writeln!(c, "        found = getenv(prefixed);");
+    let _ = writeln!(c, "    }}");
+    let _ = writeln!(c, "    if (!found) {{ found = getenv(k); }}");
+    let _ = writeln!(c, "    if (out_val) {{ *out_val = found ? found : \"\"; }}");
+    let _ = writeln!(c, "    return cap;");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "int64_t binaric_clock_now_ms(int64_t cap, int64_t *out_ms) {{");
+    let _ = writeln!(c, "    int64_t ms = 0;");
+    let _ = writeln!(c, "    const char *fixed = getenv(\"BINARIC_CLOCK_MS\");");
+    let _ = writeln!(c, "    if (fixed && fixed[0] != '\\0') {{");
+    let _ = writeln!(c, "        ms = (int64_t)strtoll(fixed, NULL, 10);");
+    let _ = writeln!(c, "    }} else {{");
+    let _ = writeln!(c, "        struct timespec ts;");
+    let _ = writeln!(c, "        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {{");
+    let _ = writeln!(c, "            ms = (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);");
+    let _ = writeln!(c, "        }}");
+    let _ = writeln!(c, "    }}");
+    let _ = writeln!(c, "    if (out_ms) {{ *out_ms = ms; }}");
+    let _ = writeln!(c, "    return cap;");
+    let _ = writeln!(c, "}}");
+    let _ = writeln!(c);
+    let _ = writeln!(c, "int64_t binaric_http_respond(int64_t cap, int64_t status, const char *body) {{");
+    let _ = writeln!(c, "    printf(\"HTTP %\" PRId64 \"\\n%s\\n\", status, body ? body : \"\");");
+    let _ = writeln!(c, "    return cap;");
+    let _ = writeln!(c, "}}");
     let _ = writeln!(c);
     let _ = writeln!(c, "int64_t binaric_stdout_write(int64_t cap, const char *msg) {{");
     let _ = writeln!(c, "    printf(\"%s\\n\", msg ? msg : \"\");");
@@ -1049,6 +1203,9 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
             let res_code = |r: ResourceId| match r {
                 ResourceId::Stdout => 0,
                 ResourceId::Kv => 1,
+                ResourceId::Secret => 2,
+                ResourceId::Clock => 3,
+                ResourceId::Http => 4,
             };
             let exp_res: Vec<String> = cap_minted
                 .iter()

@@ -47,6 +47,10 @@ pub enum Instr {
     JumpIfTrue { cond: u16, target_pc: u32 },
     Jump { target_pc: u32 },
     Return { srcs: Vec<u16> },
+    I64ToStr { dst: u16, src: u16 },
+    SecretGet { cap_dst: u16, val_dst: u16, cap_src: u16, key: u16 },
+    ClockNowMs { cap_dst: u16, ts_dst: u16, cap_src: u16 },
+    HttpRespond { cap_dst: u16, cap_src: u16, status: u16, body: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,16 +261,27 @@ impl<'a> Compiler<'a> {
             }
             NodeKind::PrimOp(op) => {
                 let dst = self.alloc_reg();
-                self.emit(
-                    Instr::PrimOp {
-                        op: *op,
-                        dst,
-                        lhs: in_regs[0],
-                        rhs: in_regs[1],
-                    },
-                    region_id,
-                    Some(nid),
-                );
+                if *op == PrimOp::I64ToStr {
+                    self.emit(
+                        Instr::I64ToStr {
+                            dst,
+                            src: in_regs[0],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                } else {
+                    self.emit(
+                        Instr::PrimOp {
+                            op: *op,
+                            dst,
+                            lhs: in_regs[0],
+                            rhs: in_regs[1],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                }
                 self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
             }
             NodeKind::BedrockCall(id) => match id {
@@ -307,6 +322,51 @@ impl<'a> Compiler<'a> {
                             cap_src: in_regs[0],
                             key: in_regs[1],
                             val: in_regs[2],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                }
+                BedrockId::SecretGet => {
+                    let cap_dst = self.alloc_reg();
+                    let val_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::SecretGet {
+                            cap_dst,
+                            val_dst,
+                            cap_src: in_regs[0],
+                            key: in_regs[1],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), val_dst);
+                }
+                BedrockId::ClockNowMs => {
+                    let cap_dst = self.alloc_reg();
+                    let ts_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::ClockNowMs {
+                            cap_dst,
+                            ts_dst,
+                            cap_src: in_regs[0],
+                        },
+                        region_id,
+                        Some(nid),
+                    );
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 0), cap_dst);
+                    self.port_regs.insert(SrcPort::NodeOut(nid, 1), ts_dst);
+                }
+                BedrockId::HttpRespond => {
+                    let cap_dst = self.alloc_reg();
+                    self.emit(
+                        Instr::HttpRespond {
+                            cap_dst,
+                            cap_src: in_regs[0],
+                            status: in_regs[1],
+                            body: in_regs[2],
                         },
                         region_id,
                         Some(nid),
@@ -502,6 +562,18 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
             out.push(3);
             out.push(1);
         }
+        Type::Cap(ResourceId::Secret) => {
+            out.push(3);
+            out.push(2);
+        }
+        Type::Cap(ResourceId::Clock) => {
+            out.push(3);
+            out.push(3);
+        }
+        Type::Cap(ResourceId::Http) => {
+            out.push(3);
+            out.push(4);
+        }
     }
 }
 
@@ -529,6 +601,9 @@ fn encode_prim_op(op: PrimOp) -> u8 {
         PrimOp::BitAnd => 3,
         PrimOp::Eq => 4,
         PrimOp::Lt => 5,
+        PrimOp::StrEq => 6,
+        PrimOp::StrConcat => 7,
+        PrimOp::I64ToStr => 8,
     }
 }
 
@@ -622,6 +697,45 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
         Instr::Return { srcs } => {
             out.push(12);
             encode_u16_list(out, srcs);
+        }
+        Instr::I64ToStr { dst, src } => {
+            out.push(13);
+            out.extend_from_slice(&dst.to_le_bytes());
+            out.extend_from_slice(&src.to_le_bytes());
+        }
+        Instr::SecretGet {
+            cap_dst,
+            val_dst,
+            cap_src,
+            key,
+        } => {
+            out.push(14);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&val_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&key.to_le_bytes());
+        }
+        Instr::ClockNowMs {
+            cap_dst,
+            ts_dst,
+            cap_src,
+        } => {
+            out.push(15);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&ts_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+        }
+        Instr::HttpRespond {
+            cap_dst,
+            cap_src,
+            status,
+            body,
+        } => {
+            out.push(16);
+            out.extend_from_slice(&cap_dst.to_le_bytes());
+            out.extend_from_slice(&cap_src.to_le_bytes());
+            out.extend_from_slice(&status.to_le_bytes());
+            out.extend_from_slice(&body.to_le_bytes());
         }
     }
 }
@@ -760,6 +874,9 @@ impl<'a> Reader<'a> {
             3 => match self.read_u8("resource id")? {
                 0 => Ok(Type::Cap(ResourceId::Stdout)),
                 1 => Ok(Type::Cap(ResourceId::Kv)),
+                2 => Ok(Type::Cap(ResourceId::Secret)),
+                3 => Ok(Type::Cap(ResourceId::Clock)),
+                4 => Ok(Type::Cap(ResourceId::Http)),
                 r => Err(BytecodeError::Malformed(format!("unknown resource id {r}"))),
             },
             t => Err(BytecodeError::Malformed(format!("unknown type tag {t}"))),
@@ -831,6 +948,9 @@ impl<'a> Reader<'a> {
                     3 => PrimOp::BitAnd,
                     4 => PrimOp::Eq,
                     5 => PrimOp::Lt,
+                    6 => PrimOp::StrEq,
+                    7 => PrimOp::StrConcat,
+                    8 => PrimOp::I64ToStr,
                     t => {
                         return Err(BytecodeError::Malformed(format!(
                             "unknown PrimOp tag {t}"
@@ -889,6 +1009,27 @@ impl<'a> Reader<'a> {
             }),
             12 => Ok(Instr::Return {
                 srcs: self.read_reg_list(num_regs, "Return.srcs")?,
+            }),
+            13 => Ok(Instr::I64ToStr {
+                dst: self.read_reg(num_regs, "I64ToStr.dst")?,
+                src: self.read_reg(num_regs, "I64ToStr.src")?,
+            }),
+            14 => Ok(Instr::SecretGet {
+                cap_dst: self.read_reg(num_regs, "SecretGet.cap_dst")?,
+                val_dst: self.read_reg(num_regs, "SecretGet.val_dst")?,
+                cap_src: self.read_reg(num_regs, "SecretGet.cap_src")?,
+                key: self.read_reg(num_regs, "SecretGet.key")?,
+            }),
+            15 => Ok(Instr::ClockNowMs {
+                cap_dst: self.read_reg(num_regs, "ClockNowMs.cap_dst")?,
+                ts_dst: self.read_reg(num_regs, "ClockNowMs.ts_dst")?,
+                cap_src: self.read_reg(num_regs, "ClockNowMs.cap_src")?,
+            }),
+            16 => Ok(Instr::HttpRespond {
+                cap_dst: self.read_reg(num_regs, "HttpRespond.cap_dst")?,
+                cap_src: self.read_reg(num_regs, "HttpRespond.cap_src")?,
+                status: self.read_reg(num_regs, "HttpRespond.status")?,
+                body: self.read_reg(num_regs, "HttpRespond.body")?,
             }),
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
         }
@@ -1229,17 +1370,108 @@ fn vm_run_frame(
                 pc += 1;
             }
             Instr::PrimOp { op, dst, lhs, rhs } => {
-                let a = read_i64(&regs, *lhs, image, pc, "PrimOp lhs")?;
-                let b = read_i64(&regs, *rhs, image, pc, "PrimOp rhs")?;
                 let out = match op {
-                    PrimOp::Add => Value::I64(a.wrapping_add(b)),
-                    PrimOp::Sub => Value::I64(a.wrapping_sub(b)),
-                    PrimOp::Mul => Value::I64(a.wrapping_mul(b)),
-                    PrimOp::BitAnd => Value::I64(a & b),
-                    PrimOp::Eq => Value::Bool(a == b),
-                    PrimOp::Lt => Value::Bool(a < b),
+                    PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd | PrimOp::Eq | PrimOp::Lt => {
+                        let a = read_i64(&regs, *lhs, image, pc, "PrimOp lhs")?;
+                        let b = read_i64(&regs, *rhs, image, pc, "PrimOp rhs")?;
+                        match op {
+                            PrimOp::Add => Value::I64(a.wrapping_add(b)),
+                            PrimOp::Sub => Value::I64(a.wrapping_sub(b)),
+                            PrimOp::Mul => Value::I64(a.wrapping_mul(b)),
+                            PrimOp::BitAnd => Value::I64(a & b),
+                            PrimOp::Eq => Value::Bool(a == b),
+                            PrimOp::Lt => Value::Bool(a < b),
+                            _ => unreachable!(),
+                        }
+                    }
+                    PrimOp::StrEq => {
+                        let a = read_str(&regs, *lhs, image, pc, "StrEq lhs")?;
+                        let b = read_str(&regs, *rhs, image, pc, "StrEq rhs")?;
+                        Value::Bool(a == b)
+                    }
+                    PrimOp::StrConcat => {
+                        let a = read_str(&regs, *lhs, image, pc, "StrConcat lhs")?;
+                        let b = read_str(&regs, *rhs, image, pc, "StrConcat rhs")?;
+                        Value::Str(format!("{a}{b}"))
+                    }
+                    PrimOp::I64ToStr => {
+                        let a = read_i64(&regs, *lhs, image, pc, "I64ToStr src")?;
+                        Value::Str(a.to_string())
+                    }
                 };
                 write_reg(&mut regs, *dst, out, image, pc)?;
+                pc += 1;
+            }
+            Instr::I64ToStr { dst, src } => {
+                let a = read_i64(&regs, *src, image, pc, "I64ToStr src")?;
+                write_reg(&mut regs, *dst, Value::Str(a.to_string()), image, pc)?;
+                pc += 1;
+            }
+            Instr::SecretGet {
+                cap_dst,
+                val_dst,
+                cap_src,
+                key,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Secret, image, pc, "SecretGet")?;
+                let k = read_str(&regs, *key, image, pc, "SecretGet key")?;
+                let v = host.secret_get(&k);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Secret,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *val_dst, Value::Str(v), image, pc)?;
+                pc += 1;
+            }
+            Instr::ClockNowMs {
+                cap_dst,
+                ts_dst,
+                cap_src,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Clock, image, pc, "ClockNowMs")?;
+                let ms = host.clock_now_ms();
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Clock,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
+                write_reg(&mut regs, *ts_dst, Value::I64(ms), image, pc)?;
+                pc += 1;
+            }
+            Instr::HttpRespond {
+                cap_dst,
+                cap_src,
+                status,
+                body,
+            } => {
+                let token_id =
+                    read_cap(&regs, *cap_src, ResourceId::Http, image, pc, "HttpRespond")?;
+                let st = read_i64(&regs, *status, image, pc, "HttpRespond status")?;
+                let b = read_str(&regs, *body, image, pc, "HttpRespond body")?;
+                host.http_respond(st, &b);
+                write_reg(
+                    &mut regs,
+                    *cap_dst,
+                    Value::Cap {
+                        resource: ResourceId::Http,
+                        token_id,
+                    },
+                    image,
+                    pc,
+                )?;
                 pc += 1;
             }
             Instr::StdoutWrite {

@@ -51,6 +51,9 @@ pub struct NodeId(pub u32);
 pub enum ResourceId {
     Stdout,
     Kv,
+    Secret,
+    Clock,
+    Http,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -74,6 +77,9 @@ impl EffectMask {
     pub const PURE: Self = Self(0);
     pub const IO: Self = Self(1 << 0);
     pub const KV: Self = Self(1 << 1);
+    pub const SECRET: Self = Self(1 << 2);
+    pub const CLOCK: Self = Self(1 << 3);
+    pub const HTTP: Self = Self(1 << 4);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -117,17 +123,27 @@ pub enum PrimOp {
     BitAnd,
     Eq,
     Lt,
+    StrEq,
+    StrConcat,
+    I64ToStr,
 }
 
 impl PrimOp {
-    pub fn input_types(&self) -> [Type; 2] {
-        [Type::I64, Type::I64]
+    pub fn input_types(&self) -> &'static [Type] {
+        match self {
+            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd | PrimOp::Eq | PrimOp::Lt => {
+                &[Type::I64, Type::I64]
+            }
+            PrimOp::StrEq | PrimOp::StrConcat => &[Type::Str, Type::Str],
+            PrimOp::I64ToStr => &[Type::I64],
+        }
     }
 
     pub fn output_type(&self) -> Type {
         match self {
             PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd => Type::I64,
-            PrimOp::Eq | PrimOp::Lt => Type::Bool,
+            PrimOp::Eq | PrimOp::Lt | PrimOp::StrEq => Type::Bool,
+            PrimOp::StrConcat | PrimOp::I64ToStr => Type::Str,
         }
     }
 
@@ -141,6 +157,9 @@ pub enum BedrockId {
     StdoutWrite,
     KvGet,
     KvPut,
+    SecretGet,
+    ClockNowMs,
+    HttpRespond,
 }
 
 impl BedrockId {
@@ -149,6 +168,9 @@ impl BedrockId {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout), Type::Str],
             BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::Str],
             BedrockId::KvPut => vec![Type::Cap(ResourceId::Kv), Type::Str, Type::I64],
+            BedrockId::SecretGet => vec![Type::Cap(ResourceId::Secret), Type::Str],
+            BedrockId::ClockNowMs => vec![Type::Cap(ResourceId::Clock)],
+            BedrockId::HttpRespond => vec![Type::Cap(ResourceId::Http), Type::I64, Type::Str],
         }
     }
 
@@ -157,6 +179,9 @@ impl BedrockId {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout)],
             BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::I64],
             BedrockId::KvPut => vec![Type::Cap(ResourceId::Kv)],
+            BedrockId::SecretGet => vec![Type::Cap(ResourceId::Secret), Type::Str],
+            BedrockId::ClockNowMs => vec![Type::Cap(ResourceId::Clock), Type::I64],
+            BedrockId::HttpRespond => vec![Type::Cap(ResourceId::Http)],
         }
     }
 
@@ -164,6 +189,9 @@ impl BedrockId {
         match self {
             BedrockId::StdoutWrite => EffectMask::IO,
             BedrockId::KvGet | BedrockId::KvPut => EffectMask::KV,
+            BedrockId::SecretGet => EffectMask::SECRET,
+            BedrockId::ClockNowMs => EffectMask::CLOCK,
+            BedrockId::HttpRespond => EffectMask::HTTP,
         }
     }
 

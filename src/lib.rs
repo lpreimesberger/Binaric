@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod bytecode;
 pub mod check;
+pub mod cloud;
 pub mod edit;
 pub mod hash;
 pub mod interp;

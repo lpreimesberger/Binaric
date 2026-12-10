@@ -86,12 +86,25 @@ pub trait HostEnv {
     fn kv_put(&mut self, key: &str, val: i64) {
         let _ = (key, val);
     }
+    fn secret_get(&mut self, key: &str) -> String {
+        let _ = key;
+        String::new()
+    }
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn http_respond(&mut self, status: i64, body: &str) {
+        let _ = (status, body);
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecordingHost {
     pub lines: Vec<String>,
     pub kv: BTreeMap<String, i64>,
+    pub secrets: BTreeMap<String, String>,
+    pub clock_ms: i64,
+    pub http_response: Option<(i64, String)>,
 }
 
 impl HostEnv for RecordingHost {
@@ -105,6 +118,18 @@ impl HostEnv for RecordingHost {
 
     fn kv_put(&mut self, key: &str, val: i64) {
         self.kv.insert(key.to_string(), val);
+    }
+
+    fn secret_get(&mut self, key: &str) -> String {
+        self.secrets.get(key).cloned().unwrap_or_default()
+    }
+
+    fn clock_now_ms(&mut self) -> i64 {
+        self.clock_ms
+    }
+
+    fn http_respond(&mut self, status: i64, body: &str) {
+        self.http_response = Some((status, body.to_string()));
     }
 }
 
@@ -600,39 +625,123 @@ fn eval_bedrock_call(
                 token_id,
             }])
         }
+        BedrockId::SecretGet => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "SecretGet expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Secret, "SecretGet")?;
+            let key = extract_str(&inputs[1], "SecretGet", 1)?;
+            let val = host.secret_get(key);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Secret,
+                    token_id,
+                },
+                Value::Str(val),
+            ])
+        }
+        BedrockId::ClockNowMs => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(format!(
+                    "ClockNowMs expected 1 input, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Clock, "ClockNowMs")?;
+            let ms = host.clock_now_ms();
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Clock,
+                    token_id,
+                },
+                Value::I64(ms),
+            ])
+        }
+        BedrockId::HttpRespond => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "HttpRespond expected 3 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let token_id = extract_cap(&inputs[0], ResourceId::Http, "HttpRespond")?;
+            let status = match inputs[1] {
+                Value::I64(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "HttpRespond status expected I64, got {other:?}"
+                    )));
+                }
+            };
+            let body = extract_str(&inputs[2], "HttpRespond", 2)?;
+            host.http_respond(status, body);
+            Ok(vec![Value::Cap {
+                resource: ResourceId::Http,
+                token_id,
+            }])
+        }
     }
 }
 
 fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError> {
-    if inputs.len() != 2 {
+    let expected = op.input_types().len();
+    if inputs.len() != expected {
         return Err(InterpError::RuntimeError(format!(
-            "PrimOp {op:?} expected 2 inputs, got {}",
+            "PrimOp {op:?} expected {expected} inputs, got {}",
             inputs.len()
         )));
     }
-    let a = match inputs[0] {
-        Value::I64(v) => v,
-        ref other => {
-            return Err(InterpError::RuntimeError(format!(
-                "PrimOp {op:?} lhs expected I64, got {other:?}"
-            )));
-        }
-    };
-    let b = match inputs[1] {
-        Value::I64(v) => v,
-        ref other => {
-            return Err(InterpError::RuntimeError(format!(
-                "PrimOp {op:?} rhs expected I64, got {other:?}"
-            )));
-        }
-    };
     let out = match op {
-        PrimOp::Add => Value::I64(a.wrapping_add(b)),
-        PrimOp::Sub => Value::I64(a.wrapping_sub(b)),
-        PrimOp::Mul => Value::I64(a.wrapping_mul(b)),
-        PrimOp::BitAnd => Value::I64(a & b),
-        PrimOp::Eq => Value::Bool(a == b),
-        PrimOp::Lt => Value::Bool(a < b),
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd | PrimOp::Eq | PrimOp::Lt => {
+            let a = match inputs[0] {
+                Value::I64(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "PrimOp {op:?} lhs expected I64, got {other:?}"
+                    )));
+                }
+            };
+            let b = match inputs[1] {
+                Value::I64(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "PrimOp {op:?} rhs expected I64, got {other:?}"
+                    )));
+                }
+            };
+            match op {
+                PrimOp::Add => Value::I64(a.wrapping_add(b)),
+                PrimOp::Sub => Value::I64(a.wrapping_sub(b)),
+                PrimOp::Mul => Value::I64(a.wrapping_mul(b)),
+                PrimOp::BitAnd => Value::I64(a & b),
+                PrimOp::Eq => Value::Bool(a == b),
+                PrimOp::Lt => Value::Bool(a < b),
+                _ => unreachable!(),
+            }
+        }
+        PrimOp::StrEq | PrimOp::StrConcat => {
+            let a = extract_str(&inputs[0], "PrimOp", 0)?;
+            let b = extract_str(&inputs[1], "PrimOp", 1)?;
+            match op {
+                PrimOp::StrEq => Value::Bool(a == b),
+                PrimOp::StrConcat => Value::Str(format!("{a}{b}")),
+                _ => unreachable!(),
+            }
+        }
+        PrimOp::I64ToStr => {
+            let a = match inputs[0] {
+                Value::I64(v) => v,
+                ref other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "PrimOp I64ToStr input expected I64, got {other:?}"
+                    )));
+                }
+            };
+            Value::Str(a.to_string())
+        }
     };
     Ok(vec![out])
 }

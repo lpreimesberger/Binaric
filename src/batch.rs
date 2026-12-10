@@ -571,6 +571,9 @@ fn parse_prim_name(w: &str) -> Option<PrimOp> {
         "bitand" => Some(PrimOp::BitAnd),
         "eq" => Some(PrimOp::Eq),
         "lt" => Some(PrimOp::Lt),
+        "str_eq" | "streq" => Some(PrimOp::StrEq),
+        "str_concat" | "strconcat" => Some(PrimOp::StrConcat),
+        "i64_to_str" | "i64tostr" => Some(PrimOp::I64ToStr),
         _ => None,
     }
 }
@@ -580,6 +583,9 @@ fn parse_bedrock_name(w: &str) -> Option<BedrockId> {
         "stdout_write" | "stdoutwrite" => Some(BedrockId::StdoutWrite),
         "kv_get" | "kvget" => Some(BedrockId::KvGet),
         "kv_put" | "kvput" => Some(BedrockId::KvPut),
+        "secret_get" | "secretget" => Some(BedrockId::SecretGet),
+        "clock_now_ms" | "clocknowms" => Some(BedrockId::ClockNowMs),
+        "http_respond" | "httprespond" => Some(BedrockId::HttpRespond),
         _ => None,
     }
 }
@@ -623,6 +629,9 @@ fn parse_cap_resource(res: &str) -> Result<Type, String> {
     match res.to_ascii_lowercase().as_str() {
         "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
         "kv" => Ok(Type::Cap(ResourceId::Kv)),
+        "secret" => Ok(Type::Cap(ResourceId::Secret)),
+        "clock" => Ok(Type::Cap(ResourceId::Clock)),
+        "http" => Ok(Type::Cap(ResourceId::Http)),
         other => Err(format!("unknown capability resource '{other}'")),
     }
 }
@@ -634,6 +643,9 @@ fn parse_single_type(w: &str) -> Result<Type, String> {
         "str" => Ok(Type::Str),
         "cap:stdout" | "cap(stdout)" | "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
         "cap:kv" | "cap(kv)" | "kv" => Ok(Type::Cap(ResourceId::Kv)),
+        "cap:secret" | "cap(secret)" | "secret" => Ok(Type::Cap(ResourceId::Secret)),
+        "cap:clock" | "cap(clock)" | "clock" => Ok(Type::Cap(ResourceId::Clock)),
+        "cap:http" | "cap(http)" | "http" => Ok(Type::Cap(ResourceId::Http)),
         other => Err(format!("unknown type '{other}'")),
     }
 }
@@ -656,6 +668,9 @@ fn parse_effect_list(tokens: &[Tok], pos: &mut usize) -> Result<EffectMask, Stri
                     "pure" => {}
                     "io" => mask = mask.union(EffectMask::IO),
                     "kv" => mask = mask.union(EffectMask::KV),
+                    "secret" => mask = mask.union(EffectMask::SECRET),
+                    "clock" => mask = mask.union(EffectMask::CLOCK),
+                    "http" => mask = mask.union(EffectMask::HTTP),
                     other => return Err(format!("unknown effect '{other}'")),
                 }
             }

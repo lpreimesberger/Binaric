@@ -52,6 +52,15 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::KV) {
         flags.push("kv");
     }
+    if effects.contains(EffectMask::SECRET) {
+        flags.push("secret");
+    }
+    if effects.contains(EffectMask::CLOCK) {
+        flags.push("clock");
+    }
+    if effects.contains(EffectMask::HTTP) {
+        flags.push("http");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -62,6 +71,9 @@ fn format_type(ty: Type) -> &'static str {
         Type::Str => "str",
         Type::Cap(ResourceId::Stdout) => "(cap stdout)",
         Type::Cap(ResourceId::Kv) => "(cap kv)",
+        Type::Cap(ResourceId::Secret) => "(cap secret)",
+        Type::Cap(ResourceId::Clock) => "(cap clock)",
+        Type::Cap(ResourceId::Http) => "(cap http)",
     }
 }
 
@@ -234,10 +246,16 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 PrimOp::BitAnd => "bitand",
                 PrimOp::Eq => "eq",
                 PrimOp::Lt => "lt",
+                PrimOp::StrEq => "str_eq",
+                PrimOp::StrConcat => "str_concat",
+                PrimOp::I64ToStr => "i64_to_str",
             };
-            let a = format_src(prog, node.inputs[0]);
-            let b = format_src(prog, node.inputs[1]);
-            let _ = write!(out, "({lhs} (prim {op_str} {a} {b}))");
+            let args: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&src| format_src(prog, src))
+                .collect();
+            let _ = write!(out, "({lhs} (prim {op_str} {}))", args.join(" "));
         }
         NodeKind::BedrockCall(id) => match id {
             BedrockId::StdoutWrite => {
@@ -255,6 +273,21 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 let key = format_src(prog, node.inputs[1]);
                 let val = format_src(prog, node.inputs[2]);
                 let _ = write!(out, "({lhs} (bedrock kv_put {cap} {key} {val}))");
+            }
+            BedrockId::SecretGet => {
+                let cap = format_src(prog, node.inputs[0]);
+                let key = format_src(prog, node.inputs[1]);
+                let _ = write!(out, "({lhs} (bedrock secret_get {cap} {key}))");
+            }
+            BedrockId::ClockNowMs => {
+                let cap = format_src(prog, node.inputs[0]);
+                let _ = write!(out, "({lhs} (bedrock clock_now_ms {cap}))");
+            }
+            BedrockId::HttpRespond => {
+                let cap = format_src(prog, node.inputs[0]);
+                let status = format_src(prog, node.inputs[1]);
+                let body = format_src(prog, node.inputs[2]);
+                let _ = write!(out, "({lhs} (bedrock http_respond {cap} {status} {body}))");
             }
         },
         NodeKind::Call {
@@ -752,6 +785,15 @@ impl Parser {
                 TokenKind::Atom(ref flag) if flag == "kv" => {
                     mask = mask.union(EffectMask::KV);
                 }
+                TokenKind::Atom(ref flag) if flag == "secret" => {
+                    mask = mask.union(EffectMask::SECRET);
+                }
+                TokenKind::Atom(ref flag) if flag == "clock" => {
+                    mask = mask.union(EffectMask::CLOCK);
+                }
+                TokenKind::Atom(ref flag) if flag == "http" => {
+                    mask = mask.union(EffectMask::HTTP);
+                }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(
                         tok.line,
@@ -790,6 +832,9 @@ impl Parser {
                 let resource = match res.as_str() {
                     "stdout" => ResourceId::Stdout,
                     "kv" => ResourceId::Kv,
+                    "secret" => ResourceId::Secret,
+                    "clock" => ResourceId::Clock,
+                    "http" => ResourceId::Http,
                     other => {
                         return Err(ParseError::at(
                             line,
@@ -1174,6 +1219,9 @@ impl Parser {
                     "bitand" => PrimOp::BitAnd,
                     "eq" => PrimOp::Eq,
                     "lt" => PrimOp::Lt,
+                    "str_eq" => PrimOp::StrEq,
+                    "str_concat" => PrimOp::StrConcat,
+                    "i64_to_str" => PrimOp::I64ToStr,
                     other => {
                         return Err(ParseError::at(
                             oline,
@@ -1182,26 +1230,22 @@ impl Parser {
                         ));
                     }
                 };
-                let (v0, l0, c0) = self.expect_val()?;
-                let (s0, t0) = resolve_val(scope, &v0, l0, c0)?;
-                if t0 != Type::I64 {
-                    return Err(ParseError::at(
-                        l0,
-                        c0,
-                        format!("prim '{op_str}' arg 0 expects I64, got {t0:?}"),
-                    ));
-                }
-                let (v1, l1, c1) = self.expect_val()?;
-                let (s1, t1) = resolve_val(scope, &v1, l1, c1)?;
-                if t1 != Type::I64 {
-                    return Err(ParseError::at(
-                        l1,
-                        c1,
-                        format!("prim '{op_str}' arg 1 expects I64, got {t1:?}"),
-                    ));
+                let expected_tys = op.input_types();
+                let mut inputs = Vec::with_capacity(expected_tys.len());
+                for (idx, &expected_ty) in expected_tys.iter().enumerate() {
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, actual_ty) = resolve_val(scope, &v, l, c)?;
+                    if actual_ty != expected_ty {
+                        return Err(ParseError::at(
+                            l,
+                            c,
+                            format!("prim '{op_str}' arg {idx} expects {expected_ty:?}, got {actual_ty:?}"),
+                        ));
+                    }
+                    inputs.push(src);
                 }
                 self.expect_rparen()?;
-                (NodeKind::PrimOp(op), vec![s0, s1])
+                (NodeKind::PrimOp(op), inputs)
             }
             "bedrock" => {
                 let (b_str, bline, bcol) = self.expect_atom("bedrock op")?;
@@ -1209,6 +1253,9 @@ impl Parser {
                     "stdout_write" => BedrockId::StdoutWrite,
                     "kv_get" => BedrockId::KvGet,
                     "kv_put" => BedrockId::KvPut,
+                    "secret_get" => BedrockId::SecretGet,
+                    "clock_now_ms" => BedrockId::ClockNowMs,
+                    "http_respond" => BedrockId::HttpRespond,
                     other => {
                         return Err(ParseError::at(
                             bline,

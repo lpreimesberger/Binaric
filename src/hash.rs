@@ -361,6 +361,9 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
                 PrimOp::BitAnd => 3u8,
                 PrimOp::Eq => 4u8,
                 PrimOp::Lt => 5u8,
+                PrimOp::StrEq => 6u8,
+                PrimOp::StrConcat => 7u8,
+                PrimOp::I64ToStr => 8u8,
             });
             (1u8, payload)
         }
@@ -369,6 +372,9 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
                 BedrockId::StdoutWrite => 0u8,
                 BedrockId::KvGet => 1u8,
                 BedrockId::KvPut => 2u8,
+                BedrockId::SecretGet => 3u8,
+                BedrockId::ClockNowMs => 4u8,
+                BedrockId::HttpRespond => 5u8,
             });
             (2u8, payload)
         }
@@ -468,6 +474,18 @@ fn encode_type(out: &mut Vec<u8>, ty: Type) {
         Type::Cap(ResourceId::Kv) => {
             out.push(3u8);
             out.push(1u8);
+        }
+        Type::Cap(ResourceId::Secret) => {
+            out.push(3u8);
+            out.push(2u8);
+        }
+        Type::Cap(ResourceId::Clock) => {
+            out.push(3u8);
+            out.push(3u8);
+        }
+        Type::Cap(ResourceId::Http) => {
+            out.push(3u8);
+            out.push(4u8);
         }
     }
 }

@@ -1,5 +1,9 @@
 use binaric::batch::{apply_batch_script, BatchError};
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
+use binaric::cloud::{
+    audit_cloud_function, check_policy, format_effect_names, init_cloud_demo_store,
+    parse_query_string, serve_http, CloudCbom, CloudEngine, CloudRuntime, HttpRequest, ServeConfig,
+};
 use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
@@ -70,6 +74,7 @@ fn run_cli() -> Result<(), String> {
         Some("emit-ll") => cmd_emit_ll(&args[2..]),
         Some("compile") => cmd_compile(&args[2..]),
         Some("bench-backends") => cmd_bench_backends(),
+        Some("cloud") => cmd_cloud(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -88,6 +93,7 @@ fn usage() -> String {
         "  binaric emit-ll <file.sexpr|demo> [--store <dir>]",
         "  binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]",
         "  binaric bench-backends",
+        "  binaric cloud <demo|init-demo|audit|invoke|serve|help> ...",
     ]
     .join("\n")
 }
@@ -351,9 +357,12 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
         match flag.as_str() {
             "io" => mask = mask.union(EffectMask::IO),
             "kv" => mask = mask.union(EffectMask::KV),
+            "secret" => mask = mask.union(EffectMask::SECRET),
+            "clock" => mask = mask.union(EffectMask::CLOCK),
+            "http" => mask = mask.union(EffectMask::HTTP),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, or io,kv)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http)"
                 ))
             }
         }
@@ -368,8 +377,11 @@ fn parse_type_token(raw: &str) -> Result<Type, String> {
         "str" => Ok(Type::Str),
         "cap:stdout" | "cap(stdout)" | "stdout" => Ok(Type::Cap(ResourceId::Stdout)),
         "cap:kv" | "cap(kv)" | "kv" => Ok(Type::Cap(ResourceId::Kv)),
+        "cap:secret" | "cap(secret)" | "secret" => Ok(Type::Cap(ResourceId::Secret)),
+        "cap:clock" | "cap(clock)" | "clock" => Ok(Type::Cap(ResourceId::Clock)),
+        "cap:http" | "cap(http)" | "http" => Ok(Type::Cap(ResourceId::Http)),
         other => Err(format!(
-            "unknown type '{other}' (expected i64, bool, str, cap:stdout, or cap:kv)"
+            "unknown type '{other}' (expected i64, bool, str, cap:stdout, cap:kv, cap:secret, cap:clock, or cap:http)"
         )),
     }
 }
@@ -402,6 +414,18 @@ fn parse_host_arg(raw: &str, expected: Type, idx: usize) -> Result<HostArg, Stri
             "cap:kv" | "cap(kv)" | "kv" => Ok(HostArg::Cap(ResourceId::Kv)),
             _ => Err(format!("arg {idx} expected cap:kv, got '{raw}'")),
         },
+        Type::Cap(ResourceId::Secret) => match raw.trim().to_ascii_lowercase().as_str() {
+            "cap:secret" | "cap(secret)" | "secret" => Ok(HostArg::Cap(ResourceId::Secret)),
+            _ => Err(format!("arg {idx} expected cap:secret, got '{raw}'")),
+        },
+        Type::Cap(ResourceId::Clock) => match raw.trim().to_ascii_lowercase().as_str() {
+            "cap:clock" | "cap(clock)" | "clock" => Ok(HostArg::Cap(ResourceId::Clock)),
+            _ => Err(format!("arg {idx} expected cap:clock, got '{raw}'")),
+        },
+        Type::Cap(ResourceId::Http) => match raw.trim().to_ascii_lowercase().as_str() {
+            "cap:http" | "cap(http)" | "http" => Ok(HostArg::Cap(ResourceId::Http)),
+            _ => Err(format!("arg {idx} expected cap:http, got '{raw}'")),
+        },
     }
 }
 
@@ -414,6 +438,9 @@ fn format_host_results(results: &[HostResult]) -> Vec<String> {
             HostResult::Str(s) => format!("Str({s:?})"),
             HostResult::Cap(ResourceId::Stdout) => "Cap(Stdout)".to_string(),
             HostResult::Cap(ResourceId::Kv) => "Cap(Kv)".to_string(),
+            HostResult::Cap(ResourceId::Secret) => "Cap(Secret)".to_string(),
+            HostResult::Cap(ResourceId::Clock) => "Cap(Clock)".to_string(),
+            HostResult::Cap(ResourceId::Http) => "Cap(Http)".to_string(),
         })
         .collect()
 }
@@ -426,6 +453,15 @@ fn format_effects_compact(effects: EffectMask) -> String {
     if effects.contains(EffectMask::KV) {
         flags.push("kv");
     }
+    if effects.contains(EffectMask::SECRET) {
+        flags.push("secret");
+    }
+    if effects.contains(EffectMask::CLOCK) {
+        flags.push("clock");
+    }
+    if effects.contains(EffectMask::HTTP) {
+        flags.push("http");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -436,6 +472,9 @@ fn format_type_compact(ty: Type) -> &'static str {
         Type::Str => "str",
         Type::Cap(ResourceId::Stdout) => "cap:stdout",
         Type::Cap(ResourceId::Kv) => "cap:kv",
+        Type::Cap(ResourceId::Secret) => "cap:secret",
+        Type::Cap(ResourceId::Clock) => "cap:clock",
+        Type::Cap(ResourceId::Http) => "cap:http",
     }
 }
 
@@ -1350,7 +1389,6 @@ fn cmd_store_demo_cloud() -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
-
 fn cmd_step() -> Result<(), String> {
     let mut editor = Editor::new(
         EffectMask::IO,
@@ -1812,6 +1850,622 @@ fn cmd_bench_backends() -> Result<(), String> {
             bench.name, exec_len, full_len, native_rep.binary_bytes, "PASS"
         );
     }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+fn cloud_help() -> String {
+    [
+        "usage: binaric cloud <subcommand> [options]",
+        "  init-demo [--store <dir>]",
+        "      Initialize auth_check, bump_counter, format_hit_json, and api_handler (default store: .binaric)",
+        "  audit <target> [--store <dir>] [--allow <effects>] [--deny <effects>]",
+        "      Produce transitive CBOM attestation & enforce effect policies (default store: .binaric)",
+        "  invoke <target> [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>]",
+        "      [--api-key <k>] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
+        "  serve <target> [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp]",
+        "      [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]",
+        "  demo",
+        "      Run end-to-end CBOM policy audit, persistent KV/secret invocation, and 3-way equivalence",
+    ]
+    .join("\n")
+}
+
+#[allow(clippy::type_complexity)]
+fn load_cloud_target(
+    target: &str,
+    store_dir: Option<&Path>,
+) -> Result<
+    (
+        CommittedProgram,
+        Option<String>,
+        Option<Store>,
+        BTreeMap<SubgraphHash, String>,
+    ),
+    String,
+> {
+    let effective_store = match store_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None if target != "demo" && !Path::new(target).exists() && Path::new(".binaric").exists() => {
+            Some(PathBuf::from(".binaric"))
+        }
+        None => None,
+    };
+
+    let (committed, store_opt) = load_target_and_resolver(target, effective_store.as_deref())?;
+    let mut known_names = BTreeMap::new();
+    if let Some(ref st) = store_opt {
+        if let Ok(names) = st.list_names() {
+            for (name, hash) in names {
+                known_names.entry(hash).or_insert(name);
+            }
+        }
+    }
+
+    let root_name = if target != "demo" && !Path::new(target).exists() {
+        Some(target.to_string())
+    } else {
+        known_names.get(&SubgraphHash(committed.hash)).cloned()
+    };
+
+    Ok((committed, root_name, store_opt, known_names))
+}
+
+fn parse_cloud_engine(raw: &str) -> Result<CloudEngine, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "birc" => Ok(CloudEngine::Birc),
+        "interp" => Ok(CloudEngine::Interp),
+        other => Err(format!("unknown cloud engine '{other}' (expected birc or interp)")),
+    }
+}
+
+fn parse_secret_kv(raw: &str) -> Result<(String, String), String> {
+    let (k, v) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --secret '{raw}' (expected KEY=VALUE)"))?;
+    if k.is_empty() {
+        return Err(format!("invalid --secret '{raw}': empty key"));
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+fn format_cloud_combined(stdout_lines: &[String], http_response: Option<&(i64, String)>) -> String {
+    let mut lines = stdout_lines.to_vec();
+    if let Some((status, body)) = http_response {
+        lines.push(format!("HTTP {status}"));
+        lines.push(body.clone());
+    }
+    lines.join("\n")
+}
+
+fn cmd_cloud(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", cloud_help());
+            Ok(())
+        }
+        Some("demo") => cmd_cloud_demo(),
+        Some("init-demo") => {
+            let (store_dir, rest) = split_optional_store(&args[1..])?;
+            if !rest.is_empty() {
+                return Err(format!("unexpected arguments to cloud init-demo: {}", rest.join(" ")));
+            }
+            let dir = store_dir.unwrap_or_else(|| PathBuf::from(".binaric"));
+            let store = Store::open(&dir).map_err(|e| e.to_string())?;
+            let hashes = init_cloud_demo_store(&store)?;
+
+            #[derive(Serialize)]
+            struct InitDemoOut {
+                store: String,
+                auth_check: String,
+                bump_counter: String,
+                format_hit_json: String,
+                api_handler: String,
+            }
+            let out = InitDemoOut {
+                store: dir.display().to_string(),
+                auth_check: hashes.auth_check.to_hex(),
+                bump_counter: hashes.bump_counter.to_hex(),
+                format_hit_json: hashes.format_hit_json.to_hex(),
+                api_handler: hashes.api_handler.to_hex(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("audit") => {
+            let (store_dir, rest) = split_optional_store(&args[1..])?;
+            let mut target: Option<String> = None;
+            let mut allow: Option<EffectMask> = None;
+            let mut deny = EffectMask::PURE;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--allow" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--allow requires an effect list".to_string())?;
+                        let mask = parse_effect_flag(raw)?;
+                        allow = Some(allow.unwrap_or(EffectMask::PURE).union(mask));
+                        i += 2;
+                    }
+                    "--deny" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--deny requires an effect list".to_string())?;
+                        deny = deny.union(parse_effect_flag(raw)?);
+                        i += 2;
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("unknown option '{flag}' for cloud audit"));
+                    }
+                    pos if target.is_none() => {
+                        target = Some(pos.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for cloud audit"));
+                    }
+                }
+            }
+            let target = target.ok_or_else(|| {
+                "usage: binaric cloud audit <target> [--store <dir>] [--allow <effects>] [--deny <effects>]"
+                    .to_string()
+            })?;
+            let (committed, root_name, store_opt, known_names) =
+                load_cloud_target(&target, store_dir.as_deref())?;
+            let resolver: &dyn SubgraphResolver = match &store_opt {
+                Some(st) => st,
+                None => &EmptyResolver,
+            };
+            let cbom = audit_cloud_function(
+                &committed,
+                root_name.as_deref(),
+                resolver,
+                Some(&known_names),
+            )?;
+            check_policy(&cbom, allow, deny)?;
+
+            #[derive(Serialize)]
+            struct AuditOut {
+                policy: &'static str,
+                combined_effects_names: Vec<String>,
+                #[serde(flatten)]
+                cbom: CloudCbom,
+            }
+            let out = AuditOut {
+                policy: "PASS",
+                combined_effects_names: format_effect_names(cbom.combined_effects),
+                cbom,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("invoke") => {
+            let (store_dir, rest) = split_optional_store(&args[1..])?;
+            let mut target: Option<String> = None;
+            let mut engine = CloudEngine::Birc;
+            let mut path = "/".to_string();
+            let mut query_raw = String::new();
+            let mut api_key = String::new();
+            let mut secrets = BTreeMap::new();
+            let mut fixed_clock_ms: Option<i64> = None;
+            let mut allow: Option<EffectMask> = None;
+            let mut deny = EffectMask::PURE;
+
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--engine" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--engine requires birc or interp".to_string())?;
+                        engine = parse_cloud_engine(raw)?;
+                        i += 2;
+                    }
+                    "--path" => {
+                        path = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--path requires a path string".to_string())?
+                            .clone();
+                        i += 2;
+                    }
+                    "--query" => {
+                        query_raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--query requires a query string".to_string())?
+                            .clone();
+                        i += 2;
+                    }
+                    "--api-key" => {
+                        api_key = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--api-key requires a value".to_string())?
+                            .clone();
+                        i += 2;
+                    }
+                    "--secret" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--secret requires KEY=VALUE".to_string())?;
+                        let (k, v) = parse_secret_kv(raw)?;
+                        secrets.insert(k, v);
+                        i += 2;
+                    }
+                    "--clock-ms" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--clock-ms requires an integer".to_string())?;
+                        fixed_clock_ms = Some(
+                            raw.parse::<i64>()
+                                .map_err(|e| format!("invalid --clock-ms '{raw}': {e}"))?,
+                        );
+                        i += 2;
+                    }
+                    "--allow" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--allow requires an effect list".to_string())?;
+                        let mask = parse_effect_flag(raw)?;
+                        allow = Some(allow.unwrap_or(EffectMask::PURE).union(mask));
+                        i += 2;
+                    }
+                    "--deny" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--deny requires an effect list".to_string())?;
+                        deny = deny.union(parse_effect_flag(raw)?);
+                        i += 2;
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("unknown option '{flag}' for cloud invoke"));
+                    }
+                    pos if target.is_none() => {
+                        target = Some(pos.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for cloud invoke"));
+                    }
+                }
+            }
+
+            let target = target.ok_or_else(|| {
+                "usage: binaric cloud invoke <target> [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"
+                    .to_string()
+            })?;
+            let (committed, root_name, store_opt, known_names) =
+                load_cloud_target(&target, store_dir.as_deref())?;
+            let resolver: &dyn SubgraphResolver = match &store_opt {
+                Some(st) => st,
+                None => &EmptyResolver,
+            };
+            let mut runtime = CloudRuntime::new(
+                committed,
+                root_name.as_deref(),
+                resolver,
+                Some(&known_names),
+                engine,
+                secrets,
+                fixed_clock_ms,
+            )?;
+            check_policy(runtime.cbom(), allow, deny)?;
+
+            let req = HttpRequest {
+                method: "GET".to_string(),
+                path,
+                query: parse_query_string(&query_raw),
+                api_key,
+                body: String::new(),
+            };
+            let result = runtime.invoke(&req)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("serve") => {
+            let (store_dir, rest) = split_optional_store(&args[1..])?;
+            let mut target: Option<String> = None;
+            let mut cfg = ServeConfig::default();
+
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--host" => {
+                        cfg.host = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--host requires a bind host".to_string())?
+                            .clone();
+                        i += 2;
+                    }
+                    "--port" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--port requires a port number".to_string())?;
+                        cfg.port = raw
+                            .parse::<u16>()
+                            .map_err(|e| format!("invalid --port '{raw}': {e}"))?;
+                        i += 2;
+                    }
+                    "--engine" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--engine requires birc or interp".to_string())?;
+                        cfg.engine = parse_cloud_engine(raw)?;
+                        i += 2;
+                    }
+                    "--secret" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--secret requires KEY=VALUE".to_string())?;
+                        let (k, v) = parse_secret_kv(raw)?;
+                        cfg.secrets.insert(k, v);
+                        i += 2;
+                    }
+                    "--clock-ms" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--clock-ms requires an integer".to_string())?;
+                        cfg.fixed_clock_ms = Some(
+                            raw.parse::<i64>()
+                                .map_err(|e| format!("invalid --clock-ms '{raw}': {e}"))?,
+                        );
+                        i += 2;
+                    }
+                    "--allow" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--allow requires an effect list".to_string())?;
+                        let mask = parse_effect_flag(raw)?;
+                        cfg.allow = Some(cfg.allow.unwrap_or(EffectMask::PURE).union(mask));
+                        i += 2;
+                    }
+                    "--deny" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--deny requires an effect list".to_string())?;
+                        cfg.deny = cfg.deny.union(parse_effect_flag(raw)?);
+                        i += 2;
+                    }
+                    "--max-requests" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-requests requires an integer".to_string())?;
+                        cfg.max_requests = Some(
+                            raw.parse::<usize>()
+                                .map_err(|e| format!("invalid --max-requests '{raw}': {e}"))?,
+                        );
+                        i += 2;
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("unknown option '{flag}' for cloud serve"));
+                    }
+                    pos if target.is_none() => {
+                        target = Some(pos.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for cloud serve"));
+                    }
+                }
+            }
+
+            let target = target.ok_or_else(|| {
+                "usage: binaric cloud serve <target> [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]"
+                    .to_string()
+            })?;
+            let (committed, root_name, store_opt, known_names) =
+                load_cloud_target(&target, store_dir.as_deref())?;
+            let resolver: &dyn SubgraphResolver = match &store_opt {
+                Some(st) => st,
+                None => &EmptyResolver,
+            };
+            serve_http(
+                committed,
+                root_name.as_deref(),
+                resolver,
+                Some(&known_names),
+                cfg,
+            )
+        }
+        Some(other) => Err(format!(
+            "unknown cloud subcommand '{other}'\n{}",
+            cloud_help()
+        )),
+    }
+}
+
+fn cmd_cloud_demo() -> Result<(), String> {
+    let tmp_dir = std::env::temp_dir().join(format!("binaric_cloud_demo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let store = Store::open(&tmp_dir).map_err(|e| e.to_string())?;
+    let hashes = init_cloud_demo_store(&store)?;
+
+    let mut names_by_hash = BTreeMap::new();
+    for (name, hash) in store.list_names().map_err(|e| e.to_string())? {
+        names_by_hash.insert(hash, name);
+    }
+
+    let api_prog = store.get(hashes.api_handler).map_err(|e| e.to_string())?;
+    let bump_prog = store.get(hashes.bump_counter).map_err(|e| e.to_string())?;
+    let fmt_prog = store
+        .get(hashes.format_hit_json)
+        .map_err(|e| e.to_string())?;
+
+    let api_cbom = audit_cloud_function(
+        &api_prog,
+        Some("api_handler"),
+        &store,
+        Some(&names_by_hash),
+    )?;
+    let bump_cbom = audit_cloud_function(
+        &bump_prog,
+        Some("bump_counter"),
+        &store,
+        Some(&names_by_hash),
+    )?;
+    let fmt_cbom = audit_cloud_function(
+        &fmt_prog,
+        Some("format_hit_json"),
+        &store,
+        Some(&names_by_hash),
+    )?;
+
+    if check_policy(&api_cbom, None, EffectMask::SECRET).is_ok() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("expected api_handler to violate --deny secret".to_string());
+    }
+    check_policy(&fmt_cbom, Some(EffectMask::PURE), EffectMask::PURE)?;
+    check_policy(&bump_cbom, None, EffectMask::SECRET)?;
+
+    let fixed_ms = 1_700_000_000_000i64;
+    let mut secrets = BTreeMap::new();
+    secrets.insert("API_KEY".to_string(), "s3cr3t".to_string());
+
+    let mut runtime = CloudRuntime::new(
+        api_prog.clone(),
+        Some("api_handler"),
+        &store,
+        Some(&names_by_hash),
+        CloudEngine::Birc,
+        secrets.clone(),
+        Some(fixed_ms),
+    )?;
+
+    let r_health = runtime.invoke(&HttpRequest {
+        method: "GET".to_string(),
+        path: "/health".to_string(),
+        ..Default::default()
+    })?;
+    if r_health.status != 200 || r_health.body != r#"{"status":"healthy"}"# {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("unexpected /health response: {r_health:?}"));
+    }
+
+    let r_deny = runtime.invoke(&HttpRequest {
+        method: "GET".to_string(),
+        path: "/hit".to_string(),
+        query: [("key".to_string(), "home".to_string())].into(),
+        api_key: "wrong".to_string(),
+        body: String::new(),
+    })?;
+    if r_deny.status != 401 {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("expected 401 for bad api_key, got {r_deny:?}"));
+    }
+
+    let r_hit1 = runtime.invoke(&HttpRequest {
+        method: "GET".to_string(),
+        path: "/hit".to_string(),
+        query: [("key".to_string(), "home".to_string())].into(),
+        api_key: "s3cr3t".to_string(),
+        body: String::new(),
+    })?;
+    if r_hit1.status != 200 || !r_hit1.body.contains("\"hits\":1") {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("expected 200 hits=1, got {r_hit1:?}"));
+    }
+
+    let r_hit2 = runtime.invoke(&HttpRequest {
+        method: "GET".to_string(),
+        path: "/hit".to_string(),
+        query: [("key".to_string(), "home".to_string())].into(),
+        api_key: "s3cr3t".to_string(),
+        body: String::new(),
+    })?;
+    if r_hit2.status != 200 || !r_hit2.body.contains("\"hits\":2") {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("expected 200 hits=2, got {r_hit2:?}"));
+    }
+
+    // 3-way equivalence: RVSDG Interpreter == BIRC VM == LLVM 18 ELF
+    let image = compile_to_bytecode(&api_prog);
+    let elf_path = tmp_dir.join("api_handler_native");
+    let native_rep = compile_to_native(&api_prog, &store, &elf_path).map_err(|e| e.to_string())?;
+
+    let vectors = [
+        ("/health", "home", ""),
+        ("/hit", "home", "wrong"),
+        ("/hit", "home", "s3cr3t"),
+    ];
+    for (path, key, api_key) in vectors {
+        let host_args = vec![
+            HostArg::Cap(ResourceId::Stdout),
+            HostArg::Cap(ResourceId::Kv),
+            HostArg::Cap(ResourceId::Secret),
+            HostArg::Cap(ResourceId::Clock),
+            HostArg::Cap(ResourceId::Http),
+            HostArg::Str(path.to_string()),
+            HostArg::Str(key.to_string()),
+            HostArg::Str(api_key.to_string()),
+        ];
+
+        let mut h_interp = RecordingHost {
+            secrets: secrets.clone(),
+            clock_ms: fixed_ms,
+            ..Default::default()
+        };
+        exec_with_resolver(&api_prog, host_args.clone(), &mut h_interp, &store, DEFAULT_FUEL)
+            .map_err(|e| e.to_string())?;
+        let out_interp = format_cloud_combined(&h_interp.lines, h_interp.http_response.as_ref());
+
+        let mut h_vm = RecordingHost {
+            secrets: secrets.clone(),
+            clock_ms: fixed_ms,
+            ..Default::default()
+        };
+        vm_exec(&image, host_args, &mut h_vm, &store, DEFAULT_FUEL).map_err(|e| format!("{e}"))?;
+        let out_vm = format_cloud_combined(&h_vm.lines, h_vm.http_response.as_ref());
+
+        let native_out = Command::new(&elf_path)
+            .args([path, key, api_key])
+            .env("BINARIC_SECRET_API_KEY", "s3cr3t")
+            .env("BINARIC_CLOCK_MS", fixed_ms.to_string())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !native_out.status.success() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "native api_handler failed: {}",
+                String::from_utf8_lossy(&native_out.stderr)
+            ));
+        }
+        let out_native = String::from_utf8_lossy(&native_out.stdout)
+            .trim_end_matches('\n')
+            .to_string();
+
+        if out_interp != out_vm || out_interp != out_native {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "3-way mismatch on api_handler ({path}, {api_key}): interp={out_interp:?}, vm={out_vm:?}, native={out_native:?}"
+            ));
+        }
+    }
+
+    println!("=== Binaric Phase 3B Cloud Demo ===");
+    println!(
+        "api_handler hash={} subgraphs={} total_birc_exec_bytes={} elf_bytes={}",
+        &api_cbom.root_hash.to_hex()[..12],
+        api_cbom.subgraphs.len(),
+        api_cbom.total_birc_exec_bytes,
+        native_rep.binary_bytes
+    );
+    println!(
+        "CBOM policy checks: api_handler --deny secret = REJECTED (expected) | format_hit_json --allow pure = PASS | bump_counter --deny secret = PASS"
+    );
+    println!(
+        "Persistent BIRC invokes: /health -> {} | /hit(bad) -> {} | /hit#1 -> {} | /hit#2 -> {}",
+        r_health.status, r_deny.status, r_hit1.body, r_hit2.body
+    );
+    println!("3-Way Match (Interp == BIRC VM == LLVM 18 ELF): PASS");
 
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())

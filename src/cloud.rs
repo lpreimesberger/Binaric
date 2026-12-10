@@ -1,0 +1,1125 @@
+use crate::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
+use crate::hash::{canonicalize_and_hash, CommittedProgram};
+use crate::interp::{exec_with_resolver, HostArg, HostEnv, HostResult, InterpError, SubgraphResolver};
+use crate::ir::{BedrockId, EffectMask, NodeKind, ResourceId, SubgraphHash, Type};
+use crate::sexpr::parse_program;
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_CLOUD_FUEL: u64 = 50_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudEngine {
+    Birc,
+    Interp,
+}
+
+impl CloudEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CloudEngine::Birc => "birc",
+            CloudEngine::Interp => "interp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubgraphAudit {
+    pub hash: SubgraphHash,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub effects: EffectMask,
+    pub capabilities: Vec<String>,
+    pub bedrock_calls: Vec<String>,
+    pub direct_deps: Vec<SubgraphHash>,
+    pub birc_exec_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudCbom {
+    pub root_hash: SubgraphHash,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
+    pub combined_effects: EffectMask,
+    pub required_capabilities: Vec<String>,
+    pub all_bedrock_calls: Vec<String>,
+    pub total_birc_exec_bytes: usize,
+    pub subgraphs: Vec<SubgraphAudit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDemoHashes {
+    pub auth_check: SubgraphHash,
+    pub bump_counter: SubgraphHash,
+    pub format_hit_json: SubgraphHash,
+    pub api_handler: SubgraphHash,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: BTreeMap<String, String>,
+    pub api_key: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudInvokeResult {
+    pub status: i64,
+    pub content_type: String,
+    pub body: String,
+    pub stdout: Vec<String>,
+    pub kv: BTreeMap<String, i64>,
+    pub exec_us: u64,
+    pub root_hash: SubgraphHash,
+    pub effects: EffectMask,
+    pub birc_exec_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeConfig {
+    pub host: String,
+    pub port: u16,
+    pub engine: CloudEngine,
+    pub secrets: BTreeMap<String, String>,
+    pub fixed_clock_ms: Option<i64>,
+    pub allow: Option<EffectMask>,
+    pub deny: EffectMask,
+    pub max_requests: Option<usize>,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            engine: CloudEngine::Birc,
+            secrets: BTreeMap::new(),
+            fixed_clock_ms: None,
+            allow: None,
+            deny: EffectMask::PURE,
+            max_requests: None,
+        }
+    }
+}
+
+pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
+    let mut out = Vec::new();
+    if mask.contains(EffectMask::IO) {
+        out.push("io".to_string());
+    }
+    if mask.contains(EffectMask::KV) {
+        out.push("kv".to_string());
+    }
+    if mask.contains(EffectMask::SECRET) {
+        out.push("secret".to_string());
+    }
+    if mask.contains(EffectMask::CLOCK) {
+        out.push("clock".to_string());
+    }
+    if mask.contains(EffectMask::HTTP) {
+        out.push("http".to_string());
+    }
+    out
+}
+
+pub fn resource_name(res: ResourceId) -> &'static str {
+    match res {
+        ResourceId::Stdout => "stdout",
+        ResourceId::Kv => "kv",
+        ResourceId::Secret => "secret",
+        ResourceId::Clock => "clock",
+        ResourceId::Http => "http",
+    }
+}
+
+fn bedrock_name(id: BedrockId) -> &'static str {
+    match id {
+        BedrockId::StdoutWrite => "stdout_write",
+        BedrockId::KvGet => "kv_get",
+        BedrockId::KvPut => "kv_put",
+        BedrockId::SecretGet => "secret_get",
+        BedrockId::ClockNowMs => "clock_now_ms",
+        BedrockId::HttpRespond => "http_respond",
+    }
+}
+
+fn capabilities_from_program(prog: &CommittedProgram) -> Vec<String> {
+    let mut caps = BTreeSet::new();
+    let eff = prog.derived_effects;
+    if eff.contains(EffectMask::IO) {
+        caps.insert("stdout".to_string());
+    }
+    if eff.contains(EffectMask::KV) {
+        caps.insert("kv".to_string());
+    }
+    if eff.contains(EffectMask::SECRET) {
+        caps.insert("secret".to_string());
+    }
+    if eff.contains(EffectMask::CLOCK) {
+        caps.insert("clock".to_string());
+    }
+    if eff.contains(EffectMask::HTTP) {
+        caps.insert("http".to_string());
+    }
+    if let Some(body) = prog.program.regions.get(&prog.program.body) {
+        for ty in &body.args {
+            if let Type::Cap(res) = ty {
+                caps.insert(resource_name(*res).to_string());
+            }
+        }
+    }
+    caps.into_iter().collect()
+}
+
+pub struct MemoryResolver {
+    programs: BTreeMap<SubgraphHash, CommittedProgram>,
+}
+
+impl MemoryResolver {
+    pub fn from_root(
+        root: &CommittedProgram,
+        resolver: &dyn SubgraphResolver,
+    ) -> Result<Self, String> {
+        let mut programs = BTreeMap::new();
+        let root_hash = SubgraphHash(root.hash);
+        programs.insert(root_hash, root.clone());
+
+        let mut queue = VecDeque::new();
+        queue.push_back(root_hash);
+
+        while let Some(curr) = queue.pop_front() {
+            let calls: Vec<(SubgraphHash, Vec<Type>, Vec<Type>, EffectMask)> = programs[&curr]
+                .program
+                .nodes
+                .values()
+                .filter_map(|n| match &n.kind {
+                    NodeKind::Call {
+                        target,
+                        arg_types,
+                        result_types,
+                        effects,
+                    } => Some((*target, arg_types.clone(), result_types.clone(), *effects)),
+                    _ => None,
+                })
+                .collect();
+
+            for (target, arg_types, result_types, effects) in calls {
+                let callee = if let Some(existing) = programs.get(&target) {
+                    existing.clone()
+                } else {
+                    let loaded = resolver
+                        .resolve(target)
+                        .map_err(|e| format!("failed to resolve callee #{}: {e}", target.to_hex()))?;
+                    programs.insert(target, loaded.clone());
+                    queue.push_back(target);
+                    loaded
+                };
+
+                if callee.hash != target.0 {
+                    return Err(format!(
+                        "callee hash mismatch: expected #{}, got #{}",
+                        target.to_hex(),
+                        callee.hash_hex()
+                    ));
+                }
+                if callee.program.declared_effects != effects {
+                    return Err(format!(
+                        "callee #{} declared effects {:?} != call site {:?}",
+                        target.to_hex(),
+                        callee.program.declared_effects,
+                        effects
+                    ));
+                }
+                let body = callee
+                    .program
+                    .regions
+                    .get(&callee.program.body)
+                    .ok_or_else(|| format!("callee #{} missing root body", target.to_hex()))?;
+                if body.args != arg_types || body.results != result_types {
+                    return Err(format!(
+                        "callee #{} signature mismatch: call ({:?}) -> ({:?}) vs def ({:?}) -> ({:?})",
+                        target.to_hex(),
+                        arg_types,
+                        result_types,
+                        body.args,
+                        body.results
+                    ));
+                }
+            }
+        }
+
+        Ok(Self { programs })
+    }
+
+    pub fn programs(&self) -> &BTreeMap<SubgraphHash, CommittedProgram> {
+        &self.programs
+    }
+}
+
+impl SubgraphResolver for MemoryResolver {
+    fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
+        self.programs.get(&hash).cloned().ok_or_else(|| {
+            InterpError::RuntimeError(format!("missing cached subgraph #{}", hash.to_hex()))
+        })
+    }
+}
+
+pub fn audit_cloud_function(
+    root: &CommittedProgram,
+    root_name: Option<&str>,
+    resolver: &dyn SubgraphResolver,
+    known_names: Option<&BTreeMap<SubgraphHash, String>>,
+) -> Result<CloudCbom, String> {
+    let mem = MemoryResolver::from_root(root, resolver)?;
+    let root_hash = SubgraphHash(root.hash);
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back(root_hash);
+    visited.insert(root_hash);
+
+    let mut subgraphs = Vec::new();
+    let mut combined_effects = EffectMask::PURE;
+    let mut all_caps = BTreeSet::new();
+    let mut all_bedrock = BTreeSet::new();
+    let mut total_birc_exec_bytes = 0usize;
+
+    while let Some(curr) = queue.pop_front() {
+        let prog = &mem.programs[&curr];
+        combined_effects = combined_effects.union(prog.derived_effects);
+        let caps = capabilities_from_program(prog);
+        for c in &caps {
+            all_caps.insert(c.clone());
+        }
+
+        let mut local_bedrock = BTreeSet::new();
+        let mut local_deps = BTreeSet::new();
+        for node in prog.program.nodes.values() {
+            match &node.kind {
+                NodeKind::BedrockCall(id) => {
+                    let b = bedrock_name(*id).to_string();
+                    local_bedrock.insert(b.clone());
+                    all_bedrock.insert(b);
+                }
+                NodeKind::Call { target, .. } => {
+                    local_deps.insert(*target);
+                    if visited.insert(*target) {
+                        queue.push_back(*target);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let birc_exec_bytes = compile_to_bytecode(prog).to_exec_bytes().len();
+        total_birc_exec_bytes += birc_exec_bytes;
+
+        let resolved_name = if curr == root_hash {
+            root_name
+                .map(str::to_string)
+                .or_else(|| known_names.and_then(|m| m.get(&curr).cloned()))
+        } else {
+            known_names.and_then(|m| m.get(&curr).cloned())
+        };
+
+        subgraphs.push(SubgraphAudit {
+            hash: curr,
+            name: resolved_name,
+            effects: prog.derived_effects,
+            capabilities: caps,
+            bedrock_calls: local_bedrock.into_iter().collect(),
+            direct_deps: local_deps.into_iter().collect(),
+            birc_exec_bytes,
+        });
+    }
+
+    Ok(CloudCbom {
+        root_hash,
+        root_name: root_name.map(str::to_string),
+        combined_effects,
+        required_capabilities: all_caps.into_iter().collect(),
+        all_bedrock_calls: all_bedrock.into_iter().collect(),
+        total_birc_exec_bytes,
+        subgraphs,
+    })
+}
+
+pub fn check_policy(
+    cbom: &CloudCbom,
+    allow: Option<EffectMask>,
+    deny: EffectMask,
+) -> Result<(), String> {
+    let denied_bits = EffectMask(cbom.combined_effects.bits() & deny.bits());
+    if !denied_bits.is_pure() {
+        let offenders: Vec<String> = cbom
+            .subgraphs
+            .iter()
+            .filter(|s| (s.effects.bits() & deny.bits()) != 0)
+            .map(|s| {
+                let hex = s.hash.to_hex();
+                let label = s.name.as_deref().unwrap_or(&hex[..12]);
+                format!("{label} ({})", format_effect_names(s.effects).join(","))
+            })
+            .collect();
+        return Err(format!(
+            "CBOM policy violation: forbidden effect(s) [{}] found in [{}]",
+            format_effect_names(denied_bits).join(", "),
+            offenders.join(", ")
+        ));
+    }
+
+    if let Some(allowed) = allow {
+        if !allowed.contains(cbom.combined_effects) {
+            let disallowed = EffectMask(cbom.combined_effects.bits() & !allowed.bits());
+            return Err(format!(
+                "CBOM policy violation: effect(s) [{}] not permitted by --allow [{}]",
+                format_effect_names(disallowed).join(", "),
+                format_effect_names(allowed).join(", ")
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+pub fn init_cloud_demo_store(store: &Store) -> Result<CloudDemoHashes, String> {
+    // 1. auth_check: [secret] ONLY
+    let auth_src = r#"(program [secret] ((%sec (cap secret)) (%provided str)) -> ((cap secret) bool)
+  (%key (const str "API_KEY"))
+  ((%sec1 %expected) (bedrock secret_get %sec %key))
+  (%ok (prim str_eq %expected %provided))
+  (results %sec1 %ok))"#;
+    let auth_prog = canonicalize_and_hash(&parse_program(auth_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let auth_hash = store.put(&auth_prog).map_err(|e| e.to_string())?;
+    store
+        .bind_name("auth_check", auth_hash)
+        .map_err(|e| e.to_string())?;
+
+    // 2. bump_counter: [kv] ONLY
+    let bump_src = r#"(program [kv] ((%kv (cap kv)) (%key str)) -> ((cap kv) i64)
+  ((%kv1 %cur) (bedrock kv_get %kv %key))
+  (%one (const i64 1))
+  (%next (prim add %cur %one))
+  (%kv2 (bedrock kv_put %kv1 %key %next))
+  (results %kv2 %next))"#;
+    let bump_prog = canonicalize_and_hash(&parse_program(bump_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let bump_hash = store.put(&bump_prog).map_err(|e| e.to_string())?;
+    store
+        .bind_name("bump_counter", bump_hash)
+        .map_err(|e| e.to_string())?;
+
+    // 3. format_hit_json: PURE [] ONLY
+    let fmt_src = r#"(program [] ((%key str) (%hits i64) (%ts i64)) -> (str)
+  (%p0 (const str "{\"ok\":true,\"key\":\""))
+  (%p1 (prim str_concat %p0 %key))
+  (%p2 (const str "\",\"hits\":"))
+  (%hits_s (prim i64_to_str %hits))
+  (%p3 (prim str_concat %p1 %p2))
+  (%p4 (prim str_concat %p3 %hits_s))
+  (%p5 (const str ",\"ts\":"))
+  (%ts_s (prim i64_to_str %ts))
+  (%p6 (prim str_concat %p4 %p5))
+  (%p7 (prim str_concat %p6 %ts_s))
+  (%p8 (const str "}"))
+  (%json (prim str_concat %p7 %p8))
+  (results %json))"#;
+    let fmt_prog = canonicalize_and_hash(&parse_program(fmt_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let fmt_hash = store.put(&fmt_prog).map_err(|e| e.to_string())?;
+    store
+        .bind_name("format_hit_json", fmt_hash)
+        .map_err(|e| e.to_string())?;
+
+    // 4. api_handler: orchestrates all 3 callees + Clock + Stdout + Http
+    let api_src = format!(
+        r#"(program [io kv secret clock http] ((%out (cap stdout)) (%kv (cap kv)) (%sec (cap secret)) (%clk (cap clock)) (%http (cap http)) (%path str) (%key str) (%api_key str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+  (%health (const str "/health"))
+  (%is_health (prim str_eq %path %health))
+  ((%out_f %kv_f %sec_f %clk_f %http_f)
+    (gamma %is_health ((%g_out (cap stdout) %out) (%g_kv (cap kv) %kv) (%g_sec (cap secret) %sec) (%g_clk (cap clock) %clk) (%g_http (cap http) %http) (%g_key str %key) (%g_api str %api_key)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+      (branch false ((%f_out (cap stdout)) (%f_kv (cap kv)) (%f_sec (cap secret)) (%f_clk (cap clock)) (%f_http (cap http)) (%f_key str) (%f_api str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+        ((%f_sec1 %authed) (call #{auth} [secret] ((cap secret) str) -> ((cap secret) bool) %f_sec %f_api))
+        ((%i_out %i_kv %i_clk %i_http)
+          (gamma %authed ((%ig_out (cap stdout) %f_out) (%ig_kv (cap kv) %f_kv) (%ig_clk (cap clock) %f_clk) (%ig_http (cap http) %f_http) (%ig_key str %f_key)) -> ((cap stdout) (cap kv) (cap clock) (cap http))
+            (branch false ((%u_out (cap stdout)) (%u_kv (cap kv)) (%u_clk (cap clock)) (%u_http (cap http)) (%u_key str)) -> ((cap stdout) (cap kv) (cap clock) (cap http))
+              (%m_deny (const str "auth_denied"))
+              (%u_out1 (bedrock stdout_write %u_out %m_deny))
+              (%st401 (const i64 401))
+              (%eb (const str "{{\"error\":\"unauthorized\"}}"))
+              (%u_http1 (bedrock http_respond %u_http %st401 %eb))
+              (results %u_out1 %u_kv %u_clk %u_http1))
+            (branch true ((%a_out (cap stdout)) (%a_kv (cap kv)) (%a_clk (cap clock)) (%a_http (cap http)) (%a_key str)) -> ((cap stdout) (cap kv) (cap clock) (cap http))
+              ((%a_kv1 %hits) (call #{bump} [kv] ((cap kv) str) -> ((cap kv) i64) %a_kv %a_key))
+              ((%a_clk1 %ts) (bedrock clock_now_ms %a_clk))
+              (%json (call #{fmt} [] (str i64 i64) -> (str) %a_key %hits %ts))
+              (%m_ok (const str "hit_ok"))
+              (%a_out1 (bedrock stdout_write %a_out %m_ok))
+              (%st200 (const i64 200))
+              (%a_http1 (bedrock http_respond %a_http %st200 %json))
+              (results %a_out1 %a_kv1 %a_clk1 %a_http1))))
+        (results %i_out %i_kv %f_sec1 %i_clk %i_http))
+      (branch true ((%t_out (cap stdout)) (%t_kv (cap kv)) (%t_sec (cap secret)) (%t_clk (cap clock)) (%t_http (cap http)) (%t_key str) (%t_api str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+        (%st200_h (const i64 200))
+        (%hb (const str "{{\"status\":\"healthy\"}}"))
+        (%t_http1 (bedrock http_respond %t_http %st200_h %hb))
+        (results %t_out %t_kv %t_sec %t_clk %t_http1))))
+  (results %out_f %kv_f %sec_f %clk_f %http_f))"#,
+        auth = auth_hash.to_hex(),
+        bump = bump_hash.to_hex(),
+        fmt = fmt_hash.to_hex(),
+    );
+    let api_prog = canonicalize_and_hash(&parse_program(&api_src).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let api_hash = store.put(&api_prog).map_err(|e| e.to_string())?;
+    store
+        .bind_name("api_handler", api_hash)
+        .map_err(|e| e.to_string())?;
+
+    Ok(CloudDemoHashes {
+        auth_check: auth_hash,
+        bump_counter: bump_hash,
+        format_hit_json: fmt_hash,
+        api_handler: api_hash,
+    })
+}
+
+struct CloudHost<'a> {
+    kv: &'a mut BTreeMap<String, i64>,
+    secrets: &'a BTreeMap<String, String>,
+    clock_ms: i64,
+    lines: Vec<String>,
+    http_response: Option<(i64, String)>,
+}
+
+impl<'a> HostEnv for CloudHost<'a> {
+    fn stdout_write(&mut self, msg: &str) {
+        self.lines.push(msg.to_string());
+    }
+
+    fn kv_get(&mut self, key: &str) -> i64 {
+        self.kv.get(key).copied().unwrap_or(0)
+    }
+
+    fn kv_put(&mut self, key: &str, val: i64) {
+        self.kv.insert(key.to_string(), val);
+    }
+
+    fn secret_get(&mut self, key: &str) -> String {
+        self.secrets.get(key).cloned().unwrap_or_default()
+    }
+
+    fn clock_now_ms(&mut self) -> i64 {
+        self.clock_ms
+    }
+
+    fn http_respond(&mut self, status: i64, body: &str) {
+        self.http_response = Some((status, body.to_string()));
+    }
+}
+
+pub struct CloudRuntime {
+    root: CommittedProgram,
+    root_image: BytecodeImage,
+    resolver: MemoryResolver,
+    cbom: CloudCbom,
+    engine: CloudEngine,
+    pub kv: BTreeMap<String, i64>,
+    pub secrets: BTreeMap<String, String>,
+    pub fixed_clock_ms: Option<i64>,
+}
+
+impl CloudRuntime {
+    pub fn new(
+        root: CommittedProgram,
+        root_name: Option<&str>,
+        backing_resolver: &dyn SubgraphResolver,
+        known_names: Option<&BTreeMap<SubgraphHash, String>>,
+        engine: CloudEngine,
+        secrets: BTreeMap<String, String>,
+        fixed_clock_ms: Option<i64>,
+    ) -> Result<Self, String> {
+        let cbom = audit_cloud_function(&root, root_name, backing_resolver, known_names)?;
+        let resolver = MemoryResolver::from_root(&root, backing_resolver)?;
+        let root_image = compile_to_bytecode(&root);
+        Ok(Self {
+            root,
+            root_image,
+            resolver,
+            cbom,
+            engine,
+            kv: BTreeMap::new(),
+            secrets,
+            fixed_clock_ms,
+        })
+    }
+
+    pub fn cbom(&self) -> &CloudCbom {
+        &self.cbom
+    }
+
+    pub fn invoke(&mut self, req: &HttpRequest) -> Result<CloudInvokeResult, String> {
+        let host_args = bind_http_args(&self.root, req)?;
+        let clock_ms = self.fixed_clock_ms.unwrap_or_else(current_epoch_ms);
+        let mut host = CloudHost {
+            kv: &mut self.kv,
+            secrets: &self.secrets,
+            clock_ms,
+            lines: Vec::new(),
+            http_response: None,
+        };
+
+        let start = Instant::now();
+        let results = match self.engine {
+            CloudEngine::Birc => vm_exec(
+                &self.root_image,
+                host_args,
+                &mut host,
+                &self.resolver,
+                DEFAULT_CLOUD_FUEL,
+            )
+            .map_err(|e| format!("{e}"))?,
+            CloudEngine::Interp => exec_with_resolver(
+                &self.root,
+                host_args,
+                &mut host,
+                &self.resolver,
+                DEFAULT_CLOUD_FUEL,
+            )
+            .map_err(|e| format!("{e}"))?,
+        };
+        let exec_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        let (status, body) = match host.http_response {
+            Some((st, b)) => (st, b),
+            None => {
+                let non_cap: Vec<String> = results
+                    .iter()
+                    .filter_map(|r| match r {
+                        HostResult::I64(v) => Some(v.to_string()),
+                        HostResult::Bool(b) => Some(b.to_string()),
+                        HostResult::Str(s) => Some(s.clone()),
+                        HostResult::Cap(_) => None,
+                    })
+                    .collect();
+                (
+                    200,
+                    serde_json::json!({
+                        "stdout": host.lines,
+                        "results": non_cap,
+                    })
+                    .to_string(),
+                )
+            }
+        };
+
+        let content_type = if body.trim_start().starts_with('{') || body.trim_start().starts_with('[')
+        {
+            "application/json".to_string()
+        } else {
+            "text/plain; charset=utf-8".to_string()
+        };
+
+        Ok(CloudInvokeResult {
+            status,
+            content_type,
+            body,
+            stdout: host.lines,
+            kv: self.kv.clone(),
+            exec_us,
+            root_hash: self.cbom.root_hash,
+            effects: self.cbom.combined_effects,
+            birc_exec_bytes: self.cbom.total_birc_exec_bytes,
+        })
+    }
+}
+
+fn current_epoch_ms() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<HostArg>, String> {
+    let body = &root.program.regions[&root.program.body];
+    let mut host_args = Vec::with_capacity(body.args.len());
+    let mut non_cap_idx = 0usize;
+
+    let key_val = req
+        .query
+        .get("key")
+        .cloned()
+        .unwrap_or_else(|| "default".to_string());
+    let api_key_val = if !req.api_key.is_empty() {
+        req.api_key.clone()
+    } else {
+        req.query.get("api_key").cloned().unwrap_or_default()
+    };
+
+    for &ty in &body.args {
+        match ty {
+            Type::Cap(res) => host_args.push(HostArg::Cap(res)),
+            Type::Str => {
+                let v = match non_cap_idx {
+                    0 => req.path.clone(),
+                    1 => key_val.clone(),
+                    2 => api_key_val.clone(),
+                    _ => req.body.clone(),
+                };
+                non_cap_idx += 1;
+                host_args.push(HostArg::Str(v));
+            }
+            Type::I64 => {
+                let raw = req.query.get("n").map(String::as_str).unwrap_or("0");
+                let v = raw
+                    .parse::<i64>()
+                    .map_err(|e| format!("invalid query i64 'n={raw}': {e}"))?;
+                non_cap_idx += 1;
+                host_args.push(HostArg::I64(v));
+            }
+            Type::Bool => {
+                let raw = req.query.get("flag").map(String::as_str).unwrap_or("false");
+                let v = raw == "true" || raw == "1";
+                non_cap_idx += 1;
+                host_args.push(HostArg::Bool(v));
+            }
+        }
+    }
+
+    Ok(host_args)
+}
+
+fn url_decode(raw: &str) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let src = raw.as_bytes();
+    let mut i = 0usize;
+    while i < src.len() {
+        if src[i] == b'+' {
+            bytes.push(b' ');
+            i += 1;
+        } else if src[i] == b'%' && i + 2 < src.len() {
+            if let (Some(hi), Some(lo)) = (
+                (src[i + 1] as char).to_digit(16),
+                (src[i + 2] as char).to_digit(16),
+            ) {
+                bytes.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+            bytes.push(src[i]);
+            i += 1;
+        } else {
+            bytes.push(src[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+pub fn parse_query_string(raw_query: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(url_decode(k), url_decode(v));
+        } else {
+            map.insert(url_decode(pair), String::new());
+        }
+    }
+    map
+}
+
+fn parse_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let n = reader
+        .read_line(&mut request_line)
+        .map_err(|e| format!("failed reading HTTP request line: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+
+    let line_trimmed = request_line.trim_end_matches(['\r', '\n']);
+    let mut parts = line_trimmed.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/");
+
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q),
+        None => (target.to_string(), ""),
+    };
+    let query = parse_query_string(raw_query);
+
+    let mut api_key = String::new();
+    let mut content_length = 0usize;
+
+    loop {
+        let mut hdr = String::new();
+        let hn = reader
+            .read_line(&mut hdr)
+            .map_err(|e| format!("failed reading HTTP header: {e}"))?;
+        if hn == 0 {
+            break;
+        }
+        let trimmed = hdr.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key_lower = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key_lower == "x-api-key" {
+                api_key = val.to_string();
+            } else if key_lower == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = String::new();
+    if content_length > 0 && content_length <= 1024 * 1024 {
+        let mut buf = vec![0u8; content_length];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("failed reading HTTP body: {e}"))?;
+        body = String::from_utf8_lossy(&buf).into_owned();
+    }
+
+    Ok(Some(HttpRequest {
+        method,
+        path: raw_path,
+        query,
+        api_key,
+        body,
+    }))
+}
+
+fn status_reason(status: i64) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+pub fn serve_http(
+    root: CommittedProgram,
+    root_name: Option<&str>,
+    backing_resolver: &dyn SubgraphResolver,
+    known_names: Option<&BTreeMap<SubgraphHash, String>>,
+    config: ServeConfig,
+) -> Result<(), String> {
+    let mut runtime = CloudRuntime::new(
+        root,
+        root_name,
+        backing_resolver,
+        known_names,
+        config.engine,
+        config.secrets,
+        config.fixed_clock_ms,
+    )?;
+
+    check_policy(runtime.cbom(), config.allow, config.deny)?;
+
+    let listener = TcpListener::bind((config.host.as_str(), config.port))
+        .map_err(|e| format!("failed to bind {}:{}: {e}", config.host, config.port))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+
+    println!("LISTENING http://{local_addr}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| format!("stdout flush failed: {e}"))?;
+
+    let hash_hex = runtime.cbom().root_hash.to_hex();
+    let effects_hdr = format_effect_names(runtime.cbom().combined_effects).join(",");
+    let payload_bytes = runtime.cbom().total_birc_exec_bytes;
+    let engine_name = config.engine.as_str();
+
+    let mut handled = 0usize;
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(e) => return Err(format!("accept failed: {e}")),
+        };
+
+        let req = match parse_http_request(&mut stream) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
+                let err_body = format!("{{\"error\":{:?}}}", e);
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+        };
+
+        match runtime.invoke(&req) {
+            Ok(out) => {
+                let resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Binaric-Hash: {}\r\nX-Binaric-Engine: {}\r\nX-Binaric-Effects: {}\r\nX-Binaric-Exec-Us: {}\r\nX-Binaric-Payload-Bytes: {}\r\n\r\n{}",
+                    out.status,
+                    status_reason(out.status),
+                    out.content_type,
+                    out.body.len(),
+                    hash_hex,
+                    engine_name,
+                    effects_hdr,
+                    out.exec_us,
+                    payload_bytes,
+                    out.body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            Err(e) => {
+                let err_body = format!("{{\"error\":{:?}}}", e);
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Binaric-Hash: {}\r\nX-Binaric-Engine: {}\r\n\r\n{}",
+                    err_body.len(),
+                    hash_hex,
+                    engine_name,
+                    err_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+
+        handled += 1;
+        if let Some(max) = config.max_requests {
+            if handled >= max {
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempCloudDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempCloudDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "binaric_cloud_unit_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            Self { path }
+        }
+    }
+
+    impl Drop for TempCloudDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn cloud_cbom_audit_policy_and_persistent_kv_auth_flow() {
+        let dir = TempCloudDir::new("cbom_flow");
+        let store = Store::open(&dir.path).unwrap();
+        let hashes = init_cloud_demo_store(&store).unwrap();
+        let names_by_hash: BTreeMap<SubgraphHash, String> = store
+            .list_names()
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| (v, k))
+            .collect();
+
+        let api_prog = store.get(hashes.api_handler).unwrap();
+        let cbom = audit_cloud_function(&api_prog, Some("api_handler"), &store, Some(&names_by_hash))
+            .unwrap();
+        assert_eq!(cbom.subgraphs.len(), 4);
+        assert_eq!(
+            cbom.required_capabilities,
+            vec!["clock", "http", "kv", "secret", "stdout"]
+        );
+        assert!(check_policy(&cbom, None, EffectMask::SECRET).is_err());
+        assert!(check_policy(&cbom, None, EffectMask::PURE).is_ok());
+
+        // Check isolated subgraphs pass stricter policies
+        let bump_prog = store.get(hashes.bump_counter).unwrap();
+        let bump_cbom =
+            audit_cloud_function(&bump_prog, Some("bump_counter"), &store, Some(&names_by_hash))
+                .unwrap();
+        assert!(check_policy(&bump_cbom, Some(EffectMask::KV), EffectMask::SECRET).is_ok());
+
+        let fmt_prog = store.get(hashes.format_hit_json).unwrap();
+        let fmt_cbom = audit_cloud_function(
+            &fmt_prog,
+            Some("format_hit_json"),
+            &store,
+            Some(&names_by_hash),
+        )
+        .unwrap();
+        assert!(check_policy(&fmt_cbom, Some(EffectMask::PURE), EffectMask::PURE).is_ok());
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("API_KEY".to_string(), "s3cr3t".to_string());
+        let mut rt = CloudRuntime::new(
+            api_prog,
+            Some("api_handler"),
+            &store,
+            Some(&names_by_hash),
+            CloudEngine::Birc,
+            secrets,
+            Some(1_700_000_000_000),
+        )
+        .unwrap();
+
+        let r_health = rt
+            .invoke(&HttpRequest {
+                method: "GET".into(),
+                path: "/health".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r_health.status, 200);
+        assert_eq!(r_health.body, r#"{"status":"healthy"}"#);
+
+        let r_unauth = rt
+            .invoke(&HttpRequest {
+                method: "GET".into(),
+                path: "/hit".into(),
+                query: [("key".into(), "home".into())].into(),
+                api_key: "wrong".into(),
+                body: String::new(),
+            })
+            .unwrap();
+        assert_eq!(r_unauth.status, 401);
+        assert_eq!(r_unauth.body, r#"{"error":"unauthorized"}"#);
+        assert_eq!(r_unauth.stdout, vec!["auth_denied"]);
+
+        let r_hit1 = rt
+            .invoke(&HttpRequest {
+                method: "GET".into(),
+                path: "/hit".into(),
+                query: [("key".into(), "home".into())].into(),
+                api_key: "s3cr3t".into(),
+                body: String::new(),
+            })
+            .unwrap();
+        assert_eq!(r_hit1.status, 200);
+        assert_eq!(
+            r_hit1.body,
+            r#"{"ok":true,"key":"home","hits":1,"ts":1700000000000}"#
+        );
+        assert_eq!(r_hit1.stdout, vec!["hit_ok"]);
+
+        let r_hit2 = rt
+            .invoke(&HttpRequest {
+                method: "GET".into(),
+                path: "/hit".into(),
+                query: [("key".into(), "home".into())].into(),
+                api_key: "s3cr3t".into(),
+                body: String::new(),
+            })
+            .unwrap();
+        assert_eq!(r_hit2.status, 200);
+        assert_eq!(
+            r_hit2.body,
+            r#"{"ok":true,"key":"home","hits":2,"ts":1700000000000}"#
+        );
+    }
+
+    #[test]
+    fn cloud_http_tcp_end_to_end() {
+        let dir = TempCloudDir::new("http_tcp");
+        let store = Store::open(&dir.path).unwrap();
+        let hashes = init_cloud_demo_store(&store).unwrap();
+        let api_prog = store.get(hashes.api_handler).unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let store_path = dir.path.clone();
+        let handle = std::thread::spawn(move || {
+            let st = Store::open(&store_path).unwrap();
+            let prog = st.get(hashes.api_handler).unwrap();
+            let mut secrets = BTreeMap::new();
+            secrets.insert("API_KEY".to_string(), "tok42".to_string());
+            serve_http(
+                prog,
+                Some("api_handler"),
+                &st,
+                None,
+                ServeConfig {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                    engine: CloudEngine::Birc,
+                    secrets,
+                    fixed_clock_ms: Some(999_000),
+                    allow: None,
+                    deny: EffectMask::PURE,
+                    max_requests: Some(2),
+                },
+            )
+        });
+
+        let mut connected = None;
+        for _ in 0..50 {
+            if let Ok(s) = TcpStream::connect(addr) {
+                connected = Some(s);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut s1 = connected.expect("server should start listening");
+        s1.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"), "resp1={resp1}");
+        assert!(resp1.contains(r#"{"status":"healthy"}"#), "resp1={resp1}");
+        assert!(resp1.contains("X-Binaric-Hash:"), "resp1={resp1}");
+
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(b"GET /hit?key=beta HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: tok42\r\n\r\n")
+            .unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "resp2={resp2}");
+        assert!(
+            resp2.contains(r#"{"ok":true,"key":"beta","hits":1,"ts":999000}"#),
+            "resp2={resp2}"
+        );
+
+        let _ = api_prog;
+        handle.join().unwrap().unwrap();
+    }
+}

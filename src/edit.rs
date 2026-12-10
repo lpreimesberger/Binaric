@@ -244,6 +244,9 @@ impl Editor {
             PrimOp::BitAnd,
             PrimOp::Eq,
             PrimOp::Lt,
+            PrimOp::StrEq,
+            PrimOp::StrConcat,
+            PrimOp::I64ToStr,
         ] {
             candidates.push(NodeBlueprint::PrimOp(op));
         }
@@ -251,6 +254,9 @@ impl Editor {
         candidates.push(NodeBlueprint::BedrockCall(BedrockId::StdoutWrite));
         candidates.push(NodeBlueprint::BedrockCall(BedrockId::KvGet));
         candidates.push(NodeBlueprint::BedrockCall(BedrockId::KvPut));
+        candidates.push(NodeBlueprint::BedrockCall(BedrockId::SecretGet));
+        candidates.push(NodeBlueprint::BedrockCall(BedrockId::ClockNowMs));
+        candidates.push(NodeBlueprint::BedrockCall(BedrockId::HttpRespond));
 
         let gamma_forwarded = if hole_ty.is_linear() {
             vec![hole_ty]

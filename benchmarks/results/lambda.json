@@ -1,0 +1,217 @@
+{
+  "environment": {
+    "os": "Linux-6.8.0-151-generic-x86_64-with-glibc2.39",
+    "cpu_model": "AMD Ryzen 7 5800XT 8-Core Processor",
+    "logical_cpus": 16,
+    "python": "Python 3.12.3",
+    "node": "v22.11.0",
+    "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)"
+  },
+  "workload": {
+    "name": "api_handler_4subgraph_lambda",
+    "routes": [
+      "/health",
+      "/hit (401 auth_denied)",
+      "/hit (200 KV bump + JSON)"
+    ],
+    "subgraphs": 4,
+    "combined_effects": [
+      "io",
+      "kv",
+      "secret",
+      "clock",
+      "http"
+    ],
+    "required_capabilities": [
+      "clock",
+      "http",
+      "kv",
+      "secret",
+      "stdout"
+    ],
+    "cbom_policy_checks": {
+      "api_handler_deny_secret_rejected": true,
+      "api_handler_deny_secret_error": "error: CBOM policy violation: forbidden effect(s) [secret] found in [api_handler (io,kv,secret,clock,http), auth_check (secret)]",
+      "format_hit_json_allow_pure_passed": true
+    }
+  },
+  "server_cold_boot": {
+    "binaric_serve_birc": {
+      "runs": 10,
+      "min_ms": 1.401,
+      "median_ms": 1.635,
+      "mean_ms": 1.696,
+      "p95_ms": 1.999,
+      "max_ms": 1.999
+    },
+    "binaric_serve_interp": {
+      "runs": 10,
+      "min_ms": 1.601,
+      "median_ms": 1.813,
+      "mean_ms": 1.804,
+      "p95_ms": 2.012,
+      "max_ms": 2.012
+    },
+    "node_http": {
+      "runs": 10,
+      "min_ms": 38.872,
+      "median_ms": 39.906,
+      "mean_ms": 39.978,
+      "p95_ms": 41.386,
+      "max_ms": 41.386
+    },
+    "python_http": {
+      "runs": 10,
+      "min_ms": 35.543,
+      "median_ms": 35.928,
+      "mean_ms": 36.257,
+      "p95_ms": 37.681,
+      "max_ms": 37.681
+    }
+  },
+  "warm_http": {
+    "binaric_serve_birc": {
+      "runs": 200,
+      "min_ms": 0.11,
+      "median_ms": 0.128,
+      "mean_ms": 0.131,
+      "p95_ms": 0.161,
+      "max_ms": 0.185,
+      "req_per_sec": 7586.5,
+      "in_process_exec_us": {
+        "runs": 200,
+        "min_us": 1,
+        "median_us": 5.0,
+        "mean_us": 7.28,
+        "p95_us": 16,
+        "max_us": 25
+      }
+    },
+    "binaric_serve_interp": {
+      "runs": 200,
+      "min_ms": 0.097,
+      "median_ms": 0.118,
+      "mean_ms": 0.117,
+      "p95_ms": 0.133,
+      "max_ms": 0.166,
+      "req_per_sec": 8471.2,
+      "in_process_exec_us": {
+        "runs": 200,
+        "min_us": 2,
+        "median_us": 5.0,
+        "mean_us": 6.67,
+        "p95_us": 13,
+        "max_us": 16
+      }
+    },
+    "node_http": {
+      "runs": 200,
+      "min_ms": 0.2,
+      "median_ms": 0.224,
+      "mean_ms": 0.235,
+      "p95_ms": 0.29,
+      "max_ms": 0.473,
+      "req_per_sec": 4235.4
+    },
+    "python_http": {
+      "runs": 200,
+      "min_ms": 0.16,
+      "median_ms": 0.182,
+      "mean_ms": 0.18,
+      "p95_ms": 0.195,
+      "max_ms": 0.214,
+      "req_per_sec": 5539.6
+    }
+  },
+  "oneshot_cold_start": {
+    "binaric_llvm_elf": {
+      "runs": 20,
+      "min_ms": 0.567,
+      "median_ms": 0.67,
+      "mean_ms": 0.675,
+      "p95_ms": 0.754,
+      "max_ms": 0.809
+    },
+    "node_oneshot": {
+      "runs": 20,
+      "min_ms": 18.453,
+      "median_ms": 19.212,
+      "mean_ms": 19.43,
+      "p95_ms": 20.92,
+      "max_ms": 21.239
+    },
+    "python_oneshot": {
+      "runs": 20,
+      "min_ms": 12.743,
+      "median_ms": 13.159,
+      "mean_ms": 13.304,
+      "p95_ms": 14.291,
+      "max_ms": 14.351
+    }
+  },
+  "payload_sizes_bytes": {
+    "birc_total_exec_bytes": 1018,
+    "birc_subgraphs": [
+      {
+        "name": "api_handler",
+        "birc_exec_bytes": 605,
+        "capabilities": [
+          "clock",
+          "http",
+          "kv",
+          "secret",
+          "stdout"
+        ]
+      },
+      {
+        "name": "auth_check",
+        "birc_exec_bytes": 106,
+        "capabilities": [
+          "secret"
+        ]
+      },
+      {
+        "name": "bump_counter",
+        "birc_exec_bytes": 110,
+        "capabilities": [
+          "kv"
+        ]
+      },
+      {
+        "name": "format_hit_json",
+        "birc_exec_bytes": 197,
+        "capabilities": []
+      }
+    ],
+    "binaric_elf": 17504,
+    "binaric_elf_stripped": 14608,
+    "node_server_script": 2017,
+    "python_server_script": 2461
+  },
+  "server_peak_rss_kb": {
+    "binaric_serve_birc": {
+      "runs": 5,
+      "median_kb": 3712,
+      "min_kb": 3584,
+      "max_kb": 3840
+    },
+    "binaric_serve_interp": {
+      "runs": 5,
+      "median_kb": 3840,
+      "min_kb": 3584,
+      "max_kb": 3840
+    },
+    "node_http": {
+      "runs": 5,
+      "median_kb": 56284,
+      "min_kb": 56176,
+      "max_kb": 56420
+    },
+    "python_http": {
+      "runs": 5,
+      "median_kb": 20420,
+      "min_kb": 20308,
+      "max_kb": 20472
+    }
+  }
+}

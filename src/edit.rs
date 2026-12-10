@@ -22,6 +22,12 @@ pub enum EditOp {
         blueprint: NodeBlueprint,
         out_port: u16,
     },
+    SpliceEdge {
+        dst: DstPort,
+        blueprint: NodeBlueprint,
+        in_port: u16,
+        out_port: u16,
+    },
     CaptureOuter {
         outer_src: SrcPort,
         target_region: RegionId,
@@ -76,7 +82,7 @@ pub struct EditTrace {
     pub ops: Vec<EditOp>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Editor {
     prog: Program,
     history: Vec<Program>,
@@ -111,6 +117,12 @@ impl Editor {
                 blueprint,
                 out_port,
             } => self.apply_splice_hole(hole, blueprint, out_port),
+            EditOp::SpliceEdge {
+                dst,
+                blueprint,
+                in_port,
+                out_port,
+            } => self.apply_splice_edge(dst, blueprint, in_port, out_port),
             EditOp::CaptureOuter {
                 outer_src,
                 target_region,
@@ -349,7 +361,8 @@ impl Editor {
         }
 
         let mut candidate = self.prog.clone();
-        let (new_nid, created_holes) = instantiate_blueprint(&mut candidate, region, blueprint, None);
+        let (new_nid, created_holes) =
+            instantiate_blueprint(&mut candidate, region, blueprint, None, None);
 
         self.push_verified_candidate(
             candidate,
@@ -489,7 +502,7 @@ impl Editor {
             .get(&region_id)
             .and_then(|reg| reg.nodes.iter().position(|&id| id == hole));
         let (new_nid, created_holes) =
-            instantiate_blueprint(&mut candidate, region_id, blueprint, hole_pos);
+            instantiate_blueprint(&mut candidate, region_id, blueprint, hole_pos, None);
         candidate.set_src_of_dst(dst, SrcPort::NodeOut(new_nid, out_port));
         remove_node_from_region(&mut candidate, hole);
 
@@ -507,6 +520,77 @@ impl Editor {
                 legal_sources: Some(self.legal_sources(dst)),
                 legal_ops: self.legal_ops(hole),
             }),
+        }
+    }
+
+    fn apply_splice_edge(
+        &mut self,
+        dst: DstPort,
+        blueprint: NodeBlueprint,
+        in_port: u16,
+        out_port: u16,
+    ) -> Result<EditOutcome, EditRejection> {
+        let Some(region_id) = self.prog.region_of_dst(dst) else {
+            return Err(simple_rejection(format!("invalid destination port {dst:?}")));
+        };
+        let Some(prior_src) = self.prog.src_of_dst(dst) else {
+            return Err(self.wire_rejection(dst, format!("missing source for destination {dst:?}")));
+        };
+        let Some(dst_ty) = self.prog.type_of_dst(dst) else {
+            return Err(self.wire_rejection(dst, format!("missing type for destination {dst:?}")));
+        };
+        let Some(prior_ty) = self.prog.type_of_src(prior_src) else {
+            return Err(self.wire_rejection(dst, format!("missing type for source {prior_src:?}")));
+        };
+
+        let in_types = blueprint.input_types();
+        if in_types.get(in_port as usize) != Some(&prior_ty) {
+            return Err(self.wire_rejection(
+                dst,
+                format!(
+                    "blueprint input port {in_port} does not match wire source type {prior_ty:?}"
+                ),
+            ));
+        }
+
+        let out_types = blueprint.output_types();
+        if out_types.get(out_port as usize) != Some(&dst_ty) {
+            return Err(self.wire_rejection(
+                dst,
+                format!(
+                    "blueprint output port {out_port} does not match destination type {dst_ty:?}"
+                ),
+            ));
+        }
+
+        let mut candidate = self.prog.clone();
+        let insert_at = match dst {
+            DstPort::NodeIn(dst_nid, _) => candidate
+                .regions
+                .get(&region_id)
+                .and_then(|reg| reg.nodes.iter().position(|&id| id == dst_nid)),
+            DstPort::RegionResult(_, _) => None,
+        };
+
+        let (new_nid, created_holes) = instantiate_blueprint(
+            &mut candidate,
+            region_id,
+            blueprint,
+            insert_at,
+            Some((in_port, prior_src)),
+        );
+        candidate.set_src_of_dst(dst, SrcPort::NodeOut(new_nid, out_port));
+
+        match self.push_verified_candidate(
+            candidate,
+            EditOutcome::Edited {
+                created_nodes: vec![new_nid],
+                created_holes,
+                captured_port: None,
+            },
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(self.wire_rejection(dst, err.to_string())),
         }
     }
 
@@ -888,13 +972,15 @@ fn remove_node_and_descendants(prog: &mut Program, nid: NodeId) {
 }
 
 /// Instantiates `blueprint` inside `region`, allocating fresh typed `Hole`s for
-/// all inputs and any child region results. If `insert_at` is `Some(idx)`,
-/// inserts the input holes and the new node before `idx` in `region.nodes`.
+/// all inputs (except an optional `prewired_input` slot) and any child region results.
+/// If `insert_at` is `Some(idx)`, inserts the input holes and the new node before `idx`
+/// in `region.nodes`.
 fn instantiate_blueprint(
     prog: &mut Program,
     region: RegionId,
     blueprint: NodeBlueprint,
     insert_at: Option<usize>,
+    prewired_input: Option<(u16, SrcPort)>,
 ) -> (NodeId, Vec<NodeId>) {
     let new_nid = prog.alloc_node_id();
     let mut created_holes = Vec::new();
@@ -902,7 +988,13 @@ fn instantiate_blueprint(
     let in_types = blueprint.input_types();
     let mut inputs = Vec::with_capacity(in_types.len());
     let mut in_hole_ids = Vec::with_capacity(in_types.len());
-    for in_ty in in_types {
+    for (idx, in_ty) in in_types.into_iter().enumerate() {
+        if let Some((pre_idx, pre_src)) = prewired_input {
+            if idx == pre_idx as usize {
+                inputs.push(pre_src);
+                continue;
+            }
+        }
         let hid = prog.alloc_node_id();
         prog.nodes.insert(
             hid,
@@ -1094,5 +1186,60 @@ mod tests {
         let sources = editor.legal_sources(DstPort::RegionResult(root, 0));
         assert_eq!(sources.in_region, vec![SrcPort::RegionArg(root, 1)]);
         assert!(sources.capture_outer.is_empty());
+    }
+
+    #[test]
+    fn test_splice_edge_on_linear_wire_atomic() {
+        let mut editor = Editor::new(
+            EffectMask::IO,
+            vec![Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        let root = editor.program().body;
+        editor
+            .apply(EditOp::Wire {
+                src: SrcPort::RegionArg(root, 0),
+                dst: DstPort::RegionResult(root, 0),
+            })
+            .unwrap();
+        assert!(editor.open_holes().is_empty());
+        assert!(editor.open_linear_obligations().is_empty());
+
+        // Atomically insert StdoutWrite onto RegionArg(0,0) -> RegionResult(0,0)
+        let outcome = editor
+            .apply(EditOp::SpliceEdge {
+                dst: DstPort::RegionResult(root, 0),
+                blueprint: NodeBlueprint::BedrockCall(BedrockId::StdoutWrite),
+                in_port: 0,
+                out_port: 0,
+            })
+            .unwrap();
+        match outcome {
+            EditOutcome::Edited {
+                created_nodes,
+                created_holes,
+                ..
+            } => {
+                assert_eq!(created_nodes.len(), 1);
+                assert_eq!(created_holes.len(), 1); // only Str input hole created
+            }
+            _ => panic!("expected Edited"),
+        }
+
+        // Linear Cap<Stdout> stays conserved with zero open linear obligations and 1 Str hole
+        assert!(editor.open_linear_obligations().is_empty());
+        let holes = editor.open_holes();
+        assert_eq!(holes.len(), 1);
+        assert_eq!(holes[0].1, Type::Str);
+
+        // Complete the Str hole and verify commit succeeds cleanly
+        editor
+            .apply(EditOp::SpliceHole {
+                hole: holes[0].0,
+                blueprint: NodeBlueprint::Const(Lit::Str("hi".into())),
+                out_port: 0,
+            })
+            .unwrap();
+        editor.commit().expect("spliced linear graph commits cleanly");
     }
 }

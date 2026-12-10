@@ -38,7 +38,11 @@ pub fn print_program(prog: &Program) -> String {
     let args_str = format_bindings(prog.body, &root.args);
     let results_str = format_type_list(&root.results);
 
-    let _ = writeln!(out, "(program {effects} ({args_str}) -> ({results_str})");
+    let _ = writeln!(
+        out,
+        "(program {effects} ({args_str}) -> ({results_str}) ; r{}",
+        prog.body.0
+    );
     print_region_body(prog, prog.body, 2, &mut out);
     out.push(')');
     out
@@ -266,7 +270,8 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 push_indent(out, indent + 4);
                 let _ = writeln!(
                     out,
-                    "(branch {label} ({branch_bindings}) -> ({branch_results})"
+                    "(branch {label} ({branch_bindings}) -> ({branch_results}) ; r{}",
+                    branch_reg.0
                 );
                 print_region_body(prog, branch_reg, indent + 6, out);
                 out.push(')');
@@ -288,7 +293,7 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 .join(" ");
             let _ = writeln!(out, "({lhs}");
             push_indent(out, indent + 2);
-            let _ = writeln!(out, "(theta ({cap_binds})");
+            let _ = writeln!(out, "(theta ({cap_binds}) ; r{}", body.0);
             print_region_body(prog, *body, indent + 4, out);
             out.push_str("))");
         }

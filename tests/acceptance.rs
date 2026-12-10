@@ -718,3 +718,123 @@ fn test_deterministic_trace_replay_and_cli_demo() {
     assert!(stdout.contains(&committed.hash_hex()));
     assert!(stdout.contains("[\"hello\", \"world\", \"hello\"]"));
 }
+
+#[test]
+fn test_splice_edge_on_linear_wire_and_session_inspect() {
+    // 1. Replay hello_loop without final Commit, then modify false branch in 3 total ops:
+    //    SpliceEdge(StdoutWrite) -> SpliceHole(Const("empty")) -> Commit
+    let trace = hello_loop_trace();
+    let mut ed = Editor::new(trace.declared_effects, trace.args, trace.results);
+    for op in trace.ops {
+        if matches!(op, EditOp::Commit) {
+            continue;
+        }
+        ed.apply(op).unwrap();
+    }
+
+    // Find outer Gamma's false branch (RegionId(1))
+    let r_false = ed
+        .program()
+        .nodes
+        .values()
+        .find_map(|n| match n.kind {
+            NodeKind::Gamma { branches, .. } if n.region == ed.program().body => Some(branches[0]),
+            _ => None,
+        })
+        .expect("outer gamma false branch must exist");
+
+    let holes = match ed
+        .apply(EditOp::SpliceEdge {
+            dst: DstPort::RegionResult(r_false, 0),
+            blueprint: NodeBlueprint::BedrockCall(BedrockId::StdoutWrite),
+            in_port: 0,
+            out_port: 0,
+        })
+        .unwrap()
+    {
+        EditOutcome::Edited { created_holes, .. } => created_holes,
+        _ => unreachable!(),
+    };
+    assert_eq!(holes.len(), 1);
+    assert!(ed.open_linear_obligations().is_empty());
+
+    ed.apply(EditOp::SpliceHole {
+        hole: holes[0],
+        blueprint: NodeBlueprint::Const(Lit::Str("empty".to_string())),
+        out_port: 0,
+    })
+    .unwrap();
+
+    let committed = match ed.apply(EditOp::Commit).unwrap() {
+        EditOutcome::Committed(cp) => cp,
+        _ => unreachable!(),
+    };
+
+    let mut host0 = RecordingHost::default();
+    let res0 = exec(
+        &committed,
+        vec![HostArg::I64(0), HostArg::Cap(ResourceId::Stdout)],
+        &mut host0,
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(res0, vec![HostResult::Cap(ResourceId::Stdout)]);
+    assert_eq!(host0.lines, vec!["empty"]);
+
+    let mut host3 = RecordingHost::default();
+    let res3 = exec(
+        &committed,
+        vec![HostArg::I64(3), HostArg::Cap(ResourceId::Stdout)],
+        &mut host3,
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(res3, vec![HostResult::Cap(ResourceId::Stdout)]);
+    assert_eq!(host3.lines, vec!["hello", "world", "hello"]);
+
+    // 2. Verify inline ; r<id> region comments in print_program + canonical_bytes round-trip
+    let printed = print_program(&committed.program);
+    assert!(printed.contains("; r0"));
+    assert!(printed.contains("; r1"));
+    assert!(printed.contains("; r2"));
+    assert!(printed.contains("; r3"));
+    let reparsed = parse_program(&printed).unwrap();
+    let re_committed = canonicalize_and_hash(&reparsed).unwrap();
+    assert_eq!(re_committed.canonical_bytes, committed.canonical_bytes);
+    assert_eq!(re_committed.hash, committed.hash);
+
+    // 3. Verify compact session snapshot omits legal_ops and `session inspect` returns it
+    let bin = env!("CARGO_BIN_EXE_binaric");
+    let tmp_path = std::env::temp_dir().join(format!(
+        "binaric_accept_inspect_{}.json",
+        std::process::id()
+    ));
+    let tmp_str = tmp_path.to_str().unwrap();
+
+    let new_out = Command::new(bin)
+        .args(["session", "new", tmp_str, "io", "i64,cap:stdout", "cap:stdout"])
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "session new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let new_json: serde_json::Value = serde_json::from_slice(&new_out.stdout).unwrap();
+    assert!(new_json["open_holes"][0].get("legal_ops").is_none());
+
+    let inspect_out = Command::new(bin)
+        .args(["session", "inspect", tmp_str, "0"])
+        .output()
+        .unwrap();
+    assert!(
+        inspect_out.status.success(),
+        "session inspect failed: {}",
+        String::from_utf8_lossy(&inspect_out.stderr)
+    );
+    let inspect_json: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    let ops = inspect_json["legal_ops"].as_array().unwrap();
+    assert!(!ops.is_empty());
+
+    let _ = std::fs::remove_file(&tmp_path);
+}

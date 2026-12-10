@@ -71,8 +71,8 @@ handle_request          228        816       16784           PASS
 | `binaric run <file.sexpr> <n>` | Parses, commits, and executes on the direct RVSDG interpreter (fuel-bounded). |
 | `binaric replay <trace.json> [n]` | Replays a serialized JSON `EditTrace` deterministically and optionally executes the committed program. |
 | `binaric step` | Interactive JSON-line stepping loop emitting S-expr, open holes, open linear obligations, and `legal_sources`/`legal_ops` after every edit—ready to drop straight into an LLM tool-call loop. |
-| `binaric session <new\|from-demo\|show\|apply\|inspect\|run\|help>` | Persistent stateful `Editor` sessions saved across invocations for incremental multi-turn editing. |
-| `binaric store <put\|list\|show\|run\|propagate\|demo-cloud\|help>` | Content-addressed `.binaric/` object store, named manifests, selective dependency propagation, and cloud-function demo. |
+| `binaric session <new\|from-demo\|show\|apply\|apply-batch\|inspect\|run\|help>` | Persistent stateful `Editor` sessions saved across invocations, including transactional symbolic/JSON `apply-batch` and `--compact` output. |
+| `binaric store <put\|list\|show\|run\|propagate\|demo-cloud\|help>` | Content-addressed `.binaric/` object store, stdin `put -`, `--compact` listings, selective/bulk (`--all`, `--match`, `--only-compatible`) dependency propagation, and cloud-function demo. |
 | `binaric bytecode <file.sexpr\|demo> [--store <dir>] [--run <args...>]` | Compiles a committed graph (with transitive `.binaric/` callees) into `BIRC` v1 bytecode and optionally executes it on the bytecode VM. |
 | `binaric emit-ll <file.sexpr\|demo> [--store <dir>]` | Lowers a committed graph and its transitive callees to LLVM 18 opaque-pointer IR with provenance comments. |
 | `binaric compile <file.sexpr\|demo> -o <out_bin> [--store <dir>]` | Lowers to LLVM 18 IR, links with the C99 capability shim, and compiles via `clang -O2` to a native executable. |
@@ -88,7 +88,7 @@ Full reproducible methodology, raw JSON outputs, and comparative tables against 
 * **Native Compute (`lcg_mix(10M)`):** **`3.477 ms`** (parity with `rustc -O` `3.603 ms`, **18.8x faster** than Node v22, **285.7x faster** than Python 3.12).
 * **Verify Latency & Payload Size:** `binaric check` completes in **`1.053 ms`** (`15x–169x` faster than `node --check`, `py_compile`, and `rustc`); `BIRC` bytecode payloads are **`213–292 B`** and stripped native ELFs are **`14.6 KB`** (**25.4x smaller** than stripped `rustc -O`).
 * **`N = 50` Cloud Refactor & Effect Isolation:** Updating `route_score` touches **`O(1)` (`200 B` / `~50 tok`)** and propagates across all `50` handlers in **`83.72 ms`**, while structurally rejecting **`25 / 25`** pure effect leaks (`0` silent leaks vs exit-`0` leaks in both `rustc -O` and Python).
-* **Live Controlled LLM Trials (`10 / 10 PASS`):** Identical fast-tier subagents passed all 10 Python, Rust, and Binaric arms on the first verified run with **`0` edit rejections** (`19/19` and `3/3`) in `binaric session` and **43%–60% fewer tool calls** (`8` vs `14` Rust / `20` Python) in the 10-handler store refactor.
+* **Live Controlled LLM Trials (`100% PASS`):** Identical fast-tier subagents achieved **`0` edit rejections** in graph sessions, **43%–60% fewer tool calls** (`8` vs `14` Rust / `20` Python) in the 10-handler store refactor, and with **`v0.3-alpha`** `apply-batch` + `--compact` cut greenfield session `WorkTok` by **`48.9%`** (`35.6K -> 18.2K`) while matching Rust/Python's **5 turns** (`12.0s`) on Trial B's surgical capability edit.
 
 ---
 
@@ -143,15 +143,17 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 * [`src/check.rs`](src/check.rs) — `check_edit` and `check_commit` verifiers
 * [`src/hash.rs`](src/hash.rs) — Intra-region DCE, fixed-point CSE, port-ordered Kahn's sort, and BLAKE3 hashing
 * [`src/edit.rs`](src/edit.rs) — Hole-aware `Editor`, `SpliceEdge`, undo trail, live masks, and `EditTrace` replay
+* [`src/batch.rs`](src/batch.rs) — Transactional `apply_batch_script` engine for the symbolic graph-edit DSL (with `$name` bindings) and JSON `EditOp` arrays
 * [`src/interp.rs`](src/interp.rs) — Direct region-walking interpreter with minted capability tokens (`Cap<Stdout>`, `Cap<Kv>`) and fuel bounds
 * [`src/sexpr.rs`](src/sexpr.rs) — Round-tripping typed S-expression printer and parser
-* [`src/store.rs`](src/store.rs) — Content-addressed `.binaric/` object store, name manifests, selective propagation, and 3-way merge
+* [`src/store.rs`](src/store.rs) — Content-addressed `.binaric/` object store, prefix resolution, name manifests, selective/bulk propagation (`propagate_many`), and 3-way merge
 * [`src/bytecode.rs`](src/bytecode.rs) — Compact `BIRC` v1 bytecode compiler, flat register VM, runtime capability checks, and `CrashProvenance` source maps
 * [`src/llvm.rs`](src/llvm.rs) — Transitive call discovery, LLVM 18 opaque-pointer IR lowering with provenance comments, C99 capability shim, and `clang -O2` compilation
-* [`src/main.rs`](src/main.rs) — CLI (`demo`, `check`, `run`, `replay`, `step`, `session`, `store`, `bytecode`, `emit-ll`, `compile`, `bench-backends`)
+* [`src/main.rs`](src/main.rs) — CLI (`demo`, `check`, `run`, `replay`, `step`, `session` + `apply-batch`/`--compact`, `store` + `put -`/`propagate --all --only-compatible`/`--compact`, `bytecode`, `emit-ll`, `compile`, `bench-backends`)
 * [`tests/acceptance.rs`](tests/acceptance.rs) — v0.1 acceptance suite
 * [`tests/phase2b.rs`](tests/phase2b.rs) — Phase 2B store, selective propagation, multi-capability isolation, and 3-way merge suite
 * [`tests/phase2c.rs`](tests/phase2c.rs) — Phase 2C 3-way differential equivalence, `BIRC` roundtrip, crash provenance, and native compile suite
+* [`tests/phase2d_ergonomics.rs`](tests/phase2d_ergonomics.rs) — Phase 3A (`v0.3-alpha`) CLI batch DSL, compact mode, stdin store, and bulk propagation suite
 
 ---
 

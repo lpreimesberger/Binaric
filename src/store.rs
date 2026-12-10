@@ -1,7 +1,7 @@
 use crate::check::CheckError;
 use crate::hash::{canonicalize_and_hash, CommittedProgram, HashError};
 use crate::interp::{InterpError, SubgraphResolver};
-use crate::ir::{NodeKind, SubgraphHash};
+use crate::ir::{EffectMask, NodeKind, SubgraphHash};
 use crate::sexpr::{parse_program, print_program, ParseError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,19 @@ pub enum StoreError {
     LinkMismatch { target: String, reason: String },
     #[error("propagation rejected: {0}")]
     PropagationRejected(String),
+    #[error("ambiguous hash prefix '{prefix}' matches {count} objects")]
+    AmbiguousPrefix { prefix: String, count: usize },
+}
+
+pub type ManifestEntrySummary = (String, SubgraphHash, EffectMask, Vec<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkPropagateReport {
+    pub old_target: SubgraphHash,
+    pub new_target: SubgraphHash,
+    pub propagated: Vec<(String, SubgraphHash)>,
+    pub rejected: Vec<(String, String)>,
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,11 +201,71 @@ impl Store {
                 return Ok(hash);
             }
         }
+        if name_or_hash.len() >= 8
+            && name_or_hash.len() < 64
+            && name_or_hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            let prefix = name_or_hash.to_ascii_lowercase();
+            let mut matches = BTreeSet::new();
+            for &h in manifest.names.values() {
+                if h.to_hex().starts_with(&prefix) {
+                    matches.insert(h);
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(self.objects_dir()) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let s = fname.to_string_lossy();
+                    if let Some(stem) = s.strip_suffix(".bin") {
+                        if stem.starts_with(&prefix) {
+                            if let Ok(h) = SubgraphHash::from_hex(stem) {
+                                matches.insert(h);
+                            }
+                        }
+                    }
+                }
+            }
+            if matches.len() == 1 {
+                return Ok(*matches.iter().next().unwrap());
+            }
+            if matches.len() > 1 {
+                return Err(StoreError::AmbiguousPrefix {
+                    prefix,
+                    count: matches.len(),
+                });
+            }
+        }
         Err(StoreError::NotFound(name_or_hash.to_string()))
     }
 
     pub fn list_names(&self) -> Result<BTreeMap<String, SubgraphHash>, StoreError> {
         Ok(self.load_manifest()?.names)
+    }
+
+    pub fn describe_manifest(&self) -> Result<Vec<ManifestEntrySummary>, StoreError> {
+        let manifest = self.load_manifest()?;
+        let mut hash_to_name: BTreeMap<SubgraphHash, String> = BTreeMap::new();
+        for (name, &hash) in &manifest.names {
+            hash_to_name.entry(hash).or_insert_with(|| name.clone());
+        }
+
+        let mut rows = Vec::with_capacity(manifest.names.len());
+        for (name, hash) in manifest.names {
+            let committed = self.get(hash)?;
+            let deps = committed
+                .program
+                .call_targets()
+                .into_iter()
+                .map(|dep_h| {
+                    hash_to_name
+                        .get(&dep_h)
+                        .cloned()
+                        .unwrap_or_else(|| dep_h.to_hex()[..12].to_string())
+                })
+                .collect();
+            rows.push((name, hash, committed.derived_effects, deps));
+        }
+        Ok(rows)
     }
 
     pub fn load_manifest(&self) -> Result<Manifest, StoreError> {
@@ -215,7 +288,7 @@ impl Store {
         Ok(committed.program.call_targets())
     }
 
-    pub fn propagate(
+    fn compute_propagated(
         &self,
         caller_name: &str,
         old_target: SubgraphHash,
@@ -275,18 +348,77 @@ impl Store {
             )));
         }
 
-        let new_committed = canonicalize_and_hash(&updated_prog).map_err(|e| match e {
+        canonicalize_and_hash(&updated_prog).map_err(|e| match e {
             HashError::Check(CheckError::EffectViolation { declared, derived }) => {
                 StoreError::PropagationRejected(format!(
                     "effect violation in caller '{caller_name}': declared {declared:?}, derived {derived:?}"
                 ))
             }
             other => StoreError::PropagationRejected(other.to_string()),
-        })?;
+        })
+    }
 
+    pub fn propagate(
+        &self,
+        caller_name: &str,
+        old_target: SubgraphHash,
+        new_target: SubgraphHash,
+    ) -> Result<CommittedProgram, StoreError> {
+        let new_committed = self.compute_propagated(caller_name, old_target, new_target)?;
         self.put(&new_committed)?;
         self.bind_name(caller_name, SubgraphHash(new_committed.hash))?;
         Ok(new_committed)
+    }
+
+    pub fn propagate_many(
+        &self,
+        pattern: Option<&str>,
+        old_target: SubgraphHash,
+        new_target: SubgraphHash,
+        only_compatible: bool,
+    ) -> Result<BulkPropagateReport, StoreError> {
+        let manifest = self.load_manifest()?;
+        let mut ready: Vec<(String, CommittedProgram)> = Vec::new();
+        let mut rejected: Vec<(String, String)> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+
+        for (name, caller_hash) in manifest.names {
+            if let Some(pat) = pattern {
+                if !glob_match(pat, &name) {
+                    continue;
+                }
+            }
+            let deps = self.deps_of(caller_hash)?;
+            if !deps.contains(&old_target) {
+                skipped.push(name);
+                continue;
+            }
+            match self.compute_propagated(&name, old_target, new_target) {
+                Ok(new_committed) => ready.push((name, new_committed)),
+                Err(err) => {
+                    if only_compatible {
+                        rejected.push((name, err.to_string()));
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let mut propagated = Vec::with_capacity(ready.len());
+        for (name, new_committed) in ready {
+            let new_hash = self.put(&new_committed)?;
+            self.bind_name(&name, new_hash)?;
+            propagated.push((name, new_hash));
+        }
+
+        Ok(BulkPropagateReport {
+            old_target,
+            new_target,
+            propagated,
+            rejected,
+            skipped,
+        })
     }
 }
 
@@ -295,6 +427,34 @@ impl SubgraphResolver for Store {
         self.get(hash)
             .map_err(|e| InterpError::RuntimeError(e.to_string()))
     }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -755,5 +915,110 @@ mod tests {
             store.propagate("caller", v2_hash, eff_hash),
             Err(StoreError::PropagationRejected(_))
         ));
+    }
+
+    #[test]
+    fn store_prefix_resolve_describe_and_propagate_many() {
+        let dir = TempStoreDir::new("store_bulk");
+        let store = Store::open(&dir.path).unwrap();
+
+        let mk_helper = |add_val: i64, with_io: bool| {
+            let src = if with_io {
+                format!(
+                    r#"(program [io] ((%x i64) (%out (cap stdout))) -> (i64 (cap stdout))
+  (%k (const i64 {add_val}))
+  (%s (prim add %x %k))
+  (%m (const str "dbg"))
+  (%o (bedrock stdout_write %out %m))
+  (results %s %o))"#
+                )
+            } else {
+                format!(
+                    r#"(program [] ((%x i64) (%out (cap stdout))) -> (i64 (cap stdout))
+  (%k (const i64 {add_val}))
+  (%s (prim add %x %k))
+  (results %s %out))"#
+                )
+            };
+            let c = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+            let h = store.put(&c).unwrap();
+            (h, c)
+        };
+
+        let (v1_h, _) = mk_helper(1, false);
+        let (v2_h, _) = mk_helper(7, false);
+        let (v3_h, _) = mk_helper(7, true);
+        store.bind_name("helper_v1", v1_h).unwrap();
+        store.bind_name("helper_v2", v2_h).unwrap();
+        store.bind_name("helper_v3", v3_h).unwrap();
+
+        // Prefix resolution (>= 8 chars succeeds, < 8 chars fails)
+        let pref8 = &v1_h.to_hex()[..8];
+        assert_eq!(store.resolve_name(pref8).unwrap(), v1_h);
+        assert!(matches!(
+            store.resolve_name(&v1_h.to_hex()[..7]),
+            Err(StoreError::NotFound(_))
+        ));
+
+        let mk_caller = |name: &str, is_io: bool, bias: i64| {
+            let eff = if is_io { "[io]" } else { "[]" };
+            let src = if is_io {
+                format!(
+                    r#"(program {eff} ((%x i64) (%out (cap stdout))) -> (i64 (cap stdout))
+  ((%s %o1) (call #{} [] (i64 (cap stdout)) -> (i64 (cap stdout)) %x %out))
+  (%b (const i64 {bias}))
+  (%r (prim add %s %b))
+  (%m (const str "{name}"))
+  (%o2 (bedrock stdout_write %o1 %m))
+  (results %r %o2))"#,
+                    v1_h.to_hex()
+                )
+            } else {
+                format!(
+                    r#"(program {eff} ((%x i64) (%out (cap stdout))) -> (i64 (cap stdout))
+  ((%s %o1) (call #{} [] (i64 (cap stdout)) -> (i64 (cap stdout)) %x %out))
+  (%b (const i64 {bias}))
+  (%r (prim add %s %b))
+  (results %r %o1))"#,
+                    v1_h.to_hex()
+                )
+            };
+            let c = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+            let h = store.put(&c).unwrap();
+            store.bind_name(name, h).unwrap();
+        };
+        mk_caller("h_pure_1", false, 1);
+        mk_caller("h_pure_2", false, 2);
+        mk_caller("h_io_1", true, 3);
+        mk_caller("other_fn", true, 4);
+
+        // Pattern wildcard propagate v1 -> v2 across h_* only
+        let rep1 = store
+            .propagate_many(Some("h_*"), v1_h, v2_h, false)
+            .unwrap();
+        assert_eq!(rep1.propagated.len(), 3);
+        assert!(rep1.rejected.is_empty());
+        assert_eq!(store.deps_of(store.resolve_name("other_fn").unwrap()).unwrap(), [v1_h].into());
+
+        // Strict propagate_many v2 -> v3 fails atomically (h_io_1 remains on v2!)
+        assert!(matches!(
+            store.propagate_many(None, v2_h, v3_h, false),
+            Err(StoreError::PropagationRejected(_))
+        ));
+        assert_eq!(store.deps_of(store.resolve_name("h_io_1").unwrap()).unwrap(), [v2_h].into());
+
+        // Selective compatible propagate_many v2 -> v3 updates h_io_1 and rejects h_pure_1 & h_pure_2
+        let rep2 = store.propagate_many(None, v2_h, v3_h, true).unwrap();
+        assert_eq!(rep2.propagated.len(), 1);
+        assert_eq!(rep2.propagated[0].0, "h_io_1");
+        assert_eq!(rep2.rejected.len(), 2);
+        assert_eq!(store.deps_of(store.resolve_name("h_io_1").unwrap()).unwrap(), [v3_h].into());
+        assert_eq!(store.deps_of(store.resolve_name("h_pure_1").unwrap()).unwrap(), [v2_h].into());
+
+        // describe_manifest resolves dep names
+        let desc = store.describe_manifest().unwrap();
+        let h_io_row = desc.iter().find(|r| r.0 == "h_io_1").unwrap();
+        assert_eq!(h_io_row.2, EffectMask::IO);
+        assert_eq!(h_io_row.3, vec!["helper_v3".to_string()]);
     }
 }

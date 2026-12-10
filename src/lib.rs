@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod bytecode;
 pub mod check;
 pub mod edit;

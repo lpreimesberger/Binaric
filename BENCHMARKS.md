@@ -6,11 +6,11 @@ Empirical baseline evaluating **Project Binaric (`v0.2`)** against **Python 3.12
 2. **Multi-Caller Cloud Refactor & Effect-Leak Scaling** (`benchmarks/run_refactor_scaling.py`)
 3. **Live Controlled LLM Coding Trials** (`benchmarks/setup_llm_sandboxes.py` + `benchmarks/parse_transcripts.py`)
 
-Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), and [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json).
+Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results/systems.json), [`benchmarks/results/scaling.json`](benchmarks/results/scaling.json), [`benchmarks/results/llm_trials.json`](benchmarks/results/llm_trials.json) (full 10-arm `v0.2` baseline, archived identically in [`benchmarks/results/llm_trials_v02.json`](benchmarks/results/llm_trials_v02.json)), and [`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json) (`v0.3-alpha` batch & compact CLI re-benchmark).
 
 ---
 
-## Executive Summary (The Honest Bottom Line)
+## Executive Summary - CPU Costs/Time
 
 | Dimension | Binaric `v0.2` Result | Comparison / Context |
 | :--- | :--- | :--- |
@@ -19,7 +19,7 @@ Raw JSON datasets live in [`benchmarks/results/systems.json`](benchmarks/results
 | **AI Inner-Loop Check (`hello_loop`)** | **`1.053 ms`** (`binaric check`) | **15.2x faster** than `node --check` (`16.06 ms`); **24.7x faster** than `py_compile` (`26.02 ms`); **168.7x faster** than `rustc -O` (`177.65 ms`). |
 | **Deployable Payload & RSS** | **`213–292 B`** `BIRC` / **`14.6–16.8 KB`** ELF / **`1,408 KB` RSS** | Stripped ELF is **25.4x smaller** than stripped `rustc -O` (`369.4 KB`); RSS is **7.6x lower** than Python (`10.7 MB`) and **32.6x lower** than Node (`46.0 MB`). |
 | **`N = 50` Cloud Refactor & Effect Isolation** | **`O(1)` helper (`200 B` / `~50 tok`)**, **`25/25` pure leaks rejected** | **47.5x–63.2x smaller** audit surface than Python (`2,375 tok`) / Rust (`3,159 tok`); both `rustc -O` and Python exited `0` with silent IO leaks. |
-| **Live Fast-Tier LLM Trials (`10 / 10 PASS`)** | **`0` rejections** in graph sessions; **`8` tool calls** in 10-handler store refactor | Already **43%–60% fewer tool calls** than Rust (`14`) and Python (`20`) in multi-handler refactoring, while greenfield single-op JSON CLI verbosity (`33.1K–35.6K` work tokens vs Python `9.9K` / Rust `10.9K`) establishes a clear `v0.3` batching target. |
+| **Live Fast-Tier LLM Trials (`v0.2` -> `v0.3-alpha`, `100% PASS`)** | **-48.9% `WorkTok`** on greenfield session (`35.6K -> 18.2K`), **`5` turns / `12s`** on Trial B (`SpliceEdge`) | Surgical graph edit matches Rust/Python **5 turns** (`12s` vs Python `17s`) with `0` rejections; 10-handler store refactor cuts tool calls **43%–60%** (`8` vs `14` Rust / `20` Python). |
 
 ---
 
@@ -63,7 +63,7 @@ Bit-for-bit stdout and result equivalence across all runtimes was asserted befor
 
 ### 1.2 Compute Throughput (Median & p95, `10` runs after `2` warmups)
 
-*Honesty note on `sum_to_n(1_000_000)`: Inspecting `clang -O2 -S -emit-llvm` output (`binaric_llvm_scev_folded_o1: true`) confirmed LLVM ScalarEvolution (SCEV) folded Binaric's RVSDG `theta` loop—just like `rustc -O`'s `while` loop—into closed-form `O(1)` arithmetic (`mul i65` + `lshr i65`), so both reflect process spawn floor rather than 1M iterations. To measure true tight-loop codegen, **`lcg_mix(10_000_000)`** runs a data-dependent 31-bit linear congruential state transition `x = (x * 1664525 + 1013904223) & 2147483647` starting from `123456789` (remaining within IEEE-754 safe integers so JS avoids BigInt).*
+Note on `sum_to_n(1_000_000)`: Inspecting `clang -O2 -S -emit-llvm` output (`binaric_llvm_scev_folded_o1: true`) confirmed LLVM ScalarEvolution (SCEV) folded Binaric's RVSDG `theta` loop—just like `rustc -O`'s `while` loop—into closed-form `O(1)` arithmetic (`mul i65` + `lshr i65`), so both reflect process spawn floor rather than 1M iterations. To measure true tight-loop codegen, **`lcg_mix(10_000_000)`** runs a data-dependent 31-bit linear congruential state transition `x = (x * 1664525 + 1013904223) & 2147483647` starting from `123456789` (remaining within IEEE-754 safe integers so JS avoids BigInt).*
 
 *Because the CLI `DEFAULT_FUEL` is `10_000`, `binaric_birc_cli` was cross-checked at `lcg_mix(1_000)` (`expected_output = 279420989`) and `sum_to_n(100)` (`expected_output = 5050`), both verified bit-for-bit identical.*
 
@@ -180,14 +180,36 @@ Even at just `N = 10` handlers, `binaric store` cut agent tool calls to **`8`** 
 
 ---
 
-## Honest Takeaways & `v0.3` Optimization Roadmap
+## Pillar 3B — `v0.2` -> `v0.3-alpha` Token-Crusher Before/After Comparison
 
-1. **Where Binaric Already Wins Decisively (`v0.2`):**
+Adding transactional symbolic batches (`session apply-batch` + `$name` bindings), `--compact` snapshots, stdin S-expr input (`store put -`), and bulk effect-filtered propagation (`store propagate --all --only-compatible --compact`) shipped in Phase 3A (`src/batch.rs`, `src/store.rs`, `src/main.rs`). Re-running all four Binaric arms on the **exact same controlled fast-tier model**, starter files, and `verify.py` suites ([`benchmarks/results/llm_trials_v03.json`](benchmarks/results/llm_trials_v03.json)) yielded:
+
+| Trial / Arm | Version | Turns (`ToPass`) | Work Tools | Guide (~tok) | DeltaIn | OutTok | WorkTok | CacheIn | Wall (s) | WorkTok Delta |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trial A `binaric_sexpr` | `v0.2` | 6 (`4`) | 5 | 581 | 30,519* | 2,538 | 33,057* | 75,162 | 17.0 | — |
+| Trial A `binaric_sexpr` | **`v0.3-alpha`** | **6 (`4`)** | **5** | **344** | **13,708** | **2,330** | **16,038** | 89,335 | **15.0** | **-51.5%** |
+| Trial A `binaric_session` | `v0.2` | 10 (`8`) | 9 | 682 | 29,804 | 5,840 | 35,644 | 197,787 | 35.0 | — |
+| Trial A `binaric_session` | **`v0.3-alpha`** | **6 (`4`)** | **5** | **450** | **13,808** | **4,393** | **18,201** | **96,180** | **20.0** | **-48.9%** |
+| Trial B `binaric_session` | `v0.2` | 6 (`4`) | 5 | 682 | 15,044 | 2,138 | 17,182 | 101,119 | 23.0 | — |
+| Trial B `binaric_session` | **`v0.3-alpha`** | **5 (`3`)** | **4** | **450** | **10,812** | **2,075** | **12,887** | **74,798** | **12.0** | **-25.0%** |
+| Trial C `binaric_store` | `v0.2` | 7 (`5`) | 8 | 446 | 17,311 | 2,907 | 20,218 | 125,180 | 20.0 | — |
+| Trial C `binaric_store` | **`v0.3-alpha`** | 8 (`6`) | **8** | **233** | 20,215 | 3,291 | 23,506 | 136,256 | **16.0** | `+16.3%`† |
+
+*†Notes on `v0.3-alpha`:*
+* **Trial A (`binaric_session`):** Collapsed from `10` turns / `19` single-op CLI calls (`35,644` `WorkTok`, `197,787` `CacheIn`, `35.0s`) down to **1 single transactional `apply-batch` call** (`27/27` accepted ops, **`0` rejections**, `6` turns, **`18,201` `WorkTok` (`-48.9%`)**, **`-51.4%` `CacheIn`**, **`20.0s`**).
+* **Trial B (`binaric_session`):** Matched Python and Rust on turn count (**`5` total turns / `3` to `PASS`**) and beat Python wall time (**`12.0s` vs `17.0s`**), using `3/3` batch ops (`0` rejections) and **`12,887` `WorkTok`** (within `19%` of Python's `10,836` even with reading a 450-token Binaric guide cold!).
+* **Trial C (`binaric_store`):** Kept `8` work tool calls (`16.0s`, matching Rust and beating Python's `18.0s`), and the agent autonomously used **`store propagate --all ... route_score_v3 --only-compatible --compact`** followed by **`route_score_v2`**—letting Binaric's effect verifier automatically partition `handler_06..10` (`IO`) vs `handler_01..05` (`PURE`) with zero caller-list bookkeeping. Splitting those two `propagate` invocations onto separate turns added 1 turn (`+16.3%` `WorkTok`).
+
+---
+
+## Honest Takeaways & Next Roadmap (`v0.3+`)
+
+1. **Where Binaric Wins Decisively Today (`v0.2` + `v0.3-alpha`):**
    * **Cloud / Edge Runtimes:** `0.54–0.61 ms` native cold starts, `1.4 MB` RSS, `213–292 B` `BIRC` payloads, `3.48 ms` native compute parity with `rustc -O`, and `1.05 ms` static verification.
    * **Safety & Scaling:** Static capability linearity + bottom-up `EffectMask` enforcement caught **25/25** pure effect leaks where both `rustc -O` and Python silently shipped buggy side effects, while refactoring `50` callers took `83.7 ms` and `O(1)` helper edit tokens.
-   * **First-Try Graph Synthesis:** A zero-shot fast-tier model achieved **100% (`10/10`) pass rate** and **`0` edit rejections** in both `binaric_session` tasks from a <700-token cheat sheet.
+   * **Graph Editing Parity (`v0.3-alpha`):** Symbolic `apply-batch` + `--compact` cut greenfield session `WorkTok` by **`48.9%`** and brought surgical linear-capability edits down to **5 turns / `12.0s` / `0` rejections**.
 
-2. **What Pillar 3 Exposed (`v0.3` Cost & Ergonomic Targets):**
-   * **Single-op CLI JSON verbosity (`3.6x` WorkTok gap in Trial A):** Building `sum_to_n` one JSON `EditOp` per shell command cost `19` invocations across `10` turns (`5,840` `OutTok`). Adding **`binaric session apply-batch`** (and a compact line-oriented edit syntax) would collapse Trial A from `10` turns to `2–3` turns.
-   * **Snapshot echo bloat (`DeltaIn`):** Every `session apply` currently returns the full JSON snapshot + all `legal_sources` for every open hole. Adding `--compact` / diff-only snapshots will cut multi-turn `DeltaIn` dramatically.
-   * **Multi-caller store propagation CLI:** Adding batch wildcard propagation (`binaric store propagate "handler_*" ...` + `dry-run --report`) removes shell `for`-loops completely in `N >= 10` cloud refactors.
+2. **Remaining Optimization Targets (`v0.3+`):**
+   * **Reasoning & Zero-Shot Overhead on Greenfield DSL (`OutTok`):** Greenfield graph assembly in `trial_a/binaric_session` still used `4,393` `OutTok` (vs Rust `1,246`, Python `768`) because stock models have billions of Python/Rust tokens in pre-training weights and reason step-by-step over unfamiliar port/region wiring. Multi-op macros (e.g., counted loop templates) or fine-tuning on verified `EditTrace`s would close that remaining gap.
+   * **Single-Transaction Propagation Plans:** Allowing multi-target propagation specs (or `--dry-run` plans) in one `store propagate` invocation avoids splitting `--only-compatible` fallback passes across multiple turns.
+   * **Phase 3 Runtime Milestones:** `#![no_std]` ESP32 XIP bytecode VM + OTA hot-swaps, DWARF native crash provenance, and richer cloud capabilities (`Cap<Http>`, `Cap<Secret>`, `Cap<Clock>`).

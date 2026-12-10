@@ -1,0 +1,101 @@
+{
+  "methodology": {
+    "model_tier": "controlled_identical_flash_tier",
+    "all_arms_same_model": true,
+    "sandbox_isolation": "Dedicated workspace per arm under /tmp; zero repo source access.",
+    "token_definitions": {
+      "turn1_system_input_tokens": "Initial uncached prompt + system instructions on Turn 1",
+      "task_delta_input_tokens": "Fresh uncached input tokens on Turns 2..K (tool outputs & edits)",
+      "round_trip_work_tokens": "task_delta_input_tokens + output_tokens",
+      "cache_read_tokens": "Prompt-cached prefix tokens reused across turns"
+    }
+  },
+  "arms": [
+    {
+      "trial": "trial_a",
+      "arm": "binaric_sexpr",
+      "verified_pass": true,
+      "turns": 6,
+      "turns_to_pass": 4,
+      "total_tool_calls": 6,
+      "work_tool_calls": 5,
+      "turn1_system_input_tokens": 18278,
+      "task_delta_input_tokens": 13708,
+      "total_fresh_input_tokens": 31986,
+      "cache_read_tokens": 89335,
+      "output_tokens": 2330,
+      "round_trip_work_tokens": 16038,
+      "wall_seconds": 15.0,
+      "guide_bytes": 1377,
+      "guide_est_tokens": 344
+    },
+    {
+      "trial": "trial_a",
+      "arm": "binaric_session",
+      "verified_pass": true,
+      "turns": 6,
+      "turns_to_pass": 4,
+      "total_tool_calls": 6,
+      "work_tool_calls": 5,
+      "turn1_system_input_tokens": 18296,
+      "task_delta_input_tokens": 13808,
+      "total_fresh_input_tokens": 32104,
+      "cache_read_tokens": 96180,
+      "output_tokens": 4393,
+      "round_trip_work_tokens": 18201,
+      "wall_seconds": 20.0,
+      "guide_bytes": 1801,
+      "guide_est_tokens": 450,
+      "session_telemetry": {
+        "attempts": 27,
+        "accepted": 27,
+        "rejected": 0,
+        "rollbacks": 0,
+        "rejections": []
+      }
+    },
+    {
+      "trial": "trial_b",
+      "arm": "binaric_session",
+      "verified_pass": true,
+      "turns": 5,
+      "turns_to_pass": 3,
+      "total_tool_calls": 5,
+      "work_tool_calls": 4,
+      "turn1_system_input_tokens": 18281,
+      "task_delta_input_tokens": 10812,
+      "total_fresh_input_tokens": 29093,
+      "cache_read_tokens": 74798,
+      "output_tokens": 2075,
+      "round_trip_work_tokens": 12887,
+      "wall_seconds": 12.0,
+      "guide_bytes": 1801,
+      "guide_est_tokens": 450,
+      "session_telemetry": {
+        "attempts": 3,
+        "accepted": 3,
+        "rejected": 0,
+        "rollbacks": 0,
+        "rejections": []
+      }
+    },
+    {
+      "trial": "trial_c",
+      "arm": "binaric_store",
+      "verified_pass": true,
+      "turns": 8,
+      "turns_to_pass": 6,
+      "total_tool_calls": 9,
+      "work_tool_calls": 8,
+      "turn1_system_input_tokens": 18419,
+      "task_delta_input_tokens": 20215,
+      "total_fresh_input_tokens": 38634,
+      "cache_read_tokens": 136256,
+      "output_tokens": 3291,
+      "round_trip_work_tokens": 23506,
+      "wall_seconds": 16.0,
+      "guide_bytes": 931,
+      "guide_est_tokens": 233
+    }
+  ]
+}

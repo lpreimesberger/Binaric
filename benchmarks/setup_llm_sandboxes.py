@@ -44,98 +44,55 @@ def run_cmd(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subp
 
 GUIDE_SEXPR = f"""# Binaric S-Expression Reference
 
-Binary path: `{BINARIC_BIN}`
+Binary: `{BINARIC_BIN}`
+Commands:
+- `{BINARIC_BIN} check <file.sexpr>` — verify types, linearity, effects, BLAKE3 hash
+- `{BINARIC_BIN} compile <file.sexpr> -o <out_bin>` — compile native ELF (caps auto-minted; CLI takes non-cap args, prints stdout + non-cap results)
 
-## CLI Commands
-- `{BINARIC_BIN} check <file.sexpr>` — Type-check, verify linearity/effects, canonicalize, and print BLAKE3 hash.
-- `{BINARIC_BIN} compile <file.sexpr> -o <out_bin>` — Compile to native executable (caps are minted by host; CLI takes non-cap args in order and prints stdout writes followed by non-cap results).
-- `{BINARIC_BIN} run <file.sexpr> <n>` — Run directly (assumes `(i64 (cap stdout))` signature; for pure `(i64) -> (i64)`, use `compile`).
-
-## Syntax (`§8 EBNF`)
+Syntax:
 - Top-level: `(program [effs...] ((%arg ty)...) -> (res_ty...) body... (results %r...))`
-  - Effects inside `[...]`: empty `[]` for pure, `[io]`, `[kv]`, `[io kv]`.
-  - Types: `i64`, `bool`, `str`, `(cap stdout)`, `(cap kv)`.
-- Constants: `(%x (const i64 0))`, `(%b (const bool true))`, `(%s (const str "hi"))`
-- Pure binary PrimOps (both inputs `i64`):
-  - `(%y (prim add %a %b))`, `sub`, `mul`, `bitand` -> `i64`
-  - `(%p (prim eq %a %b))`, `lt` -> `bool`
-- Conditional (`gamma`): 2 branches strictly ordered `false` then `true`. Every forwarded outer value enters explicitly via `forwarded` bindings!
-  ```lisp
-  (%out
-    (gamma %cond_bool ((%g_arg i64 %outer_val)) -> (i64)
-      (branch false ((%f_arg i64)) -> (i64)
-        (results %f_arg))
-      (branch true ((%t_arg i64)) -> (i64)
-        (results %t_arg))))
-  ```
-- Post-tested loop (`theta`): executes body at least once, then checks first result `%cont` (`bool`). `results` must list `(%cont next_loop_var_0 next_loop_var_1 ...)`. Guard a `theta` with an outer `gamma` if 0 iterations are possible!
-  ```lisp
-  ((%out0 %out1)
-    (theta ((%l0 i64 %init0) (%l1 i64 %init1))
-      ...
-      (%cont (prim lt %z %next0))
-      (results %cont %next0 %next1)))
-  ```
-- Bedrock IO/KV ops:
-  - `(%out1 (bedrock stdout_write %out0 %msg_str))`
-  - `((%kv1 %val) (bedrock kv_get %kv0 %key_str))`
-  - `(%kv2 (bedrock kv_put %kv1 %key_str %val_i64))`
-- All SSA bindings in a region must be defined before use (DAG), and `Cap<R>` values must be used linearly (exact move count = 1).
+  Effects: `[]` (pure), `[io]`, `[kv]`, `[io kv]`. Types: `i64`, `bool`, `str`, `(cap stdout)`, `(cap kv)`.
+- Leaf ops: `(%x (const i64 0))`, `(%b (const bool true))`, `(%s (const str "hi"))`, `(%y (prim <add|sub|mul|bitand|eq|lt> %a %b))`, `(%o (bedrock stdout_write %cap %msg))`
+- Conditional (`gamma`): `false` branch first, `true` branch second; forwarded outer vars enter explicitly:
+  `(%out (gamma %cond ((%g_arg i64 %outer)) -> (i64) (branch false ((%f0 i64)) -> (i64) (results %f0)) (branch true ((%t0 i64)) -> (i64) (results %t0))))`
+- Post-tested loop (`theta`): runs >=1 time; `results[0]` MUST be `bool` continue condition (wrap in `gamma` if 0 iters possible):
+  `((%o0 %o1) (theta ((%l0 i64 %init0) (%l1 i64 %init1)) ... (%cont (prim lt %z %next0)) (results %cont %next0 %next1)))`
 """
 
 
-GUIDE_SESSION = f"""# Binaric Graph-Edit Session Reference
+GUIDE_SESSION = f"""# Binaric Graph-Edit Batch & Session Reference
 
-Binary path: `{BINARIC_BIN}`
+Binary: `{BINARIC_BIN}`
+Commands:
+- `{BINARIC_BIN} session show <file.json> --compact` — show compact `sexpr`, open holes (`?hID : ty @ dst`), and linear obligations
+- `{BINARIC_BIN} session apply-batch <file.json> - --compact <<'EOF' ... EOF` — apply multi-line DSL ops atomically (all-or-nothing; rolls back on error)
+- `{BINARIC_BIN} session run <file.json> [args...]` — run committed graph (`cap:stdout` passed literally)
 
-## CLI Commands
-- `{BINARIC_BIN} session show <session.json>` — Print current graph `sexpr`, `regions` (with `id`, `parent`, `args`, `results`), `open_holes`, `open_linear_obligations`, and `telemetry`. Add `--verbose` to also dump `legal_ops`.
-- `{BINARIC_BIN} session inspect <session.json> <hole_id>` — Inspect `legal_sources` and `legal_ops` for a single hole ID.
-- `{BINARIC_BIN} session apply <session.json> '<EditOp JSON>'` — Apply one atomic graph op (or `"Commit"`). Updates `<session.json>` only when accepted.
-- `{BINARIC_BIN} session run <session.json> [args...]` — Execute committed session graph (`cap:stdout` / `cap:kv` passed as literal tokens in arg position).
+Symbolic DSL ops (comments: `;` or `# `):
+- `splice-hole <hole_or_dst> <blueprint> [out <u16>] [-> $name]` — replace hole or open dst (`r0.res0`, `$g.in0`, `$loop.body.res0`) and bind new node to `$name`
+- `splice-edge <dst> <blueprint> [in <u16>] [out <u16>] [-> $name]` — insert pass-through node on an already-wired wire (preserves linear `Cap<Stdout>`)
+- `add <reg> <blueprint> [-> $name]` | `wire <src> <dst>` | `capture <src> <reg>` | `commit`
 
-## JSON `EditOp` Formats
-Ports:
-- `{{"RegionArg": [<region_id>, <arg_idx>]}}`  (matches `%r<id>_a<idx>` in `sexpr`)
-- `{{"NodeOut": [<node_id>, <out_port>]}}`   (matches `%n<id>` or `%n<id>_<port>`)
-- `{{"NodeIn": [<node_id>, <in_port>]}}`
-- `{{"RegionResult": [<region_id>, <res_idx>]}}`
-
-Ops:
-- `{{"AddNode": {{"region": 0, "blueprint": <NodeBlueprint>}}}}`
-- `{{"SpliceHole": {{"hole": <hole_id>, "blueprint": <NodeBlueprint>, "out_port": <port>}}}}` — Replace an open hole with a new node output and auto-create typed input holes!
-- `{{"SpliceEdge": {{"dst": <DstPort>, "blueprint": <NodeBlueprint>, "in_port": <port>, "out_port": <port>}}}}` — Atomically insert a pass-through node on an ALREADY-WIRED edge (preserves linear capabilities without transient drop/double-use!). Other inputs become new holes!
-- `{{"Wire": {{"src": <SrcPort>, "dst": <DstPort>}}}}`
-- `{{"CaptureOuter": {{"outer_src": <SrcPort>, "target_region": <region_id>}}}}`
-- `{{"DeleteNode": {{"node": <node_id>}}}}`
-- `{{"Rollback": {{"steps": 1}}}}`
-- `"Commit"`
-
-`NodeBlueprint` examples:
-- `{{"Const": {{"I64": 0}}}}` | `{{"Const": {{"Bool": true}}}}` | `{{"Const": {{"Str": "empty"}}}}`
-- `{{"PrimOp": "Add"}}` (`Add`, `Sub`, `Mul`, `BitAnd`, `Eq`, `Lt`; all inputs `I64`)
-- `{{"BedrockCall": "StdoutWrite"}}` (inputs: `[Cap(Stdout), Str]`, output: `[Cap(Stdout)]`)
-- `{{"Gamma": {{"forwarded_types": ["I64"], "output_types": ["I64"]}}}}` (branch 0 is `false`, branch 1 is `true`; takes `Bool` selector + forwarded values)
-- `{{"Theta": {{"loop_types": ["I64", "I64"]}}}}` (post-tested `do..while`: body region must produce `Bool` continue flag at `RegionResult[body, 0]` followed by `loop_types` at `1..`; outer `Gamma` needed if 0 iterations are possible!)
+Refs & Blueprints:
+- Regions: `r0`, `r1`, `n<id>.false|true|body`, `$g.false|true`, `$loop.body`
+- Srcs: `<reg>.a<idx>` (`r0.a0`, `$loop.body.a1`), `$name` (port 0), `$name.<port>`, `n<id>.<port>`
+- Dsts: `<reg>.res<idx>` (`r0.res0`, `r1.res0`, `$loop.body.res0`), `$name.in<idx>`, `n<id>.in<idx>`
+- Blueprints: `const i64 0`, `const bool true`, `const str "empty"`, `prim <add|sub|mul|bitand|eq|lt>`, `bedrock <stdout_write|kv_get|kv_put>`, `gamma (<fwd_tys...>) -> (<out_tys...>)`, `theta (<loop_tys...>)` (post-tested: body `res0` is `bool` continue flag, `res1..` are next state vars; guard with outer `gamma` if 0 iters possible)
 """
 
 
 GUIDE_STORE = f"""# Binaric Content-Addressed Store Reference
 
-Binary path: `{BINARIC_BIN}`
+Binary: `{BINARIC_BIN}`
+Commands (pass `--store .binaric`):
+- `store list --store .binaric --compact` — 1 line per entry: `<name>  <hash_12>  <[effs]>  deps=[...]`
+- `store show <name_or_hash_prefix> --store .binaric` — full canonical S-expr, effects, and deps
+- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store S-expr from stdin `-`
+- `store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] --store .binaric --compact` — atomically rewrite `Call` dependencies; with `--only-compatible`, upgrades valid callers and skips/reports `EffectViolation` on pure callers!
+- `store run <name> [args...] --store .binaric` — execute (`cap:stdout` passed literally)
 
-## CLI Commands (pass `--store .binaric`)
-- `{BINARIC_BIN} store list --store .binaric` — List named functions and their BLAKE3 content hashes in `.binaric/manifest.json`.
-- `{BINARIC_BIN} store show <name_or_hash> --store .binaric` — Print hash, `EffectMask` bits (`0=PURE`, `1=IO`, `2=KV`), `deps`, and canonical S-expression.
-- `{BINARIC_BIN} store put <file.sexpr> [--name <name>] --store .binaric` — Verify, canonicalize, store by BLAKE3 hash (verifies every `Call` callee exists and matches signature + effects!), and optionally bind `<name>`.
-- `{BINARIC_BIN} store propagate <caller_name> <old_name_or_hash> <new_name_or_hash> --store .binaric` — Atomically rewrite `Call` nodes inside `<caller_name>` from `<old>` to `<new>`, re-verify signatures AND effect isolation (`EffectViolation` rejects `[io]` callees inside `[]` pure callers!), canonicalize, store, and rebind `<caller_name>`.
-- `{BINARIC_BIN} store run <name_or_hash> [args...] --store .binaric` — Execute stored function (`cap:stdout` passed literally for `(cap stdout)` args).
-
-## Key `Call` Syntax
-```lisp
-((%s %out1) (call #<64_hex_hash> [] (i64 (cap stdout)) -> (i64 (cap stdout)) %x %out))
-```
-Inside `call`, the `[...]` bracket is the callee's declared `EffectMask` (`[]` for pure, `[io]` for IO), followed by `(arg_types...) -> (result_types...)` and the input bindings.
+Call node syntax:
+`((%s %out1) (call #<64_hex_hash> [] (i64 (cap stdout)) -> (i64 (cap stdout)) %x %out))`
 """
 
 

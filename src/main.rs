@@ -1,3 +1,4 @@
+use binaric::batch::{apply_batch_script, BatchError};
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
@@ -81,7 +82,7 @@ fn usage() -> String {
         "  binaric run <file.sexpr> <n>",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
-        "  binaric session <new|from-demo|show|apply|inspect|run|help> ...",
+        "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
         "  binaric store <put|list|show|run|propagate|demo-cloud|help> [--store <dir>] ...",
         "  binaric bytecode <file.sexpr|demo> [--store <dir>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|demo> [--store <dir>]",
@@ -94,11 +95,11 @@ fn usage() -> String {
 fn store_help() -> String {
     [
         "binaric store commands (optional --store <dir>, default .binaric):",
-        "  binaric store put <file.sexpr> [--name <name>] [--store <dir>]",
-        "  binaric store list [--store <dir>]",
-        "  binaric store show <name_or_hash> [--store <dir>]",
-        "  binaric store run <name_or_hash> [args...] [--store <dir>]",
-        "  binaric store propagate <caller_name> <old_name_or_hash> <new_name_or_hash> [--store <dir>]",
+        "  binaric store put <file.sexpr|-> [--name <name>] [--store <dir>] [--compact]",
+        "  binaric store list [--store <dir>] [--compact]",
+        "  binaric store show <name_or_hash_or_prefix> [--store <dir>]",
+        "  binaric store run <name_or_hash_or_prefix> [args...] [--store <dir>]",
+        "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
         "  binaric store demo-cloud",
     ]
     .join("\n")
@@ -107,32 +108,21 @@ fn store_help() -> String {
 fn session_help() -> String {
     [
         "binaric session commands:",
-        "  binaric session new <file> <pure|io|kv|io,kv> <args_csv_or_-> <results_csv_or_->",
-        "  binaric session from-demo <file>",
-        "  binaric session show <file> [--verbose]",
-        "  binaric session apply <file> '<EditOp JSON>' [--verbose]",
+        "  binaric session new <file> <pure|io|kv|io,kv> <args_csv_or_-> <results_csv_or_-> [--compact]",
+        "  binaric session from-demo <file> [--compact]",
+        "  binaric session show <file> [--verbose] [--compact]",
+        "  binaric session apply <file> '<EditOp JSON>' [--verbose] [--compact]",
+        "  binaric session apply-batch <file> [script|--file <path>|-] [--verbose] [--compact]",
         "  binaric session inspect <file> <hole_id>",
         "  binaric session run <file> [arg1 arg2...]",
         "",
-        "Types: i64, bool, str, cap:stdout, cap:kv (comma-separated, or '-' for empty)",
-        "Run args: integer, true/false, cap:stdout, cap:kv, or raw string",
-        "",
-        "EditOp JSON examples:",
-        r#"  {"AddNode":{"region":0,"blueprint":{"Const":{"I64":1}}}}"#,
-        r#"  {"AddNode":{"region":0,"blueprint":{"PrimOp":"Add"}}}"#,
-        r#"  {"AddNode":{"region":0,"blueprint":{"BedrockCall":"StdoutWrite"}}}"#,
-        r#"  {"AddNode":{"region":0,"blueprint":{"BedrockCall":"KvGet"}}}"#,
-        r#"  {"AddNode":{"region":0,"blueprint":{"BedrockCall":"KvPut"}}}"#,
-        r#"  {"AddNode":{"region":0,"blueprint":{"Gamma":{"forwarded_types":["I64"],"output_types":["I64"]}}}}"#,
-        r#"  {"AddNode":{"region":0,"blueprint":{"Theta":{"loop_types":["I64","I64"]}}}}"#,
-        r#"  {"SpliceHole":{"hole":0,"blueprint":{"PrimOp":"Add"},"out_port":0}}"#,
-        r#"  {"SpliceEdge":{"dst":{"RegionResult":[1,0]},"blueprint":{"BedrockCall":"StdoutWrite"},"in_port":0,"out_port":0}}"#,
-        r#"  {"Wire":{"src":{"RegionArg":[0,0]},"dst":{"NodeIn":[1,0]}}}"#,
-        r#"  {"Wire":{"src":{"NodeOut":[2,0]},"dst":{"RegionResult":[0,0]}}}"#,
-        r#"  {"CaptureOuter":{"outer_src":{"RegionArg":[0,0]},"target_region":2}}"#,
-        r#"  {"DeleteNode":{"node":3}}"#,
-        r#"  {"Rollback":{"steps":1}}"#,
-        r#"  "Commit""#,
+        "Compact DSL lines for `apply-batch` (comments start with `;` or `# `):",
+        "  splice-hole r0.res0 gamma (i64) -> (i64) -> $g",
+        "  splice-hole $g.in0 prim lt -> $cond",
+        "  splice-edge r1.res0 bedrock stdout_write in 0 out 0 -> $w",
+        "  wire r0.a0 $g.in1",
+        "  capture r0.a0 $loop.body",
+        "  commit",
     ]
     .join("\n")
 }
@@ -428,6 +418,117 @@ fn format_host_results(results: &[HostResult]) -> Vec<String> {
         .collect()
 }
 
+fn format_effects_compact(effects: EffectMask) -> String {
+    let mut flags = Vec::new();
+    if effects.contains(EffectMask::IO) {
+        flags.push("io");
+    }
+    if effects.contains(EffectMask::KV) {
+        flags.push("kv");
+    }
+    format!("[{}]", flags.join(" "))
+}
+
+fn format_type_compact(ty: Type) -> &'static str {
+    match ty {
+        Type::I64 => "i64",
+        Type::Bool => "bool",
+        Type::Str => "str",
+        Type::Cap(ResourceId::Stdout) => "cap:stdout",
+        Type::Cap(ResourceId::Kv) => "cap:kv",
+    }
+}
+
+fn format_src_compact(src: SrcPort) -> String {
+    match src {
+        SrcPort::RegionArg(r, i) => format!("r{}.a{}", r.0, i),
+        SrcPort::NodeOut(n, p) => format!("n{}.{}", n.0, p),
+    }
+}
+
+fn format_dst_compact(dst: DstPort) -> String {
+    match dst {
+        DstPort::NodeIn(n, p) => format!("n{}.in{}", n.0, p),
+        DstPort::RegionResult(r, p) => format!("r{}.res{}", r.0, p),
+    }
+}
+
+fn format_legal_sources_compact(ls: &LegalSources) -> String {
+    let in_s: Vec<String> = ls.in_region.iter().copied().map(format_src_compact).collect();
+    let out_s: Vec<String> = ls
+        .capture_outer
+        .iter()
+        .copied()
+        .map(format_src_compact)
+        .collect();
+    format!("in=[{}] outer=[{}]", in_s.join(", "), out_s.join(", "))
+}
+
+fn emit_compact_session(
+    editor: &Editor,
+    outcome: &str,
+    hash: Option<&str>,
+    telemetry: &SessionTelemetry,
+    include_sexpr: bool,
+) {
+    if outcome == "committed" {
+        if let Some(h) = hash {
+            println!(
+                "ok committed hash={h} ops={}/{} rejects={}",
+                telemetry.accepted, telemetry.attempts, telemetry.rejected
+            );
+            return;
+        }
+    }
+
+    println!(
+        "ok {outcome} ops={}/{} rejects={}",
+        telemetry.accepted, telemetry.attempts, telemetry.rejected
+    );
+    if include_sexpr {
+        println!("{}", print_program(editor.program()));
+    }
+
+    let holes = editor.open_holes();
+    if holes.is_empty() {
+        println!("holes: none");
+    } else {
+        println!("holes ({}):", holes.len());
+        for (hid, ty, dst) in holes {
+            let ls = editor.legal_sources(dst);
+            println!(
+                "  ?h{} : {} @ {}  {}",
+                hid.0,
+                format_type_compact(ty),
+                format_dst_compact(dst),
+                format_legal_sources_compact(&ls)
+            );
+        }
+    }
+
+    let obs = editor.open_linear_obligations();
+    if !obs.is_empty() {
+        let items: Vec<String> = obs
+            .into_iter()
+            .map(|(src, res)| {
+                format!(
+                    "{} : {}",
+                    format_src_compact(src),
+                    format_type_compact(Type::Cap(res))
+                )
+            })
+            .collect();
+        println!("linear_obligations: {}", items.join(", "));
+    }
+}
+
+fn format_compact_rejection(rej: &EditRejection) -> String {
+    match &rej.legal_sources {
+        Some(ls) => format!("{} ({})", rej.reason, format_legal_sources_compact(ls)),
+        None => rej.reason.clone(),
+    }
+}
+
 fn cmd_session(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("help") | Some("--help") | Some("-h") => {
@@ -435,26 +536,35 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("new") => {
-            let file = args.get(1).ok_or_else(session_help)?;
-            let eff = parse_effect_flag(args.get(2).ok_or_else(session_help)?)?;
-            let arg_types = parse_type_csv(args.get(3).ok_or_else(session_help)?)?;
-            let res_types = parse_type_csv(args.get(4).ok_or_else(session_help)?)?;
+            let compact = args[1..].iter().any(|a| a == "--compact");
+            let pos: Vec<&String> = args[1..].iter().filter(|a| *a != "--compact").collect();
+            let file = pos.first().copied().ok_or_else(session_help)?;
+            let eff = parse_effect_flag(pos.get(1).copied().ok_or_else(session_help)?)?;
+            let arg_types = parse_type_csv(pos.get(2).copied().ok_or_else(session_help)?)?;
+            let res_types = parse_type_csv(pos.get(3).copied().ok_or_else(session_help)?)?;
 
             let editor = Editor::new(eff, arg_types, res_types);
             let session = SessionFile::from_editor(editor);
             save_session(file, &session)?;
-            emit_snapshot(&build_snapshot(
-                &session.editor,
-                true,
-                "new",
-                None,
-                None,
-                Some(session.telemetry()),
-                false,
-            ))
+            if compact {
+                emit_compact_session(&session.editor, "new", None, &session.telemetry(), true);
+                Ok(())
+            } else {
+                emit_snapshot(&build_snapshot(
+                    &session.editor,
+                    true,
+                    "new",
+                    None,
+                    None,
+                    Some(session.telemetry()),
+                    false,
+                ))
+            }
         }
         Some("from-demo") => {
-            let file = args.get(1).ok_or_else(session_help)?;
+            let compact = args[1..].iter().any(|a| a == "--compact");
+            let pos: Vec<&String> = args[1..].iter().filter(|a| *a != "--compact").collect();
+            let file = pos.first().copied().ok_or_else(session_help)?;
             let trace = hello_loop_trace();
             let mut editor = Editor::new(trace.declared_effects, trace.args, trace.results);
             for op in trace.ops {
@@ -467,34 +577,58 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
             }
             let session = SessionFile::from_editor(editor);
             save_session(file, &session)?;
-            emit_snapshot(&build_snapshot(
-                &session.editor,
-                true,
-                "from_demo",
-                None,
-                None,
-                Some(session.telemetry()),
-                false,
-            ))
+            if compact {
+                emit_compact_session(
+                    &session.editor,
+                    "from_demo",
+                    None,
+                    &session.telemetry(),
+                    true,
+                );
+                Ok(())
+            } else {
+                emit_snapshot(&build_snapshot(
+                    &session.editor,
+                    true,
+                    "from_demo",
+                    None,
+                    None,
+                    Some(session.telemetry()),
+                    false,
+                ))
+            }
         }
         Some("show") => {
             let verbose = args[1..].iter().any(|a| a == "--verbose");
-            let pos: Vec<&String> = args[1..].iter().filter(|a| *a != "--verbose").collect();
+            let compact = args[1..].iter().any(|a| a == "--compact");
+            let pos: Vec<&String> = args[1..]
+                .iter()
+                .filter(|a| *a != "--verbose" && *a != "--compact")
+                .collect();
             let file = pos.first().copied().ok_or_else(session_help)?;
             let session = load_session(file)?;
-            emit_snapshot(&build_snapshot(
-                &session.editor,
-                true,
-                "show",
-                None,
-                None,
-                Some(session.telemetry()),
-                verbose,
-            ))
+            if compact {
+                emit_compact_session(&session.editor, "show", None, &session.telemetry(), true);
+                Ok(())
+            } else {
+                emit_snapshot(&build_snapshot(
+                    &session.editor,
+                    true,
+                    "show",
+                    None,
+                    None,
+                    Some(session.telemetry()),
+                    verbose,
+                ))
+            }
         }
         Some("apply") => {
             let verbose = args[1..].iter().any(|a| a == "--verbose");
-            let pos: Vec<&String> = args[1..].iter().filter(|a| *a != "--verbose").collect();
+            let compact = args[1..].iter().any(|a| a == "--compact");
+            let pos: Vec<&String> = args[1..]
+                .iter()
+                .filter(|a| *a != "--verbose" && *a != "--compact")
+                .collect();
             let file = pos.first().copied().ok_or_else(session_help)?;
             let op_json = pos.get(1).copied().ok_or_else(session_help)?;
             let mut session = load_session(file)?;
@@ -528,15 +662,152 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
             };
 
             save_session(file, &session)?;
-            emit_snapshot(&build_snapshot(
-                &session.editor,
-                ok,
-                outcome,
-                rejection,
-                hash,
-                Some(session.telemetry()),
-                verbose,
-            ))
+            if compact {
+                if let Some(rej) = rejection {
+                    return Err(format!("rejected: {}", format_compact_rejection(&rej)));
+                }
+                emit_compact_session(
+                    &session.editor,
+                    outcome,
+                    hash.as_deref(),
+                    &session.telemetry(),
+                    verbose,
+                );
+                Ok(())
+            } else {
+                emit_snapshot(&build_snapshot(
+                    &session.editor,
+                    ok,
+                    outcome,
+                    rejection,
+                    hash,
+                    Some(session.telemetry()),
+                    verbose,
+                ))
+            }
+        }
+        Some("apply-batch") => {
+            let mut verbose = false;
+            let mut compact = false;
+            let mut script_file: Option<String> = None;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--verbose" => {
+                        verbose = true;
+                        i += 1;
+                    }
+                    "--compact" => {
+                        compact = true;
+                        i += 1;
+                    }
+                    "--file" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--file requires a script path".to_string())?;
+                        script_file = Some(p.clone());
+                        i += 2;
+                    }
+                    other => {
+                        pos.push(other);
+                        i += 1;
+                    }
+                }
+            }
+
+            let file = *pos.first().ok_or_else(session_help)?;
+            let script = if let Some(path) = script_file {
+                fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read batch script '{path}': {e}"))?
+            } else if let Some(&arg1) = pos.get(1) {
+                if arg1 == "-" {
+                    let mut buf = String::new();
+                    io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("failed to read batch script from stdin: {e}"))?;
+                    buf
+                } else {
+                    arg1.to_string()
+                }
+            } else {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read batch script from stdin: {e}"))?;
+                buf
+            };
+
+            let mut session = load_session(file)?;
+            match apply_batch_script(&mut session.editor, &script) {
+                Ok(report) => {
+                    let count = report.ops_applied.len();
+                    session.attempts += count;
+                    session.accepted += count;
+                    for op in &report.ops_applied {
+                        if matches!(op, EditOp::Rollback { .. }) {
+                            session.rollbacks += 1;
+                        }
+                    }
+                    session.ops.extend(report.ops_applied);
+                    save_session(file, &session)?;
+
+                    let (outcome, hash) = match report.committed {
+                        Some(c) => ("committed", Some(c.hash_hex())),
+                        None => ("edited", None),
+                    };
+                    if compact {
+                        let has_open = !session.editor.open_holes().is_empty();
+                        emit_compact_session(
+                            &session.editor,
+                            outcome,
+                            hash.as_deref(),
+                            &session.telemetry(),
+                            has_open || verbose,
+                        );
+                        Ok(())
+                    } else {
+                        emit_snapshot(&build_snapshot(
+                            &session.editor,
+                            true,
+                            outcome,
+                            None,
+                            hash,
+                            Some(session.telemetry()),
+                            verbose,
+                        ))
+                    }
+                }
+                Err(BatchError {
+                    line,
+                    raw_line,
+                    rejection,
+                }) => {
+                    session.attempts += 1;
+                    session.rejected += 1;
+                    session
+                        .rejections
+                        .push(format!("line {line}: {}", rejection.reason));
+                    save_session(file, &session)?;
+                    if !compact {
+                        let rej_val = (*rejection).clone();
+                        let _ = emit_snapshot(&build_snapshot(
+                            &session.editor,
+                            false,
+                            "rejected",
+                            Some(rej_val),
+                            None,
+                            Some(session.telemetry()),
+                            verbose,
+                        ));
+                        return Err(format!("batch rejected at line {line}: {}", rejection.reason));
+                    }
+                    Err(format!(
+                        "batch rejected at line {line} ({raw_line}): {}",
+                        format_compact_rejection(&rejection)
+                    ))
+                }
+            }
         }
         Some("inspect") => {
             let file = args.get(1).ok_or_else(session_help)?;
@@ -641,6 +912,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
         Some("put") => {
             let mut file: Option<&str> = None;
             let mut name: Option<&str> = None;
+            let mut compact = false;
             let mut i = 1;
             while i < pos.len() {
                 if pos[i] == "--name" {
@@ -649,6 +921,9 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                         .ok_or_else(|| "--name requires a name".to_string())?;
                     name = Some(n.as_str());
                     i += 2;
+                } else if pos[i] == "--compact" {
+                    compact = true;
+                    i += 1;
                 } else if file.is_none() {
                     file = Some(pos[i].as_str());
                     i += 1;
@@ -657,8 +932,15 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 }
             }
             let file = file.ok_or_else(store_help)?;
-            let src =
-                fs::read_to_string(file).map_err(|e| format!("failed to read '{file}': {e}"))?;
+            let src = if file == "-" {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read S-expr from stdin: {e}"))?;
+                buf
+            } else {
+                fs::read_to_string(file).map_err(|e| format!("failed to read '{file}': {e}"))?
+            };
             let prog = parse_program(&src).map_err(|e| e.to_string())?;
             let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
@@ -667,39 +949,65 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 store.bind_name(name_str, hash).map_err(|e| e.to_string())?;
             }
 
-            #[derive(Serialize)]
-            struct PutOut<'a> {
-                hash: String,
-                name: Option<&'a str>,
-                effects: EffectMask,
+            if compact {
+                println!(
+                    "ok {} {} {}",
+                    name.unwrap_or("-"),
+                    &hash.to_hex()[..12],
+                    format_effects_compact(committed.derived_effects)
+                );
+            } else {
+                #[derive(Serialize)]
+                struct PutOut<'a> {
+                    hash: String,
+                    name: Option<&'a str>,
+                    effects: EffectMask,
+                }
+                let out = PutOut {
+                    hash: hash.to_hex(),
+                    name,
+                    effects: committed.derived_effects,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string(&out).map_err(|e| e.to_string())?
+                );
             }
-            let out = PutOut {
-                hash: hash.to_hex(),
-                name,
-                effects: committed.derived_effects,
-            };
-            println!(
-                "{}",
-                serde_json::to_string(&out).map_err(|e| e.to_string())?
-            );
             Ok(())
         }
         Some("list") => {
+            let compact = pos[1..].iter().any(|a| a == "--compact");
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-            let names = store.list_names().map_err(|e| e.to_string())?;
-            #[derive(Serialize)]
-            struct ListOut {
-                store: String,
-                names: BTreeMap<String, SubgraphHash>,
+            if compact {
+                let rows = store.describe_manifest().map_err(|e| e.to_string())?;
+                if rows.is_empty() {
+                    println!("(empty store)");
+                } else {
+                    for (name, hash, eff, deps) in rows {
+                        println!(
+                            "{name:<16}  {}  {:<7}  deps=[{}]",
+                            &hash.to_hex()[..12],
+                            format_effects_compact(eff),
+                            deps.join(", ")
+                        );
+                    }
+                }
+            } else {
+                let names = store.list_names().map_err(|e| e.to_string())?;
+                #[derive(Serialize)]
+                struct ListOut {
+                    store: String,
+                    names: BTreeMap<String, SubgraphHash>,
+                }
+                let out = ListOut {
+                    store: store_dir.display().to_string(),
+                    names,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
             }
-            let out = ListOut {
-                store: store_dir.display().to_string(),
-                names,
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
             Ok(())
         }
         Some("show") => {
@@ -773,33 +1081,137 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("propagate") => {
-            let caller = pos.get(1).ok_or_else(store_help)?;
-            let old_ref = pos.get(2).ok_or_else(store_help)?;
-            let new_ref = pos.get(3).ok_or_else(store_help)?;
-            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-            let old_hash = store.resolve_name(old_ref).map_err(|e| e.to_string())?;
-            let new_hash = store.resolve_name(new_ref).map_err(|e| e.to_string())?;
-            let updated = store
-                .propagate(caller, old_hash, new_hash)
-                .map_err(|e| e.to_string())?;
-            #[derive(Serialize)]
-            struct PropagateOut<'a> {
-                caller: &'a str,
-                old_target: String,
-                new_target: String,
-                new_caller_hash: String,
+            let mut use_all = false;
+            let mut pattern: Option<String> = None;
+            let mut only_compatible = false;
+            let mut compact = false;
+            let mut rem: Vec<&str> = Vec::new();
+            let mut i = 1usize;
+            while i < pos.len() {
+                match pos[i].as_str() {
+                    "--all" => {
+                        use_all = true;
+                        i += 1;
+                    }
+                    "--match" => {
+                        let pat = pos
+                            .get(i + 1)
+                            .ok_or_else(|| "--match requires a wildcard pattern".to_string())?;
+                        pattern = Some(pat.clone());
+                        i += 2;
+                    }
+                    "--only-compatible" => {
+                        only_compatible = true;
+                        i += 1;
+                    }
+                    "--compact" => {
+                        compact = true;
+                        i += 1;
+                    }
+                    other => {
+                        rem.push(other);
+                        i += 1;
+                    }
+                }
             }
-            let out = PropagateOut {
-                caller,
-                old_target: old_hash.to_hex(),
-                new_target: new_hash.to_hex(),
-                new_caller_hash: updated.hash_hex(),
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
-            Ok(())
+
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            if use_all || pattern.is_some() {
+                if use_all && pattern.is_some() {
+                    return Err("cannot combine --all and --match".to_string());
+                }
+                let old_ref = rem.first().copied().ok_or_else(store_help)?;
+                let new_ref = rem.get(1).copied().ok_or_else(store_help)?;
+                if rem.len() > 2 {
+                    return Err(store_help());
+                }
+                let old_hash = store.resolve_name(old_ref).map_err(|e| e.to_string())?;
+                let new_hash = store.resolve_name(new_ref).map_err(|e| e.to_string())?;
+                let report = store
+                    .propagate_many(pattern.as_deref(), old_hash, new_hash, only_compatible)
+                    .map_err(|e| e.to_string())?;
+
+                if compact {
+                    let prop_items: Vec<String> = report
+                        .propagated
+                        .iter()
+                        .map(|(n, h)| format!("{n}->{}", &h.to_hex()[..12]))
+                        .collect();
+                    println!(
+                        "propagated ({}): {}",
+                        report.propagated.len(),
+                        if prop_items.is_empty() {
+                            "none".to_string()
+                        } else {
+                            prop_items.join(", ")
+                        }
+                    );
+                    if !report.rejected.is_empty() {
+                        let rej_items: Vec<String> = report
+                            .rejected
+                            .iter()
+                            .map(|(n, reason)| {
+                                let short = reason
+                                    .strip_prefix("propagation rejected: ")
+                                    .unwrap_or(reason);
+                                format!("{n} [{short}]")
+                            })
+                            .collect();
+                        println!(
+                            "rejected ({}): {}",
+                            report.rejected.len(),
+                            rej_items.join(", ")
+                        );
+                    }
+                    if !report.skipped.is_empty() {
+                        println!(
+                            "skipped ({}): {}",
+                            report.skipped.len(),
+                            report.skipped.join(", ")
+                        );
+                    }
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                Ok(())
+            } else {
+                let caller = rem.first().copied().ok_or_else(store_help)?;
+                let old_ref = rem.get(1).copied().ok_or_else(store_help)?;
+                let new_ref = rem.get(2).copied().ok_or_else(store_help)?;
+                if rem.len() > 3 {
+                    return Err(store_help());
+                }
+                let old_hash = store.resolve_name(old_ref).map_err(|e| e.to_string())?;
+                let new_hash = store.resolve_name(new_ref).map_err(|e| e.to_string())?;
+                let updated = store
+                    .propagate(caller, old_hash, new_hash)
+                    .map_err(|e| e.to_string())?;
+                if compact {
+                    println!("ok {caller} {}", &updated.hash_hex()[..12]);
+                } else {
+                    #[derive(Serialize)]
+                    struct PropagateOut<'a> {
+                        caller: &'a str,
+                        old_target: String,
+                        new_target: String,
+                        new_caller_hash: String,
+                    }
+                    let out = PropagateOut {
+                        caller,
+                        old_target: old_hash.to_hex(),
+                        new_target: new_hash.to_hex(),
+                        new_caller_hash: updated.hash_hex(),
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                    );
+                }
+                Ok(())
+            }
         }
         Some("demo-cloud") => cmd_store_demo_cloud(),
         _ => Err(store_help()),

@@ -1,0 +1,553 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RegionId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ResourceId {
+    Stdout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Type {
+    I64,
+    Bool,
+    Str,
+    Cap(ResourceId),
+}
+
+impl Type {
+    pub fn is_linear(&self) -> bool {
+        matches!(self, Type::Cap(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+pub struct EffectMask(pub u64);
+
+impl EffectMask {
+    pub const PURE: Self = Self(0);
+    pub const IO: Self = Self(1 << 0);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (other.0 & !self.0) == 0
+    }
+
+    pub const fn is_pure(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Lit {
+    I64(i64),
+    Bool(bool),
+    Str(String),
+}
+
+impl Lit {
+    pub fn ty(&self) -> Type {
+        match self {
+            Lit::I64(_) => Type::I64,
+            Lit::Bool(_) => Type::Bool,
+            Lit::Str(_) => Type::Str,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PrimOp {
+    Add,
+    Sub,
+    Mul,
+    BitAnd,
+    Eq,
+    Lt,
+}
+
+impl PrimOp {
+    pub fn input_types(&self) -> [Type; 2] {
+        [Type::I64, Type::I64]
+    }
+
+    pub fn output_type(&self) -> Type {
+        match self {
+            PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::BitAnd => Type::I64,
+            PrimOp::Eq | PrimOp::Lt => Type::Bool,
+        }
+    }
+
+    pub fn is_pure(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BedrockId {
+    StdoutWrite,
+}
+
+impl BedrockId {
+    pub fn input_types(&self) -> Vec<Type> {
+        match self {
+            BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout), Type::Str],
+        }
+    }
+
+    pub fn output_types(&self) -> Vec<Type> {
+        match self {
+            BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout)],
+        }
+    }
+
+    pub fn effect(&self) -> EffectMask {
+        match self {
+            BedrockId::StdoutWrite => EffectMask::IO,
+        }
+    }
+
+    /// Asserts capability signature conservation on every Bedrock contract.
+    pub fn assert_conserves_caps(&self) {
+        let in_caps = Program::linear_multiset(&self.input_types());
+        let out_caps = Program::linear_multiset(&self.output_types());
+        assert_eq!(
+            in_caps, out_caps,
+            "BedrockId::{self:?} violates linear capability conservation"
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SrcPort {
+    RegionArg(RegionId, u16),
+    NodeOut(NodeId, u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DstPort {
+    NodeIn(NodeId, u16),
+    RegionResult(RegionId, u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeKind {
+    Const(Lit),
+    PrimOp(PrimOp),
+    BedrockCall(BedrockId),
+    Gamma {
+        branches: [RegionId; 2],
+        forwarded_types: Vec<Type>,
+        output_types: Vec<Type>,
+    },
+    Theta {
+        body: RegionId,
+        loop_types: Vec<Type>,
+    },
+    Hole(Type),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeBlueprint {
+    Const(Lit),
+    PrimOp(PrimOp),
+    BedrockCall(BedrockId),
+    Gamma {
+        forwarded_types: Vec<Type>,
+        output_types: Vec<Type>,
+    },
+    Theta {
+        loop_types: Vec<Type>,
+    },
+}
+
+impl NodeBlueprint {
+    pub fn input_types(&self) -> Vec<Type> {
+        match self {
+            NodeBlueprint::Const(_) => Vec::new(),
+            NodeBlueprint::PrimOp(op) => op.input_types().to_vec(),
+            NodeBlueprint::BedrockCall(id) => id.input_types(),
+            NodeBlueprint::Gamma { forwarded_types, .. } => {
+                let mut v = Vec::with_capacity(1 + forwarded_types.len());
+                v.push(Type::Bool);
+                v.extend_from_slice(forwarded_types);
+                v
+            }
+            NodeBlueprint::Theta { loop_types } => loop_types.clone(),
+        }
+    }
+
+    pub fn output_types(&self) -> Vec<Type> {
+        match self {
+            NodeBlueprint::Const(lit) => vec![lit.ty()],
+            NodeBlueprint::PrimOp(op) => vec![op.output_type()],
+            NodeBlueprint::BedrockCall(id) => id.output_types(),
+            NodeBlueprint::Gamma { output_types, .. } => output_types.clone(),
+            NodeBlueprint::Theta { loop_types } => loop_types.clone(),
+        }
+    }
+
+    /// Coarse leaf effect of this blueprint before adding child operations.
+    pub fn leaf_effect(&self) -> EffectMask {
+        match self {
+            NodeBlueprint::BedrockCall(id) => id.effect(),
+            _ => EffectMask::PURE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: NodeId,
+    pub region: RegionId,
+    pub kind: NodeKind,
+    pub inputs: Vec<SrcPort>,
+}
+
+impl Node {
+    pub fn input_types(&self) -> Vec<Type> {
+        match &self.kind {
+            NodeKind::Const(_) | NodeKind::Hole(_) => Vec::new(),
+            NodeKind::PrimOp(op) => op.input_types().to_vec(),
+            NodeKind::BedrockCall(id) => id.input_types(),
+            NodeKind::Gamma { forwarded_types, .. } => {
+                let mut v = Vec::with_capacity(1 + forwarded_types.len());
+                v.push(Type::Bool);
+                v.extend_from_slice(forwarded_types);
+                v
+            }
+            NodeKind::Theta { loop_types, .. } => loop_types.clone(),
+        }
+    }
+
+    pub fn output_types(&self) -> Vec<Type> {
+        match &self.kind {
+            NodeKind::Const(lit) => vec![lit.ty()],
+            NodeKind::PrimOp(op) => vec![op.output_type()],
+            NodeKind::BedrockCall(id) => id.output_types(),
+            NodeKind::Gamma { output_types, .. } => output_types.clone(),
+            NodeKind::Theta { loop_types, .. } => loop_types.clone(),
+            NodeKind::Hole(ty) => vec![*ty],
+        }
+    }
+
+    pub fn is_hole(&self) -> bool {
+        matches!(self.kind, NodeKind::Hole(_))
+    }
+
+    pub fn is_pure_leaf(&self) -> bool {
+        matches!(self.kind, NodeKind::Const(_) | NodeKind::PrimOp(_))
+    }
+
+    pub fn child_regions(&self) -> Vec<RegionId> {
+        match &self.kind {
+            NodeKind::Gamma { branches, .. } => vec![branches[0], branches[1]],
+            NodeKind::Theta { body, .. } => vec![*body],
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub id: RegionId,
+    pub parent: Option<NodeId>,
+    pub args: Vec<Type>,
+    pub results: Vec<Type>,
+    pub nodes: Vec<NodeId>,
+    pub result_srcs: Vec<SrcPort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    pub declared_effects: EffectMask,
+    pub body: RegionId,
+    pub regions: BTreeMap<RegionId, Region>,
+    pub nodes: BTreeMap<NodeId, Node>,
+    pub next_region_id: u32,
+    pub next_node_id: u32,
+}
+
+impl Program {
+    /// Creates a new program with its root body region and fresh typed Hole nodes
+    /// wired to every root result port.
+    pub fn new_with_holes(declared_effects: EffectMask, args: Vec<Type>, results: Vec<Type>) -> Self {
+        let mut regions = BTreeMap::new();
+        let mut nodes = BTreeMap::new();
+        let body = RegionId(0);
+        let mut next_node_id = 0u32;
+        let mut body_nodes = Vec::with_capacity(results.len());
+        let mut result_srcs = Vec::with_capacity(results.len());
+
+        for &ty in &results {
+            let hid = NodeId(next_node_id);
+            next_node_id += 1;
+            nodes.insert(
+                hid,
+                Node {
+                    id: hid,
+                    region: body,
+                    kind: NodeKind::Hole(ty),
+                    inputs: Vec::new(),
+                },
+            );
+            body_nodes.push(hid);
+            result_srcs.push(SrcPort::NodeOut(hid, 0));
+        }
+
+        regions.insert(
+            body,
+            Region {
+                id: body,
+                parent: None,
+                args,
+                results,
+                nodes: body_nodes,
+                result_srcs,
+            },
+        );
+
+        Self {
+            declared_effects,
+            body,
+            regions,
+            nodes,
+            next_region_id: 1,
+            next_node_id,
+        }
+    }
+
+    pub fn alloc_region_id(&mut self) -> RegionId {
+        let id = RegionId(self.next_region_id);
+        self.next_region_id += 1;
+        id
+    }
+
+    pub fn alloc_node_id(&mut self) -> NodeId {
+        let id = NodeId(self.next_node_id);
+        self.next_node_id += 1;
+        id
+    }
+
+    pub fn region_of_src(&self, src: SrcPort) -> Option<RegionId> {
+        match src {
+            SrcPort::RegionArg(r, idx) => self
+                .regions
+                .get(&r)
+                .filter(|reg| (idx as usize) < reg.args.len())
+                .map(|_| r),
+            SrcPort::NodeOut(nid, idx) => self.nodes.get(&nid).and_then(|n| {
+                if (idx as usize) < n.output_types().len() {
+                    Some(n.region)
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
+    pub fn region_of_dst(&self, dst: DstPort) -> Option<RegionId> {
+        match dst {
+            DstPort::NodeIn(nid, idx) => self.nodes.get(&nid).and_then(|n| {
+                if (idx as usize) < n.inputs.len() {
+                    Some(n.region)
+                } else {
+                    None
+                }
+            }),
+            DstPort::RegionResult(r, idx) => self
+                .regions
+                .get(&r)
+                .filter(|reg| (idx as usize) < reg.result_srcs.len())
+                .map(|_| r),
+        }
+    }
+
+    pub fn type_of_src(&self, src: SrcPort) -> Option<Type> {
+        match src {
+            SrcPort::RegionArg(r, idx) => {
+                self.regions.get(&r).and_then(|reg| reg.args.get(idx as usize).copied())
+            }
+            SrcPort::NodeOut(nid, idx) => self
+                .nodes
+                .get(&nid)
+                .and_then(|n| n.output_types().get(idx as usize).copied()),
+        }
+    }
+
+    pub fn type_of_dst(&self, dst: DstPort) -> Option<Type> {
+        match dst {
+            DstPort::NodeIn(nid, idx) => self
+                .nodes
+                .get(&nid)
+                .and_then(|n| n.input_types().get(idx as usize).copied()),
+            DstPort::RegionResult(r, idx) => {
+                self.regions.get(&r).and_then(|reg| reg.results.get(idx as usize).copied())
+            }
+        }
+    }
+
+    pub fn src_of_dst(&self, dst: DstPort) -> Option<SrcPort> {
+        match dst {
+            DstPort::NodeIn(nid, idx) => self
+                .nodes
+                .get(&nid)
+                .and_then(|n| n.inputs.get(idx as usize).copied()),
+            DstPort::RegionResult(r, idx) => self
+                .regions
+                .get(&r)
+                .and_then(|reg| reg.result_srcs.get(idx as usize).copied()),
+        }
+    }
+
+    pub fn set_src_of_dst(&mut self, dst: DstPort, src: SrcPort) -> Option<SrcPort> {
+        match dst {
+            DstPort::NodeIn(nid, idx) => self.nodes.get_mut(&nid).and_then(|n| {
+                n.inputs.get_mut(idx as usize).map(|slot| std::mem::replace(slot, src))
+            }),
+            DstPort::RegionResult(r, idx) => self.regions.get_mut(&r).and_then(|reg| {
+                reg.result_srcs
+                    .get_mut(idx as usize)
+                    .map(|slot| std::mem::replace(slot, src))
+            }),
+        }
+    }
+
+    pub fn uses_of_src(&self, src: SrcPort) -> Vec<DstPort> {
+        let Some(region_id) = self.region_of_src(src) else {
+            return Vec::new();
+        };
+        let Some(region) = self.regions.get(&region_id) else {
+            return Vec::new();
+        };
+        let mut uses = Vec::new();
+        for &nid in &region.nodes {
+            if let Some(node) = self.nodes.get(&nid) {
+                for (i, &in_src) in node.inputs.iter().enumerate() {
+                    if in_src == src {
+                        uses.push(DstPort::NodeIn(nid, i as u16));
+                    }
+                }
+            }
+        }
+        for (i, &res_src) in region.result_srcs.iter().enumerate() {
+            if res_src == src {
+                uses.push(DstPort::RegionResult(region_id, i as u16));
+            }
+        }
+        uses
+    }
+
+    /// Computes the monotone effect mask of a single node, folding child regions.
+    pub fn direct_node_effect(&self, node_id: NodeId) -> EffectMask {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return EffectMask::PURE;
+        };
+        match &node.kind {
+            NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => EffectMask::PURE,
+            NodeKind::BedrockCall(id) => id.effect(),
+            NodeKind::Gamma { branches, .. } => self
+                .region_effect(branches[0])
+                .union(self.region_effect(branches[1])),
+            NodeKind::Theta { body, .. } => self.region_effect(*body),
+        }
+    }
+
+    /// Computes the bitwise OR of direct node effects within `region_id`.
+    pub fn region_effect(&self, region_id: RegionId) -> EffectMask {
+        let Some(region) = self.regions.get(&region_id) else {
+            return EffectMask::PURE;
+        };
+        let mut mask = EffectMask::PURE;
+        for &nid in &region.nodes {
+            mask = mask.union(self.direct_node_effect(nid));
+        }
+        mask
+    }
+
+    pub fn linear_multiset(types: &[Type]) -> BTreeMap<ResourceId, usize> {
+        let mut counts = BTreeMap::new();
+        for ty in types {
+            if let Type::Cap(res) = ty {
+                *counts.entry(*res).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    pub fn dst_ports_in_region(&self, region_id: RegionId) -> Vec<DstPort> {
+        let Some(region) = self.regions.get(&region_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &nid in &region.nodes {
+            if let Some(node) = self.nodes.get(&nid) {
+                for i in 0..node.inputs.len() {
+                    out.push(DstPort::NodeIn(nid, i as u16));
+                }
+            }
+        }
+        for i in 0..region.result_srcs.len() {
+            out.push(DstPort::RegionResult(region_id, i as u16));
+        }
+        out
+    }
+
+    /// Returns `true` if `target` is reachable from `from` via zero or more forward
+    /// intra-region dataflow edges (`from ->* target`).
+    /// Wiring `src_node -> dst_node` creates a cycle iff `can_reach_in_region(dst_node, src_node)`.
+    pub fn can_reach_in_region(&self, from: NodeId, target: NodeId) -> bool {
+        if from == target {
+            return true;
+        }
+        let Some(from_node) = self.nodes.get(&from) else {
+            return false;
+        };
+        let region_id = from_node.region;
+        let Some(region) = self.regions.get(&region_id) else {
+            return false;
+        };
+
+        // Build intra-region adjacency: producer NodeId -> consumer NodeIds.
+        let mut adj: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for &nid in &region.nodes {
+            if let Some(node) = self.nodes.get(&nid) {
+                for &src in &node.inputs {
+                    if let SrcPort::NodeOut(src_nid, _) = src {
+                        adj.entry(src_nid).or_default().push(nid);
+                    }
+                }
+            }
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(from);
+        queue.push_back(from);
+
+        while let Some(curr) = queue.pop_front() {
+            if curr == target {
+                return true;
+            }
+            if let Some(nexts) = adj.get(&curr) {
+                for &next in nexts {
+                    if visited.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+}

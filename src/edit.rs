@@ -1,0 +1,1098 @@
+use crate::check::{self, CheckError};
+use crate::hash::{self, CommittedProgram};
+use crate::ir::{
+    BedrockId, DstPort, EffectMask, Lit, Node, NodeBlueprint, NodeId, NodeKind, PrimOp, Program,
+    Region, RegionId, ResourceId, SrcPort, Type,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditOp {
+    AddNode {
+        region: RegionId,
+        blueprint: NodeBlueprint,
+    },
+    Wire {
+        src: SrcPort,
+        dst: DstPort,
+    },
+    SpliceHole {
+        hole: NodeId,
+        blueprint: NodeBlueprint,
+        out_port: u16,
+    },
+    CaptureOuter {
+        outer_src: SrcPort,
+        target_region: RegionId,
+    },
+    DeleteNode {
+        node: NodeId,
+    },
+    Rollback {
+        steps: usize,
+    },
+    Commit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditOutcome {
+    Edited {
+        created_nodes: Vec<NodeId>,
+        created_holes: Vec<NodeId>,
+        captured_port: Option<SrcPort>,
+    },
+    RolledBack {
+        steps: usize,
+    },
+    Committed(CommittedProgram),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegalSources {
+    pub dst: DstPort,
+    pub in_region: Vec<SrcPort>,
+    pub capture_outer: Vec<SrcPort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegalOpTemplate {
+    pub blueprint: NodeBlueprint,
+    pub matching_out_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditRejection {
+    pub reason: String,
+    pub legal_sources: Option<LegalSources>,
+    pub legal_ops: Vec<LegalOpTemplate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditTrace {
+    pub declared_effects: EffectMask,
+    pub args: Vec<Type>,
+    pub results: Vec<Type>,
+    pub ops: Vec<EditOp>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Editor {
+    prog: Program,
+    history: Vec<Program>,
+}
+
+impl Editor {
+    pub fn new(declared_effects: EffectMask, args: Vec<Type>, results: Vec<Type>) -> Self {
+        Self {
+            prog: Program::new_with_holes(declared_effects, args, results),
+            history: Vec::new(),
+        }
+    }
+
+    pub fn from_program(prog: Program) -> Result<Self, CheckError> {
+        check::check_edit(&prog)?;
+        Ok(Self {
+            prog,
+            history: Vec::new(),
+        })
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.prog
+    }
+
+    pub fn apply(&mut self, op: EditOp) -> Result<EditOutcome, EditRejection> {
+        match op {
+            EditOp::AddNode { region, blueprint } => self.apply_add_node(region, blueprint),
+            EditOp::Wire { src, dst } => self.apply_wire(src, dst),
+            EditOp::SpliceHole {
+                hole,
+                blueprint,
+                out_port,
+            } => self.apply_splice_hole(hole, blueprint, out_port),
+            EditOp::CaptureOuter {
+                outer_src,
+                target_region,
+            } => self.apply_capture_outer(outer_src, target_region),
+            EditOp::DeleteNode { node } => self.apply_delete_node(node),
+            EditOp::Rollback { steps } => self.apply_rollback(steps),
+            EditOp::Commit => {
+                let committed = self.commit()?;
+                Ok(EditOutcome::Committed(committed))
+            }
+        }
+    }
+
+    pub fn commit(&self) -> Result<CommittedProgram, EditRejection> {
+        hash::canonicalize_and_hash(&self.prog).map_err(|err| simple_rejection(err.to_string()))
+    }
+
+    pub fn legal_sources(&self, dst: DstPort) -> LegalSources {
+        let Some(target_region) = self.prog.region_of_dst(dst) else {
+            return LegalSources {
+                dst,
+                in_region: Vec::new(),
+                capture_outer: Vec::new(),
+            };
+        };
+        let Some(target_ty) = self.prog.type_of_dst(dst) else {
+            return LegalSources {
+                dst,
+                in_region: Vec::new(),
+                capture_outer: Vec::new(),
+            };
+        };
+
+        let mut in_region = Vec::new();
+        if let Some(reg) = self.prog.regions.get(&target_region) {
+            for (idx, &arg_ty) in reg.args.iter().enumerate() {
+                let src = SrcPort::RegionArg(target_region, idx as u16);
+                if arg_ty == target_ty && self.is_legal_in_region_src(src, dst, target_ty) {
+                    in_region.push(src);
+                }
+            }
+            for &nid in &reg.nodes {
+                let Some(node) = self.prog.nodes.get(&nid) else {
+                    continue;
+                };
+                if node.is_hole() {
+                    continue;
+                }
+                for (idx, out_ty) in node.output_types().into_iter().enumerate() {
+                    let src = SrcPort::NodeOut(nid, idx as u16);
+                    if out_ty == target_ty && self.is_legal_in_region_src(src, dst, target_ty) {
+                        in_region.push(src);
+                    }
+                }
+            }
+        }
+
+        let mut capture_outer = Vec::new();
+        for (top_struct_node, ancestor_region) in self.strict_ancestors(target_region) {
+            let Some(reg) = self.prog.regions.get(&ancestor_region) else {
+                continue;
+            };
+            for (idx, &arg_ty) in reg.args.iter().enumerate() {
+                let src = SrcPort::RegionArg(ancestor_region, idx as u16);
+                if arg_ty == target_ty
+                    && self.is_legal_capture_src(src, top_struct_node, target_ty)
+                {
+                    capture_outer.push(src);
+                }
+            }
+            for &nid in &reg.nodes {
+                let Some(node) = self.prog.nodes.get(&nid) else {
+                    continue;
+                };
+                if node.is_hole() {
+                    continue;
+                }
+                for (idx, out_ty) in node.output_types().into_iter().enumerate() {
+                    let src = SrcPort::NodeOut(nid, idx as u16);
+                    if out_ty == target_ty
+                        && self.is_legal_capture_src(src, top_struct_node, target_ty)
+                    {
+                        capture_outer.push(src);
+                    }
+                }
+            }
+        }
+
+        LegalSources {
+            dst,
+            in_region,
+            capture_outer,
+        }
+    }
+
+    pub fn legal_ops(&self, hole: NodeId) -> Vec<LegalOpTemplate> {
+        let Some(node) = self.prog.nodes.get(&hole) else {
+            return Vec::new();
+        };
+        let NodeKind::Hole(hole_ty) = node.kind else {
+            return Vec::new();
+        };
+
+        let mut candidates = Vec::new();
+        match hole_ty {
+            Type::I64 => candidates.push(NodeBlueprint::Const(Lit::I64(0))),
+            Type::Bool => {
+                candidates.push(NodeBlueprint::Const(Lit::Bool(false)));
+                candidates.push(NodeBlueprint::Const(Lit::Bool(true)));
+            }
+            Type::Str => candidates.push(NodeBlueprint::Const(Lit::Str(String::new()))),
+            Type::Cap(_) => {}
+        }
+
+        for op in [
+            PrimOp::Add,
+            PrimOp::Sub,
+            PrimOp::Mul,
+            PrimOp::BitAnd,
+            PrimOp::Eq,
+            PrimOp::Lt,
+        ] {
+            candidates.push(NodeBlueprint::PrimOp(op));
+        }
+
+        candidates.push(NodeBlueprint::BedrockCall(BedrockId::StdoutWrite));
+
+        let gamma_forwarded = if hole_ty.is_linear() {
+            vec![hole_ty]
+        } else {
+            Vec::new()
+        };
+        candidates.push(NodeBlueprint::Gamma {
+            forwarded_types: gamma_forwarded,
+            output_types: vec![hole_ty],
+        });
+        candidates.push(NodeBlueprint::Theta {
+            loop_types: vec![hole_ty],
+        });
+
+        let mut templates = Vec::new();
+        for blueprint in candidates {
+            if !self.prog.declared_effects.contains(blueprint.leaf_effect()) {
+                continue;
+            }
+            let matching_out_ports: Vec<u16> = blueprint
+                .output_types()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, ty)| (ty == hole_ty).then_some(idx as u16))
+                .collect();
+            if !matching_out_ports.is_empty() {
+                templates.push(LegalOpTemplate {
+                    blueprint,
+                    matching_out_ports,
+                });
+            }
+        }
+        templates
+    }
+
+    pub fn open_holes(&self) -> Vec<(NodeId, Type, DstPort)> {
+        let mut out = Vec::new();
+        for (&nid, node) in &self.prog.nodes {
+            if let NodeKind::Hole(ty) = node.kind {
+                for dst in self.prog.uses_of_src(SrcPort::NodeOut(nid, 0)) {
+                    out.push((nid, ty, dst));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn open_linear_obligations(&self) -> Vec<(SrcPort, ResourceId)> {
+        let mut out = Vec::new();
+        for (&rid, reg) in &self.prog.regions {
+            for (idx, &ty) in reg.args.iter().enumerate() {
+                if let Type::Cap(res) = ty {
+                    let src = SrcPort::RegionArg(rid, idx as u16);
+                    if self.prog.uses_of_src(src).is_empty() {
+                        out.push((src, res));
+                    }
+                }
+            }
+            for &nid in &reg.nodes {
+                let Some(node) = self.prog.nodes.get(&nid) else {
+                    continue;
+                };
+                if node.is_hole() {
+                    continue;
+                }
+                for (idx, ty) in node.output_types().into_iter().enumerate() {
+                    if let Type::Cap(res) = ty {
+                        let src = SrcPort::NodeOut(nid, idx as u16);
+                        if self.prog.uses_of_src(src).is_empty() {
+                            out.push((src, res));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn replay_trace(trace: &EditTrace) -> Result<(Self, CommittedProgram), EditRejection> {
+        let mut editor = Self::new(
+            trace.declared_effects,
+            trace.args.clone(),
+            trace.results.clone(),
+        );
+        let mut last_committed = None;
+        for op in &trace.ops {
+            match editor.apply(op.clone())? {
+                EditOutcome::Committed(committed) => {
+                    last_committed = Some(committed);
+                }
+                _ => {
+                    last_committed = None;
+                }
+            }
+        }
+        let committed = match last_committed {
+            Some(cp) => cp,
+            None => editor.commit()?,
+        };
+        Ok((editor, committed))
+    }
+
+    fn apply_add_node(
+        &mut self,
+        region: RegionId,
+        blueprint: NodeBlueprint,
+    ) -> Result<EditOutcome, EditRejection> {
+        if !self.prog.regions.contains_key(&region) {
+            return Err(simple_rejection(format!("missing region {region:?}")));
+        }
+
+        let mut candidate = self.prog.clone();
+        let (new_nid, created_holes) = instantiate_blueprint(&mut candidate, region, blueprint, None);
+
+        self.push_verified_candidate(
+            candidate,
+            EditOutcome::Edited {
+                created_nodes: vec![new_nid],
+                created_holes,
+                captured_port: None,
+            },
+        )
+        .map_err(|err| simple_rejection(err.to_string()))
+    }
+
+    fn apply_wire(&mut self, src: SrcPort, dst: DstPort) -> Result<EditOutcome, EditRejection> {
+        let Some(src_region) = self.prog.region_of_src(src) else {
+            return Err(self.wire_rejection(dst, format!("invalid source port {src:?}")));
+        };
+        let Some(dst_region) = self.prog.region_of_dst(dst) else {
+            return Err(self.wire_rejection(dst, format!("invalid destination port {dst:?}")));
+        };
+        if src_region != dst_region {
+            return Err(self.wire_rejection(
+                dst,
+                format!(
+                    "cross-region wire from {src:?} ({src_region:?}) to {dst:?} ({dst_region:?})"
+                ),
+            ));
+        }
+
+        let Some(src_ty) = self.prog.type_of_src(src) else {
+            return Err(self.wire_rejection(dst, format!("missing type for source {src:?}")));
+        };
+        let Some(dst_ty) = self.prog.type_of_dst(dst) else {
+            return Err(self.wire_rejection(dst, format!("missing type for destination {dst:?}")));
+        };
+        if src_ty != dst_ty {
+            return Err(self.wire_rejection(
+                dst,
+                format!("type mismatch at {dst:?}: expected {dst_ty:?}, got {src_ty:?}"),
+            ));
+        }
+
+        let prior_src = self.prog.src_of_dst(dst);
+        if self.is_hole_src(src) && prior_src != Some(src) {
+            return Err(self.wire_rejection(
+                dst,
+                format!("cannot wire existing hole {src:?} to another destination {dst:?}"),
+            ));
+        }
+
+        if src_ty.is_linear() {
+            let uses = self.prog.uses_of_src(src);
+            if uses.iter().any(|&u| u != dst) {
+                return Err(self.wire_rejection(
+                    dst,
+                    format!("linear capability {src:?} is already used"),
+                ));
+            }
+        }
+
+        if let (SrcPort::NodeOut(src_nid, _), DstPort::NodeIn(dst_nid, _)) = (src, dst) {
+            if self.prog.can_reach_in_region(dst_nid, src_nid) {
+                return Err(self.wire_rejection(
+                    dst,
+                    format!("wiring {src:?} -> {dst:?} would create a cycle in {dst_region:?}"),
+                ));
+            }
+        }
+
+        let mut candidate = self.prog.clone();
+        if prior_src != Some(src) {
+            candidate.set_src_of_dst(dst, src);
+            if let Some(SrcPort::NodeOut(hole_nid, _)) = prior_src {
+                if candidate
+                    .nodes
+                    .get(&hole_nid)
+                    .is_some_and(Node::is_hole)
+                {
+                    remove_node_from_region(&mut candidate, hole_nid);
+                }
+            }
+        }
+
+        match self.push_verified_candidate(
+            candidate,
+            EditOutcome::Edited {
+                created_nodes: Vec::new(),
+                created_holes: Vec::new(),
+                captured_port: None,
+            },
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(self.wire_rejection(dst, err.to_string())),
+        }
+    }
+
+    fn apply_splice_hole(
+        &mut self,
+        hole: NodeId,
+        blueprint: NodeBlueprint,
+        out_port: u16,
+    ) -> Result<EditOutcome, EditRejection> {
+        let Some(hole_node) = self.prog.nodes.get(&hole) else {
+            return Err(simple_rejection(format!("missing hole node {hole:?}")));
+        };
+        let NodeKind::Hole(hole_ty) = hole_node.kind else {
+            return Err(simple_rejection(format!("node {hole:?} is not a hole")));
+        };
+        let region_id = hole_node.region;
+
+        let uses = self.prog.uses_of_src(SrcPort::NodeOut(hole, 0));
+        if uses.len() != 1 {
+            return Err(EditRejection {
+                reason: format!(
+                    "hole {hole:?} must have exactly 1 consumer, got {}",
+                    uses.len()
+                ),
+                legal_sources: None,
+                legal_ops: self.legal_ops(hole),
+            });
+        }
+        let dst = uses[0];
+
+        let out_types = blueprint.output_types();
+        if out_types.get(out_port as usize) != Some(&hole_ty) {
+            return Err(EditRejection {
+                reason: format!(
+                    "blueprint output port {out_port} does not match hole type {hole_ty:?}"
+                ),
+                legal_sources: Some(self.legal_sources(dst)),
+                legal_ops: self.legal_ops(hole),
+            });
+        }
+
+        let mut candidate = self.prog.clone();
+        let hole_pos = candidate
+            .regions
+            .get(&region_id)
+            .and_then(|reg| reg.nodes.iter().position(|&id| id == hole));
+        let (new_nid, created_holes) =
+            instantiate_blueprint(&mut candidate, region_id, blueprint, hole_pos);
+        candidate.set_src_of_dst(dst, SrcPort::NodeOut(new_nid, out_port));
+        remove_node_from_region(&mut candidate, hole);
+
+        match self.push_verified_candidate(
+            candidate,
+            EditOutcome::Edited {
+                created_nodes: vec![new_nid],
+                created_holes,
+                captured_port: None,
+            },
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(EditRejection {
+                reason: err.to_string(),
+                legal_sources: Some(self.legal_sources(dst)),
+                legal_ops: self.legal_ops(hole),
+            }),
+        }
+    }
+
+    fn apply_capture_outer(
+        &mut self,
+        outer_src: SrcPort,
+        target_region: RegionId,
+    ) -> Result<EditOutcome, EditRejection> {
+        let Some(outer_region) = self.prog.region_of_src(outer_src) else {
+            return Err(simple_rejection(format!(
+                "invalid outer source {outer_src:?}"
+            )));
+        };
+        if !self.prog.regions.contains_key(&target_region) {
+            return Err(simple_rejection(format!(
+                "missing target region {target_region:?}"
+            )));
+        }
+        if self.is_hole_src(outer_src) {
+            return Err(simple_rejection(format!(
+                "cannot capture hole {outer_src:?}"
+            )));
+        }
+        let Some(ty) = self.prog.type_of_src(outer_src) else {
+            return Err(simple_rejection(format!(
+                "missing type for outer source {outer_src:?}"
+            )));
+        };
+
+        let Some(path) = self.ancestry_path(outer_region, target_region) else {
+            return Err(simple_rejection(format!(
+                "{outer_src:?} in {outer_region:?} is not in a strict ancestor region of {target_region:?}"
+            )));
+        };
+
+        if ty.is_linear() && !self.prog.uses_of_src(outer_src).is_empty() {
+            return Err(simple_rejection(format!(
+                "linear capability {outer_src:?} has already been used"
+            )));
+        }
+
+        let top_struct_node = path[0].0;
+        if let SrcPort::NodeOut(src_nid, _) = outer_src {
+            if self.prog.can_reach_in_region(top_struct_node, src_nid) {
+                return Err(simple_rejection(format!(
+                    "capturing {outer_src:?} into {target_region:?} would create an ancestor cycle through {top_struct_node:?}"
+                )));
+            }
+        }
+
+        let mut candidate = self.prog.clone();
+        let mut created_holes = Vec::new();
+        let mut current_src = outer_src;
+
+        for (parent_nid, entered_child) in path {
+            let parent_node = candidate.nodes.get_mut(&parent_nid).ok_or_else(|| {
+                simple_rejection(format!("missing ancestor structural node {parent_nid:?}"))
+            })?;
+            parent_node.inputs.push(current_src);
+
+            match &mut parent_node.kind {
+                NodeKind::Gamma {
+                    branches,
+                    forwarded_types,
+                    output_types,
+                } => {
+                    let [b0, b1] = *branches;
+                    let new_arg_idx = forwarded_types.len() as u16;
+                    forwarded_types.push(ty);
+                    if ty.is_linear() {
+                        output_types.push(ty);
+                    }
+
+                    for branch_rid in [b0, b1] {
+                        candidate
+                            .regions
+                            .get_mut(&branch_rid)
+                            .expect("gamma branch region must exist")
+                            .args
+                            .push(ty);
+                        if ty.is_linear() {
+                            let hid = alloc_hole(&mut candidate, branch_rid, ty);
+                            created_holes.push(hid);
+                            let branch_reg = candidate
+                                .regions
+                                .get_mut(&branch_rid)
+                                .expect("gamma branch region must exist");
+                            branch_reg.results.push(ty);
+                            branch_reg.result_srcs.push(SrcPort::NodeOut(hid, 0));
+                        }
+                    }
+
+                    current_src = SrcPort::RegionArg(entered_child, new_arg_idx);
+                }
+                NodeKind::Theta { body, loop_types } => {
+                    let body_rid = *body;
+                    let new_arg_idx = loop_types.len() as u16;
+                    loop_types.push(ty);
+
+                    if ty.is_linear() {
+                        let hid = alloc_hole(&mut candidate, body_rid, ty);
+                        created_holes.push(hid);
+                        let body_reg = candidate
+                            .regions
+                            .get_mut(&body_rid)
+                            .expect("theta body region must exist");
+                        body_reg.args.push(ty);
+                        body_reg.results.push(ty);
+                        body_reg.result_srcs.push(SrcPort::NodeOut(hid, 0));
+                    } else {
+                        let body_reg = candidate
+                            .regions
+                            .get_mut(&body_rid)
+                            .expect("theta body region must exist");
+                        body_reg.args.push(ty);
+                        body_reg.results.push(ty);
+                        body_reg
+                            .result_srcs
+                            .push(SrcPort::RegionArg(body_rid, new_arg_idx));
+                    }
+
+                    current_src = SrcPort::RegionArg(body_rid, new_arg_idx);
+                }
+                _ => {
+                    return Err(simple_rejection(format!(
+                        "ancestor node {parent_nid:?} is not a Gamma or Theta"
+                    )));
+                }
+            }
+        }
+
+        self.push_verified_candidate(
+            candidate,
+            EditOutcome::Edited {
+                created_nodes: Vec::new(),
+                created_holes,
+                captured_port: Some(current_src),
+            },
+        )
+        .map_err(|err| simple_rejection(err.to_string()))
+    }
+
+    fn apply_delete_node(&mut self, node: NodeId) -> Result<EditOutcome, EditRejection> {
+        let Some(target) = self.prog.nodes.get(&node) else {
+            return Err(simple_rejection(format!("missing node {node:?}")));
+        };
+        if target.is_hole() {
+            return Err(simple_rejection(format!(
+                "cannot delete hole {node:?} directly; wire or splice it instead"
+            )));
+        }
+        let region_id = target.region;
+        let output_types = target.output_types();
+        let inputs = target.inputs.clone();
+
+        let mut candidate = self.prog.clone();
+        let mut created_holes = Vec::new();
+
+        for (out_idx, out_ty) in output_types.into_iter().enumerate() {
+            let src = SrcPort::NodeOut(node, out_idx as u16);
+            let consumers = candidate.uses_of_src(src);
+            for dst in consumers {
+                let hid = alloc_hole(&mut candidate, region_id, out_ty);
+                created_holes.push(hid);
+                candidate.set_src_of_dst(dst, SrcPort::NodeOut(hid, 0));
+            }
+        }
+
+        let mut orphan_holes = BTreeSet::new();
+        for src in inputs {
+            if let SrcPort::NodeOut(in_nid, _) = src {
+                if candidate.nodes.get(&in_nid).is_some_and(Node::is_hole) {
+                    orphan_holes.insert(in_nid);
+                }
+            }
+        }
+
+        remove_node_and_descendants(&mut candidate, node);
+        for hole_nid in orphan_holes {
+            remove_node_from_region(&mut candidate, hole_nid);
+        }
+
+        self.push_verified_candidate(
+            candidate,
+            EditOutcome::Edited {
+                created_nodes: Vec::new(),
+                created_holes,
+                captured_port: None,
+            },
+        )
+        .map_err(|err| simple_rejection(err.to_string()))
+    }
+
+    fn apply_rollback(&mut self, steps: usize) -> Result<EditOutcome, EditRejection> {
+        if steps > self.history.len() {
+            return Err(simple_rejection(format!(
+                "cannot roll back {steps} steps; history only has {} snapshots",
+                self.history.len()
+            )));
+        }
+        if steps > 0 {
+            let target_idx = self.history.len() - steps;
+            let restored = self
+                .history
+                .drain(target_idx..)
+                .next()
+                .expect("target_idx < history.len()");
+            self.prog = restored;
+        }
+        Ok(EditOutcome::RolledBack { steps })
+    }
+
+    fn push_verified_candidate(
+        &mut self,
+        candidate: Program,
+        outcome: EditOutcome,
+    ) -> Result<EditOutcome, CheckError> {
+        check::check_edit(&candidate)?;
+        let prev = std::mem::replace(&mut self.prog, candidate);
+        self.history.push(prev);
+        Ok(outcome)
+    }
+
+    fn wire_rejection(&self, dst: DstPort, reason: String) -> EditRejection {
+        if self.prog.region_of_dst(dst).is_none() {
+            return simple_rejection(reason);
+        }
+        let legal_ops = match self.prog.src_of_dst(dst) {
+            Some(SrcPort::NodeOut(hid, _)) if self.prog.nodes.get(&hid).is_some_and(Node::is_hole) => {
+                self.legal_ops(hid)
+            }
+            _ => Vec::new(),
+        };
+        EditRejection {
+            reason,
+            legal_sources: Some(self.legal_sources(dst)),
+            legal_ops,
+        }
+    }
+
+    fn is_hole_src(&self, src: SrcPort) -> bool {
+        matches!(src, SrcPort::NodeOut(nid, _) if self.prog.nodes.get(&nid).is_some_and(Node::is_hole))
+    }
+
+    fn is_legal_in_region_src(&self, src: SrcPort, dst: DstPort, ty: Type) -> bool {
+        if let (SrcPort::NodeOut(src_nid, _), DstPort::NodeIn(dst_nid, _)) = (src, dst) {
+            if self.prog.can_reach_in_region(dst_nid, src_nid) {
+                return false;
+            }
+        }
+        if ty.is_linear() && self.prog.uses_of_src(src).into_iter().any(|u| u != dst) {
+            return false;
+        }
+        true
+    }
+
+    fn is_legal_capture_src(&self, src: SrcPort, top_struct_node: NodeId, ty: Type) -> bool {
+        if ty.is_linear() && !self.prog.uses_of_src(src).is_empty() {
+            return false;
+        }
+        if let SrcPort::NodeOut(src_nid, _) = src {
+            if self.prog.can_reach_in_region(top_struct_node, src_nid) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `(top_struct_node_in_ancestor, ancestor_region)` pairs walking upward
+    /// from `target_region`'s parent up to the root region.
+    fn strict_ancestors(&self, target_region: RegionId) -> Vec<(NodeId, RegionId)> {
+        let mut out = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut curr = target_region;
+        visited.insert(curr);
+
+        while let Some(parent_nid) = self.prog.regions.get(&curr).and_then(|r| r.parent) {
+            let Some(parent_node) = self.prog.nodes.get(&parent_nid) else {
+                break;
+            };
+            let parent_reg = parent_node.region;
+            if !visited.insert(parent_reg) {
+                break;
+            }
+            // Note: `parent_nid` lives in `parent_reg`, so `parent_nid` is the
+            // structural node in `parent_reg` along the path down to `target_region`.
+            out.push((parent_nid, parent_reg));
+            curr = parent_reg;
+        }
+        out
+    }
+
+    /// Returns the downward path `[(struct_node, entered_child_region), ...]` from
+    /// `outer_region` down to `target_region`, or `None` if `outer_region` is not a
+    /// strict ancestor of `target_region`.
+    fn ancestry_path(
+        &self,
+        outer_region: RegionId,
+        target_region: RegionId,
+    ) -> Option<Vec<(NodeId, RegionId)>> {
+        let mut path_rev = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut curr = target_region;
+        visited.insert(curr);
+
+        while let Some(parent_nid) = self.prog.regions.get(&curr).and_then(|r| r.parent) {
+            let parent_node = self.prog.nodes.get(&parent_nid)?;
+            let parent_reg = parent_node.region;
+            if !visited.insert(parent_reg) {
+                return None;
+            }
+            path_rev.push((parent_nid, curr));
+            if parent_reg == outer_region {
+                path_rev.reverse();
+                return Some(path_rev);
+            }
+            curr = parent_reg;
+        }
+        None
+    }
+}
+
+fn simple_rejection(reason: String) -> EditRejection {
+    EditRejection {
+        reason,
+        legal_sources: None,
+        legal_ops: Vec::new(),
+    }
+}
+
+fn alloc_hole(prog: &mut Program, region: RegionId, ty: Type) -> NodeId {
+    let hid = prog.alloc_node_id();
+    prog.nodes.insert(
+        hid,
+        Node {
+            id: hid,
+            region,
+            kind: NodeKind::Hole(ty),
+            inputs: Vec::new(),
+        },
+    );
+    prog.regions
+        .get_mut(&region)
+        .expect("region must exist")
+        .nodes
+        .push(hid);
+    hid
+}
+
+fn remove_node_from_region(prog: &mut Program, nid: NodeId) {
+    if let Some(node) = prog.nodes.remove(&nid) {
+        if let Some(reg) = prog.regions.get_mut(&node.region) {
+            reg.nodes.retain(|&id| id != nid);
+        }
+    }
+}
+
+fn remove_region_recursive(prog: &mut Program, rid: RegionId) {
+    if let Some(reg) = prog.regions.remove(&rid) {
+        for desc_nid in reg.nodes {
+            if let Some(desc_node) = prog.nodes.remove(&desc_nid) {
+                for child_rid in desc_node.child_regions() {
+                    remove_region_recursive(prog, child_rid);
+                }
+            }
+        }
+    }
+}
+
+fn remove_node_and_descendants(prog: &mut Program, nid: NodeId) {
+    if let Some(node) = prog.nodes.remove(&nid) {
+        if let Some(reg) = prog.regions.get_mut(&node.region) {
+            reg.nodes.retain(|&id| id != nid);
+        }
+        for child_rid in node.child_regions() {
+            remove_region_recursive(prog, child_rid);
+        }
+    }
+}
+
+/// Instantiates `blueprint` inside `region`, allocating fresh typed `Hole`s for
+/// all inputs and any child region results. If `insert_at` is `Some(idx)`,
+/// inserts the input holes and the new node before `idx` in `region.nodes`.
+fn instantiate_blueprint(
+    prog: &mut Program,
+    region: RegionId,
+    blueprint: NodeBlueprint,
+    insert_at: Option<usize>,
+) -> (NodeId, Vec<NodeId>) {
+    let new_nid = prog.alloc_node_id();
+    let mut created_holes = Vec::new();
+
+    let in_types = blueprint.input_types();
+    let mut inputs = Vec::with_capacity(in_types.len());
+    let mut in_hole_ids = Vec::with_capacity(in_types.len());
+    for in_ty in in_types {
+        let hid = prog.alloc_node_id();
+        prog.nodes.insert(
+            hid,
+            Node {
+                id: hid,
+                region,
+                kind: NodeKind::Hole(in_ty),
+                inputs: Vec::new(),
+            },
+        );
+        in_hole_ids.push(hid);
+        created_holes.push(hid);
+        inputs.push(SrcPort::NodeOut(hid, 0));
+    }
+
+    let kind = match blueprint {
+        NodeBlueprint::Const(lit) => NodeKind::Const(lit),
+        NodeBlueprint::PrimOp(op) => NodeKind::PrimOp(op),
+        NodeBlueprint::BedrockCall(id) => NodeKind::BedrockCall(id),
+        NodeBlueprint::Gamma {
+            forwarded_types,
+            output_types,
+        } => {
+            let false_rid = create_child_region_with_holes(
+                prog,
+                new_nid,
+                forwarded_types.clone(),
+                output_types.clone(),
+                &mut created_holes,
+            );
+            let true_rid = create_child_region_with_holes(
+                prog,
+                new_nid,
+                forwarded_types.clone(),
+                output_types.clone(),
+                &mut created_holes,
+            );
+            NodeKind::Gamma {
+                branches: [false_rid, true_rid],
+                forwarded_types,
+                output_types,
+            }
+        }
+        NodeBlueprint::Theta { loop_types } => {
+            let mut body_results = Vec::with_capacity(1 + loop_types.len());
+            body_results.push(Type::Bool);
+            body_results.extend_from_slice(&loop_types);
+            let body_rid = create_child_region_with_holes(
+                prog,
+                new_nid,
+                loop_types.clone(),
+                body_results,
+                &mut created_holes,
+            );
+            NodeKind::Theta {
+                body: body_rid,
+                loop_types,
+            }
+        }
+    };
+
+    prog.nodes.insert(
+        new_nid,
+        Node {
+            id: new_nid,
+            region,
+            kind,
+            inputs,
+        },
+    );
+
+    let reg = prog.regions.get_mut(&region).expect("region must exist");
+    match insert_at {
+        Some(idx) if idx <= reg.nodes.len() => {
+            let mut to_insert = in_hole_ids;
+            to_insert.push(new_nid);
+            reg.nodes.splice(idx..idx, to_insert);
+        }
+        _ => {
+            reg.nodes.extend(in_hole_ids);
+            reg.nodes.push(new_nid);
+        }
+    }
+
+    (new_nid, created_holes)
+}
+
+fn create_child_region_with_holes(
+    prog: &mut Program,
+    parent: NodeId,
+    args: Vec<Type>,
+    results: Vec<Type>,
+    created_holes: &mut Vec<NodeId>,
+) -> RegionId {
+    let rid = prog.alloc_region_id();
+    let mut nodes = Vec::with_capacity(results.len());
+    let mut result_srcs = Vec::with_capacity(results.len());
+
+    for &ty in &results {
+        let hid = prog.alloc_node_id();
+        prog.nodes.insert(
+            hid,
+            Node {
+                id: hid,
+                region: rid,
+                kind: NodeKind::Hole(ty),
+                inputs: Vec::new(),
+            },
+        );
+        nodes.push(hid);
+        created_holes.push(hid);
+        result_srcs.push(SrcPort::NodeOut(hid, 0));
+    }
+
+    prog.regions.insert(
+        rid,
+        Region {
+            id: rid,
+            parent: Some(parent),
+            args,
+            results,
+            nodes,
+            result_srcs,
+        },
+    );
+    rid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_new_and_open_obligations() {
+        let editor = Editor::new(
+            EffectMask::IO,
+            vec![Type::I64, Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        assert_eq!(editor.open_holes().len(), 1);
+        assert_eq!(
+            editor.open_linear_obligations(),
+            vec![(
+                SrcPort::RegionArg(RegionId(0), 1),
+                ResourceId::Stdout
+            )]
+        );
+    }
+
+    #[test]
+    fn test_legal_ops_respects_effects_and_types() {
+        let pure_editor = Editor::new(
+            EffectMask::PURE,
+            vec![Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        let hole = pure_editor.open_holes()[0].0;
+        let ops = pure_editor.legal_ops(hole);
+        assert!(ops
+            .iter()
+            .all(|t| !matches!(t.blueprint, NodeBlueprint::BedrockCall(_))));
+        assert!(ops.iter().any(|t| matches!(
+            &t.blueprint,
+            NodeBlueprint::Gamma { forwarded_types, output_types }
+            if forwarded_types == &vec![Type::Cap(ResourceId::Stdout)]
+                && output_types == &vec![Type::Cap(ResourceId::Stdout)]
+        )));
+
+        let io_editor = Editor::new(
+            EffectMask::IO,
+            vec![Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        let io_hole = io_editor.open_holes()[0].0;
+        let io_ops = io_editor.legal_ops(io_hole);
+        assert!(io_ops
+            .iter()
+            .any(|t| matches!(t.blueprint, NodeBlueprint::BedrockCall(BedrockId::StdoutWrite))));
+    }
+
+    #[test]
+    fn test_legal_sources_filters_types_and_cycles() {
+        let editor = Editor::new(
+            EffectMask::IO,
+            vec![Type::I64, Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        let root = editor.program().body;
+        let sources = editor.legal_sources(DstPort::RegionResult(root, 0));
+        assert_eq!(sources.in_region, vec![SrcPort::RegionArg(root, 1)]);
+        assert!(sources.capture_outer.is_empty());
+    }
+}

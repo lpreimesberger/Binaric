@@ -1,0 +1,911 @@
+use crate::check::{check_commit, CheckError};
+use crate::ir::{
+    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
+    SrcPort, Type,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum HashError {
+    #[error(transparent)]
+    Check(#[from] CheckError),
+    #[error("non-deterministic tie among ready nodes in region {region:?}")]
+    NonDeterministicTie { region: RegionId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedProgram {
+    pub program: Program,
+    pub derived_effects: EffectMask,
+    pub canonical_bytes: Vec<u8>,
+    pub hash: [u8; 32],
+}
+
+impl CommittedProgram {
+    pub fn hash_hex(&self) -> String {
+        self.hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Validates `prog` via `check_commit`, then runs Intra-Region DCE, Intra-Region Fixed-Point CSE,
+/// Bottom-Up Region Canonicalization & Port-Ordered Kahn's Sort, and encodes canonical bytes -> BLAKE3.
+pub fn canonicalize_and_hash(prog: &Program) -> Result<CommittedProgram, HashError> {
+    check_commit(prog)?;
+
+    let mut work = prog.clone();
+
+    let body = work.body;
+
+    // Stage 1: Intra-Region DCE (recursively handles dead pure Gamma child regions).
+    dce_region(&mut work, body);
+
+    // Stage 2: Intra-Region Fixed-Point CSE across all surviving regions.
+    let surviving_regions: Vec<RegionId> = work.regions.keys().copied().collect();
+    for rid in surviving_regions {
+        cse_region(&mut work, rid);
+    }
+
+    // Stage 3 & 4: Bottom-Up Region Canonicalization, Port-Ordered Kahn's Sort, and Canonical Bytes.
+    let mut region_bytes: BTreeMap<RegionId, Vec<u8>> = BTreeMap::new();
+    let mut region_hashes: BTreeMap<RegionId, [u8; 32]> = BTreeMap::new();
+    canonicalize_region(&mut work, body, &mut region_bytes, &mut region_hashes)?;
+
+    let mut canonical_bytes = Vec::new();
+    canonical_bytes.extend_from_slice(b"binaric-rvsdg-v0.1");
+    canonical_bytes.extend_from_slice(&work.declared_effects.bits().to_le_bytes());
+    canonical_bytes.extend_from_slice(&region_bytes[&body]);
+
+    let hash = *blake3::hash(&canonical_bytes).as_bytes();
+    let derived_effects = check_commit(&work)?;
+
+    Ok(CommittedProgram {
+        program: work,
+        derived_effects,
+        canonical_bytes,
+        hash,
+    })
+}
+
+fn dce_region(work: &mut Program, region_id: RegionId) {
+    let reg = work.regions[&region_id].clone();
+    let mut live = BTreeSet::new();
+    let mut queue = VecDeque::new();
+
+    for &src in &reg.result_srcs {
+        if let SrcPort::NodeOut(nid, _) = src {
+            if live.insert(nid) {
+                queue.push_back(nid);
+            }
+        }
+    }
+
+    for &nid in &reg.nodes {
+        let node = &work.nodes[&nid];
+        let intrinsically_live = match &node.kind {
+            NodeKind::BedrockCall(_) | NodeKind::Theta { .. } => true,
+            NodeKind::Gamma { .. } => !work.direct_node_effect(nid).is_pure(),
+            NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => false,
+        };
+        if intrinsically_live && live.insert(nid) {
+            queue.push_back(nid);
+        }
+    }
+
+    while let Some(nid) = queue.pop_front() {
+        for &src in &work.nodes[&nid].inputs {
+            if let SrcPort::NodeOut(src_nid, _) = src {
+                if live.insert(src_nid) {
+                    queue.push_back(src_nid);
+                }
+            }
+        }
+    }
+
+    let mut surviving = Vec::with_capacity(live.len());
+    for &nid in &reg.nodes {
+        if live.contains(&nid) {
+            surviving.push(nid);
+        } else if let Some(dead_node) = work.nodes.remove(&nid) {
+            for child_rid in dead_node.child_regions() {
+                delete_region_recursive(work, child_rid);
+            }
+        }
+    }
+
+    work.regions
+        .get_mut(&region_id)
+        .expect("region exists")
+        .nodes = surviving.clone();
+
+    for nid in surviving {
+        let children = work.nodes[&nid].child_regions();
+        for child_rid in children {
+            dce_region(work, child_rid);
+        }
+    }
+}
+
+fn delete_region_recursive(work: &mut Program, region_id: RegionId) {
+    let Some(reg) = work.regions.remove(&region_id) else {
+        return;
+    };
+    for nid in reg.nodes {
+        if let Some(node) = work.nodes.remove(&nid) {
+            for child_rid in node.child_regions() {
+                delete_region_recursive(work, child_rid);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CseKey {
+    Const(Lit),
+    PrimOp(PrimOp, Vec<SrcPort>),
+}
+
+fn cse_region(work: &mut Program, region_id: RegionId) {
+    loop {
+        let node_ids = work.regions[&region_id].nodes.clone();
+        let mut seen: BTreeMap<CseKey, NodeId> = BTreeMap::new();
+        let mut rewire: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+
+        for &nid in &node_ids {
+            let node = &work.nodes[&nid];
+            let key = match &node.kind {
+                NodeKind::Const(lit) => CseKey::Const(lit.clone()),
+                NodeKind::PrimOp(op) => CseKey::PrimOp(*op, node.inputs.clone()),
+                _ => continue,
+            };
+            if let Some(&winner) = seen.get(&key) {
+                rewire.insert(nid, winner);
+            } else {
+                seen.insert(key, nid);
+            }
+        }
+
+        if rewire.is_empty() {
+            break;
+        }
+
+        let mut surviving = Vec::with_capacity(node_ids.len() - rewire.len());
+        for nid in node_ids {
+            if rewire.contains_key(&nid) {
+                work.nodes.remove(&nid);
+            } else {
+                surviving.push(nid);
+            }
+        }
+
+        for &nid in &surviving {
+            let node = work.nodes.get_mut(&nid).expect("surviving node");
+            for src in &mut node.inputs {
+                if let SrcPort::NodeOut(src_nid, port) = *src {
+                    if let Some(&winner) = rewire.get(&src_nid) {
+                        *src = SrcPort::NodeOut(winner, port);
+                    }
+                }
+            }
+        }
+
+        let reg = work.regions.get_mut(&region_id).expect("region exists");
+        reg.nodes = surviving;
+        for src in &mut reg.result_srcs {
+            if let SrcPort::NodeOut(src_nid, port) = *src {
+                if let Some(&winner) = rewire.get(&src_nid) {
+                    *src = SrcPort::NodeOut(winner, port);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StructuralKey {
+    kind_tag: u8,
+    canonical_payload_bytes: Vec<u8>,
+    port_ordered_input_keys: Vec<(u8, u32, u16)>,
+    child_region_hashes: Vec<[u8; 32]>,
+}
+
+fn canonicalize_region(
+    work: &mut Program,
+    region_id: RegionId,
+    region_bytes: &mut BTreeMap<RegionId, Vec<u8>>,
+    region_hashes: &mut BTreeMap<RegionId, [u8; 32]>,
+) -> Result<(), HashError> {
+    let node_ids = work.regions[&region_id].nodes.clone();
+
+    // Recursively canonicalize child regions bottom-up first.
+    for &nid in &node_ids {
+        let children = work.nodes[&nid].child_regions();
+        for child_rid in children {
+            canonicalize_region(work, child_rid, region_bytes, region_hashes)?;
+        }
+    }
+
+    // Build Kahn's DAG with deduplicated (producer -> consumer) edges.
+    let mut in_degree: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for &nid in &node_ids {
+        let mut unique_producers = BTreeSet::new();
+        for &src in &work.nodes[&nid].inputs {
+            if let SrcPort::NodeOut(src_nid, _) = src {
+                unique_producers.insert(src_nid);
+            }
+        }
+        in_degree.insert(nid, unique_producers.len());
+        for prod in unique_producers {
+            dependents.entry(prod).or_default().push(nid);
+        }
+    }
+
+    let mut rank: BTreeMap<NodeId, u32> = BTreeMap::new();
+    let mut sorted_nodes = Vec::with_capacity(node_ids.len());
+    let mut ready: BTreeMap<StructuralKey, NodeId> = BTreeMap::new();
+
+    for &nid in &node_ids {
+        if in_degree[&nid] == 0 {
+            let key = build_structural_key(&work.nodes[&nid], &rank, region_hashes);
+            if ready.insert(key, nid).is_some() {
+                return Err(HashError::NonDeterministicTie { region: region_id });
+            }
+        }
+    }
+
+    while let Some((_, nid)) = ready.pop_first() {
+        let r = sorted_nodes.len() as u32;
+        rank.insert(nid, r);
+        sorted_nodes.push(nid);
+
+        if let Some(deps) = dependents.get(&nid) {
+            for &dep in deps {
+                let deg = in_degree.get_mut(&dep).expect("dep in region");
+                *deg -= 1;
+                if *deg == 0 {
+                    let key = build_structural_key(&work.nodes[&dep], &rank, region_hashes);
+                    if ready.insert(key, dep).is_some() {
+                        return Err(HashError::NonDeterministicTie { region: region_id });
+                    }
+                }
+            }
+        }
+    }
+
+    debug_assert_eq!(sorted_nodes.len(), node_ids.len());
+    work.regions
+        .get_mut(&region_id)
+        .expect("region exists")
+        .nodes = sorted_nodes;
+
+    let bytes = encode_region(work, region_id, &rank, region_bytes);
+    let hash = *blake3::hash(&bytes).as_bytes();
+    region_bytes.insert(region_id, bytes);
+    region_hashes.insert(region_id, hash);
+    Ok(())
+}
+
+fn build_structural_key(
+    node: &Node,
+    rank: &BTreeMap<NodeId, u32>,
+    region_hashes: &BTreeMap<RegionId, [u8; 32]>,
+) -> StructuralKey {
+    let (kind_tag, canonical_payload_bytes) = encode_node_syntax(node);
+    let child_region_hashes = node
+        .child_regions()
+        .into_iter()
+        .map(|rid| region_hashes[&rid])
+        .collect();
+    let port_ordered_input_keys = node
+        .inputs
+        .iter()
+        .map(|&src| match src {
+            SrcPort::RegionArg(_, arg_idx) => (0u8, arg_idx as u32, 0u16),
+            SrcPort::NodeOut(src_nid, src_port) => (1u8, rank[&src_nid], src_port),
+        })
+        .collect();
+
+    StructuralKey {
+        kind_tag,
+        canonical_payload_bytes,
+        port_ordered_input_keys,
+        child_region_hashes,
+    }
+}
+
+fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
+    let mut payload = Vec::new();
+    match &node.kind {
+        NodeKind::Const(lit) => {
+            match lit {
+                Lit::I64(v) => {
+                    payload.push(0u8);
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                Lit::Bool(b) => {
+                    payload.push(1u8);
+                    payload.push(if *b { 1u8 } else { 0u8 });
+                }
+                Lit::Str(s) => {
+                    payload.push(2u8);
+                    payload.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(s.as_bytes());
+                }
+            }
+            (0u8, payload)
+        }
+        NodeKind::PrimOp(op) => {
+            payload.push(match op {
+                PrimOp::Add => 0u8,
+                PrimOp::Sub => 1u8,
+                PrimOp::Mul => 2u8,
+                PrimOp::BitAnd => 3u8,
+                PrimOp::Eq => 4u8,
+                PrimOp::Lt => 5u8,
+            });
+            (1u8, payload)
+        }
+        NodeKind::BedrockCall(id) => {
+            payload.push(match id {
+                BedrockId::StdoutWrite => 0u8,
+            });
+            (2u8, payload)
+        }
+        NodeKind::Gamma {
+            forwarded_types,
+            output_types,
+            ..
+        } => {
+            encode_type_slice(&mut payload, forwarded_types);
+            encode_type_slice(&mut payload, output_types);
+            (3u8, payload)
+        }
+        NodeKind::Theta { loop_types, .. } => {
+            encode_type_slice(&mut payload, loop_types);
+            (4u8, payload)
+        }
+        NodeKind::Hole(ty) => {
+            encode_type(&mut payload, *ty);
+            (5u8, payload)
+        }
+    }
+}
+
+fn encode_region(
+    work: &Program,
+    region_id: RegionId,
+    rank: &BTreeMap<NodeId, u32>,
+    region_bytes: &BTreeMap<RegionId, Vec<u8>>,
+) -> Vec<u8> {
+    let reg = &work.regions[&region_id];
+    let mut out = Vec::new();
+
+    encode_type_slice(&mut out, &reg.args);
+    encode_type_slice(&mut out, &reg.results);
+
+    out.extend_from_slice(&(reg.nodes.len() as u32).to_le_bytes());
+
+    for (dst_rank, &nid) in reg.nodes.iter().enumerate() {
+        let node = &work.nodes[&nid];
+        let (kind_tag, payload) = encode_node_syntax(node);
+        out.push(kind_tag);
+        out.extend_from_slice(&payload);
+
+        for child_rid in node.child_regions() {
+            out.extend_from_slice(&region_bytes[&child_rid]);
+        }
+
+        out.extend_from_slice(&(node.inputs.len() as u32).to_le_bytes());
+        for (dst_port, &src) in node.inputs.iter().enumerate() {
+            encode_edge(
+                &mut out,
+                src,
+                rank,
+                0u8,
+                dst_rank as u32,
+                dst_port as u16,
+            );
+        }
+    }
+
+    out.extend_from_slice(&(reg.result_srcs.len() as u32).to_le_bytes());
+    for (res_idx, &src) in reg.result_srcs.iter().enumerate() {
+        encode_edge(&mut out, src, rank, 1u8, res_idx as u32, 0u16);
+    }
+
+    out
+}
+
+fn encode_type_slice(out: &mut Vec<u8>, types: &[Type]) {
+    out.extend_from_slice(&(types.len() as u32).to_le_bytes());
+    for &ty in types {
+        encode_type(out, ty);
+    }
+}
+
+fn encode_type(out: &mut Vec<u8>, ty: Type) {
+    match ty {
+        Type::I64 => out.push(0u8),
+        Type::Bool => out.push(1u8),
+        Type::Str => out.push(2u8),
+        Type::Cap(ResourceId::Stdout) => {
+            out.push(3u8);
+            out.push(0u8);
+        }
+    }
+}
+
+fn encode_edge(
+    out: &mut Vec<u8>,
+    src: SrcPort,
+    rank: &BTreeMap<NodeId, u32>,
+    dst_kind_tag: u8,
+    dst_rank_or_result_idx: u32,
+    dst_port: u16,
+) {
+    match src {
+        SrcPort::RegionArg(_, arg_idx) => {
+            out.push(0u8);
+            out.extend_from_slice(&(arg_idx as u32).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+        SrcPort::NodeOut(src_nid, src_port) => {
+            out.push(1u8);
+            out.extend_from_slice(&rank[&src_nid].to_le_bytes());
+            out.extend_from_slice(&src_port.to_le_bytes());
+        }
+    }
+    out.push(dst_kind_tag);
+    out.extend_from_slice(&dst_rank_or_result_idx.to_le_bytes());
+    out.extend_from_slice(&dst_port.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Region;
+
+    fn make_sub_siblings(sub1_first: bool, flip_ids: bool) -> Program {
+        let mut prog = Program::new_with_holes(
+            EffectMask::PURE,
+            vec![Type::I64, Type::I64],
+            vec![Type::I64, Type::I64],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+
+        let (id1, id2) = if flip_ids {
+            (NodeId(42), NodeId(7))
+        } else {
+            (NodeId(10), NodeId(11))
+        };
+
+        let n_ab = Node {
+            id: id1,
+            region: body,
+            kind: NodeKind::PrimOp(PrimOp::Sub),
+            inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)],
+        };
+        let n_ba = Node {
+            id: id2,
+            region: body,
+            kind: NodeKind::PrimOp(PrimOp::Sub),
+            inputs: vec![SrcPort::RegionArg(body, 1), SrcPort::RegionArg(body, 0)],
+        };
+        prog.nodes.insert(id1, n_ab);
+        prog.nodes.insert(id2, n_ba);
+
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = if sub1_first {
+            vec![id1, id2]
+        } else {
+            vec![id2, id1]
+        };
+        reg.result_srcs = vec![SrcPort::NodeOut(id1, 0), SrcPort::NodeOut(id2, 0)];
+        prog
+    }
+
+    #[test]
+    fn sub_siblings_in_opposite_orders_produce_identical_hash() {
+        let p1 = make_sub_siblings(true, false);
+        let p2 = make_sub_siblings(false, true);
+
+        let c1 = canonicalize_and_hash(&p1).expect("p1 hashes");
+        let c2 = canonicalize_and_hash(&p2).expect("p2 hashes");
+
+        assert_eq!(c1.canonical_bytes, c2.canonical_bytes);
+        assert_eq!(c1.hash, c2.hash);
+    }
+
+    #[test]
+    fn sub_ab_vs_sub_ba_alone_hash_differently() {
+        let make_single = |swap: bool| {
+            let mut prog = Program::new_with_holes(
+                EffectMask::PURE,
+                vec![Type::I64, Type::I64],
+                vec![Type::I64],
+            );
+            let body = prog.body;
+            prog.nodes.clear();
+            let id = NodeId(0);
+            let inputs = if swap {
+                vec![SrcPort::RegionArg(body, 1), SrcPort::RegionArg(body, 0)]
+            } else {
+                vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)]
+            };
+            prog.nodes.insert(
+                id,
+                Node {
+                    id,
+                    region: body,
+                    kind: NodeKind::PrimOp(PrimOp::Sub),
+                    inputs,
+                },
+            );
+            let reg = prog.regions.get_mut(&body).unwrap();
+            reg.nodes = vec![id];
+            reg.result_srcs = vec![SrcPort::NodeOut(id, 0)];
+            prog
+        };
+
+        let c_ab = canonicalize_and_hash(&make_single(false)).unwrap();
+        let c_ba = canonicalize_and_hash(&make_single(true)).unwrap();
+        assert_ne!(c_ab.hash, c_ba.hash);
+        assert_ne!(c_ab.canonical_bytes, c_ba.canonical_bytes);
+    }
+
+    #[test]
+    fn fixed_point_cse_merges_duplicate_consts_and_primops() {
+        // Build: k1=Const(1), k2=Const(1), a1=Add(arg0, k1), a2=Add(arg0, k2), res=Mul(a1, a2)
+        let mut prog =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let body = prog.body;
+        prog.nodes.clear();
+
+        let k1 = NodeId(10);
+        let k2 = NodeId(20);
+        let a1 = NodeId(30);
+        let a2 = NodeId(40);
+        let m = NodeId(50);
+
+        prog.nodes.insert(
+            k1,
+            Node {
+                id: k1,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(1)),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            k2,
+            Node {
+                id: k2,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(1)),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            a1,
+            Node {
+                id: a1,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(k1, 0)],
+            },
+        );
+        prog.nodes.insert(
+            a2,
+            Node {
+                id: a2,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(k2, 0)],
+            },
+        );
+        prog.nodes.insert(
+            m,
+            Node {
+                id: m,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Mul),
+                inputs: vec![SrcPort::NodeOut(a1, 0), SrcPort::NodeOut(a2, 0)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![k1, k2, a1, a2, m];
+        reg.result_srcs = vec![SrcPort::NodeOut(m, 0)];
+
+        let committed_dup = canonicalize_and_hash(&prog).unwrap();
+        assert_eq!(committed_dup.program.nodes.len(), 3); // k1, a1, m
+
+        // Compare against minimal hand-deduplicated graph
+        let mut min_prog =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let mbody = min_prog.body;
+        min_prog.nodes.clear();
+        let mk = NodeId(0);
+        let ma = NodeId(1);
+        let mm = NodeId(2);
+        min_prog.nodes.insert(
+            mk,
+            Node {
+                id: mk,
+                region: mbody,
+                kind: NodeKind::Const(Lit::I64(1)),
+                inputs: vec![],
+            },
+        );
+        min_prog.nodes.insert(
+            ma,
+            Node {
+                id: ma,
+                region: mbody,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(mbody, 0), SrcPort::NodeOut(mk, 0)],
+            },
+        );
+        min_prog.nodes.insert(
+            mm,
+            Node {
+                id: mm,
+                region: mbody,
+                kind: NodeKind::PrimOp(PrimOp::Mul),
+                inputs: vec![SrcPort::NodeOut(ma, 0), SrcPort::NodeOut(ma, 0)],
+            },
+        );
+        let mreg = min_prog.regions.get_mut(&mbody).unwrap();
+        mreg.nodes = vec![mk, ma, mm];
+        mreg.result_srcs = vec![SrcPort::NodeOut(mm, 0)];
+
+        let committed_min = canonicalize_and_hash(&min_prog).unwrap();
+        assert_eq!(committed_dup.hash, committed_min.hash);
+        assert_eq!(committed_dup.canonical_bytes, committed_min.canonical_bytes);
+    }
+
+    #[test]
+    fn dce_eliminates_dead_pure_nodes_and_pure_gamma_without_changing_hash() {
+        let mut clean =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let cbody = clean.body;
+        clean.nodes.clear();
+        let ck = NodeId(0);
+        let cadd = NodeId(1);
+        clean.nodes.insert(
+            ck,
+            Node {
+                id: ck,
+                region: cbody,
+                kind: NodeKind::Const(Lit::I64(5)),
+                inputs: vec![],
+            },
+        );
+        clean.nodes.insert(
+            cadd,
+            Node {
+                id: cadd,
+                region: cbody,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(cbody, 0), SrcPort::NodeOut(ck, 0)],
+            },
+        );
+        let creg = clean.regions.get_mut(&cbody).unwrap();
+        creg.nodes = vec![ck, cadd];
+        creg.result_srcs = vec![SrcPort::NodeOut(cadd, 0)];
+
+        // Now build a noisy version with dead Const, dead PrimOp, and dead pure Gamma
+        let mut noisy = clean.clone();
+        noisy.next_node_id = 10;
+        let dead_k = noisy.alloc_node_id();
+        let dead_p = noisy.alloc_node_id();
+        let dead_bool = noisy.alloc_node_id();
+        let dead_g = noisy.alloc_node_id();
+        let b0 = noisy.alloc_region_id();
+        let b1 = noisy.alloc_region_id();
+        let inner_dead_k = noisy.alloc_node_id();
+
+        noisy.nodes.insert(
+            dead_k,
+            Node {
+                id: dead_k,
+                region: cbody,
+                kind: NodeKind::Const(Lit::I64(999)),
+                inputs: vec![],
+            },
+        );
+        noisy.nodes.insert(
+            dead_p,
+            Node {
+                id: dead_p,
+                region: cbody,
+                kind: NodeKind::PrimOp(PrimOp::Mul),
+                inputs: vec![SrcPort::NodeOut(dead_k, 0), SrcPort::RegionArg(cbody, 0)],
+            },
+        );
+        noisy.nodes.insert(
+            dead_bool,
+            Node {
+                id: dead_bool,
+                region: cbody,
+                kind: NodeKind::Const(Lit::Bool(true)),
+                inputs: vec![],
+            },
+        );
+        noisy.nodes.insert(
+            inner_dead_k,
+            Node {
+                id: inner_dead_k,
+                region: b0,
+                kind: NodeKind::Const(Lit::I64(123)),
+                inputs: vec![],
+            },
+        );
+        noisy.regions.insert(
+            b0,
+            Region {
+                id: b0,
+                parent: Some(dead_g),
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![inner_dead_k],
+                result_srcs: vec![SrcPort::NodeOut(inner_dead_k, 0)],
+            },
+        );
+        noisy.regions.insert(
+            b1,
+            Region {
+                id: b1,
+                parent: Some(dead_g),
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![],
+                result_srcs: vec![SrcPort::RegionArg(b1, 0)],
+            },
+        );
+        noisy.nodes.insert(
+            dead_g,
+            Node {
+                id: dead_g,
+                region: cbody,
+                kind: NodeKind::Gamma {
+                    branches: [b0, b1],
+                    forwarded_types: vec![Type::I64],
+                    output_types: vec![Type::I64],
+                },
+                inputs: vec![SrcPort::NodeOut(dead_bool, 0), SrcPort::NodeOut(dead_p, 0)],
+            },
+        );
+        noisy
+            .regions
+            .get_mut(&cbody)
+            .unwrap()
+            .nodes
+            .extend([dead_k, dead_p, dead_bool, dead_g]);
+
+        let c_clean = canonicalize_and_hash(&clean).unwrap();
+        let c_noisy = canonicalize_and_hash(&noisy).unwrap();
+        assert_eq!(c_clean.hash, c_noisy.hash);
+        assert_eq!(c_clean.canonical_bytes, c_noisy.canonical_bytes);
+        assert_eq!(c_noisy.program.regions.len(), 1);
+        assert_eq!(c_noisy.program.nodes.len(), 2);
+    }
+
+    #[test]
+    fn non_deterministic_tie_detected_for_identical_pure_gammas() {
+        // Two identical pure Gamma nodes fed by the same Bool & I64 inputs and feeding results 0 and 1.
+        // Neither can be CSE'd (only Const/PrimOp are CSE'd) and both are ready with identical keys.
+        let mut prog = Program::new_with_holes(
+            EffectMask::PURE,
+            vec![Type::Bool, Type::I64],
+            vec![Type::I64, Type::I64],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+
+        let make_gamma = |prog: &mut Program| -> NodeId {
+            let b0 = prog.alloc_region_id();
+            let b1 = prog.alloc_region_id();
+            let gid = prog.alloc_node_id();
+            prog.regions.insert(
+                b0,
+                Region {
+                    id: b0,
+                    parent: Some(gid),
+                    args: vec![Type::I64],
+                    results: vec![Type::I64],
+                    nodes: vec![],
+                    result_srcs: vec![SrcPort::RegionArg(b0, 0)],
+                },
+            );
+            prog.regions.insert(
+                b1,
+                Region {
+                    id: b1,
+                    parent: Some(gid),
+                    args: vec![Type::I64],
+                    results: vec![Type::I64],
+                    nodes: vec![],
+                    result_srcs: vec![SrcPort::RegionArg(b1, 0)],
+                },
+            );
+            prog.nodes.insert(
+                gid,
+                Node {
+                    id: gid,
+                    region: body,
+                    kind: NodeKind::Gamma {
+                        branches: [b0, b1],
+                        forwarded_types: vec![Type::I64],
+                        output_types: vec![Type::I64],
+                    },
+                    inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)],
+                },
+            );
+            gid
+        };
+
+        let g1 = make_gamma(&mut prog);
+        let g2 = make_gamma(&mut prog);
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![g1, g2];
+        reg.result_srcs = vec![SrcPort::NodeOut(g1, 0), SrcPort::NodeOut(g2, 0)];
+
+        assert_eq!(
+            canonicalize_and_hash(&prog),
+            Err(HashError::NonDeterministicTie { region: body })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_commit_before_hashing() {
+        let prog = Program::new_with_holes(
+            EffectMask::PURE,
+            vec![Type::I64],
+            vec![Type::I64],
+        );
+        assert_eq!(
+            canonicalize_and_hash(&prog),
+            Err(HashError::Check(CheckError::HoleForbidden(NodeId(0))))
+        );
+    }
+
+    #[test]
+    fn io_program_retains_bedrock_and_hashes_cleanly() {
+        let mut prog = Program::new_with_holes(
+            EffectMask::IO,
+            vec![Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+        let s = NodeId(1);
+        let w = NodeId(2);
+        prog.nodes.insert(
+            s,
+            Node {
+                id: s,
+                region: body,
+                kind: NodeKind::Const(Lit::Str("hello".into())),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            w,
+            Node {
+                id: w,
+                region: body,
+                kind: NodeKind::BedrockCall(BedrockId::StdoutWrite),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(s, 0)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![w, s]; // Intentionally reversed order; Kahn's sort must normalize to [s, w]
+        reg.result_srcs = vec![SrcPort::NodeOut(w, 0)];
+
+        let committed = canonicalize_and_hash(&prog).unwrap();
+        assert_eq!(committed.derived_effects, EffectMask::IO);
+        assert_eq!(committed.program.regions[&body].nodes, vec![s, w]);
+        assert_eq!(committed.hash_hex().len(), 64);
+    }
+}

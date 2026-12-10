@@ -1,0 +1,1591 @@
+use crate::ir::{
+    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, Region, RegionId,
+    ResourceId, SrcPort, Type,
+};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::fmt::Write as _;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ParseError {
+    #[error("parse error: {0}")]
+    Message(String),
+}
+
+impl ParseError {
+    fn at(line: usize, col: usize, msg: impl Into<String>) -> Self {
+        Self::Message(format!("line {line}:{col}: {}", msg.into()))
+    }
+}
+
+// ============================================================================
+// Pretty-Printer
+// ============================================================================
+
+/// Formats a `Program` (committed or mid-edit with holes) into typed S-expression syntax per SPEC §8.
+pub fn print_program(prog: &Program) -> String {
+    let mut out = String::new();
+    let effects = if prog.declared_effects.contains(EffectMask::IO) {
+        "[io]"
+    } else {
+        "[]"
+    };
+
+    let Some(root) = prog.regions.get(&prog.body) else {
+        return format!("(program {effects} () -> () (results))");
+    };
+
+    let args_str = format_bindings(prog.body, &root.args);
+    let results_str = format_type_list(&root.results);
+
+    let _ = writeln!(out, "(program {effects} ({args_str}) -> ({results_str})");
+    print_region_body(prog, prog.body, 2, &mut out);
+    out.push(')');
+    out
+}
+
+fn format_type(ty: Type) -> &'static str {
+    match ty {
+        Type::I64 => "i64",
+        Type::Bool => "bool",
+        Type::Str => "str",
+        Type::Cap(ResourceId::Stdout) => "(cap stdout)",
+    }
+}
+
+fn format_type_list(types: &[Type]) -> String {
+    types.iter().map(|&t| format_type(t)).collect::<Vec<_>>().join(" ")
+}
+
+fn format_bindings(reg_id: RegionId, types: &[Type]) -> String {
+    types
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| format!("(%r{}_a{} {})", reg_id.0, i, format_type(ty)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_src(prog: &Program, src: SrcPort) -> String {
+    match src {
+        SrcPort::RegionArg(reg_id, idx) => format!("%r{}_a{}", reg_id.0, idx),
+        SrcPort::NodeOut(nid, port) => {
+            if let Some(node) = prog.nodes.get(&nid) {
+                if node.is_hole() {
+                    format!("?h{}", nid.0)
+                } else if node.output_types().len() == 1 {
+                    format!("%n{}", nid.0)
+                } else {
+                    format!("%n{}_{}", nid.0, port)
+                }
+            } else {
+                format!("%n{}_{}", nid.0, port)
+            }
+        }
+    }
+}
+
+fn escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn topo_order_for_print(prog: &Program, region: &Region) -> Vec<NodeId> {
+    let n = region.nodes.len();
+    let mut pos_of: HashMap<NodeId, usize> = HashMap::with_capacity(n);
+    for (idx, &nid) in region.nodes.iter().enumerate() {
+        pos_of.insert(nid, idx);
+    }
+
+    let mut in_degree = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (dst_pos, &nid) in region.nodes.iter().enumerate() {
+        if let Some(node) = prog.nodes.get(&nid) {
+            for &src in &node.inputs {
+                if let SrcPort::NodeOut(src_nid, _) = src {
+                    if let Some(&src_pos) = pos_of.get(&src_nid) {
+                        if src_pos != dst_pos {
+                            adj[src_pos].push(dst_pos);
+                            in_degree[dst_pos] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ready = BinaryHeap::new();
+    for (pos, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(pos));
+        }
+    }
+
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(pos)) = ready.pop() {
+        visited[pos] = true;
+        order.push(region.nodes[pos]);
+        for &dep_pos in &adj[pos] {
+            in_degree[dep_pos] -= 1;
+            if in_degree[dep_pos] == 0 {
+                ready.push(Reverse(dep_pos));
+            }
+        }
+    }
+
+    // Fallback for any malformed cyclic graph so printing never drops nodes.
+    for (pos, &nid) in region.nodes.iter().enumerate() {
+        if !visited[pos] {
+            order.push(nid);
+        }
+    }
+
+    order
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+}
+
+fn print_region_body(prog: &Program, region_id: RegionId, indent: usize, out: &mut String) {
+    let Some(region) = prog.regions.get(&region_id) else {
+        return;
+    };
+
+    for nid in topo_order_for_print(prog, region) {
+        let Some(node) = prog.nodes.get(&nid) else {
+            continue;
+        };
+        print_stmt(prog, node, indent, out);
+        out.push('\n');
+    }
+
+    push_indent(out, indent);
+    out.push_str("(results");
+    for &src in &region.result_srcs {
+        out.push(' ');
+        out.push_str(&format_src(prog, src));
+    }
+    out.push(')');
+}
+
+fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
+    push_indent(out, indent);
+    if let NodeKind::Hole(ty) = &node.kind {
+        let _ = write!(out, "(?h{} (hole {}))", node.id.0, format_type(*ty));
+        return;
+    }
+
+    let num_outs = node.output_types().len();
+    let lhs = if num_outs == 1 {
+        format!("%n{}", node.id.0)
+    } else {
+        let vars: Vec<String> = (0..num_outs)
+            .map(|p| format!("%n{}_{p}", node.id.0))
+            .collect();
+        format!("({})", vars.join(" "))
+    };
+
+    match &node.kind {
+        NodeKind::Const(lit) => {
+            let lit_str = match lit {
+                Lit::I64(v) => format!("i64 {v}"),
+                Lit::Bool(b) => format!("bool {b}"),
+                Lit::Str(s) => format!("str {}", escape_str(s)),
+            };
+            let _ = write!(out, "({lhs} (const {lit_str}))");
+        }
+        NodeKind::PrimOp(op) => {
+            let op_str = match op {
+                PrimOp::Add => "add",
+                PrimOp::Sub => "sub",
+                PrimOp::Mul => "mul",
+                PrimOp::BitAnd => "bitand",
+                PrimOp::Eq => "eq",
+                PrimOp::Lt => "lt",
+            };
+            let a = format_src(prog, node.inputs[0]);
+            let b = format_src(prog, node.inputs[1]);
+            let _ = write!(out, "({lhs} (prim {op_str} {a} {b}))");
+        }
+        NodeKind::BedrockCall(BedrockId::StdoutWrite) => {
+            let cap = format_src(prog, node.inputs[0]);
+            let msg = format_src(prog, node.inputs[1]);
+            let _ = write!(out, "({lhs} (bedrock stdout_write {cap} {msg}))");
+        }
+        NodeKind::Gamma {
+            branches,
+            forwarded_types,
+            output_types,
+        } => {
+            let pred = format_src(prog, node.inputs[0]);
+            let cap_binds = forwarded_types
+                .iter()
+                .enumerate()
+                .map(|(i, &ty)| {
+                    let src = format_src(prog, node.inputs[1 + i]);
+                    format!("(%g{}_a{} {} {src})", node.id.0, i, format_type(ty))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let out_tys = format_type_list(output_types);
+            let _ = writeln!(out, "({lhs}");
+            push_indent(out, indent + 2);
+            let _ = writeln!(out, "(gamma {pred} ({cap_binds}) -> ({out_tys})");
+
+            for (label, &branch_reg) in [("false", &branches[0]), ("true", &branches[1])] {
+                let branch_bindings = prog
+                    .regions
+                    .get(&branch_reg)
+                    .map(|r| format_bindings(branch_reg, &r.args))
+                    .unwrap_or_default();
+                let branch_results = prog
+                    .regions
+                    .get(&branch_reg)
+                    .map(|r| format_type_list(&r.results))
+                    .unwrap_or_default();
+                push_indent(out, indent + 4);
+                let _ = writeln!(
+                    out,
+                    "(branch {label} ({branch_bindings}) -> ({branch_results})"
+                );
+                print_region_body(prog, branch_reg, indent + 6, out);
+                out.push(')');
+                if label == "false" {
+                    out.push('\n');
+                }
+            }
+            out.push_str("))");
+        }
+        NodeKind::Theta { body, loop_types } => {
+            let cap_binds = loop_types
+                .iter()
+                .enumerate()
+                .map(|(i, &ty)| {
+                    let src = format_src(prog, node.inputs[i]);
+                    format!("(%r{}_a{} {} {src})", body.0, i, format_type(ty))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(out, "({lhs}");
+            push_indent(out, indent + 2);
+            let _ = writeln!(out, "(theta ({cap_binds})");
+            print_region_body(prog, *body, indent + 4, out);
+            out.push_str("))");
+        }
+        NodeKind::Hole(_) => unreachable!(),
+    }
+}
+
+// ============================================================================
+// Lexer & Parser
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenKind {
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Arrow,
+    Str(String),
+    Atom(String),
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokenKind,
+    line: usize,
+    col: usize,
+}
+
+fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
+    let mut tokens = Vec::new();
+    let mut chars = input.char_indices().peekable();
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    let advance_pos = |ch: char, line: &mut usize, col: &mut usize| {
+        if ch == '\n' {
+            *line += 1;
+            *col = 1;
+        } else {
+            *col += 1;
+        }
+    };
+
+    while let Some(&(idx, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            advance_pos(ch, &mut line, &mut col);
+            continue;
+        }
+
+        if ch == ';' {
+            while let Some(&(_, c)) = chars.peek() {
+                chars.next();
+                advance_pos(c, &mut line, &mut col);
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let tok_line = line;
+        let tok_col = col;
+
+        match ch {
+            '(' => {
+                chars.next();
+                advance_pos(ch, &mut line, &mut col);
+                tokens.push(Token {
+                    kind: TokenKind::LParen,
+                    line: tok_line,
+                    col: tok_col,
+                });
+            }
+            ')' => {
+                chars.next();
+                advance_pos(ch, &mut line, &mut col);
+                tokens.push(Token {
+                    kind: TokenKind::RParen,
+                    line: tok_line,
+                    col: tok_col,
+                });
+            }
+            '[' => {
+                chars.next();
+                advance_pos(ch, &mut line, &mut col);
+                tokens.push(Token {
+                    kind: TokenKind::LBracket,
+                    line: tok_line,
+                    col: tok_col,
+                });
+            }
+            ']' => {
+                chars.next();
+                advance_pos(ch, &mut line, &mut col);
+                tokens.push(Token {
+                    kind: TokenKind::RBracket,
+                    line: tok_line,
+                    col: tok_col,
+                });
+            }
+            '"' => {
+                chars.next();
+                advance_pos(ch, &mut line, &mut col);
+                let mut s = String::new();
+                let mut closed = false;
+                while let Some((_, c)) = chars.next() {
+                    advance_pos(c, &mut line, &mut col);
+                    if c == '"' {
+                        closed = true;
+                        break;
+                    } else if c == '\\' {
+                        let Some((_, esc)) = chars.next() else {
+                            return Err(ParseError::at(
+                                tok_line,
+                                tok_col,
+                                "unterminated escape in string literal",
+                            ));
+                        };
+                        advance_pos(esc, &mut line, &mut col);
+                        match esc {
+                            '\\' => s.push('\\'),
+                            '"' => s.push('"'),
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            '0' => s.push('\0'),
+                            'u' => {
+                                let Some((_, open)) = chars.next() else {
+                                    return Err(ParseError::at(
+                                        line,
+                                        col,
+                                        "expected '{' after \\u",
+                                    ));
+                                };
+                                advance_pos(open, &mut line, &mut col);
+                                if open != '{' {
+                                    return Err(ParseError::at(
+                                        line,
+                                        col,
+                                        "expected '{' after \\u",
+                                    ));
+                                }
+                                let mut hex = String::new();
+                                loop {
+                                    let Some((_, hc)) = chars.next() else {
+                                        return Err(ParseError::at(
+                                            line,
+                                            col,
+                                            "unterminated \\u{...} escape",
+                                        ));
+                                    };
+                                    advance_pos(hc, &mut line, &mut col);
+                                    if hc == '}' {
+                                        break;
+                                    }
+                                    hex.push(hc);
+                                }
+                                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                                    ParseError::at(line, col, format!("invalid unicode escape \\u{{{hex}}}"))
+                                })?;
+                                let decoded = char::from_u32(code).ok_or_else(|| {
+                                    ParseError::at(line, col, format!("invalid unicode scalar 0x{hex}"))
+                                })?;
+                                s.push(decoded);
+                            }
+                            other => {
+                                return Err(ParseError::at(
+                                    line,
+                                    col,
+                                    format!("unknown escape sequence \\{other}"),
+                                ));
+                            }
+                        }
+                    } else {
+                        s.push(c);
+                    }
+                }
+                if !closed {
+                    return Err(ParseError::at(
+                        tok_line,
+                        tok_col,
+                        "unterminated string literal",
+                    ));
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Str(s),
+                    line: tok_line,
+                    col: tok_col,
+                });
+            }
+            _ => {
+                let start = idx;
+                let mut end = idx;
+                while let Some(&(j, c)) = chars.peek() {
+                    if c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';') {
+                        break;
+                    }
+                    chars.next();
+                    advance_pos(c, &mut line, &mut col);
+                    end = j + c.len_utf8();
+                }
+                let word = &input[start..end];
+                let kind = if word == "->" {
+                    TokenKind::Arrow
+                } else {
+                    TokenKind::Atom(word.to_string())
+                };
+                tokens.push(Token {
+                    kind,
+                    line: tok_line,
+                    col: tok_col,
+                });
+            }
+        }
+    }
+
+    Ok(tokens)
+}
+
+type Scope = HashMap<String, (SrcPort, Type)>;
+type CapBind = (String, Type, SrcPort, usize, usize);
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    regions: BTreeMap<RegionId, Region>,
+    nodes: BTreeMap<NodeId, Node>,
+    next_region_id: u32,
+    next_node_id: u32,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            regions: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            next_region_id: 0,
+            next_node_id: 0,
+        }
+    }
+
+    fn alloc_region_id(&mut self) -> RegionId {
+        let id = RegionId(self.next_region_id);
+        self.next_region_id += 1;
+        id
+    }
+
+    fn alloc_node_id(&mut self) -> NodeId {
+        let id = NodeId(self.next_node_id);
+        self.next_node_id += 1;
+        id
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn eof_err(&self, expected: &str) -> ParseError {
+        if let Some(last) = self.tokens.last() {
+            ParseError::at(
+                last.line,
+                last.col,
+                format!("unexpected end of input; expected {expected}"),
+            )
+        } else {
+            ParseError::at(1, 1, format!("unexpected end of input; expected {expected}"))
+        }
+    }
+
+    fn next(&mut self, expected: &str) -> Result<Token, ParseError> {
+        let tok = self.tokens.get(self.pos).cloned().ok_or_else(|| self.eof_err(expected))?;
+        self.pos += 1;
+        Ok(tok)
+    }
+
+    fn expect_lparen(&mut self) -> Result<Token, ParseError> {
+        let tok = self.next("'('")?;
+        if tok.kind == TokenKind::LParen {
+            Ok(tok)
+        } else {
+            Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!("expected '(', found {:?}", tok.kind),
+            ))
+        }
+    }
+
+    fn expect_rparen(&mut self) -> Result<(), ParseError> {
+        let tok = self.next("')'")?;
+        if tok.kind == TokenKind::RParen {
+            Ok(())
+        } else {
+            Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!("expected ')', found {:?}", tok.kind),
+            ))
+        }
+    }
+
+    fn expect_lbracket(&mut self) -> Result<(), ParseError> {
+        let tok = self.next("'['")?;
+        if tok.kind == TokenKind::LBracket {
+            Ok(())
+        } else {
+            Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!("expected '[', found {:?}", tok.kind),
+            ))
+        }
+    }
+
+    fn expect_arrow(&mut self) -> Result<(), ParseError> {
+        let tok = self.next("'->'")?;
+        if tok.kind == TokenKind::Arrow {
+            Ok(())
+        } else {
+            Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!("expected '->', found {:?}", tok.kind),
+            ))
+        }
+    }
+
+    fn expect_atom(&mut self, expected: &str) -> Result<(String, usize, usize), ParseError> {
+        let tok = self.next(expected)?;
+        match tok.kind {
+            TokenKind::Atom(s) => Ok((s, tok.line, tok.col)),
+            other => Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!("expected {expected}, found {other:?}"),
+            )),
+        }
+    }
+
+    fn expect_keyword(&mut self, kw: &str) -> Result<(usize, usize), ParseError> {
+        let (s, line, col) = self.expect_atom(&format!("'{kw}'"))?;
+        if s == kw {
+            Ok((line, col))
+        } else {
+            Err(ParseError::at(
+                line,
+                col,
+                format!("expected '{kw}', found '{s}'"),
+            ))
+        }
+    }
+
+    fn expect_var(&mut self) -> Result<(String, usize, usize), ParseError> {
+        let (s, line, col) = self.expect_atom("variable (%...)")?;
+        if is_valid_var(&s) {
+            Ok((s, line, col))
+        } else {
+            Err(ParseError::at(
+                line,
+                col,
+                format!("invalid variable name '{s}' (must start with '%')"),
+            ))
+        }
+    }
+
+    fn expect_hole_id(&mut self) -> Result<(String, usize, usize), ParseError> {
+        let (s, line, col) = self.expect_atom("hole id (?...)")?;
+        if is_valid_hole_id(&s) {
+            Ok((s, line, col))
+        } else {
+            Err(ParseError::at(
+                line,
+                col,
+                format!("invalid hole identifier '{s}' (must start with '?')"),
+            ))
+        }
+    }
+
+    fn expect_val(&mut self) -> Result<(String, usize, usize), ParseError> {
+        let (s, line, col) = self.expect_atom("value (%var or ?hole)")?;
+        if is_valid_var(&s) || is_valid_hole_id(&s) {
+            Ok((s, line, col))
+        } else {
+            Err(ParseError::at(
+                line,
+                col,
+                format!("invalid value '{s}' (expected %var or ?hole)"),
+            ))
+        }
+    }
+
+    fn parse_effects(&mut self) -> Result<EffectMask, ParseError> {
+        self.expect_lbracket()?;
+        let mut mask = EffectMask::PURE;
+        loop {
+            let tok = self.next("effect flag or ']'")?;
+            match tok.kind {
+                TokenKind::RBracket => break,
+                TokenKind::Atom(ref flag) if flag == "io" => {
+                    mask = mask.union(EffectMask::IO);
+                }
+                TokenKind::Atom(other) => {
+                    return Err(ParseError::at(
+                        tok.line,
+                        tok.col,
+                        format!("unknown effect flag '{other}'"),
+                    ));
+                }
+                other => {
+                    return Err(ParseError::at(
+                        tok.line,
+                        tok.col,
+                        format!("expected effect flag or ']', found {other:?}"),
+                    ));
+                }
+            }
+        }
+        Ok(mask)
+    }
+
+    fn parse_type(&mut self) -> Result<Type, ParseError> {
+        let tok = self.next("type")?;
+        match tok.kind {
+            TokenKind::Atom(s) => match s.as_str() {
+                "i64" => Ok(Type::I64),
+                "bool" => Ok(Type::Bool),
+                "str" => Ok(Type::Str),
+                other => Err(ParseError::at(
+                    tok.line,
+                    tok.col,
+                    format!("unknown type '{other}'"),
+                )),
+            },
+            TokenKind::LParen => {
+                self.expect_keyword("cap")?;
+                let (res, line, col) = self.expect_atom("capability resource")?;
+                if res != "stdout" {
+                    return Err(ParseError::at(
+                        line,
+                        col,
+                        format!("unknown capability resource '{res}'"),
+                    ));
+                }
+                self.expect_rparen()?;
+                Ok(Type::Cap(ResourceId::Stdout))
+            }
+            other => Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!("expected type, found {other:?}"),
+            )),
+        }
+    }
+
+    fn parse_type_list(&mut self) -> Result<Vec<Type>, ParseError> {
+        self.expect_lparen()?;
+        let mut tys = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok.kind == TokenKind::RParen {
+                self.pos += 1;
+                return Ok(tys);
+            }
+            tys.push(self.parse_type()?);
+        }
+        Err(self.eof_err("')'"))
+    }
+
+    fn parse_bindings(&mut self) -> Result<Vec<(String, Type, usize, usize)>, ParseError> {
+        self.expect_lparen()?;
+        let mut out = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok.kind == TokenKind::RParen {
+                self.pos += 1;
+                return Ok(out);
+            }
+            self.expect_lparen()?;
+            let (var, line, col) = self.expect_var()?;
+            let ty = self.parse_type()?;
+            self.expect_rparen()?;
+            out.push((var, ty, line, col));
+        }
+        Err(self.eof_err("')'"))
+    }
+
+    fn parse_cap_binds(&mut self, outer_scope: &Scope) -> Result<Vec<CapBind>, ParseError> {
+        self.expect_lparen()?;
+        let mut out = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok.kind == TokenKind::RParen {
+                self.pos += 1;
+                return Ok(out);
+            }
+            self.expect_lparen()?;
+            let (var, line, col) = self.expect_var()?;
+            let ty = self.parse_type()?;
+            let (val_name, vline, vcol) = self.expect_val()?;
+            let (src, actual_ty) = resolve_val(outer_scope, &val_name, vline, vcol)?;
+            if actual_ty != ty {
+                return Err(ParseError::at(
+                    vline,
+                    vcol,
+                    format!(
+                        "cap_bind '{var}' expects {ty:?}, but '{val_name}' has type {actual_ty:?}"
+                    ),
+                ));
+            }
+            self.expect_rparen()?;
+            out.push((var, ty, src, line, col));
+        }
+        Err(self.eof_err("')'"))
+    }
+
+    fn parse_program(&mut self) -> Result<Program, ParseError> {
+        self.expect_lparen()?;
+        self.expect_keyword("program")?;
+        let declared_effects = self.parse_effects()?;
+        let bindings = self.parse_bindings()?;
+        self.expect_arrow()?;
+        let result_types = self.parse_type_list()?;
+
+        let body_id = self.alloc_region_id();
+        let (region_nodes, result_srcs) =
+            self.parse_region_contents(body_id, &bindings, &result_types)?;
+        self.expect_rparen()?;
+
+        if let Some(extra) = self.peek() {
+            return Err(ParseError::at(
+                extra.line,
+                extra.col,
+                format!("unexpected trailing token {:?}", extra.kind),
+            ));
+        }
+
+        let args: Vec<Type> = bindings.into_iter().map(|(_, ty, _, _)| ty).collect();
+        self.regions.insert(
+            body_id,
+            Region {
+                id: body_id,
+                parent: None,
+                args,
+                results: result_types,
+                nodes: region_nodes,
+                result_srcs,
+            },
+        );
+
+        Ok(Program {
+            declared_effects,
+            body: body_id,
+            regions: std::mem::take(&mut self.regions),
+            nodes: std::mem::take(&mut self.nodes),
+            next_region_id: self.next_region_id,
+            next_node_id: self.next_node_id,
+        })
+    }
+
+    fn parse_region_contents(
+        &mut self,
+        region_id: RegionId,
+        bindings: &[(String, Type, usize, usize)],
+        expected_results: &[Type],
+    ) -> Result<(Vec<NodeId>, Vec<SrcPort>), ParseError> {
+        let mut scope: Scope = HashMap::new();
+        for (i, (var, ty, line, col)) in bindings.iter().enumerate() {
+            if scope
+                .insert(var.clone(), (SrcPort::RegionArg(region_id, i as u16), *ty))
+                .is_some()
+            {
+                return Err(ParseError::at(
+                    *line,
+                    *col,
+                    format!("duplicate binding '{var}' in region"),
+                ));
+            }
+        }
+
+        let mut region_nodes = Vec::new();
+        let result_srcs;
+
+        loop {
+            let open = self.expect_lparen()?;
+            let next_tok = self.peek().ok_or_else(|| self.eof_err("statement or results"))?;
+
+            match &next_tok.kind {
+                TokenKind::Atom(kw) if kw == "results" => {
+                    self.pos += 1;
+                    let mut srcs = Vec::new();
+                    while let Some(t) = self.peek() {
+                        if t.kind == TokenKind::RParen {
+                            self.pos += 1;
+                            break;
+                        }
+                        let (val_name, vline, vcol) = self.expect_val()?;
+                        let (src, actual_ty) = resolve_val(&scope, &val_name, vline, vcol)?;
+                        let idx = srcs.len();
+                        let expected_ty = expected_results.get(idx).ok_or_else(|| {
+                            ParseError::at(
+                                vline,
+                                vcol,
+                                format!(
+                                    "too many results: expected {}, got at least {}",
+                                    expected_results.len(),
+                                    idx + 1
+                                ),
+                            )
+                        })?;
+                        if actual_ty != *expected_ty {
+                            return Err(ParseError::at(
+                                vline,
+                                vcol,
+                                format!(
+                                    "result {idx} type mismatch: expected {expected_ty:?}, got {actual_ty:?}"
+                                ),
+                            ));
+                        }
+                        srcs.push(src);
+                    }
+                    if srcs.len() != expected_results.len() {
+                        return Err(ParseError::at(
+                            open.line,
+                            open.col,
+                            format!(
+                                "results arity mismatch: expected {}, got {}",
+                                expected_results.len(),
+                                srcs.len()
+                            ),
+                        ));
+                    }
+                    result_srcs = srcs;
+                    break;
+                }
+                TokenKind::LParen => {
+                    // Multi-output (including 0-output) stmt: ((var*) expr)
+                    self.pos += 1;
+                    let mut lhs_vars = Vec::new();
+                    while let Some(t) = self.peek() {
+                        if t.kind == TokenKind::RParen {
+                            self.pos += 1;
+                            break;
+                        }
+                        lhs_vars.push(self.expect_var()?);
+                    }
+                    let nid = self.parse_expr_into_node(region_id, &scope)?;
+                    self.expect_rparen()?;
+                    self.bind_node_outputs(
+                        nid,
+                        &lhs_vars,
+                        open.line,
+                        open.col,
+                        &mut scope,
+                        &mut region_nodes,
+                    )?;
+                }
+                TokenKind::Atom(name) if is_valid_hole_id(name) => {
+                    let (hole_name, hline, hcol) = self.expect_hole_id()?;
+                    self.expect_lparen()?;
+                    self.expect_keyword("hole")?;
+                    let ty = self.parse_type()?;
+                    self.expect_rparen()?;
+                    self.expect_rparen()?;
+
+                    let nid = self.alloc_node_id();
+                    self.nodes.insert(
+                        nid,
+                        Node {
+                            id: nid,
+                            region: region_id,
+                            kind: NodeKind::Hole(ty),
+                            inputs: Vec::new(),
+                        },
+                    );
+                    if scope
+                        .insert(hole_name.clone(), (SrcPort::NodeOut(nid, 0), ty))
+                        .is_some()
+                    {
+                        return Err(ParseError::at(
+                            hline,
+                            hcol,
+                            format!("duplicate hole identifier '{hole_name}'"),
+                        ));
+                    }
+                    region_nodes.push(nid);
+                }
+                TokenKind::Atom(name) if is_valid_var(name) => {
+                    let lhs_var = self.expect_var()?;
+                    let nid = self.parse_expr_into_node(region_id, &scope)?;
+                    self.expect_rparen()?;
+                    self.bind_node_outputs(
+                        nid,
+                        &[lhs_var],
+                        open.line,
+                        open.col,
+                        &mut scope,
+                        &mut region_nodes,
+                    )?;
+                }
+                other => {
+                    return Err(ParseError::at(
+                        next_tok.line,
+                        next_tok.col,
+                        format!(
+                            "expected variable, hole id, '(', or 'results', found {other:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok((region_nodes, result_srcs))
+    }
+
+    fn bind_node_outputs(
+        &mut self,
+        nid: NodeId,
+        lhs_vars: &[(String, usize, usize)],
+        stmt_line: usize,
+        stmt_col: usize,
+        scope: &mut Scope,
+        region_nodes: &mut Vec<NodeId>,
+    ) -> Result<(), ParseError> {
+        let out_types = self.nodes[&nid].output_types();
+        if lhs_vars.len() != out_types.len() {
+            let (line, col) = lhs_vars
+                .first()
+                .map(|(_, l, c)| (*l, *c))
+                .unwrap_or((stmt_line, stmt_col));
+            return Err(ParseError::at(
+                line,
+                col,
+                format!(
+                    "statement binds {} output(s), but expression produces {}",
+                    lhs_vars.len(),
+                    out_types.len()
+                ),
+            ));
+        }
+        for (port, ((var, line, col), ty)) in lhs_vars.iter().zip(out_types.into_iter()).enumerate() {
+            if scope
+                .insert(var.clone(), (SrcPort::NodeOut(nid, port as u16), ty))
+                .is_some()
+            {
+                return Err(ParseError::at(
+                    *line,
+                    *col,
+                    format!("duplicate variable '{var}' in region"),
+                ));
+            }
+        }
+        region_nodes.push(nid);
+        Ok(())
+    }
+
+    fn parse_expr_into_node(
+        &mut self,
+        region_id: RegionId,
+        scope: &Scope,
+    ) -> Result<NodeId, ParseError> {
+        let open = self.expect_lparen()?;
+        let (head, hline, hcol) = self.expect_atom("expression operator")?;
+        let nid = self.alloc_node_id();
+
+        let (kind, inputs) = match head.as_str() {
+            "const" => {
+                let (ty_kw, tline, tcol) = self.expect_atom("const type")?;
+                let lit = match ty_kw.as_str() {
+                    "i64" => {
+                        let (num_str, nline, ncol) = self.expect_atom("i64 literal")?;
+                        let v: i64 = num_str.parse().map_err(|_| {
+                            ParseError::at(nline, ncol, format!("invalid i64 literal '{num_str}'"))
+                        })?;
+                        Lit::I64(v)
+                    }
+                    "bool" => {
+                        let (b_str, bline, bcol) = self.expect_atom("bool literal")?;
+                        match b_str.as_str() {
+                            "true" => Lit::Bool(true),
+                            "false" => Lit::Bool(false),
+                            _ => {
+                                return Err(ParseError::at(
+                                    bline,
+                                    bcol,
+                                    format!("invalid bool literal '{b_str}'"),
+                                ));
+                            }
+                        }
+                    }
+                    "str" => {
+                        let tok = self.next("string literal")?;
+                        match tok.kind {
+                            TokenKind::Str(s) => Lit::Str(s),
+                            other => {
+                                return Err(ParseError::at(
+                                    tok.line,
+                                    tok.col,
+                                    format!("expected string literal, found {other:?}"),
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(ParseError::at(
+                            tline,
+                            tcol,
+                            format!("invalid const type '{other}'"),
+                        ));
+                    }
+                };
+                self.expect_rparen()?;
+                (NodeKind::Const(lit), Vec::new())
+            }
+            "prim" => {
+                let (op_str, oline, ocol) = self.expect_atom("prim_op")?;
+                let op = match op_str.as_str() {
+                    "add" => PrimOp::Add,
+                    "sub" => PrimOp::Sub,
+                    "mul" => PrimOp::Mul,
+                    "bitand" => PrimOp::BitAnd,
+                    "eq" => PrimOp::Eq,
+                    "lt" => PrimOp::Lt,
+                    other => {
+                        return Err(ParseError::at(
+                            oline,
+                            ocol,
+                            format!("unknown prim_op '{other}'"),
+                        ));
+                    }
+                };
+                let (v0, l0, c0) = self.expect_val()?;
+                let (s0, t0) = resolve_val(scope, &v0, l0, c0)?;
+                if t0 != Type::I64 {
+                    return Err(ParseError::at(
+                        l0,
+                        c0,
+                        format!("prim '{op_str}' arg 0 expects I64, got {t0:?}"),
+                    ));
+                }
+                let (v1, l1, c1) = self.expect_val()?;
+                let (s1, t1) = resolve_val(scope, &v1, l1, c1)?;
+                if t1 != Type::I64 {
+                    return Err(ParseError::at(
+                        l1,
+                        c1,
+                        format!("prim '{op_str}' arg 1 expects I64, got {t1:?}"),
+                    ));
+                }
+                self.expect_rparen()?;
+                (NodeKind::PrimOp(op), vec![s0, s1])
+            }
+            "bedrock" => {
+                let (b_str, bline, bcol) = self.expect_atom("bedrock op")?;
+                if b_str != "stdout_write" {
+                    return Err(ParseError::at(
+                        bline,
+                        bcol,
+                        format!("unknown bedrock op '{b_str}'"),
+                    ));
+                }
+                let (v0, l0, c0) = self.expect_val()?;
+                let (s0, t0) = resolve_val(scope, &v0, l0, c0)?;
+                if t0 != Type::Cap(ResourceId::Stdout) {
+                    return Err(ParseError::at(
+                        l0,
+                        c0,
+                        format!("stdout_write arg 0 expects Cap<Stdout>, got {t0:?}"),
+                    ));
+                }
+                let (v1, l1, c1) = self.expect_val()?;
+                let (s1, t1) = resolve_val(scope, &v1, l1, c1)?;
+                if t1 != Type::Str {
+                    return Err(ParseError::at(
+                        l1,
+                        c1,
+                        format!("stdout_write arg 1 expects Str, got {t1:?}"),
+                    ));
+                }
+                self.expect_rparen()?;
+                (NodeKind::BedrockCall(BedrockId::StdoutWrite), vec![s0, s1])
+            }
+            "gamma" => {
+                let (pred_name, pline, pcol) = self.expect_val()?;
+                let (pred_src, pred_ty) = resolve_val(scope, &pred_name, pline, pcol)?;
+                if pred_ty != Type::Bool {
+                    return Err(ParseError::at(
+                        pline,
+                        pcol,
+                        format!("gamma predicate expects Bool, got {pred_ty:?}"),
+                    ));
+                }
+                let cap_binds = self.parse_cap_binds(scope)?;
+                let mut seen_cap_vars = HashSet::new();
+                let mut forwarded_types = Vec::with_capacity(cap_binds.len());
+                let mut inputs = Vec::with_capacity(1 + cap_binds.len());
+                inputs.push(pred_src);
+                for (var, ty, src, vline, vcol) in cap_binds {
+                    if !seen_cap_vars.insert(var.clone()) {
+                        return Err(ParseError::at(
+                            vline,
+                            vcol,
+                            format!("duplicate cap_bind variable '{var}' in gamma"),
+                        ));
+                    }
+                    forwarded_types.push(ty);
+                    inputs.push(src);
+                }
+
+                self.expect_arrow()?;
+                let output_types = self.parse_type_list()?;
+
+                let (b0_label, b0_reg, _, _) =
+                    self.parse_branch(nid, &forwarded_types, &output_types)?;
+                let (b1_label, b1_reg, b1_line, b1_col) =
+                    self.parse_branch(nid, &forwarded_types, &output_types)?;
+                self.expect_rparen()?;
+
+                let branches = match (b0_label, b1_label) {
+                    (false, true) => [b0_reg, b1_reg],
+                    (true, false) => [b1_reg, b0_reg],
+                    (false, false) => {
+                        return Err(ParseError::at(
+                            b1_line,
+                            b1_col,
+                            "gamma has duplicate 'false' branch (missing 'true' branch)",
+                        ));
+                    }
+                    (true, true) => {
+                        return Err(ParseError::at(
+                            b1_line,
+                            b1_col,
+                            "gamma has duplicate 'true' branch (missing 'false' branch)",
+                        ));
+                    }
+                };
+
+                (
+                    NodeKind::Gamma {
+                        branches,
+                        forwarded_types,
+                        output_types,
+                    },
+                    inputs,
+                )
+            }
+            "theta" => {
+                let cap_binds = self.parse_cap_binds(scope)?;
+                let body_id = self.alloc_region_id();
+                let mut loop_types = Vec::with_capacity(cap_binds.len());
+                let mut inputs = Vec::with_capacity(cap_binds.len());
+                let mut body_bindings = Vec::with_capacity(cap_binds.len());
+
+                for (var, ty, src, vline, vcol) in cap_binds {
+                    loop_types.push(ty);
+                    inputs.push(src);
+                    body_bindings.push((var, ty, vline, vcol));
+                }
+
+                let mut body_expected_results = Vec::with_capacity(1 + loop_types.len());
+                body_expected_results.push(Type::Bool);
+                body_expected_results.extend_from_slice(&loop_types);
+
+                let (body_nodes, body_result_srcs) =
+                    self.parse_region_contents(body_id, &body_bindings, &body_expected_results)?;
+                self.expect_rparen()?;
+
+                self.regions.insert(
+                    body_id,
+                    Region {
+                        id: body_id,
+                        parent: Some(nid),
+                        args: loop_types.clone(),
+                        results: body_expected_results,
+                        nodes: body_nodes,
+                        result_srcs: body_result_srcs,
+                    },
+                );
+
+                (
+                    NodeKind::Theta {
+                        body: body_id,
+                        loop_types,
+                    },
+                    inputs,
+                )
+            }
+            other => {
+                return Err(ParseError::at(
+                    hline,
+                    hcol,
+                    format!("unknown expression operator '{other}' (at {}:{})", open.line, open.col),
+                ));
+            }
+        };
+
+        self.nodes.insert(
+            nid,
+            Node {
+                id: nid,
+                region: region_id,
+                kind,
+                inputs,
+            },
+        );
+        Ok(nid)
+    }
+
+    fn parse_branch(
+        &mut self,
+        gamma_nid: NodeId,
+        expected_args: &[Type],
+        expected_results: &[Type],
+    ) -> Result<(bool, RegionId, usize, usize), ParseError> {
+        let open = self.expect_lparen()?;
+        self.expect_keyword("branch")?;
+        let (label_str, lline, lcol) = self.expect_atom("branch label ('false' or 'true')")?;
+        let label = match label_str.as_str() {
+            "false" => false,
+            "true" => true,
+            other => {
+                return Err(ParseError::at(
+                    lline,
+                    lcol,
+                    format!("invalid branch label '{other}' (expected 'false' or 'true')"),
+                ));
+            }
+        };
+
+        let bindings = self.parse_bindings()?;
+        let branch_arg_types: Vec<Type> = bindings.iter().map(|(_, ty, _, _)| *ty).collect();
+        if branch_arg_types != expected_args {
+            return Err(ParseError::at(
+                open.line,
+                open.col,
+                format!(
+                    "branch '{label_str}' args {branch_arg_types:?} do not match gamma forwarded_types {expected_args:?}"
+                ),
+            ));
+        }
+
+        self.expect_arrow()?;
+        let branch_result_types = self.parse_type_list()?;
+        if branch_result_types != expected_results {
+            return Err(ParseError::at(
+                open.line,
+                open.col,
+                format!(
+                    "branch '{label_str}' results {branch_result_types:?} do not match gamma output_types {expected_results:?}"
+                ),
+            ));
+        }
+
+        let reg_id = self.alloc_region_id();
+        let (nodes, result_srcs) =
+            self.parse_region_contents(reg_id, &bindings, expected_results)?;
+        self.expect_rparen()?;
+
+        self.regions.insert(
+            reg_id,
+            Region {
+                id: reg_id,
+                parent: Some(gamma_nid),
+                args: branch_arg_types,
+                results: branch_result_types,
+                nodes,
+                result_srcs,
+            },
+        );
+
+        Ok((label, reg_id, lline, lcol))
+    }
+}
+
+fn is_valid_var(s: &str) -> bool {
+    s.starts_with('%') && s.len() > 1
+}
+
+fn is_valid_hole_id(s: &str) -> bool {
+    s.starts_with('?') && s.len() > 1
+}
+
+fn resolve_val(
+    scope: &Scope,
+    name: &str,
+    line: usize,
+    col: usize,
+) -> Result<(SrcPort, Type), ParseError> {
+    scope
+        .get(name)
+        .copied()
+        .ok_or_else(|| ParseError::at(line, col, format!("unbound value '{name}'")))
+}
+
+/// Parses an S-expression string into a `Program` per SPEC §8 EBNF.
+pub fn parse_program(input: &str) -> Result<Program, ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_program()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::CommittedProgram;
+    use crate::interp::{exec, HostArg, HostResult, RecordingHost};
+
+    const HELLO_LOOP_SEXPR: &str = r#"(program [io] ((%0 i64) (%1 (cap stdout))) -> ((cap stdout))
+  (%zero (const i64 0))
+  (%has_iters (prim lt %zero %0))
+  (%out
+    (gamma %has_iters ((%g_n i64 %0) (%g_out (cap stdout) %1)) -> ((cap stdout))
+      (branch false ((%f0 i64) (%f1 (cap stdout))) -> ((cap stdout))
+        (results %f1))
+      (branch true ((%t_n i64) (%t_out (cap stdout))) -> ((cap stdout))
+        (%t_zero (const i64 0))
+        ((%f_n %f_i %f_end)
+          (theta ((%l_n i64 %t_n) (%l_i i64 %t_zero) (%l_out (cap stdout) %t_out))
+            (%k1 (const i64 1))
+            (%k0 (const i64 0))
+            (%lsb (prim bitand %l_i %k1))
+            (%is_even (prim eq %lsb %k0))
+            (%b_res
+              (gamma %is_even ((%b_in (cap stdout) %l_out)) -> ((cap stdout))
+                (branch false ((%w_in (cap stdout))) -> ((cap stdout))
+                  (%sw (const str "world"))
+                  (%w_out (bedrock stdout_write %w_in %sw))
+                  (results %w_out))
+                (branch true ((%h_in (cap stdout))) -> ((cap stdout))
+                  (%sh (const str "hello"))
+                  (%h_out (bedrock stdout_write %h_in %sh))
+                  (results %h_out))))
+            (%next_i (prim add %l_i %k1))
+            (%cont (prim lt %next_i %l_n))
+            (results %cont %l_n %next_i %b_res)))
+        (results %f_end))))
+  (results %out))"#;
+
+    #[test]
+    fn parse_and_exec_spec_hello_loop() {
+        let prog = parse_program(HELLO_LOOP_SEXPR).expect("hello_loop should parse");
+        let printed = print_program(&prog);
+        let reparsed = parse_program(&printed).expect("printed hello_loop should reparse");
+        assert_eq!(prog, reparsed);
+
+        let committed = CommittedProgram {
+            derived_effects: prog.declared_effects,
+            program: prog,
+            canonical_bytes: Vec::new(),
+            hash: [0u8; 32],
+        };
+
+        let mut host = RecordingHost::default();
+        let r0 = exec(
+            &committed,
+            vec![HostArg::I64(0), HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+            100,
+        )
+        .unwrap();
+        assert_eq!(r0, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert!(host.lines.is_empty());
+
+        let r_neg = exec(
+            &committed,
+            vec![HostArg::I64(-2), HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+            100,
+        )
+        .unwrap();
+        assert_eq!(r_neg, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert!(host.lines.is_empty());
+
+        let r3 = exec(
+            &committed,
+            vec![HostArg::I64(3), HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+            100,
+        )
+        .unwrap();
+        assert_eq!(r3, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert_eq!(host.lines, vec!["hello", "world", "hello"]);
+    }
+
+    #[test]
+    fn mid_edit_holes_round_trip() {
+        let src = r#"
+        ; Mid-edit program with holes
+        (program [io] ((%w_in (cap stdout))) -> ((cap stdout))
+          (?h0 (hole (cap stdout)))
+          (?h1 (hole str))
+          (%w_out (bedrock stdout_write ?h0 ?h1))
+          (results %w_out))
+        "#;
+        let prog = parse_program(src).expect("mid-edit hole program should parse");
+        assert_eq!(prog.nodes.len(), 3);
+        let printed = print_program(&prog);
+        assert!(printed.contains("(?h0 (hole (cap stdout)))"));
+        assert!(printed.contains("(?h1 (hole str))"));
+        let reparsed = parse_program(&printed).expect("printed hole program should reparse");
+        assert_eq!(prog, reparsed);
+    }
+
+    #[test]
+    fn print_handles_unsorted_nodes() {
+        let mut prog = parse_program(
+            r#"(program [] ((%a i64)) -> (i64)
+              (%c (const i64 10))
+              (%sum (prim add %a %c))
+              (results %sum))"#,
+        )
+        .unwrap();
+
+        // Reverse region.nodes order to simulate unsorted node insertion
+        let r0 = prog.body;
+        prog.regions.get_mut(&r0).unwrap().nodes.reverse();
+
+        let printed = print_program(&prog);
+        let reparsed = parse_program(&printed).expect("topologically sorted print should parse");
+        assert_eq!(reparsed.nodes.len(), 2);
+        assert_eq!(reparsed.regions[&RegionId(0)].results, vec![Type::I64]);
+    }
+
+    #[test]
+    fn string_escaping_and_signed_ints_round_trip() {
+        let src = r#"(program [] () -> (str i64 i64)
+  (%s (const str "line1\nline2\t\"quoted\"\\slash\r"))
+  (%min (const i64 -9223372036854775808))
+  (%neg (const i64 -42))
+  (results %s %min %neg))"#;
+
+        let prog = parse_program(src).unwrap();
+        let printed = print_program(&prog);
+        let reparsed = parse_program(&printed).unwrap();
+        assert_eq!(prog, reparsed);
+
+        let committed = CommittedProgram {
+            derived_effects: prog.declared_effects,
+            program: prog,
+            canonical_bytes: Vec::new(),
+            hash: [0u8; 32],
+        };
+        let mut host = RecordingHost::default();
+        let res = exec(&committed, vec![], &mut host, 10).unwrap();
+        assert_eq!(
+            res,
+            vec![
+                HostResult::Str("line1\nline2\t\"quoted\"\\slash\r".to_string()),
+                HostResult::I64(i64::MIN),
+                HostResult::I64(-42),
+            ]
+        );
+    }
+
+    #[test]
+    fn branch_order_by_label_and_errors() {
+        // Swapped branch order (true before false) maps true->1, false->0
+        let swapped = r#"(program [] ((%b bool) (%x i64)) -> (i64)
+  (%r (gamma %b ((%gx i64 %x)) -> (i64)
+    (branch true ((%tx i64)) -> (i64)
+      (%one (const i64 1))
+      (%res (prim add %tx %one))
+      (results %res))
+    (branch false ((%fx i64)) -> (i64)
+      (results %fx))))
+  (results %r))"#;
+        let prog = parse_program(swapped).unwrap();
+        let committed = CommittedProgram {
+            derived_effects: prog.declared_effects,
+            program: prog,
+            canonical_bytes: Vec::new(),
+            hash: [0u8; 32],
+        };
+        let mut host = RecordingHost::default();
+        assert_eq!(
+            exec(&committed, vec![HostArg::Bool(true), HostArg::I64(10)], &mut host, 10).unwrap(),
+            vec![HostResult::I64(11)]
+        );
+        assert_eq!(
+            exec(&committed, vec![HostArg::Bool(false), HostArg::I64(10)], &mut host, 10).unwrap(),
+            vec![HostResult::I64(10)]
+        );
+
+        // Duplicate branch label -> ParseError
+        let dup_branch = r#"(program [] ((%b bool) (%x i64)) -> (i64)
+  (%r (gamma %b ((%gx i64 %x)) -> (i64)
+    (branch false ((%fx i64)) -> (i64) (results %fx))
+    (branch false ((%fx2 i64)) -> (i64) (results %fx2))))
+  (results %r))"#;
+        assert!(parse_program(dup_branch).is_err());
+
+        // Type mismatch -> ParseError
+        let bad_type = r#"(program [] ((%b bool)) -> (i64) (results %b))"#;
+        assert!(parse_program(bad_type).is_err());
+
+        // Unbound var -> ParseError
+        let unbound = r#"(program [] () -> (i64) (results %missing))"#;
+        assert!(parse_program(unbound).is_err());
+    }
+}

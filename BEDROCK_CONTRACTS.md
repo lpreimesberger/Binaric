@@ -9,6 +9,8 @@
 - `PrimOp`: `Add Sub Mul BitAnd Eq Lt StrEq StrConcat I64ToStr Not And Or`.
 - Types: `I64`, `Bool`, `Str`, `Fn`, `Cap`.
 
+**v0.5 shipped (commit `d767ea2`):** `Type::Bytes`, `#x"..."` hex literals, 14 byte/str/bitwise primops (`BytesLen`/`Eq`/`Concat`/`At`/`Slice`/`OfU8`, `StrAsBytes`/`FromBytes`, `BitOr`/`Xor`/`Not`, `Shl`/`ShrU`/`ShrS`), multi-output `PrimOp` + CSE port rewriting, `ResourceId::{Mono, Stdin, Stderr}`, and the 7 Tier-0 `Preserve` contracts (`KvLookup`, `SecretEq`, `MonoNowNs`, `SleepMs`, `StreamWrite`, `StderrWrite`, `StreamRead`) across all 4 backends (`interp`, `BIRC`, `#![no_std]` XIP, LLVM 18 ELF).
+
 This catalog **amends that set**; it does not replace it. Notation: `name: (inputs) -> (outputs) ! EFFECTS`. `Cap<R>` is linear. "Triple" means the `(Bool ok, T value, I64 err)` convention (`value` is a typed zero and `err` an error code when `ok` is false; `err` is 0 when `ok`).
 
 ---
@@ -246,13 +248,17 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | 6 | TCB size | Primops + host contracts only; anything that can be a `Call` stays out. |
 | 7 | Attenuation | **Fork** (return the parent and a `Sum<child, Err>`). |
 | 8 | Shipped-contract changes | Add new versioned contracts; don't mutate (`kv_lookup` beside `kv_get`). |
+| 9 | Sum types | **General N-ary.** `Sum` = ordered variants, each with a payload tuple; hashed by variant order. Pure `Inject(tag, payload…)` constructor; `Match` eliminator with N regions (region *i* gets the captures plus variant *i*'s payload; all regions return identical result types). A sum is **linear iff any variant payload is linear**, so `Match` is the only way to consume it; per-region exact-linearity already covers every arm. `Gamma` stays as-is (conceptually `Match` on a 2-variant sum); migrating it is not required. Surface sugar `(match x (ok f …) (err e …))` with auto-capture, as with `if`. |
+| 10 | `Key<alg>` typing | **Closed enum.** `ResourceId::Key(KeyAlg)` with `KeyAlg` a small closed enum (`Ed25519`, `MlDsa87`, …); never an open string. BIRC cap tag widens to `(family: u8, param: u16)` for both uses: `param` = instance for granted caps (pins), algorithm for family-typed caps (keys). `ResourceId` stays `Copy`. **`Pending<T>` deferred** (it would make `ResourceId` recursive; nothing needs it before async). |
+| 11 | Versioned contract IDs | **One flag day at the start of v0.6**, bundled with the sum-type hash-format change, and **after the current benchmark runs finish**. Canonical names (`binaric.kv.lookup/1`) replace the `u8` ordinal in `src/hash.rs`; the domain tag is bumped; stored programs and benchmark baselines are re-hashed once. Until then, ordinals are append-only. |
+| 12 | `Bytes` representation | **Value semantics, no view promise.** v0.5 keeps `Vec<u8>` in the interpreter, so `bytes_slice`/`bytes_concat` are O(n). Moving to `Rc<[u8]>` plus a range later is invisible to programs. LLVM backend: per-invocation bump arena freed on return (fits Lambda/CLI). If a long-running `theta` grows it, reset the arena per iteration and copy results out; RVSDG regions provide the lifetimes. Deferred until a program needs it. |
 
-**Still open (needs design before v0.6):**
+**Remaining detail work (decisions 9-12 settle the direction; these are the details to specify when v0.6 starts):**
 
-1. **Sum types.** *(Ge)* proposes generalizing `Gamma` to `Match` over tagged variants (`Bool` becomes `Tag(2)`) with per-variant payload bindings. Needs: hash and canonicalization rules for variants, how linearity composes across arms (each arm must account for the same caps, now with differing payload caps), and how the surface `if`/auto-capture sugar extends to `match`. This is the gate for all minting and destroying.
-2. **`Key<alg>` / `Pending<T>` typing.** Derived caps are family-typed with a runtime handle; confirm the checker and BIRC encoding can express a parameterized `Cap` type without making `ResourceId` an open string.
-3. **Versioned contract IDs.** `src/hash.rs` hashes `BedrockId` as a single `u8` ordinal *(Ge)*. Move to canonical IDs (`binaric.kv.lookup/1`) before the catalog grows, so enum ordering never becomes identity. Until then, append-only.
-4. **`bytes_slice` cost model.** Value semantics permit views, but the LLVM and BIRC backends must agree on lifetime. Decide whether `Bytes` is refcounted or arena-allocated before v0.5 ships.
+1. **`Match` canonicalization.** Define the canonical encoding: variant count and payload types in the signature, child region hashes in variant order, and how `Inject` payloads are length-prefixed.
+2. **`Match` and capture.** Specify how `CAPTURE_OUTER` threads values into every arm of a `Match` (a linear capture must be consumed in all N arms, extending the existing `Gamma` rule).
+3. **Contract-ID migration tooling.** The flag day needs a one-shot re-hash of the `.binaric` store and benchmark corpora, plus a check that old hashes are rejected loudly instead of silently missing.
+4. **`KeyAlg` set.** Pick the initial closed list when v0.7 starts (tied to the FIPS allowlist in the manifesto).
 
 ---
 

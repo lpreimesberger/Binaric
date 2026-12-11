@@ -187,6 +187,9 @@ Hashing, text, parsing and search are **ordinary `Call`s**. What was "Tier 2 nat
 
 ## 5. Sealed Cryptography (v0.7)
 
+> **Status: v0.7a shipped** (`crates/binaric-crypto-rt`). Implemented: SHA-256, `random_bytes`, ML-DSA-87 and Ed25519 (`keygen_*` / `sign_*` / `verify_*` / `key_destroy_*`), AES-256-GCM (`aead_seal` / `aead_open`), HMAC-SHA256. Not yet: SHA-384/512, SHA3, KDFs, ChaCha20-Poly1305, ECDSA P-256, SLH-DSA, ML-KEM, X25519.
+> Every sealed contract, including pure-looking `sha256` and `verify_*`, carries the `CRYPTO` effect, so a program must declare `[crypto]` and `run` needs `--allow-crypto`. Cap types: `Cap<PublicRng>`, `Cap<KeyRng>`, `Cap<NonceCounter>`, `Cap<Key<alg>>` (S-expr `(cap key:ml_dsa_87)`); using a key of one algorithm with another algorithm's contract is a type error. `keygen_*` is `MintDerived`, `key_destroy_*` is `Destroy`. BIRC encodes caps as `(family: u8, param: u16)` under `FLAG_PARAM_CAPS`.
+
 Tied to the manifesto's FIPS/CBOM section. Sealed contracts carry `CRYPTO` and `OPAQUE_BOUNDARY` (no inlining, no LLVM rewriting, constant-time preserved). **No reference-graph substitution.** Identity is a versioned name + test-vector hash + CMVP certificate id where one exists (§9).
 
 | Group | Algorithms (FIPS-leaning set) |

@@ -132,7 +132,9 @@ A whole bundle is a few KB today, so `run` does all of this every time. No "trus
 
 - **Unsigned is a valid v0.1 bundle** *(G, Ge)*. A missing SIGNATURES section verifies as unsigned; host policy may refuse unsigned bundles.
 - **Algorithm ids are reserved now:** `1 = Ed25519`, `2 = ML-DSA-87` (matching the manifesto's FIPS 204 choice and the `KeyAlg` example in `BEDROCK_CONTRACTS.md`).
-- **v0.1 does not implement signing or verification**, keeping the dependency tree at its current four crates *(Ge)*. A v0.1 loader that finds SIGNATURES reports "signature present, not verified" and treats the bundle as **unsigned**, never as signed.
+- **Signing and verification shipped in v0.7a** (supersedes the v0.1 "not implemented" stance). Crypto lives in the separate `binaric-crypto-rt` crate. Each SIGNATURES entry signs `BUNDLE_ID`. **ML-DSA-87 (FIPS 204, alg 2, 2592 B pubkey, ~4.6 KB sig) is the default**; Ed25519 (alg 1) remains available where size matters.
+- **Trust is explicit.** A signature counts only if its pubkey matches a `--trust <file.bpub.json>` the operator supplied; a valid signature from an untrusted key is reported but not trusted, and an *invalid* signature always fails. `--require-signed` refuses unsigned or untrusted bundles (`bundle verify`, `run`, `store import`). Unsigned remains a valid bundle by default.
+- **Keys:** `binaric bundle keygen -o <prefix> [--alg ml-dsa-87|ed25519]` writes `<prefix>.bkey.json` (secret, mode 0600 on Unix) and `<prefix>.bpub.json`. `binaric bundle sign <f.bnr> --key <k.bkey.json> [-o out.bnr]` appends a signature; multiple signers are allowed. Never commit `.bkey.json` files.
 - **BUILDS is reserved, not written** *(G, Ge)*. A cached BIRC/ELF can claim a root hash and contain different code, and it sits outside `BUNDLE_ID`. Since `run` lowers in < 1 ms, v0.1 has no use for it. When prebuilt ELF or ESP32 images are added, each BUILDS entry carries its own signature over `BUNDLE_ID || target || BLAKE3(blob)`, and `run` ignores BUILDS unless explicitly opted in.
 
 ---
@@ -156,6 +158,7 @@ A whole bundle is a few KB today, so `run` does all of this every time. No "trus
 | `binaric store import x.bnr [--as <ns>]` | Full verification (§6), then add objects (dedup by hash) and names. |
 | `binaric run x.bnr [--root <name>] [grants] [args]` | Verify, decode, execute. |
 | `binaric bundle verify x.bnr` | Steps 1–10 of §6; non-zero exit on any failure. |
+| `binaric bundle keygen` / `sign` / `verify --trust` | v0.7a signing; see §7. |
 | `binaric bundle inspect x.bnr [--sexpr <name>]` | Roots, recomputed IMPORTS, object count/size, sidecars present, signature status. |
 
 ### `run`
@@ -189,7 +192,7 @@ A whole bundle is a few KB today, so `run` does all of this every time. No "trus
 | 1 | Compression | **Uncompressed.** Hash the bytes as stored; transport compresses the file. A zstd OBJECTS section loses index lookup and hashes only after inflating. |
 | 2 | Library bundles | **Deferred.** Multi-root *apps* are supported; roots that exist for other bundles to import are a package manager. |
 | 3 | Name conflicts | **No-op on identical hash, namespace on different hash, never overwrite.** |
-| 4 | Signatures | **Unsigned is valid in v0.1.** Alg ids reserved (`1` Ed25519, `2` ML-DSA-87); no implementation in v0.1. |
+| 4 | Signatures | **Unsigned is valid.** `1` Ed25519, `2` ML-DSA-87 (default). Implemented in v0.7a with operator-supplied trust roots. |
 | 5 | Extension | **`.bnr`.** |
 | 6 | Section kinds | High-bit critical/ancillary split, numbers fixed in §3. |
 | 7 | INDEX offsets | Relative to OBJECTS. |

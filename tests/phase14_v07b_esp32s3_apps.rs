@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 13] = [
+const APPS: [&str; 14] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -27,6 +27,7 @@ const APPS: [&str; 13] = [
     "piano_tick_v2",
     "keys_tick",
     "keys_tick_v2",
+    "jukebox_tick",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
@@ -39,6 +40,7 @@ const GRANTS: HwGrants = HwGrants {
     led: 0,
     touch: 0,
     display: 0,
+    dir: 0,
 };
 
 fn app_path(name: &str, ext: &str) -> PathBuf {
@@ -147,6 +149,7 @@ const BREATHE_GRANTS: HwGrants = HwGrants {
     led: 0,
     touch: 0,
     display: 0,
+    dir: 0,
 };
 
 #[derive(Default)]
@@ -234,6 +237,7 @@ const SPEAKER_GRANTS: HwGrants = HwGrants {
     led: 0,
     touch: 0,
     display: 0,
+    dir: 0,
 };
 
 #[derive(Default)]
@@ -808,4 +812,197 @@ fn esp32s3_keys_draws_the_piano() {
     assert_eq!(sim.fill_rect(0, 0, 0, 4, 4, 0x1_0000), (false, 22));
     assert_eq!(sim.fill_rect(0, -10, 300, 20, 100, 0xFFFF), (true, 0));
     assert_eq!((sim.pixel(9, 319), sim.pixel(10, 319), sim.pixel(9, 299)), (0xFFFF, 0, 0));
+}
+
+/// Jukebox host: an in-memory directory plus ordered events.
+#[derive(Default)]
+struct JukeHost {
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+    events: Vec<(&'static str, i64)>,
+}
+
+impl EmbedHost for JukeHost {
+    fn stdout_write(&mut self, _msg: &str) {}
+    fn kv_get(&mut self, _key: &str) -> i64 {
+        0
+    }
+    fn kv_put(&mut self, _key: &str, _val: i64) {}
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn file_read(&mut self, dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
+        assert_eq!((dir, name), (0, "SONG.BIN"));
+        let Some(f) = self.files.get(name) else {
+            self.events.push(("read", -2));
+            return (false, 0, 2);
+        };
+        let start = (offset as usize).min(f.len());
+        let n = out.len().min(f.len() - start);
+        out[..n].copy_from_slice(&f[start..start + n]);
+        self.events.push(("read", n as i64));
+        (true, n, 0)
+    }
+    fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
+        assert_eq!(dir, 0);
+        self.events.push(("write", data.len() as i64));
+        self.files.insert(name.to_string(), data.to_vec());
+        (true, 0)
+    }
+    fn tone_play(&mut self, _out: u16, freq_hz: i64, duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
+        self.events.push(("tone", freq_hz * 100_000 + duration_ms));
+        (true, 0)
+    }
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        assert_eq!(strip, 0);
+        let v = rgb.iter().fold(0i64, |acc, &b| acc << 8 | i64::from(b));
+        self.events.push(("led", if rgb.is_empty() { -1 } else { v }));
+        (true, 0)
+    }
+}
+
+#[test]
+fn esp32s3_jukebox_plays_the_card() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, RecordingHost};
+    use binaric::ir::ResourceId as StdId;
+
+    let src = std::fs::read_to_string(app_path("jukebox_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+    let std_args = |t: i64| {
+        vec![
+            StdArg::Cap(StdId::Audio(0)),
+            StdArg::Cap(StdId::Led(0)),
+            StdArg::Cap(StdId::Dir(0)),
+            StdArg::I64(t),
+        ]
+    };
+    // Fresh card: tick 0 writes the built-in song, and every engine ends with the same card.
+    let mut h_interp = RecordingHost::default();
+    let mut h_birc = RecordingHost::default();
+    for t in 0..3 {
+        let a = exec_with_resolver(&committed, std_args(t), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let b = birc_exec(&image, std_args(t), &mut h_birc, &EmptyResolver, 10_000).unwrap();
+        assert_eq!(a, b);
+    }
+    assert_eq!(h_interp.periph.files, h_birc.periph.files);
+    let song = h_interp.periph.files[&(0, "SONG.BIN".to_string())].clone();
+    assert_eq!(song.len(), 256);
+    assert_eq!(&song[..4], &[0x02, 0x93, 30, 8]); // E5 = 659 Hz, 300 ms, 8 %
+    let freqs: Vec<i64> = h_interp.periph.tones.iter().map(|t| t.1).collect();
+    assert_eq!(freqs, [659, 0, 659, 0, 698, 0]);
+
+    // The no_std VM under the firmware policy.
+    let juke_grants = HwGrants { led: 1, dir: 1, ..SPEAKER_GRANTS };
+    let mut no_dir: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants { dir: 0, ..juke_grants });
+    assert!(matches!(
+        no_dir.install_initial(&birc("jukebox_tick")).unwrap_err(),
+        EmbedError::HwDenied { family: 10, instance: 0 }
+    ));
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(juke_grants);
+    mgr.install_initial(&birc("jukebox_tick")).unwrap();
+    let mut scratch: VmScratch<160, 1024> = VmScratch::new();
+    let mut step = |mgr: &mut OtaSlotManager<2048>, host: &mut JukeHost, t: i64| {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let out = vm_exec(
+            &img,
+            &[
+                HostArg::Cap(ResourceId::Audio(0)),
+                HostArg::Cap(ResourceId::Led(0)),
+                HostArg::Cap(ResourceId::Dir(0)),
+                HostArg::I64(t),
+            ],
+            host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        assert!(matches!(
+            out.as_slice(),
+            [
+                HostResult::Cap(ResourceId::Audio(0)),
+                HostResult::Cap(ResourceId::Led(0)),
+                HostResult::Cap(ResourceId::Dir(0)),
+                HostResult::Bool(true),
+                HostResult::I64(0)
+            ]
+        ));
+        mgr.end_frame_quiescent();
+    };
+    let mut host = JukeHost::default();
+    step(&mut mgr, &mut host, 0);
+    step(&mut mgr, &mut host, 1);
+    // read (missing) -> write -> LED -> note -> dark -> rest; then from the card, no write.
+    assert_eq!(
+        host.events,
+        [
+            ("read", -2), ("write", 256), ("led", 0x002800), ("tone", 659 * 100_000 + 270), ("led", 0), ("tone", 30),
+            ("read", 8), ("led", 0x002800), ("tone", 659 * 100_000 + 270), ("led", 0), ("tone", 30),
+        ]
+    );
+    assert_eq!(host.files["SONG.BIN"], song);
+
+    // A user's two-note song: slot 2 is past the end, so it is silent and zero-length.
+    let mut host = JukeHost::default();
+    host.files.insert("SONG.BIN".into(), vec![0x01, 0x06, 20, 8, 40, 0, 0, 0, 0x01, 0x4a, 10, 8, 0, 0, 40, 0]);
+    for t in 0..3 {
+        step(&mut mgr, &mut host, t);
+    }
+    assert_eq!(
+        host.events,
+        [
+            ("read", 8), ("led", 0x280000), ("tone", 262 * 100_000 + 170), ("led", 0), ("tone", 30),
+            ("read", 8), ("led", 0x000028), ("tone", 330 * 100_000 + 70), ("led", 0), ("tone", 30),
+            ("read", 0), ("led", -1), ("tone", 0), ("led", 0), ("tone", 0),
+        ]
+    );
+}
+
+#[test]
+fn dir_names_stay_inside_the_directory() {
+    use binaric::interp::PeriphSim;
+    use binaric_embed::is_short_name;
+    for ok in ["SONG.BIN", "a", "README", "x_1-2.TXT", "song.bin"] {
+        assert!(is_short_name(ok), "{ok}");
+    }
+    for bad in ["", "../SONG.BIN", "A/B", "TOOLONGNAME", "SONG.BINX", ".BIN", "SONG.", "A.B.C", "SÖNG", "C:X"] {
+        assert!(!is_short_name(bad), "{bad}");
+    }
+    let mut sim = PeriphSim::default();
+    assert_eq!(sim.file_read(0, "SONG.BIN", 0, 8), (false, vec![], 2));
+    assert_eq!(sim.file_write(0, "../X", b"no"), (false, 22));
+    assert_eq!(sim.file_write(0, "song.bin", b"hello"), (true, 0));
+    assert_eq!(sim.file_read(0, "SONG.BIN", 3, 10), (true, b"lo".to_vec(), 0));
+    assert_eq!(sim.file_read(1, "SONG.BIN", 0, 1), (false, vec![], 2)); // another dir
+    assert_eq!(sim.file_read(0, "SONG.BIN", -1, 1), (false, vec![], 22));
+
+    // The engines refuse a bad name before the host sees it.
+    let src = r#"(program [hw] ((%s (cap dir:0))) -> ((cap dir:0) bool i64)
+  (%n (const str "../ESCAPE"))
+  (%d (const bytes #x"00"))
+  ((%s1 %ok %err) (periph file_write 0 %s %n %d))
+  (results %s1 %ok %err))"#;
+    let committed = canonicalize_and_hash(&parse_program(src).unwrap()).unwrap();
+    let mut h = binaric::interp::RecordingHost::default();
+    let out = binaric::interp::exec_with_resolver(
+        &committed,
+        vec![binaric::interp::HostArg::Cap(binaric::ir::ResourceId::Dir(0))],
+        &mut h,
+        &binaric::interp::EmptyResolver,
+        100,
+    )
+    .unwrap();
+    assert_eq!(format!("{:?}", &out[1..]), "[Bool(false), I64(22)]");
+    assert!(h.periph.files.is_empty());
+}
+
+#[test]
+fn esp32s3_sd_policy_matches_the_board() {
+    use binaric::device::DevicePolicy;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let policy = DevicePolicy::load(&root.join("devices/policies/fnk0104-sd.policy.json")).unwrap();
+    let caps: Vec<&str> = policy.caps.iter().map(String::as_str).collect();
+    assert_eq!(caps, ["audio:0", "dir:0", "display:0", "led:0", "touch:0"]);
 }

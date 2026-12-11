@@ -115,6 +115,8 @@ pub const CAP_FAMILY_LED: u8 = 7;
 pub const CAP_FAMILY_TOUCH: u8 = 8;
 /// `param` = display panel (resolution, orientation and colour order are the host's).
 pub const CAP_FAMILY_DISPLAY: u8 = 9;
+/// `param` = storage directory (which folder, on which medium, is the host's).
+pub const CAP_FAMILY_DIR: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
@@ -157,6 +159,8 @@ pub enum ResourceId {
     Touch(u16),
     /// `Cap<Display(panel)>`: one display panel (HW tier, output).
     Display(u16),
+    /// `Cap<Dir(n)>`: one directory of host storage, files by 8.3 name (HW tier).
+    Dir(u16),
 }
 
 impl ResourceId {
@@ -245,6 +249,10 @@ impl ResourceId {
                 family: CAP_FAMILY_DISPLAY,
                 param: *n,
             },
+            ResourceId::Dir(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_DIR,
+                param: *n,
+            },
         }
     }
 
@@ -288,6 +296,7 @@ impl ResourceId {
             CAP_FAMILY_LED => Some(ResourceId::Led(param)),
             CAP_FAMILY_TOUCH => Some(ResourceId::Touch(param)),
             CAP_FAMILY_DISPLAY => Some(ResourceId::Display(param)),
+            CAP_FAMILY_DIR => Some(ResourceId::Dir(param)),
             _ => None,
         }
     }
@@ -304,6 +313,7 @@ impl ResourceId {
                 | ResourceId::Led(_)
                 | ResourceId::Touch(_)
                 | ResourceId::Display(_)
+                | ResourceId::Dir(_)
                 | ResourceId::Ota
         )
     }
@@ -318,6 +328,7 @@ impl ResourceId {
             ResourceId::Led(n) => return std::borrow::Cow::Owned(format!("led:{n}")),
             ResourceId::Touch(n) => return std::borrow::Cow::Owned(format!("touch:{n}")),
             ResourceId::Display(n) => return std::borrow::Cow::Owned(format!("display:{n}")),
+            ResourceId::Dir(n) => return std::borrow::Cow::Owned(format!("dir:{n}")),
             _ => {}
         }
         std::borrow::Cow::Borrowed(self.static_name())
@@ -333,6 +344,7 @@ impl ResourceId {
             ResourceId::Led(_) => "led",
             ResourceId::Touch(_) => "touch",
             ResourceId::Display(_) => "display",
+            ResourceId::Dir(_) => "dir",
             ResourceId::Stdout => "stdout",
             ResourceId::Kv => "kv",
             ResourceId::Secret => "secret",
@@ -404,6 +416,7 @@ impl ResourceId {
                     "led" => Some(ResourceId::Led(n)),
                     "touch" => Some(ResourceId::Touch(n)),
                     "display" => Some(ResourceId::Display(n)),
+                    "dir" => Some(ResourceId::Dir(n)),
                     _ => None,
                 }
             }
@@ -1591,6 +1604,14 @@ pub enum PeriphOp {
     /// outside, or `w`/`h` = 0, draws nothing and succeeds); negative `w`/`h` or a colour
     /// outside 0..=0xFFFF is `EINVAL`.
     FillRect,
+    /// `(Cap<Dir(n)>, Str name, I64 offset, I64 len) -> (Cap, Bool ok, Bytes data, I64 err)`:
+    /// read up to `len` bytes of `name` from `offset` (short at end of file). `name` is an 8.3
+    /// short name (no separators: the cap is one directory). `ENOENT` if missing; `EINVAL` for
+    /// a bad name or a negative offset / length.
+    FileRead,
+    /// `(Cap<Dir(n)>, Str name, Bytes data) -> (Cap, Bool ok, I64 err)`: create or replace
+    /// `name` with `data` (whole file).
+    FileWrite,
 }
 
 impl PeriphOp {
@@ -1604,6 +1625,8 @@ impl PeriphOp {
         PeriphOp::LedWrite,
         PeriphOp::TouchRead,
         PeriphOp::FillRect,
+        PeriphOp::FileRead,
+        PeriphOp::FileWrite,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1617,6 +1640,8 @@ impl PeriphOp {
             PeriphOp::LedWrite => "led_write",
             PeriphOp::TouchRead => "touch_read",
             PeriphOp::FillRect => "fill_rect",
+            PeriphOp::FileRead => "file_read",
+            PeriphOp::FileWrite => "file_write",
         }
     }
 
@@ -1635,6 +1660,8 @@ impl PeriphOp {
             PeriphOp::LedWrite => "binaric.hw.led_write/1",
             PeriphOp::TouchRead => "binaric.hw.touch_read/1",
             PeriphOp::FillRect => "binaric.hw.fill_rect/1",
+            PeriphOp::FileRead => "binaric.hw.file_read/1",
+            PeriphOp::FileWrite => "binaric.hw.file_write/1",
         }
     }
 
@@ -1653,6 +1680,8 @@ impl PeriphOp {
             PeriphOp::LedWrite => 6,
             PeriphOp::TouchRead => 7,
             PeriphOp::FillRect => 8,
+            PeriphOp::FileRead => 9,
+            PeriphOp::FileWrite => 10,
         }
     }
 
@@ -1667,6 +1696,8 @@ impl PeriphOp {
             6 => Some(PeriphOp::LedWrite),
             7 => Some(PeriphOp::TouchRead),
             8 => Some(PeriphOp::FillRect),
+            9 => Some(PeriphOp::FileRead),
+            10 => Some(PeriphOp::FileWrite),
             _ => None,
         }
     }
@@ -1682,6 +1713,7 @@ impl PeriphOp {
             PeriphOp::LedWrite => ResourceId::Led(param),
             PeriphOp::TouchRead => ResourceId::Touch(param),
             PeriphOp::FillRect => ResourceId::Display(param),
+            PeriphOp::FileRead | PeriphOp::FileWrite => ResourceId::Dir(param),
         }
     }
 
@@ -1697,6 +1729,8 @@ impl PeriphOp {
             PeriphOp::LedWrite => vec![cap, Type::Bytes],
             PeriphOp::TouchRead => vec![cap],
             PeriphOp::FillRect => vec![cap, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64],
+            PeriphOp::FileRead => vec![cap, Type::Str, Type::I64, Type::I64],
+            PeriphOp::FileWrite => vec![cap, Type::Str, Type::Bytes],
         }
     }
 
@@ -1705,7 +1739,12 @@ impl PeriphOp {
         match self {
             PeriphOp::GpioSet => vec![cap],
             PeriphOp::GpioGet => vec![cap, Type::Bool],
-            PeriphOp::PwmSet | PeriphOp::TonePlay | PeriphOp::LedWrite | PeriphOp::FillRect => {
+            PeriphOp::FileRead => vec![cap, Type::Bool, Type::Bytes, Type::I64],
+            PeriphOp::PwmSet
+            | PeriphOp::TonePlay
+            | PeriphOp::LedWrite
+            | PeriphOp::FillRect
+            | PeriphOp::FileWrite => {
                 vec![cap, Type::Bool, Type::I64]
             }
             PeriphOp::TouchRead => vec![cap, Type::Bool, Type::I64, Type::I64, Type::I64, Type::I64],

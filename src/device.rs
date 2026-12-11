@@ -86,6 +86,9 @@ struct BoardFileJson {
     /// Number of display panels.
     #[serde(default)]
     displays: u16,
+    /// Number of storage directories the host can map (e.g. folders on an SD card).
+    #[serde(default)]
+    dirs: u16,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +112,7 @@ pub struct Board {
     pub led_strips: u16,
     pub touch_panels: u16,
     pub displays: u16,
+    pub dirs: u16,
 }
 
 impl Board {
@@ -155,6 +159,7 @@ impl Board {
             led_strips: f.led_strips,
             touch_panels: f.touch_panels,
             displays: f.displays,
+            dirs: f.dirs,
         })
     }
 }
@@ -297,6 +302,7 @@ impl DevicePolicy {
                     ResourceId::Led(n) => (*n, board.led_strips, "LED strip"),
                     ResourceId::Touch(n) => (*n, board.touch_panels, "touch panel"),
                     ResourceId::Display(n) => (*n, board.displays, "display"),
+                    ResourceId::Dir(n) => (*n, board.dirs, "storage directory"),
                     _ => continue,
                 };
                 if n >= have {

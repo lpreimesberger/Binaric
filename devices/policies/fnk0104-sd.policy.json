@@ -1,0 +1,19 @@
+{
+  "format": "binaric-device-policy/1",
+  "device": "fnk0104-sd",
+  "note": "Mirror of the compiled-in policy in firmware/esp32s3: HW effect; the FT6336G touch panel (touch:0), the speaker (audio:0), the RGB LED (led:0), the ILI9341 (display:0) and the BINARIC folder on the microSD card (dir:0); nothing else.",
+  "board": "../boards/freenove-fnk0104.board.json",
+  "allow_effects": [
+    "hw"
+  ],
+  "caps": [
+    "touch:0",
+    "audio:0",
+    "led:0",
+    "display:0",
+    "dir:0"
+  ],
+  "pins": [],
+  "require_signed": false,
+  "trust": []
+}

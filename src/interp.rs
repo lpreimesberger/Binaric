@@ -304,6 +304,17 @@ pub trait HostEnv {
         let _ = (strip, rgb);
         (false, ERRNO_ENOSYS)
     }
+    /// Reads up to `len` bytes of file `name` (a valid 8.3 name; the engines check) in
+    /// directory `dir` from `offset`. `(ok, data, errno)`; short at end of file.
+    fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
+        let _ = (dir, name, offset, len);
+        (false, Vec::new(), ERRNO_ENOSYS)
+    }
+    /// Creates or replaces file `name` in directory `dir`. `(ok, errno)`.
+    fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
+        let _ = (dir, name, data);
+        (false, ERRNO_ENOSYS)
+    }
     /// Fills a rectangle on display `display` with an RGB565 colour (clipped). `(ok, errno)`.
     fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
         let _ = (display, x, y, w, h, rgb565);
@@ -725,6 +736,14 @@ impl HostEnv for RecordingHost {
 
     fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
         self.periph.fill_rect(display, x, y, w, h, rgb565)
+    }
+
+    fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
+        self.periph.file_read(dir, name, offset, len)
+    }
+
+    fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
+        self.periph.file_write(dir, name, data)
     }
 
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
@@ -2002,6 +2021,28 @@ fn eval_periph_call(
             let (ok, err) = host.tone_play(param, freq, dur, vol);
             Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
         }
+        PeriphOp::FileRead => {
+            let name = extract_str(&inputs[1], "file_read", 1)?;
+            let offset = extract_i64(&inputs[2], "file_read", 2)?;
+            let len = extract_i64(&inputs[3], "file_read", 3)?;
+            let (ok, data, err) = if !binaric_embed::is_short_name(name) || offset < 0 || len < 0 {
+                (false, Vec::new(), ERRNO_EINVAL)
+            } else {
+                host.file_read(param, name, offset, len)
+            };
+            let data = if ok { data } else { Vec::new() };
+            Ok(vec![cap, Value::Bool(ok), Value::Bytes(data), Value::I64(err)])
+        }
+        PeriphOp::FileWrite => {
+            let name = extract_str(&inputs[1], "file_write", 1)?;
+            let data = extract_bytes(&inputs[2], "file_write", 2)?;
+            let (ok, err) = if binaric_embed::is_short_name(name) {
+                host.file_write(param, name, data)
+            } else {
+                (false, ERRNO_EINVAL)
+            };
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
         PeriphOp::FillRect => {
             let x = extract_i64(&inputs[1], "fill_rect", 1)?;
             let y = extract_i64(&inputs[2], "fill_rect", 2)?;
@@ -2049,6 +2090,8 @@ fn eval_periph_call(
 }
 
 pub const ERRNO_ENXIO: i64 = 6;
+pub const ERRNO_ENOENT: i64 = 2;
+pub const ERRNO_EFBIG: i64 = 27;
 pub const ERRNO_EINVAL: i64 = 22;
 pub const ERRNO_ENOSYS: i64 = 38;
 /// Largest simulated I2C read.
@@ -2081,10 +2124,14 @@ impl Default for I2cRegDevice {
 /// - Audio: `tone_play` validates its ranges (`EINVAL`) and records `(out, freq, ms, vol)`.
 /// - LED strips: `led_write` needs whole pixels, at most `LED_SIM_MAX_PIXELS`; records frames.
 /// - Touch: `touch_read` pops `touch_script` (`(count, x, y)` per sample); empty = untouched.
+/// - Storage: `file_read` / `file_write` on an in-memory map (names are case-insensitive, as
+///   on FAT); files up to `FILE_SIM_MAX_BYTES`.
 /// - Displays: `fill_rect` records each call and paints a `DISPLAY_SIM_W` x `DISPLAY_SIM_H`
 ///   RGB565 framebuffer (allocated on first draw; one shared by all panels), clipped.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PeriphSim {
+    /// Simulated storage: `(dir, upper-cased 8.3 name) -> contents`.
+    pub files: std::collections::BTreeMap<(u16, String), Vec<u8>>,
     pub rects: Vec<(u16, i64, i64, i64, i64, i64)>,
     pub framebuffer: Vec<u16>,
     pub touch_script: std::collections::VecDeque<(i64, i64, i64)>,
@@ -2095,10 +2142,34 @@ pub struct PeriphSim {
     pub spi_log: Vec<(u16, Vec<u8>)>,
 }
 
+pub const FILE_SIM_MAX_BYTES: usize = 64 * 1024;
 pub const DISPLAY_SIM_W: i64 = 240;
 pub const DISPLAY_SIM_H: i64 = 320;
 
 impl PeriphSim {
+    pub fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
+        if !binaric_embed::is_short_name(name) || offset < 0 || len < 0 {
+            return (false, Vec::new(), ERRNO_EINVAL);
+        }
+        let Some(file) = self.files.get(&(dir, name.to_ascii_uppercase())) else {
+            return (false, Vec::new(), ERRNO_ENOENT);
+        };
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(file.len());
+        let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX)).min(file.len());
+        (true, file[start..end].to_vec(), 0)
+    }
+
+    pub fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
+        if !binaric_embed::is_short_name(name) {
+            return (false, ERRNO_EINVAL);
+        }
+        if data.len() > FILE_SIM_MAX_BYTES {
+            return (false, ERRNO_EFBIG);
+        }
+        self.files.insert((dir, name.to_ascii_uppercase()), data.to_vec());
+        (true, 0)
+    }
+
     pub fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
         if w < 0 || h < 0 || !(0..=0xFFFF).contains(&rgb565) {
             return (false, ERRNO_EINVAL);

@@ -9,17 +9,20 @@
 //!    and `display:0`, nothing else. The host builds only those four paths.
 //! 2. `piano_tick` (touch + audio + LED, a subset) installs fine; `breathe_tick` (wants
 //!    `pwm:0`) and `rogue_pin` (wants pin 6) are rejected at load.
-//! 3. `keys_tick` (v1) runs: on its first tick it draws five dim keys across the long axis
+//! 3. The microSD card's `BINARIC` folder is `dir:0`. `jukebox_tick` plays one pass of
+//!    `SONG.BIN` from it (writing its built-in tune there first if the file is missing), LED in
+//!    time. Put your own `SONG.BIN` on the card (`apps/gen_song.py`) to change the tune.
+//! 4. `keys_tick` (v1) runs: on its first tick it draws five dim keys across the long axis
 //!    (C D E G A); each tick it samples the panel, lights the pressed key on screen and on the
 //!    LED, and plays 40 ms of its note. The pressed key is state the app returns and the host
 //!    passes back in, so the app redraws only when it changes.
-//! 4. A two-finger tap applies the other version as an OTA at a quiescent boundary:
+//! 5. A two-finger tap applies the other version as an OTA at a quiescent boundary:
 //!    `keys_tick_v2` (C minor pentatonic an octave down, magenta to lime), and back. The host
 //!    restarts the tick count on a swap so the new version draws its own keys.
 //!
 //! Target board: Freenove FNK0104 (ESP32-S3, 2.8" ILI9341 240x320 on SPI2: SCK 12, MOSI 11,
 //! MISO 13, CS 10, DC 46, backlight 45). Touch: FT6336G at I2C 0x38, RST 18. Audio: ES8311 at
-//! I2C 0x18; both on SDA 16 / SCL 15. I2S MCLK 4, BCLK 5, WS 7, DOUT 8; amplifier enable GPIO1
+//! I2C 0x18; both on SDA 16 / SCL 15. microSD: SDMMC 4-bit, CLK 38, CMD 40, D0-D3 39 41 48 47. I2S MCLK 4, BCLK 5, WS 7, DOUT 8; amplifier enable GPIO1
 //! (active low). RGB LED: one WS2812 on GPIO42 (GRB, RMT channel 0).
 #![no_std]
 #![no_main]
@@ -30,10 +33,14 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
+#[path = "../sd.rs"]
+mod sd;
+
 use binaric_embed::{
     vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants, OtaApplyOutcome,
     OtaSlotManager, PinSet, ResourceId, SliceResolver, VmScratch, EFFECT_HW,
 };
+use embedded_sdmmc::{Mode, RawDirectory, VolumeIdx, VolumeManager};
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
@@ -48,6 +55,7 @@ use esp_hal::{
     i2c::master::{Config as I2cConfig, I2c},
     i2s::master::{Channels, DataFormat, I2s, I2sTxDmaTransfer, TdmConfig},
     main,
+    sdmmc::{Config as SdConfig, SdHostController, SlotConfig},
     rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator},
     time::{Instant, Rate},
     Blocking,
@@ -59,12 +67,18 @@ esp_bootloader_esp_idf::esp_app_desc!();
 static PIANO_V1: &[u8] = include_bytes!("../../apps/piano_tick.birc");
 static KEYS_V1: &[u8] = include_bytes!("../../apps/keys_tick.birc");
 static KEYS_V2: &[u8] = include_bytes!("../../apps/keys_tick_v2.birc");
+static JUKEBOX: &[u8] = include_bytes!("../../apps/jukebox_tick.birc");
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
-/// The compiled-in device policy (mirror of `devices/policies/fnk0104-keys.policy.json`).
+/// The compiled-in device policy (mirror of `devices/policies/fnk0104-sd.policy.json`).
 const TOUCH: u8 = 0;
 const DISPLAY: u8 = 0;
+/// `dir:0` = the `BINARIC` folder on the microSD card.
+const SONGS: u8 = 0;
+const SONGS_FOLDER: &str = "BINARIC";
+/// One pass of a 32-note song.
+const SONG_TICKS: i64 = 32;
 const SPEAKER: u8 = 0;
 const RGB_LED: u8 = 0;
 const ALLOWED_EFFECTS: u64 = EFFECT_HW;
@@ -77,6 +91,7 @@ const GRANTS: HwGrants = HwGrants {
     led: 1 << RGB_LED,
     touch: 1 << TOUCH,
     display: 1 << DISPLAY,
+    dir: 1 << SONGS,
 };
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -103,6 +118,7 @@ const NO_KEY: i64 = 7;
 const ERRNO_EIO: i64 = 5;
 const ERRNO_ENXIO: i64 = 6;
 const ERRNO_EINVAL: i64 = 22;
+const ERRNO_ENOENT: i64 = 2;
 
 const FUEL: u64 = 10_000;
 
@@ -179,10 +195,49 @@ impl Lcd<'_> {
     }
 }
 
+type Volumes<'d> = VolumeManager<sd::SdCard<'d>, sd::FixedClock, 4, 4, 1>;
+
+/// The FAT volume on the card and the folder `dir:0` maps to, kept open.
+struct Fs<'d> {
+    volumes: Volumes<'d>,
+    dir: RawDirectory,
+}
+
+impl Fs<'_> {
+    fn read(&self, name: &str, offset: i64, out: &mut [u8]) -> Result<usize, embedded_sdmmc::Error<sd::SdError>> {
+        let f = self.volumes.open_file_in_dir(self.dir, name, Mode::ReadOnly)?;
+        let res = (|| {
+            let len = self.volumes.file_length(f)?;
+            let Ok(offset) = u32::try_from(offset) else { return Ok(0) };
+            if offset >= len {
+                return Ok(0);
+            }
+            self.volumes.file_seek_from_start(f, offset)?;
+            let mut n = 0;
+            while n < out.len() && !self.volumes.file_eof(f)? {
+                n += self.volumes.read(f, &mut out[n..])?;
+            }
+            Ok(n)
+        })();
+        self.volumes.close_file(f)?;
+        res
+    }
+
+    fn write(&self, name: &str, data: &[u8]) -> Result<(), embedded_sdmmc::Error<sd::SdError>> {
+        let f = self.volumes.open_file_in_dir(self.dir, name, Mode::ReadWriteCreateOrTruncate)?;
+        let res = self.volumes.write(f, data);
+        self.volumes.close_file(f)?;
+        res
+    }
+}
+
 /// esp-hal backed host: one touch panel, one audio output and one LED strip, which is all the
 /// policy grants.
-struct Esp32S3Host<'d> {
+struct Esp32S3Host<'d, 's> {
     lcd: Lcd<'d>,
+    /// `None` without a usable card: the file contracts then report `EIO`.
+    fs: Option<Fs<'s>>,
+    file_ops: u32,
     rects: u32,
     /// I2C0, shared by the codec (configured once at boot) and the touch controller.
     i2c: I2c<'d, Blocking>,
@@ -200,7 +255,7 @@ struct Esp32S3Host<'d> {
     underruns: u32,
 }
 
-impl<'d> Esp32S3Host<'d> {
+impl<'d> Esp32S3Host<'d, '_> {
     fn tx(&mut self) -> &mut TxTransfer<'d> {
         self.tx.as_mut().expect("audio stream is only taken inside restart_audio")
     }
@@ -208,6 +263,16 @@ impl<'d> Esp32S3Host<'d> {
     /// The DMA ran dry and stopped: take the stream back, refill it with silence, restart.
     fn restart_audio(&mut self) -> Result<(), ()> {
         self.underruns += 1;
+        self.restart_stream()
+    }
+
+    /// Boot (codec, display, touch and card bring-up) can outlast the pre-filled silence, so
+    /// the stream is re-armed once before the first app runs; that is not an underrun.
+    fn rearm_audio(&mut self) -> Result<(), ()> {
+        if self.tx().is_done() { self.restart_stream() } else { Ok(()) }
+    }
+
+    fn restart_stream(&mut self) -> Result<(), ()> {
         let (i2s_tx, mut ring) = self.tx.take().ok_or(())?.stop();
         while ring.push(&SILENCE) > 0 {}
         self.tx = Some(i2s_tx.write(ring).map_err(|_| ())?);
@@ -252,7 +317,7 @@ impl<'d> Esp32S3Host<'d> {
     }
 }
 
-impl EmbedHost for Esp32S3Host<'_> {
+impl EmbedHost for Esp32S3Host<'_, '_> {
     fn stdout_write(&mut self, msg: &str) {
         println!("[app] {msg}");
     }
@@ -265,6 +330,42 @@ impl EmbedHost for Esp32S3Host<'_> {
     }
     fn mono_now_ns(&mut self) -> i64 {
         Instant::now().duration_since_epoch().as_micros() as i64 * 1_000
+    }
+    fn file_read(&mut self, dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
+        if dir != u16::from(SONGS) {
+            return (false, 0, ERRNO_ENXIO);
+        }
+        let Some(fs) = &self.fs else {
+            return (false, 0, ERRNO_EIO);
+        };
+        self.file_ops += 1;
+        match fs.read(name, offset, out) {
+            Ok(n) => (true, n, 0),
+            Err(embedded_sdmmc::Error::NotFound) => (false, 0, ERRNO_ENOENT),
+            Err(e) => {
+                println!("sd: read {name} failed: {e:?}");
+                (false, 0, ERRNO_EIO)
+            }
+        }
+    }
+    fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
+        if dir != u16::from(SONGS) {
+            return (false, ERRNO_ENXIO);
+        }
+        let Some(fs) = &self.fs else {
+            return (false, ERRNO_EIO);
+        };
+        self.file_ops += 1;
+        match fs.write(name, data) {
+            Ok(()) => {
+                println!("sd: wrote {SONGS_FOLDER}/{name} ({} B)", data.len());
+                (true, 0)
+            }
+            Err(e) => {
+                println!("sd: write {name} failed: {e:?}");
+                (false, ERRNO_EIO)
+            }
+        }
     }
     fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
         if display != u16::from(DISPLAY) {
@@ -426,10 +527,52 @@ fn es8311_init(i2c: &mut I2c<'_, Blocking>, delay: &Delay) -> Result<(), esp_hal
     clippy::large_stack_frames,
     reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
 )]
+fn run_jukebox(
+    mgr: &mut OtaSlotManager<2048>,
+    host: &mut Esp32S3Host<'_, '_>,
+    scratch: &mut VmScratch<160, 256>,
+    tick: i64,
+) -> Result<(bool, i64), EmbedError> {
+    mgr.begin_frame()?;
+    let img = mgr.active_image()?;
+    let out = vm_exec(
+        &img,
+        &[
+            HostArg::Cap(ResourceId::Audio(SPEAKER)),
+            HostArg::Cap(ResourceId::Led(RGB_LED)),
+            HostArg::Cap(ResourceId::Dir(SONGS)),
+            HostArg::I64(tick),
+        ],
+        host,
+        &SliceResolver(&[]),
+        scratch,
+        FUEL,
+    );
+    let res = match out {
+        Ok(o) => match o.as_slice() {
+            [
+                HostResult::Cap(ResourceId::Audio(a)),
+                HostResult::Cap(ResourceId::Led(l)),
+                HostResult::Cap(ResourceId::Dir(d)),
+                HostResult::Bool(ok),
+                HostResult::I64(err),
+            ] if *a == SPEAKER && *l == RGB_LED && *d == SONGS => Ok((*ok, *err)),
+            _ => Err(EmbedError::ArgMismatch),
+        },
+        Err(e) => Err(e),
+    };
+    mgr.end_frame_quiescent();
+    res
+}
+
+#[allow(
+    clippy::large_stack_frames,
+    reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
+)]
 fn run_tick(
     mgr: &mut OtaSlotManager<2048>,
-    host: &mut Esp32S3Host<'_>,
-    scratch: &mut VmScratch<160, 64>,
+    host: &mut Esp32S3Host<'_, '_>,
+    scratch: &mut VmScratch<160, 256>,
     tick: i64,
     key: i64,
 ) -> Result<(bool, i64, i64), EmbedError> {
@@ -576,8 +719,30 @@ fn main() -> ! {
     }
     let _backlight = Output::new(peripherals.GPIO45, Level::High, OutputConfig::default());
 
+    // microSD on the SDMMC host, slot 0, 4-bit. No card (or no FAT volume) is not fatal: the
+    // file contracts report EIO and everything else runs.
+    let sdhost = match SdHostController::new(peripherals.SDHOST, SdConfig::default()) {
+        Ok(h) => h,
+        Err(_) => halt("sdmmc host", EmbedError::ArgMismatch),
+    };
+    let fs = match sdhost.slot::<0>(SlotConfig::default()) {
+        Ok(slot) => {
+            let slot = slot
+                .with_clk(peripherals.GPIO38)
+                .with_cmd(peripherals.GPIO40)
+                .with_data0(peripherals.GPIO39)
+                .with_data1(peripherals.GPIO41)
+                .with_data2(peripherals.GPIO48)
+                .with_data3(peripherals.GPIO47);
+            mount_songs(slot, &delay)
+        }
+        Err(_) => None,
+    };
+
     let mut host = Esp32S3Host {
         lcd,
+        fs,
+        file_ops: 0,
         rects: 0,
         i2c,
         last_touch: 0,
@@ -593,11 +758,12 @@ fn main() -> ! {
     let _ = host.led_write(u16::from(RGB_LED), &[0, 0, 0]);
     println!(
         "binaric-esp32s3: policy effects=HW caps=[touch:{TOUCH}, audio:{SPEAKER}, led:{RGB_LED}, \
-         display:{DISPLAY}] pins=[] (FT6336G, ES8311 speaker, WS2812 on GPIO42, ILI9341)"
+         display:{DISPLAY}, dir:{SONGS}] pins=[] (FT6336G, ES8311 speaker, WS2812 on GPIO42, ILI9341, \
+         microSD /{SONGS_FOLDER})"
     );
 
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
-    let mut scratch: VmScratch<160, 64> = VmScratch::new();
+    let mut scratch: VmScratch<160, 256> = VmScratch::new();
 
     match mgr.install_initial(BREATHE) {
         Err(e) => println!("install breathe_tick (wants pwm:0): REJECTED {e:?}"),
@@ -612,6 +778,33 @@ fn main() -> ! {
         Err(e) => println!("ota rogue_pin (wants pin 6): REJECTED {e:?}"),
         Ok(_) => halt("rogue_pin was accepted", EmbedError::ArgMismatch),
     }
+    if host.rearm_audio().is_err() {
+        halt("audio re-arm", EmbedError::ArgMismatch);
+    }
+    // The jukebox: one pass of SONG.BIN from the card (its own unit: a different signature).
+    let mut juke: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    match juke.install_initial(JUKEBOX) {
+        Ok(_) => println!("install jukebox_tick: OK ({} B) - playing {SONGS_FOLDER}/SONG.BIN", JUKEBOX.len()),
+        Err(e) => halt("install jukebox_tick", e),
+    }
+    for t in 0..SONG_TICKS {
+        match run_jukebox(&mut juke, &mut host, &mut scratch, t) {
+            Ok((true, _)) => {}
+            Ok((false, err)) => {
+                println!("jukebox tick {t}: errno={err}");
+                if err == ERRNO_EIO && host.fs.is_none() {
+                    println!("jukebox: no card, skipping the song");
+                    break;
+                }
+            }
+            Err(e) => println!("jukebox tick {t}: exec error {e:?}"),
+        }
+    }
+    println!(
+        "jukebox: done (file_ops={}, notes={}, underruns={})",
+        host.file_ops, host.notes, host.underruns
+    );
+
     // ...but its signature differs from the keys app's, so this unit starts fresh with that.
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     match mgr.install_initial(KEYS_V1) {
@@ -659,6 +852,52 @@ fn main() -> ! {
             }
         }
         prev_touch = host.last_touch;
+    }
+}
+
+/// Brings the card up and opens (or creates) the songs folder on its first FAT volume.
+#[allow(
+    clippy::large_stack_frames,
+    reason = "runs once at boot; the volume manager moves into main's frame"
+)]
+fn mount_songs<'d>(slot: esp_hal::sdmmc::Slot<'d, 0, esp_hal::Blocking>, delay: &Delay) -> Option<Fs<'d>> {
+    let card = match sd::SdCard::init(slot, delay) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("sd: no card ({e:?}); dir:0 will report EIO");
+            return None;
+        }
+    };
+    println!(
+        "sd: card ready ({} MB, {})",
+        card.megabytes(),
+        if card.high_capacity() { "SDHC/SDXC" } else { "SDSC" }
+    );
+    let volumes: Volumes<'d> = VolumeManager::new_with_limits(card, sd::FixedClock, 0);
+    let opened = (|| {
+        let vol = volumes.open_raw_volume(VolumeIdx(0))?;
+        let root = volumes.open_root_dir(vol)?;
+        let dir = match volumes.open_dir(root, SONGS_FOLDER) {
+            Ok(d) => d,
+            Err(embedded_sdmmc::Error::NotFound) => {
+                volumes.make_dir_in_dir(root, SONGS_FOLDER)?;
+                println!("sd: created /{SONGS_FOLDER}");
+                volumes.open_dir(root, SONGS_FOLDER)?
+            }
+            Err(e) => return Err(e),
+        };
+        volumes.close_dir(root)?;
+        Ok(dir)
+    })();
+    match opened {
+        Ok(dir) => {
+            println!("sd: dir:0 = /{SONGS_FOLDER}");
+            Some(Fs { volumes, dir })
+        }
+        Err(e) => {
+            println!("sd: no usable FAT volume ({e:?}); dir:0 will report EIO");
+            None
+        }
     }
 }
 

@@ -4438,6 +4438,34 @@ fn vm_run_frame(
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
                     }
+                    PeriphOp::FileRead => {
+                        let name = read_str(&regs, inputs[1], image, pc, "file_read name")?;
+                        let offset = read_i64(&regs, inputs[2], image, pc, "file_read offset")?;
+                        let len = read_i64(&regs, inputs[3], image, pc, "file_read len")?;
+                        let (ok, data, err) =
+                            if !binaric_embed::is_short_name(&name) || offset < 0 || len < 0 {
+                                (false, Vec::new(), crate::interp::ERRNO_EINVAL)
+                            } else {
+                                host.file_read(*param, &name, offset, len)
+                            };
+                        let data = if ok { data } else { Vec::new() };
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::Bytes(data), image, pc)?;
+                        write_reg(&mut regs, outputs[3], Value::I64(err), image, pc)?;
+                    }
+                    PeriphOp::FileWrite => {
+                        let name = read_str(&regs, inputs[1], image, pc, "file_write name")?;
+                        let data = read_bytes(&regs, inputs[2], image, pc, "file_write data")?;
+                        let (ok, err) = if binaric_embed::is_short_name(&name) {
+                            host.file_write(*param, &name, &data)
+                        } else {
+                            (false, crate::interp::ERRNO_EINVAL)
+                        };
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
+                    }
                     PeriphOp::FillRect => {
                         let x = read_i64(&regs, inputs[1], image, pc, "fill_rect x")?;
                         let y = read_i64(&regs, inputs[2], image, pc, "fill_rect y")?;

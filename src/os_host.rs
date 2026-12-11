@@ -258,6 +258,18 @@ impl HostEnv for OsHost {
         r
     }
 
+    fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
+        let r = self.periph.file_read(dir, name, offset, len);
+        eprintln!("[dir sim] dir {dir} read {name} @{offset} len {len} -> ({}, {} B, {})", r.0, r.1.len(), r.2);
+        r
+    }
+
+    fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
+        let r = self.periph.file_write(dir, name, data);
+        eprintln!("[dir sim] dir {dir} write {name} ({} B) -> {r:?}", data.len());
+        r
+    }
+
     fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
         let r = self.periph.touch_read(panel);
         eprintln!("[touch sim] panel {panel} -> count {} at ({}, {})", r.1, r.2, r.3);

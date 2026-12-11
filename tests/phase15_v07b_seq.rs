@@ -99,6 +99,7 @@ fn orders(src: &str) -> [Vec<&'static str>; 3] {
         led: 1,
         touch: 0,
         display: 0,
+        dir: 0,
     };
     let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(grants);
     mgr.install_initial(&image.to_exec_bytes()).unwrap();

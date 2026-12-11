@@ -1,14 +1,15 @@
 # binaric-esp32s3
 
-The `#![no_std]` Binaric XIP VM (`crates/binaric-embed`) on a real ESP32-S3, as a **touch
-piano with a screen**: it reads the board's FT6336G touch panel, draws keys on its ILI9341
-display (SPI), lights its WS2812 RGB LED (RMT) and plays notes through its ES8311 codec
-(I2S + DMA), via esp-hal 1.2. No allocator, no RTOS.
+The `#![no_std]` Binaric XIP VM (`crates/binaric-embed`) on a real ESP32-S3, as a **jukebox and
+touch piano with a screen**: it plays a song from the microSD card, reads the board's FT6336G
+touch panel, draws keys on its ILI9341 display (SPI), lights its WS2812 RGB LED (RMT) and plays
+notes through its ES8311 codec (I2S + DMA), via esp-hal 1.2. No allocator, no RTOS.
 
 Target board: **Freenove FNK0104** (ESP32-S3, 2.8" ILI9341 display; see
 `devices/boards/freenove-fnk0104.board.json`). The compiled-in device policy grants effect `HW`
-and capabilities `touch:0`, `audio:0`, `led:0` and `display:0`, nothing else.
-`devices/policies/fnk0104-keys.policy.json` is the same policy for `binaric device check`.
+and capabilities `touch:0`, `audio:0`, `led:0`, `display:0` and `dir:0` (the `BINARIC` folder on
+the microSD card), nothing else. `devices/policies/fnk0104-sd.policy.json` is the same policy
+for `binaric device check`.
 
 The host owns the hardware. At boot it:
 - starts I2S0 (16 kHz, 16-bit stereo Philips, MCLK = 256 × fs on GPIO4, BCLK 5, WS 7, DOUT 8)
@@ -19,9 +20,16 @@ The host owns the hardware. At boot it:
 - checks the FT6336G answers at I2C 0x38 on the same bus (vendor id 0x11);
 - sets up RMT channel 0 on GPIO42 for the WS2812 (GRB, 80 MHz ticks);
 - initialises the ILI9341 on SPI2 at 40 MHz (SCK 12, MOSI 11, MISO 13, CS 10, DC 46; RGB565,
-  MADCTL 0x08) and turns on the backlight (GPIO45).
+  MADCTL 0x08) and turns on the backlight (GPIO45);
+- brings up the microSD card on the SDMMC host (4-bit, 20 MHz; CLK 38, CMD 40, D0-D3
+  39/41/48/47; `src/sd.rs`: SD init on esp-hal's raw host, single-block DMA through a bounce
+  buffer), mounts its first FAT volume with `embedded-sdmmc`, and opens `/BINARIC` (created
+  if missing) as `dir:0`. No card is not fatal: the file contracts then return `EIO`;
+- re-arms the audio stream (boot outlasts the pre-filled silence; that is not an underrun).
 
-The four contracts on the board:
+The contracts on the board:
+- `file_read(dir:0, name, offset, len)` / `file_write(dir:0, name, data)` on `/BINARIC`, 8.3
+  names only (checked before the host sees them). Missing files are `ENOENT`.
 - `touch_read(touch:0)` reads TD_STATUS and the first point (registers 0x02..0x06) in one
   burst; a count outside 1..=2 is read as untouched. Raw y grows toward the USB-C end.
 - `fill_rect(display:0, x, y, w, h, rgb565)` clips to 240x320 and streams the colour with
@@ -41,14 +49,18 @@ Boot sequence (serial log):
 2. `install breathe_tick (wants pwm:0): REJECTED HwDenied { family: 3, instance: 0 }`.
 3. `install piano_tick (touch + audio + led): OK`: a subset of the grants is fine.
 4. `ota rogue_pin (wants pin 6): REJECTED PinDenied(6)`.
-5. `install keys_tick v1: OK (1327 B)`. Tick 0 clears the panel and draws five dim keys
+5. `install jukebox_tick: OK (950 B)`: one pass of `/BINARIC/SONG.BIN`, LED in the note's
+   colour. On a fresh card it logs `sd: created /BINARIC` and `sd: wrote BINARIC/SONG.BIN
+   (256 B)` (the built-in Ode to Joy) first. Verified on the board with a 2 GB SDSC card:
+   `jukebox: done (file_ops=32, notes=64, underruns=0)` (one read per tick).
+6. `install keys_tick v1: OK (1327 B)`. Tick 0 clears the panel and draws five dim keys
    (C D E G A, 62 px bands with 2 px gaps; high notes at the USB end). Each tick runs
    touch -> draw -> LED -> 40 ms of the note, with a `seq` at each hand-off between devices
    (`apps/gen_keys.py` generates both versions). The pressed key is state: the app returns it
    (7 = none) and the host passes it back, so the app redraws only when it changes (the old
    key dim, the new one bright). Verified on the board: colours right, and the lit key is the
    one under the finger (MADCTL 0x08 lines the panel up with the touch controller).
-6. A two-finger tap hot-swaps `keys_tick_v2` (C minor pentatonic an octave down, magenta to
+7. A two-finger tap hot-swaps `keys_tick_v2` (C minor pentatonic an octave down, magenta to
    lime) at a quiescent boundary; the host restarts the tick count so v2 draws its own keys.
    Another tap goes back to v1.
 
@@ -59,6 +71,17 @@ Earlier revisions (kept as apps and in `phase14`):
 - `disco_tick*` lit the LED in time with the song (`audio:0` + `led:0`).
 - `piano_tick*` was the touch piano without the screen (`touch:0` + `audio:0` + `led:0`;
   orientation and the v2 swap verified on the board).
+
+## Your own song
+
+A song is up to 32 notes of 8 bytes (frequency, length, volume, LED colour). Make one with
+note names (`R` is a rest; the number after `:` is beats of 150 ms):
+
+```sh
+python3 apps/gen_song.py "C5:2 E5:2 G5:2 C6:4 R:2" -o SONG.BIN
+```
+
+and copy it to `BINARIC/SONG.BIN` on the card. The next boot plays it.
 
 ## Build / flash
 

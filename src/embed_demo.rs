@@ -303,6 +303,7 @@ fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
         binaric_embed::ResourceId::Led(n) => ResourceId::Led(u16::from(n)),
         binaric_embed::ResourceId::Touch(n) => ResourceId::Touch(u16::from(n)),
         binaric_embed::ResourceId::Display(n) => ResourceId::Display(u16::from(n)),
+        binaric_embed::ResourceId::Dir(n) => ResourceId::Dir(u16::from(n)),
         binaric_embed::ResourceId::I2c(n) => ResourceId::I2c(u16::from(n)),
         binaric_embed::ResourceId::Spi(n) => ResourceId::Spi(u16::from(n)),
     }

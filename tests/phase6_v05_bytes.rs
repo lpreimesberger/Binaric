@@ -157,6 +157,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Touch(n) => EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Display(n) => EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Dir(n) => EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8")),
     }
 }
 
@@ -196,6 +197,7 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::Led(n) => ResourceId::Led(u16::from(n)),
         EmbedResourceId::Touch(n) => ResourceId::Touch(u16::from(n)),
         EmbedResourceId::Display(n) => ResourceId::Display(u16::from(n)),
+        EmbedResourceId::Dir(n) => ResourceId::Dir(u16::from(n)),
     }
 }
 

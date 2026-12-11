@@ -166,6 +166,7 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
         ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(*n).expect("embed hw instances are u8")),
         ResourceId::Touch(n) => EmbedResourceId::Touch(u8::try_from(*n).expect("embed hw instances are u8")),
         ResourceId::Display(n) => EmbedResourceId::Display(u8::try_from(*n).expect("embed hw instances are u8")),
+        ResourceId::Dir(n) => EmbedResourceId::Dir(u8::try_from(*n).expect("embed hw instances are u8")),
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),
     }

@@ -38,8 +38,29 @@ pub const PERIPH_TONE_PLAY: u8 = 5;
 pub const PERIPH_LED_WRITE: u8 = 6;
 pub const PERIPH_TOUCH_READ: u8 = 7;
 pub const PERIPH_FILL_RECT: u8 = 8;
+pub const PERIPH_FILE_READ: u8 = 9;
+pub const PERIPH_FILE_WRITE: u8 = 10;
 /// `errno` returned when a request is malformed (e.g. negative read length).
 pub const ERRNO_EINVAL: i64 = 22;
+pub const ERRNO_ENOENT: i64 = 2;
+pub const ERRNO_EIO: i64 = 5;
+pub const ERRNO_EFBIG: i64 = 27;
+pub const ERRNO_ENOSPC: i64 = 28;
+
+/// File names inside a `Cap<Dir(n)>`: FAT 8.3 short names (1-8 chars, optional `.` and 1-3
+/// chars; `A-Z`, `0-9`, `_`, `-`, either case). No separators, so a name can never leave the
+/// granted directory. Every engine checks this before calling the host.
+pub fn is_short_name(name: &str) -> bool {
+    let ok = |part: &str, max: usize| {
+        !part.is_empty()
+            && part.len() <= max
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    match name.split_once('.') {
+        Some((base, ext)) => ok(base, 8) && ok(ext, 3),
+        None => ok(name, 8),
+    }
+}
 
 pub const MAX_INSTRS: usize = 512;
 pub const MAX_STRS: usize = 32;
@@ -104,6 +125,8 @@ pub enum ResourceId {
     Touch(u8),
     /// One display panel (HW tier, output).
     Display(u8),
+    /// One directory of host storage (e.g. a folder on an SD card), files by 8.3 name.
+    Dir(u8),
 }
 
 impl ResourceId {
@@ -147,6 +170,7 @@ impl ResourceId {
             (7, n) if n <= u8::MAX as u16 => Ok(Self::Led(n as u8)),
             (8, n) if n <= u8::MAX as u16 => Ok(Self::Touch(n as u8)),
             (9, n) if n <= u8::MAX as u16 => Ok(Self::Display(n as u8)),
+            (10, n) if n <= u8::MAX as u16 => Ok(Self::Dir(n as u8)),
             _ => Err(EmbedError::BadParamResource(family, param)),
         }
     }
@@ -583,6 +607,8 @@ pub struct HwGrants {
     pub touch: u32,
     /// Display panels (bit n = `display:n`).
     pub display: u32,
+    /// Storage directories (bit n = `dir:n`).
+    pub dir: u32,
 }
 
 impl HwGrants {
@@ -595,6 +621,7 @@ impl HwGrants {
         led: 0,
         touch: 0,
         display: 0,
+        dir: 0,
     };
 
     const fn mask_has(mask: u32, n: u8) -> bool {
@@ -617,6 +644,7 @@ impl HwGrants {
             ResourceId::Led(n) => (7, n, Self::mask_has(self.led, n)),
             ResourceId::Touch(n) => (8, n, Self::mask_has(self.touch, n)),
             ResourceId::Display(n) => (9, n, Self::mask_has(self.display, n)),
+            ResourceId::Dir(n) => (10, n, Self::mask_has(self.dir, n)),
             _ => return Ok(()),
         };
         if ok {
@@ -1472,6 +1500,16 @@ pub trait EmbedHost {
     /// Plays a sine tone on audio output `out` (`freq_hz == 0` is a rest); returns once it is
     /// queued. `(ok, errno)`.
     fn tone_play(&mut self, _out: u16, _freq_hz: i64, _duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Reads up to `out.len()` bytes of file `name` (a valid 8.3 name) in directory `dir`,
+    /// from byte `offset`: `(ok, bytes_written_to_out, errno)`. Short at end of file;
+    /// `ENOENT` if the file does not exist.
+    fn file_read(&mut self, _dir: u16, _name: &str, _offset: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    /// Creates or replaces file `name` in directory `dir` with `data`: `(ok, errno)`.
+    fn file_write(&mut self, _dir: u16, _name: &str, _data: &[u8]) -> (bool, i64) {
         (false, 38)
     }
     /// Fills a rectangle on display `display` with an RGB565 colour, clipped: `(ok, errno)`.
@@ -3446,6 +3484,8 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
         PERIPH_LED_WRITE => Ok((2, 3)),
         PERIPH_TOUCH_READ => Ok((1, 6)),
         PERIPH_FILL_RECT => Ok((6, 3)),
+        PERIPH_FILE_READ => Ok((4, 4)),
+        PERIPH_FILE_WRITE => Ok((3, 3)),
         other => Err(EmbedError::BadOpcode(other)),
     }
 }
@@ -3508,6 +3548,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
         PERIPH_LED_WRITE => ResourceId::Led(param),
         PERIPH_TOUCH_READ => ResourceId::Touch(param),
         PERIPH_FILL_RECT => ResourceId::Display(param),
+        PERIPH_FILE_READ | PERIPH_FILE_WRITE => ResourceId::Dir(param),
         _ => ResourceId::Pin(param),
     };
     let inst = u16::from(param);
@@ -3544,6 +3585,59 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        PERIPH_FILE_WRITE => {
+            let name_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let name = resolve_str_ref(name_slot, image, scratch, pc_u32)?;
+            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let (ok, err) = if is_short_name(name) {
+                host.file_write(inst, name, data)
+            } else {
+                (false, ERRNO_EINVAL)
+            };
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        PERIPH_FILE_READ => {
+            // The name is copied out first (8.3 is at most 12 bytes), so the file data can be
+            // written into the free arena without overlapping any borrow.
+            let name_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let offset = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let len = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let mut name_buf = [0u8; 12];
+            let name_len = {
+                let name = resolve_str_ref(name_slot, image, scratch, pc_u32)?;
+                if is_short_name(name) {
+                    name_buf[..name.len()].copy_from_slice(name.as_bytes());
+                    name.len()
+                } else {
+                    0
+                }
+            };
+            let off = scratch.str_used;
+            let avail = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = if name_len == 0 || offset < 0 || len < 0 {
+                (false, 0, ERRNO_EINVAL)
+            } else {
+                let len = usize::try_from(len).unwrap_or(usize::MAX);
+                if len > avail {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                let name = str::from_utf8(&name_buf[..name_len]).map_err(|_| EmbedError::InvalidUtf8)?;
+                let (_, free) = scratch.str_arena.split_at_mut(off);
+                let (ok, n, err) = host.file_read(inst, name, offset, &mut free[..len]);
+                if n > len {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                (ok, n, err)
+            };
+            let data = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
         }
         PERIPH_FILL_RECT => {
             let x = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;

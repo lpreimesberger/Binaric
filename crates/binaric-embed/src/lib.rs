@@ -5586,20 +5586,26 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
         if env.target != trust.target {
             return self.reject(EmbedError::TargetMismatch);
         }
-        let Some(key) = trust
-            .keys
-            .iter()
-            .find(|k| k.alg == env.alg && bota_key_id(k.public_key) == env.key_id)
-        else {
+        // The key id only narrows the search: every trusted key that matches it is tried, so a
+        // key sharing those 8 bytes cannot shadow the real one, whatever the list order.
+        let matches = |k: &&TrustedKey| k.alg == env.alg && bota_key_id(k.public_key) == env.key_id;
+        if !trust.keys.iter().any(|k| matches(&k)) {
             return self.reject(EmbedError::UnknownKey);
-        };
+        }
         if env.seq <= trust.last_seq {
             return self.reject(EmbedError::Rollback { seq: env.seq, last: trust.last_seq });
         }
         if let Err(e) = self.precheck(env.birc) {
             return self.reject(e);
         }
-        if let Err(e) = verify_bota_signature(env.alg, key.public_key, env.signed, env.signature) {
+        let mut verdict = Err(EmbedError::UnknownKey);
+        for key in trust.keys.iter().filter(matches) {
+            verdict = verify_bota_signature(env.alg, key.public_key, env.signed, env.signature);
+            if verdict.is_ok() {
+                break;
+            }
+        }
+        if let Err(e) = verdict {
             return self.reject(e);
         }
         let outcome = self.apply_checked(env.birc)?;

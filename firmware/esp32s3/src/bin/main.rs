@@ -87,6 +87,19 @@ static TRUSTED_KEYS: [TrustedKey; 2] = [
 ];
 const BOARD_ID: [u8; 8] = bota_target("fnk0104");
 
+/// The update channel on the card (`/BINARIC`): a new update arrives as `UPDATE.BOT`; the one
+/// running is kept as `ACTIVE.BOT` and re-verified at every boot; `OTASEQ.BIN` holds the last
+/// accepted sequence number (4 bytes, LE). A card is not tamper-proof storage for that counter;
+/// a product would keep it in eFuse or encrypted flash.
+const UPDATE_FILE: &str = "UPDATE.BOT";
+const ACTIVE_FILE: &str = "ACTIVE.BOT";
+const SEQ_FILE: &str = "OTASEQ.BIN";
+/// Largest BOTA a 2 KB slot can take: header + image + ML-DSA-87 signature.
+const BOTA_MAX: usize = 32 + 2048 + 4627;
+/// Demo: on a card that has never taken an update, write `canvas_v2.bota` as `UPDATE.BOT`, as if
+/// it had just been downloaded, so the channel can be exercised without moving the card.
+const SEED_UPDATE: bool = true;
+
 /// What the board runs after the boot checks.
 #[allow(dead_code, reason = "one mode is compiled in; the others stay buildable")]
 #[derive(PartialEq, Eq)]
@@ -276,6 +289,10 @@ impl Fs<'_> {
         let res = self.volumes.write(f, data);
         self.volumes.close_file(f)?;
         res
+    }
+
+    fn remove(&self, name: &str) -> Result<(), embedded_sdmmc::Error<sd::SdError>> {
+        self.volumes.delete_entry_in_dir(self.dir, name)
     }
 }
 
@@ -851,7 +868,8 @@ fn main() -> ! {
         BootApp::Sketch => run_sketch(&mut host, &mut scratch),
         BootApp::Echo => run_echo(&mut host, &mut scratch),
         BootApp::Canvas => {
-            let mut canvas = ota_self_test(&mut host);
+            ota_self_test(&mut host);
+            let mut canvas = canvas_from_card(&mut host);
             run_canvas(&mut host, &mut scratch, &mut canvas)
         }
         BootApp::Piano => {}
@@ -982,18 +1000,17 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
 
 /// Signed-update self-test: installs canvas v1, then offers it updates that must be refused
 /// (unsigned, tampered, a stranger's key, wrong board) and two that must be accepted (ML-DSA-87
-/// and Ed25519), timing each signature check, then a replay. Shows the results on the panel
-/// and returns the manager, now running the signed canvas v2.
+/// and Ed25519), timing each signature check, then a replay. Shows the results on the panel.
+/// Its sequence numbers live only in memory, so it runs the same on every boot.
 #[allow(
     clippy::large_stack_frames,
     reason = "the slot manager and a copy of one update live here; ML-DSA-87 verify needs its own stack too"
 )]
-fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) -> OtaSlotManager<2048> {
+fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) {
     let trust = OtaTrust { target: BOARD_ID, keys: &TRUSTED_KEYS, last_seq: 0 };
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS).with_trust(trust);
-    match mgr.install_initial(CANVAS) {
-        Ok(_) => println!("install canvas_tick: OK ({} B) - quiet mode, draws to {SONGS_FOLDER}/SKETCH.BIN", CANVAS.len()),
-        Err(e) => halt("install canvas_tick", e),
+    if let Err(e) = mgr.install_initial(CANVAS) {
+        halt("install canvas_tick", e);
     }
     // A copy of the ML-DSA update with one bit of its signature flipped, and one re-targeted.
     let mut tampered = [0u8; 6668];
@@ -1072,6 +1089,67 @@ fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) -> OtaSlotManager<2048> {
         mgr.last_seq()
     );
     Delay::new().delay_millis(4000);
+}
+
+/// Reads a whole small file from the card into `buf`; `None` if it is missing or too big.
+fn card_file<'b>(host: &mut Esp32S3Host<'_, '_>, name: &str, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    let (ok, n, _) = host.file_read(u16::from(SONGS), name, 0, buf);
+    // A file that fills the buffer may be longer than it: treat it as too big.
+    (ok && n < buf.len()).then(|| &buf[..n])
+}
+
+/// The canvas the card says to run: v1 from flash, then the update in `ACTIVE.BOT` (signature
+/// checked again), then a new `UPDATE.BOT` if one arrived. An accepted update becomes
+/// `ACTIVE.BOT` and its sequence number is written to `OTASEQ.BIN`; a refused one is deleted.
+#[allow(
+    clippy::large_stack_frames,
+    reason = "the slot manager and one update buffer live here; ML-DSA-87 verify needs its own stack too"
+)]
+fn canvas_from_card(host: &mut Esp32S3Host<'_, '_>) -> OtaSlotManager<2048> {
+    let mut buf = [0u8; BOTA_MAX + 1];
+    let stored = card_file(host, SEQ_FILE, &mut buf)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes);
+    let has_active = card_file(host, ACTIVE_FILE, &mut buf).is_some();
+    if SEED_UPDATE && stored == 0 && !has_active && card_file(host, UPDATE_FILE, &mut buf).is_none() {
+        let (ok, _) = host.file_write(u16::from(SONGS), UPDATE_FILE, CANVAS_V2_MLDSA);
+        println!("ota channel: seeded {UPDATE_FILE} with canvas v2 (ok={ok})");
+    }
+    // ACTIVE.BOT carries the stored sequence number itself, so trust starts one below it.
+    let start = if has_active { stored.saturating_sub(1) } else { stored };
+    let trust = OtaTrust { target: BOARD_ID, keys: &TRUSTED_KEYS, last_seq: start };
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS).with_trust(trust);
+    match mgr.install_initial(CANVAS) {
+        Ok(_) => println!("install canvas_tick: OK ({} B) - quiet mode, draws to {SONGS_FOLDER}/SKETCH.BIN", CANVAS.len()),
+        Err(e) => halt("install canvas_tick", e),
+    }
+    println!("ota channel: last accepted seq {stored}");
+    if let Some(active) = has_active.then(|| card_file(host, ACTIVE_FILE, &mut buf)).flatten() {
+        let t = Instant::now();
+        match mgr.apply_ota_signed(active) {
+            Ok(_) => println!("ota channel: {ACTIVE_FILE} re-verified in {} ms, running seq {stored}", t.elapsed().as_millis()),
+            Err(e) => println!("ota channel: {ACTIVE_FILE} REFUSED ({e:?}); running the built-in canvas"),
+        }
+    }
+    if let Some(update) = card_file(host, UPDATE_FILE, &mut buf) {
+        let t = Instant::now();
+        let res = mgr.apply_ota_signed(update);
+        let ms = t.elapsed().as_millis();
+        match res {
+            Ok(_) => {
+                let seq = mgr.last_seq().unwrap_or(0);
+                let saved = host.file_write(u16::from(SONGS), ACTIVE_FILE, update).0
+                    && host.file_write(u16::from(SONGS), SEQ_FILE, &seq.to_le_bytes()).0;
+                let removed = host.fs.as_ref().is_some_and(|fs| fs.remove(UPDATE_FILE).is_ok());
+                println!("ota channel: {UPDATE_FILE} accepted in {ms} ms: seq {seq} (saved={saved}, removed={removed})");
+            }
+            Err(e) => {
+                // A refused update is discarded like a bad download; the log says why.
+                let removed = host.fs.as_ref().is_some_and(|fs| fs.remove(UPDATE_FILE).is_ok());
+                println!("ota channel: {UPDATE_FILE} REFUSED in {ms} ms ({e:?}); removed={removed}");
+            }
+        }
+    }
     mgr
 }
 

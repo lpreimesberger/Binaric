@@ -291,6 +291,15 @@ offset  size  field
 - **Tooling:** `binaric ota sign <app.birc> --key <k.bkey.json> --target <id> --seq <n> -o
   <app.bota>` and `binaric ota verify <app.bota> --trust <k.bpub.json> [--target <id>]`, using
   the same key files as `bundle keygen` / `bundle sign`.
+- **Key ids only narrow the search.** Every trusted key with the envelope's algorithm and key id
+  is tried, so a key that shares those 8 bytes cannot shadow the real one, whatever the list
+  order (found by the adversarial suite, `phase16b`).
+- **Host side:** a device policy may name a `target` (board id). `ota_apply` and `binaric device
+  check` recognise a `BOTA` by its magic and check the image inside against the policy
+  (effects, entry caps, pins), then target and signature against the policy's `trust` keys,
+  whatever `require_signed` says. A policy without `target` accepts no `BOTA`. The host keeps no
+  sequence numbers; the device does. `devices/policies/fnk0104-signed.policy.json` is the
+  FNK0104 with its two dev keys.
 
 #### Board file
 

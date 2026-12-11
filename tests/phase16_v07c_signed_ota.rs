@@ -179,3 +179,41 @@ fn fnk0104_demo_updates_are_current_and_trusted() {
         assert_eq!(report.verdict, verdict, "{file}");
     }
 }
+
+/// The std host's `ota_apply` and `binaric device check` take `BOTA` under a device policy:
+/// policy on the image first, then target and signature against the policy's trust keys.
+#[test]
+fn host_policy_checks_bota() {
+    use binaric::device::{DevicePolicy, OTA_ERR_CAP_DENIED, OTA_ERR_MALFORMED, OTA_ERR_SIGNATURE};
+    use binaric::interp::{HostEnv, RecordingHost};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let signed = DevicePolicy::load(&root.join("devices/policies/fnk0104-signed.policy.json")).unwrap();
+    assert_eq!(signed.target.as_deref(), Some("fnk0104"));
+    let file = |n: &str| std::fs::read(root.join("firmware/esp32s3/apps").join(n)).unwrap();
+
+    for n in ["canvas_v2.bota", "canvas_v2_ed.bota"] {
+        let r = signed.check_bytes(&file(n));
+        assert!(r.accepted(), "{n}: {r:?}");
+        assert_eq!(r.trusted_signers.len(), 1);
+    }
+    assert_eq!(signed.check_bytes(&file("canvas_v2_stranger.bota")).code(), OTA_ERR_SIGNATURE);
+    let mut bad = file("canvas_v2.bota");
+    bad.truncate(100);
+    assert_eq!(signed.check_bytes(&bad).code(), OTA_ERR_MALFORMED);
+
+    // Policy before signature: without dir:0 the trusted update is a cap violation.
+    let mut no_dir = signed.clone();
+    no_dir.caps.remove("dir:0");
+    let r = no_dir.check_bytes(&file("canvas_v2.bota"));
+    assert_eq!(r.code(), OTA_ERR_CAP_DENIED);
+    assert_eq!(r.violations.len(), 1);
+    // No target, no BOTA.
+    let sd = DevicePolicy::load(&root.join("devices/policies/fnk0104-sd.policy.json")).unwrap();
+    assert_eq!(sd.check_bytes(&file("canvas_v2.bota")).code(), OTA_ERR_SIGNATURE);
+
+    // ota_apply on the std host stages only what the policy accepts.
+    let mut host = RecordingHost { ota_policy: Some(signed), ..Default::default() };
+    assert_eq!(host.ota_apply(&file("canvas_v2.bota")), (true, 0));
+    assert_eq!(host.ota_apply(&file("canvas_v2_stranger.bota")), (false, OTA_ERR_SIGNATURE));
+    assert_eq!(host.ota_staged.len(), 1);
+}

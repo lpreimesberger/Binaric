@@ -1,0 +1,23 @@
+{
+  "format": "binaric-device-policy/1",
+  "device": "fnk0104-signed",
+  "note": "The FNK0104 with signed updates: the caps of fnk0104-sd, and BOTA images for board id fnk0104 signed by one of its two dev keys (the public halves the firmware compiles in).",
+  "board": "../boards/freenove-fnk0104.board.json",
+  "allow_effects": [
+    "hw"
+  ],
+  "caps": [
+    "touch:0",
+    "audio:0",
+    "led:0",
+    "display:0",
+    "dir:0"
+  ],
+  "pins": [],
+  "require_signed": true,
+  "trust": [
+    "../keys/fnk0104-mldsa87.bpub.json",
+    "../keys/fnk0104-ed25519.bpub.json"
+  ],
+  "target": "fnk0104"
+}

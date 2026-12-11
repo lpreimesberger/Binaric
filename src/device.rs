@@ -185,6 +185,9 @@ struct PolicyFileJson {
     /// `.bpub.json` paths, relative to the policy file.
     #[serde(default)]
     trust: Vec<String>,
+    /// Board id this device accepts signed images (`BOTA`) for, e.g. `"fnk0104"`.
+    #[serde(default)]
+    target: Option<String>,
 }
 
 /// What one device permits.
@@ -197,6 +200,8 @@ pub struct DevicePolicy {
     pub require_signed: bool,
     pub trust: Vec<TrustedPubKey>,
     pub board: Option<Board>,
+    /// Board id for signed device images (`BOTA`). Without it every `BOTA` is refused.
+    pub target: Option<String>,
 }
 
 fn parse_effect(name: &str) -> Option<EffectMask> {
@@ -256,6 +261,7 @@ impl DevicePolicy {
             require_signed: f.require_signed,
             trust,
             board,
+            target: f.target,
         };
         policy
             .validate()
@@ -338,9 +344,12 @@ impl DevicePolicy {
         out
     }
 
-    /// Parses `raw` as a `.bnr` and checks it. A parse failure is reported as
-    /// [`Violation::Malformed`].
+    /// Parses `raw` as a signed device image (`BOTA`, by its magic) or a `.bnr` and checks
+    /// it. A parse failure is reported as [`Violation::Malformed`].
     pub fn check_bytes(&self, raw: &[u8]) -> PolicyReport {
+        if raw.starts_with(binaric_embed::BOTA_MAGIC) {
+            return self.check_bota(raw);
+        }
         match Bundle::from_bytes(raw) {
             Ok(bundle) => self.check_bundle(&bundle),
             Err(e) => PolicyReport::from_violations(
@@ -400,6 +409,55 @@ impl DevicePolicy {
             });
         }
         PolicyReport::from_violations(&self.device, roots, violations).with_signers(signers)
+    }
+
+    /// Checks a signed device image (`BOTA`): the BIRC inside against policy (effects, entry
+    /// caps, pins), then target and signature against `trust`. A `BOTA` is always checked
+    /// against trust, whatever `require_signed` says. The host does not track sequence
+    /// numbers; the device does (`OtaTrust::last_seq`).
+    pub fn check_bota(&self, raw: &[u8]) -> PolicyReport {
+        let malformed = |reason: String| {
+            PolicyReport::from_violations(&self.device, Vec::new(), vec![Violation::Malformed { reason }])
+        };
+        let env = match binaric_embed::parse_bota(raw) {
+            Ok(env) => env,
+            Err(e) => return malformed(format!("BOTA envelope: {e:?}")),
+        };
+        let image = match crate::bytecode::BytecodeImage::from_bytes(env.birc) {
+            Ok(img) => img,
+            Err(e) => return malformed(format!("BOTA image: {e}")),
+        };
+        let root = "birc".to_string();
+        let granted = self.granted_cap_names();
+        let mut violations = Vec::new();
+        let extra = EffectMask(image.declared_effects.0 & !self.allow_effects.0);
+        if !extra.is_pure() {
+            violations.push(Violation::EffectDenied { root: root.clone(), effects: format_effect_names(extra) });
+        }
+        for ty in &image.arg_types {
+            let crate::ir::Type::Cap(res) = ty else { continue };
+            let cap = res.name().into_owned();
+            if granted.contains(&cap) {
+                continue;
+            }
+            violations.push(match res {
+                ResourceId::Pin(pin) => Violation::PinDenied { root: root.clone(), pin: *pin },
+                _ => Violation::CapDenied { root: root.clone(), cap },
+            });
+        }
+        // Signatures run after policy and can only add violations, never remove them.
+        let mut signers = Vec::new();
+        match &self.target {
+            None => violations.push(Violation::Signature {
+                reason: "this policy has no \"target\", so it accepts no BOTA image".to_string(),
+            }),
+            Some(target) => match crate::bota::verify_bota(raw, &self.trust, Some(target)) {
+                Ok(r) if r.verdict == "trusted" => signers.push(r.key_id),
+                Ok(r) => violations.push(Violation::Signature { reason: format!("BOTA: {}", r.verdict) }),
+                Err(e) => violations.push(Violation::Signature { reason: e }),
+            },
+        }
+        PolicyReport::from_violations(&self.device, vec![root], violations).with_signers(signers)
     }
 }
 

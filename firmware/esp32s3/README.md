@@ -143,9 +143,36 @@ number, signed with ML-DSA-87 or Ed25519.
   than twice as fast as Ed25519: ML-DSA verification is mostly SHAKE hashing and small-integer
   arithmetic, which suits the Xtensa core, while Ed25519 runs `curve25519-dalek`'s portable
   32-bit backend.
-- **Sequence numbers** live in memory here, so every boot starts from 0 and the demo can run
-  again. A real update channel must store the last accepted sequence number (for example on the
-  card) and pass it to `OtaTrust::last_seq` at boot.
+- **Sequence numbers** in the self-test live in memory, so it runs the same on every boot.
+
+### The update channel on the card
+
+After the self-test the board takes its canvas from the card, in `/BINARIC`:
+
+1. It reads `OTASEQ.BIN`, the last accepted sequence number (missing means 0), and installs
+   canvas v1 from flash.
+2. If `ACTIVE.BOT` exists, the update applied earlier, it checks that file's signature again
+   and runs it. The slots are RAM, so this is how an update survives a reboot, and a file
+   edited on the card is refused.
+3. If `UPDATE.BOT` exists, it applies it like any update: newer sequence numbers only. If the
+   update is accepted, the board saves it as `ACTIVE.BOT`, writes its sequence number to
+   `OTASEQ.BIN` and deletes `UPDATE.BOT`. If it is refused, the board deletes it and logs why.
+
+To update the board, copy a signed `.bota` to the card as `/BINARIC/UPDATE.BOT`. `SEED_UPDATE`
+(on) does this for you on a card that has never taken an update, writing `canvas_v2.bota`, as if
+it had just been downloaded.
+
+Verified on the board over five boots:
+- A partial `UPDATE.BOT`, left by a failed write, was refused (`BadEnvelope`) and deleted.
+- The seeded ML-DSA update was accepted in 54 ms and saved.
+- On the next boot `ACTIVE.BOT` was re-verified in 54 ms and canvas v2 ran.
+
+**Limit:** the card is not tamper-proof storage for the counter. Anyone who can edit the card
+can reset `OTASEQ.BIN` and replay an older signed update. A product would keep the counter in
+eFuse or encrypted flash. They still cannot run anything unsigned.
+
+Multi-block SD writes needed a fix for this. While a card programs a block it can miss a status
+poll, so `wait_ready` now treats a timed-out poll as "still busy", and block writes retry.
 
 Firmware size grew from 237 KB to 327 KB with both verifiers.
 

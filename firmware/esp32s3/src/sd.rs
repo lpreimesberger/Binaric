@@ -132,11 +132,14 @@ impl<'d> SdCard<'d> {
         if self.block_addressed { idx } else { idx * 512 }
     }
 
-    /// Polls SEND_STATUS until the card is back in `tran` with READY_FOR_DATA.
+    /// Polls SEND_STATUS until the card is back in `tran` with READY_FOR_DATA. While a card
+    /// programs a block it may not answer at all, so a timed-out poll means "still busy".
     fn wait_ready(&self, slot: &mut Slot<'_, 0, Blocking>) -> Result<(), SdError> {
         for _ in 0..50_000 {
-            let st = cmd(slot, 13, self.rca_arg, ResponseLen::Short, true, false)?[0];
-            if st & (1 << 8) != 0 && (st >> 9) & 0xF == 4 {
+            let Ok(r) = cmd(slot, 13, self.rca_arg, ResponseLen::Short, true, false) else {
+                continue;
+            };
+            if r[0] & (1 << 8) != 0 && (r[0] >> 9) & 0xF == 4 {
                 return Ok(());
             }
         }
@@ -182,7 +185,16 @@ impl BlockDevice for SdCard<'_> {
         for (i, block) in blocks.iter().enumerate() {
             let addr = self.addr(start.0 + i as u32);
             buf.get_mut().copy_from_slice(&block.contents);
-            slot.write_blocks_blocking(24, addr, buf.get_mut().unsize(), 512, 1)?; // WRITE_BLOCK
+            // WRITE_BLOCK, retried: a card still busy with the previous block can miss it.
+            let mut tries = 0;
+            loop {
+                self.wait_ready(&mut slot)?;
+                match slot.write_blocks_blocking(24, addr, buf.get_mut().unsize(), 512, 1) {
+                    Ok(_) => break,
+                    Err(e) if tries >= 3 => return Err(e.into()),
+                    Err(_) => tries += 1,
+                }
+            }
             self.wait_ready(&mut slot)?;
         }
         Ok(())

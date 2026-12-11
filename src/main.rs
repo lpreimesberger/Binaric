@@ -91,6 +91,7 @@ fn run_cli() -> Result<(), String> {
         Some("store") => cmd_store(&args[2..]),
         Some("bundle") => cmd_bundle(&args[2..]),
         Some("device") => cmd_device(&args[2..]),
+        Some("ota") => cmd_ota(&args[2..]),
         Some("bytecode") => cmd_bytecode(&args[2..]),
         Some("emit-ll") => cmd_emit_ll(&args[2..]),
         Some("compile") => cmd_compile(&args[2..]),
@@ -108,6 +109,8 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
+        "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
+        "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
         "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
@@ -2080,6 +2083,79 @@ fn bundle_help() -> String {
         "      Print roots/IMPORTS/metadata, canonical graph JSON schema v1, or S-expr for one subgraph",
     ]
     .join("\n")
+}
+
+fn ota_help() -> String {
+    [
+        "binaric ota: signed device images (BOTA)",
+        "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
+        "      Wrap a BIRC image for one board with a sequence number, signed with a bundle key",
+        "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
+        "      Check the envelope and the signature against trusted keys (exit 1 unless trusted)",
+    ]
+    .join("\n")
+}
+
+fn cmd_ota(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str);
+    if matches!(sub, None | Some("help" | "--help" | "-h")) {
+        println!("{}", ota_help());
+        return Ok(());
+    }
+    let mut input: Option<&String> = None;
+    let (mut key, mut target, mut seq, mut out) = (None, None, None, None);
+    let mut trust: Vec<&String> = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        let val = || args.get(i + 1).ok_or_else(|| format!("{} needs a value", args[i]));
+        match args[i].as_str() {
+            "--key" => key = Some(val()?),
+            "--target" => target = Some(val()?),
+            "--seq" => seq = Some(val()?.parse::<u32>().map_err(|e| format!("--seq: {e}"))?),
+            "-o" | "--out" => out = Some(val()?),
+            "--trust" => trust.push(val()?),
+            flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}' for ota\n{}", ota_help())),
+            _ if input.is_none() => {
+                input = Some(&args[i]);
+                i += 1;
+                continue;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 2;
+    }
+    let input = input.ok_or_else(ota_help)?;
+    let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    match sub {
+        Some("sign") => {
+            let (Some(key), Some(target), Some(seq), Some(out)) = (key, target, seq, out) else {
+                return Err(format!("ota sign needs --key, --target, --seq and -o\n{}", ota_help()));
+            };
+            let key = binaric::bundle::load_key_file(Path::new(key)).map_err(|e| e.to_string())?;
+            let signed = binaric::bota::sign_bota(&bytes, &key, target, seq)?;
+            std::fs::write(out, &signed).map_err(|e| format!("{out}: {e}"))?;
+            let mut report = binaric::bota::verify_bota(&signed, &[], None)?;
+            report.verdict = "signed".to_string();
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        Some("verify") => {
+            let mut keys = Vec::new();
+            for t in trust {
+                let pk = binaric::bundle::load_pubkey_file(Path::new(t)).map_err(|e| e.to_string())?;
+                keys.push(pk.to_trusted().map_err(|e| e.to_string())?);
+            }
+            let report = binaric::bota::verify_bota(&bytes, &keys, target.map(String::as_str))?;
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            if report.verdict == "trusted" {
+                Ok(())
+            } else {
+                Err(format!("not trusted: {}", report.verdict))
+            }
+        }
+        Some(other) => Err(format!("unknown ota subcommand '{other}'\n{}", ota_help())),
+        None => unreachable!(),
+    }
 }
 
 fn cmd_bundle(args: &[String]) -> Result<(), String> {

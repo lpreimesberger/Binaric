@@ -345,6 +345,20 @@ pub enum EmbedError {
     CallDepthExceeded { pc: u32 },
     HotSwapBusy,
     NoActiveImage,
+    /// Trust roots are configured, so a bare BIRC update (no `BOTA` envelope) is refused.
+    Unsigned,
+    /// The `BOTA` envelope is malformed (magic, format, lengths, signature size).
+    BadEnvelope,
+    /// The update was signed for another board.
+    TargetMismatch,
+    /// No trusted key matches the envelope's algorithm and key id.
+    UnknownKey,
+    /// The update's sequence number is not newer than the last one accepted.
+    Rollback { seq: u32, last: u32 },
+    /// This build cannot verify that signature algorithm (feature not enabled).
+    SigAlgUnsupported(u8),
+    /// The signature does not verify.
+    BadSignature,
 }
 
 impl fmt::Display for EmbedError {
@@ -5350,6 +5364,160 @@ pub struct MidframeExecReport {
     pub midframe_ota: Option<Result<OtaApplyOutcome, EmbedError>>,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Signed OTA images (`BOTA`, see BEDROCK_CONTRACTS.md "Signed device images").
+// ---------------------------------------------------------------------------------------------
+
+pub const BOTA_MAGIC: &[u8; 4] = b"BOTA";
+pub const BOTA_FORMAT: u8 = 1;
+pub const BOTA_HEADER_LEN: usize = 32;
+/// FIPS 204 context string for ML-DSA-87 `BOTA` signatures.
+pub const BOTA_CTX: &[u8] = b"binaric-ota/1";
+pub const SIG_ALG_ED25519: u8 = 1;
+pub const SIG_ALG_MLDSA87: u8 = 2;
+pub const ED25519_PK_LEN: usize = 32;
+pub const ED25519_SIG_LEN: usize = 64;
+pub const MLDSA87_PK_LEN: usize = 2592;
+pub const MLDSA87_SIG_LEN: usize = 4627;
+
+/// The public key and signature sizes of a `BOTA` algorithm.
+pub const fn sig_alg_sizes(alg: u8) -> Option<(usize, usize)> {
+    match alg {
+        SIG_ALG_ED25519 => Some((ED25519_PK_LEN, ED25519_SIG_LEN)),
+        SIG_ALG_MLDSA87 => Some((MLDSA87_PK_LEN, MLDSA87_SIG_LEN)),
+        _ => None,
+    }
+}
+
+/// A board id as it appears in a `BOTA` header: ASCII, zero-padded to 8 bytes (longer ids are
+/// cut at 8).
+pub const fn bota_target(id: &str) -> [u8; 8] {
+    let b = id.as_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 8 && i < b.len() {
+        out[i] = b[i];
+        i += 1;
+    }
+    out
+}
+
+/// The key id a `BOTA` header carries: the first 8 bytes of the public key.
+pub fn bota_key_id(public_key: &[u8]) -> [u8; 8] {
+    let mut id = [0u8; 8];
+    let n = public_key.len().min(8);
+    id[..n].copy_from_slice(&public_key[..n]);
+    id
+}
+
+/// The 32-byte `BOTA` header. The signature covers this header and the image after it.
+pub fn bota_header(alg: u8, key_id: [u8; 8], seq: u32, birc_len: u32, target: [u8; 8]) -> [u8; BOTA_HEADER_LEN] {
+    let sig_len = sig_alg_sizes(alg).map_or(0, |(_, s)| s) as u16;
+    let mut h = [0u8; BOTA_HEADER_LEN];
+    h[..4].copy_from_slice(BOTA_MAGIC);
+    h[4] = BOTA_FORMAT;
+    h[5] = alg;
+    h[6..8].copy_from_slice(&sig_len.to_le_bytes());
+    h[8..16].copy_from_slice(&key_id);
+    h[16..20].copy_from_slice(&seq.to_le_bytes());
+    h[20..24].copy_from_slice(&birc_len.to_le_bytes());
+    h[24..32].copy_from_slice(&target);
+    h
+}
+
+/// A parsed `BOTA` envelope, borrowing the file it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bota<'a> {
+    pub alg: u8,
+    pub key_id: [u8; 8],
+    pub seq: u32,
+    pub target: [u8; 8],
+    /// The BIRC image.
+    pub birc: &'a [u8],
+    /// Everything the signature covers: the header and the image.
+    pub signed: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// Parses a `BOTA` envelope. Lengths must add up exactly; the signature size must be the
+/// algorithm's. Unknown algorithms parse (they are rejected later as unsupported or unknown).
+pub fn parse_bota(bytes: &[u8]) -> Result<Bota<'_>, EmbedError> {
+    let h = bytes.get(..BOTA_HEADER_LEN).ok_or(EmbedError::BadEnvelope)?;
+    if &h[..4] != BOTA_MAGIC || h[4] != BOTA_FORMAT {
+        return Err(EmbedError::BadEnvelope);
+    }
+    let alg = h[5];
+    let sig_len = u16::from_le_bytes([h[6], h[7]]) as usize;
+    if let Some((_, expected)) = sig_alg_sizes(alg) {
+        if sig_len != expected {
+            return Err(EmbedError::BadEnvelope);
+        }
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&h[8..16]);
+    let seq = u32::from_le_bytes([h[16], h[17], h[18], h[19]]);
+    let birc_len = u32::from_le_bytes([h[20], h[21], h[22], h[23]]) as usize;
+    let mut target = [0u8; 8];
+    target.copy_from_slice(&h[24..32]);
+    let signed_len = BOTA_HEADER_LEN.checked_add(birc_len).ok_or(EmbedError::BadEnvelope)?;
+    if signed_len.checked_add(sig_len) != Some(bytes.len()) {
+        return Err(EmbedError::BadEnvelope);
+    }
+    Ok(Bota {
+        alg,
+        key_id,
+        seq,
+        target,
+        birc: &bytes[BOTA_HEADER_LEN..signed_len],
+        signed: &bytes[..signed_len],
+        signature: &bytes[signed_len..],
+    })
+}
+
+/// Verifies a `BOTA` signature over `signed` with `public_key`.
+pub fn verify_bota_signature(alg: u8, public_key: &[u8], signed: &[u8], signature: &[u8]) -> Result<(), EmbedError> {
+    let _ = (public_key, signed, signature);
+    match alg {
+        #[cfg(feature = "ota-ed25519")]
+        SIG_ALG_ED25519 => {
+            let pk: &[u8; ED25519_PK_LEN] = public_key.try_into().map_err(|_| EmbedError::UnknownKey)?;
+            let sig: &[u8; ED25519_SIG_LEN] = signature.try_into().map_err(|_| EmbedError::BadEnvelope)?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(pk).map_err(|_| EmbedError::UnknownKey)?;
+            key.verify_strict(signed, &ed25519_dalek::Signature::from_bytes(sig))
+                .map_err(|_| EmbedError::BadSignature)
+        }
+        #[cfg(feature = "ota-mldsa87")]
+        SIG_ALG_MLDSA87 => {
+            use fips204::traits::{SerDes, Verifier};
+            let pk: [u8; MLDSA87_PK_LEN] = public_key.try_into().map_err(|_| EmbedError::UnknownKey)?;
+            let sig: &[u8; MLDSA87_SIG_LEN] = signature.try_into().map_err(|_| EmbedError::BadEnvelope)?;
+            let key = fips204::ml_dsa_87::PublicKey::try_from_bytes(pk).map_err(|_| EmbedError::UnknownKey)?;
+            if key.verify(signed, sig, BOTA_CTX) {
+                Ok(())
+            } else {
+                Err(EmbedError::BadSignature)
+            }
+        }
+        other => Err(EmbedError::SigAlgUnsupported(other)),
+    }
+}
+
+/// A public key the device trusts for `BOTA` updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedKey {
+    pub alg: u8,
+    pub public_key: &'static [u8],
+}
+
+/// The device's update trust: its board id, its trusted keys, and the last sequence number it
+/// accepted (persisted by the host; 0 on a fresh device).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtaTrust {
+    pub target: [u8; 8],
+    pub keys: &'static [TrustedKey],
+    pub last_seq: u32,
+}
+
 /// Ping-pong Flash/SRAM OTA slot manager enforcing capability policies, ABI signatures,
 /// unrestricted pure subgraph hot-swaps, and quiescent-boundary swaps for stateful subgraphs.
 pub struct OtaSlotManager<const SLOT_BYTES: usize = 2048> {
@@ -5361,6 +5529,7 @@ pub struct OtaSlotManager<const SLOT_BYTES: usize = 2048> {
     allowed_effects: u64,
     allowed_hw: HwGrants,
     expected_sig: Option<SlotSignature>,
+    trust: Option<OtaTrust>,
     in_flight: bool,
     pub swap_count: u32,
     pub rejected_count: u32,
@@ -5377,10 +5546,82 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
             allowed_effects,
             allowed_hw: HwGrants::NONE,
             expected_sig: None,
+            trust: None,
             in_flight: false,
             swap_count: 0,
             rejected_count: 0,
         }
+    }
+
+    /// Trust roots for updates. From now on `apply_ota` refuses bare BIRC, and updates must
+    /// come through `apply_ota_signed`. `install_initial` (firmware-embedded images) is
+    /// unaffected.
+    pub const fn with_trust(mut self, trust: OtaTrust) -> Self {
+        self.trust = Some(trust);
+        self
+    }
+
+    /// The last update sequence number accepted (the host persists it), if trust is configured.
+    pub fn last_seq(&self) -> Option<u32> {
+        self.trust.map(|t| t.last_seq)
+    }
+
+    fn reject<T>(&mut self, e: EmbedError) -> Result<T, EmbedError> {
+        self.rejected_count += 1;
+        Err(e)
+    }
+
+    /// Applies a signed update (`BOTA`). Checks, cheapest first and before anything runs:
+    /// envelope, target, trusted key, sequence, the image's validity and **policy**, then the
+    /// signature. On success the image is applied like `apply_ota` and its sequence number
+    /// becomes `last_seq`.
+    pub fn apply_ota_signed(&mut self, bota: &[u8]) -> Result<OtaApplyOutcome, EmbedError> {
+        let Some(trust) = self.trust else {
+            return self.reject(EmbedError::UnknownKey);
+        };
+        let env = match parse_bota(bota) {
+            Ok(env) => env,
+            Err(e) => return self.reject(e),
+        };
+        if env.target != trust.target {
+            return self.reject(EmbedError::TargetMismatch);
+        }
+        let Some(key) = trust
+            .keys
+            .iter()
+            .find(|k| k.alg == env.alg && bota_key_id(k.public_key) == env.key_id)
+        else {
+            return self.reject(EmbedError::UnknownKey);
+        };
+        if env.seq <= trust.last_seq {
+            return self.reject(EmbedError::Rollback { seq: env.seq, last: trust.last_seq });
+        }
+        if let Err(e) = self.precheck(env.birc) {
+            return self.reject(e);
+        }
+        if let Err(e) = verify_bota_signature(env.alg, key.public_key, env.signed, env.signature) {
+            return self.reject(e);
+        }
+        let outcome = self.apply_checked(env.birc)?;
+        if let Some(t) = &mut self.trust {
+            t.last_seq = env.seq;
+        }
+        Ok(outcome)
+    }
+
+    /// Load-time validation and policy for a candidate image, without staging it.
+    fn precheck(&self, birc: &[u8]) -> Result<(), EmbedError> {
+        if birc.len() > SLOT_BYTES {
+            return Err(EmbedError::CapacityExceeded("OTA slot"));
+        }
+        let img = XipImage::validate(birc, self.allowed_effects)?;
+        img.check_grants(&self.allowed_hw)?;
+        if let Some(sig) = &self.expected_sig {
+            if !sig.matches(&img) {
+                return Err(EmbedError::SignatureMismatch);
+            }
+        }
+        Ok(())
     }
 
     pub fn is_in_flight(&self) -> bool {
@@ -5504,7 +5745,15 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
         }
     }
 
+    /// Applies a bare BIRC update. Refused (`Unsigned`) once trust roots are configured.
     pub fn apply_ota(&mut self, birc: &[u8]) -> Result<OtaApplyOutcome, EmbedError> {
+        if self.trust.is_some() {
+            return self.reject(EmbedError::Unsigned);
+        }
+        self.apply_checked(birc)
+    }
+
+    fn apply_checked(&mut self, birc: &[u8]) -> Result<OtaApplyOutcome, EmbedError> {
         if !self.active_valid {
             let meta = self.install_initial(birc)?;
             return Ok(OtaApplyOutcome::SwappedImmediately(meta));

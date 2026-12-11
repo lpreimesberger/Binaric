@@ -37,9 +37,9 @@
 mod sd;
 
 use binaric_embed::{
-    text_runs, vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants, OtaApplyOutcome,
-    OtaSlotManager, PinSet, ResourceId, SliceResolver, TextStyle, VmScratch, EFFECT_HW,
-    TEXT_MAX_BYTES,
+    bota_target, text_runs, vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants,
+    OtaApplyOutcome, OtaSlotManager, OtaTrust, PinSet, ResourceId, SliceResolver, TextStyle,
+    TrustedKey, VmScratch, EFFECT_HW, SIG_ALG_ED25519, SIG_ALG_MLDSA87, TEXT_MAX_BYTES,
 };
 use embedded_sdmmc::{Mode, RawDirectory, VolumeIdx, VolumeManager};
 use esp_backtrace as _;
@@ -72,6 +72,20 @@ static JUKEBOX: &[u8] = include_bytes!("../../apps/jukebox_tick.birc");
 static SKETCH: &[u8] = include_bytes!("../../apps/sketch_tick.birc");
 static ECHO: &[u8] = include_bytes!("../../apps/echo_tick.birc");
 static CANVAS: &[u8] = include_bytes!("../../apps/canvas_tick.birc");
+
+// Signed updates (BOTA) for the boot self-test: canvas v2 (cyan ink), signed by the board's two
+// trusted dev keys and by a stranger (`apps/sign_updates.sh`), plus v2 as bare BIRC.
+static CANVAS_V2: &[u8] = include_bytes!("../../apps/canvas_tick_v2.birc");
+static CANVAS_V2_MLDSA: &[u8] = include_bytes!("../../apps/canvas_v2.bota");
+static CANVAS_V2_ED25519: &[u8] = include_bytes!("../../apps/canvas_v2_ed.bota");
+static CANVAS_V2_STRANGER: &[u8] = include_bytes!("../../apps/canvas_v2_stranger.bota");
+
+/// The keys this board trusts for updates (public halves; the secrets are not in the repo).
+static TRUSTED_KEYS: [TrustedKey; 2] = [
+    TrustedKey { alg: SIG_ALG_MLDSA87, public_key: include_bytes!("../../../../devices/keys/fnk0104-mldsa87.pub") },
+    TrustedKey { alg: SIG_ALG_ED25519, public_key: include_bytes!("../../../../devices/keys/fnk0104-ed25519.pub") },
+];
+const BOARD_ID: [u8; 8] = bota_target("fnk0104");
 
 /// What the board runs after the boot checks.
 #[allow(dead_code, reason = "one mode is compiled in; the others stay buildable")]
@@ -836,7 +850,10 @@ fn main() -> ! {
     match BOOT_APP {
         BootApp::Sketch => run_sketch(&mut host, &mut scratch),
         BootApp::Echo => run_echo(&mut host, &mut scratch),
-        BootApp::Canvas => run_canvas(&mut host, &mut scratch),
+        BootApp::Canvas => {
+            let mut canvas = ota_self_test(&mut host);
+            run_canvas(&mut host, &mut scratch, &mut canvas)
+        }
         BootApp::Piano => {}
     }
     // The jukebox: one pass of SONG.BIN from the card (its own unit: a different signature).
@@ -963,6 +980,101 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
     }
 }
 
+/// Signed-update self-test: installs canvas v1, then offers it updates that must be refused
+/// (unsigned, tampered, a stranger's key, wrong board) and two that must be accepted (ML-DSA-87
+/// and Ed25519), timing each signature check, then a replay. Shows the results on the panel
+/// and returns the manager, now running the signed canvas v2.
+#[allow(
+    clippy::large_stack_frames,
+    reason = "the slot manager and a copy of one update live here; ML-DSA-87 verify needs its own stack too"
+)]
+fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) -> OtaSlotManager<2048> {
+    let trust = OtaTrust { target: BOARD_ID, keys: &TRUSTED_KEYS, last_seq: 0 };
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS).with_trust(trust);
+    match mgr.install_initial(CANVAS) {
+        Ok(_) => println!("install canvas_tick: OK ({} B) - quiet mode, draws to {SONGS_FOLDER}/SKETCH.BIN", CANVAS.len()),
+        Err(e) => halt("install canvas_tick", e),
+    }
+    // A copy of the ML-DSA update with one bit of its signature flipped, and one re-targeted.
+    let mut tampered = [0u8; 6668];
+    let mut retarget = [0u8; 6668];
+    let n = CANVAS_V2_MLDSA.len().min(tampered.len());
+    tampered[..n].copy_from_slice(&CANVAS_V2_MLDSA[..n]);
+    tampered[n - 1] ^= 0x40;
+    retarget[..n].copy_from_slice(&CANVAS_V2_MLDSA[..n]);
+    retarget[24..32].copy_from_slice(&bota_target("esp32c3"));
+
+    let white = TextStyle { scale: 2, fg: 0xFFFF, bg: 0 };
+    let _ = host.fill_rect(u16::from(DISPLAY), 0, 0, 240, 320, 0);
+    let _ = host.draw_text(u16::from(DISPLAY), 4, 6, "signed updates", white);
+    let cases: [(&str, &[u8], bool, bool); 7] = [
+        ("unsigned", CANVAS_V2, false, false),
+        ("tampered", &tampered[..n], true, false),
+        ("stranger", CANVAS_V2_STRANGER, true, false),
+        ("other bd", &retarget[..n], true, false),
+        ("ML-DSA87", CANVAS_V2_MLDSA, true, true),
+        ("Ed25519", CANVAS_V2_ED25519, true, true),
+        ("replay", CANVAS_V2_MLDSA, true, false),
+    ];
+    let mut all_ok = true;
+    for (i, (name, bytes, signed, want_ok)) in cases.into_iter().enumerate() {
+        let start = Instant::now();
+        let res = if signed { mgr.apply_ota_signed(bytes) } else { mgr.apply_ota(bytes) };
+        let us = start.elapsed().as_micros();
+        let ok = res.is_ok();
+        all_ok &= ok == want_ok;
+        println!("ota {name:>9}: {res:?} in {us} us (last_seq {:?})", mgr.last_seq());
+        let mut line = [b' '; 20];
+        let verdict = match (&res, want_ok == ok) {
+            (Ok(_), true) => "OK",
+            (Err(_), true) => "refused",
+            _ => "WRONG",
+        };
+        let mut w = 0;
+        for part in [name.as_bytes(), b" ", verdict.as_bytes()] {
+            for &c in part {
+                if w < line.len() {
+                    line[w] = c;
+                    w += 1;
+                }
+            }
+        }
+        // Accepted updates show the time their signature check took.
+        if ok {
+            let ms = (us + 500) / 1000;
+            let mut digits = [0u8; 6];
+            let mut k = digits.len();
+            let mut v = ms;
+            loop {
+                k -= 1;
+                digits[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 || k == 0 {
+                    break;
+                }
+            }
+            for &c in b" ".iter().chain(&digits[k..]).chain(b"ms") {
+                if w < line.len() {
+                    line[w] = c;
+                    w += 1;
+                }
+            }
+        }
+        let text = core::str::from_utf8(&line[..w]).unwrap_or("?");
+        let fg = if verdict == "WRONG" { 0xF800 } else if ok { 0x07E0 } else { 0xFD20 };
+        let _ = host.draw_text(u16::from(DISPLAY), 4, 40 + 28 * i as i64, text, TextStyle { scale: 2, fg, bg: 0 });
+    }
+    println!(
+        "ota self-test: {} (swaps={} rejected={} last_seq={:?})",
+        if all_ok { "PASS" } else { "FAIL" },
+        mgr.swap_count,
+        mgr.rejected_count,
+        mgr.last_seq()
+    );
+    Delay::new().delay_millis(4000);
+    mgr
+}
+
 /// Canvas: the drawing is a 139-byte bitmap the app returns and the host passes back (state in,
 /// state out). The app reads it from the card on tick 0 and writes it when a finger lifts.
 /// Tick 0's redraw loop visits every cell, so it gets more fuel than an ordinary tick.
@@ -970,13 +1082,8 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
     clippy::large_stack_frames,
     reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
 )]
-fn run_canvas(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) -> ! {
+fn run_canvas(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>, mgr: &mut OtaSlotManager<2048>) -> ! {
     const BITMAP: usize = 139;
-    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
-    match mgr.install_initial(CANVAS) {
-        Ok(_) => println!("install canvas_tick: OK ({} B) - quiet mode, draws to {SONGS_FOLDER}/SKETCH.BIN", CANVAS.len()),
-        Err(e) => halt("install canvas_tick", e),
-    }
     let delay = Delay::new();
     let (mut tick, mut state): (i64, i64) = (0, 0);
     let mut bitmap = [0u8; BITMAP];

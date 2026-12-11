@@ -17,7 +17,7 @@ esp-hal = { version = "~1.2.2", features = ["esp32s3", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3"] }
 
 critical-section = "1.2.0"
-binaric-embed = { path = "../../crates/binaric-embed" }
+binaric-embed = { path = "../../crates/binaric-embed", features = ["ota-mldsa87", "ota-ed25519"] }
 esp-backtrace = { version = "0.20.0", features = [
   "esp32s3",
   "panic-handler",

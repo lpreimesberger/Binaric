@@ -114,6 +114,41 @@ string/bytes arena is now 1 KB (`VmScratch<160, 1024>`; peak 314 B).
 `phase14` (`esp32s3_canvas_saves_to_the_card`) draws, saves, "reboots" with the same card,
 clears and saves again on interp and BIRC, then runs the `no_std` VM against a card.
 
+## Signed updates
+
+In Canvas mode the board first runs a signed-update self-test, shows the results on the panel
+for four seconds, and then runs the canvas it accepted. Updates are `BOTA` files (see
+BEDROCK_CONTRACTS.md, "Signed device images"): a BIRC image for one board, with a sequence
+number, signed with ML-DSA-87 or Ed25519.
+
+- **Trusted keys:** the board trusts `devices/keys/fnk0104-mldsa87.pub` and
+  `fnk0104-ed25519.pub`, compiled in. Their secret halves are not in the repository. Ours live in
+  `~/.config/binaric/keys`, made with `binaric bundle keygen`.
+- **The updates:** `apps/sign_updates.sh [keys-dir]` signs `canvas_tick_v2` (the canvas in cyan
+  ink) three times: ML-DSA-87 as seq 1, Ed25519 as seq 2, and a key the board does not trust.
+  `phase16` fails if those files no longer carry the committed `canvas_tick_v2.birc`.
+- **The self-test,** in order:
+
+  | Offer | Result on the board | Time |
+  |---|---|---|
+  | canvas v2 as bare BIRC | refused, `Unsigned` | 0.06 ms |
+  | ML-DSA update with one signature bit flipped | refused, `BadSignature` | 9.5 ms |
+  | signed by a stranger | refused, `UnknownKey` | 0.02 ms |
+  | re-targeted to another board | refused, `TargetMismatch` | 0.01 ms |
+  | ML-DSA-87, seq 1 | **accepted** | **54 ms** |
+  | Ed25519, seq 2 | **accepted** | **126 ms** |
+  | the ML-DSA update again | refused, `Rollback { seq: 1, last: 2 }` | 0.1 ms |
+
+  Times include parsing, validation and policy. On this chip the post-quantum check is more
+  than twice as fast as Ed25519: ML-DSA verification is mostly SHAKE hashing and small-integer
+  arithmetic, which suits the Xtensa core, while Ed25519 runs `curve25519-dalek`'s portable
+  32-bit backend.
+- **Sequence numbers** live in memory here, so every boot starts from 0 and the demo can run
+  again. A real update channel must store the last accepted sequence number (for example on the
+  card) and pass it to `OtaTrust::last_seq` at boot.
+
+Firmware size grew from 237 KB to 327 KB with both verifiers.
+
 ## Echo
 
 `echo_tick` (`apps/gen_echo.py`; touch + audio + LED + display + dir) is a repeat-the-sequence memory

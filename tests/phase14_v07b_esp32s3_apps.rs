@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 17] = [
+const APPS: [&str; 18] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -31,6 +31,7 @@ const APPS: [&str; 17] = [
     "sketch_tick",
     "echo_tick",
     "canvas_tick",
+    "canvas_tick_v2",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.

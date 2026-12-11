@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod blake3_ref;
+pub mod bota;
 pub mod bundle;
 pub mod bytecode;
 pub mod check;

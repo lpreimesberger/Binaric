@@ -5,4 +5,13 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Zero-alloc #![no_std] XIP BIRC bytecode VM and capability-safe OTA slot manager for microcontrollers"
 
+[features]
+default = []
+# Signed OTA (`BOTA`) verification. Without these the crate has no dependencies, and a signed
+# update with that algorithm is `EmbedError::SigAlgUnsupported`.
+ota-mldsa87 = ["dep:fips204"]
+ota-ed25519 = ["dep:ed25519-dalek"]
+
 [dependencies]
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-87"], optional = true }
+ed25519-dalek = { version = "2.2", default-features = false, optional = true }

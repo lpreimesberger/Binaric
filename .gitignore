@@ -4,3 +4,6 @@
 /tools/bin/
 /.binaric/
 
+
+# Secret signing keys (bundle keygen). Never commit these.
+*.bkey.json

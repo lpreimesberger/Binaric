@@ -9,10 +9,10 @@ use binaric::cloud::{
     audit_cloud_function, check_policy, format_effect_names, init_cloud_demo_store,
     parse_query_string, serve_http, CloudCbom, CloudEngine, CloudRuntime, HttpRequest, ServeConfig,
 };
+use binaric::device::DevicePolicy;
 use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
-use binaric::device::DevicePolicy;
 use binaric::embed_demo::run_embed_cli;
 use binaric::fastpath::fastpath_table;
 use binaric::graph_json;
@@ -170,8 +170,8 @@ fn session_help() -> String {
 
 fn cmd_demo() -> Result<(), String> {
     let trace = hello_loop_trace();
-    let (_editor, committed) =
-        Editor::replay_trace(&trace).map_err(|rej| format!("demo replay failed: {}", rej.reason))?;
+    let (_editor, committed) = Editor::replay_trace(&trace)
+        .map_err(|rej| format!("demo replay failed: {}", rej.reason))?;
 
     println!("BLAKE3: {}", committed.hash_hex());
     println!("Effects: {:?}", committed.derived_effects);
@@ -420,9 +420,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--allow-hw" => {
-                let raw_cap = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--allow-hw requires a cap like pwm:0, i2c:0, spi:0, audio:0".to_string())?;
+                let raw_cap = args.get(i + 1).ok_or_else(|| {
+                    "--allow-hw requires a cap like pwm:0, i2c:0, spi:0, audio:0".to_string()
+                })?;
                 match ResourceId::from_name(raw_cap) {
                     Some(r) if r.is_hw() => granted_hw.push(r),
                     _ => return Err(format!("--allow-hw: '{raw_cap}' is not a hardware cap")),
@@ -608,11 +608,20 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let results = match engine {
         CloudEngine::Birc => {
             let image = compile_to_bytecode(committed);
-            vm_exec_with_fastpath(&image, host_args, &mut host, &bundle, DEFAULT_FUEL, !no_fastpath)
-                .map_err(|e| format!("{e}"))?
+            vm_exec_with_fastpath(
+                &image,
+                host_args,
+                &mut host,
+                &bundle,
+                DEFAULT_FUEL,
+                !no_fastpath,
+            )
+            .map_err(|e| format!("{e}"))?
         }
-        CloudEngine::Interp => exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
-            .map_err(|e| e.to_string())?,
+        CloudEngine::Interp => {
+            exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
+                .map_err(|e| e.to_string())?
+        }
     };
 
     if let Some(ref kv_path) = kv_spec {
@@ -791,7 +800,8 @@ fn emit_snapshot(snap: &StepSnapshot) -> Result<(), String> {
 }
 
 fn load_session(path: &str) -> Result<SessionFile, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read session '{path}': {e}"))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read session '{path}': {e}"))?;
     serde_json::from_str(&raw).map_err(|e| format!("invalid session JSON '{path}': {e}"))
 }
 
@@ -865,8 +875,8 @@ fn decode_hex_str(hex: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
         let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
-        let b = u8::from_str_radix(s, 16)
-            .map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;
+        let b =
+            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;
         out.push(b);
     }
     Ok(out)
@@ -909,12 +919,19 @@ fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, Str
             let trimmed = raw.trim().to_ascii_lowercase();
             let inner = trimmed
                 .strip_prefix("cap:")
-                .or_else(|| trimmed.strip_prefix("cap(").and_then(|s| s.strip_suffix(')')))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("cap(")
+                        .and_then(|s| s.strip_suffix(')'))
+                })
                 .unwrap_or(trimmed.as_str());
             if ResourceId::from_name(inner) == Some(*res) {
                 Ok(HostArg::Cap(*res))
             } else {
-                Err(format!("arg {idx} expected cap:{}, got '{raw}'", res.name()))
+                Err(format!(
+                    "arg {idx} expected cap:{}, got '{raw}'",
+                    res.name()
+                ))
             }
         }
         Type::Sum(_) => Err(format!(
@@ -1011,7 +1028,12 @@ fn format_dst_compact(dst: DstPort) -> String {
 }
 
 fn format_legal_sources_compact(ls: &LegalSources) -> String {
-    let in_s: Vec<String> = ls.in_region.iter().copied().map(format_src_compact).collect();
+    let in_s: Vec<String> = ls
+        .in_region
+        .iter()
+        .copied()
+        .map(format_src_compact)
+        .collect();
     let out_s: Vec<String> = ls
         .capture_outer
         .iter()
@@ -1371,7 +1393,10 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
                             Some(session.telemetry()),
                             verbose,
                         ));
-                        return Err(format!("batch rejected at line {line}: {}", rejection.reason));
+                        return Err(format!(
+                            "batch rejected at line {line}: {}",
+                            rejection.reason
+                        ));
                     }
                     Err(format!(
                         "batch rejected at line {line} ({raw_line}): {}",
@@ -1447,7 +1472,10 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
                 stdout: host.lines,
                 results: format_host_results(&results),
             };
-            println!("{}", serde_json::to_string(&out).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string(&out).map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         _ => Err(session_help()),
@@ -1513,7 +1541,8 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 fs::read_to_string(file).map_err(|e| format!("failed to read '{file}': {e}"))?
             };
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-            let prog = parse_program_with_resolver(&src, Some(&store)).map_err(|e| e.to_string())?;
+            let prog =
+                parse_program_with_resolver(&src, Some(&store)).map_err(|e| e.to_string())?;
             let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
             let hash = store.put(&committed).map_err(|e| e.to_string())?;
             if let Some(name_str) = name {
@@ -1604,8 +1633,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                         .into_iter()
                         .find_map(|(n, h)| if h == hash { Some(n) } else { None })
                 };
-                let doc =
-                    graph_json::from_store_target(&store, &committed, root_name.as_deref())?;
+                let doc = graph_json::from_store_target(&store, &committed, root_name.as_deref())?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
@@ -1655,8 +1683,9 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut host = RecordingHost::default();
-            let results = exec_with_resolver(&committed, host_args, &mut host, &store, DEFAULT_FUEL)
-                .map_err(|e| e.to_string())?;
+            let results =
+                exec_with_resolver(&committed, host_args, &mut host, &store, DEFAULT_FUEL)
+                    .map_err(|e| e.to_string())?;
 
             #[derive(Serialize)]
             struct StoreRunOut {
@@ -1929,9 +1958,9 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                         i += 2;
                     }
                     "--trust" => {
-                        let p = pos
-                            .get(i + 1)
-                            .ok_or_else(|| "--trust requires a .bpub.json public key path".to_string())?;
+                        let p = pos.get(i + 1).ok_or_else(|| {
+                            "--trust requires a .bpub.json public key path".to_string()
+                        })?;
                         trust_paths.push(PathBuf::from(p));
                         i += 2;
                     }
@@ -1947,15 +1976,17 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for store import"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for store import"
+                        ));
                     }
                 }
             }
             let file_path = file_path.ok_or_else(|| {
                 "usage: binaric store import <file.bnr> [--as <ns>] [--trust <file.bpub>]... [--require-signed] [--store <dir>]".to_string()
             })?;
-            let raw = fs::read(&file_path)
-                .map_err(|e| format!("failed to read '{file_path}': {e}"))?;
+            let raw =
+                fs::read(&file_path).map_err(|e| format!("failed to read '{file_path}': {e}"))?;
             let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
             verify_bundle_trust(&bundle, &trust_paths, require_signed)?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
@@ -2107,14 +2138,19 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
     let mut trust: Vec<&String> = Vec::new();
     let mut i = 1usize;
     while i < args.len() {
-        let val = || args.get(i + 1).ok_or_else(|| format!("{} needs a value", args[i]));
+        let val = || {
+            args.get(i + 1)
+                .ok_or_else(|| format!("{} needs a value", args[i]))
+        };
         match args[i].as_str() {
             "--key" => key = Some(val()?),
             "--target" => target = Some(val()?),
             "--seq" => seq = Some(val()?.parse::<u32>().map_err(|e| format!("--seq: {e}"))?),
             "-o" | "--out" => out = Some(val()?),
             "--trust" => trust.push(val()?),
-            flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}' for ota\n{}", ota_help())),
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for ota\n{}", ota_help()))
+            }
             _ if input.is_none() => {
                 input = Some(&args[i]);
                 i += 1;
@@ -2129,24 +2165,34 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
     match sub {
         Some("sign") => {
             let (Some(key), Some(target), Some(seq), Some(out)) = (key, target, seq, out) else {
-                return Err(format!("ota sign needs --key, --target, --seq and -o\n{}", ota_help()));
+                return Err(format!(
+                    "ota sign needs --key, --target, --seq and -o\n{}",
+                    ota_help()
+                ));
             };
             let key = binaric::bundle::load_key_file(Path::new(key)).map_err(|e| e.to_string())?;
             let signed = binaric::bota::sign_bota(&bytes, &key, target, seq)?;
             std::fs::write(out, &signed).map_err(|e| format!("{out}: {e}"))?;
             let mut report = binaric::bota::verify_bota(&signed, &[], None)?;
             report.verdict = "signed".to_string();
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         Some("verify") => {
             let mut keys = Vec::new();
             for t in trust {
-                let pk = binaric::bundle::load_pubkey_file(Path::new(t)).map_err(|e| e.to_string())?;
+                let pk =
+                    binaric::bundle::load_pubkey_file(Path::new(t)).map_err(|e| e.to_string())?;
                 keys.push(pk.to_trusted().map_err(|e| e.to_string())?);
             }
             let report = binaric::bota::verify_bota(&bytes, &keys, target.map(String::as_str))?;
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
             if report.verdict == "trusted" {
                 Ok(())
             } else {
@@ -2192,7 +2238,9 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for bundle keygen"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for bundle keygen"
+                        ));
                     }
                 }
             }
@@ -2252,15 +2300,19 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for bundle sign"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for bundle sign"
+                        ));
                     }
                 }
             }
             let in_path = in_path.ok_or_else(|| {
-                "usage: binaric bundle sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]".to_string()
+                "usage: binaric bundle sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]"
+                    .to_string()
             })?;
             let key_path = key_path.ok_or_else(|| {
-                "usage: binaric bundle sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]".to_string()
+                "usage: binaric bundle sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]"
+                    .to_string()
             })?;
             let out_path_str = out_path.unwrap_or_else(|| in_path.clone());
             let key_file = load_key_file(Path::new(&key_path)).map_err(|e| e.to_string())?;
@@ -2303,9 +2355,9 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--trust" => {
-                        let p = args
-                            .get(i + 1)
-                            .ok_or_else(|| "--trust requires a .bpub.json public key path".to_string())?;
+                        let p = args.get(i + 1).ok_or_else(|| {
+                            "--trust requires a .bpub.json public key path".to_string()
+                        })?;
                         trust_paths.push(PathBuf::from(p));
                         i += 2;
                     }
@@ -2321,7 +2373,9 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for bundle verify"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for bundle verify"
+                        ));
                     }
                 }
             }
@@ -2402,7 +2456,9 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for bundle inspect"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for bundle inspect"
+                        ));
                     }
                 }
             }
@@ -2558,7 +2614,10 @@ fn cmd_store_demo_cloud() -> Result<(), String> {
     println!("bump_counter_v1: {}", v1_hash.to_hex());
     println!("bump_counter_v2: {}", v2_hash.to_hex());
     println!("handle_request@v1: {}", hr_v1_hash.to_hex());
-    println!("handle_request@v2 (propagated_v2): {}", handler_v2.hash_hex());
+    println!(
+        "handle_request@v2 (propagated_v2): {}",
+        handler_v2.hash_hex()
+    );
     println!(
         "deps_of(handle_request@v2): {:?}",
         store
@@ -2584,7 +2643,9 @@ fn cmd_step() -> Result<(), String> {
         vec![Type::I64, Type::Cap(ResourceId::Stdout)],
         vec![Type::Cap(ResourceId::Stdout)],
     );
-    emit_snapshot(&build_snapshot(&editor, true, "init", None, None, None, false))?;
+    emit_snapshot(&build_snapshot(
+        &editor, true, "init", None, None, None, false,
+    ))?;
 
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
@@ -2726,11 +2787,9 @@ fn load_target_and_resolver(
             Some(dir) => Some(Store::open(dir).map_err(|e| e.to_string())?),
             None => None,
         };
-        let prog = parse_program_with_resolver(
-            src,
-            store.as_ref().map(|s| s as &dyn CallTargetResolver),
-        )
-        .map_err(|e| e.to_string())?;
+        let prog =
+            parse_program_with_resolver(src, store.as_ref().map(|s| s as &dyn CallTargetResolver))
+                .map_err(|e| e.to_string())?;
         let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
         let resolver = match store {
             Some(st) => CliResolver::Store(st),
@@ -2750,7 +2809,9 @@ fn load_target_and_resolver(
         }
     }
 
-    Err(format!("failed to open target '{target}' (not a readable file or store target)"))
+    Err(format!(
+        "failed to open target '{target}' (not a readable file or store target)"
+    ))
 }
 
 fn split_optional_store(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
@@ -3050,7 +3111,8 @@ fn format_host_result_cli(r: &HostResult) -> String {
 }
 
 fn cmd_bench_backends() -> Result<(), String> {
-    let tmp_dir = std::env::temp_dir().join(format!("binaric_bench_backends_{}", std::process::id()));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("binaric_bench_backends_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     let store = Store::open(&tmp_dir).map_err(|e| e.to_string())?;
 
@@ -3173,9 +3235,14 @@ fn cmd_bench_backends() -> Result<(), String> {
 
         for (host_args, cli_args) in bench.cases {
             let mut h_interp = RecordingHost::default();
-            let r_interp =
-                exec_with_resolver(bench.prog, host_args.clone(), &mut h_interp, &store, DEFAULT_FUEL)
-                    .map_err(|e| e.to_string())?;
+            let r_interp = exec_with_resolver(
+                bench.prog,
+                host_args.clone(),
+                &mut h_interp,
+                &store,
+                DEFAULT_FUEL,
+            )
+            .map_err(|e| e.to_string())?;
             let out_interp = format_combined_output(&h_interp.lines, &r_interp);
 
             let mut h_vm = RecordingHost::default();
@@ -3252,9 +3319,8 @@ fn load_cloud_target(
         let raw = fs::read(target_path).map_err(|e| format!("failed to read '{target}': {e}"))?;
         if is_bundle_bytes(&raw) {
             let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
-            let (root_meta, committed, _) = bundle
-                .select_root(root_name)
-                .map_err(|e| e.to_string())?;
+            let (root_meta, committed, _) =
+                bundle.select_root(root_name).map_err(|e| e.to_string())?;
             let known_names = bundle.known_names_map();
             return Ok((
                 committed.clone(),
@@ -3305,7 +3371,9 @@ fn parse_cloud_engine(raw: &str) -> Result<CloudEngine, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "birc" => Ok(CloudEngine::Birc),
         "interp" => Ok(CloudEngine::Interp),
-        other => Err(format!("unknown cloud engine '{other}' (expected birc or interp)")),
+        other => Err(format!(
+            "unknown cloud engine '{other}' (expected birc or interp)"
+        )),
     }
 }
 
@@ -3338,7 +3406,10 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
         Some("init-demo") => {
             let (store_dir, rest) = split_optional_store(&args[1..])?;
             if !rest.is_empty() {
-                return Err(format!("unexpected arguments to cloud init-demo: {}", rest.join(" ")));
+                return Err(format!(
+                    "unexpected arguments to cloud init-demo: {}",
+                    rest.join(" ")
+                ));
             }
             let dir = store_dir.unwrap_or_else(|| PathBuf::from(".binaric"));
             let store = Store::open(&dir).map_err(|e| e.to_string())?;
@@ -3404,7 +3475,9 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for cloud audit"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for cloud audit"
+                        ));
                     }
                 }
             }
@@ -3532,7 +3605,9 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for cloud invoke"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for cloud invoke"
+                        ));
                     }
                 }
             }
@@ -3658,7 +3733,9 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                         i += 1;
                     }
                     other => {
-                        return Err(format!("unexpected positional argument '{other}' for cloud serve"));
+                        return Err(format!(
+                            "unexpected positional argument '{other}' for cloud serve"
+                        ));
                     }
                 }
             }
@@ -3701,12 +3778,8 @@ fn cmd_cloud_demo() -> Result<(), String> {
         .get(hashes.format_hit_json)
         .map_err(|e| e.to_string())?;
 
-    let api_cbom = audit_cloud_function(
-        &api_prog,
-        Some("api_handler"),
-        &store,
-        Some(&names_by_hash),
-    )?;
+    let api_cbom =
+        audit_cloud_function(&api_prog, Some("api_handler"), &store, Some(&names_by_hash))?;
     let bump_cbom = audit_cloud_function(
         &bump_prog,
         Some("bump_counter"),
@@ -3814,8 +3887,14 @@ fn cmd_cloud_demo() -> Result<(), String> {
             clock_ms: fixed_ms,
             ..Default::default()
         };
-        exec_with_resolver(&api_prog, host_args.clone(), &mut h_interp, &store, DEFAULT_FUEL)
-            .map_err(|e| e.to_string())?;
+        exec_with_resolver(
+            &api_prog,
+            host_args.clone(),
+            &mut h_interp,
+            &store,
+            DEFAULT_FUEL,
+        )
+        .map_err(|e| e.to_string())?;
         let out_interp = format_cloud_combined(&h_interp.lines, h_interp.http_response.as_ref());
 
         let mut h_vm = RecordingHost {

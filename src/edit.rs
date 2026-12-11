@@ -160,9 +160,7 @@ impl Editor {
         if let Some(reg) = self.prog.regions.get(&target_region) {
             for (idx, arg_ty) in reg.args.iter().enumerate() {
                 let src = SrcPort::RegionArg(target_region, idx as u16);
-                if *arg_ty == target_ty
-                    && self.is_legal_in_region_src(src, dst, &target_ty)
-                {
+                if *arg_ty == target_ty && self.is_legal_in_region_src(src, dst, &target_ty) {
                     in_region.push(src);
                 }
             }
@@ -450,10 +448,9 @@ impl Editor {
         if src_ty.is_linear() {
             let uses = self.prog.uses_of_src(src);
             if uses.iter().any(|&u| u != dst) {
-                return Err(self.wire_rejection(
-                    dst,
-                    format!("linear capability {src:?} is already used"),
-                ));
+                return Err(
+                    self.wire_rejection(dst, format!("linear capability {src:?} is already used"))
+                );
             }
         }
 
@@ -470,11 +467,7 @@ impl Editor {
         if prior_src != Some(src) {
             candidate.set_src_of_dst(dst, src);
             if let Some(SrcPort::NodeOut(hole_nid, _)) = prior_src {
-                if candidate
-                    .nodes
-                    .get(&hole_nid)
-                    .is_some_and(Node::is_hole)
-                {
+                if candidate.nodes.get(&hole_nid).is_some_and(Node::is_hole) {
                     remove_node_from_region(&mut candidate, hole_nid);
                 }
             }
@@ -567,7 +560,9 @@ impl Editor {
         out_port: u16,
     ) -> Result<EditOutcome, EditRejection> {
         let Some(region_id) = self.prog.region_of_dst(dst) else {
-            return Err(simple_rejection(format!("invalid destination port {dst:?}")));
+            return Err(simple_rejection(format!(
+                "invalid destination port {dst:?}"
+            )));
         };
         let Some(prior_src) = self.prog.src_of_dst(dst) else {
             return Err(self.wire_rejection(dst, format!("missing source for destination {dst:?}")));
@@ -899,7 +894,9 @@ impl Editor {
             return simple_rejection(reason);
         }
         let legal_ops = match self.prog.src_of_dst(dst) {
-            Some(SrcPort::NodeOut(hid, _)) if self.prog.nodes.get(&hid).is_some_and(Node::is_hole) => {
+            Some(SrcPort::NodeOut(hid, _))
+                if self.prog.nodes.get(&hid).is_some_and(Node::is_hole) =>
+            {
                 self.legal_ops(hid)
             }
             _ => Vec::new(),
@@ -1255,10 +1252,7 @@ mod tests {
         assert_eq!(editor.open_holes().len(), 1);
         assert_eq!(
             editor.open_linear_obligations(),
-            vec![(
-                SrcPort::RegionArg(RegionId(0), 1),
-                ResourceId::Stdout
-            )]
+            vec![(SrcPort::RegionArg(RegionId(0), 1), ResourceId::Stdout)]
         );
     }
 
@@ -1288,9 +1282,10 @@ mod tests {
         );
         let io_hole = io_editor.open_holes()[0].0;
         let io_ops = io_editor.legal_ops(io_hole);
-        assert!(io_ops
-            .iter()
-            .any(|t| matches!(t.blueprint, NodeBlueprint::BedrockCall(BedrockId::StdoutWrite))));
+        assert!(io_ops.iter().any(|t| matches!(
+            t.blueprint,
+            NodeBlueprint::BedrockCall(BedrockId::StdoutWrite)
+        )));
     }
 
     #[test]
@@ -1358,7 +1353,9 @@ mod tests {
                 out_port: 0,
             })
             .unwrap();
-        editor.commit().expect("spliced linear graph commits cleanly");
+        editor
+            .commit()
+            .expect("spliced linear graph commits cleanly");
     }
 
     #[test]
@@ -1460,9 +1457,11 @@ mod tests {
                             && t.matching_out_ports == vec![0]
                     }));
                 } else {
-                    assert!(ops
-                        .iter()
-                        .all(|t| t.blueprint != NodeBlueprint::BedrockCall(BedrockId::StdoutWrite)));
+                    assert!(
+                        ops.iter()
+                            .all(|t| t.blueprint
+                                != NodeBlueprint::BedrockCall(BedrockId::StdoutWrite))
+                    );
                 }
             }
         }
@@ -1478,7 +1477,11 @@ mod tests {
             ],
         );
         let holes = kv_editor.open_holes();
-        let kv_hole = holes.iter().find(|h| h.1 == Type::Cap(ResourceId::Kv)).unwrap().0;
+        let kv_hole = holes
+            .iter()
+            .find(|h| h.1 == Type::Cap(ResourceId::Kv))
+            .unwrap()
+            .0;
         let i64_hole = holes.iter().find(|h| h.1 == Type::I64).unwrap().0;
         let stdout_hole = holes
             .iter()
@@ -1641,7 +1644,9 @@ mod tests {
             NodeKind::Hole(Type::Bool)
         );
         assert_eq!(
-            splice_editor.program().src_of_dst(DstPort::RegionResult(splice_root, 0)),
+            splice_editor
+                .program()
+                .src_of_dst(DstPort::RegionResult(splice_root, 0)),
             Some(SrcPort::NodeOut(spliced_nid, 0))
         );
 

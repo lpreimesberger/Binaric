@@ -232,7 +232,10 @@ impl HostEnv for OsHost {
     }
 
     fn gpio_set(&mut self, pin: u16, level: bool) {
-        eprintln!("[gpio sim] pin {pin} <- {}", if level { "high" } else { "low" });
+        eprintln!(
+            "[gpio sim] pin {pin} <- {}",
+            if level { "high" } else { "low" }
+        );
         self.gpio_levels.insert(pin, level);
     }
 
@@ -246,50 +249,96 @@ impl HostEnv for OsHost {
         r
     }
 
-    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        volume_bp: i64,
+    ) -> (bool, i64) {
         let r = self.periph.tone_play(out, freq_hz, duration_ms, volume_bp);
-        eprintln!("[audio sim] out {out} <- {freq_hz} Hz for {duration_ms} ms @ {volume_bp} bp -> {r:?}");
+        eprintln!(
+            "[audio sim] out {out} <- {freq_hz} Hz for {duration_ms} ms @ {volume_bp} bp -> {r:?}"
+        );
         r
     }
 
-    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+    fn fill_rect(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        rgb565: i64,
+    ) -> (bool, i64) {
         let r = self.periph.fill_rect(display, x, y, w, h, rgb565);
         eprintln!("[display sim] panel {display} <- {w}x{h} at ({x}, {y}) #{rgb565:04x} -> {r:?}");
         r
     }
 
-    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+    fn draw_text(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: binaric_embed::TextStyle,
+    ) -> (bool, i64) {
         let r = self.periph.draw_text(display, x, y, text, style);
-        eprintln!("[display sim] panel {display} <- text {text:?} at ({x}, {y}) x{} -> {r:?}", style.scale);
+        eprintln!(
+            "[display sim] panel {display} <- text {text:?} at ({x}, {y}) x{} -> {r:?}",
+            style.scale
+        );
         r
     }
 
     fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
         let r = self.periph.file_read(dir, name, offset, len);
-        eprintln!("[dir sim] dir {dir} read {name} @{offset} len {len} -> ({}, {} B, {})", r.0, r.1.len(), r.2);
+        eprintln!(
+            "[dir sim] dir {dir} read {name} @{offset} len {len} -> ({}, {} B, {})",
+            r.0,
+            r.1.len(),
+            r.2
+        );
         r
     }
 
     fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
         let r = self.periph.file_write(dir, name, data);
-        eprintln!("[dir sim] dir {dir} write {name} ({} B) -> {r:?}", data.len());
+        eprintln!(
+            "[dir sim] dir {dir} write {name} ({} B) -> {r:?}",
+            data.len()
+        );
         r
     }
 
     fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
         let r = self.periph.touch_read(panel);
-        eprintln!("[touch sim] panel {panel} -> count {} at ({}, {})", r.1, r.2, r.3);
+        eprintln!(
+            "[touch sim] panel {panel} -> count {} at ({}, {})",
+            r.1, r.2, r.3
+        );
         r
     }
 
     fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
         let r = self.periph.led_write(strip, rgb);
         let hex: String = rgb.iter().map(|b| format!("{b:02x}")).collect();
-        eprintln!("[led sim] strip {strip} <- #{hex} ({} px) -> {r:?}", rgb.len() / 3);
+        eprintln!(
+            "[led sim] strip {strip} <- #{hex} ({} px) -> {r:?}",
+            rgb.len() / 3
+        );
         r
     }
 
-    fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+    fn i2c_xfer(
+        &mut self,
+        bus: u16,
+        addr: i64,
+        write: &[u8],
+        read_len: i64,
+    ) -> (bool, Vec<u8>, i64) {
         let r = self.periph.i2c_xfer(bus, addr, write, read_len);
         eprintln!(
             "[i2c sim] bus {bus} addr {addr:#04x} write {} B read {read_len} B -> ok={} err={}",

@@ -183,19 +183,13 @@ fn endpoint_from_src(src: SrcPort) -> EndpointJson {
             region: rid.0,
             port,
         },
-        SrcPort::NodeOut(nid, port) => EndpointJson::NodeOut {
-            node: nid.0,
-            port,
-        },
+        SrcPort::NodeOut(nid, port) => EndpointJson::NodeOut { node: nid.0, port },
     }
 }
 
 fn endpoint_from_dst(dst: DstPort) -> EndpointJson {
     match dst {
-        DstPort::NodeIn(nid, port) => EndpointJson::NodeIn {
-            node: nid.0,
-            port,
-        },
+        DstPort::NodeIn(nid, port) => EndpointJson::NodeIn { node: nid.0, port },
         DstPort::RegionResult(rid, port) => EndpointJson::RegionResult {
             region: rid.0,
             port,
@@ -419,10 +413,7 @@ fn build_program_subgraph_json(
     let mut regions = Vec::with_capacity(prog.regions.len());
 
     for (&rid, reg) in &prog.regions {
-        let (role, arm_index) = role_map
-            .get(&rid)
-            .copied()
-            .unwrap_or(("region", None));
+        let (role, arm_index) = role_map.get(&rid).copied().unwrap_or(("region", None));
         let args = ports_from_slice(&reg.args);
         let results = ports_from_slice(&reg.results);
 
@@ -460,8 +451,7 @@ fn build_program_subgraph_json(
         }
 
         for (res_idx, &src) in reg.result_srcs.iter().enumerate() {
-            let src_ty = resolve_src_type(prog, src)
-                .or_else(|| reg.results.get(res_idx).cloned());
+            let src_ty = resolve_src_type(prog, src).or_else(|| reg.results.get(res_idx).cloned());
             let (ty_str, is_linear, cap_res) = match src_ty {
                 Some(ref t) => (
                     format_type(t),
@@ -497,7 +487,11 @@ fn build_program_subgraph_json(
         });
     }
 
-    let call_targets: Vec<String> = prog.call_targets().into_iter().map(|h| h.to_hex()).collect();
+    let call_targets: Vec<String> = prog
+        .call_targets()
+        .into_iter()
+        .map(|h| h.to_hex())
+        .collect();
 
     SubgraphGraphJson {
         hash: hash_hex,
@@ -506,9 +500,7 @@ fn build_program_subgraph_json(
         declared_effects: prog.declared_effects.bits(),
         declared_effect_names: format_effect_names(prog.declared_effects),
         derived_effects: derived_effects.map(EffectMask::bits),
-        derived_effect_names: derived_effects
-            .map(format_effect_names)
-            .unwrap_or_default(),
+        derived_effect_names: derived_effects.map(format_effect_names).unwrap_or_default(),
         body_region: prog.body.0,
         sexpr: print_program(prog),
         call_targets,

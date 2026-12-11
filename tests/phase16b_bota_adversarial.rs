@@ -4,14 +4,18 @@
 use binaric::bota::{sign_bota, verify_bota};
 use binaric::bundle::{BundleKeyFile, TrustedPubKey};
 use binaric_embed::{
-    parse_bota, verify_bota_signature, EmbedError, HwGrants, OtaSlotManager, OtaTrust, TrustedKey, EFFECT_HW,
-    SIG_ALG_ED25519, SIG_ALG_MLDSA87,
+    parse_bota, verify_bota_signature, EmbedError, HwGrants, OtaSlotManager, OtaTrust, TrustedKey,
+    EFFECT_HW, SIG_ALG_ED25519, SIG_ALG_MLDSA87,
 };
 use std::path::PathBuf;
 
 fn app(name: &str) -> Vec<u8> {
-    std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("firmware/esp32s3/apps").join(format!("{name}.birc")))
-        .unwrap()
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("firmware/esp32s3/apps")
+            .join(format!("{name}.birc")),
+    )
+    .unwrap()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -25,7 +29,12 @@ fn key(alg: u8, seed: u8) -> (BundleKeyFile, Vec<u8>) {
     };
     let file = BundleKeyFile {
         format: "binaric-key-v1".into(),
-        alg: if alg == SIG_ALG_MLDSA87 { "ml-dsa-87" } else { "ed25519" }.into(),
+        alg: if alg == SIG_ALG_MLDSA87 {
+            "ml-dsa-87"
+        } else {
+            "ed25519"
+        }
+        .into(),
         alg_id: u16::from(alg),
         pubkey_hex: hex(&pk),
         pubkey_sha256: String::new(),
@@ -34,12 +43,23 @@ fn key(alg: u8, seed: u8) -> (BundleKeyFile, Vec<u8>) {
     (file, pk)
 }
 
-const GRANTS: HwGrants = HwGrants { touch: 1, display: 1, dir: 1, ..HwGrants::NONE };
+const GRANTS: HwGrants = HwGrants {
+    touch: 1,
+    display: 1,
+    dir: 1,
+    ..HwGrants::NONE
+};
 
 fn device(keys: Vec<TrustedKey>, last_seq: u32) -> OtaSlotManager<2048> {
     let keys: &'static [TrustedKey] = Box::leak(keys.into_boxed_slice());
-    let trust = OtaTrust { target: binaric_embed::bota_target("fnk0104"), keys, last_seq };
-    let mut mgr = OtaSlotManager::new(EFFECT_HW).with_hw(GRANTS).with_trust(trust);
+    let trust = OtaTrust {
+        target: binaric_embed::bota_target("fnk0104"),
+        keys,
+        last_seq,
+    };
+    let mut mgr = OtaSlotManager::new(EFFECT_HW)
+        .with_hw(GRANTS)
+        .with_trust(trust);
     mgr.install_initial(&app("canvas_tick")).unwrap();
     mgr
 }
@@ -55,11 +75,20 @@ fn ed_bota() -> (Vec<u8>, Vec<u8>, BundleKeyFile) {
 }
 
 fn trusted_dev(alg: u8, pk: &[u8], last_seq: u32) -> OtaSlotManager<2048> {
-    device(vec![TrustedKey { alg, public_key: leak(pk.to_vec()) }], last_seq)
+    device(
+        vec![TrustedKey {
+            alg,
+            public_key: leak(pk.to_vec()),
+        }],
+        last_seq,
+    )
 }
 
 fn host_trust(alg: u8, pk: &[u8]) -> Vec<TrustedPubKey> {
-    vec![TrustedPubKey { alg: u16::from(alg), pubkey: pk.to_vec() }]
+    vec![TrustedPubKey {
+        alg: u16::from(alg),
+        pubkey: pk.to_vec(),
+    }]
 }
 
 /// Applies `bytes` to a fresh trusted device; asserts rejection, unchanged image and last_seq.
@@ -71,7 +100,11 @@ fn assert_rejected(alg: u8, pk: &[u8], bytes: &[u8], what: &str) -> EmbedError {
         Err(e) => e,
         Ok(_) => panic!("accepted tampered input: {what}"),
     };
-    assert_eq!(mgr.active_bytes().unwrap(), &before[..], "active image changed: {what}");
+    assert_eq!(
+        mgr.active_bytes().unwrap(),
+        &before[..],
+        "active image changed: {what}"
+    );
     assert_eq!(mgr.last_seq(), Some(0), "last_seq changed: {what}");
     err
 }
@@ -86,7 +119,11 @@ fn flip(v: &[u8], byte: usize, bit: u8) -> Vec<u8> {
 fn truncation_every_prefix_is_bad_envelope() {
     let (bota, _, _) = ed_bota();
     for n in 0..bota.len() {
-        assert_eq!(parse_bota(&bota[..n]), Err(EmbedError::BadEnvelope), "prefix {n}");
+        assert_eq!(
+            parse_bota(&bota[..n]),
+            Err(EmbedError::BadEnvelope),
+            "prefix {n}"
+        );
     }
     assert!(parse_bota(&bota).is_ok());
 }
@@ -119,7 +156,15 @@ fn header_field_corruption_is_bad_envelope() {
         cases.push((format!("sig_len {s}"), v));
     }
     // birc_len.
-    for l in [u32::MAX, u32::MAX - 31, u32::MAX - 95, birc_len as u32 + 1, birc_len as u32 - 1, 0, i32::MAX as u32] {
+    for l in [
+        u32::MAX,
+        u32::MAX - 31,
+        u32::MAX - 95,
+        birc_len as u32 + 1,
+        birc_len as u32 - 1,
+        0,
+        i32::MAX as u32,
+    ] {
         let mut v = bota.clone();
         v[20..24].copy_from_slice(&l.to_le_bytes());
         cases.push((format!("birc_len {l}"), v));
@@ -134,7 +179,11 @@ fn header_field_corruption_is_bad_envelope() {
     // The same cases through the device path: rejected, not accepted.
     let (_, pk, _) = ed_bota();
     for (what, v) in &cases {
-        assert_eq!(assert_rejected(SIG_ALG_ED25519, &pk, v, what), EmbedError::BadEnvelope, "{what}");
+        assert_eq!(
+            assert_rejected(SIG_ALG_ED25519, &pk, v, what),
+            EmbedError::BadEnvelope,
+            "{what}"
+        );
     }
 }
 
@@ -149,7 +198,8 @@ fn unknown_algorithms_parse_but_are_unsupported_and_untrusted() {
             v[5] = alg;
             v[6..8].copy_from_slice(&(sig_len as u16).to_le_bytes());
             v.extend(std::iter::repeat_n(0xAB, sig_len));
-            let env = parse_bota(&v).unwrap_or_else(|e| panic!("alg {alg} sig_len {sig_len}: {e:?}"));
+            let env =
+                parse_bota(&v).unwrap_or_else(|e| panic!("alg {alg} sig_len {sig_len}: {e:?}"));
             assert_eq!(env.alg, alg);
             assert_eq!(env.signature.len(), sig_len);
             assert_eq!(
@@ -160,7 +210,10 @@ fn unknown_algorithms_parse_but_are_unsupported_and_untrusted() {
             assert_eq!(err, EmbedError::UnknownKey, "alg {alg} sig_len {sig_len}");
             // A device that "trusts" a key with that alg and the matching key id still must not accept.
             let mut mgr = trusted_dev(alg, &pk, 0);
-            assert!(mgr.apply_ota_signed(&v).is_err(), "alg {alg} accepted by device trusting that alg");
+            assert!(
+                mgr.apply_ota_signed(&v).is_err(),
+                "alg {alg} accepted by device trusting that alg"
+            );
             assert_eq!(mgr.last_seq(), Some(0));
         }
     }
@@ -172,17 +225,32 @@ fn ed25519_single_bit_flips_in_header_signature_and_image_are_rejected() {
     let n = bota.len();
     for byte in 0..32 {
         for bit in 0..8 {
-            assert_rejected(SIG_ALG_ED25519, &pk, &flip(&bota, byte, bit), &format!("header byte {byte} bit {bit}"));
+            assert_rejected(
+                SIG_ALG_ED25519,
+                &pk,
+                &flip(&bota, byte, bit),
+                &format!("header byte {byte} bit {bit}"),
+            );
         }
     }
     for byte in n - 64..n {
         for bit in 0..8 {
-            let e = assert_rejected(SIG_ALG_ED25519, &pk, &flip(&bota, byte, bit), &format!("sig byte {byte} bit {bit}"));
+            let e = assert_rejected(
+                SIG_ALG_ED25519,
+                &pk,
+                &flip(&bota, byte, bit),
+                &format!("sig byte {byte} bit {bit}"),
+            );
             assert_eq!(e, EmbedError::BadSignature, "sig byte {byte} bit {bit}");
         }
     }
     for byte in (32..n - 64).step_by(97) {
-        assert_rejected(SIG_ALG_ED25519, &pk, &flip(&bota, byte, (byte % 8) as u8), &format!("image byte {byte}"));
+        assert_rejected(
+            SIG_ALG_ED25519,
+            &pk,
+            &flip(&bota, byte, (byte % 8) as u8),
+            &format!("image byte {byte}"),
+        );
     }
     // Sanity: the untampered file is accepted.
     let mut mgr = trusted_dev(SIG_ALG_ED25519, &pk, 0);
@@ -198,8 +266,17 @@ fn mldsa87_signature_bit_flips_are_rejected() {
     assert!(mgr.apply_ota_signed(&bota).is_ok());
     for (i, byte) in (n - 4627..n).step_by(37).enumerate() {
         let bit = (i % 8) as u8;
-        let e = assert_rejected(SIG_ALG_MLDSA87, &pk, &flip(&bota, byte, bit), &format!("mldsa sig byte {byte}"));
-        assert_eq!(e, EmbedError::BadSignature, "mldsa sig byte {byte} bit {bit}");
+        let e = assert_rejected(
+            SIG_ALG_MLDSA87,
+            &pk,
+            &flip(&bota, byte, bit),
+            &format!("mldsa sig byte {byte}"),
+        );
+        assert_eq!(
+            e,
+            EmbedError::BadSignature,
+            "mldsa sig byte {byte} bit {bit}"
+        );
     }
 }
 
@@ -215,17 +292,33 @@ fn crafted_key_sharing_key_id_does_not_verify() {
     // Only the crafted key trusted.
     let mut mgr = trusted_dev(SIG_ALG_ED25519, &crafted, 0);
     let e = mgr.apply_ota_signed(&bota).unwrap_err();
-    assert!(matches!(e, EmbedError::BadSignature | EmbedError::UnknownKey), "{e:?}");
+    assert!(
+        matches!(e, EmbedError::BadSignature | EmbedError::UnknownKey),
+        "{e:?}"
+    );
     assert_eq!(mgr.last_seq(), Some(0));
     // The real key must still work when listed alongside the crafted one. Only the real-first
     // order holds; crafted-first is the ignored BUG test below.
     for crafted_first in [false, true] {
-        let real = TrustedKey { alg: SIG_ALG_ED25519, public_key: leak(real_pk.clone()) };
-        let fake = TrustedKey { alg: SIG_ALG_ED25519, public_key: leak(crafted.clone()) };
-        let keys = if crafted_first { vec![fake, real] } else { vec![real, fake] };
+        let real = TrustedKey {
+            alg: SIG_ALG_ED25519,
+            public_key: leak(real_pk.clone()),
+        };
+        let fake = TrustedKey {
+            alg: SIG_ALG_ED25519,
+            public_key: leak(crafted.clone()),
+        };
+        let keys = if crafted_first {
+            vec![fake, real]
+        } else {
+            vec![real, fake]
+        };
         let mut mgr = device(keys, 0);
         let got = mgr.apply_ota_signed(&bota);
-        assert!(got.is_ok(), "crafted_first={crafted_first}: real key rejected with {got:?}");
+        assert!(
+            got.is_ok(),
+            "crafted_first={crafted_first}: real key rejected with {got:?}"
+        );
     }
 }
 
@@ -236,8 +329,14 @@ fn crafted_key_listed_first_does_not_shadow_real_key() {
     for b in &mut crafted[8..] {
         *b ^= 0x5A;
     }
-    let real = TrustedKey { alg: SIG_ALG_ED25519, public_key: leak(real_pk) };
-    let fake = TrustedKey { alg: SIG_ALG_ED25519, public_key: leak(crafted) };
+    let real = TrustedKey {
+        alg: SIG_ALG_ED25519,
+        public_key: leak(real_pk),
+    };
+    let fake = TrustedKey {
+        alg: SIG_ALG_ED25519,
+        public_key: leak(crafted),
+    };
     let mut mgr = device(vec![fake, real], 0);
     assert!(mgr.apply_ota_signed(&bota).is_ok());
 }
@@ -250,27 +349,40 @@ fn sequence_edge_cases() {
     for seq in [0u32, 1, u32::MAX - 1, u32::MAX] {
         let bota = sign_bota(&birc, &k, "fnk0104", seq).unwrap();
         let mut mgr = trusted_dev(SIG_ALG_ED25519, &pk, u32::MAX);
-        assert_eq!(mgr.apply_ota_signed(&bota), Err(EmbedError::Rollback { seq, last: u32::MAX }));
+        assert_eq!(
+            mgr.apply_ota_signed(&bota),
+            Err(EmbedError::Rollback {
+                seq,
+                last: u32::MAX
+            })
+        );
         assert_eq!(mgr.last_seq(), Some(u32::MAX));
     }
     // seq 0 on a fresh device is a rollback.
     let zero = sign_bota(&birc, &k, "fnk0104", 0).unwrap();
     let mut mgr = trusted_dev(SIG_ALG_ED25519, &pk, 0);
-    assert_eq!(mgr.apply_ota_signed(&zero), Err(EmbedError::Rollback { seq: 0, last: 0 }));
+    assert_eq!(
+        mgr.apply_ota_signed(&zero),
+        Err(EmbedError::Rollback { seq: 0, last: 0 })
+    );
     // seq 1 on a fresh device is fine; u32::MAX is reachable from 0.
     let max = sign_bota(&birc, &k, "fnk0104", u32::MAX).unwrap();
     assert!(mgr.apply_ota_signed(&max).is_ok());
     assert_eq!(mgr.last_seq(), Some(u32::MAX));
     // Accept 7, then 6 is a rollback and last_seq stays 7.
     let mut mgr = trusted_dev(SIG_ALG_ED25519, &pk, 0);
-    assert!(mgr.apply_ota_signed(&sign_bota(&birc, &k, "fnk0104", 7).unwrap()).is_ok());
+    assert!(mgr
+        .apply_ota_signed(&sign_bota(&birc, &k, "fnk0104", 7).unwrap())
+        .is_ok());
     assert_eq!(mgr.last_seq(), Some(7));
     assert_eq!(
         mgr.apply_ota_signed(&sign_bota(&birc, &k, "fnk0104", 6).unwrap()),
         Err(EmbedError::Rollback { seq: 6, last: 7 })
     );
     assert_eq!(mgr.last_seq(), Some(7));
-    assert!(mgr.apply_ota_signed(&sign_bota(&birc, &k, "fnk0104", 8).unwrap()).is_ok());
+    assert!(mgr
+        .apply_ota_signed(&sign_bota(&birc, &k, "fnk0104", 8).unwrap())
+        .is_ok());
     assert_eq!(mgr.last_seq(), Some(8));
 }
 
@@ -285,13 +397,23 @@ fn host_verify_never_panics_on_adversarial_inputs() {
             }
         }
     };
-    assert_eq!(verify_bota(&bota, &trusted, Some("fnk0104")).unwrap().verdict, "trusted");
+    assert_eq!(
+        verify_bota(&bota, &trusted, Some("fnk0104"))
+            .unwrap()
+            .verdict,
+        "trusted"
+    );
     for n in 0..bota.len() {
         check(&bota[..n], &format!("prefix {n}"));
     }
     let n = bota.len();
     let birc_len = n - 96;
-    for l in [u32::MAX, u32::MAX - 31, birc_len as u32 + 1, birc_len as u32 - 1] {
+    for l in [
+        u32::MAX,
+        u32::MAX - 31,
+        birc_len as u32 + 1,
+        birc_len as u32 - 1,
+    ] {
         let mut v = bota.clone();
         v[20..24].copy_from_slice(&l.to_le_bytes());
         check(&v, "birc_len");
@@ -302,7 +424,14 @@ fn host_verify_never_panics_on_adversarial_inputs() {
         check(&v, "sig_len");
     }
     for f in [0u8, 2] {
-        check(&flip(&bota, 4, 0).iter().enumerate().map(|(i, b)| if i == 4 { f } else { *b }).collect::<Vec<_>>(), "format");
+        check(
+            &flip(&bota, 4, 0)
+                .iter()
+                .enumerate()
+                .map(|(i, b)| if i == 4 { f } else { *b })
+                .collect::<Vec<_>>(),
+            "format",
+        );
     }
     check(b"", "empty");
     check(b"BOTA", "magic only");
@@ -330,9 +459,14 @@ fn host_verify_never_panics_on_adversarial_inputs() {
     let (k2, pk2) = key(SIG_ALG_MLDSA87, 9);
     let b2 = sign_bota(&app("canvas_tick"), &k2, "fnk0104", 5).unwrap();
     let t2 = host_trust(SIG_ALG_MLDSA87, &pk2);
-    assert_eq!(verify_bota(&b2, &t2, Some("fnk0104")).unwrap().verdict, "trusted");
+    assert_eq!(
+        verify_bota(&b2, &t2, Some("fnk0104")).unwrap().verdict,
+        "trusted"
+    );
     for byte in (b2.len() - 4627..b2.len()).step_by(37) {
-        let v = verify_bota(&flip(&b2, byte, 2), &t2, None).map(|r| r.verdict).unwrap_or_else(|e| e);
+        let v = verify_bota(&flip(&b2, byte, 2), &t2, None)
+            .map(|r| r.verdict)
+            .unwrap_or_else(|e| e);
         assert_ne!(v, "trusted", "mldsa sig byte {byte}");
     }
 }

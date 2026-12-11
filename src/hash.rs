@@ -145,9 +145,9 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
                     || node.input_types().iter().any(Type::is_linear)
                     || node.output_types().iter().any(Type::is_linear)
             }
-            NodeKind::Inject { variants, .. } => {
-                variants.iter().any(|fields| fields.iter().any(Type::is_linear))
-            }
+            NodeKind::Inject { variants, .. } => variants
+                .iter()
+                .any(|fields| fields.iter().any(Type::is_linear)),
             NodeKind::Seq { types } => types.iter().any(Type::is_linear),
             NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => false,
         };
@@ -232,7 +232,9 @@ fn cse_region(work: &mut Program, region_id: RegionId) {
                 NodeKind::Const(lit) => CseKey::Const(lit.clone()),
                 NodeKind::PrimOp(op) => CseKey::PrimOp(*op, node.inputs.clone()),
                 NodeKind::Inject { variants, tag }
-                    if !variants.iter().any(|fields| fields.iter().any(Type::is_linear)) =>
+                    if !variants
+                        .iter()
+                        .any(|fields| fields.iter().any(Type::is_linear)) =>
                 {
                     CseKey::PureInject {
                         variants: variants.clone(),
@@ -535,14 +537,7 @@ fn encode_region(
 
         out.extend_from_slice(&(node.inputs.len() as u32).to_le_bytes());
         for (dst_port, &src) in node.inputs.iter().enumerate() {
-            encode_edge(
-                &mut out,
-                src,
-                rank,
-                0u8,
-                dst_rank as u32,
-                dst_port as u16,
-            );
+            encode_edge(&mut out, src, rank, 0u8, dst_rank as u32, dst_port as u16);
         }
     }
 
@@ -921,13 +916,13 @@ fn decode_region(
             });
         }
         let nid = NodeId(prog.next_node_id);
-        prog.next_node_id = prog
-            .next_node_id
-            .checked_add(1)
-            .ok_or(DecodeError::ResourceLimitExceeded {
-                kind: "node",
-                count: MAX_DECODE_NODES,
-            })?;
+        prog.next_node_id =
+            prog.next_node_id
+                .checked_add(1)
+                .ok_or(DecodeError::ResourceLimitExceeded {
+                    kind: "node",
+                    count: MAX_DECODE_NODES,
+                })?;
 
         let kind_tag = cursor.read_u8()?;
         let kind = match kind_tag {
@@ -1026,8 +1021,8 @@ fn decode_region(
             }
             9 => {
                 let cid = cursor.read_utf8_string()?;
-                let op = PeriphOp::from_contract_id(&cid)
-                    .ok_or(DecodeError::UnknownContractId(cid))?;
+                let op =
+                    PeriphOp::from_contract_id(&cid).ok_or(DecodeError::UnknownContractId(cid))?;
                 let param = cursor.read_u16()?;
                 NodeKind::PeriphCall { op, param }
             }
@@ -1206,8 +1201,7 @@ mod tests {
     #[test]
     fn fixed_point_cse_merges_duplicate_consts_and_primops() {
         // Build: k1=Const(1), k2=Const(1), a1=Add(arg0, k1), a2=Add(arg0, k2), res=Mul(a1, a2)
-        let mut prog =
-            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
         let body = prog.body;
         prog.nodes.clear();
 
@@ -1315,8 +1309,7 @@ mod tests {
 
     #[test]
     fn dce_eliminates_dead_pure_nodes_and_pure_gamma_without_changing_hash() {
-        let mut clean =
-            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let mut clean = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
         let cbody = clean.body;
         clean.nodes.clear();
         let ck = NodeId(0);
@@ -1508,11 +1501,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_commit_before_hashing() {
-        let prog = Program::new_with_holes(
-            EffectMask::PURE,
-            vec![Type::I64],
-            vec![Type::I64],
-        );
+        let prog = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
         assert_eq!(
             canonicalize_and_hash(&prog),
             Err(HashError::Check(CheckError::HoleForbidden(NodeId(0))))
@@ -1561,8 +1550,7 @@ mod tests {
     #[test]
     fn pure_call_cse_merges_duplicate_calls_with_identical_args() {
         let target = SubgraphHash([0xAB; 32]);
-        let mut prog =
-            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
         let body = prog.body;
         prog.nodes.clear();
 
@@ -1714,8 +1702,10 @@ mod tests {
             prog
         };
 
-        let c_a_kv = canonicalize_and_hash(&make_call(SubgraphHash([1u8; 32]), EffectMask::KV)).unwrap();
-        let c_b_kv = canonicalize_and_hash(&make_call(SubgraphHash([2u8; 32]), EffectMask::KV)).unwrap();
+        let c_a_kv =
+            canonicalize_and_hash(&make_call(SubgraphHash([1u8; 32]), EffectMask::KV)).unwrap();
+        let c_b_kv =
+            canonicalize_and_hash(&make_call(SubgraphHash([2u8; 32]), EffectMask::KV)).unwrap();
         let c_a_io_kv = canonicalize_and_hash(&make_call(
             SubgraphHash([1u8; 32]),
             EffectMask::IO.union(EffectMask::KV),
@@ -1783,7 +1773,10 @@ mod tests {
 
         let c_kv = canonicalize_and_hash(&kv_prog).unwrap();
         assert_eq!(c_kv.derived_effects, EffectMask::KV);
-        assert_eq!(c_kv.program.regions[&body].nodes, vec![k_val, k_str, put, get]);
+        assert_eq!(
+            c_kv.program.regions[&body].nodes,
+            vec![k_val, k_str, put, get]
+        );
     }
 
     #[test]

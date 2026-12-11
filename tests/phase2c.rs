@@ -1,6 +1,4 @@
-use binaric::bytecode::{
-    compile_to_bytecode, format_provenance, vm_exec, BytecodeImage, VmError,
-};
+use binaric::bytecode::{compile_to_bytecode, format_provenance, vm_exec, BytecodeImage, VmError};
 use binaric::edit::Editor;
 use binaric::hash::canonicalize_and_hash;
 use binaric::hello_loop_trace;
@@ -21,10 +19,8 @@ impl TempDir {
     fn new(name: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p2c_{name}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p2c_{name}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -92,14 +88,20 @@ fn test_three_way_differential_equivalence() {
             .unwrap();
         let mut h_v = RecordingHost::default();
         let r_v = vm_exec(&hello_bc, args, &mut h_v, &EmptyResolver, 10_000).unwrap();
-        let nat = Command::new(&hello_elf).arg(n.to_string()).output().unwrap();
+        let nat = Command::new(&hello_elf)
+            .arg(n.to_string())
+            .output()
+            .unwrap();
         assert!(nat.status.success());
         let out_n = String::from_utf8_lossy(&nat.stdout)
             .trim_end_matches('\n')
             .to_string();
 
         assert_eq!(r_i, r_v);
-        assert_eq!(render_results(&h_i.lines, &r_i), render_results(&h_v.lines, &r_v));
+        assert_eq!(
+            render_results(&h_i.lines, &r_i),
+            render_results(&h_v.lines, &r_v)
+        );
         assert_eq!(render_results(&h_i.lines, &r_i), out_n);
     }
 
@@ -131,12 +133,23 @@ fn test_three_way_differential_equivalence() {
 
     for (n, expected) in [(0i64, "0"), (3, "6"), (10, "55")] {
         let mut h_i = RecordingHost::default();
-        let r_i =
-            exec_with_resolver(&sum_prog, vec![HostArg::I64(n)], &mut h_i, &EmptyResolver, 10_000)
-                .unwrap();
+        let r_i = exec_with_resolver(
+            &sum_prog,
+            vec![HostArg::I64(n)],
+            &mut h_i,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let mut h_v = RecordingHost::default();
-        let r_v =
-            vm_exec(&sum_bc, vec![HostArg::I64(n)], &mut h_v, &EmptyResolver, 10_000).unwrap();
+        let r_v = vm_exec(
+            &sum_bc,
+            vec![HostArg::I64(n)],
+            &mut h_v,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let nat = Command::new(&sum_elf).arg(n.to_string()).output().unwrap();
         assert!(nat.status.success());
         let out_n = String::from_utf8_lossy(&nat.stdout)

@@ -22,10 +22,8 @@ impl TempDir {
     fn new(name: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p4_{name}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p4_{name}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -66,7 +64,11 @@ fn prim_not_and_or_three_way_equivalence() {
     // Test both with API_KEY_NEXT set and unset (empty)
     let scenarios = [
         (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "", false),
-        (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "wrong", false),
+        (
+            vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")],
+            "wrong",
+            false,
+        ),
         (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "k1", true),
         (vec![("API_KEY", "k1"), ("API_KEY_NEXT", "k2")], "k2", true),
         (vec![("API_KEY", "k1")], "", false),
@@ -88,8 +90,7 @@ fn prim_not_and_or_three_way_equivalence() {
             ..Default::default()
         };
         let r_interp =
-            exec_with_resolver(&prog, args.clone(), &mut h_interp, &EmptyResolver, 10_000)
-                .unwrap();
+            exec_with_resolver(&prog, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
 
         let mut h_vm = RecordingHost {
             secrets: secrets.clone(),

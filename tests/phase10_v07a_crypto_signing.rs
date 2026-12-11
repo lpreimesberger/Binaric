@@ -39,10 +39,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p10_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p10_{label}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -125,14 +123,30 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             KeyAlg::HmacSha256 => EmbedKeyAlg::HmacSha256,
         }),
         ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
-        ResourceId::Pwm(n) => EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Touch(n) => EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Display(n) => EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Dir(n) => EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Pwm(n) => {
+            EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::I2c(n) => {
+            EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Spi(n) => {
+            EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Audio(n) => {
+            EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Led(n) => {
+            EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Touch(n) => {
+            EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Display(n) => {
+            EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Dir(n) => {
+            EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8"))
+        }
     }
 }
 
@@ -214,9 +228,7 @@ impl EmbedHost for CryptoEmbedHost {
             EmbedResourceId::Key(EmbedKeyAlg::MlDsa87) => binaric_crypto_rt::KEY_ALG_ML_DSA_87,
             EmbedResourceId::Key(EmbedKeyAlg::Ed25519) => binaric_crypto_rt::KEY_ALG_ED25519,
             EmbedResourceId::Key(EmbedKeyAlg::Aes256Gcm) => binaric_crypto_rt::KEY_ALG_AES_256_GCM,
-            EmbedResourceId::Key(EmbedKeyAlg::HmacSha256) => {
-                binaric_crypto_rt::KEY_ALG_HMAC_SHA256
-            }
+            EmbedResourceId::Key(EmbedKeyAlg::HmacSha256) => binaric_crypto_rt::KEY_ALG_HMAC_SHA256,
             _ => return (true, 0),
         };
         match self.vault.destroy_key(token_id, alg) {
@@ -589,7 +601,10 @@ fn v07a_bundle_pqc_mldsa87_ed25519_signing_and_cli() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&pqc_sk_path).unwrap().permissions().mode();
+        let mode = std::fs::metadata(&pqc_sk_path)
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600, "secret key file must be 0600");
     }
 
@@ -1003,7 +1018,9 @@ fn v07a_widened_caps_linearity_soundness_and_backwards_compat() {
     assert!(
         XipImage::validate(&compile_to_bytecode(&pure_c).to_exec_bytes(), EFFECT_CRYPTO).is_ok()
     );
-    assert!(XipImage::validate(&compile_to_bytecode(&pure_c).to_exec_bytes(), EFFECT_PURE).is_err());
+    assert!(
+        XipImage::validate(&compile_to_bytecode(&pure_c).to_exec_bytes(), EFFECT_PURE).is_err()
+    );
 }
 
 #[test]
@@ -1075,7 +1092,12 @@ fn v07a_sealed_crypto_four_way_equivalence() {
         (results %false %zero %zero %false %false %empty_d))))
   (results %rng2 %m_ok %m_pklen %m_siglen %m_vok %m_vbad %m_dres %e_ok %e_pklen %e_siglen %e_vok %e_vbad %e_dres))"#,
     );
-    assert_llvm_and_four_way(&dir, "sig_algos", &prog_b, &[HostArg::Cap(ResourceId::KeyRng)]);
+    assert_llvm_and_four_way(
+        &dir,
+        "sig_algos",
+        &prog_b,
+        &[HostArg::Cap(ResourceId::KeyRng)],
+    );
 
     // Check exact expected crypto field results on Program B.
     let mut h_b = OsHost::new();

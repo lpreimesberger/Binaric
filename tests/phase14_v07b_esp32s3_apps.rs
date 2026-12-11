@@ -8,8 +8,8 @@ use binaric::bytecode::compile_to_bytecode;
 use binaric::hash::canonicalize_and_hash;
 use binaric::sexpr::parse_program;
 use binaric_embed::{
-    vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants, OtaApplyOutcome,
-    OtaSlotManager, PinSet, ResourceId, SliceResolver, VmScratch, EFFECT_HW,
+    vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants, OtaApplyOutcome, OtaSlotManager,
+    PinSet, ResourceId, SliceResolver, VmScratch, EFFECT_HW,
 };
 use std::path::PathBuf;
 
@@ -83,7 +83,11 @@ impl EmbedHost for PinHost {
     }
 }
 
-fn run_ticks(mgr: &mut OtaSlotManager<512>, host: &mut PinHost, ticks: std::ops::Range<i64>) -> Vec<bool> {
+fn run_ticks(
+    mgr: &mut OtaSlotManager<512>,
+    host: &mut PinHost,
+    ticks: std::ops::Range<i64>,
+) -> Vec<bool> {
     let mut scratch: VmScratch<32, 64> = VmScratch::new();
     let mut out = Vec::new();
     for t in ticks {
@@ -131,16 +135,28 @@ fn esp32s3_policy_runs_blink_rejects_rogue_and_hot_swaps() {
     assert_eq!(mgr.apply_ota(&rogue).unwrap_err(), EmbedError::PinDenied(6));
 
     let mut host = PinHost::default();
-    assert_eq!(run_ticks(&mut mgr, &mut host, 0..4), [false, true, false, true]);
+    assert_eq!(
+        run_ticks(&mut mgr, &mut host, 0..4),
+        [false, true, false, true]
+    );
 
     // Between frames the swap is immediate; v2 blinks at half the rate.
-    assert!(matches!(mgr.apply_ota(&v2), Ok(OtaApplyOutcome::SwappedImmediately(_))));
-    assert_eq!(run_ticks(&mut mgr, &mut host, 4..8), [false, false, true, true]);
+    assert!(matches!(
+        mgr.apply_ota(&v2),
+        Ok(OtaApplyOutcome::SwappedImmediately(_))
+    ));
+    assert_eq!(
+        run_ticks(&mut mgr, &mut host, 4..8),
+        [false, false, true, true]
+    );
     assert_eq!(host.writes.len(), 8);
 
     // Same images on a device that grants no pins: nothing installs.
     let mut locked: OtaSlotManager<512> = OtaSlotManager::new(EFFECT_HW);
-    assert_eq!(locked.install_initial(&v1).unwrap_err(), EmbedError::PinDenied(45));
+    assert_eq!(
+        locked.install_initial(&v1).unwrap_err(),
+        EmbedError::PinDenied(45)
+    );
 }
 
 /// Mirror of the firmware's compiled-in policy (`firmware/esp32s3/src/bin/main.rs`).
@@ -194,7 +210,11 @@ fn breathe(mgr: &mut OtaSlotManager<512>, host: &mut PwmHost, ticks: &[i64]) {
         .unwrap();
         assert!(matches!(
             res.as_slice(),
-            [HostResult::Cap(ResourceId::Pwm(0)), HostResult::Bool(true), HostResult::I64(0)]
+            [
+                HostResult::Cap(ResourceId::Pwm(0)),
+                HostResult::Bool(true),
+                HostResult::I64(0)
+            ]
         ));
         mgr.end_frame_quiescent();
     }
@@ -205,9 +225,15 @@ fn esp32s3_breathing_backlight_policy_and_curve() {
     let mut mgr: OtaSlotManager<512> = OtaSlotManager::new(EFFECT_HW).with_hw(BREATHE_GRANTS);
 
     // The backlight is granted as a PWM channel, not as a raw pin.
-    assert_eq!(mgr.install_initial(&birc("blink_tick")).unwrap_err(), EmbedError::PinDenied(45));
+    assert_eq!(
+        mgr.install_initial(&birc("blink_tick")).unwrap_err(),
+        EmbedError::PinDenied(45)
+    );
     mgr.install_initial(&birc("breathe_tick")).unwrap();
-    assert_eq!(mgr.apply_ota(&birc("rogue_pin")).unwrap_err(), EmbedError::PinDenied(6));
+    assert_eq!(
+        mgr.apply_ota(&birc("rogue_pin")).unwrap_err(),
+        EmbedError::PinDenied(6)
+    );
 
     // Triangle wave (period 64 ticks), squared: the values the board logs.
     let mut host = PwmHost::default();
@@ -258,7 +284,13 @@ impl EmbedHost for ToneHost {
     fn clock_now_ms(&mut self) -> i64 {
         0
     }
-    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        volume_bp: i64,
+    ) -> (bool, i64) {
         self.tones.push((out, freq_hz, duration_ms, volume_bp));
         (true, 0)
     }
@@ -280,7 +312,11 @@ fn embed_song(mgr: &mut OtaSlotManager<1024>, host: &mut ToneHost, ticks: std::o
         .unwrap();
         assert!(matches!(
             res.as_slice(),
-            [HostResult::Cap(ResourceId::Audio(0)), HostResult::Bool(true), HostResult::I64(0)]
+            [
+                HostResult::Cap(ResourceId::Audio(0)),
+                HostResult::Bool(true),
+                HostResult::I64(0)
+            ]
         ));
         mgr.end_frame_quiescent();
     }
@@ -303,7 +339,14 @@ fn esp32s3_speaker_song_three_way_and_policy() {
     let mut h_birc = RecordingHost::default();
     for t in 0..32 {
         let args = vec![StdArg::Cap(StdId::Audio(0)), StdArg::I64(t)];
-        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let a = exec_with_resolver(
+            &committed,
+            args.clone(),
+            &mut h_interp,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
         assert_eq!(a, b);
         assert_eq!(a[1..], [StdRes::Bool(true), StdRes::I64(0)]);
@@ -314,10 +357,16 @@ fn esp32s3_speaker_song_three_way_and_policy() {
     let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(SPEAKER_GRANTS);
     assert!(matches!(
         mgr.install_initial(&birc("breathe_tick")).unwrap_err(),
-        EmbedError::HwDenied { family: 3, instance: 0 }
+        EmbedError::HwDenied {
+            family: 3,
+            instance: 0
+        }
     ));
     mgr.install_initial(&birc("ode_tick")).unwrap();
-    assert_eq!(mgr.apply_ota(&birc("rogue_pin")).unwrap_err(), EmbedError::PinDenied(6));
+    assert_eq!(
+        mgr.apply_ota(&birc("rogue_pin")).unwrap_err(),
+        EmbedError::PinDenied(6)
+    );
     let mut host = ToneHost::default();
     embed_song(&mut mgr, &mut host, 0..32);
     assert_eq!(host.tones, h_interp.periph.tones);
@@ -327,7 +376,12 @@ fn esp32s3_speaker_song_three_way_and_policy() {
     let notes: Vec<i64> = host.tones.iter().step_by(2).map(|t| t.1).collect();
     assert_eq!(notes[..4], [659, 659, 698, 784]);
     assert_eq!(notes[30..], [0, 0]);
-    assert!(host.tones.iter().skip(1).step_by(2).all(|t| *t == (0, 0, 30, 0)));
+    assert!(host
+        .tones
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .all(|t| *t == (0, 0, 30, 0)));
     assert_eq!(host.tones[0], (0, 659, 270, 800));
 
     // v2 is the same song an octave up.
@@ -344,7 +398,10 @@ fn esp32s3_speaker_song_three_way_and_policy() {
     let mut locked: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW);
     assert!(matches!(
         locked.install_initial(&birc("ode_tick")).unwrap_err(),
-        EmbedError::HwDenied { family: 6, instance: 0 }
+        EmbedError::HwDenied {
+            family: 6,
+            instance: 0
+        }
     ));
 }
 
@@ -356,7 +413,13 @@ fn tone_play_ranges_and_board_audio_outputs() {
     let mut sim = PeriphSim::default();
     assert_eq!(sim.tone_play(0, 440, 100, 5000), (true, 0));
     assert_eq!(sim.tone_play(0, 0, 100, 0), (true, 0)); // rest
-    for (f, d, v) in [(-1, 100, 0), (20_001, 100, 0), (440, -1, 0), (440, 10_001, 0), (440, 100, 10_001)] {
+    for (f, d, v) in [
+        (-1, 100, 0),
+        (20_001, 100, 0),
+        (440, -1, 0),
+        (440, 10_001, 0),
+        (440, 100, 10_001),
+    ] {
         assert_eq!(sim.tone_play(0, f, d, v), (false, 22), "{f} {d} {v}");
     }
     assert_eq!(sim.tones.len(), 2);
@@ -365,7 +428,10 @@ fn tone_play_ranges_and_board_audio_outputs() {
     DevicePolicy::load(&root.join("fnk0104-speaker.policy.json")).expect("speaker policy loads");
 
     // The FNK0104 board has one audio output: audio:1 is refused when the policy loads.
-    let tmp = std::env::temp_dir().join(format!("binaric_p14_audio1_{}.policy.json", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "binaric_p14_audio1_{}.policy.json",
+        std::process::id()
+    ));
     let board = root.join("../boards/freenove-fnk0104.board.json");
     std::fs::write(
         &tmp,
@@ -395,13 +461,22 @@ impl EmbedHost for DiscoHost {
     fn clock_now_ms(&mut self) -> i64 {
         0
     }
-    fn tone_play(&mut self, _out: u16, freq_hz: i64, _duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        _out: u16,
+        freq_hz: i64,
+        _duration_ms: i64,
+        _volume_bp: i64,
+    ) -> (bool, i64) {
         self.events.push(("tone", freq_hz));
         (true, 0)
     }
     fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
         assert_eq!((strip, rgb.len()), (0, 3));
-        self.events.push(("led", i64::from(rgb[0]) << 16 | i64::from(rgb[1]) << 8 | i64::from(rgb[2])));
+        self.events.push((
+            "led",
+            i64::from(rgb[0]) << 16 | i64::from(rgb[1]) << 8 | i64::from(rgb[2]),
+        ));
         (true, 0)
     }
 }
@@ -418,8 +493,19 @@ fn esp32s3_disco_led_follows_the_song() {
     let mut h_interp = RecordingHost::default();
     let mut h_birc = RecordingHost::default();
     for t in 0..32 {
-        let args = vec![StdArg::Cap(StdId::Audio(0)), StdArg::Cap(StdId::Led(0)), StdArg::I64(t)];
-        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let args = vec![
+            StdArg::Cap(StdId::Audio(0)),
+            StdArg::Cap(StdId::Led(0)),
+            StdArg::I64(t),
+        ];
+        let a = exec_with_resolver(
+            &committed,
+            args.clone(),
+            &mut h_interp,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
         assert_eq!(a, b);
     }
@@ -429,11 +515,18 @@ fn esp32s3_disco_led_follows_the_song() {
 
     // Firmware policy: audio:0 + led:0. The audio-only song is a subset and loads; a device
     // granting only audio refuses the disco app (it names led:0).
-    let disco_grants = HwGrants { led: 1, ..SPEAKER_GRANTS };
-    let mut audio_only: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(SPEAKER_GRANTS);
+    let disco_grants = HwGrants {
+        led: 1,
+        ..SPEAKER_GRANTS
+    };
+    let mut audio_only: OtaSlotManager<1024> =
+        OtaSlotManager::new(EFFECT_HW).with_hw(SPEAKER_GRANTS);
     assert!(matches!(
         audio_only.install_initial(&birc("disco_tick")).unwrap_err(),
-        EmbedError::HwDenied { family: 7, instance: 0 }
+        EmbedError::HwDenied {
+            family: 7,
+            instance: 0
+        }
     ));
     let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(disco_grants);
     mgr.install_initial(&birc("ode_tick")).unwrap();
@@ -447,7 +540,11 @@ fn esp32s3_disco_led_follows_the_song() {
         let img = mgr.active_image().unwrap();
         let out = vm_exec(
             &img,
-            &[HostArg::Cap(ResourceId::Audio(0)), HostArg::Cap(ResourceId::Led(0)), HostArg::I64(t)],
+            &[
+                HostArg::Cap(ResourceId::Audio(0)),
+                HostArg::Cap(ResourceId::Led(0)),
+                HostArg::I64(t),
+            ],
             host,
             &SliceResolver(&[]),
             &mut scratch,
@@ -472,9 +569,18 @@ fn esp32s3_disco_led_follows_the_song() {
     assert_eq!(
         host.events,
         [
-            ("led", 0x201c00), ("tone", 659), ("led", 0), ("tone", 0),
-            ("led", 0x001028), ("tone", 784), ("led", 0), ("tone", 0),
-            ("led", 0), ("tone", 0), ("led", 0), ("tone", 0),
+            ("led", 0x201c00),
+            ("tone", 659),
+            ("led", 0),
+            ("tone", 0),
+            ("led", 0x001028),
+            ("tone", 784),
+            ("led", 0),
+            ("tone", 0),
+            ("led", 0),
+            ("tone", 0),
+            ("led", 0),
+            ("tone", 0),
         ]
     );
 
@@ -515,20 +621,35 @@ impl EmbedHost for PianoHost {
         self.events.push(("touch", count));
         (true, count, x, y, 0)
     }
-    fn tone_play(&mut self, _out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        _out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        volume_bp: i64,
+    ) -> (bool, i64) {
         assert_eq!((duration_ms, volume_bp), (40, 800));
         self.events.push(("tone", freq_hz));
         (true, 0)
     }
     fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
         assert_eq!((strip, rgb.len()), (0, 3));
-        self.events.push(("led", i64::from(rgb[0]) << 16 | i64::from(rgb[1]) << 8 | i64::from(rgb[2])));
+        self.events.push((
+            "led",
+            i64::from(rgb[0]) << 16 | i64::from(rgb[1]) << 8 | i64::from(rgb[2]),
+        ));
         (true, 0)
     }
 }
 
 /// `(count, x, y)` samples: C key, release, two fingers on the A key, G key, junk y past the panel.
-const PIANO_SCRIPT: [(i64, i64, i64); 5] = [(1, 100, 10), (0, 0, 0), (2, 50, 300), (1, 0, 200), (1, 0, 1000)];
+const PIANO_SCRIPT: [(i64, i64, i64); 5] = [
+    (1, 100, 10),
+    (0, 0, 0),
+    (2, 50, 300),
+    (1, 0, 200),
+    (1, 0, 1000),
+];
 
 #[test]
 fn esp32s3_touch_piano() {
@@ -551,7 +672,14 @@ fn esp32s3_touch_piano() {
             StdArg::Cap(StdId::Led(0)),
             StdArg::I64(t),
         ];
-        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let a = exec_with_resolver(
+            &committed,
+            args.clone(),
+            &mut h_interp,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
         assert_eq!(a, b);
     }
@@ -561,17 +689,29 @@ fn esp32s3_touch_piano() {
     assert_eq!(freqs, [523, 0, 880, 784, 0]);
 
     // Firmware policy: touch:0 + audio:0 + led:0. Without the touch grant the piano is refused.
-    let disco_grants = HwGrants { led: 1, ..SPEAKER_GRANTS };
-    let piano_grants = HwGrants { touch: 1, ..disco_grants };
+    let disco_grants = HwGrants {
+        led: 1,
+        ..SPEAKER_GRANTS
+    };
+    let piano_grants = HwGrants {
+        touch: 1,
+        ..disco_grants
+    };
     let mut no_touch: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(disco_grants);
     assert!(matches!(
         no_touch.install_initial(&birc("piano_tick")).unwrap_err(),
-        EmbedError::HwDenied { family: 8, instance: 0 }
+        EmbedError::HwDenied {
+            family: 8,
+            instance: 0
+        }
     ));
     let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(piano_grants);
     mgr.install_initial(&birc("piano_tick")).unwrap();
 
-    let mut host = PianoHost { script: PIANO_SCRIPT.into_iter().collect(), ..Default::default() };
+    let mut host = PianoHost {
+        script: PIANO_SCRIPT.into_iter().collect(),
+        ..Default::default()
+    };
     let mut scratch: VmScratch<64, 64> = VmScratch::new();
     let mut step = |mgr: &mut OtaSlotManager<1024>, host: &mut PianoHost, t: i64| {
         mgr.begin_frame().unwrap();
@@ -609,11 +749,21 @@ fn esp32s3_touch_piano() {
     assert_eq!(
         host.events,
         [
-            ("touch", 1), ("led", 0x280000), ("tone", 523),
-            ("touch", 0), ("led", 0), ("tone", 0),
-            ("touch", 2), ("led", 0x000c28), ("tone", 880),
-            ("touch", 1), ("led", 0x002800), ("tone", 784),
-            ("touch", 1), ("led", 0), ("tone", 0),
+            ("touch", 1),
+            ("led", 0x280000),
+            ("tone", 523),
+            ("touch", 0),
+            ("led", 0),
+            ("tone", 0),
+            ("touch", 2),
+            ("led", 0x000c28),
+            ("tone", 880),
+            ("touch", 1),
+            ("led", 0x002800),
+            ("tone", 784),
+            ("touch", 1),
+            ("led", 0),
+            ("tone", 0),
         ]
     );
 
@@ -625,14 +775,18 @@ fn esp32s3_touch_piano() {
     host.events.clear();
     host.script.push_back((1, 0, 64));
     step(&mut mgr, &mut host, 5);
-    assert_eq!(host.events, [("touch", 1), ("led", 0x180028), ("tone", 311)]);
+    assert_eq!(
+        host.events,
+        [("touch", 1), ("led", 0x180028), ("tone", 311)]
+    );
 }
 
 #[test]
 fn esp32s3_piano_policy_and_board() {
     use binaric::device::DevicePolicy;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let policy = DevicePolicy::load(&root.join("devices/policies/fnk0104-piano.policy.json")).unwrap();
+    let policy =
+        DevicePolicy::load(&root.join("devices/policies/fnk0104-piano.policy.json")).unwrap();
     let caps: Vec<&str> = policy.caps.iter().map(String::as_str).collect();
     assert_eq!(caps, ["audio:0", "led:0", "touch:0"]);
     // The board has exactly one touch panel.
@@ -645,7 +799,10 @@ fn esp32s3_piano_policy_and_board() {
         .replace("../boards/", &format!("{}/devices/boards/", root.display()));
     std::fs::write(&bad, text).unwrap();
     let err = DevicePolicy::load(&bad).unwrap_err().to_string();
-    assert!(err.contains("touch panel 1 does not exist on board"), "{err}");
+    assert!(
+        err.contains("touch panel 1 does not exist on board"),
+        "{err}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -691,11 +848,19 @@ impl EmbedHost for KeysHost {
 #[test]
 fn esp32s3_keys_draws_the_piano() {
     use binaric::bytecode::vm_exec as birc_exec;
-    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost};
+    use binaric::interp::{
+        exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost,
+    };
     use binaric::ir::ResourceId as StdId;
 
     // Tick 0 untouched, then E held for two ticks, then A, then release.
-    let script = [(0, 0, 0), (1, 120, 150), (1, 120, 160), (1, 120, 300), (0, 0, 0)];
+    let script = [
+        (0, 0, 0),
+        (1, 120, 150),
+        (1, 120, 160),
+        (1, 120, 300),
+        (0, 0, 0),
+    ];
     let src = std::fs::read_to_string(app_path("keys_tick", "sexpr")).unwrap();
     let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
     let image = compile_to_bytecode(&committed);
@@ -703,9 +868,23 @@ fn esp32s3_keys_draws_the_piano() {
     let mut h_birc = RecordingHost::default();
     h_interp.periph.touch_script = script.into_iter().collect();
     h_birc.periph.touch_script = script.into_iter().collect();
-    let dim = [rgb565(56, 8, 8), rgb565(56, 30, 0), rgb565(56, 50, 0), rgb565(8, 48, 13), rgb565(8, 26, 56)];
-    let bright = [rgb565(255, 40, 40), rgb565(255, 140, 0), rgb565(255, 230, 0), rgb565(40, 220, 60), rgb565(40, 120, 255)];
-    let band = |h: &RecordingHost| -> Vec<u16> { (0..5).map(|k| h.periph.pixel(100, k * 64 + 30)).collect() };
+    let dim = [
+        rgb565(56, 8, 8),
+        rgb565(56, 30, 0),
+        rgb565(56, 50, 0),
+        rgb565(8, 48, 13),
+        rgb565(8, 26, 56),
+    ];
+    let bright = [
+        rgb565(255, 40, 40),
+        rgb565(255, 140, 0),
+        rgb565(255, 230, 0),
+        rgb565(40, 220, 60),
+        rgb565(40, 120, 255),
+    ];
+    let band = |h: &RecordingHost| -> Vec<u16> {
+        (0..5).map(|k| h.periph.pixel(100, k * 64 + 30)).collect()
+    };
     let mut prev = 7;
     let mut seen = Vec::new();
     for t in 0..5 {
@@ -717,11 +896,20 @@ fn esp32s3_keys_draws_the_piano() {
             StdArg::I64(t),
             StdArg::I64(prev),
         ];
-        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let a = exec_with_resolver(
+            &committed,
+            args.clone(),
+            &mut h_interp,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
         assert_eq!(a, b);
         assert_eq!(a[4], StdRes::Bool(true));
-        let StdRes::I64(k) = a[6] else { panic!("key state") };
+        let StdRes::I64(k) = a[6] else {
+            panic!("key state")
+        };
         prev = k;
         seen.push(band(&h_interp));
     }
@@ -730,23 +918,42 @@ fn esp32s3_keys_draws_the_piano() {
     assert_eq!(seen[0], dim);
     assert_eq!(h_interp.periph.pixel(100, 63), 0);
     // E (key 2) bright while held, then A (key 4), then all dim again.
-    let lit = |k: usize| -> Vec<u16> { (0..5).map(|i| if i == k { bright[i] } else { dim[i] }).collect() };
+    let lit = |k: usize| -> Vec<u16> {
+        (0..5)
+            .map(|i| if i == k { bright[i] } else { dim[i] })
+            .collect()
+    };
     assert_eq!(seen[1], lit(2));
     assert_eq!(seen[2], lit(2));
     assert_eq!(seen[3], lit(4));
     assert_eq!(seen[4], dim);
     // Redraws only on change: clear + 5 dim bands at tick 0, then 2 rects per key change
     // (zero-height draws are recorded but paint nothing).
-    let painted = h_interp.periph.rects.iter().filter(|r| r.3 > 0 && r.4 > 0).count();
+    let painted = h_interp
+        .periph
+        .rects
+        .iter()
+        .filter(|r| r.3 > 0 && r.4 > 0)
+        .count();
     assert_eq!(painted, 6 + 2 + 2 + 2);
 
     // The no_std VM, under the firmware policy (touch + audio + LED + display).
-    let keys_grants = HwGrants { touch: 1, led: 1, display: 1, ..SPEAKER_GRANTS };
-    let mut no_display: OtaSlotManager<2048> =
-        OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants { display: 0, ..keys_grants });
+    let keys_grants = HwGrants {
+        touch: 1,
+        led: 1,
+        display: 1,
+        ..SPEAKER_GRANTS
+    };
+    let mut no_display: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants {
+        display: 0,
+        ..keys_grants
+    });
     assert!(matches!(
         no_display.install_initial(&birc("keys_tick")).unwrap_err(),
-        EmbedError::HwDenied { family: 9, instance: 0 }
+        EmbedError::HwDenied {
+            family: 9,
+            instance: 0
+        }
     ));
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(keys_grants);
     mgr.install_initial(&birc("keys_tick")).unwrap();
@@ -774,15 +981,9 @@ fn esp32s3_keys_draws_the_piano() {
         )
         .unwrap();
         match out.as_slice() {
-            [
-                HostResult::Cap(ResourceId::Touch(0)),
-                HostResult::Cap(ResourceId::Audio(0)),
-                HostResult::Cap(ResourceId::Led(0)),
-                HostResult::Cap(ResourceId::Display(0)),
-                HostResult::Bool(true),
-                HostResult::I64(0),
-                HostResult::I64(k),
-            ] => *prev = *k,
+            [HostResult::Cap(ResourceId::Touch(0)), HostResult::Cap(ResourceId::Audio(0)), HostResult::Cap(ResourceId::Led(0)), HostResult::Cap(ResourceId::Display(0)), HostResult::Bool(true), HostResult::I64(0), HostResult::I64(k)] => {
+                *prev = *k
+            }
             other => panic!("{other:?}"),
         }
         mgr.end_frame_quiescent();
@@ -795,27 +996,56 @@ fn esp32s3_keys_draws_the_piano() {
     assert_eq!(
         host.piano.events,
         [
-            ("touch", 0), ("rect", 0), ("rect", 0), ("rect", 64), ("rect", 128), ("rect", 192), ("rect", 256),
-            ("led", 0), ("tone", 0),
-            ("touch", 1), ("rect", 448), ("rect", 128), ("led", 0x1e1e00), ("tone", 659),
+            ("touch", 0),
+            ("rect", 0),
+            ("rect", 0),
+            ("rect", 64),
+            ("rect", 128),
+            ("rect", 192),
+            ("rect", 256),
+            ("led", 0),
+            ("tone", 0),
+            ("touch", 1),
+            ("rect", 448),
+            ("rect", 128),
+            ("led", 0x1e1e00),
+            ("tone", 659),
         ]
     );
-    assert_eq!(host.rects.last(), Some(&(0, 128, 240, 62, i64::from(bright[2]))));
+    assert_eq!(
+        host.rects.last(),
+        Some(&(0, 128, 240, 62, i64::from(bright[2])))
+    );
 
     // v2 swaps in: minor pentatonic an octave down, new palette.
-    assert!(matches!(mgr.apply_ota(&birc("keys_tick_v2")), Ok(OtaApplyOutcome::SwappedImmediately(_))));
+    assert!(matches!(
+        mgr.apply_ota(&birc("keys_tick_v2")),
+        Ok(OtaApplyOutcome::SwappedImmediately(_))
+    ));
     host.piano.events.clear();
     host.piano.script.clear();
     host.piano.script.push_back((1, 0, 64));
     step(&mut mgr, &mut host, 2, &mut prev);
-    assert_eq!(host.piano.events, [("touch", 1), ("rect", 128), ("rect", 64), ("led", 0x180028), ("tone", 311)]);
+    assert_eq!(
+        host.piano.events,
+        [
+            ("touch", 1),
+            ("rect", 128),
+            ("rect", 64),
+            ("led", 0x180028),
+            ("tone", 311)
+        ]
+    );
 
     // The std sim: bad sizes and colours are EINVAL; off-panel rects clip to nothing.
     let mut sim = binaric::interp::PeriphSim::default();
     assert_eq!(sim.fill_rect(0, 0, 0, -1, 4, 0), (false, 22));
     assert_eq!(sim.fill_rect(0, 0, 0, 4, 4, 0x1_0000), (false, 22));
     assert_eq!(sim.fill_rect(0, -10, 300, 20, 100, 0xFFFF), (true, 0));
-    assert_eq!((sim.pixel(9, 319), sim.pixel(10, 319), sim.pixel(9, 299)), (0xFFFF, 0, 0));
+    assert_eq!(
+        (sim.pixel(9, 319), sim.pixel(10, 319), sim.pixel(9, 299)),
+        (0xFFFF, 0, 0)
+    );
 }
 
 /// Jukebox host: an in-memory directory plus ordered events.
@@ -834,7 +1064,13 @@ impl EmbedHost for JukeHost {
     fn clock_now_ms(&mut self) -> i64 {
         0
     }
-    fn file_read(&mut self, dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
+    fn file_read(
+        &mut self,
+        dir: u16,
+        name: &str,
+        offset: i64,
+        out: &mut [u8],
+    ) -> (bool, usize, i64) {
         assert_eq!((dir, name), (0, "SONG.BIN"));
         let Some(f) = self.files.get(name) else {
             self.events.push(("read", -2));
@@ -852,14 +1088,21 @@ impl EmbedHost for JukeHost {
         self.files.insert(name.to_string(), data.to_vec());
         (true, 0)
     }
-    fn tone_play(&mut self, _out: u16, freq_hz: i64, duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        _out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        _volume_bp: i64,
+    ) -> (bool, i64) {
         self.events.push(("tone", freq_hz * 100_000 + duration_ms));
         (true, 0)
     }
     fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
         assert_eq!(strip, 0);
         let v = rgb.iter().fold(0i64, |acc, &b| acc << 8 | i64::from(b));
-        self.events.push(("led", if rgb.is_empty() { -1 } else { v }));
+        self.events
+            .push(("led", if rgb.is_empty() { -1 } else { v }));
         (true, 0)
     }
 }
@@ -885,7 +1128,14 @@ fn esp32s3_jukebox_plays_the_card() {
     let mut h_interp = RecordingHost::default();
     let mut h_birc = RecordingHost::default();
     for t in 0..3 {
-        let a = exec_with_resolver(&committed, std_args(t), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let a = exec_with_resolver(
+            &committed,
+            std_args(t),
+            &mut h_interp,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let b = birc_exec(&image, std_args(t), &mut h_birc, &EmptyResolver, 10_000).unwrap();
         assert_eq!(a, b);
     }
@@ -897,11 +1147,21 @@ fn esp32s3_jukebox_plays_the_card() {
     assert_eq!(freqs, [659, 0, 659, 0, 698, 0]);
 
     // The no_std VM under the firmware policy.
-    let juke_grants = HwGrants { led: 1, dir: 1, ..SPEAKER_GRANTS };
-    let mut no_dir: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants { dir: 0, ..juke_grants });
+    let juke_grants = HwGrants {
+        led: 1,
+        dir: 1,
+        ..SPEAKER_GRANTS
+    };
+    let mut no_dir: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants {
+        dir: 0,
+        ..juke_grants
+    });
     assert!(matches!(
         no_dir.install_initial(&birc("jukebox_tick")).unwrap_err(),
-        EmbedError::HwDenied { family: 10, instance: 0 }
+        EmbedError::HwDenied {
+            family: 10,
+            instance: 0
+        }
     ));
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(juke_grants);
     mgr.install_initial(&birc("jukebox_tick")).unwrap();
@@ -942,24 +1202,50 @@ fn esp32s3_jukebox_plays_the_card() {
     assert_eq!(
         host.events,
         [
-            ("read", -2), ("write", 256), ("led", 0x002800), ("tone", 659 * 100_000 + 270), ("led", 0), ("tone", 30),
-            ("read", 8), ("led", 0x002800), ("tone", 659 * 100_000 + 270), ("led", 0), ("tone", 30),
+            ("read", -2),
+            ("write", 256),
+            ("led", 0x002800),
+            ("tone", 659 * 100_000 + 270),
+            ("led", 0),
+            ("tone", 30),
+            ("read", 8),
+            ("led", 0x002800),
+            ("tone", 659 * 100_000 + 270),
+            ("led", 0),
+            ("tone", 30),
         ]
     );
     assert_eq!(host.files["SONG.BIN"], song);
 
     // A user's two-note song: slot 2 is past the end, so it is silent and zero-length.
     let mut host = JukeHost::default();
-    host.files.insert("SONG.BIN".into(), vec![0x01, 0x06, 20, 8, 40, 0, 0, 0, 0x01, 0x4a, 10, 8, 0, 0, 40, 0]);
+    host.files.insert(
+        "SONG.BIN".into(),
+        vec![
+            0x01, 0x06, 20, 8, 40, 0, 0, 0, 0x01, 0x4a, 10, 8, 0, 0, 40, 0,
+        ],
+    );
     for t in 0..3 {
         step(&mut mgr, &mut host, t);
     }
     assert_eq!(
         host.events,
         [
-            ("read", 8), ("led", 0x280000), ("tone", 262 * 100_000 + 170), ("led", 0), ("tone", 30),
-            ("read", 8), ("led", 0x000028), ("tone", 330 * 100_000 + 70), ("led", 0), ("tone", 30),
-            ("read", 0), ("led", -1), ("tone", 0), ("led", 0), ("tone", 0),
+            ("read", 8),
+            ("led", 0x280000),
+            ("tone", 262 * 100_000 + 170),
+            ("led", 0),
+            ("tone", 30),
+            ("read", 8),
+            ("led", 0x000028),
+            ("tone", 330 * 100_000 + 70),
+            ("led", 0),
+            ("tone", 30),
+            ("read", 0),
+            ("led", -1),
+            ("tone", 0),
+            ("led", 0),
+            ("tone", 0),
         ]
     );
 }
@@ -971,14 +1257,28 @@ fn dir_names_stay_inside_the_directory() {
     for ok in ["SONG.BIN", "a", "README", "x_1-2.TXT", "song.bin"] {
         assert!(is_short_name(ok), "{ok}");
     }
-    for bad in ["", "../SONG.BIN", "A/B", "TOOLONGNAME", "SONG.BINX", ".BIN", "SONG.", "A.B.C", "SÖNG", "C:X"] {
+    for bad in [
+        "",
+        "../SONG.BIN",
+        "A/B",
+        "TOOLONGNAME",
+        "SONG.BINX",
+        ".BIN",
+        "SONG.",
+        "A.B.C",
+        "SÖNG",
+        "C:X",
+    ] {
         assert!(!is_short_name(bad), "{bad}");
     }
     let mut sim = PeriphSim::default();
     assert_eq!(sim.file_read(0, "SONG.BIN", 0, 8), (false, vec![], 2));
     assert_eq!(sim.file_write(0, "../X", b"no"), (false, 22));
     assert_eq!(sim.file_write(0, "song.bin", b"hello"), (true, 0));
-    assert_eq!(sim.file_read(0, "SONG.BIN", 3, 10), (true, b"lo".to_vec(), 0));
+    assert_eq!(
+        sim.file_read(0, "SONG.BIN", 3, 10),
+        (true, b"lo".to_vec(), 0)
+    );
     assert_eq!(sim.file_read(1, "SONG.BIN", 0, 1), (false, vec![], 2)); // another dir
     assert_eq!(sim.file_read(0, "SONG.BIN", -1, 1), (false, vec![], 22));
 
@@ -992,7 +1292,9 @@ fn dir_names_stay_inside_the_directory() {
     let mut h = binaric::interp::RecordingHost::default();
     let out = binaric::interp::exec_with_resolver(
         &committed,
-        vec![binaric::interp::HostArg::Cap(binaric::ir::ResourceId::Dir(0))],
+        vec![binaric::interp::HostArg::Cap(binaric::ir::ResourceId::Dir(
+            0,
+        ))],
         &mut h,
         &binaric::interp::EmptyResolver,
         100,
@@ -1013,14 +1315,23 @@ fn esp32s3_sd_policy_matches_the_board() {
 
 /// Writes the simulated panel as a PNG (only when `BINARIC_DUMP_PNG` names a file).
 fn dump_png(sim: &binaric::interp::PeriphSim) {
-    let Ok(path) = std::env::var("BINARIC_DUMP_PNG") else { return };
-    let (w, h) = (binaric::interp::DISPLAY_SIM_W as usize, binaric::interp::DISPLAY_SIM_H as usize);
+    let Ok(path) = std::env::var("BINARIC_DUMP_PNG") else {
+        return;
+    };
+    let (w, h) = (
+        binaric::interp::DISPLAY_SIM_W as usize,
+        binaric::interp::DISPLAY_SIM_H as usize,
+    );
     let mut raw = Vec::with_capacity(h * (1 + w * 3));
     for y in 0..h {
         raw.push(0);
         for x in 0..w {
             let p = sim.pixel(x as i64, y as i64);
-            raw.extend([((p >> 11) << 3) as u8, (((p >> 5) & 63) << 2) as u8, ((p & 31) << 3) as u8]);
+            raw.extend([
+                ((p >> 11) << 3) as u8,
+                (((p >> 5) & 63) << 2) as u8,
+                ((p & 31) << 3) as u8,
+            ]);
         }
     }
     // Stored (uncompressed) deflate blocks keep this dependency-free.
@@ -1043,7 +1354,11 @@ fn dump_png(sim: &binaric::interp::PeriphSim) {
         for &x in data {
             c ^= u32::from(x);
             for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
         }
         !c
@@ -1092,7 +1407,14 @@ impl EmbedHost for SketchHost {
         self.events.push("rect");
         (true, 0)
     }
-    fn draw_text(&mut self, _d: u16, _x: i64, _y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+    fn draw_text(
+        &mut self,
+        _d: u16,
+        _x: i64,
+        _y: i64,
+        text: &str,
+        style: binaric_embed::TextStyle,
+    ) -> (bool, i64) {
         assert!(style.is_valid());
         self.events.push("text");
         self.texts.push(text.to_string());
@@ -1106,9 +1428,17 @@ impl EmbedHost for SketchHost {
         self.events.push("led");
         (true, 0)
     }
-    fn file_read(&mut self, _dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
+    fn file_read(
+        &mut self,
+        _dir: u16,
+        name: &str,
+        offset: i64,
+        out: &mut [u8],
+    ) -> (bool, usize, i64) {
         self.events.push("read");
-        let Some(data) = self.files.get(name) else { return (false, 0, 2) };
+        let Some(data) = self.files.get(name) else {
+            return (false, 0, 2);
+        };
         let rest = data.get(offset as usize..).unwrap_or(&[]);
         let n = rest.len().min(out.len());
         out[..n].copy_from_slice(&rest[..n]);
@@ -1130,7 +1460,13 @@ fn esp32s3_sketch_draws_text_and_dots() {
     let src = std::fs::read_to_string(app_path("sketch_tick", "sexpr")).unwrap();
     let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
     let image = compile_to_bytecode(&committed);
-    let script = [(0, 0, 0), (1, 120, 200), (1, 100, 210), (2, 50, 150), (1, 60, 160)];
+    let script = [
+        (0, 0, 0),
+        (1, 120, 200),
+        (1, 100, 210),
+        (2, 50, 150),
+        (1, 60, 160),
+    ];
     let mut h_interp = RecordingHost::default();
     let mut h_birc = RecordingHost::default();
     h_interp.periph.touch_script = script.into_iter().collect();
@@ -1138,8 +1474,19 @@ fn esp32s3_sketch_draws_text_and_dots() {
     let (bg, ink) = (rgb565(0, 0, 48), rgb565(255, 220, 0));
     let mut snaps = Vec::new();
     for t in 0..5 {
-        let args = vec![StdArg::Cap(StdId::Touch(0)), StdArg::Cap(StdId::Display(0)), StdArg::I64(t)];
-        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let args = vec![
+            StdArg::Cap(StdId::Touch(0)),
+            StdArg::Cap(StdId::Display(0)),
+            StdArg::I64(t),
+        ];
+        let a = exec_with_resolver(
+            &committed,
+            args.clone(),
+            &mut h_interp,
+            &EmptyResolver,
+            10_000,
+        )
+        .unwrap();
         let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
         assert_eq!(a, b);
         assert_eq!(h_interp.periph.framebuffer, h_birc.periph.framebuffer);
@@ -1150,41 +1497,78 @@ fn esp32s3_sketch_draws_text_and_dots() {
     assert_eq!(snaps[0].pixel(5, 200), bg);
     // Dots under the finger, then two fingers clear the canvas, then a new dot.
     assert_eq!(snaps[1].pixel(120, 200), ink);
-    assert_eq!((snaps[2].pixel(120, 200), snaps[2].pixel(100, 210)), (ink, ink));
-    assert_eq!((snaps[3].pixel(120, 200), snaps[3].pixel(50, 150)), (bg, bg));
+    assert_eq!(
+        (snaps[2].pixel(120, 200), snaps[2].pixel(100, 210)),
+        (ink, ink)
+    );
+    assert_eq!(
+        (snaps[3].pixel(120, 200), snaps[3].pixel(50, 150)),
+        (bg, bg)
+    );
     assert_eq!(snaps[4].pixel(60, 160), ink);
     assert_eq!(snaps[4].texts.last().unwrap().3, "x=60 y=160     ");
     dump_png(&snaps[2]);
 
     // The no_std VM: touch first, then the display; title text only on redraw frames.
-    let sketch_grants = HwGrants { touch: 1, display: 1, ..HwGrants::NONE };
-    let mut no_touch: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants { touch: 0, ..sketch_grants });
+    let sketch_grants = HwGrants {
+        touch: 1,
+        display: 1,
+        ..HwGrants::NONE
+    };
+    let mut no_touch: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants {
+        touch: 0,
+        ..sketch_grants
+    });
     assert!(matches!(
         no_touch.install_initial(&birc("sketch_tick")).unwrap_err(),
-        EmbedError::HwDenied { family: 8, instance: 0 }
+        EmbedError::HwDenied {
+            family: 8,
+            instance: 0
+        }
     ));
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(sketch_grants);
     mgr.install_initial(&birc("sketch_tick")).unwrap();
-    let mut host = SketchHost { script: script.into_iter().collect(), ..Default::default() };
+    let mut host = SketchHost {
+        script: script.into_iter().collect(),
+        ..Default::default()
+    };
     let mut scratch: VmScratch<160, 256> = VmScratch::new();
     for t in 0..2 {
         mgr.begin_frame().unwrap();
         let img = mgr.active_image().unwrap();
         let out = vm_exec(
             &img,
-            &[HostArg::Cap(ResourceId::Touch(0)), HostArg::Cap(ResourceId::Display(0)), HostArg::I64(t)],
+            &[
+                HostArg::Cap(ResourceId::Touch(0)),
+                HostArg::Cap(ResourceId::Display(0)),
+                HostArg::I64(t),
+            ],
             &mut host,
             &SliceResolver(&[]),
             &mut scratch,
             10_000,
         )
         .unwrap();
-        assert!(matches!(out.as_slice(), [_, _, HostResult::Bool(true), HostResult::I64(0)]));
+        assert!(matches!(
+            out.as_slice(),
+            [_, _, HostResult::Bool(true), HostResult::I64(0)]
+        ));
         mgr.end_frame_quiescent();
     }
-    let tick = ["touch", "rect", "text", "text", "text", "text", "rect", "text"];
+    let tick = [
+        "touch", "rect", "text", "text", "text", "text", "rect", "text",
+    ];
     assert_eq!(host.events, [tick, tick].concat());
-    assert_eq!(host.texts[..5], ["Binaric", "on ESP32-S3", "draw with a finger", "two fingers clear", "x=0 y=0     "]);
+    assert_eq!(
+        host.texts[..5],
+        [
+            "Binaric",
+            "on ESP32-S3",
+            "draw with a finger",
+            "two fingers clear",
+            "x=0 y=0     "
+        ]
+    );
     assert_eq!(host.texts[9], "x=120 y=200     ");
 }
 
@@ -1192,25 +1576,88 @@ fn esp32s3_sketch_draws_text_and_dots() {
 fn draw_text_style_and_font() {
     use binaric_embed::{text_runs, TextStyle};
     let mut sim = binaric::interp::PeriphSim::default();
-    let bad = [TextStyle { scale: 0, fg: 0, bg: 0 }, TextStyle { scale: 9, fg: 0, bg: 0 }, TextStyle { scale: 1, fg: 0x1_0000, bg: 0 }, TextStyle { scale: 1, fg: 0, bg: -2 }];
+    let bad = [
+        TextStyle {
+            scale: 0,
+            fg: 0,
+            bg: 0,
+        },
+        TextStyle {
+            scale: 9,
+            fg: 0,
+            bg: 0,
+        },
+        TextStyle {
+            scale: 1,
+            fg: 0x1_0000,
+            bg: 0,
+        },
+        TextStyle {
+            scale: 1,
+            fg: 0,
+            bg: -2,
+        },
+    ];
     for st in bad {
         assert_eq!(sim.draw_text(0, 0, 0, "x", st), (false, 22));
     }
-    assert_eq!(sim.draw_text(0, 0, 0, &"x".repeat(256), TextStyle { scale: 1, fg: 1, bg: 0 }), (false, 22));
+    assert_eq!(
+        sim.draw_text(
+            0,
+            0,
+            0,
+            &"x".repeat(256),
+            TextStyle {
+                scale: 1,
+                fg: 1,
+                bg: 0
+            }
+        ),
+        (false, 22)
+    );
     // "I" at scale 1, opaque: its cell is 6x8; the stem is the middle column.
     let mut sim = binaric::interp::PeriphSim::default();
-    assert_eq!(sim.draw_text(0, 10, 20, "I", TextStyle { scale: 1, fg: 0xFFFF, bg: 0x0001 }), (true, 0));
+    assert_eq!(
+        sim.draw_text(
+            0,
+            10,
+            20,
+            "I",
+            TextStyle {
+                scale: 1,
+                fg: 0xFFFF,
+                bg: 0x0001
+            }
+        ),
+        (true, 0)
+    );
     let col: Vec<u16> = (20..28).map(|y| sim.pixel(12, y)).collect();
-    assert_eq!(col, [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0x0001, 0x0001]);
+    assert_eq!(
+        col,
+        [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0x0001, 0x0001]
+    );
     assert_eq!(sim.pixel(15, 20), 0x0001); // spacing column
     assert_eq!(sim.pixel(16, 20), 0); // outside the cell
-    // Transparent background paints only the glyph; non-ASCII draws as '?'.
+                                      // Transparent background paints only the glyph; non-ASCII draws as '?'.
     let mut n = 0;
-    text_runs("\u{e9}", 0, 0, TextStyle { scale: 2, fg: 1, bg: -1 }, |_, _, w, h, c| {
-        assert_eq!((h, c), (2, 1));
-        n += w / 2;
-    });
-    let q: u32 = binaric_embed::glyph(b'?').iter().map(|r| r.count_ones()).sum();
+    text_runs(
+        "\u{e9}",
+        0,
+        0,
+        TextStyle {
+            scale: 2,
+            fg: 1,
+            bg: -1,
+        },
+        |_, _, w, h, c| {
+            assert_eq!((h, c), (2, 1));
+            n += w / 2;
+        },
+    );
+    let q: u32 = binaric_embed::glyph(b'?')
+        .iter()
+        .map(|r| r.count_ones())
+        .sum();
     assert_eq!(n as u32, q);
 }
 
@@ -1229,7 +1676,9 @@ fn echo_touch(pad: i64) -> (i64, i64, i64) {
 #[test]
 fn esp32s3_echo_plays_a_game() {
     use binaric::bytecode::vm_exec as birc_exec;
-    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost};
+    use binaric::interp::{
+        exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost,
+    };
     use binaric::ir::ResourceId as StdId;
 
     let src = std::fs::read_to_string(app_path("echo_tick", "sexpr")).unwrap();
@@ -1256,7 +1705,11 @@ fn esp32s3_echo_plays_a_game() {
         let b = birc_exec(&image, args, hb, &EmptyResolver, 10_000).unwrap();
         assert_eq!(a, b);
         assert_eq!(hi.periph.framebuffer, hb.periph.framebuffer);
-        let [.., StdRes::Bool(ok), StdRes::I64(err), StdRes::I64(n0), StdRes::I64(n1)] = a.as_slice() else { panic!("{a:?}") };
+        let [.., StdRes::Bool(ok), StdRes::I64(err), StdRes::I64(n0), StdRes::I64(n1)] =
+            a.as_slice()
+        else {
+            panic!("{a:?}")
+        };
         assert!(*ok, "err {err}");
         (s0, s1) = (*n0, *n1);
         t += 1;
@@ -1282,7 +1735,11 @@ fn esp32s3_echo_plays_a_game() {
     assert_eq!(phase(s), 2);
     let first = echo_pad(seed, 0);
     let freqs = [392, 523, 659, 784];
-    let played: Vec<i64> = hi.periph.tones[notes_before..].iter().map(|t| t.1).filter(|&f| f > 0).collect();
+    let played: Vec<i64> = hi.periph.tones[notes_before..]
+        .iter()
+        .map(|t| t.1)
+        .filter(|&f| f > 0)
+        .collect();
     assert_eq!(played, [freqs[first as usize]]);
     // Correct: round 2 replays two pads.
     let (_, s) = step(echo_touch(first), &mut hi, &mut hb);
@@ -1334,10 +1791,20 @@ fn esp32s3_echo_plays_a_game() {
     assert_eq!(status(&fresh), "tap!  best:1 ");
 
     // The no_std VM, with the firmware's register budget, agrees on state.
-    let grants = HwGrants { touch: 1, audio: 1, led: 1, display: 1, dir: 1, ..HwGrants::NONE };
+    let grants = HwGrants {
+        touch: 1,
+        audio: 1,
+        led: 1,
+        display: 1,
+        dir: 1,
+        ..HwGrants::NONE
+    };
     let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(EFFECT_HW).with_hw(grants);
     mgr.install_initial(&birc("echo_tick")).unwrap();
-    let mut host = SketchHost { script: [none, echo_touch(2)].into_iter().collect(), ..Default::default() };
+    let mut host = SketchHost {
+        script: [none, echo_touch(2)].into_iter().collect(),
+        ..Default::default()
+    };
     let mut scratch: VmScratch<160, 256> = VmScratch::new();
     let mut state = (0, 0);
     for t in 0..2 {
@@ -1353,8 +1820,18 @@ fn esp32s3_echo_plays_a_game() {
             HostArg::I64(state.0),
             HostArg::I64(state.1),
         ];
-        let out = vm_exec(&img, &args, &mut host, &SliceResolver(&[]), &mut scratch, 10_000).unwrap();
-        let [.., HostResult::Bool(true), HostResult::I64(0), HostResult::I64(a), HostResult::I64(b)] = out.as_slice() else {
+        let out = vm_exec(
+            &img,
+            &args,
+            &mut host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        let [.., HostResult::Bool(true), HostResult::I64(0), HostResult::I64(a), HostResult::I64(b)] =
+            out.as_slice()
+        else {
             panic!("echo returned an error")
         };
         state = (*a, *b);
@@ -1364,8 +1841,14 @@ fn esp32s3_echo_plays_a_game() {
     assert_eq!(state.1 & 15, 1);
     // One tick's effect order: touch, screen, pause, LED on, pad lit, note, LED off, pad dim, rest.
     // Tick 0 also reads the best score; the card is independent of the screen, so it lands where the schedule puts it.
-    let tick0 = ["touch", "rect", "read", "rect", "rect", "rect", "rect", "text", "text", "tone", "led", "rect", "tone", "led", "rect", "tone"];
-    let tick = ["touch", "rect", "rect", "rect", "rect", "rect", "text", "text", "tone", "led", "rect", "tone", "led", "rect", "tone"];
+    let tick0 = [
+        "touch", "rect", "read", "rect", "rect", "rect", "rect", "text", "text", "tone", "led",
+        "rect", "tone", "led", "rect", "tone",
+    ];
+    let tick = [
+        "touch", "rect", "rect", "rect", "rect", "rect", "text", "text", "tone", "led", "rect",
+        "tone", "led", "rect", "tone",
+    ];
     assert_eq!(host.events, [&tick0[..], &tick[..]].concat());
     // Register allocation reuses registers: Echo fits the budget every other app uses.
     assert!(scratch.peak_regs_used <= 80, "{}", scratch.peak_regs_used);
@@ -1374,7 +1857,9 @@ fn esp32s3_echo_plays_a_game() {
 #[test]
 fn esp32s3_canvas_saves_to_the_card() {
     use binaric::bytecode::vm_exec as birc_exec;
-    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost};
+    use binaric::interp::{
+        exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost,
+    };
     use binaric::ir::ResourceId as StdId;
 
     const NBYTES: usize = 139;
@@ -1383,7 +1868,8 @@ fn esp32s3_canvas_saves_to_the_card() {
     let image = compile_to_bytecode(&committed);
     let (bg, ink) = (6u16, 65248u16);
     // One "boot" of the board: ticks from 0, state threaded, the card (files) kept across boots.
-    let boot = |files: &std::collections::BTreeMap<(u16, String), Vec<u8>>, script: &[(i64, i64, i64)]| {
+    let boot = |files: &std::collections::BTreeMap<(u16, String), Vec<u8>>,
+                script: &[(i64, i64, i64)]| {
         let mut hi = RecordingHost::default();
         let mut hb = RecordingHost::default();
         hi.periph.files = files.clone();
@@ -1401,11 +1887,14 @@ fn esp32s3_canvas_saves_to_the_card() {
                 StdArg::Bytes(bm.clone()),
                 StdArg::I64(s),
             ];
-            let a = exec_with_resolver(&committed, args.clone(), &mut hi, &EmptyResolver, 100_000).unwrap();
+            let a = exec_with_resolver(&committed, args.clone(), &mut hi, &EmptyResolver, 100_000)
+                .unwrap();
             let b = birc_exec(&image, args, &mut hb, &EmptyResolver, 100_000).unwrap();
             assert_eq!(a, b);
             assert_eq!(hi.periph.framebuffer, hb.periph.framebuffer);
-            let [.., StdRes::Bool(true), StdRes::I64(0), StdRes::Bytes(nbm), StdRes::I64(ns)] = a.as_slice() else {
+            let [.., StdRes::Bool(true), StdRes::I64(0), StdRes::Bytes(nbm), StdRes::I64(ns)] =
+                a.as_slice()
+            else {
                 panic!("tick {t}: {a:?}")
             };
             (bm, s) = (nbm.clone(), *ns);
@@ -1418,17 +1907,34 @@ fn esp32s3_canvas_saves_to_the_card() {
 
     // First boot, empty card: draw two cells, lift (saves), touch the bar (ignored).
     let empty = Default::default();
-    let (sim, frames, bm) = boot(&empty, &[(0, 0, 0), (1, 100, 100), (1, 140, 100), (0, 0, 0), (1, 50, 10), (0, 0, 0)]);
+    let (sim, frames, bm) = boot(
+        &empty,
+        &[
+            (0, 0, 0),
+            (1, 100, 100),
+            (1, 140, 100),
+            (0, 0, 0),
+            (1, 50, 10),
+            (0, 0, 0),
+        ],
+    );
     assert_eq!(frames[0].texts.last().unwrap().3, "Binaric canvas      ");
     assert_eq!(frames[0].pixel(at(12, 9).0, at(12, 9).1), bg);
     assert_eq!(frames[1].pixel(at(12, 9).0, at(12, 9).1), ink);
     assert_eq!(frames[1].texts.last().unwrap().3, "x=100 y=100         ");
     assert_eq!(frames[2].pixel(at(17, 9).0, at(17, 9).1), ink);
     assert_eq!(frames[3].texts.last().unwrap().3, "saved SKETCH.BIN    ");
-    let saved = sim.files.get(&(0, "SKETCH.BIN".to_string())).expect("saved on lift").clone();
+    let saved = sim
+        .files
+        .get(&(0, "SKETCH.BIN".to_string()))
+        .expect("saved on lift")
+        .clone();
     assert_eq!(saved, bm);
     let cell = |i: usize| saved[i / 8] >> (i % 8) & 1;
-    assert_eq!((0..1110).filter(|&i| cell(i) == 1).collect::<Vec<_>>(), [9 * 30 + 12, 9 * 30 + 17]);
+    assert_eq!(
+        (0..1110).filter(|&i| cell(i) == 1).collect::<Vec<_>>(),
+        [9 * 30 + 12, 9 * 30 + 17]
+    );
     // Only one write: the bar touch changed nothing, so its lift does not save.
     assert_eq!(frames[5].files, frames[3].files);
     dump_png(&frames[2]);
@@ -1446,10 +1952,18 @@ fn esp32s3_canvas_saves_to_the_card() {
     assert_eq!(sim2.files[&(0, "SKETCH.BIN".to_string())], vec![0; NBYTES]);
 
     // The no_std VM with the firmware's budget: read the card, draw, save.
-    let grants = HwGrants { touch: 1, display: 1, dir: 1, ..HwGrants::NONE };
+    let grants = HwGrants {
+        touch: 1,
+        display: 1,
+        dir: 1,
+        ..HwGrants::NONE
+    };
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(grants);
     mgr.install_initial(&birc("canvas_tick")).unwrap();
-    let mut host = SketchHost { script: [(0, 0, 0), (1, 100, 100), (0, 0, 0)].into_iter().collect(), ..Default::default() };
+    let mut host = SketchHost {
+        script: [(0, 0, 0), (1, 100, 100), (0, 0, 0)].into_iter().collect(),
+        ..Default::default()
+    };
     host.files.insert("SKETCH.BIN".into(), saved.clone());
     let mut scratch: VmScratch<160, 1024> = VmScratch::new();
     let (mut bm, mut s) = ([0u8; NBYTES], 0i64);
@@ -1464,8 +1978,18 @@ fn esp32s3_canvas_saves_to_the_card() {
             HostArg::Bytes(&bm),
             HostArg::I64(s),
         ];
-        let out = vm_exec(&img, &args, &mut host, &SliceResolver(&[]), &mut scratch, 100_000).unwrap();
-        let [.., HostResult::Bool(true), HostResult::I64(0), HostResult::Bytes(nbm), HostResult::I64(ns)] = out.as_slice() else {
+        let out = vm_exec(
+            &img,
+            &args,
+            &mut host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            100_000,
+        )
+        .unwrap();
+        let [.., HostResult::Bool(true), HostResult::I64(0), HostResult::Bytes(nbm), HostResult::I64(ns)] =
+            out.as_slice()
+        else {
             panic!("canvas returned an error")
         };
         bm.copy_from_slice(nbm);

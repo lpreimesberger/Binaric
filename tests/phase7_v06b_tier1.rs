@@ -2,17 +2,19 @@ use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::check::{check_commit, CheckError};
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
 use binaric::interp::{
-    exec_with_resolver, HostArg, HostEnv, HostResult, InterpError, RecordingHost,
-    SubgraphResolver, TraceRecord,
+    exec_with_resolver, HostArg, HostEnv, HostResult, InterpError, RecordingHost, SubgraphResolver,
+    TraceRecord,
 };
-use binaric::ir::{BedrockId, ResourceId, SubgraphHash, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
+use binaric::ir::{
+    BedrockId, ResourceId, SubgraphHash, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
+};
 use binaric::llvm::{compile_to_native, emit_c_runtime_shim, emit_llvm_module};
 use binaric::os_host::OsHost;
 use binaric::sexpr::{parse_program, print_program};
 use binaric_embed::{
     vm_exec as embed_vm_exec, EmbedHost, HostArg as EmbedHostArg, ResourceId as EmbedResourceId,
-    SliceResolver, VmScratch, XipImage, EFFECT_CLOCK, EFFECT_FS, EFFECT_HTTP, EFFECT_IO,
-    EFFECT_KV, EFFECT_NET, EFFECT_PURE, EFFECT_SECRET,
+    SliceResolver, VmScratch, XipImage, EFFECT_CLOCK, EFFECT_FS, EFFECT_HTTP, EFFECT_IO, EFFECT_KV,
+    EFFECT_NET, EFFECT_PURE, EFFECT_SECRET,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::UdpSocket;
@@ -20,8 +22,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const ALL_EFFECTS: u64 =
-    EFFECT_PURE | EFFECT_IO | EFFECT_KV | EFFECT_SECRET | EFFECT_CLOCK | EFFECT_HTTP | EFFECT_FS | EFFECT_NET;
+const ALL_EFFECTS: u64 = EFFECT_PURE
+    | EFFECT_IO
+    | EFFECT_KV
+    | EFFECT_SECRET
+    | EFFECT_CLOCK
+    | EFFECT_HTTP
+    | EFFECT_FS
+    | EFFECT_NET;
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_binaric")
@@ -35,10 +43,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p7b_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p7b_{label}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -101,14 +107,30 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
         }),
         ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
-        ResourceId::Pwm(n) => EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Touch(n) => EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Display(n) => EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Dir(n) => EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Pwm(n) => {
+            EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::I2c(n) => {
+            EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Spi(n) => {
+            EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Audio(n) => {
+            EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Led(n) => {
+            EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Touch(n) => {
+            EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Display(n) => {
+            EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Dir(n) => {
+            EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8"))
+        }
     }
 }
 
@@ -235,14 +257,7 @@ impl EmbedHost for RecordingEmbedBridge {
             .on_root_cap_minted(from_embed_res(resource), token_id);
     }
 
-    fn trace_emit(
-        &mut self,
-        subgraph: &[u8; 32],
-        region: u32,
-        node: u32,
-        level: i64,
-        msg: &[u8],
-    ) {
+    fn trace_emit(&mut self, subgraph: &[u8; 32], region: u32, node: u32, level: i64, msg: &[u8]) {
         self.inner.trace_emit(TraceRecord {
             subgraph: SubgraphHash(*subgraph),
             region,
@@ -335,7 +350,8 @@ impl EmbedHost for RecordingEmbedBridge {
         port: i64,
         new_tok: u64,
     ) -> (bool, i64) {
-        self.inner.net_scoped_connect(scoped_tok, host, port, new_tok)
+        self.inner
+            .net_scoped_connect(scoped_tok, host, port, new_tok)
     }
 
     fn conn_read(&mut self, conn_tok: u64, max_len: i64, out: &mut [u8]) -> (bool, usize, i64) {
@@ -362,9 +378,9 @@ impl EmbedHost for RecordingEmbedBridge {
         data_out: &mut [u8],
         peer_out: &mut [u8],
     ) -> (bool, usize, usize, i64, i64) {
-        let (ok, data, peer, port, err) =
-            self.inner
-                .udp_recv(net_tok, bind_host, bind_port, max_len, timeout_ms);
+        let (ok, data, peer, port, err) = self
+            .inner
+            .udp_recv(net_tok, bind_host, bind_port, max_len, timeout_ms);
         let dn = copy_out_slice(&data, data_out);
         let pn = copy_out_slice(&peer, peer_out);
         (ok, dn, pn, port, err)
@@ -405,8 +421,7 @@ fn decode_framed_entries(raw: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut off = 0usize;
     while off + 4 <= raw.len() {
-        let len =
-            u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
+        let len = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
         off += 4;
         assert!(off + len <= raw.len(), "truncated framed entry");
         out.push(raw[off..off + len].to_vec());
@@ -526,11 +541,7 @@ fn parse_trace_jsonl(raw: &str) -> Vec<(String, u32, u32, i64, String)> {
         .collect()
 }
 
-fn run_elf(
-    elf: &Path,
-    args: &[HostArg],
-    envs: &[(&str, &str)],
-) -> (Vec<String>, Vec<u8>) {
+fn run_elf(elf: &Path, args: &[HostArg], envs: &[(&str, &str)]) -> (Vec<String>, Vec<u8>) {
     let mut cmd = Command::new(elf);
     for a in args {
         if !matches!(a, HostArg::Cap(_)) {
@@ -874,8 +885,8 @@ fn v06b_trace_emit_and_stream_close_four_way() {
                 fail_close_resources: fail_set.clone(),
                 ..Default::default()
             };
-            let ri = exec_with_resolver(&prog, vec![HostArg::Cap(res)], &mut hi, &r, 10_000)
-                .unwrap();
+            let ri =
+                exec_with_resolver(&prog, vec![HostArg::Cap(res)], &mut hi, &r, 10_000).unwrap();
 
             let mut hb = RecordingHost {
                 fail_close_resources: fail_set.clone(),
@@ -1003,11 +1014,23 @@ fn v06b_rooted_fs_openat2_containment_and_four_way() {
 
     // 4-way virtual FS equivalence:
     let mut hi = RecordingHost::default();
-    let ri = exec_with_resolver(&wf_prog, vec![HostArg::Cap(ResourceId::FsRoot)], &mut hi, &r, 20_000)
-        .unwrap();
+    let ri = exec_with_resolver(
+        &wf_prog,
+        vec![HostArg::Cap(ResourceId::FsRoot)],
+        &mut hi,
+        &r,
+        20_000,
+    )
+    .unwrap();
     let mut hb = RecordingHost::default();
-    let rb = vm_exec(&wf_img, vec![HostArg::Cap(ResourceId::FsRoot)], &mut hb, &r, 20_000)
-        .unwrap();
+    let rb = vm_exec(
+        &wf_img,
+        vec![HostArg::Cap(ResourceId::FsRoot)],
+        &mut hb,
+        &r,
+        20_000,
+    )
+    .unwrap();
     assert_eq!(ri, rb);
     let mut he = RecordingEmbedBridge::default();
     let mut scr: VmScratch<128, 4096> = VmScratch::new();
@@ -1113,7 +1136,11 @@ fn v06b_rooted_fs_openat2_containment_and_four_way() {
             &args,
             &[("BINARIC_FS_ROOT", root_dir.to_str().unwrap())],
         );
-        assert_eq!(r_oi[1], HostResult::Bool(false), "escape succeeded for {p:?}");
+        assert_eq!(
+            r_oi[1],
+            HostResult::Bool(false),
+            "escape succeeded for {p:?}"
+        );
         assert_ne!(r_oi[2], HostResult::I64(0));
         assert_eq!(r_ob, r_oi);
         assert_eq!(elf_out, expected_cli_lines(&r_oi));
@@ -1128,8 +1155,15 @@ fn v06b_rooted_fs_openat2_containment_and_four_way() {
         h_ve.inner.vfs_symlinks.insert("link_dir".to_string());
         let e_args: Vec<_> = args.iter().map(to_embed_arg).collect();
         let mut scr: VmScratch<128, 2048> = VmScratch::new();
-        let eo = embed_vm_exec(&adv_xip, &e_args, &mut h_ve, &SliceResolver(&[]), &mut scr, 50_000)
-            .unwrap();
+        let eo = embed_vm_exec(
+            &adv_xip,
+            &e_args,
+            &mut h_ve,
+            &SliceResolver(&[]),
+            &mut scr,
+            50_000,
+        )
+        .unwrap();
         let r_ve = binaric::embed_demo::embed_outputs_to_host(&adv_xip, &eo).unwrap();
         assert_eq!(r_vi[1], HostResult::Bool(false));
         assert_eq!(r_vi, r_ve);
@@ -1172,7 +1206,10 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
     let HostResult::Bytes(ref addrs_raw) = r_di[2] else {
         panic!("expected bytes");
     };
-    assert_eq!(decode_framed_entries(addrs_raw), vec![b"127.0.0.1".to_vec()]);
+    assert_eq!(
+        decode_framed_entries(addrs_raw),
+        vec![b"127.0.0.1".to_vec()]
+    );
 
     let mut hv_di = RecordingHost::default();
     hv_di
@@ -1186,8 +1223,15 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
         .insert("127.0.0.1".to_string(), vec!["127.0.0.1".to_string()]);
     let mut scr: VmScratch<128, 2048> = VmScratch::new();
     let e_args: Vec<_> = dns_args.iter().map(to_embed_arg).collect();
-    let eo = embed_vm_exec(&dns_xip, &e_args, &mut hv_de, &SliceResolver(&[]), &mut scr, 50_000)
-        .unwrap();
+    let eo = embed_vm_exec(
+        &dns_xip,
+        &e_args,
+        &mut hv_de,
+        &SliceResolver(&[]),
+        &mut scr,
+        50_000,
+    )
+    .unwrap();
     let rv_de = binaric::embed_demo::embed_outputs_to_host(&dns_xip, &eo).unwrap();
     assert_eq!(rv_di, r_di);
     assert_eq!(rv_de, r_di);
@@ -1238,8 +1282,14 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
     let atten_elf = assert_llvm_invariants(&dir, "net_tcp_attenuation", &atten_prog, &r_at);
 
     let mut hv_ai = RecordingHost::default();
-    let rv_ai = exec_with_resolver(&atten_prog, vec![HostArg::Cap(ResourceId::Net)], &mut hv_ai, &r_at, 20_000)
-        .unwrap();
+    let rv_ai = exec_with_resolver(
+        &atten_prog,
+        vec![HostArg::Cap(ResourceId::Net)],
+        &mut hv_ai,
+        &r_at,
+        20_000,
+    )
+    .unwrap();
     let mut hv_ae = RecordingEmbedBridge::default();
     let mut scr_a: VmScratch<128, 2048> = VmScratch::new();
     let eo_a = embed_vm_exec(
@@ -1256,11 +1306,23 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
         rv_ai
     );
     let mut hos_ai = OsHost::new();
-    let ro_ai = exec_with_resolver(&atten_prog, vec![HostArg::Cap(ResourceId::Net)], &mut hos_ai, &r_at, 20_000)
-        .unwrap();
+    let ro_ai = exec_with_resolver(
+        &atten_prog,
+        vec![HostArg::Cap(ResourceId::Net)],
+        &mut hos_ai,
+        &r_at,
+        20_000,
+    )
+    .unwrap();
     let mut hos_ab = OsHost::new();
-    let ro_ab = vm_exec(&atten_img, vec![HostArg::Cap(ResourceId::Net)], &mut hos_ab, &r_at, 20_000)
-        .unwrap();
+    let ro_ab = vm_exec(
+        &atten_img,
+        vec![HostArg::Cap(ResourceId::Net)],
+        &mut hos_ab,
+        &r_at,
+        20_000,
+    )
+    .unwrap();
     let (atten_lines, _) = run_elf(&atten_elf, &[HostArg::Cap(ResourceId::Net)], &[]);
     assert_eq!(ro_ai, rv_ai);
     assert_eq!(ro_ab, rv_ai);
@@ -1366,11 +1428,23 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
 
     // 4-way virtual TCP
     let mut h_vi = RecordingHost::default();
-    let rv_ti = exec_with_resolver(&tcp_prog, vec![HostArg::Cap(ResourceId::Net)], &mut h_vi, &rt, 50_000)
-        .unwrap();
+    let rv_ti = exec_with_resolver(
+        &tcp_prog,
+        vec![HostArg::Cap(ResourceId::Net)],
+        &mut h_vi,
+        &rt,
+        50_000,
+    )
+    .unwrap();
     let mut h_vb = RecordingHost::default();
-    let rv_tb = vm_exec(&tcp_img, vec![HostArg::Cap(ResourceId::Net)], &mut h_vb, &rt, 50_000)
-        .unwrap();
+    let rv_tb = vm_exec(
+        &tcp_img,
+        vec![HostArg::Cap(ResourceId::Net)],
+        &mut h_vb,
+        &rt,
+        50_000,
+    )
+    .unwrap();
     assert_eq!(rv_ti, rv_tb);
     let mut h_ve = RecordingEmbedBridge::default();
     let mut scr_tcp: VmScratch<128, 4096> = VmScratch::new();
@@ -1414,7 +1488,9 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
     assert_eq!(ro_ti[2], HostResult::Bytes(b"ping".to_vec()));
     assert_eq!(ro_ti[3], HostResult::Bytes(b"pong".to_vec()));
     assert!(matches!(ro_ti[4], HostResult::Sum { tag: 0, ref fields, .. } if fields.is_empty()));
-    assert!(matches!(ro_ti[5], HostResult::Sum { tag: 0, ref fields, .. } if fields == &vec![HostResult::I64(0)]));
+    assert!(
+        matches!(ro_ti[5], HostResult::Sum { tag: 0, ref fields, .. } if fields == &vec![HostResult::I64(0)])
+    );
     assert!(matches!(ro_ti[6], HostResult::Sum { tag: 0, ref fields, .. } if fields.is_empty()));
     assert!(matches!(ro_ti[7], HostResult::Sum { tag: 0, ref fields, .. } if fields.is_empty()));
 
@@ -1474,7 +1550,10 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
     let mut scr_u: VmScratch<128, 2048> = VmScratch::new();
     let eo_u = embed_vm_exec(
         &udp_xip,
-        &[EmbedHostArg::Cap(EmbedResourceId::Net), EmbedHostArg::I64(4444)],
+        &[
+            EmbedHostArg::Cap(EmbedResourceId::Net),
+            EmbedHostArg::I64(4444),
+        ],
         &mut h_ue,
         &SliceResolver(&[]),
         &mut scr_u,
@@ -1484,7 +1563,10 @@ fn v06b_net_tcp_udp_dns_and_attenuation_four_way() {
     let rv_ue = binaric::embed_demo::embed_outputs_to_host(&udp_xip, &eo_u).unwrap();
     assert_eq!(rv_ui, rv_ub);
     assert_eq!(rv_ui, rv_ue);
-    assert_eq!(h_ui.udp_sent, vec![("127.0.0.1".to_string(), 4444, b"hi-udp".to_vec())]);
+    assert_eq!(
+        h_ui.udp_sent,
+        vec![("127.0.0.1".to_string(), 4444, b"hi-udp".to_vec())]
+    );
     assert_eq!(
         rv_ui,
         vec![

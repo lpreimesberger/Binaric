@@ -134,7 +134,11 @@ impl Board {
         let mut gpio = BTreeSet::new();
         for [lo, hi] in f.gpio {
             if lo > hi {
-                return Err(invalid("board file", path, format!("bad gpio range [{lo}, {hi}]")));
+                return Err(invalid(
+                    "board file",
+                    path,
+                    format!("bad gpio range [{lo}, {hi}]"),
+                ));
             }
             gpio.extend(lo..=hi);
         }
@@ -142,7 +146,11 @@ impl Board {
         for r in f.reserved {
             let [lo, hi] = r.pins;
             if lo > hi {
-                return Err(invalid("board file", path, format!("bad reserved range [{lo}, {hi}]")));
+                return Err(invalid(
+                    "board file",
+                    path,
+                    format!("bad reserved range [{lo}, {hi}]"),
+                ));
             }
             for p in lo..=hi {
                 reserved.insert(p, r.reason.clone());
@@ -296,7 +304,9 @@ impl DevicePolicy {
         if (!self.pins.is_empty() || !hw_caps.is_empty())
             && !self.allow_effects.contains(EffectMask::HW)
         {
-            return Err("granting pins or hardware caps requires \"hw\" in allow_effects".to_string());
+            return Err(
+                "granting pins or hardware caps requires \"hw\" in allow_effects".to_string(),
+            );
         }
         if let Some(board) = &self.board {
             for cap in &hw_caps {
@@ -322,7 +332,10 @@ impl DevicePolicy {
         if let Some(board) = &self.board {
             for pin in &self.pins {
                 if !board.gpio.contains(pin) {
-                    return Err(format!("pin {pin} does not exist on board '{}'", board.name));
+                    return Err(format!(
+                        "pin {pin} does not exist on board '{}'",
+                        board.name
+                    ));
                 }
                 if let Some(reason) = board.reserved.get(pin) {
                     return Err(format!(
@@ -417,7 +430,11 @@ impl DevicePolicy {
     /// numbers; the device does (`OtaTrust::last_seq`).
     pub fn check_bota(&self, raw: &[u8]) -> PolicyReport {
         let malformed = |reason: String| {
-            PolicyReport::from_violations(&self.device, Vec::new(), vec![Violation::Malformed { reason }])
+            PolicyReport::from_violations(
+                &self.device,
+                Vec::new(),
+                vec![Violation::Malformed { reason }],
+            )
         };
         let env = match binaric_embed::parse_bota(raw) {
             Ok(env) => env,
@@ -432,17 +449,28 @@ impl DevicePolicy {
         let mut violations = Vec::new();
         let extra = EffectMask(image.declared_effects.0 & !self.allow_effects.0);
         if !extra.is_pure() {
-            violations.push(Violation::EffectDenied { root: root.clone(), effects: format_effect_names(extra) });
+            violations.push(Violation::EffectDenied {
+                root: root.clone(),
+                effects: format_effect_names(extra),
+            });
         }
         for ty in &image.arg_types {
-            let crate::ir::Type::Cap(res) = ty else { continue };
+            let crate::ir::Type::Cap(res) = ty else {
+                continue;
+            };
             let cap = res.name().into_owned();
             if granted.contains(&cap) {
                 continue;
             }
             violations.push(match res {
-                ResourceId::Pin(pin) => Violation::PinDenied { root: root.clone(), pin: *pin },
-                _ => Violation::CapDenied { root: root.clone(), cap },
+                ResourceId::Pin(pin) => Violation::PinDenied {
+                    root: root.clone(),
+                    pin: *pin,
+                },
+                _ => Violation::CapDenied {
+                    root: root.clone(),
+                    cap,
+                },
             });
         }
         // Signatures run after policy and can only add violations, never remove them.
@@ -453,7 +481,9 @@ impl DevicePolicy {
             }),
             Some(target) => match crate::bota::verify_bota(raw, &self.trust, Some(target)) {
                 Ok(r) if r.verdict == "trusted" => signers.push(r.key_id),
-                Ok(r) => violations.push(Violation::Signature { reason: format!("BOTA: {}", r.verdict) }),
+                Ok(r) => violations.push(Violation::Signature {
+                    reason: format!("BOTA: {}", r.verdict),
+                }),
                 Err(e) => violations.push(Violation::Signature { reason: e }),
             },
         }
@@ -495,7 +525,12 @@ impl PolicyReport {
     fn from_violations(device: &str, roots: Vec<String>, violations: Vec<Violation>) -> Self {
         Self {
             device: device.to_string(),
-            status: if violations.is_empty() { "ACCEPT" } else { "REJECT" }.to_string(),
+            status: if violations.is_empty() {
+                "ACCEPT"
+            } else {
+                "REJECT"
+            }
+            .to_string(),
             roots,
             violations,
             trusted_signers: Vec::new(),

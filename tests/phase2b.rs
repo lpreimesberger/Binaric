@@ -20,10 +20,8 @@ impl TempDir {
     fn new(name: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p2b_{name}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p2b_{name}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -155,7 +153,8 @@ fn test_store_link_validation_and_tamper_detection() {
         "(program [] ((%x i64)) -> (i64)\n  (%r (call #{} [] (i64) -> (i64) %x))\n  (results %r))",
         missing_hash.to_hex()
     );
-    let missing_caller = canonicalize_and_hash(&parse_program(&missing_caller_src).unwrap()).unwrap();
+    let missing_caller =
+        canonicalize_and_hash(&parse_program(&missing_caller_src).unwrap()).unwrap();
     assert!(matches!(
         store.put(&missing_caller),
         Err(StoreError::NotFound(_))
@@ -192,7 +191,10 @@ fn test_store_link_validation_and_tamper_detection() {
     let mut bad_bin = orig_bin.clone();
     bad_bin[0] ^= 0xff;
     std::fs::write(&bin_path, &bad_bin).unwrap();
-    assert!(matches!(store.get(callee_hash), Err(StoreError::Tampered(_))));
+    assert!(matches!(
+        store.get(callee_hash),
+        Err(StoreError::Tampered(_))
+    ));
 
     // Restore .bin, tamper with .sexpr
     std::fs::write(&bin_path, &orig_bin).unwrap();
@@ -208,7 +210,11 @@ fn test_store_link_validation_and_tamper_detection() {
         .join("objects")
         .join(format!("{}.sexpr", pure_h.to_hex()));
     let pure_orig = std::fs::read_to_string(&pure_sexpr_path).unwrap();
-    std::fs::write(&pure_sexpr_path, pure_orig.replace("const i64 1", "const i64 2")).unwrap();
+    std::fs::write(
+        &pure_sexpr_path,
+        pure_orig.replace("const i64 1", "const i64 2"),
+    )
+    .unwrap();
     assert!(matches!(store.get(pure_h), Err(StoreError::Tampered(_))));
 }
 

@@ -82,7 +82,10 @@ pub fn ed25519_keygen() -> (Vec<u8>, Zeroizing<Vec<u8>>) {
 pub fn ed25519_keygen_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
     let sk = EdSk::from_bytes(seed);
     let pk = sk.verifying_key();
-    (pk.to_bytes().to_vec(), Zeroizing::new(sk.to_bytes().to_vec()))
+    (
+        pk.to_bytes().to_vec(),
+        Zeroizing::new(sk.to_bytes().to_vec()),
+    )
 }
 
 pub fn ed25519_sign(sk_bytes: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
@@ -141,7 +144,12 @@ pub fn verify_bundle_id(
     sig_bytes: &[u8],
 ) -> Option<bool> {
     match alg {
-        ALG_ML_DSA_87 => Some(mldsa87_verify(pk_bytes, bundle_id, sig_bytes, BUNDLE_SIG_CTX)),
+        ALG_ML_DSA_87 => Some(mldsa87_verify(
+            pk_bytes,
+            bundle_id,
+            sig_bytes,
+            BUNDLE_SIG_CTX,
+        )),
         ALG_ED25519 => {
             let msg = ed25519_bundle_domain_msg(bundle_id);
             Some(ed25519_verify(pk_bytes, &msg, sig_bytes))
@@ -313,12 +321,7 @@ impl KeyVault {
         Ok(out)
     }
 
-    pub fn aead_open(
-        &self,
-        key_tok: u64,
-        aad: &[u8],
-        sealed: &[u8],
-    ) -> Result<Vec<u8>, i64> {
+    pub fn aead_open(&self, key_tok: u64, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, i64> {
         let Some(VaultKey::Aes256Gcm(key_bytes)) = self.keys.get(&key_tok) else {
             return Err(9);
         };
@@ -346,8 +349,7 @@ impl KeyVault {
         let Some(VaultKey::HmacSha256(key_bytes)) = self.keys.get(&key_tok) else {
             return Err(9);
         };
-        let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(&**key_bytes).map_err(|_| 22i64)?;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&**key_bytes).map_err(|_| 22i64)?;
         mac.update(msg);
         Ok(mac.finalize().into_bytes().to_vec())
     }
@@ -388,11 +390,7 @@ unsafe fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-unsafe fn write_out_buf(
-    data: &[u8],
-    out_ptr: *mut *mut u8,
-    out_len: *mut usize,
-) -> i32 {
+unsafe fn write_out_buf(data: &[u8], out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
     if out_ptr.is_null() || out_len.is_null() {
         return 22;
     }

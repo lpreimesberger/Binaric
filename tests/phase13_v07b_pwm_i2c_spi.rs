@@ -6,8 +6,8 @@ use binaric::device::{DevicePolicy, Violation};
 use binaric::embed_demo::embed_outputs_to_host;
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
 use binaric::interp::{
-    exec_with_resolver, EmptyResolver, HostArg, HostResult, I2cRegDevice, PeriphSim,
-    RecordingHost, ERRNO_EINVAL, ERRNO_ENXIO,
+    exec_with_resolver, EmptyResolver, HostArg, HostResult, I2cRegDevice, PeriphSim, RecordingHost,
+    ERRNO_EINVAL, ERRNO_ENXIO,
 };
 use binaric::ir::{EffectMask, ResourceId};
 use binaric::sexpr::parse_program;
@@ -61,7 +61,13 @@ impl EmbedHost for SimEmbedHost {
     fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
         self.0.pwm_set(ch, freq_hz, duty_bp)
     }
-    fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], out: &mut [u8]) -> (bool, usize, i64) {
+    fn i2c_xfer(
+        &mut self,
+        bus: u16,
+        addr: i64,
+        write: &[u8],
+        out: &mut [u8],
+    ) -> (bool, usize, i64) {
         let (ok, data, err) = self.0.i2c_xfer(bus, addr, write, out.len() as i64);
         out[..data.len()].copy_from_slice(&data);
         (ok, data.len(), err)
@@ -112,7 +118,10 @@ fn v07b_pwm_i2c_spi_three_way_equivalence() {
         periph: sim_with_eeprom(),
         ..RecordingHost::default()
     };
-    assert_eq!(vm_exec(&img, host_args(), &mut h, &EmptyResolver, 10_000).unwrap(), expected);
+    assert_eq!(
+        vm_exec(&img, host_args(), &mut h, &EmptyResolver, 10_000).unwrap(),
+        expected
+    );
 
     let exec_b = img.to_exec_bytes();
     let xip = XipImage::validate(&exec_b, ALL_EMBED_EFFECTS).unwrap();
@@ -149,7 +158,10 @@ fn v07b_periph_error_paths_are_values_not_crashes() {
   ((%b2 %nok %nd %nerr) (periph i2c_xfer 0 %b1 %addr %none %neg))
   (results %pw1 %pok %perr %b2 %aok %aerr %nok %nerr))"#;
     let committed = compile_src(src);
-    let args = vec![HostArg::Cap(ResourceId::Pwm(0)), HostArg::Cap(ResourceId::I2c(0))];
+    let args = vec![
+        HostArg::Cap(ResourceId::Pwm(0)),
+        HostArg::Cap(ResourceId::I2c(0)),
+    ];
     let want = vec![
         HostResult::Cap(ResourceId::Pwm(0)),
         HostResult::Bool(false),
@@ -167,7 +179,10 @@ fn v07b_periph_error_paths_are_values_not_crashes() {
     );
     let img = compile_to_bytecode(&committed);
     let mut h = RecordingHost::default();
-    assert_eq!(vm_exec(&img, args, &mut h, &EmptyResolver, 1_000).unwrap(), want);
+    assert_eq!(
+        vm_exec(&img, args, &mut h, &EmptyResolver, 1_000).unwrap(),
+        want
+    );
 
     let exec_b = img.to_exec_bytes();
     let xip = XipImage::validate(&exec_b, ALL_EMBED_EFFECTS).unwrap();
@@ -305,7 +320,14 @@ fn v07b_cli_allow_hw_grants() {
     assert!(err.contains("i2c:1") && err.contains("--allow-hw"), "{err}");
     assert!(!err.contains("[pwm sim]"), "{err}");
 
-    let ok = run(&["--allow-hw", "pwm:0", "--allow-hw", "i2c:1", "--allow-hw", "spi:0"]);
+    let ok = run(&[
+        "--allow-hw",
+        "pwm:0",
+        "--allow-hw",
+        "i2c:1",
+        "--allow-hw",
+        "spi:0",
+    ]);
     let err = String::from_utf8_lossy(&ok.stderr);
     assert!(ok.status.success(), "{err}");
     assert!(err.contains("[pwm sim] ch 0 <- 1000 Hz @ 2500 bp"), "{err}");

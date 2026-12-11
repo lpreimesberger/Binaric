@@ -127,7 +127,12 @@ fn build_blake3_ref_graph() -> Blake3RefGraph {
   (%a012 (prim bitor %a01 %w2))
   (%res (prim bitor %a012 %w3))
   (results %res))"#;
-    compile_subgraph("blake3_load_u32_le", src_load_u32, &mut by_name, &mut by_hash);
+    compile_subgraph(
+        "blake3_load_u32_le",
+        src_load_u32,
+        &mut by_name,
+        &mut by_hash,
+    );
 
     // 2. blake3_load_block_half: ((%b bytes) (%base i64)) -> (i64 x 8)
     let src_load_half = r#"(program [] ((%b bytes) (%base i64)) -> (i64 i64 i64 i64 i64 i64 i64 i64)
@@ -286,7 +291,12 @@ fn build_blake3_ref_graph() -> Blake3RefGraph {
   (%y23 (prim bytes_concat %y2 %y3))
   (%res (prim bytes_concat %y01 %y23))
   (results %res))"#;
-    compile_subgraph("blake3_u32_to_le_bytes", src_u32_le, &mut by_name, &mut by_hash);
+    compile_subgraph(
+        "blake3_u32_to_le_bytes",
+        src_u32_le,
+        &mut by_name,
+        &mut by_hash,
+    );
 
     // 6. blake3_cv_to_bytes: ((%cv01..%cv67)) -> (bytes)
     let src_cv_bytes = format!(
@@ -318,7 +328,12 @@ fn build_blake3_ref_graph() -> Blake3RefGraph {
   (%res (prim bytes_concat %y03 %y47))
   (results %res))"#
     );
-    compile_subgraph("blake3_cv_to_bytes", &src_cv_bytes, &mut by_name, &mut by_hash);
+    compile_subgraph(
+        "blake3_cv_to_bytes",
+        &src_cv_bytes,
+        &mut by_name,
+        &mut by_hash,
+    );
 
     // 7. blake3_chunk: ((%chunk bytes) (%counter i64) (%is_root bool)) -> (i64 x 4)
     let src_chunk = format!(
@@ -486,7 +501,9 @@ pub fn blake3_hash_digest() -> SubgraphHash {
     blake3_ref_graph().root_hash
 }
 
-pub fn install_blake3_ref_into_store(store: &Store) -> Result<BTreeMap<String, SubgraphHash>, StoreError> {
+pub fn install_blake3_ref_into_store(
+    store: &Store,
+) -> Result<BTreeMap<String, SubgraphHash>, StoreError> {
     let graph = blake3_ref_graph();
     for name in BLAKE3_SUBGRAPH_NAMES {
         let hash = graph.named[name];
@@ -550,17 +567,15 @@ mod tests {
                 500_000,
             )
             .unwrap_or_else(|e| panic!("interp failed at len={len}: {e}"));
-            assert_eq!(r1, vec![HostResult::Bytes(expected.clone())], "interp len={len}");
+            assert_eq!(
+                r1,
+                vec![HostResult::Bytes(expected.clone())],
+                "interp len={len}"
+            );
 
             let mut h2 = RecordingHost::default();
-            let r2 = vm_exec(
-                &image,
-                vec![HostArg::Bytes(input)],
-                &mut h2,
-                g,
-                500_000,
-            )
-            .unwrap_or_else(|e| panic!("vm failed at len={len}: {e}"));
+            let r2 = vm_exec(&image, vec![HostArg::Bytes(input)], &mut h2, g, 500_000)
+                .unwrap_or_else(|e| panic!("vm failed at len={len}: {e}"));
             assert_eq!(r2, vec![HostResult::Bytes(expected)], "vm len={len}");
         }
     }

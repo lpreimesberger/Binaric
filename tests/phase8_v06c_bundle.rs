@@ -29,10 +29,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p8_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p8_{label}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -57,7 +55,8 @@ fn commit_unchecked_call_program(
     result_types: Vec<Type>,
     call_effects: EffectMask,
 ) -> CommittedProgram {
-    let mut prog = Program::new_with_holes(declared_effects, arg_types.clone(), result_types.clone());
+    let mut prog =
+        Program::new_with_holes(declared_effects, arg_types.clone(), result_types.clone());
     let body = prog.body;
     prog.nodes.clear();
     let cid = NodeId(0);
@@ -242,11 +241,17 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     // Version checks
     assert!(matches!(
         decode_canonical_bytes(1, &corpus[0].canonical_bytes),
-        Err(DecodeError::UnsupportedHashVersion { found: 1, expected: 2 })
+        Err(DecodeError::UnsupportedHashVersion {
+            found: 1,
+            expected: 2
+        })
     ));
     assert!(matches!(
         decode_canonical_bytes(3, &corpus[0].canonical_bytes),
-        Err(DecodeError::UnsupportedHashVersion { found: 3, expected: 2 })
+        Err(DecodeError::UnsupportedHashVersion {
+            found: 3,
+            expected: 2
+        })
     ));
 
     // Domain tag check
@@ -281,7 +286,10 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     huge_str.push(0u8); // Const
     huge_str.push(2u8); // Lit::Str
     huge_str.extend_from_slice(&u32::MAX.to_le_bytes()); // malicious huge len!
-    assert_eq!(decode_canonical_bytes(2, &huge_str), Err(DecodeError::UnexpectedEof));
+    assert_eq!(
+        decode_canonical_bytes(2, &huge_str),
+        Err(DecodeError::UnexpectedEof)
+    );
 
     // Recursive Type::Sum nesting > MAX_DECODE_TYPE_DEPTH (64)
     let mut deep_type = Vec::new();
@@ -326,7 +334,10 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     hole_bytes.push(5u8); // Hole!
     hole_bytes.push(0u8); // Hole type: I64
     hole_bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 inputs
-    assert_eq!(decode_canonical_bytes(2, &hole_bytes), Err(DecodeError::ForbiddenHole));
+    assert_eq!(
+        decode_canonical_bytes(2, &hole_bytes),
+        Err(DecodeError::ForbiddenHole)
+    );
 
     // Unknown future bedrock contract ID names the contract cleanly
     let mut future_cid = Vec::new();
@@ -354,7 +365,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     dead_bytes.extend_from_slice(&1u32.to_le_bytes()); // results [I64]
     dead_bytes.push(0u8);
     dead_bytes.extend_from_slice(&2u32.to_le_bytes()); // 2 nodes
-    // node 0: Const 1 (used)
+                                                       // node 0: Const 1 (used)
     dead_bytes.push(0u8);
     dead_bytes.push(0u8);
     dead_bytes.extend_from_slice(&1i64.to_le_bytes());
@@ -474,10 +485,7 @@ fn v06c_store_bin_only_and_split_history() {
     // Every store API and CLI command must still work with zero .sexpr files
     assert_eq!(store.resolve_name("caller").unwrap(), c2);
     assert_eq!(store.resolve_name("caller@prev").unwrap(), c1);
-    assert_eq!(
-        store.resolve_name(&c2.to_hex()[..12]).unwrap(),
-        c2
-    );
+    assert_eq!(store.resolve_name(&c2.to_hex()[..12]).unwrap(), c2);
     assert_eq!(store.get(c2).unwrap().hash, c2.0);
     assert!(store.describe_manifest().unwrap().len() >= 3);
     assert_eq!(store.list_names().unwrap().get("pkg/helper"), Some(&h2));
@@ -596,10 +604,7 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
 
     let (bytes_full, b_full) = Bundle::export_from_store(
         &store,
-        &[
-            "api_handler".to_string(),
-            "format_hit_json".to_string(),
-        ],
+        &["api_handler".to_string(), "format_hit_json".to_string()],
         false,
         None,
     )
@@ -613,10 +618,7 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
     // Re-export is byte-identical
     let (bytes_again, _) = Bundle::export_from_store(
         &store,
-        &[
-            "format_hit_json".to_string(),
-            "api_handler".to_string(),
-        ],
+        &["format_hit_json".to_string(), "api_handler".to_string()],
         false,
         None,
     )
@@ -651,7 +653,10 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
         &b_full.objects,
         None,
         Some("license=MIT"),
-        &[(SEC_SIGNATURES, sig_sec), (0x8999, b"future-sidecar".to_vec())],
+        &[
+            (SEC_SIGNATURES, sig_sec),
+            (0x8999, b"future-sidecar".to_vec()),
+        ],
     )
     .unwrap();
     let parsed_extra = Bundle::from_bytes(&extra_anc).unwrap();
@@ -662,10 +667,7 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
     assert!(parsed_extra.has_invalid_signature());
     assert!(!parsed_extra.is_verified_signed());
     assert_eq!(parsed_extra.meta.as_deref(), Some("license=MIT"));
-    assert!(parsed_extra
-        .sidecars_present
-        .iter()
-        .any(|s| s == "0x8999"));
+    assert!(parsed_extra.sidecars_present.iter().any(|s| s == "0x8999"));
 
     let (_, _, s_full) = parse_raw_bundle_parts(&bytes_full);
     let (_, _, s_strip) = parse_raw_bundle_parts(&bytes_stripped);
@@ -678,13 +680,19 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
 
     // 1. Bad magic
     let bad_magic = repack_bundle(*b"BINARICX", bv, hv, &base_secs);
-    assert!(matches!(Bundle::from_bytes(&bad_magic), Err(BundleError::InvalidMagic)));
+    assert!(matches!(
+        Bundle::from_bytes(&bad_magic),
+        Err(BundleError::InvalidMagic)
+    ));
 
     // 2. Bad bundle_version
     let bad_bv = repack_bundle(BUNDLE_MAGIC, 2, hv, &base_secs);
     assert!(matches!(
         Bundle::from_bytes(&bad_bv),
-        Err(BundleError::UnsupportedBundleVersion { found: 2, expected: 1 })
+        Err(BundleError::UnsupportedBundleVersion {
+            found: 2,
+            expected: 1
+        })
     ));
 
     // 3. Unsupported hash_version (v1 and v3)
@@ -725,8 +733,12 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
 
     // 7. Overlapping sections
     let mut overlap = bytes_full.clone();
-    overlap[16 + 18 + 2..16 + 18 + 10].copy_from_slice(&(16u64 + 18 * base_secs.len() as u64).to_le_bytes());
-    assert!(matches!(Bundle::from_bytes(&overlap), Err(BundleError::Hygiene(_))));
+    overlap[16 + 18 + 2..16 + 18 + 10]
+        .copy_from_slice(&(16u64 + 18 * base_secs.len() as u64).to_le_bytes());
+    assert!(matches!(
+        Bundle::from_bytes(&overlap),
+        Err(BundleError::Hygiene(_))
+    ));
 
     // 8. Covert gap between header and section 0
     let mut gap = Vec::new();
@@ -746,17 +758,26 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
     for (_, p) in &base_secs {
         gap.extend_from_slice(p);
     }
-    assert!(matches!(Bundle::from_bytes(&gap), Err(BundleError::Hygiene(_))));
+    assert!(matches!(
+        Bundle::from_bytes(&gap),
+        Err(BundleError::Hygiene(_))
+    ));
 
     // 9. Out-of-bounds span
     let mut oob = bytes_full.clone();
     oob[16 + 10..16 + 18].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert!(matches!(Bundle::from_bytes(&oob), Err(BundleError::Hygiene(_))));
+    assert!(matches!(
+        Bundle::from_bytes(&oob),
+        Err(BundleError::Hygiene(_))
+    ));
 
     // 10. Trailing slack bytes
     let mut trail = bytes_full.clone();
     trail.push(0);
-    assert!(matches!(Bundle::from_bytes(&trail), Err(BundleError::Hygiene(_))));
+    assert!(matches!(
+        Bundle::from_bytes(&trail),
+        Err(BundleError::Hygiene(_))
+    ));
 
     // 11. Unsorted INDEX hashes
     let mut bad_idx = base_secs.clone();
@@ -912,9 +933,7 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
             .0,
     );
     // Keep ROOTS = format_hit_json + IMPORTS = format_hit_json, replace INDEX + OBJECTS with fmt+auth
-    let extra = commit_sexpr(
-        r#"(program [] () -> (i64) (%k (const i64 777)) (results %k))"#,
-    );
+    let extra = commit_sexpr(r#"(program [] () -> (i64) (%k (const i64 777)) (results %k))"#);
     let mut two_objs = BTreeMap::new();
     two_objs.insert(
         hashes.format_hit_json,
@@ -1199,7 +1218,10 @@ fn v06c_cli_run_import_inspect_and_cloud_bundle() {
         "fs run failed: {}",
         String::from_utf8_lossy(&fs_ok.stderr)
     );
-    assert_eq!(std::fs::read_to_string(sandbox_dir.join("note.txt")).unwrap(), "hi-bnr");
+    assert_eq!(
+        std::fs::read_to_string(sandbox_dir.join("note.txt")).unwrap(),
+        "hi-bnr"
+    );
 
     // Attempt escape via .. -> fails in kernel openat2, outside untouched
     let outside = tmp.path.join("outside.txt");
@@ -1231,12 +1253,21 @@ fn v06c_cli_run_import_inspect_and_cloud_bundle() {
         .output()
         .unwrap();
     assert!(compat_run.status.success());
-    assert_eq!(String::from_utf8_lossy(&compat_run.stdout), "hello\nworld\nhello\n");
+    assert_eq!(
+        String::from_utf8_lossy(&compat_run.stdout),
+        "hello\nworld\nhello\n"
+    );
 
     // 4. `store import` (fresh 1-element history, idempotent no-op, conflict namespacing, --as)
     let dst_s = dst_store_dir.to_str().unwrap();
     let imp1 = Command::new(bin)
-        .args(["store", "import", bnr_path.to_str().unwrap(), "--store", dst_s])
+        .args([
+            "store",
+            "import",
+            bnr_path.to_str().unwrap(),
+            "--store",
+            dst_s,
+        ])
         .output()
         .unwrap();
     assert!(
@@ -1254,7 +1285,13 @@ fn v06c_cli_run_import_inspect_and_cloud_bundle() {
 
     // Identical re-import is an idempotent no-op
     let imp2 = Command::new(bin)
-        .args(["store", "import", bnr_path.to_str().unwrap(), "--store", dst_s])
+        .args([
+            "store",
+            "import",
+            bnr_path.to_str().unwrap(),
+            "--store",
+            dst_s,
+        ])
         .output()
         .unwrap();
     assert!(imp2.status.success());
@@ -1272,13 +1309,21 @@ fn v06c_cli_run_import_inspect_and_cloud_bundle() {
     dst_store.bind_name("format_hit_json", alt_h).unwrap();
 
     let imp3 = Command::new(bin)
-        .args(["store", "import", bnr_path.to_str().unwrap(), "--store", dst_s])
+        .args([
+            "store",
+            "import",
+            bnr_path.to_str().unwrap(),
+            "--store",
+            dst_s,
+        ])
         .output()
         .unwrap();
     assert!(imp3.status.success());
     assert_eq!(dst_store.resolve_name("format_hit_json").unwrap(), alt_h);
     // Default namespace is first root sorted alphabetically ("api_handler")
-    let namespaced_h = dst_store.resolve_name("api_handler/format_hit_json").unwrap();
+    let namespaced_h = dst_store
+        .resolve_name("api_handler/format_hit_json")
+        .unwrap();
     assert_ne!(namespaced_h, alt_h);
 
     // Explicit `--as upstream`
@@ -1339,7 +1384,10 @@ fn v06c_cli_run_import_inspect_and_cloud_bundle() {
     );
     let inv_json: serde_json::Value = serde_json::from_slice(&cloud_inv.stdout).unwrap();
     assert_eq!(inv_json["status"], 200);
-    assert!(inv_json["body"].as_str().unwrap().contains("\"key\":\"bnr\""));
+    assert!(inv_json["body"]
+        .as_str()
+        .unwrap()
+        .contains("\"key\":\"bnr\""));
 
     // Clean check of `MemoryResolver` usage
     let _ = MemoryResolver::from_root(&src_store.get(fsh).unwrap(), &src_store).unwrap();
@@ -1384,7 +1432,12 @@ fn v06c_graph_json_export_contract() {
 
     // 1. `bundle inspect --graph-json`
     let gj_bundle = Command::new(bin)
-        .args(["bundle", "inspect", cloud_bnr.to_str().unwrap(), "--graph-json"])
+        .args([
+            "bundle",
+            "inspect",
+            cloud_bnr.to_str().unwrap(),
+            "--graph-json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -1467,7 +1520,12 @@ fn v06c_graph_json_export_contract() {
     assert!(!bad_sess_combo.status.success());
 
     let gj_sess = Command::new(bin)
-        .args(["session", "show", sess_path.to_str().unwrap(), "--graph-json"])
+        .args([
+            "session",
+            "show",
+            sess_path.to_str().unwrap(),
+            "--graph-json",
+        ])
         .output()
         .unwrap();
     assert!(gj_sess.status.success());
@@ -1590,8 +1648,17 @@ fn v06c_graph_json_export_contract() {
         .flat_map(|r| &r.nodes)
         .find(|n| n.bedrock.as_deref() == Some("trace_emit"))
         .expect("trace_emit node present in graph-json");
-    assert_eq!(trace_node.provenance.subgraph.as_deref(), rec["subgraph"].as_str());
-    assert_eq!(u64::from(trace_node.provenance.region), rec["region"].as_u64().unwrap());
-    assert_eq!(u64::from(trace_node.provenance.node), rec["node"].as_u64().unwrap());
+    assert_eq!(
+        trace_node.provenance.subgraph.as_deref(),
+        rec["subgraph"].as_str()
+    );
+    assert_eq!(
+        u64::from(trace_node.provenance.region),
+        rec["region"].as_u64().unwrap()
+    );
+    assert_eq!(
+        u64::from(trace_node.provenance.node),
+        rec["node"].as_u64().unwrap()
+    );
     assert!(trace_node.provenance.region > 0);
 }

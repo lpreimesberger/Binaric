@@ -41,10 +41,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p7a_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p7a_{label}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -151,22 +149,40 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
             ResourceId::PublicRng => EmbedResourceId::PublicRng,
             ResourceId::KeyRng => EmbedResourceId::KeyRng,
             ResourceId::NonceCounter => EmbedResourceId::NonceCounter,
-        ResourceId::Ota => EmbedResourceId::Ota,
+            ResourceId::Ota => EmbedResourceId::Ota,
             ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
                 binaric::ir::KeyAlg::MlDsa87 => binaric_embed::KeyAlg::MlDsa87,
                 binaric::ir::KeyAlg::Ed25519 => binaric_embed::KeyAlg::Ed25519,
                 binaric::ir::KeyAlg::Aes256Gcm => binaric_embed::KeyAlg::Aes256Gcm,
                 binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
             }),
-            ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(*n).expect("embed pins are u8")),
-        ResourceId::Pwm(n) => EmbedResourceId::Pwm(u8::try_from(*n).expect("embed hw instances are u8")),
-        ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(*n).expect("embed hw instances are u8")),
-        ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(*n).expect("embed hw instances are u8")),
-        ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(*n).expect("embed hw instances are u8")),
-        ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(*n).expect("embed hw instances are u8")),
-        ResourceId::Touch(n) => EmbedResourceId::Touch(u8::try_from(*n).expect("embed hw instances are u8")),
-        ResourceId::Display(n) => EmbedResourceId::Display(u8::try_from(*n).expect("embed hw instances are u8")),
-        ResourceId::Dir(n) => EmbedResourceId::Dir(u8::try_from(*n).expect("embed hw instances are u8")),
+            ResourceId::Pin(n) => {
+                EmbedResourceId::Pin(u8::try_from(*n).expect("embed pins are u8"))
+            }
+            ResourceId::Pwm(n) => {
+                EmbedResourceId::Pwm(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::I2c(n) => {
+                EmbedResourceId::I2c(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::Spi(n) => {
+                EmbedResourceId::Spi(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::Audio(n) => {
+                EmbedResourceId::Audio(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::Led(n) => {
+                EmbedResourceId::Led(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::Touch(n) => {
+                EmbedResourceId::Touch(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::Display(n) => {
+                EmbedResourceId::Display(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::Dir(n) => {
+                EmbedResourceId::Dir(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),
     }
@@ -229,15 +245,17 @@ fn assert_four_way(
     for (case_idx, args) in cases.iter().enumerate() {
         // 1. Direct RVSDG interpreter
         let mut h_interp = RecordingHost::default();
-        let r_interp =
-            exec_with_resolver(committed, args.clone(), &mut h_interp, resolver, 50_000)
-                .unwrap_or_else(|e| panic!("{label}[{case_idx}] interp failed: {e}"));
+        let r_interp = exec_with_resolver(committed, args.clone(), &mut h_interp, resolver, 50_000)
+            .unwrap_or_else(|e| panic!("{label}[{case_idx}] interp failed: {e}"));
 
         // 2. std BIRC VM
         let mut h_birc = RecordingHost::default();
         let r_birc = vm_exec(&roundtrip_img, args.clone(), &mut h_birc, resolver, 50_000)
             .unwrap_or_else(|e| panic!("{label}[{case_idx}] birc failed: {e}"));
-        assert_eq!(r_interp, r_birc, "{label}[{case_idx}] interp != birc results");
+        assert_eq!(
+            r_interp, r_birc,
+            "{label}[{case_idx}] interp != birc results"
+        );
         assert_eq!(
             h_interp.lines, h_birc.lines,
             "{label}[{case_idx}] interp != birc stdout"
@@ -256,7 +274,10 @@ fn assert_four_way(
         )
         .unwrap_or_else(|e| panic!("{label}[{case_idx}] embed failed: {e:?}"));
         let r_embed = embed_outputs_to_host(&xip, &embed_outs).unwrap();
-        assert_eq!(r_interp, r_embed, "{label}[{case_idx}] interp != embed results");
+        assert_eq!(
+            r_interp, r_embed,
+            "{label}[{case_idx}] interp != embed results"
+        );
         assert_eq!(
             h_interp.lines, h_embed.lines,
             "{label}[{case_idx}] interp != embed stdout"
@@ -296,7 +317,10 @@ fn assert_four_way(
     }
 }
 
-fn write_legacy_v1_store(dir: &std::path::Path, omit_hash_version: bool) -> (SubgraphHash, SubgraphHash) {
+fn write_legacy_v1_store(
+    dir: &std::path::Path,
+    omit_hash_version: bool,
+) -> (SubgraphHash, SubgraphHash) {
     std::fs::create_dir_all(dir.join("objects")).unwrap();
 
     let old_callee_hex = "11".repeat(32);
@@ -638,11 +662,15 @@ fn v06a_match_sugar_cse_dce_and_capture_outer() {
         (results %o1 %k10))))
   (results %out1 %val))"#;
 
-    let canonical_committed = canonicalize_and_hash(&parse_program(canonical_src).unwrap()).unwrap();
+    let canonical_committed =
+        canonicalize_and_hash(&parse_program(canonical_src).unwrap()).unwrap();
     let sugar_prog = parse_program(sugar_src).unwrap();
     let sugar_committed = canonicalize_and_hash(&sugar_prog).unwrap();
     assert_eq!(canonical_committed.hash, sugar_committed.hash);
-    assert_eq!(canonical_committed.canonical_bytes, sugar_committed.canonical_bytes);
+    assert_eq!(
+        canonical_committed.canonical_bytes,
+        sugar_committed.canonical_bytes
+    );
 
     let printed = print_program(&sugar_committed.program);
     let reparsed = canonicalize_and_hash(&parse_program(&printed).unwrap()).unwrap();
@@ -913,7 +941,9 @@ fn v06a_match_sugar_cse_dce_and_capture_outer() {
         editor.open_holes()
     );
 
-    let committed = editor.apply(EditOp::Commit).expect("commit after CaptureOuter into Match");
+    let committed = editor
+        .apply(EditOp::Commit)
+        .expect("commit after CaptureOuter into Match");
     assert!(matches!(committed, EditOutcome::Committed(_)));
 }
 

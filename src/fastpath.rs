@@ -41,9 +41,7 @@ pub fn matches_fastpath_sig(
 ) -> bool {
     match entry.kind {
         FastPathKind::Blake3Hash => {
-            effects.is_pure()
-                && arg_types == [Type::Bytes]
-                && result_types == [Type::Bytes]
+            effects.is_pure() && arg_types == [Type::Bytes] && result_types == [Type::Bytes]
         }
     }
 }

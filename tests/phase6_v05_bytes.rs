@@ -5,7 +5,9 @@ use binaric::hello_loop_trace;
 use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost};
 use binaric::ir::{NodeKind, PrimOp, ResourceId, Type};
 use binaric::llvm::{compile_to_native, emit_c_runtime_shim, emit_llvm_module};
-use binaric::sexpr::{parse_program, parse_program_with_resolver, print_program, CallTargetResolver};
+use binaric::sexpr::{
+    parse_program, parse_program_with_resolver, print_program, CallTargetResolver,
+};
 use binaric::store::Store;
 use binaric_embed::{
     vm_exec as embed_vm_exec, EmbedHost, HostArg as EmbedHostArg, HostResult as EmbedHostResult,
@@ -26,10 +28,8 @@ impl TempDir {
     fn new(name: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p6_{name}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p6_{name}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -150,14 +150,30 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
         }),
         ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
-        ResourceId::Pwm(n) => EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Touch(n) => EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Display(n) => EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8")),
-        ResourceId::Dir(n) => EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Pwm(n) => {
+            EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::I2c(n) => {
+            EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Spi(n) => {
+            EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Audio(n) => {
+            EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Led(n) => {
+            EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Touch(n) => {
+            EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Display(n) => {
+            EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8"))
+        }
+        ResourceId::Dir(n) => {
+            EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8"))
+        }
     }
 }
 
@@ -275,12 +291,7 @@ fn parse_cli_outputs(stdout: &str, result_tys: &[Type]) -> Vec<HostResult> {
     out
 }
 
-fn assert_pure_four_way(
-    tag: &str,
-    src: &str,
-    cases: &[Vec<HostArg>],
-    fuel: u64,
-) {
+fn assert_pure_four_way(tag: &str, src: &str, cases: &[Vec<HostArg>], fuel: u64) {
     let tmp = TempDir::new(tag);
     let parsed = parse_program(src).expect(tag);
     let prog = canonicalize_and_hash(&parsed).expect(tag);
@@ -337,15 +348,8 @@ fn assert_pure_four_way(
             })
             .collect();
         let mut h4 = FullEmbedHost::default();
-        let r4_raw = embed_vm_exec(
-            &xip,
-            &embed_args,
-            &mut h4,
-            &NoResolver,
-            &mut scratch,
-            fuel,
-        )
-        .unwrap_or_else(|e| panic!("{tag}[{case_idx}] embed VM failed: {e}"));
+        let r4_raw = embed_vm_exec(&xip, &embed_args, &mut h4, &NoResolver, &mut scratch, fuel)
+            .unwrap_or_else(|e| panic!("{tag}[{case_idx}] embed VM failed: {e}"));
         let r4: Vec<HostResult> = r4_raw
             .as_slice()
             .iter()
@@ -455,11 +459,31 @@ fn primop_four_way_equivalence_and_edge_cases() {
         "bytes_slice",
         src_slice,
         &[
-            vec![HostArg::Bytes(b"abcdef".to_vec()), HostArg::I64(1), HostArg::I64(3)],
-            vec![HostArg::Bytes(b"abcdef".to_vec()), HostArg::I64(6), HostArg::I64(0)],
-            vec![HostArg::Bytes(b"abcdef".to_vec()), HostArg::I64(-1), HostArg::I64(2)],
-            vec![HostArg::Bytes(b"abcdef".to_vec()), HostArg::I64(2), HostArg::I64(-1)],
-            vec![HostArg::Bytes(b"abcdef".to_vec()), HostArg::I64(4), HostArg::I64(3)],
+            vec![
+                HostArg::Bytes(b"abcdef".to_vec()),
+                HostArg::I64(1),
+                HostArg::I64(3),
+            ],
+            vec![
+                HostArg::Bytes(b"abcdef".to_vec()),
+                HostArg::I64(6),
+                HostArg::I64(0),
+            ],
+            vec![
+                HostArg::Bytes(b"abcdef".to_vec()),
+                HostArg::I64(-1),
+                HostArg::I64(2),
+            ],
+            vec![
+                HostArg::Bytes(b"abcdef".to_vec()),
+                HostArg::I64(2),
+                HostArg::I64(-1),
+            ],
+            vec![
+                HostArg::Bytes(b"abcdef".to_vec()),
+                HostArg::I64(4),
+                HostArg::I64(3),
+            ],
             vec![
                 HostArg::Bytes(b"abcdef".to_vec()),
                 HostArg::I64(i64::MAX - 1),
@@ -517,12 +541,20 @@ fn primop_four_way_equivalence_and_edge_cases() {
         "bitwise_shifts",
         src_bits,
         &[
-            vec![HostArg::I64(0x1234_5678), HostArg::I64(0x0f0f_f0f0), HostArg::I64(0)],
+            vec![
+                HostArg::I64(0x1234_5678),
+                HostArg::I64(0x0f0f_f0f0),
+                HostArg::I64(0),
+            ],
             vec![HostArg::I64(-1), HostArg::I64(0x55aa), HostArg::I64(1)],
             vec![HostArg::I64(-1), HostArg::I64(1), HostArg::I64(63)],
-            vec![HostArg::I64(0x1234_5678), HostArg::I64(-1), HostArg::I64(64)], // 64 & 63 == 0
-            vec![HostArg::I64(-2), HostArg::I64(0), HostArg::I64(-1)],           // -1 & 63 == 63
-            vec![HostArg::I64(i64::MIN), HostArg::I64(0), HostArg::I64(65)],     // 65 & 63 == 1
+            vec![
+                HostArg::I64(0x1234_5678),
+                HostArg::I64(-1),
+                HostArg::I64(64),
+            ], // 64 & 63 == 0
+            vec![HostArg::I64(-2), HostArg::I64(0), HostArg::I64(-1)], // -1 & 63 == 63
+            vec![HostArg::I64(i64::MIN), HostArg::I64(0), HostArg::I64(65)], // 65 & 63 == 1
         ],
         1_000,
     );
@@ -676,18 +708,17 @@ fn tier0_preserve_bedrocks_and_stdio_pipeline() {
     let bedrock_prog = canonicalize_and_hash(&parse_program(src_bedrocks).unwrap()).unwrap();
     let bedrock_bc = compile_to_bytecode(&bedrock_prog);
     let bedrock_exec = bedrock_bc.to_exec_bytes();
-    let bedrock_xip = XipImage::validate(
-        &bedrock_exec,
-        EFFECT_KV | EFFECT_SECRET | EFFECT_CLOCK,
-    )
-    .unwrap();
+    let bedrock_xip =
+        XipImage::validate(&bedrock_exec, EFFECT_KV | EFFECT_SECRET | EFFECT_CLOCK).unwrap();
     let bedrock_elf = tmp.path.join("bedrocks_v05");
     compile_to_native(&bedrock_prog, &EmptyResolver, &bedrock_elf).unwrap();
 
     // Verify LLVM entry alloca hoisting & -std=c99 -Wall -Wextra -Werror on full v0.5 program
     let ll_mod = emit_llvm_module(&bedrock_prog, &EmptyResolver).unwrap();
     let fn_start = ll_mod.ir_text.find("define ").unwrap();
-    let body_br = ll_mod.ir_text[fn_start..].find("br label %r0_entry").unwrap();
+    let body_br = ll_mod.ir_text[fn_start..]
+        .find("br label %r0_entry")
+        .unwrap();
     for (idx, _) in ll_mod.ir_text[fn_start..].match_indices("alloca ") {
         assert!(
             idx < body_br,
@@ -700,7 +731,14 @@ fn tier0_preserve_bedrocks_and_stdio_pipeline() {
     std::fs::write(&ll_w, &ll_mod.ir_text).unwrap();
     std::fs::write(&c_w, emit_c_runtime_shim(&bedrock_prog)).unwrap();
     let w_check = Command::new("clang")
-        .args(["-O2", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-override-module"])
+        .args([
+            "-O2",
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-override-module",
+        ])
         .arg(&ll_w)
         .arg(&c_w)
         .arg("-o")
@@ -723,7 +761,8 @@ fn tier0_preserve_bedrocks_and_stdio_pipeline() {
             mono_ns: 1_000_000,
             ..Default::default()
         };
-        h1.secrets.insert("API_KEY".to_string(), "s3cr3t!".to_string());
+        h1.secrets
+            .insert("API_KEY".to_string(), "s3cr3t!".to_string());
         let r1 = exec_with_resolver(
             &bedrock_prog,
             vec![
@@ -742,7 +781,8 @@ fn tier0_preserve_bedrocks_and_stdio_pipeline() {
             mono_ns: 1_000_000,
             ..Default::default()
         };
-        h2.secrets.insert("API_KEY".to_string(), "s3cr3t!".to_string());
+        h2.secrets
+            .insert("API_KEY".to_string(), "s3cr3t!".to_string());
         let r2 = vm_exec(
             &bedrock_bc,
             vec![
@@ -799,14 +839,17 @@ fn tier0_preserve_bedrocks_and_stdio_pipeline() {
             })
             .collect();
 
-        assert_eq!(r1[3..], vec![
-            HostResult::Bool(true),
-            HostResult::I64(0),
-            HostResult::Bool(false),
-            HostResult::I64(0),
-            HostResult::Bool(exp_sec_ok),
-            HostResult::I64(5_000_000),
-        ]);
+        assert_eq!(
+            r1[3..],
+            vec![
+                HostResult::Bool(true),
+                HostResult::I64(0),
+                HostResult::Bool(false),
+                HostResult::I64(0),
+                HostResult::Bool(exp_sec_ok),
+                HostResult::I64(5_000_000),
+            ]
+        );
         assert_eq!(r1, r2);
         assert_eq!(r1, r3);
         assert_eq!(r1, r4);
@@ -926,7 +969,12 @@ fn tier0_preserve_bedrocks_and_stdio_pipeline() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(&binary_input).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&binary_input)
+        .unwrap();
     let pipe_out = child.wait_with_output().unwrap();
     assert!(pipe_out.status.success());
     assert_eq!(pipe_out.stdout, b"00017f80feff");
@@ -969,10 +1017,26 @@ fn v05_backwards_compat_hello_loop_and_flag_bytes_pool() {
     let exec_bytes = hello_bc.to_exec_bytes();
     let full_bytes = hello_bc.to_bytes();
     // BIRC header: [0..4]="BIRC", [4]=version(1), [5]=flags
-    assert_eq!(exec_bytes[5] & (1 << 1), 0, "hello_loop must not set FLAG_BYTES_POOL");
-    assert_eq!(full_bytes[5] & (1 << 1), 0, "hello_loop full must not set FLAG_BYTES_POOL");
-    assert_eq!(exec_bytes[5] & (1 << 2), 0, "hello_loop must not set FLAG_SUM_TYPES");
-    assert_eq!(full_bytes[5] & (1 << 2), 0, "hello_loop full must not set FLAG_SUM_TYPES");
+    assert_eq!(
+        exec_bytes[5] & (1 << 1),
+        0,
+        "hello_loop must not set FLAG_BYTES_POOL"
+    );
+    assert_eq!(
+        full_bytes[5] & (1 << 1),
+        0,
+        "hello_loop full must not set FLAG_BYTES_POOL"
+    );
+    assert_eq!(
+        exec_bytes[5] & (1 << 2),
+        0,
+        "hello_loop must not set FLAG_SUM_TYPES"
+    );
+    assert_eq!(
+        full_bytes[5] & (1 << 2),
+        0,
+        "hello_loop full must not set FLAG_SUM_TYPES"
+    );
 
     let bytes_lit_src = r#"(program [] () -> (bytes)
   (%b (const bytes #x"deadbeef"))
@@ -981,8 +1045,16 @@ fn v05_backwards_compat_hello_loop_and_flag_bytes_pool() {
     let bytes_bc = compile_to_bytecode(&bytes_prog);
     let b_exec = bytes_bc.to_exec_bytes();
     let b_full = bytes_bc.to_bytes();
-    assert_ne!(b_exec[5] & (1 << 1), 0, "Lit::Bytes image must set FLAG_BYTES_POOL");
-    assert_ne!(b_full[5] & (1 << 1), 0, "Lit::Bytes full image must set FLAG_BYTES_POOL");
+    assert_ne!(
+        b_exec[5] & (1 << 1),
+        0,
+        "Lit::Bytes image must set FLAG_BYTES_POOL"
+    );
+    assert_ne!(
+        b_full[5] & (1 << 1),
+        0,
+        "Lit::Bytes full image must set FLAG_BYTES_POOL"
+    );
     assert_eq!(BytecodeImage::from_bytes(&b_full).unwrap(), bytes_bc);
     let xip = XipImage::validate(&b_exec, EFFECT_PURE).unwrap();
     assert_eq!(xip.bytes_at(0).unwrap(), &[0xde, 0xad, 0xbe, 0xef]);

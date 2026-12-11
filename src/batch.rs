@@ -23,7 +23,11 @@ pub struct BatchError {
 
 impl std::fmt::Display for BatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "batch error at line {}: {}", self.line, self.rejection.reason)
+        write!(
+            f,
+            "batch error at line {}: {}",
+            self.line, self.rejection.reason
+        )
     }
 }
 
@@ -86,8 +90,8 @@ pub fn apply_batch_script(editor: &mut Editor, script: &str) -> Result<BatchRepo
 
     for (zero_idx, raw_line) in script.lines().enumerate() {
         let line_no = zero_idx + 1;
-        let tokens = tokenize_dsl_line(raw_line)
-            .map_err(|msg| batch_rej(line_no, raw_line.trim(), msg))?;
+        let tokens =
+            tokenize_dsl_line(raw_line).map_err(|msg| batch_rej(line_no, raw_line.trim(), msg))?;
         if tokens.is_empty() {
             continue;
         }
@@ -147,7 +151,9 @@ enum Tok {
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     if !hex.len().is_multiple_of(2) {
-        return Err(format!("hex literal #x\"{hex}\" must have an even number of digits"));
+        return Err(format!(
+            "hex literal #x\"{hex}\" must have an even number of digits"
+        ));
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
     for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
@@ -480,7 +486,9 @@ fn parse_node_ref(tok: &str, bindings: &BTreeMap<String, NodeId>) -> Result<Node
             .map_err(|e| format!("invalid node ref '{tok}': {e}"))?;
         return Ok(NodeId(id));
     }
-    Err(format!("invalid node ref '{tok}' (expected n<id> or $<name>)"))
+    Err(format!(
+        "invalid node ref '{tok}' (expected n<id> or $<name>)"
+    ))
 }
 
 fn parse_reg_ref(
@@ -608,13 +616,18 @@ fn parse_hole_ref(
 
     let dst = parse_dst_ref(tok, working, bindings)?;
     let Some(SrcPort::NodeOut(hid, 0)) = working.program().src_of_dst(dst) else {
-        return Err(format!("destination '{tok}' does not currently hold a hole"));
+        return Err(format!(
+            "destination '{tok}' does not currently hold a hole"
+        ));
     };
     let Some(node) = working.program().nodes.get(&hid) else {
         return Err(format!("missing hole node {:?}", hid));
     };
     if !node.is_hole() {
-        return Err(format!("destination '{tok}' is wired to {:?}, not a hole", hid));
+        return Err(format!(
+            "destination '{tok}' is wired to {:?}, not a hole",
+            hid
+        ));
     }
     Ok(hid)
 }
@@ -681,7 +694,9 @@ fn parse_batch_type(tokens: &[Tok], pos: &mut usize) -> Result<Type, String> {
                 }
                 Err("unclosed '(' in sum type".to_string())
             } else {
-                Err(format!("expected '(cap ...)' or '(sum ...)', got '({head} ...)'"))
+                Err(format!(
+                    "expected '(cap ...)' or '(sum ...)', got '({head} ...)'"
+                ))
             }
         }
         Some(Tok::Word(w)) => {
@@ -801,15 +816,17 @@ fn parse_blueprint(tokens: &[Tok], pos: &mut usize) -> Result<NodeBlueprint, Str
                         *pos += 1;
                         Ok(NodeBlueprint::Const(Lit::Bytes(b.clone())))
                     }
-                    other => Err(format!("expected #x\"...\" hex bytes literal, got {other:?}")),
+                    other => Err(format!(
+                        "expected #x\"...\" hex bytes literal, got {other:?}"
+                    )),
                 },
                 other => Err(format!("unknown const type '{other}'")),
             }
         }
         "prim" => {
             let op_word = expect_word(tokens, pos, "prim op")?;
-            let op = parse_prim_name(op_word)
-                .ok_or_else(|| format!("unknown prim op '{op_word}'"))?;
+            let op =
+                parse_prim_name(op_word).ok_or_else(|| format!("unknown prim op '{op_word}'"))?;
             Ok(NodeBlueprint::PrimOp(op))
         }
         "bedrock" => {
@@ -942,8 +959,8 @@ mod tests {
 
         for (n, want) in [(0, 0), (3, 6), (10, 55), (-4, 0)] {
             let mut host = RecordingHost::default();
-            let res = exec(&committed, vec![HostArg::I64(n)], &mut host, 10_000)
-                .expect("exec sum_to_n");
+            let res =
+                exec(&committed, vec![HostArg::I64(n)], &mut host, 10_000).expect("exec sum_to_n");
             assert_eq!(res, vec![HostResult::I64(want)]);
         }
     }

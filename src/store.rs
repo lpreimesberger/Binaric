@@ -335,9 +335,7 @@ impl Store {
         };
         let hist_dir = self.history_dir();
         if hist_dir.exists() {
-            let mut entries: Vec<_> = std::fs::read_dir(&hist_dir)?
-                .flatten()
-                .collect();
+            let mut entries: Vec<_> = std::fs::read_dir(&hist_dir)?.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let fname = entry.file_name();
@@ -346,7 +344,9 @@ impl Store {
                     continue;
                 };
                 let Some(name) = decode_history_name(stem) else {
-                    return Err(StoreError::Tampered(format!("invalid history filename '{s}'")));
+                    return Err(StoreError::Tampered(format!(
+                        "invalid history filename '{s}'"
+                    )));
                 };
                 let content = std::fs::read_to_string(entry.path())?;
                 let mut vec = Vec::new();
@@ -809,7 +809,11 @@ fn merge_history_vec(
         for &h in base {
             push_dedup(&mut combined, h);
         }
-        let o_prefix = base.iter().zip(ours.iter()).take_while(|(a, b)| a == b).count();
+        let o_prefix = base
+            .iter()
+            .zip(ours.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
         for &h in &ours[o_prefix..] {
             push_dedup(&mut combined, h);
         }
@@ -831,11 +835,7 @@ fn merge_history_vec(
     deduped
 }
 
-pub fn merge_manifests(
-    base: &Manifest,
-    ours: &Manifest,
-    theirs: &Manifest,
-) -> ManifestMergeResult {
+pub fn merge_manifests(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> ManifestMergeResult {
     let mut merged = Manifest::default();
     let mut conflicts = Vec::new();
 
@@ -920,8 +920,7 @@ mod tests {
     }
 
     fn make_const_add_committed(k: i64) -> CommittedProgram {
-        let mut prog =
-            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
         let body = prog.body;
         prog.nodes.clear();
         let k_id = NodeId(0);
@@ -1047,18 +1046,9 @@ mod tests {
             }
         );
 
-        assert_eq!(
-            res.merged.history.get("same"),
-            Some(&vec![h_a1, h_a2])
-        );
-        assert_eq!(
-            res.merged.history.get("ours_only"),
-            Some(&vec![h_b1, h_b2])
-        );
-        assert_eq!(
-            res.merged.history.get("theirs_only"),
-            Some(&vec![h_c1])
-        );
+        assert_eq!(res.merged.history.get("same"), Some(&vec![h_a1, h_a2]));
+        assert_eq!(res.merged.history.get("ours_only"), Some(&vec![h_b1, h_b2]));
+        assert_eq!(res.merged.history.get("theirs_only"), Some(&vec![h_c1]));
         assert_eq!(
             res.merged.history.get("conflict"),
             Some(&vec![h_d1, h_d2, h_d3])
@@ -1072,11 +1062,8 @@ mod tests {
         result_types: Vec<Type>,
         call_effects: EffectMask,
     ) -> CommittedProgram {
-        let mut prog = Program::new_with_holes(
-            declared_effects,
-            arg_types.clone(),
-            result_types.clone(),
-        );
+        let mut prog =
+            Program::new_with_holes(declared_effects, arg_types.clone(), result_types.clone());
         let body = prog.body;
         prog.nodes.clear();
         let cid = NodeId(0);
@@ -1155,7 +1142,10 @@ mod tests {
         let updated_hash = SubgraphHash(updated.hash);
         assert_ne!(updated_hash, caller_hash);
         assert_eq!(store.resolve_name("caller").unwrap(), updated_hash);
-        assert_eq!(store.deps_of(updated_hash).unwrap(), BTreeSet::from([v2_hash]));
+        assert_eq!(
+            store.deps_of(updated_hash).unwrap(),
+            BTreeSet::from([v2_hash])
+        );
         let manifest = store.load_manifest().unwrap();
         assert_eq!(
             manifest.history.get("caller"),
@@ -1198,11 +1188,8 @@ mod tests {
         ));
 
         // Effect escalation rejected on propagate
-        let mut eff_prog = Program::new_with_holes(
-            EffectMask::KV,
-            vec![Type::I64],
-            vec![Type::I64],
-        );
+        let mut eff_prog =
+            Program::new_with_holes(EffectMask::KV, vec![Type::I64], vec![Type::I64]);
         let eb = eff_prog.body;
         eff_prog.nodes.clear();
         let ek = NodeId(0);
@@ -1308,22 +1295,42 @@ mod tests {
             .unwrap();
         assert_eq!(rep1.propagated.len(), 3);
         assert!(rep1.rejected.is_empty());
-        assert_eq!(store.deps_of(store.resolve_name("other_fn").unwrap()).unwrap(), [v1_h].into());
+        assert_eq!(
+            store
+                .deps_of(store.resolve_name("other_fn").unwrap())
+                .unwrap(),
+            [v1_h].into()
+        );
 
         // Strict propagate_many v2 -> v3 fails atomically (h_io_1 remains on v2!)
         assert!(matches!(
             store.propagate_many(None, v2_h, v3_h, false),
             Err(StoreError::PropagationRejected(_))
         ));
-        assert_eq!(store.deps_of(store.resolve_name("h_io_1").unwrap()).unwrap(), [v2_h].into());
+        assert_eq!(
+            store
+                .deps_of(store.resolve_name("h_io_1").unwrap())
+                .unwrap(),
+            [v2_h].into()
+        );
 
         // Selective compatible propagate_many v2 -> v3 updates h_io_1 and rejects h_pure_1 & h_pure_2
         let rep2 = store.propagate_many(None, v2_h, v3_h, true).unwrap();
         assert_eq!(rep2.propagated.len(), 1);
         assert_eq!(rep2.propagated[0].0, "h_io_1");
         assert_eq!(rep2.rejected.len(), 2);
-        assert_eq!(store.deps_of(store.resolve_name("h_io_1").unwrap()).unwrap(), [v3_h].into());
-        assert_eq!(store.deps_of(store.resolve_name("h_pure_1").unwrap()).unwrap(), [v2_h].into());
+        assert_eq!(
+            store
+                .deps_of(store.resolve_name("h_io_1").unwrap())
+                .unwrap(),
+            [v3_h].into()
+        );
+        assert_eq!(
+            store
+                .deps_of(store.resolve_name("h_pure_1").unwrap())
+                .unwrap(),
+            [v2_h].into()
+        );
 
         // describe_manifest resolves dep names
         let desc = store.describe_manifest().unwrap();

@@ -52,9 +52,9 @@ fn run_cli() -> Result<(), String> {
             cmd_run(path, &args[3..])
         }
         Some("serve") => {
-            let path = args.get(2).ok_or_else(|| {
-                "usage: binaric-runtime serve <file.bnr> [options]".to_string()
-            })?;
+            let path = args
+                .get(2)
+                .ok_or_else(|| "usage: binaric-runtime serve <file.bnr> [options]".to_string())?;
             cmd_serve(path, &args[3..])
         }
         Some(other) => Err(format!("unknown command '{other}'\n\n{}", help())),
@@ -163,7 +163,9 @@ fn parse_cloud_engine(raw: &str) -> Result<CloudEngine, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "birc" => Ok(CloudEngine::Birc),
         "interp" => Ok(CloudEngine::Interp),
-        other => Err(format!("unknown cloud engine '{other}' (expected birc or interp)")),
+        other => Err(format!(
+            "unknown cloud engine '{other}' (expected birc or interp)"
+        )),
     }
 }
 
@@ -213,7 +215,8 @@ fn decode_hex_str(hex: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
         let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
-        let b = u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;
+        let b =
+            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;
         out.push(b);
     }
     Ok(out)
@@ -256,12 +259,19 @@ fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, Str
             let trimmed = raw.trim().to_ascii_lowercase();
             let inner = trimmed
                 .strip_prefix("cap:")
-                .or_else(|| trimmed.strip_prefix("cap(").and_then(|s| s.strip_suffix(')')))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("cap(")
+                        .and_then(|s| s.strip_suffix(')'))
+                })
                 .unwrap_or(trimmed.as_str());
             if ResourceId::from_name(inner) == Some(*res) {
                 Ok(HostArg::Cap(*res))
             } else {
-                Err(format!("arg {idx} expected cap:{}, got '{raw}'", res.name()))
+                Err(format!(
+                    "arg {idx} expected cap:{}, got '{raw}'",
+                    res.name()
+                ))
             }
         }
         Type::Sum(_) => Err(format!(
@@ -371,7 +381,9 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
                         .map_err(|e| format!("invalid --clock-ms '{raw_ms}': {e}"))?,
                 );
             }
-            "--trace-out" => trace_out = Some(PathBuf::from(take_value(args, &mut i, "--trace-out")?)),
+            "--trace-out" => {
+                trace_out = Some(PathBuf::from(take_value(args, &mut i, "--trace-out")?))
+            }
             "--no-fastpath" => {
                 no_fastpath = true;
                 i += 1;
@@ -508,8 +520,15 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let results = match engine {
         CloudEngine::Birc => {
             let image = compile_to_bytecode(committed);
-            vm_exec_with_fastpath(&image, host_args, &mut host, &bundle, DEFAULT_FUEL, !no_fastpath)
-                .map_err(|e| format!("{e}"))?
+            vm_exec_with_fastpath(
+                &image,
+                host_args,
+                &mut host,
+                &bundle,
+                DEFAULT_FUEL,
+                !no_fastpath,
+            )
+            .map_err(|e| format!("{e}"))?
         }
         CloudEngine::Interp => {
             exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
@@ -592,7 +611,9 @@ fn cmd_serve(path: &str, args: &[String]) -> Result<(), String> {
                 return Err(format!("unknown option '{flag}' for serve"));
             }
             other => {
-                return Err(format!("unexpected positional argument '{other}' for serve"));
+                return Err(format!(
+                    "unexpected positional argument '{other}' for serve"
+                ));
             }
         }
     }

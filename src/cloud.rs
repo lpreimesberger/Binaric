@@ -1,7 +1,9 @@
 use crate::bundle::derive_root_imports;
 use crate::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use crate::hash::{canonicalize_and_hash, CommittedProgram};
-use crate::interp::{exec_with_resolver, HostArg, HostEnv, HostResult, InterpError, SubgraphResolver};
+use crate::interp::{
+    exec_with_resolver, HostArg, HostEnv, HostResult, InterpError, SubgraphResolver,
+};
 use crate::ir::{BedrockId, EffectMask, NodeKind, ResourceId, SubgraphHash, Type};
 use crate::sexpr::parse_program;
 use crate::store::Store;
@@ -222,9 +224,9 @@ impl MemoryResolver {
                 let callee = if let Some(existing) = programs.get(&target) {
                     existing.clone()
                 } else {
-                    let loaded = resolver
-                        .resolve(target)
-                        .map_err(|e| format!("failed to resolve callee #{}: {e}", target.to_hex()))?;
+                    let loaded = resolver.resolve(target).map_err(|e| {
+                        format!("failed to resolve callee #{}: {e}", target.to_hex())
+                    })?;
                     programs.insert(target, loaded.clone());
                     queue.push_back(target);
                     loaded
@@ -641,12 +643,12 @@ impl CloudRuntime {
             }
         };
 
-        let content_type = if body.trim_start().starts_with('{') || body.trim_start().starts_with('[')
-        {
-            "application/json".to_string()
-        } else {
-            "text/plain; charset=utf-8".to_string()
-        };
+        let content_type =
+            if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
+                "application/json".to_string()
+            } else {
+                "text/plain; charset=utf-8".to_string()
+            };
 
         Ok(CloudInvokeResult {
             status,
@@ -995,8 +997,9 @@ mod tests {
             .collect();
 
         let api_prog = store.get(hashes.api_handler).unwrap();
-        let cbom = audit_cloud_function(&api_prog, Some("api_handler"), &store, Some(&names_by_hash))
-            .unwrap();
+        let cbom =
+            audit_cloud_function(&api_prog, Some("api_handler"), &store, Some(&names_by_hash))
+                .unwrap();
         assert_eq!(cbom.subgraphs.len(), 4);
         assert_eq!(
             cbom.required_capabilities,
@@ -1007,9 +1010,13 @@ mod tests {
 
         // Check isolated subgraphs pass stricter policies
         let bump_prog = store.get(hashes.bump_counter).unwrap();
-        let bump_cbom =
-            audit_cloud_function(&bump_prog, Some("bump_counter"), &store, Some(&names_by_hash))
-                .unwrap();
+        let bump_cbom = audit_cloud_function(
+            &bump_prog,
+            Some("bump_counter"),
+            &store,
+            Some(&names_by_hash),
+        )
+        .unwrap();
         assert!(check_policy(&bump_cbom, Some(EffectMask::KV), EffectMask::SECRET).is_ok());
 
         let fmt_prog = store.get(hashes.format_hit_json).unwrap();

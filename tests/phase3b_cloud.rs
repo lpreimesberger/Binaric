@@ -20,10 +20,8 @@ impl TempDir {
     fn new(name: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p3b_{name}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p3b_{name}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -278,8 +276,14 @@ fn cli_cloud_serve_live_http_and_headers() {
     );
     assert!(h1.starts_with("HTTP/1.1 200 OK"), "headers: {h1}");
     assert!(h1.contains("X-Binaric-Hash:"), "missing hash header: {h1}");
-    assert!(h1.contains("X-Binaric-Effects:"), "missing effects header: {h1}");
-    assert!(h1.contains("X-Binaric-Exec-Us:"), "missing exec header: {h1}");
+    assert!(
+        h1.contains("X-Binaric-Effects:"),
+        "missing effects header: {h1}"
+    );
+    assert!(
+        h1.contains("X-Binaric-Exec-Us:"),
+        "missing exec header: {h1}"
+    );
     assert_eq!(b1, r#"{"status":"healthy"}"#);
 
     let (h2, b2) = send_http(
@@ -294,14 +298,20 @@ fn cli_cloud_serve_live_http_and_headers() {
         "GET /hit?key=home HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: s3cr3t\r\nConnection: close\r\n\r\n",
     );
     assert!(h3.starts_with("HTTP/1.1 200 OK"), "headers: {h3}");
-    assert_eq!(b3, r#"{"ok":true,"key":"home","hits":1,"ts":1700000000000}"#);
+    assert_eq!(
+        b3,
+        r#"{"ok":true,"key":"home","hits":1,"ts":1700000000000}"#
+    );
 
     let (h4, b4) = send_http(
         &addr,
         "GET /hit?key=home HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: s3cr3t\r\nConnection: close\r\n\r\n",
     );
     assert!(h4.starts_with("HTTP/1.1 200 OK"), "headers: {h4}");
-    assert_eq!(b4, r#"{"ok":true,"key":"home","hits":2,"ts":1700000000000}"#);
+    assert_eq!(
+        b4,
+        r#"{"ok":true,"key":"home","hits":2,"ts":1700000000000}"#
+    );
 
     let mut finished_child = guard.0.take().unwrap();
     let status = finished_child.wait().unwrap();

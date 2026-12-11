@@ -109,7 +109,10 @@ fn orders(src: &str) -> [Vec<&'static str>; 3] {
     let img = mgr.active_image().unwrap();
     vm_exec(
         &img,
-        &[HostArg::Cap(ResourceId::Audio(0)), HostArg::Cap(ResourceId::Led(0))],
+        &[
+            HostArg::Cap(ResourceId::Audio(0)),
+            HostArg::Cap(ResourceId::Led(0)),
+        ],
         &mut embed,
         &SliceResolver(&[]),
         &mut scratch,
@@ -160,9 +163,16 @@ fn seq_keeps_caps_linear() {
     let reuse = LED_THEN_TONE.replace("(results %a1 %l2 %lok %aok)", "(results %a1 %l1 %lok %aok)");
     let err = parse_program(&reuse)
         .map_err(|e| e.to_string())
-        .and_then(|p| canonicalize_and_hash(&p).map(|_| ()).map_err(|e| e.to_string()))
+        .and_then(|p| {
+            canonicalize_and_hash(&p)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
         .unwrap_err();
-    assert!(err.to_lowercase().contains("l1") || err.contains("linear"), "{err}");
+    assert!(
+        err.to_lowercase().contains("l1") || err.contains("linear"),
+        "{err}"
+    );
     // An empty seq does not parse.
     let empty = LED_THEN_TONE.replace("((%l2 %a0) (seq %l1 %a))", "(%z (seq))");
     assert!(parse_program(&empty).is_err());

@@ -155,8 +155,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                     expected_in_types.len()
                 )));
             }
-            if node.inputs.len() > u16::MAX as usize
-                || expected_out_types.len() > u16::MAX as usize
+            if node.inputs.len() > u16::MAX as usize || expected_out_types.len() > u16::MAX as usize
             {
                 return Err(CheckError::Structural(format!(
                     "node {:?} exceeds u16 port index limit",
@@ -184,8 +183,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                     result_types,
                     effects: _,
                 } => {
-                    if arg_types.len() > u16::MAX as usize
-                        || result_types.len() > u16::MAX as usize
+                    if arg_types.len() > u16::MAX as usize || result_types.len() > u16::MAX as usize
                     {
                         return Err(CheckError::Structural(format!(
                             "call node {:?} exceeds u16 port index limit",
@@ -368,7 +366,8 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                     result_types,
                     ..
                 } => {
-                    !arg_types.iter().any(has_linear_sum) && !result_types.iter().any(has_linear_sum)
+                    !arg_types.iter().any(has_linear_sum)
+                        && !result_types.iter().any(has_linear_sum)
                 }
                 NodeKind::Inject { .. }
                 | NodeKind::Match { .. }
@@ -425,10 +424,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
 
         for &nid in &reg.nodes {
             if prog.nodes[&nid].is_hole() {
-                let count = uses
-                    .get(&SrcPort::NodeOut(nid, 0))
-                    .copied()
-                    .unwrap_or(0);
+                let count = uses.get(&SrcPort::NodeOut(nid, 0)).copied().unwrap_or(0);
                 if count != 1 {
                     return Err(CheckError::InvalidHoleOutDegree(nid, count));
                 }
@@ -524,10 +520,7 @@ fn check_edge(
 ) -> Result<(), CheckError> {
     let (src_region, actual_ty) = match src {
         SrcPort::RegionArg(sr, idx) => {
-            let sreg = prog
-                .regions
-                .get(&sr)
-                .ok_or(CheckError::MissingRegion(sr))?;
+            let sreg = prog.regions.get(&sr).ok_or(CheckError::MissingRegion(sr))?;
             let ty = sreg.args.get(idx as usize).cloned().ok_or_else(|| {
                 CheckError::Structural(format!(
                     "source port {:?} out of bounds for region {:?} (args len {})",
@@ -539,10 +532,7 @@ fn check_edge(
             (sr, ty)
         }
         SrcPort::NodeOut(snid, idx) => {
-            let snode = prog
-                .nodes
-                .get(&snid)
-                .ok_or(CheckError::MissingNode(snid))?;
+            let snode = prog.nodes.get(&snid).ok_or(CheckError::MissingNode(snid))?;
             let out_types = snode.output_types();
             let ty = out_types.get(idx as usize).cloned().ok_or_else(|| {
                 CheckError::Structural(format!(
@@ -787,11 +777,7 @@ mod tests {
 
     #[test]
     fn theta_signature_checks() {
-        let mut prog = Program::new_with_holes(
-            EffectMask::PURE,
-            vec![Type::I64],
-            vec![Type::I64],
-        );
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
         let body = prog.body;
         prog.nodes.clear();
 
@@ -816,10 +802,7 @@ mod tests {
                 args: vec![Type::I64],
                 results: vec![Type::Bool, Type::I64],
                 nodes: vec![k_false],
-                result_srcs: vec![
-                    SrcPort::NodeOut(k_false, 0),
-                    SrcPort::RegionArg(t_body, 0),
-                ],
+                result_srcs: vec![SrcPort::NodeOut(k_false, 0), SrcPort::RegionArg(t_body, 0)],
             },
         );
         prog.nodes.insert(
@@ -995,10 +978,7 @@ mod tests {
         prog.nodes.clear();
         let reg = prog.regions.get_mut(&body).unwrap();
         reg.nodes.clear();
-        reg.result_srcs = vec![
-            SrcPort::RegionArg(body, 0),
-            SrcPort::RegionArg(body, 0),
-        ];
+        reg.result_srcs = vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 0)];
         assert_eq!(
             check_edit(&prog),
             Err(CheckError::UseAfterMove {

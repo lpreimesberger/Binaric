@@ -2,7 +2,9 @@ use binaric::blake3_ref::{blake3_hash_digest, blake3_ref_graph, BLAKE3_SUBGRAPH_
 use binaric::bytecode::{compile_to_bytecode, vm_exec_with_fastpath, BytecodeImage};
 use binaric::fastpath::lookup_fastpath;
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
-use binaric::interp::{exec_with_resolver, HostArg, HostResult, InterpError, RecordingHost, SubgraphResolver};
+use binaric::interp::{
+    exec_with_resolver, HostArg, HostResult, InterpError, RecordingHost, SubgraphResolver,
+};
 use binaric::ir::{Lit, NodeKind, SubgraphHash};
 use binaric::llvm::{
     compile_to_native_with_options, emit_c_runtime_shim, emit_llvm_module_with_options,
@@ -26,10 +28,8 @@ impl TempDir {
     fn new(name: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p9_{name}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p9_{name}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -133,11 +133,8 @@ fn v06d_blake3_ref_4way_and_fastpath_vectors() {
     }
 
     let root_image = compile_to_bytecode(&g.root);
-    let root_xip = XipImage::validate(
-        &exec_blobs[BLAKE3_SUBGRAPH_NAMES.len() - 1],
-        EFFECT_PURE,
-    )
-    .unwrap();
+    let root_xip =
+        XipImage::validate(&exec_blobs[BLAKE3_SUBGRAPH_NAMES.len() - 1], EFFECT_PURE).unwrap();
     let helper_xips: Vec<XipImage<'_>> = non_root_blobs
         .iter()
         .map(|b| XipImage::validate(b, EFFECT_PURE).unwrap())
@@ -216,7 +213,9 @@ fn v06d_blake3_ref_4way_and_fastpath_vectors() {
         b"abc".to_vec(),
         b"hello".to_vec(),
     ];
-    for len in [63usize, 64, 65, 127, 128, 1023, 1024, 1025, 2048, 2049, 4096, 4097] {
+    for len in [
+        63usize, 64, 65, 127, 128, 1023, 1024, 1025, 2048, 2049, 4096, 4097,
+    ] {
         vectors.push((0..len).map(|i| (i % 251) as u8).collect());
     }
 
@@ -495,13 +494,18 @@ fn v06d_cli_bnr_compile_emit_bytecode_and_fastpaths() {
     assert!(fp_out.status.success());
     let fp_json: serde_json::Value = serde_json::from_slice(&fp_out.stdout).unwrap();
     let fp_arr = fp_json.as_array().unwrap();
-    assert!(fp_arr.iter().any(|e| {
-        e["name"] == "blake3_hash" && e["hash"] == blake3_hash_digest().to_hex()
-    }));
+    assert!(fp_arr
+        .iter()
+        .any(|e| { e["name"] == "blake3_hash" && e["hash"] == blake3_hash_digest().to_hex() }));
 
     // 2. `store init-blake3` -> `store export blake3_hash` -> `bundle verify`
     let init_out = Command::new(bin)
-        .args(["store", "init-blake3", "--store", store_dir.to_str().unwrap()])
+        .args([
+            "store",
+            "init-blake3",
+            "--store",
+            store_dir.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -559,22 +563,25 @@ fn v06d_cli_bnr_compile_emit_bytecode_and_fastpaths() {
         .output()
         .unwrap();
     assert!(ir_fast.status.success());
-    assert!(String::from_utf8_lossy(&ir_fast.stdout)
-        .contains("@binaric_fastpath_blake3_hash"));
+    assert!(String::from_utf8_lossy(&ir_fast.stdout).contains("@binaric_fastpath_blake3_hash"));
 
     let ir_pure = Command::new(bin)
         .args(["emit-ll", bnr_path.to_str().unwrap(), "--no-fastpath"])
         .output()
         .unwrap();
     assert!(ir_pure.status.success());
-    assert!(!String::from_utf8_lossy(&ir_pure.stdout)
-        .contains("@binaric_fastpath_blake3_hash"));
+    assert!(!String::from_utf8_lossy(&ir_pure.stdout).contains("@binaric_fastpath_blake3_hash"));
 
     // 5. `compile blake3.bnr` with & without `--no-fastpath` + run ELFs
     let b3_fast = tmp.path.join("b3_fast");
     let b3_pure = tmp.path.join("b3_pure");
     assert!(Command::new(bin)
-        .args(["compile", bnr_path.to_str().unwrap(), "-o", b3_fast.to_str().unwrap()])
+        .args([
+            "compile",
+            bnr_path.to_str().unwrap(),
+            "-o",
+            b3_fast.to_str().unwrap()
+        ])
         .output()
         .unwrap()
         .status
@@ -595,7 +602,10 @@ fn v06d_cli_bnr_compile_emit_bytecode_and_fastpaths() {
     let p1025: Vec<u8> = (0..1025).map(|i| (i % 251) as u8).collect();
     for elf in [&b3_fast, &b3_pure] {
         assert_eq!(run_elf_bytes(elf, b""), blake3::hash(b"").as_bytes());
-        assert_eq!(run_elf_bytes(elf, b"hello"), blake3::hash(b"hello").as_bytes());
+        assert_eq!(
+            run_elf_bytes(elf, b"hello"),
+            blake3::hash(b"hello").as_bytes()
+        );
         assert_eq!(run_elf_bytes(elf, &p1025), blake3::hash(&p1025).as_bytes());
     }
 
@@ -627,7 +637,12 @@ fn v06d_cli_bnr_compile_emit_bytecode_and_fastpaths() {
     let fmt_elf = tmp.path.join("fmt_hit");
 
     assert!(Command::new(bin)
-        .args(["compile", hello_bnr.to_str().unwrap(), "-o", hello_elf.to_str().unwrap()])
+        .args([
+            "compile",
+            hello_bnr.to_str().unwrap(),
+            "-o",
+            hello_elf.to_str().unwrap()
+        ])
         .output()
         .unwrap()
         .status

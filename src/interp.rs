@@ -1,9 +1,11 @@
 use crate::hash::CommittedProgram;
 use crate::ir::{
-    BedrockId, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash,
-    Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
+    BedrockId, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp, RegionId, ResourceId, SrcPort,
+    SubgraphHash, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
-use binaric_crypto_rt::{mldsa87_verify, ed25519_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX};
+use binaric_crypto_rt::{
+    ed25519_verify, mldsa87_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +14,10 @@ pub enum Value {
     Bool(bool),
     Str(String),
     Bytes(Vec<u8>),
-    Cap { resource: ResourceId, token_id: u64 },
+    Cap {
+        resource: ResourceId,
+        token_id: u64,
+    },
     Sum {
         variants: Vec<Vec<Type>>,
         tag: u16,
@@ -295,7 +300,13 @@ pub trait HostEnv {
     }
     /// Plays a sine tone on audio output `out` (`freq_hz == 0` is a rest) and returns once it
     /// is queued. `(ok, errno)`.
-    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        volume_bp: i64,
+    ) -> (bool, i64) {
         let _ = (out, freq_hz, duration_ms, volume_bp);
         (false, ERRNO_ENOSYS)
     }
@@ -317,12 +328,27 @@ pub trait HostEnv {
     }
     /// Draws `text` on display `display` (style and length already checked by the engines),
     /// clipped; pixels per `binaric_embed::text_runs`. `(ok, errno)`.
-    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+    fn draw_text(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: binaric_embed::TextStyle,
+    ) -> (bool, i64) {
         let _ = (display, x, y, text, style);
         (false, ERRNO_ENOSYS)
     }
     /// Fills a rectangle on display `display` with an RGB565 colour (clipped). `(ok, errno)`.
-    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+    fn fill_rect(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        rgb565: i64,
+    ) -> (bool, i64) {
         let _ = (display, x, y, w, h, rgb565);
         (false, ERRNO_ENOSYS)
     }
@@ -332,7 +358,13 @@ pub trait HostEnv {
         (false, 0, 0, 0, ERRNO_ENOSYS)
     }
     /// I2C write-then-read on `bus` to 7-bit `addr`. `(ok, read_bytes, errno)`.
-    fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+    fn i2c_xfer(
+        &mut self,
+        bus: u16,
+        addr: i64,
+        write: &[u8],
+        read_len: i64,
+    ) -> (bool, Vec<u8>, i64) {
         let _ = (bus, addr, write, read_len);
         (false, Vec::new(), ERRNO_ENOSYS)
     }
@@ -417,12 +449,7 @@ pub trait HostEnv {
     fn net_accept(&mut self, _listener_tok: u64, _new_tok: u64) -> (bool, i64) {
         (false, 38)
     }
-    fn net_restrict(
-        &mut self,
-        _net_tok: u64,
-        _policy: &[u8],
-        _new_tok: u64,
-    ) -> (bool, i64) {
+    fn net_restrict(&mut self, _net_tok: u64, _policy: &[u8], _new_tok: u64) -> (bool, i64) {
         (false, 38)
     }
     fn net_scoped_connect(
@@ -728,7 +755,13 @@ impl HostEnv for RecordingHost {
         self.periph.pwm_set(ch, freq_hz, duty_bp)
     }
 
-    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        volume_bp: i64,
+    ) -> (bool, i64) {
         self.periph.tone_play(out, freq_hz, duration_ms, volume_bp)
     }
 
@@ -740,7 +773,15 @@ impl HostEnv for RecordingHost {
         self.periph.touch_read(panel)
     }
 
-    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+    fn fill_rect(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        rgb565: i64,
+    ) -> (bool, i64) {
         self.periph.fill_rect(display, x, y, w, h, rgb565)
     }
 
@@ -748,7 +789,14 @@ impl HostEnv for RecordingHost {
         self.periph.file_read(dir, name, offset, len)
     }
 
-    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+    fn draw_text(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: binaric_embed::TextStyle,
+    ) -> (bool, i64) {
         self.periph.draw_text(display, x, y, text, style)
     }
 
@@ -756,7 +804,13 @@ impl HostEnv for RecordingHost {
         self.periph.file_write(dir, name, data)
     }
 
-    fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+    fn i2c_xfer(
+        &mut self,
+        bus: u16,
+        addr: i64,
+        write: &[u8],
+        read_len: i64,
+    ) -> (bool, Vec<u8>, i64) {
         self.periph.i2c_xfer(bus, addr, write, read_len)
     }
 
@@ -995,7 +1049,12 @@ impl HostEnv for RecordingHost {
             format!("{rel}/")
         };
         let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for key in self.vfs_files.keys().chain(self.vfs_dirs.iter()).chain(self.vfs_symlinks.iter()) {
+        for key in self
+            .vfs_files
+            .keys()
+            .chain(self.vfs_dirs.iter())
+            .chain(self.vfs_symlinks.iter())
+        {
             if let Some(rest) = key.strip_prefix(&prefix) {
                 if !rest.is_empty() && !rest.contains('/') {
                     names.insert(rest.as_bytes().to_vec());
@@ -1110,11 +1169,14 @@ impl HostEnv for RecordingHost {
                 write_queue_id: c2s,
             },
         );
-        self.vnet_pending.entry(listener_tok).or_default().push_back(VirtualConnEnd {
-            read_queue_id: c2s,
-            read_pos: 0,
-            write_queue_id: s2c,
-        });
+        self.vnet_pending
+            .entry(listener_tok)
+            .or_default()
+            .push_back(VirtualConnEnd {
+                read_queue_id: c2s,
+                read_pos: 0,
+                write_queue_id: s2c,
+            });
         (true, 0)
     }
 
@@ -1224,7 +1286,8 @@ impl HostEnv for RecordingHost {
         let Ok(host_str) = std::str::from_utf8(host) else {
             return (false, 22);
         };
-        self.udp_sent.push((host_str.to_string(), port, data.to_vec()));
+        self.udp_sent
+            .push((host_str.to_string(), port, data.to_vec()));
         if self.udp_loopback {
             self.udp_inbox
                 .push_back((data.to_vec(), host_str.to_string(), port));
@@ -1435,7 +1498,11 @@ fn collect_value_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u
     }
 }
 
-fn value_to_host_result(val: Value, expected_ty: &Type, idx: usize) -> Result<HostResult, InterpError> {
+fn value_to_host_result(
+    val: Value,
+    expected_ty: &Type,
+    idx: usize,
+) -> Result<HostResult, InterpError> {
     if val.ty() != *expected_ty {
         return Err(InterpError::RuntimeError(format!(
             "result {idx}: expected {expected_ty:?}, got {:?}",
@@ -1499,13 +1566,7 @@ pub fn exec_with_resolver(
     let mut init_values = Vec::with_capacity(args.len());
 
     for (idx, (arg, expected_ty)) in args.into_iter().zip(body.args.iter()).enumerate() {
-        init_values.push(mint_host_arg(
-            arg,
-            expected_ty,
-            idx,
-            &mut tracker,
-            host,
-        )?);
+        init_values.push(mint_host_arg(arg, expected_ty, idx, &mut tracker, host)?);
     }
 
     let results = eval_region(
@@ -1548,7 +1609,10 @@ pub fn exec_with_resolver(
     Ok(host_results)
 }
 
-fn topo_sort_region(prog: &crate::ir::Program, region_id: RegionId) -> Result<Vec<NodeId>, InterpError> {
+fn topo_sort_region(
+    prog: &crate::ir::Program,
+    region_id: RegionId,
+) -> Result<Vec<NodeId>, InterpError> {
     let region = prog
         .regions
         .get(&region_id)
@@ -1629,16 +1693,17 @@ fn resolve_src(
                     "cross-region read from {r:?} inside {region_id:?}"
                 )));
             }
-            region_args
-                .get(idx as usize)
-                .cloned()
-                .ok_or_else(|| InterpError::RuntimeError(format!("invalid region arg {r:?}[{idx}]")))
+            region_args.get(idx as usize).cloned().ok_or_else(|| {
+                InterpError::RuntimeError(format!("invalid region arg {r:?}[{idx}]"))
+            })
         }
         SrcPort::NodeOut(nid, idx) => node_outputs
             .get(&nid)
             .and_then(|outs| outs.get(idx as usize))
             .cloned()
-            .ok_or_else(|| InterpError::RuntimeError(format!("invalid node output {nid:?}[{idx}]"))),
+            .ok_or_else(|| {
+                InterpError::RuntimeError(format!("invalid node output {nid:?}[{idx}]"))
+            }),
     }
 }
 
@@ -2057,7 +2122,12 @@ fn eval_periph_call(
                 host.file_read(param, name, offset, len)
             };
             let data = if ok { data } else { Vec::new() };
-            Ok(vec![cap, Value::Bool(ok), Value::Bytes(data), Value::I64(err)])
+            Ok(vec![
+                cap,
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
         }
         PeriphOp::FileWrite => {
             let name = extract_str(&inputs[1], "file_write", 1)?;
@@ -2104,13 +2174,23 @@ fn eval_periph_call(
                 host.i2c_xfer(param, addr, write, read_len)
             };
             let data = if ok { data } else { Vec::new() };
-            Ok(vec![cap, Value::Bool(ok), Value::Bytes(data), Value::I64(err)])
+            Ok(vec![
+                cap,
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
         }
         PeriphOp::SpiXfer => {
             let tx = extract_bytes(&inputs[1], "spi_xfer", 1)?;
             let (ok, rx, err) = host.spi_xfer(param, tx);
             let rx = if ok { rx } else { Vec::new() };
-            Ok(vec![cap, Value::Bool(ok), Value::Bytes(rx), Value::I64(err)])
+            Ok(vec![
+                cap,
+                Value::Bool(ok),
+                Value::Bytes(rx),
+                Value::I64(err),
+            ])
         }
     }
 }
@@ -2175,15 +2255,25 @@ pub const DISPLAY_SIM_W: i64 = 240;
 pub const DISPLAY_SIM_H: i64 = 320;
 
 impl PeriphSim {
-    pub fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
+    pub fn file_read(
+        &mut self,
+        dir: u16,
+        name: &str,
+        offset: i64,
+        len: i64,
+    ) -> (bool, Vec<u8>, i64) {
         if !binaric_embed::is_short_name(name) || offset < 0 || len < 0 {
             return (false, Vec::new(), ERRNO_EINVAL);
         }
         let Some(file) = self.files.get(&(dir, name.to_ascii_uppercase())) else {
             return (false, Vec::new(), ERRNO_ENOENT);
         };
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(file.len());
-        let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX)).min(file.len());
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(file.len());
+        let end = start
+            .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+            .min(file.len());
         (true, file[start..end].to_vec(), 0)
     }
 
@@ -2194,11 +2284,20 @@ impl PeriphSim {
         if data.len() > FILE_SIM_MAX_BYTES {
             return (false, ERRNO_EFBIG);
         }
-        self.files.insert((dir, name.to_ascii_uppercase()), data.to_vec());
+        self.files
+            .insert((dir, name.to_ascii_uppercase()), data.to_vec());
         (true, 0)
     }
 
-    pub fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+    pub fn fill_rect(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        rgb565: i64,
+    ) -> (bool, i64) {
         if w < 0 || h < 0 || !(0..=0xFFFF).contains(&rgb565) {
             return (false, ERRNO_EINVAL);
         }
@@ -2207,12 +2306,21 @@ impl PeriphSim {
         (true, 0)
     }
 
-    pub fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+    pub fn draw_text(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: binaric_embed::TextStyle,
+    ) -> (bool, i64) {
         if !style.is_valid() || text.len() > binaric_embed::TEXT_MAX_BYTES {
             return (false, ERRNO_EINVAL);
         }
         self.texts.push((display, x, y, text.to_string()));
-        binaric_embed::text_runs(text, x, y, style, |rx, ry, rw, rh, c| self.paint(rx, ry, rw, rh, c));
+        binaric_embed::text_runs(text, x, y, style, |rx, ry, rw, rh, c| {
+            self.paint(rx, ry, rw, rh, c)
+        });
         (true, 0)
     }
 
@@ -2220,8 +2328,14 @@ impl PeriphSim {
         if self.framebuffer.is_empty() {
             self.framebuffer = vec![0; (DISPLAY_SIM_W * DISPLAY_SIM_H) as usize];
         }
-        let (x0, x1) = (x.clamp(0, DISPLAY_SIM_W), x.saturating_add(w).clamp(0, DISPLAY_SIM_W));
-        let (y0, y1) = (y.clamp(0, DISPLAY_SIM_H), y.saturating_add(h).clamp(0, DISPLAY_SIM_H));
+        let (x0, x1) = (
+            x.clamp(0, DISPLAY_SIM_W),
+            x.saturating_add(w).clamp(0, DISPLAY_SIM_W),
+        );
+        let (y0, y1) = (
+            y.clamp(0, DISPLAY_SIM_H),
+            y.saturating_add(h).clamp(0, DISPLAY_SIM_H),
+        );
         for py in y0..y1 {
             let row = (py * DISPLAY_SIM_W) as usize;
             self.framebuffer[row + x0 as usize..row + x1 as usize].fill(rgb565);
@@ -2233,7 +2347,10 @@ impl PeriphSim {
         if !(0..DISPLAY_SIM_W).contains(&x) || !(0..DISPLAY_SIM_H).contains(&y) {
             return 0;
         }
-        self.framebuffer.get((y * DISPLAY_SIM_W + x) as usize).copied().unwrap_or(0)
+        self.framebuffer
+            .get((y * DISPLAY_SIM_W + x) as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn touch_read(&mut self, _panel: u16) -> (bool, i64, i64, i64, i64) {
@@ -2249,7 +2366,13 @@ impl PeriphSim {
         (true, 0)
     }
 
-    pub fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+    pub fn tone_play(
+        &mut self,
+        out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        volume_bp: i64,
+    ) -> (bool, i64) {
         if !(0..=20_000).contains(&freq_hz)
             || !(0..=10_000).contains(&duration_ms)
             || !(0..=10_000).contains(&volume_bp)
@@ -2268,7 +2391,13 @@ impl PeriphSim {
         (true, 0)
     }
 
-    pub fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+    pub fn i2c_xfer(
+        &mut self,
+        bus: u16,
+        addr: i64,
+        write: &[u8],
+        read_len: i64,
+    ) -> (bool, Vec<u8>, i64) {
         if !(0..=0x7f).contains(&addr) || !(0..=I2C_SIM_MAX_READ).contains(&read_len) {
             return (false, Vec::new(), ERRNO_EINVAL);
         }
@@ -2314,7 +2443,11 @@ fn extract_str<'a>(val: &'a Value, op_name: &str, arg_idx: usize) -> Result<&'a 
     }
 }
 
-fn extract_bytes<'a>(val: &'a Value, op_name: &str, arg_idx: usize) -> Result<&'a [u8], InterpError> {
+fn extract_bytes<'a>(
+    val: &'a Value,
+    op_name: &str,
+    arg_idx: usize,
+) -> Result<&'a [u8], InterpError> {
     match val {
         Value::Bytes(b) => Ok(b),
         other => Err(InterpError::RuntimeError(format!(
@@ -2718,9 +2851,13 @@ fn eval_bedrock_call(
         BedrockId::FsClose => {
             eval_destroy_bedrock(ResourceId::File, "FsClose", inputs, host, tracker)
         }
-        BedrockId::NetScopedClose => {
-            eval_destroy_bedrock(ResourceId::NetScoped, "NetScopedClose", inputs, host, tracker)
-        }
+        BedrockId::NetScopedClose => eval_destroy_bedrock(
+            ResourceId::NetScoped,
+            "NetScopedClose",
+            inputs,
+            host,
+            tracker,
+        ),
         BedrockId::ConnClose => {
             eval_destroy_bedrock(ResourceId::Conn, "ConnClose", inputs, host, tracker)
         }
@@ -2750,7 +2887,9 @@ fn eval_bedrock_call(
         }
         BedrockId::FsSubdir => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("FsSubdir expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "FsSubdir expected 2 inputs".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsSubdir")?;
             tracker.require_live(ResourceId::FsRoot, rtok)?;
@@ -2788,7 +2927,9 @@ fn eval_bedrock_call(
         }
         BedrockId::OtaApply => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("OtaApply expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "OtaApply expected 2 inputs".into(),
+                ));
             }
             let otok = extract_cap(&inputs[0], ResourceId::Ota, "OtaApply")?;
             tracker.require_live(ResourceId::Ota, otok)?;
@@ -2805,7 +2946,9 @@ fn eval_bedrock_call(
         }
         BedrockId::FsWrite => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("FsWrite expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "FsWrite expected 2 inputs".into(),
+                ));
             }
             let ftok = extract_cap(&inputs[0], ResourceId::File, "FsWrite")?;
             tracker.require_live(ResourceId::File, ftok)?;
@@ -2875,7 +3018,9 @@ fn eval_bedrock_call(
         }
         BedrockId::FsRemove => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("FsRemove expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "FsRemove expected 2 inputs".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsRemove")?;
             tracker.require_live(ResourceId::FsRoot, rtok)?;
@@ -2892,7 +3037,9 @@ fn eval_bedrock_call(
         }
         BedrockId::FsRename => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("FsRename expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "FsRename expected 3 inputs".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsRename")?;
             tracker.require_live(ResourceId::FsRoot, rtok)?;
@@ -2910,7 +3057,9 @@ fn eval_bedrock_call(
         }
         BedrockId::FsMkdir => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("FsMkdir expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "FsMkdir expected 2 inputs".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsMkdir")?;
             tracker.require_live(ResourceId::FsRoot, rtok)?;
@@ -2927,7 +3076,9 @@ fn eval_bedrock_call(
         }
         BedrockId::NetResolve => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("NetResolve expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "NetResolve expected 2 inputs".into(),
+                ));
             }
             let dtok = extract_cap(&inputs[0], ResourceId::Dns, "NetResolve")?;
             tracker.require_live(ResourceId::Dns, dtok)?;
@@ -2945,7 +3096,9 @@ fn eval_bedrock_call(
         }
         BedrockId::NetConnect => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("NetConnect expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "NetConnect expected 3 inputs".into(),
+                ));
             }
             let ntok = extract_cap(&inputs[0], ResourceId::Net, "NetConnect")?;
             tracker.require_live(ResourceId::Net, ntok)?;
@@ -2966,7 +3119,9 @@ fn eval_bedrock_call(
         }
         BedrockId::NetListen => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("NetListen expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "NetListen expected 3 inputs".into(),
+                ));
             }
             let ntok = extract_cap(&inputs[0], ResourceId::Net, "NetListen")?;
             tracker.require_live(ResourceId::Net, ntok)?;
@@ -2987,7 +3142,9 @@ fn eval_bedrock_call(
         }
         BedrockId::NetAccept => {
             if inputs.len() != 1 {
-                return Err(InterpError::RuntimeError("NetAccept expected 1 input".into()));
+                return Err(InterpError::RuntimeError(
+                    "NetAccept expected 1 input".into(),
+                ));
             }
             let ltok = extract_cap(&inputs[0], ResourceId::Listener, "NetAccept")?;
             tracker.require_live(ResourceId::Listener, ltok)?;
@@ -3006,7 +3163,9 @@ fn eval_bedrock_call(
         }
         BedrockId::NetRestrict => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("NetRestrict expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "NetRestrict expected 2 inputs".into(),
+                ));
             }
             let ntok = extract_cap(&inputs[0], ResourceId::Net, "NetRestrict")?;
             tracker.require_live(ResourceId::Net, ntok)?;
@@ -3026,7 +3185,9 @@ fn eval_bedrock_call(
         }
         BedrockId::NetScopedConnect => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("NetScopedConnect expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "NetScopedConnect expected 3 inputs".into(),
+                ));
             }
             let stok = extract_cap(&inputs[0], ResourceId::NetScoped, "NetScopedConnect")?;
             tracker.require_live(ResourceId::NetScoped, stok)?;
@@ -3047,7 +3208,9 @@ fn eval_bedrock_call(
         }
         BedrockId::ConnRead => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("ConnRead expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "ConnRead expected 2 inputs".into(),
+                ));
             }
             let ctok = extract_cap(&inputs[0], ResourceId::Conn, "ConnRead")?;
             tracker.require_live(ResourceId::Conn, ctok)?;
@@ -3065,7 +3228,9 @@ fn eval_bedrock_call(
         }
         BedrockId::ConnWrite => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("ConnWrite expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "ConnWrite expected 2 inputs".into(),
+                ));
             }
             let ctok = extract_cap(&inputs[0], ResourceId::Conn, "ConnWrite")?;
             tracker.require_live(ResourceId::Conn, ctok)?;
@@ -3082,7 +3247,9 @@ fn eval_bedrock_call(
         }
         BedrockId::UdpSend => {
             if inputs.len() != 4 {
-                return Err(InterpError::RuntimeError("UdpSend expected 4 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "UdpSend expected 4 inputs".into(),
+                ));
             }
             let ntok = extract_cap(&inputs[0], ResourceId::Net, "UdpSend")?;
             tracker.require_live(ResourceId::Net, ntok)?;
@@ -3101,7 +3268,9 @@ fn eval_bedrock_call(
         }
         BedrockId::UdpRecv => {
             if inputs.len() != 5 {
-                return Err(InterpError::RuntimeError("UdpRecv expected 5 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "UdpRecv expected 5 inputs".into(),
+                ));
             }
             let ntok = extract_cap(&inputs[0], ResourceId::Net, "UdpRecv")?;
             tracker.require_live(ResourceId::Net, ntok)?;
@@ -3124,7 +3293,9 @@ fn eval_bedrock_call(
         }
         BedrockId::RandomBytes => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("RandomBytes expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "RandomBytes expected 2 inputs".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::PublicRng, "RandomBytes")?;
             tracker.require_live(ResourceId::PublicRng, rtok)?;
@@ -3149,7 +3320,9 @@ fn eval_bedrock_call(
         }
         BedrockId::KeygenMlDsa87 => {
             if inputs.len() != 1 {
-                return Err(InterpError::RuntimeError("KeygenMlDsa87 expected 1 input".into()));
+                return Err(InterpError::RuntimeError(
+                    "KeygenMlDsa87 expected 1 input".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenMlDsa87")?;
             tracker.require_live(ResourceId::KeyRng, rtok)?;
@@ -3169,7 +3342,9 @@ fn eval_bedrock_call(
         }
         BedrockId::SignMlDsa87 => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("SignMlDsa87 expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "SignMlDsa87 expected 2 inputs".into(),
+                ));
             }
             let child_res = ResourceId::Key(KeyAlg::MlDsa87);
             let ktok = extract_cap(&inputs[0], child_res, "SignMlDsa87")?;
@@ -3188,7 +3363,9 @@ fn eval_bedrock_call(
         }
         BedrockId::VerifyMlDsa87 => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("VerifyMlDsa87 expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "VerifyMlDsa87 expected 3 inputs".into(),
+                ));
             }
             let pk = extract_bytes(&inputs[0], "VerifyMlDsa87", 0)?;
             let msg = extract_bytes(&inputs[1], "VerifyMlDsa87", 1)?;
@@ -3204,7 +3381,9 @@ fn eval_bedrock_call(
         ),
         BedrockId::KeygenEd25519 => {
             if inputs.len() != 1 {
-                return Err(InterpError::RuntimeError("KeygenEd25519 expected 1 input".into()));
+                return Err(InterpError::RuntimeError(
+                    "KeygenEd25519 expected 1 input".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenEd25519")?;
             tracker.require_live(ResourceId::KeyRng, rtok)?;
@@ -3224,7 +3403,9 @@ fn eval_bedrock_call(
         }
         BedrockId::SignEd25519 => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("SignEd25519 expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "SignEd25519 expected 2 inputs".into(),
+                ));
             }
             let child_res = ResourceId::Key(KeyAlg::Ed25519);
             let ktok = extract_cap(&inputs[0], child_res, "SignEd25519")?;
@@ -3243,7 +3424,9 @@ fn eval_bedrock_call(
         }
         BedrockId::VerifyEd25519 => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("VerifyEd25519 expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "VerifyEd25519 expected 3 inputs".into(),
+                ));
             }
             let pk = extract_bytes(&inputs[0], "VerifyEd25519", 0)?;
             let msg = extract_bytes(&inputs[1], "VerifyEd25519", 1)?;
@@ -3259,7 +3442,9 @@ fn eval_bedrock_call(
         ),
         BedrockId::KeygenAes256Gcm => {
             if inputs.len() != 1 {
-                return Err(InterpError::RuntimeError("KeygenAes256Gcm expected 1 input".into()));
+                return Err(InterpError::RuntimeError(
+                    "KeygenAes256Gcm expected 1 input".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenAes256Gcm")?;
             tracker.require_live(ResourceId::KeyRng, rtok)?;
@@ -3279,7 +3464,9 @@ fn eval_bedrock_call(
         }
         BedrockId::AeadSealAes256Gcm => {
             if inputs.len() != 4 {
-                return Err(InterpError::RuntimeError("AeadSealAes256Gcm expected 4 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "AeadSealAes256Gcm expected 4 inputs".into(),
+                ));
             }
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
             let ktok = extract_cap(&inputs[0], key_res, "AeadSealAes256Gcm")?;
@@ -3305,7 +3492,9 @@ fn eval_bedrock_call(
         }
         BedrockId::AeadOpenAes256Gcm => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("AeadOpenAes256Gcm expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "AeadOpenAes256Gcm expected 3 inputs".into(),
+                ));
             }
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
             let ktok = extract_cap(&inputs[0], key_res, "AeadOpenAes256Gcm")?;
@@ -3332,7 +3521,9 @@ fn eval_bedrock_call(
         ),
         BedrockId::KeygenHmacSha256 => {
             if inputs.len() != 1 {
-                return Err(InterpError::RuntimeError("KeygenHmacSha256 expected 1 input".into()));
+                return Err(InterpError::RuntimeError(
+                    "KeygenHmacSha256 expected 1 input".into(),
+                ));
             }
             let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenHmacSha256")?;
             tracker.require_live(ResourceId::KeyRng, rtok)?;
@@ -3352,7 +3543,9 @@ fn eval_bedrock_call(
         }
         BedrockId::HmacSha256Sign => {
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError("HmacSha256Sign expected 2 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "HmacSha256Sign expected 2 inputs".into(),
+                ));
             }
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
             let ktok = extract_cap(&inputs[0], key_res, "HmacSha256Sign")?;
@@ -3371,7 +3564,9 @@ fn eval_bedrock_call(
         }
         BedrockId::HmacSha256Verify => {
             if inputs.len() != 3 {
-                return Err(InterpError::RuntimeError("HmacSha256Verify expected 3 inputs".into()));
+                return Err(InterpError::RuntimeError(
+                    "HmacSha256Verify expected 3 inputs".into(),
+                ));
             }
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
             let ktok = extract_cap(&inputs[0], key_res, "HmacSha256Verify")?;
@@ -3705,7 +3900,10 @@ mod tests {
         assert!(matches!(
             exec(
                 &dup_prog,
-                vec![HostArg::Cap(ResourceId::Stdout), HostArg::Cap(ResourceId::Stdout)],
+                vec![
+                    HostArg::Cap(ResourceId::Stdout),
+                    HostArg::Cap(ResourceId::Stdout)
+                ],
                 &mut host,
                 10
             ),
@@ -3734,7 +3932,12 @@ mod tests {
             next_node_id: 0,
         });
         assert!(matches!(
-            exec(&drop_prog, vec![HostArg::Cap(ResourceId::Stdout)], &mut host, 10),
+            exec(
+                &drop_prog,
+                vec![HostArg::Cap(ResourceId::Stdout)],
+                &mut host,
+                10
+            ),
             Err(InterpError::TokenMismatch(_))
         ));
     }
@@ -4056,7 +4259,11 @@ mod tests {
         let res = exec(&prog, vec![HostArg::Cap(ResourceId::Kv)], &mut host, 10).unwrap();
         assert_eq!(
             res,
-            vec![HostResult::Cap(ResourceId::Kv), HostResult::I64(0), HostResult::I64(99)]
+            vec![
+                HostResult::Cap(ResourceId::Kv),
+                HostResult::I64(0),
+                HostResult::I64(99)
+            ]
         );
         assert_eq!(host.kv.get("counter"), Some(&99));
     }
@@ -4269,7 +4476,10 @@ mod tests {
         let c1 = NodeId(0);
         let c2 = NodeId(1);
         let mut rep_nodes = BTreeMap::new();
-        for (cid, src) in [(c1, SrcPort::RegionArg(r0, 0)), (c2, SrcPort::NodeOut(c1, 0))] {
+        for (cid, src) in [
+            (c1, SrcPort::RegionArg(r0, 0)),
+            (c2, SrcPort::NodeOut(c1, 0)),
+        ] {
             rep_nodes.insert(
                 cid,
                 Node {
@@ -4435,7 +4645,12 @@ mod tests {
 
         // 4. Result types mismatch
         let mut wrong_res_callee = valid_callee;
-        wrong_res_callee.program.regions.get_mut(&r0).unwrap().results = vec![Type::Bool];
+        wrong_res_callee
+            .program
+            .regions
+            .get_mut(&r0)
+            .unwrap()
+            .results = vec![Type::Bool];
         res_map.insert(target_hash, wrong_res_callee);
         assert!(matches!(
             exec_with_resolver(&caller, vec![HostArg::I64(1)], &mut host, &res_map, 10),

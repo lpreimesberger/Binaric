@@ -18,14 +18,17 @@ use binaric::sexpr::print_program;
 use binaric::store::Store;
 
 fn main() {
-    let (_, committed) = Editor::replay_trace(&hello_loop_trace())
-        .expect("replay hello_loop synthesis trace");
+    let (_, committed) =
+        Editor::replay_trace(&hello_loop_trace()).expect("replay hello_loop synthesis trace");
 
-    let store_dir = std::env::temp_dir().join(format!("binaric_hello_world_{}", std::process::id()));
+    let store_dir =
+        std::env::temp_dir().join(format!("binaric_hello_world_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&store_dir);
     let store = Store::open(&store_dir).expect("open temporary store");
     let hash = store.put(&committed).expect("store committed program");
-    store.bind_name("hello_world", hash).expect("bind root name");
+    store
+        .bind_name("hello_world", hash)
+        .expect("bind root name");
 
     let (bytes, bundle) = Bundle::export_from_store(
         &store,
@@ -42,7 +45,8 @@ fn main() {
     std::fs::write(&bnr_path, bytes).expect("write hello_world.bnr");
 
     let sexpr_path = root.join("hello_world.sexpr");
-    std::fs::write(&sexpr_path, print_program(&committed.program)).expect("write hello_world.sexpr");
+    std::fs::write(&sexpr_path, print_program(&committed.program))
+        .expect("write hello_world.sexpr");
 
     let _ = std::fs::remove_dir_all(&store_dir);
 

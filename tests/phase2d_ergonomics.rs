@@ -42,9 +42,7 @@ fn run_with_stdin(args: &[&str], stdin_data: &str) -> std::process::Output {
         .expect("spawn binaric");
     {
         let stdin = child.stdin.as_mut().expect("stdin piped");
-        stdin
-            .write_all(stdin_data.as_bytes())
-            .expect("write stdin");
+        stdin.write_all(stdin_data.as_bytes()).expect("write stdin");
     }
     child.wait_with_output().expect("wait binaric")
 }
@@ -60,7 +58,11 @@ fn cli_session_apply_batch_compact_sum_to_n_and_hello_loop() {
         .args(["session", "new", sum_str, "pure", "i64", "i64", "--compact"])
         .output()
         .unwrap();
-    assert!(new_out.status.success(), "{}", String::from_utf8_lossy(&new_out.stderr));
+    assert!(
+        new_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
     let new_stdout = String::from_utf8_lossy(&new_out.stdout);
     assert!(new_stdout.contains("ok new ops=0/0 rejects=0"));
     assert!(new_stdout.contains("?h0 : i64 @ r0.res0"));
@@ -168,7 +170,15 @@ fn cli_session_apply_batch_atomic_rollback_on_failure() {
     let sess_str = sess.to_str().unwrap();
 
     Command::new(bin_path())
-        .args(["session", "new", sess_str, "pure", "i64", "i64", "--compact"])
+        .args([
+            "session",
+            "new",
+            sess_str,
+            "pure",
+            "i64",
+            "i64",
+            "--compact",
+        ])
         .output()
         .unwrap();
 
@@ -176,7 +186,10 @@ fn cli_session_apply_batch_atomic_rollback_on_failure() {
 wire r0.a0 $a.in0
 splice-hole $a.in1 const str "bad"
 commit"#;
-    let out = run_with_stdin(&["session", "apply-batch", sess_str, "--compact"], bad_batch);
+    let out = run_with_stdin(
+        &["session", "apply-batch", sess_str, "--compact"],
+        bad_batch,
+    );
     assert!(!out.status.success(), "failing batch must exit non-zero");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("line 3"), "stderr={stderr}");
@@ -216,7 +229,11 @@ fn cli_store_stdin_compact_list_and_bulk_propagate() {
         ],
         v1_src,
     );
-    assert!(p1.status.success(), "{}", String::from_utf8_lossy(&p1.stderr));
+    assert!(
+        p1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&p1.stderr)
+    );
     let p1_line = String::from_utf8_lossy(&p1.stdout);
     assert!(p1_line.starts_with("ok route_score "), "p1={p1_line}");
     let v1_hash_12 = p1_line.split_whitespace().nth(2).unwrap().to_string();
@@ -368,25 +385,53 @@ fn cli_store_stdin_compact_list_and_bulk_propagate() {
         String::from_utf8_lossy(&prop_v3.stderr)
     );
     let prop_v3_txt = String::from_utf8_lossy(&prop_v3.stdout);
-    assert!(prop_v3_txt.contains("propagated (2): handler_03->"), "{prop_v3_txt}");
+    assert!(
+        prop_v3_txt.contains("propagated (2): handler_03->"),
+        "{prop_v3_txt}"
+    );
     assert!(prop_v3_txt.contains("handler_04->"), "{prop_v3_txt}");
-    assert!(prop_v3_txt.contains("rejected (2): handler_01 ["), "{prop_v3_txt}");
+    assert!(
+        prop_v3_txt.contains("rejected (2): handler_01 ["),
+        "{prop_v3_txt}"
+    );
     assert!(prop_v3_txt.contains("handler_02 ["), "{prop_v3_txt}");
 
     // Verify handler_01 stayed pure (23, []) and handler_03 got "debug" + "handled_03"
     let r1 = Command::new(bin_path())
-        .args(["store", "run", "handler_01", "5", "cap:stdout", "--store", store_str])
+        .args([
+            "store",
+            "run",
+            "handler_01",
+            "5",
+            "cap:stdout",
+            "--store",
+            store_str,
+        ])
         .output()
         .unwrap();
     let v1_run: Value = serde_json::from_slice(&r1.stdout).unwrap();
-    assert_eq!(v1_run["results"], serde_json::json!(["I64(23)", "Cap(Stdout)"]));
+    assert_eq!(
+        v1_run["results"],
+        serde_json::json!(["I64(23)", "Cap(Stdout)"])
+    );
     assert_eq!(v1_run["stdout"], serde_json::json!([]));
 
     let r3 = Command::new(bin_path())
-        .args(["store", "run", "handler_03", "5", "cap:stdout", "--store", store_str])
+        .args([
+            "store",
+            "run",
+            "handler_03",
+            "5",
+            "cap:stdout",
+            "--store",
+            store_str,
+        ])
         .output()
         .unwrap();
     let v3_run: Value = serde_json::from_slice(&r3.stdout).unwrap();
-    assert_eq!(v3_run["results"], serde_json::json!(["I64(25)", "Cap(Stdout)"]));
+    assert_eq!(
+        v3_run["results"],
+        serde_json::json!(["I64(25)", "Cap(Stdout)"])
+    );
     assert_eq!(v3_run["stdout"], serde_json::json!(["debug", "handled_03"]));
 }

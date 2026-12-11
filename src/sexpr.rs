@@ -1,6 +1,6 @@
 use crate::ir::{
-    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region, RegionId,
-    ResourceId, SrcPort, SubgraphHash, Type,
+    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region,
+    RegionId, ResourceId, SrcPort, SubgraphHash, Type,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -654,10 +654,18 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                                     hex.push(hc);
                                 }
                                 let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                                    ParseError::at(line, col, format!("invalid unicode escape \\u{{{hex}}}"))
+                                    ParseError::at(
+                                        line,
+                                        col,
+                                        format!("invalid unicode escape \\u{{{hex}}}"),
+                                    )
                                 })?;
                                 let decoded = char::from_u32(code).ok_or_else(|| {
-                                    ParseError::at(line, col, format!("invalid unicode scalar 0x{hex}"))
+                                    ParseError::at(
+                                        line,
+                                        col,
+                                        format!("invalid unicode scalar 0x{hex}"),
+                                    )
                                 })?;
                                 s.push(decoded);
                             }
@@ -840,7 +848,9 @@ impl<'a> Parser<'a> {
 
         let frame = self.if_captures[depth].as_mut().unwrap();
         let idx = frame.captured.len();
-        frame.captured.push((name.to_string(), outer_src, ty.clone()));
+        frame
+            .captured
+            .push((name.to_string(), outer_src, ty.clone()));
         frame.captured_idx.insert(name.to_string(), idx);
         Ok((
             SrcPort::RegionArg(
@@ -892,12 +902,20 @@ impl<'a> Parser<'a> {
                 format!("unexpected end of input; expected {expected}"),
             )
         } else {
-            ParseError::at(1, 1, format!("unexpected end of input; expected {expected}"))
+            ParseError::at(
+                1,
+                1,
+                format!("unexpected end of input; expected {expected}"),
+            )
         }
     }
 
     fn next(&mut self, expected: &str) -> Result<Token, ParseError> {
-        let tok = self.tokens.get(self.pos).cloned().ok_or_else(|| self.eof_err(expected))?;
+        let tok = self
+            .tokens
+            .get(self.pos)
+            .cloned()
+            .ok_or_else(|| self.eof_err(expected))?;
         self.pos += 1;
         Ok(tok)
     }
@@ -1306,7 +1324,9 @@ impl<'a> Parser<'a> {
 
         loop {
             let open = self.expect_lparen()?;
-            let next_tok = self.peek().ok_or_else(|| self.eof_err("statement or results"))?;
+            let next_tok = self
+                .peek()
+                .ok_or_else(|| self.eof_err("statement or results"))?;
 
             match &next_tok.kind {
                 TokenKind::Atom(kw) if kw == "results" => {
@@ -1432,9 +1452,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError::at(
                         next_tok.line,
                         next_tok.col,
-                        format!(
-                            "expected variable, hole id, '(', or 'results', found {other:?}"
-                        ),
+                        format!("expected variable, hole id, '(', or 'results', found {other:?}"),
                     ));
                 }
             }
@@ -1468,7 +1486,8 @@ impl<'a> Parser<'a> {
                 ),
             ));
         }
-        for (port, ((var, line, col), ty)) in lhs_vars.iter().zip(out_types.into_iter()).enumerate() {
+        for (port, ((var, line, col), ty)) in lhs_vars.iter().zip(out_types.into_iter()).enumerate()
+        {
             if scope
                 .insert(var.clone(), (SrcPort::NodeOut(nid, port as u16), ty))
                 .is_some()
@@ -1650,7 +1669,11 @@ impl<'a> Parser<'a> {
                     types.push(ty);
                 }
                 if inputs.is_empty() {
-                    return Err(ParseError::at(hline, hcol, "seq needs at least one value".to_string()));
+                    return Err(ParseError::at(
+                        hline,
+                        hcol,
+                        "seq needs at least one value".to_string(),
+                    ));
                 }
                 self.expect_rparen()?;
                 (NodeKind::Seq { types }, inputs)
@@ -1707,7 +1730,11 @@ impl<'a> Parser<'a> {
 
                 let (target, effects, arg_types, result_types) = if is_canonical {
                     let target = SubgraphHash::from_hex(spec).map_err(|e| {
-                        ParseError::at(tline, tcol, format!("invalid call target '{target_atom}': {e}"))
+                        ParseError::at(
+                            tline,
+                            tcol,
+                            format!("invalid call target '{target_atom}': {e}"),
+                        )
                     })?;
                     let effects = self.parse_effects()?;
                     let arg_types = self.parse_type_list()?;
@@ -1899,7 +1926,10 @@ impl<'a> Parser<'a> {
                     frame.active_branch = else_reg_id;
                 }
 
-                if let Err(err) = self.expect_lparen().and_then(|_| self.expect_keyword("else")) {
+                if let Err(err) = self
+                    .expect_lparen()
+                    .and_then(|_| self.expect_keyword("else"))
+                {
                     self.if_captures.pop();
                     return Err(err);
                 }
@@ -2129,11 +2159,12 @@ impl<'a> Parser<'a> {
                                 frame.active_branch = arm_reg_id;
                                 frame.active_payload_offset = payload_tys.len();
                             }
-                            let (arm_nodes, arm_res_srcs, arm_out_tys) = self.parse_region_contents(
-                                arm_reg_id,
-                                &payload_bindings,
-                                inferred_outputs.as_deref(),
-                            )?;
+                            let (arm_nodes, arm_res_srcs, arm_out_tys) = self
+                                .parse_region_contents(
+                                    arm_reg_id,
+                                    &payload_bindings,
+                                    inferred_outputs.as_deref(),
+                                )?;
                             if inferred_outputs.is_none() {
                                 inferred_outputs = Some(arm_out_tys);
                             }
@@ -2243,7 +2274,10 @@ impl<'a> Parser<'a> {
                 return Err(ParseError::at(
                     hline,
                     hcol,
-                    format!("unknown expression operator '{other}' (at {}:{})", open.line, open.col),
+                    format!(
+                        "unknown expression operator '{other}' (at {}:{})",
+                        open.line, open.col
+                    ),
                 ));
             }
         };
@@ -2584,11 +2618,23 @@ mod tests {
         };
         let mut host = RecordingHost::default();
         assert_eq!(
-            exec(&committed, vec![HostArg::Bool(true), HostArg::I64(10)], &mut host, 10).unwrap(),
+            exec(
+                &committed,
+                vec![HostArg::Bool(true), HostArg::I64(10)],
+                &mut host,
+                10
+            )
+            .unwrap(),
             vec![HostResult::I64(11)]
         );
         assert_eq!(
-            exec(&committed, vec![HostArg::Bool(false), HostArg::I64(10)], &mut host, 10).unwrap(),
+            exec(
+                &committed,
+                vec![HostArg::Bool(false), HostArg::I64(10)],
+                &mut host,
+                10
+            )
+            .unwrap(),
             vec![HostResult::I64(10)]
         );
 

@@ -113,6 +113,10 @@ pub const FONT_5X7: [[u8; 7]; 95] = [
 
 /// The glyph for `c`, with `?` for anything outside printable ASCII.
 pub fn glyph(c: u8) -> &'static [u8; 7] {
-    let i = if (0x20..=0x7E).contains(&c) { c - 0x20 } else { b'?' - 0x20 };
+    let i = if (0x20..=0x7E).contains(&c) {
+        c - 0x20
+    } else {
+        b'?' - 0x20
+    };
     &FONT_5X7[usize::from(i)]
 }

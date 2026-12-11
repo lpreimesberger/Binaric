@@ -204,9 +204,7 @@ fn topo_sort_region(prog: &Program, region_id: RegionId) -> Result<Vec<NodeId>, 
     }
 
     if order.len() != region.nodes.len() {
-        return Err(
-            InterpError::RuntimeError(format!("cycle detected in {region_id:?}")).into(),
-        );
+        return Err(InterpError::RuntimeError(format!("cycle detected in {region_id:?}")).into());
     }
 
     Ok(order)
@@ -1528,11 +1526,8 @@ fn lower_region(
                 let fn_name = format!("@binaric_fn_{}", target.to_hex());
                 match result_types.len() {
                     0 => {
-                        let _ = writeln!(
-                            out,
-                            "  call void {fn_name}({})",
-                            args_formatted.join(", ")
-                        );
+                        let _ =
+                            writeln!(out, "  call void {fn_name}({})", args_formatted.join(", "));
                         Vec::new()
                     }
                     1 => {
@@ -1556,10 +1551,8 @@ fn lower_region(
                         let mut res = Vec::with_capacity(n);
                         for i in 0..n {
                             let reg = format!("%n{id}_{i}");
-                            let _ = writeln!(
-                                out,
-                                "  {reg} = extractvalue {ret_ty} {struct_reg}, {i}"
-                            );
+                            let _ =
+                                writeln!(out, "  {reg} = extractvalue {ret_ty} {struct_reg}, {i}");
                             res.push(reg);
                         }
                         res
@@ -1588,8 +1581,7 @@ fn lower_region(
                 let _ = writeln!(out, "  br i1 {pred}, label %{true_lbl}, label %{false_lbl}");
 
                 let _ = writeln!(out, "{true_lbl}:");
-                let true_res =
-                    lower_region(prog, fn_hex, branches[1], fwd, pools, out)?;
+                let true_res = lower_region(prog, fn_hex, branches[1], fwd, pools, out)?;
                 if true_res.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} true branch returned {} outputs, expected {}",
@@ -1604,8 +1596,7 @@ fn lower_region(
                 let _ = writeln!(out, "  br label %{merge_lbl}");
 
                 let _ = writeln!(out, "{false_lbl}:");
-                let false_res =
-                    lower_region(prog, fn_hex, branches[0], fwd, pools, out)?;
+                let false_res = lower_region(prog, fn_hex, branches[0], fwd, pools, out)?;
                 if false_res.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} false branch returned {} outputs, expected {}",
@@ -1649,16 +1640,11 @@ fn lower_region(
                 let mut loop_args = Vec::with_capacity(loop_types.len());
                 for (i, ty) in loop_types.iter().enumerate() {
                     let reg = format!("%t{id}_arg_{i}");
-                    let _ = writeln!(
-                        out,
-                        "  {reg} = load {}, ptr %t{id}_state_{i}",
-                        llvm_ty(ty)
-                    );
+                    let _ = writeln!(out, "  {reg} = load {}, ptr %t{id}_state_{i}", llvm_ty(ty));
                     loop_args.push(reg);
                 }
 
-                let body_res =
-                    lower_region(prog, fn_hex, *body, &loop_args, pools, out)?;
+                let body_res = lower_region(prog, fn_hex, *body, &loop_args, pools, out)?;
                 if body_res.len() != 1 + loop_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Theta {nid:?} body returned {} results, expected {}",
@@ -1677,11 +1663,7 @@ fn lower_region(
                 let mut res = Vec::with_capacity(loop_types.len());
                 for (i, ty) in loop_types.iter().enumerate() {
                     let reg = format!("%n{id}_{i}");
-                    let _ = writeln!(
-                        out,
-                        "  {reg} = load {}, ptr %t{id}_state_{i}",
-                        llvm_ty(ty)
-                    );
+                    let _ = writeln!(out, "  {reg} = load {}, ptr %t{id}_state_{i}", llvm_ty(ty));
                     res.push(reg);
                 }
                 res
@@ -2042,7 +2024,9 @@ fn lower_function(
     let _ = writeln!(out, "  br label %{body_entry_lbl}");
     let _ = writeln!(out, "{body_entry_lbl}:");
 
-    let root_args: Vec<String> = (0..body_reg.args.len()).map(|i| format!("%arg{i}")).collect();
+    let root_args: Vec<String> = (0..body_reg.args.len())
+        .map(|i| format!("%arg{i}"))
+        .collect();
     let root_res = lower_region(prog, &fn_hex, body_rid, &root_args, pools, &mut out)?;
 
     match body_reg.results.len() {
@@ -2250,9 +2234,12 @@ pub fn emit_llvm_module_with_options(
     opts: LlvmEmitOptions,
 ) -> Result<LlvmModule, LlvmError> {
     let root_hash = SubgraphHash(root.hash);
-    if let Some(res) = root.program.regions.get(&root.program.body).and_then(|r| {
-        r.args.iter().chain(r.results.iter()).find_map(hw_cap_in)
-    }) {
+    if let Some(res) = root
+        .program
+        .regions
+        .get(&root.program.body)
+        .and_then(|r| r.args.iter().chain(r.results.iter()).find_map(hw_cap_in))
+    {
         return Err(LlvmError::Unsupported(format!(
             "hardware cap {} has no native host target; use BIRC/embed",
             res.name()
@@ -2282,7 +2269,13 @@ pub fn emit_llvm_module_with_options(
         if matched_fastpath(curr_hash, curr_prog, opts).is_some() {
             continue;
         }
-        type CallSiteSpec = (NodeId, SubgraphHash, Vec<Type>, Vec<Type>, crate::ir::EffectMask);
+        type CallSiteSpec = (
+            NodeId,
+            SubgraphHash,
+            Vec<Type>,
+            Vec<Type>,
+            crate::ir::EffectMask,
+        );
         let calls: Vec<CallSiteSpec> = curr_prog
             .nodes
             .iter()
@@ -2413,58 +2406,157 @@ pub fn emit_llvm_module_with_options(
     let _ = writeln!(ir_text, "declare i64 @binaric_bytes_eq(ptr, ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_bytes_concat(ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_bytes_at(ptr, i64, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_bytes_slice(ptr, i64, i64, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_bytes_slice(ptr, i64, i64, ptr)"
+    );
     let _ = writeln!(ir_text, "declare ptr @binaric_bytes_of_u8(i64)");
     let _ = writeln!(ir_text, "declare ptr @binaric_str_as_bytes(ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_str_from_bytes(ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_kv_lookup(i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_secret_eq(i64, ptr, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_kv_lookup(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_secret_eq(i64, ptr, ptr, ptr)"
+    );
     let _ = writeln!(ir_text, "declare i64 @binaric_mono_now_ns(i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_sleep_ms(i64, i64)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_stream_write(i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_stderr_write(i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_stream_read(i64, i64, ptr, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_stream_write(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_stderr_write(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_stream_read(i64, i64, ptr, ptr, ptr)"
+    );
     let _ = writeln!(ir_text, "declare ptr @binaric_sum_alloc(i64, i64)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_trace_emit(i64, ptr, i64, i64, i64, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_trace_emit(i64, ptr, i64, i64, i64, ptr)"
+    );
     let _ = writeln!(ir_text, "declare ptr @binaric_cap_close(i64, i64)");
     let _ = writeln!(ir_text, "declare i64 @binaric_fs_open(i64, ptr, i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_fs_subdir(i64, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_fs_read(i64, i64, ptr, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_fs_read(i64, i64, ptr, ptr, ptr)"
+    );
     let _ = writeln!(ir_text, "declare i64 @binaric_fs_write(i64, ptr, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_fs_sync(i64, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_fs_stat(i64, ptr, ptr, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_fs_list(i64, ptr, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_fs_remove(i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_fs_rename(i64, ptr, ptr, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_fs_stat(i64, ptr, ptr, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_fs_list(i64, ptr, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_fs_remove(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_fs_rename(i64, ptr, ptr, ptr, ptr)"
+    );
     let _ = writeln!(ir_text, "declare i64 @binaric_fs_mkdir(i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_net_resolve(i64, ptr, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_net_connect(i64, ptr, i64, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_net_listen(i64, ptr, i64, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_resolve(i64, ptr, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_connect(i64, ptr, i64, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_listen(i64, ptr, i64, ptr)"
+    );
     let _ = writeln!(ir_text, "declare i64 @binaric_net_accept(i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_net_restrict(i64, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_net_scoped_connect(i64, ptr, i64, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_conn_read(i64, i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_conn_write(i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_udp_send(i64, ptr, i64, ptr, ptr, ptr)");
-    let _ = writeln!(ir_text, "declare i64 @binaric_udp_recv(i64, ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_scoped_connect(i64, ptr, i64, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_conn_read(i64, i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_conn_write(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_udp_send(i64, ptr, i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_udp_recv(i64, ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)"
+    );
     if used_fastpath_blake3 {
         let _ = writeln!(ir_text, "declare ptr @binaric_fastpath_blake3_hash(ptr)");
     }
     if uses_crypto {
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_random_bytes(i64, i64, ptr, ptr, ptr)");
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_random_bytes(i64, i64, ptr, ptr, ptr)"
+        );
         let _ = writeln!(ir_text, "declare ptr @binaric_crypto_sha256(ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_mldsa87(i64, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_sign_mldsa87(i64, ptr, ptr, ptr, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_verify_mldsa87(ptr, ptr, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_ed25519(i64, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_sign_ed25519(i64, ptr, ptr, ptr, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_verify_ed25519(ptr, ptr, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_aes256gcm(i64, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_aead_seal(i64, i64, ptr, ptr, ptr, ptr, ptr, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_aead_open(i64, ptr, ptr, ptr, ptr, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_hmac_sha256(i64, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_hmac_sha256_sign(i64, ptr, ptr, ptr, ptr)");
-        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_hmac_sha256_verify(i64, ptr, ptr, ptr)");
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_keygen_mldsa87(i64, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_sign_mldsa87(i64, ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_verify_mldsa87(ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_keygen_ed25519(i64, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_sign_ed25519(i64, ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_verify_ed25519(ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_keygen_aes256gcm(i64, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_aead_seal(i64, i64, ptr, ptr, ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_aead_open(i64, ptr, ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_keygen_hmac_sha256(i64, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_hmac_sha256_sign(i64, ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_hmac_sha256_verify(i64, ptr, ptr, ptr)"
+        );
     }
 
     if !pools.strs.entries.is_empty() {
@@ -2552,9 +2644,7 @@ fn res_code(r: ResourceId) -> i32 {
         | ResourceId::Led(n)
         | ResourceId::Touch(n)
         | ResourceId::Display(n)
-        | ResourceId::Dir(n) => {
-            1000 + i32::from(n)
-        }
+        | ResourceId::Dir(n) => 1000 + i32::from(n),
         ResourceId::Ota => 23,
     }
 }
@@ -2880,25 +2970,11 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
                 match ty {
                     Type::Cap(_) => {
                         let fexpr = format!("outs_i64[{res_idx}]");
-                        emit_c_collect_caps(
-                            &mut c,
-                            &fexpr,
-                            ty,
-                            true,
-                            4,
-                            &mut var_id,
-                        );
+                        emit_c_collect_caps(&mut c, &fexpr, ty, true, 4, &mut var_id);
                     }
                     Type::Sum(_) => {
                         let fexpr = format!("(const BinaricSum *)outs_str[{res_idx}]");
-                        emit_c_collect_caps(
-                            &mut c,
-                            &fexpr,
-                            ty,
-                            true,
-                            4,
-                            &mut var_id,
-                        );
+                        emit_c_collect_caps(&mut c, &fexpr, ty, true, 4, &mut var_id);
                     }
                     _ => {}
                 }
@@ -2913,10 +2989,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
         let _ = writeln!(c, "        return 2;");
         let _ = writeln!(c, "    }}");
     } else {
-        let _ = writeln!(
-            c,
-            "    if (!binaric_cap_verify_exit(NULL, NULL, 0)) {{"
-        );
+        let _ = writeln!(c, "    if (!binaric_cap_verify_exit(NULL, NULL, 0)) {{");
         let _ = writeln!(c, "        binaric_cap_cleanup();");
         let _ = writeln!(c, "        binaric_arena_free_all();");
         let _ = writeln!(c, "        return 2;");
@@ -3076,11 +3149,7 @@ pub fn compile_to_native_with_options(
         .arg(&ll_path)
         .arg(&c_path);
     if let Some(ref lib_path) = crypto_lib {
-        clang
-            .arg(lib_path)
-            .arg("-lpthread")
-            .arg("-ldl")
-            .arg("-lm");
+        clang.arg(lib_path).arg("-lpthread").arg("-ldl").arg("-lm");
     }
     clang.arg("-o").arg(out_path);
     let output = clang.output();
@@ -3094,9 +3163,7 @@ pub fn compile_to_native_with_options(
         let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(LlvmError::CompilerFailed(format!(
             "clang exited with {}: {}{}",
-            output.status,
-            stderr,
-            stdout
+            output.status, stderr, stdout
         )));
     }
 
@@ -3140,8 +3207,7 @@ mod tests {
 
     /// Builds pure `sum_to_n(n: i64) -> i64` returning `0 + 1 + ... + n` (0 if n <= 0).
     fn build_sum_to_n() -> CommittedProgram {
-        let mut prog =
-            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
         let r0 = prog.body;
         prog.nodes.clear();
 
@@ -3290,7 +3356,10 @@ mod tests {
                 id: n_next_acc,
                 region: r_theta,
                 kind: NodeKind::PrimOp(PrimOp::Add),
-                inputs: vec![SrcPort::RegionArg(r_theta, 2), SrcPort::RegionArg(r_theta, 1)],
+                inputs: vec![
+                    SrcPort::RegionArg(r_theta, 2),
+                    SrcPort::RegionArg(r_theta, 1),
+                ],
             },
         );
         prog.nodes.insert(
@@ -3299,7 +3368,10 @@ mod tests {
                 id: n_cont,
                 region: r_theta,
                 kind: NodeKind::PrimOp(PrimOp::Lt),
-                inputs: vec![SrcPort::RegionArg(r_theta, 1), SrcPort::RegionArg(r_theta, 0)],
+                inputs: vec![
+                    SrcPort::RegionArg(r_theta, 1),
+                    SrcPort::RegionArg(r_theta, 0),
+                ],
             },
         );
         prog.regions.insert(
@@ -3332,7 +3404,10 @@ mod tests {
         assert!(report.binary_bytes > 0);
         assert_eq!(report.functions_compiled, 1);
 
-        let out0 = Command::new(&bin).arg("0").output().expect("run sum_to_n 0");
+        let out0 = Command::new(&bin)
+            .arg("0")
+            .output()
+            .expect("run sum_to_n 0");
         assert!(out0.status.success());
         assert_eq!(String::from_utf8_lossy(&out0.stdout), "0\n");
 
@@ -3349,7 +3424,11 @@ mod tests {
     #[test]
     fn compile_and_run_hello_loop() {
         let trace = hello_loop_trace();
-        let mut editor = Editor::new(trace.declared_effects, trace.args.clone(), trace.results.clone());
+        let mut editor = Editor::new(
+            trace.declared_effects,
+            trace.args.clone(),
+            trace.results.clone(),
+        );
         let mut committed = None;
         for op in trace.ops {
             if let crate::edit::EditOutcome::Committed(c) = editor.apply(op).unwrap() {
@@ -3439,7 +3518,11 @@ mod tests {
         // writes "done" to stdout, returns (io1, kv2, sum, "ok \"utf8: λ\"").
         let mut caller_prog = Program::new_with_holes(
             EffectMask::IO.union(EffectMask::KV),
-            vec![Type::Cap(ResourceId::Stdout), Type::Cap(ResourceId::Kv), Type::I64],
+            vec![
+                Type::Cap(ResourceId::Stdout),
+                Type::Cap(ResourceId::Kv),
+                Type::I64,
+            ],
             vec![
                 Type::Cap(ResourceId::Stdout),
                 Type::Cap(ResourceId::Kv),
@@ -3563,7 +3646,13 @@ mod tests {
         let module = emit_llvm_module(&caller, &resolver).expect("emit llvm module");
         assert_eq!(module.functions.len(), 2);
         // String constant "count\n\"k\"" is deduplicated in the module
-        assert_eq!(module.ir_text.matches("c\"count\\0A\\22k\\22\\00\"").count(), 1);
+        assert_eq!(
+            module
+                .ir_text
+                .matches("c\"count\\0A\\22k\\22\\00\"")
+                .count(),
+            1
+        );
         // i64::MIN and provenance comments check
         assert!(module.ir_text.contains("; binaric:"));
 
@@ -3587,7 +3676,8 @@ mod tests {
 
     #[test]
     fn i64_min_const_and_negative_wrapping_compile_cleanly() {
-        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![], vec![Type::I64, Type::Bool]);
+        let mut prog =
+            Program::new_with_holes(EffectMask::PURE, vec![], vec![Type::I64, Type::Bool]);
         let r0 = prog.body;
         prog.nodes.clear();
         let n_min = NodeId(0);
@@ -3789,13 +3879,20 @@ mod tests {
         };
         bad_resolver.programs.insert(leaf_hash, bad_leaf);
         let err = emit_llvm_module(&root, &bad_resolver).unwrap_err();
-        assert!(matches!(err, LlvmError::Interp(InterpError::RuntimeError(_))));
+        assert!(matches!(
+            err,
+            LlvmError::Interp(InterpError::RuntimeError(_))
+        ));
     }
 
     #[test]
     fn allocas_hoisted_to_entry_and_c_shim_warning_free() {
         let trace = hello_loop_trace();
-        let mut editor = Editor::new(trace.declared_effects, trace.args.clone(), trace.results.clone());
+        let mut editor = Editor::new(
+            trace.declared_effects,
+            trace.args.clone(),
+            trace.results.clone(),
+        );
         let mut committed = None;
         for op in trace.ops {
             if let crate::edit::EditOutcome::Committed(c) = editor.apply(op).unwrap() {
@@ -3854,7 +3951,14 @@ mod tests {
             std::fs::write(&c, &c_shim).unwrap();
 
             let res = Command::new("clang")
-                .args(["-O2", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-override-module"])
+                .args([
+                    "-O2",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-override-module",
+                ])
                 .arg(&ll)
                 .arg(&c)
                 .arg("-o")

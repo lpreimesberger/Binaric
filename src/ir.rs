@@ -438,13 +438,17 @@ impl Type {
     pub fn is_linear(&self) -> bool {
         match self {
             Type::Cap(_) => true,
-            Type::Sum(variants) => variants.iter().any(|fields| fields.iter().any(Type::is_linear)),
+            Type::Sum(variants) => variants
+                .iter()
+                .any(|fields| fields.iter().any(Type::is_linear)),
             Type::I64 | Type::Bool | Type::Str | Type::Bytes => false,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct EffectMask(pub u64);
 
 impl EffectMask {
@@ -1156,7 +1160,12 @@ impl BedrockId {
             BedrockId::ConnClose => vec![Type::Cap(ResourceId::Conn)],
             BedrockId::ListenerClose => vec![Type::Cap(ResourceId::Listener)],
             BedrockId::UdpSend => {
-                vec![Type::Cap(ResourceId::Net), Type::Bytes, Type::I64, Type::Bytes]
+                vec![
+                    Type::Cap(ResourceId::Net),
+                    Type::Bytes,
+                    Type::I64,
+                    Type::Bytes,
+                ]
             }
             BedrockId::UdpRecv => vec![
                 Type::Cap(ResourceId::Net),
@@ -1212,15 +1221,9 @@ impl BedrockId {
     }
 
     pub fn output_types(&self) -> Vec<Type> {
-        let close_sum = |r| {
-            Type::Sum(vec![vec![], vec![Type::Cap(r), Type::I64]])
-        };
-        let open_sum = |r| {
-            Type::Sum(vec![vec![Type::Cap(r)], vec![Type::I64]])
-        };
-        let open_pk_sum = |r| {
-            Type::Sum(vec![vec![Type::Cap(r), Type::Bytes], vec![Type::I64]])
-        };
+        let close_sum = |r| Type::Sum(vec![vec![], vec![Type::Cap(r), Type::I64]]);
+        let open_sum = |r| Type::Sum(vec![vec![Type::Cap(r)], vec![Type::I64]]);
+        let open_pk_sum = |r| Type::Sum(vec![vec![Type::Cap(r), Type::Bytes], vec![Type::I64]]);
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout)],
             BedrockId::KvGet => vec![Type::Cap(ResourceId::Kv), Type::I64],
@@ -1235,7 +1238,12 @@ impl BedrockId {
             BedrockId::StreamWrite => vec![Type::Cap(ResourceId::Stdout), Type::Bool, Type::I64],
             BedrockId::StderrWrite => vec![Type::Cap(ResourceId::Stderr), Type::Bool, Type::I64],
             BedrockId::StreamRead => {
-                vec![Type::Cap(ResourceId::Stdin), Type::Bool, Type::Bytes, Type::I64]
+                vec![
+                    Type::Cap(ResourceId::Stdin),
+                    Type::Bool,
+                    Type::Bytes,
+                    Type::I64,
+                ]
             }
             BedrockId::TraceEmit => vec![Type::Cap(ResourceId::Log)],
             BedrockId::StreamClose => vec![close_sum(ResourceId::Stdout)],
@@ -1247,7 +1255,12 @@ impl BedrockId {
             }
             BedrockId::FsRootClose => vec![close_sum(ResourceId::FsRoot)],
             BedrockId::FsRead => {
-                vec![Type::Cap(ResourceId::File), Type::Bool, Type::Bytes, Type::I64]
+                vec![
+                    Type::Cap(ResourceId::File),
+                    Type::Bool,
+                    Type::Bytes,
+                    Type::I64,
+                ]
             }
             BedrockId::FsWrite => vec![Type::Cap(ResourceId::File), Type::Bool, Type::I64],
             BedrockId::FsSync => vec![Type::Cap(ResourceId::File), Type::Bool, Type::I64],
@@ -1260,18 +1273,31 @@ impl BedrockId {
                 Type::I64,
             ],
             BedrockId::FsList => {
-                vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::Bytes, Type::I64]
+                vec![
+                    Type::Cap(ResourceId::FsRoot),
+                    Type::Bool,
+                    Type::Bytes,
+                    Type::I64,
+                ]
             }
             BedrockId::FsRemove => vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::I64],
             BedrockId::FsRename => vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::I64],
             BedrockId::FsMkdir => vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::I64],
             BedrockId::NetResolve => {
-                vec![Type::Cap(ResourceId::Dns), Type::Bool, Type::Bytes, Type::I64]
+                vec![
+                    Type::Cap(ResourceId::Dns),
+                    Type::Bool,
+                    Type::Bytes,
+                    Type::I64,
+                ]
             }
             BedrockId::NetConnect => vec![Type::Cap(ResourceId::Net), open_sum(ResourceId::Conn)],
             BedrockId::NetListen => vec![
                 Type::Cap(ResourceId::Net),
-                Type::Sum(vec![vec![Type::Cap(ResourceId::Listener), Type::I64], vec![Type::I64]]),
+                Type::Sum(vec![
+                    vec![Type::Cap(ResourceId::Listener), Type::I64],
+                    vec![Type::I64],
+                ]),
             ],
             BedrockId::NetAccept => {
                 vec![Type::Cap(ResourceId::Listener), open_sum(ResourceId::Conn)]
@@ -1284,7 +1310,12 @@ impl BedrockId {
             }
             BedrockId::NetScopedClose => vec![close_sum(ResourceId::NetScoped)],
             BedrockId::ConnRead => {
-                vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::Bytes, Type::I64]
+                vec![
+                    Type::Cap(ResourceId::Conn),
+                    Type::Bool,
+                    Type::Bytes,
+                    Type::I64,
+                ]
             }
             BedrockId::ConnWrite => vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64],
             BedrockId::ConnClose => vec![close_sum(ResourceId::Conn)],
@@ -1299,7 +1330,12 @@ impl BedrockId {
                 Type::I64,
             ],
             BedrockId::RandomBytes => {
-                vec![Type::Cap(ResourceId::PublicRng), Type::Bool, Type::Bytes, Type::I64]
+                vec![
+                    Type::Cap(ResourceId::PublicRng),
+                    Type::Bool,
+                    Type::Bytes,
+                    Type::I64,
+                ]
             }
             BedrockId::Sha256 => vec![Type::Bytes],
             BedrockId::KeygenMlDsa87 => vec![
@@ -1433,11 +1469,15 @@ impl BedrockId {
         match self.cap_law() {
             CapLaw::Preserve => {
                 assert!(
-                    !inputs.iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    !inputs
+                        .iter()
+                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
                     "Preserve BedrockId::{self:?} cannot accept linear sum inputs"
                 );
                 assert!(
-                    !outputs.iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    !outputs
+                        .iter()
+                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
                     "Preserve BedrockId::{self:?} cannot return linear sum outputs"
                 );
                 assert_eq!(
@@ -1452,7 +1492,9 @@ impl BedrockId {
                     "MintDerived BedrockId::{self:?} missing parent {parent:?} in inputs"
                 );
                 assert!(
-                    !inputs.iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    !inputs
+                        .iter()
+                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
                     "MintDerived BedrockId::{self:?} cannot accept linear sum inputs"
                 );
                 assert_eq!(
@@ -1486,7 +1528,9 @@ impl BedrockId {
                     "MintDerived BedrockId::{self:?} success arm must contain {child:?}"
                 );
                 assert!(
-                    !variants[0].iter().any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    !variants[0]
+                        .iter()
+                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
                     "MintDerived BedrockId::{self:?} success arm cannot nest linear sums"
                 );
                 assert!(
@@ -1502,10 +1546,7 @@ impl BedrockId {
                 );
                 assert_eq!(
                     outputs,
-                    vec![Type::Sum(vec![
-                        vec![],
-                        vec![Type::Cap(target), Type::I64],
-                    ])],
+                    vec![Type::Sum(vec![vec![], vec![Type::Cap(target), Type::I64],])],
                     "Destroy BedrockId::{self:?} outputs must be Sum<(), (Cap({target:?}), I64)>"
                 );
             }
@@ -1534,7 +1575,10 @@ pub enum NodeKind {
     Const(Lit),
     PrimOp(PrimOp),
     BedrockCall(BedrockId),
-    PeriphCall { op: PeriphOp, param: u16 },
+    PeriphCall {
+        op: PeriphOp,
+        param: u16,
+    },
     Call {
         target: SubgraphHash,
         arg_types: Vec<Type>,
@@ -1567,7 +1611,9 @@ pub enum NodeKind {
     /// program orders effects on independent capabilities (`((%l2 %a2) (seq %l1 %a1))` hands
     /// back the LED cap only once the audio step has run). Pure, free at run time, and linear
     /// values pass through unchanged (one in, one out).
-    Seq { types: Vec<Type> },
+    Seq {
+        types: Vec<Type>,
+    },
 }
 
 /// v0.7b hardware contracts. Generic over the instance: the node carries `param` (pin,
@@ -1741,7 +1787,15 @@ impl PeriphOp {
             PeriphOp::FillRect => vec![cap, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64],
             PeriphOp::FileRead => vec![cap, Type::Str, Type::I64, Type::I64],
             PeriphOp::FileWrite => vec![cap, Type::Str, Type::Bytes],
-            PeriphOp::DrawText => vec![cap, Type::I64, Type::I64, Type::Str, Type::I64, Type::I64, Type::I64],
+            PeriphOp::DrawText => vec![
+                cap,
+                Type::I64,
+                Type::I64,
+                Type::Str,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
         }
     }
 
@@ -1759,7 +1813,9 @@ impl PeriphOp {
             | PeriphOp::DrawText => {
                 vec![cap, Type::Bool, Type::I64]
             }
-            PeriphOp::TouchRead => vec![cap, Type::Bool, Type::I64, Type::I64, Type::I64, Type::I64],
+            PeriphOp::TouchRead => {
+                vec![cap, Type::Bool, Type::I64, Type::I64, Type::I64, Type::I64]
+            }
             PeriphOp::I2cXfer | PeriphOp::SpiXfer => {
                 vec![cap, Type::Bool, Type::Bytes, Type::I64]
             }
@@ -1782,7 +1838,10 @@ pub enum NodeBlueprint {
     Const(Lit),
     PrimOp(PrimOp),
     BedrockCall(BedrockId),
-    PeriphCall { op: PeriphOp, param: u16 },
+    PeriphCall {
+        op: PeriphOp,
+        param: u16,
+    },
     Call {
         target: SubgraphHash,
         arg_types: Vec<Type>,
@@ -1815,7 +1874,9 @@ impl NodeBlueprint {
             NodeBlueprint::BedrockCall(id) => id.input_types(),
             NodeBlueprint::PeriphCall { op, param } => op.input_types(*param),
             NodeBlueprint::Call { arg_types, .. } => arg_types.clone(),
-            NodeBlueprint::Gamma { forwarded_types, .. } => {
+            NodeBlueprint::Gamma {
+                forwarded_types, ..
+            } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
                 v.push(Type::Bool);
                 v.extend(forwarded_types.iter().cloned());
@@ -1880,7 +1941,9 @@ impl Node {
             NodeKind::PeriphCall { op, param } => op.input_types(*param),
             NodeKind::Seq { types } => types.clone(),
             NodeKind::Call { arg_types, .. } => arg_types.clone(),
-            NodeKind::Gamma { forwarded_types, .. } => {
+            NodeKind::Gamma {
+                forwarded_types, ..
+            } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
                 v.push(Type::Bool);
                 v.extend(forwarded_types.iter().cloned());
@@ -1960,7 +2023,11 @@ pub struct Program {
 impl Program {
     /// Creates a new program with its root body region and fresh typed Hole nodes
     /// wired to every root result port.
-    pub fn new_with_holes(declared_effects: EffectMask, args: Vec<Type>, results: Vec<Type>) -> Self {
+    pub fn new_with_holes(
+        declared_effects: EffectMask,
+        args: Vec<Type>,
+        results: Vec<Type>,
+    ) -> Self {
         let mut regions = BTreeMap::new();
         let mut nodes = BTreeMap::new();
         let body = RegionId(0);
@@ -2054,9 +2121,10 @@ impl Program {
 
     pub fn type_of_src(&self, src: SrcPort) -> Option<Type> {
         match src {
-            SrcPort::RegionArg(r, idx) => {
-                self.regions.get(&r).and_then(|reg| reg.args.get(idx as usize).cloned())
-            }
+            SrcPort::RegionArg(r, idx) => self
+                .regions
+                .get(&r)
+                .and_then(|reg| reg.args.get(idx as usize).cloned()),
             SrcPort::NodeOut(nid, idx) => self
                 .nodes
                 .get(&nid)
@@ -2070,9 +2138,10 @@ impl Program {
                 .nodes
                 .get(&nid)
                 .and_then(|n| n.input_types().get(idx as usize).cloned()),
-            DstPort::RegionResult(r, idx) => {
-                self.regions.get(&r).and_then(|reg| reg.results.get(idx as usize).cloned())
-            }
+            DstPort::RegionResult(r, idx) => self
+                .regions
+                .get(&r)
+                .and_then(|reg| reg.results.get(idx as usize).cloned()),
         }
     }
 
@@ -2092,7 +2161,9 @@ impl Program {
     pub fn set_src_of_dst(&mut self, dst: DstPort, src: SrcPort) -> Option<SrcPort> {
         match dst {
             DstPort::NodeIn(nid, idx) => self.nodes.get_mut(&nid).and_then(|n| {
-                n.inputs.get_mut(idx as usize).map(|slot| std::mem::replace(slot, src))
+                n.inputs
+                    .get_mut(idx as usize)
+                    .map(|slot| std::mem::replace(slot, src))
             }),
             DstPort::RegionResult(r, idx) => self.regions.get_mut(&r).and_then(|reg| {
                 reg.result_srcs
@@ -2145,9 +2216,9 @@ impl Program {
                 .region_effect(branches[0])
                 .union(self.region_effect(branches[1])),
             NodeKind::Theta { body, .. } => self.region_effect(*body),
-            NodeKind::Match { arms, .. } => arms
-                .iter()
-                .fold(EffectMask::PURE, |acc, &rid| acc.union(self.region_effect(rid))),
+            NodeKind::Match { arms, .. } => arms.iter().fold(EffectMask::PURE, |acc, &rid| {
+                acc.union(self.region_effect(rid))
+            }),
         }
     }
 

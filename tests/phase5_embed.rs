@@ -24,10 +24,8 @@ impl TempDir {
     fn new(name: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p5_{name}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p5_{name}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -84,7 +82,14 @@ fn embed_four_way_equivalence_pure_and_control_tick() {
         (
             &bundle.compute_duty_v2,
             &d2_xip,
-            vec![(20i64, 25i64), (26, 25), (30, 25), (79, 25), (80, 25), (85, 25)],
+            vec![
+                (20i64, 25i64),
+                (26, 25),
+                (30, 25),
+                (79, 25),
+                (80, 25),
+                (85, 25),
+            ],
         ),
         (
             &bundle.sensor_filter,
@@ -149,7 +154,10 @@ fn embed_four_way_equivalence_pure_and_control_tick() {
     ] {
         let elf = tmp.path.join(format!("{}_elf", art.name));
         compile_to_native(&art.committed, &bundle, &elf).unwrap();
-        let nat = Command::new(&elf).env("BINARIC_CLOCK_MS", "777").output().unwrap();
+        let nat = Command::new(&elf)
+            .env("BINARIC_CLOCK_MS", "777")
+            .output()
+            .unwrap();
         assert!(nat.status.success());
         let nat_lines: Vec<String> = String::from_utf8_lossy(&nat.stdout)
             .lines()
@@ -217,11 +225,15 @@ fn embed_four_way_equivalence_pure_and_control_tick() {
                 HostArg::Cap(ResourceId::Clock),
                 HostArg::Cap(ResourceId::Stdout),
             ];
-            let res_i =
-                exec_with_resolver(&art.committed, args_i.clone(), &mut h_i, &bundle, DEFAULT_EMBED_FUEL)
-                    .unwrap();
-            let res_s =
-                vm_exec(&std_img, args_i, &mut h_s, &bundle, DEFAULT_EMBED_FUEL).unwrap();
+            let res_i = exec_with_resolver(
+                &art.committed,
+                args_i.clone(),
+                &mut h_i,
+                &bundle,
+                DEFAULT_EMBED_FUEL,
+            )
+            .unwrap();
+            let res_s = vm_exec(&std_img, args_i, &mut h_s, &bundle, DEFAULT_EMBED_FUEL).unwrap();
             let res_e = embed_vm_exec(
                 xip,
                 &[
@@ -237,8 +249,12 @@ fn embed_four_way_equivalence_pure_and_control_tick() {
             .unwrap();
 
             assert_eq!(res_i, res_s);
-            let mapped_e: Vec<HostResult> =
-                res_e.as_slice().iter().copied().map(embed_res_to_host).collect();
+            let mapped_e: Vec<HostResult> = res_e
+                .as_slice()
+                .iter()
+                .copied()
+                .map(embed_res_to_host)
+                .collect();
             assert_eq!(res_i, mapped_e);
             assert_eq!(h_i.kv, h_s.kv);
             assert_eq!(h_i.kv, h_e.kv);
@@ -252,7 +268,8 @@ fn embed_four_way_equivalence_pure_and_control_tick() {
 fn pure_subgraph_unrestricted_ota_hot_swap() {
     let bundle = build_embed_demo_bundle().unwrap();
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_PURE);
-    mgr.install_initial(&bundle.compute_duty_v1.exec_bytes).unwrap();
+    mgr.install_initial(&bundle.compute_duty_v1.exec_bytes)
+        .unwrap();
 
     let mut host = EmbedHostBridge::default();
     let mut scratch: VmScratch<64, 256> = VmScratch::new();
@@ -303,23 +320,26 @@ fn stateful_control_loop_quiescent_capability_boundary_hot_swap() {
     let callees = [d1_xip, d2_xip];
     let resolver = SliceResolver(&callees);
 
-    let mut mgr: OtaSlotManager<2048> =
-        OtaSlotManager::new(EFFECT_IO | EFFECT_KV | EFFECT_CLOCK);
-    mgr.install_initial(&bundle.control_tick_v1.exec_bytes).unwrap();
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_IO | EFFECT_KV | EFFECT_CLOCK);
+    mgr.install_initial(&bundle.control_tick_v1.exec_bytes)
+        .unwrap();
 
     // Verify explicit HotSwapBusy guard while in_flight
     mgr.begin_frame().unwrap();
     let deferred = mgr.apply_ota(&bundle.control_tick_v2.exec_bytes).unwrap();
-    assert!(matches!(deferred, OtaApplyOutcome::DeferredUntilQuiescent(_)));
+    assert!(matches!(
+        deferred,
+        OtaApplyOutcome::DeferredUntilQuiescent(_)
+    ));
     assert!(mgr.has_staged());
     assert_eq!(mgr.try_commit_staged(), Err(EmbedError::HotSwapBusy));
     assert!(mgr.end_frame_quiescent());
     assert_eq!(mgr.swap_count, 1);
 
     // Re-install v1 cleanly to exercise full mid-frame execution + quiescent handoff
-    let mut mgr2: OtaSlotManager<2048> =
-        OtaSlotManager::new(EFFECT_IO | EFFECT_KV | EFFECT_CLOCK);
-    mgr2.install_initial(&bundle.control_tick_v1.exec_bytes).unwrap();
+    let mut mgr2: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_IO | EFFECT_KV | EFFECT_CLOCK);
+    mgr2.install_initial(&bundle.control_tick_v1.exec_bytes)
+        .unwrap();
 
     let mut host = EmbedHostBridge {
         clock_ms: 1000,
@@ -407,7 +427,8 @@ fn adversarial_and_malformed_ota_guards_preserve_active_slot() {
 
     let allowed = EFFECT_IO | EFFECT_KV | EFFECT_CLOCK;
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(allowed);
-    mgr.install_initial(&bundle.control_tick_v1.exec_bytes).unwrap();
+    mgr.install_initial(&bundle.control_tick_v1.exec_bytes)
+        .unwrap();
     let initial_hash = mgr.active_image().unwrap().core_hash;
 
     // 1. Rogue secret exfiltration subgraph rejected at validation gate
@@ -450,7 +471,10 @@ fn adversarial_and_malformed_ota_guards_preserve_active_slot() {
     )
     .unwrap();
     let bad_arity_bytes = compile_to_bytecode(&bad_arity_prog).to_exec_bytes();
-    assert_eq!(mgr.apply_ota(&bad_arity_bytes), Err(EmbedError::SignatureMismatch));
+    assert_eq!(
+        mgr.apply_ota(&bad_arity_bytes),
+        Err(EmbedError::SignatureMismatch)
+    );
 
     assert_eq!(mgr.rejected_count, 5);
     assert_eq!(mgr.swap_count, 0);

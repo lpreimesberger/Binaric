@@ -557,7 +557,10 @@ fn test_canonical_hash_invariance_and_order_sensitivity() {
         } else {
             vec![NodeId(2), NodeId(1)]
         };
-        reg.result_srcs = vec![SrcPort::NodeOut(NodeId(1), 0), SrcPort::NodeOut(NodeId(2), 0)];
+        reg.result_srcs = vec![
+            SrcPort::NodeOut(NodeId(1), 0),
+            SrcPort::NodeOut(NodeId(2), 0),
+        ];
         canonicalize_and_hash(&p).unwrap()
     };
     let sib1 = make_siblings(true);
@@ -713,7 +716,11 @@ fn test_deterministic_trace_replay_and_cli_demo() {
     // Verify the compiled CLI `demo` subcommand runs and emits the exact hash + outputs
     let bin = env!("CARGO_BIN_EXE_binaric");
     let out = Command::new(bin).arg("demo").output().unwrap();
-    assert!(out.status.success(), "demo stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "demo stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&committed.hash_hex()));
     assert!(stdout.contains("[\"hello\", \"world\", \"hello\"]"));
@@ -812,7 +819,14 @@ fn test_splice_edge_on_linear_wire_and_session_inspect() {
     let tmp_str = tmp_path.to_str().unwrap();
 
     let new_out = Command::new(bin)
-        .args(["session", "new", tmp_str, "io", "i64,cap:stdout", "cap:stdout"])
+        .args([
+            "session",
+            "new",
+            tmp_str,
+            "io",
+            "i64,cap:stdout",
+            "cap:stdout",
+        ])
         .output()
         .unwrap();
     assert!(

@@ -12,15 +12,28 @@ use binaric_embed::{
 use serde::Serialize;
 
 /// Wraps a BIRC image in a `BOTA` envelope signed with `key`.
-pub fn sign_bota(birc: &[u8], key: &BundleKeyFile, target: &str, seq: u32) -> Result<Vec<u8>, String> {
+pub fn sign_bota(
+    birc: &[u8],
+    key: &BundleKeyFile,
+    target: &str,
+    seq: u32,
+) -> Result<Vec<u8>, String> {
     if target.is_empty() || target.len() > 8 || !target.is_ascii() {
         return Err(format!("target '{target}' must be 1 to 8 ASCII characters"));
     }
-    crate::bytecode::BytecodeImage::from_bytes(birc).map_err(|e| format!("not a BIRC image: {e}"))?;
+    crate::bytecode::BytecodeImage::from_bytes(birc)
+        .map_err(|e| format!("not a BIRC image: {e}"))?;
     let (alg, pubkey, seckey) = key.decoded_keys().map_err(|e| e.to_string())?;
     let alg = u8::try_from(alg).map_err(|_| format!("unsupported key algorithm {alg}"))?;
     let birc_len = u32::try_from(birc.len()).map_err(|_| "image too large".to_string())?;
-    let mut out = bota_header(alg, bota_key_id(&pubkey), seq, birc_len, bota_target(target)).to_vec();
+    let mut out = bota_header(
+        alg,
+        bota_key_id(&pubkey),
+        seq,
+        birc_len,
+        bota_target(target),
+    )
+    .to_vec();
     out.extend_from_slice(birc);
     let sig = match alg {
         SIG_ALG_MLDSA87 => binaric_crypto_rt::mldsa87_sign(&seckey, &out, BOTA_CTX)?,
@@ -50,11 +63,17 @@ fn embed_err(e: EmbedError) -> String {
 
 /// Checks a `BOTA` file: envelope, optional target, and the signature against `trusted` keys.
 /// A file signed by a key that is not trusted is reported as `untrusted`, never accepted.
-pub fn verify_bota(bytes: &[u8], trusted: &[TrustedPubKey], target: Option<&str>) -> Result<BotaReport, String> {
+pub fn verify_bota(
+    bytes: &[u8],
+    trusted: &[TrustedPubKey],
+    target: Option<&str>,
+) -> Result<BotaReport, String> {
     let env = parse_bota(bytes).map_err(embed_err)?;
     let report = |verdict: &str| BotaReport {
         alg: env.alg,
-        target: String::from_utf8_lossy(&env.target).trim_end_matches('\0').to_string(),
+        target: String::from_utf8_lossy(&env.target)
+            .trim_end_matches('\0')
+            .to_string(),
         seq: env.seq,
         key_id: env.key_id.iter().map(|b| format!("{b:02x}")).collect(),
         birc_len: env.birc.len(),
@@ -65,7 +84,8 @@ pub fn verify_bota(bytes: &[u8], trusted: &[TrustedPubKey], target: Option<&str>
             return Ok(report("TargetMismatch"));
         }
     }
-    crate::bytecode::BytecodeImage::from_bytes(env.birc).map_err(|e| format!("BOTA carries a bad BIRC image: {e}"))?;
+    crate::bytecode::BytecodeImage::from_bytes(env.birc)
+        .map_err(|e| format!("BOTA carries a bad BIRC image: {e}"))?;
     let key = trusted
         .iter()
         .find(|k| k.alg == u16::from(env.alg) && bota_key_id(&k.pubkey) == env.key_id);
@@ -77,4 +97,3 @@ pub fn verify_bota(bytes: &[u8], trusted: &[TrustedPubKey], target: Option<&str>
         None => report("untrusted"),
     })
 }
-

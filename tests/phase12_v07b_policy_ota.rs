@@ -4,8 +4,8 @@
 use binaric::bundle::{load_pubkey_file, Bundle};
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::device::{
-    Board, DevicePolicy, Violation, OTA_ERR_CAP_DENIED, OTA_ERR_EFFECT_DENIED,
-    OTA_ERR_MALFORMED, OTA_ERR_NO_POLICY, OTA_ERR_SIGNATURE,
+    Board, DevicePolicy, Violation, OTA_ERR_CAP_DENIED, OTA_ERR_EFFECT_DENIED, OTA_ERR_MALFORMED,
+    OTA_ERR_NO_POLICY, OTA_ERR_SIGNATURE,
 };
 use binaric::embed_demo::embed_outputs_to_host;
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
@@ -45,10 +45,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p12_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p12_{label}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -106,7 +104,10 @@ fn v07b_shipped_board_and_policy_files_load() {
     let board = Board::load(&root.join("boards/esp32s3-devkitc-1.board.json")).unwrap();
     assert!(board.gpio.contains(&48));
     assert!(!board.gpio.contains(&22), "ESP32-S3 has no GPIO22-25");
-    assert!(board.reserved.contains_key(&27), "flash pins must be reserved");
+    assert!(
+        board.reserved.contains_key(&27),
+        "flash pins must be reserved"
+    );
 
     let p = DevicePolicy::load(&root.join("policies/fridge-door.policy.json")).unwrap();
     assert_eq!(p.pins, BTreeSet::from([4, 5]));
@@ -156,8 +157,16 @@ fn v07b_policy_validation_blocks_footguns() {
     let e = load("pincap.json", serde_json::json!({"caps": ["pin:5"]})).unwrap_err();
     assert!(e.contains("pins"), "{e}");
     // Unknown effects and fields are errors, not silently ignored.
-    assert!(load("badfx.json", serde_json::json!({"allow_effects": ["hw", "dma"]})).is_err());
-    assert!(load("badfield.json", serde_json::json!({"allow_everything": true})).is_err());
+    assert!(load(
+        "badfx.json",
+        serde_json::json!({"allow_effects": ["hw", "dma"]})
+    )
+    .is_err());
+    assert!(load(
+        "badfield.json",
+        serde_json::json!({"allow_everything": true})
+    )
+    .is_err());
 }
 
 #[test]
@@ -171,7 +180,10 @@ fn v07b_check_bundle_effects_pins_and_malformed() {
 
     let wrong_pin = policy(EffectMask::HW, &[], &[4]).check_bytes(&blink5);
     assert_eq!(wrong_pin.code(), OTA_ERR_CAP_DENIED);
-    assert!(matches!(wrong_pin.violations[0], Violation::PinDenied { pin: 5, .. }));
+    assert!(matches!(
+        wrong_pin.violations[0],
+        Violation::PinDenied { pin: 5, .. }
+    ));
 
     // The fridge that only allows io: the HW tier itself is refused, and so is the pin.
     let no_hw = policy(EffectMask::IO, &[], &[]).check_bytes(&blink5);
@@ -192,10 +204,21 @@ fn v07b_valid_signature_never_overrides_policy() {
     std::fs::write(&blink5, bnr_bytes(&dir.path, "blink", &blink_on(5))).unwrap();
     let key = dir.path.join("vendor");
     let kg = Command::new(bin())
-        .args(["bundle", "keygen", "-o", key.to_str().unwrap(), "--alg", "ed25519"])
+        .args([
+            "bundle",
+            "keygen",
+            "-o",
+            key.to_str().unwrap(),
+            "--alg",
+            "ed25519",
+        ])
         .output()
         .unwrap();
-    assert!(kg.status.success(), "{}", String::from_utf8_lossy(&kg.stderr));
+    assert!(
+        kg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kg.stderr)
+    );
     let signed = dir.path.join("blink5.signed.bnr");
     let sg = Command::new(bin())
         .args([
@@ -209,7 +232,11 @@ fn v07b_valid_signature_never_overrides_policy() {
         ])
         .output()
         .unwrap();
-    assert!(sg.status.success(), "{}", String::from_utf8_lossy(&sg.stderr));
+    assert!(
+        sg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sg.stderr)
+    );
     let trusted = load_pubkey_file(&dir.path.join("vendor.bpub.json"))
         .unwrap()
         .to_trusted()
@@ -234,7 +261,10 @@ fn v07b_valid_signature_never_overrides_policy() {
     let denied = p.check_bytes(&signed_bytes);
     assert!(!denied.accepted());
     assert_eq!(denied.code(), OTA_ERR_CAP_DENIED);
-    assert!(denied.trusted_signers.len() == 1, "signature was valid: {denied:?}");
+    assert!(
+        denied.trusted_signers.len() == 1,
+        "signature was valid: {denied:?}"
+    );
 }
 
 #[test]
@@ -268,9 +298,21 @@ fn v07b_ota_apply_across_engines() {
             _ => vm_exec(&img, args(b), h, &EmptyResolver, 1_000).unwrap(),
         };
         assert_eq!(run(&good, &mut h), triple(true, 0), "{engine}");
-        assert_eq!(run(&rogue, &mut h), triple(false, OTA_ERR_CAP_DENIED), "{engine}");
-        assert_eq!(run(b"junk", &mut h), triple(false, OTA_ERR_MALFORMED), "{engine}");
-        assert_eq!(h.ota_staged, vec![good.clone()], "{engine}: only the good update is staged");
+        assert_eq!(
+            run(&rogue, &mut h),
+            triple(false, OTA_ERR_CAP_DENIED),
+            "{engine}"
+        );
+        assert_eq!(
+            run(b"junk", &mut h),
+            triple(false, OTA_ERR_MALFORMED),
+            "{engine}"
+        );
+        assert_eq!(
+            h.ota_staged,
+            vec![good.clone()],
+            "{engine}: only the good update is staged"
+        );
         assert_eq!(h.ota_reports.len(), 3, "{engine}");
     }
 
@@ -297,12 +339,18 @@ fn v07b_ota_apply_across_engines() {
     }
     let exec_b = img.to_exec_bytes();
     let xip = XipImage::validate(&exec_b, ALL_EMBED_EFFECTS).unwrap();
-    for (payload, want) in [(&good, triple(true, 0)), (&rogue, triple(false, OTA_ERR_CAP_DENIED))] {
+    for (payload, want) in [
+        (&good, triple(true, 0)),
+        (&rogue, triple(false, OTA_ERR_CAP_DENIED)),
+    ] {
         let mut scratch: VmScratch<64, 4096> = VmScratch::new();
         let mut h = FwHost { good: &good };
         let outs = embed_vm_exec(
             &xip,
-            &[EmbedHostArg::Cap(EmbedResourceId::Ota), EmbedHostArg::Bytes(payload)],
+            &[
+                EmbedHostArg::Cap(EmbedResourceId::Ota),
+                EmbedHostArg::Bytes(payload),
+            ],
             &mut h,
             &SliceResolver(&[]),
             &mut scratch,
@@ -319,12 +367,18 @@ fn v07b_embed_ota_slot_manager_enforces_pins() {
 
     // Default-deny: HW allowed but no pins granted.
     let mut none: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW);
-    assert_eq!(none.install_initial(&blink5).unwrap_err(), EmbedError::PinDenied(5));
+    assert_eq!(
+        none.install_initial(&blink5).unwrap_err(),
+        EmbedError::PinDenied(5)
+    );
     assert_eq!(none.rejected_count, 1);
 
     let mut wrong: OtaSlotManager<2048> =
         OtaSlotManager::new(EFFECT_HW).with_pins(PinSet::NONE.with(4));
-    assert_eq!(wrong.install_initial(&blink5).unwrap_err(), EmbedError::PinDenied(5));
+    assert_eq!(
+        wrong.install_initial(&blink5).unwrap_err(),
+        EmbedError::PinDenied(5)
+    );
 
     let mut ok: OtaSlotManager<2048> =
         OtaSlotManager::new(EFFECT_HW).with_pins(PinSet::NONE.with(4).with(5));
@@ -374,7 +428,11 @@ fn v07b_cli_device_check_and_run_with_policy() {
         .args(["device", "check", blink5.to_str().unwrap(), "--policy", p])
         .output()
         .unwrap();
-    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
     assert!(String::from_utf8_lossy(&ok.stdout).contains("\"ACCEPT\""));
     let bad = Command::new(bin())
         .args(["device", "check", blink9.to_str().unwrap(), "--policy", p])
@@ -388,18 +446,34 @@ fn v07b_cli_device_check_and_run_with_policy() {
         .args(["run", blink5.to_str().unwrap(), "--policy", p])
         .output()
         .unwrap();
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     assert!(String::from_utf8_lossy(&run.stderr).contains("[gpio sim] pin 5 <- high"));
     // ... and refuses an app the device policy rejects, before it runs.
     let run9 = Command::new(bin())
-        .args(["run", blink9.to_str().unwrap(), "--policy", p, "--allow-pin", "9"])
+        .args([
+            "run",
+            blink9.to_str().unwrap(),
+            "--policy",
+            p,
+            "--allow-pin",
+            "9",
+        ])
         .output()
         .unwrap();
     assert!(!run9.status.success());
     assert!(!String::from_utf8_lossy(&run9.stderr).contains("[gpio sim]"));
 
     // The updater app OTA-applies a payload; only an accepted one is staged.
-    let hex = |b: &[u8]| format!("#x\"{}\"", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    let hex = |b: &[u8]| {
+        format!(
+            "#x\"{}\"",
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        )
+    };
     let stage = dir.path.join("next.bnr");
     let apply = |payload: &Path| {
         let _ = std::fs::remove_file(&stage);
@@ -418,7 +492,10 @@ fn v07b_cli_device_check_and_run_with_policy() {
     };
     let a = apply(&blink5);
     assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
-    assert_eq!(std::fs::read(&stage).unwrap(), std::fs::read(&blink5).unwrap());
+    assert_eq!(
+        std::fs::read(&stage).unwrap(),
+        std::fs::read(&blink5).unwrap()
+    );
     let r = apply(&blink9);
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(!stage.exists(), "a rejected update must not be staged");

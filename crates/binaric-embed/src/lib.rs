@@ -61,7 +61,9 @@ pub struct TextStyle {
 
 impl TextStyle {
     pub fn is_valid(&self) -> bool {
-        (1..=8).contains(&self.scale) && (0..=0xFFFF).contains(&self.fg) && (-1..=0xFFFF).contains(&self.bg)
+        (1..=8).contains(&self.scale)
+            && (0..=0xFFFF).contains(&self.fg)
+            && (-1..=0xFFFF).contains(&self.bg)
     }
 }
 
@@ -69,7 +71,13 @@ impl TextStyle {
 /// right, top to bottom. Each character is a `GLYPH_ADVANCE` x `TEXT_CELL_H` cell (scaled):
 /// the 5x7 glyph, then one column and one row of background. Characters outside printable
 /// ASCII draw as `?`. Every engine and host paints with this, so pixels agree everywhere.
-pub fn text_runs(text: &str, x: i64, y: i64, style: TextStyle, mut paint: impl FnMut(i64, i64, i64, i64, u16)) {
+pub fn text_runs(
+    text: &str,
+    x: i64,
+    y: i64,
+    style: TextStyle,
+    mut paint: impl FnMut(i64, i64, i64, i64, u16),
+) {
     let s = style.scale;
     let fg = style.fg as u16;
     let bg = (style.bg >= 0).then_some(style.bg as u16);
@@ -87,7 +95,13 @@ pub fn text_runs(text: &str, x: i64, y: i64, style: TextStyle, mut paint: impl F
                 }
                 let colour = if on { Some(fg) } else { bg };
                 if let Some(c) = colour {
-                    paint(cx + start * s, y.saturating_add(row * s), (col - start) * s, s, c);
+                    paint(
+                        cx + start * s,
+                        y.saturating_add(row * s),
+                        (col - start) * s,
+                        s,
+                        c,
+                    );
                 }
             }
         }
@@ -107,7 +121,9 @@ pub fn is_short_name(name: &str) -> bool {
     let ok = |part: &str, max: usize| {
         !part.is_empty()
             && part.len() <= max
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     };
     match name.split_once('.') {
         Some((base, ext)) => ok(base, 8) && ok(ext, 3),
@@ -326,23 +342,41 @@ pub enum EmbedError {
     InvalidUtf8,
     TrailingBytes,
     CapacityExceeded(&'static str),
-    EffectPolicyDenied { declared: u64, allowed: u64 },
+    EffectPolicyDenied {
+        declared: u64,
+        allowed: u64,
+    },
     /// The image asks for a GPIO the device policy does not grant.
     PinDenied(u8),
     /// The image asks for a PWM channel / I2C bus / SPI slot the policy does not grant
     /// (`family` is the cap family: 3 PWM, 4 I2C, 5 SPI).
-    HwDenied { family: u8, instance: u8 },
+    HwDenied {
+        family: u8,
+        instance: u8,
+    },
     SignatureMismatch,
     HashMismatch,
     CalleeNotFound,
-    OutOfFuel { pc: u32 },
+    OutOfFuel {
+        pc: u32,
+    },
     TokenConservationViolation,
     ArgMismatch,
-    TypeMismatch { pc: u32 },
-    UninitializedReg { pc: u32 },
-    StringArenaOverflow { pc: u32 },
-    SumPoolOverflow { pc: u32 },
-    CallDepthExceeded { pc: u32 },
+    TypeMismatch {
+        pc: u32,
+    },
+    UninitializedReg {
+        pc: u32,
+    },
+    StringArenaOverflow {
+        pc: u32,
+    },
+    SumPoolOverflow {
+        pc: u32,
+    },
+    CallDepthExceeded {
+        pc: u32,
+    },
     HotSwapBusy,
     NoActiveImage,
     /// Trust roots are configured, so a bare BIRC update (no `BOTA` envelope) is refused.
@@ -354,7 +388,10 @@ pub enum EmbedError {
     /// No trusted key matches the envelope's algorithm and key id.
     UnknownKey,
     /// The update's sequence number is not newer than the last one accepted.
-    Rollback { seq: u32, last: u32 },
+    Rollback {
+        seq: u32,
+        last: u32,
+    },
     /// This build cannot verify that signature algorithm (feature not enabled).
     SigAlgUnsupported(u8),
     /// The signature does not verify.
@@ -534,7 +571,11 @@ impl<'a> Reader<'a> {
         Ok(h)
     }
 
-    fn read_type(&mut self, max_sum_idx: usize, allow_param_caps: bool) -> Result<ValType, EmbedError> {
+    fn read_type(
+        &mut self,
+        max_sum_idx: usize,
+        allow_param_caps: bool,
+    ) -> Result<ValType, EmbedError> {
         match self.read_u8()? {
             0 => Ok(ValType::I64),
             1 => Ok(ValType::Bool),
@@ -949,12 +990,8 @@ impl<'a> XipImage<'a> {
         for slot in call_targets.iter_mut().take(call_count) {
             let target = r.read_hash()?;
             let mut ct_args = [ValType::I64; MAX_CALL_ARGS];
-            let ct_arg_len = r.read_type_list_into(
-                &mut ct_args,
-                "call_arg_types",
-                sum_count,
-                allow_param_caps,
-            )?;
+            let ct_arg_len =
+                r.read_type_list_into(&mut ct_args, "call_arg_types", sum_count, allow_param_caps)?;
             let mut ct_results = [ValType::I64; MAX_CALL_ARGS];
             let ct_result_len = r.read_type_list_into(
                 &mut ct_results,
@@ -1119,12 +1156,8 @@ impl<'a> XipImage<'a> {
                         return Err(EmbedError::SumIdxOutOfBounds);
                     }
                     let tag = r.read_u16()? as usize;
-                    let sdef = decode_sum_def_at(
-                        bytes,
-                        sum_def_offsets[sidx],
-                        sidx,
-                        allow_param_caps,
-                    )?;
+                    let sdef =
+                        decode_sum_def_at(bytes, sum_def_offsets[sidx], sidx, allow_param_caps)?;
                     if tag >= sdef.variant_len as usize {
                         return Err(EmbedError::BadSumTag);
                     }
@@ -1229,13 +1262,30 @@ enum SlotVal {
     /// Index into the current frame's `XipImage` constant string table (zero-copy).
     ConstStr(u16),
     /// Slice inside `VmScratch::str_arena` (for formatted/concat/cross-frame strings).
-    ArenaStr { off: u16, len: u16 },
+    ArenaStr {
+        off: u16,
+        len: u16,
+    },
     /// Slice inside the current frame's `XipImage` Flash buffer (zero-copy).
-    ConstBytes { off: u16, len: u16 },
+    ConstBytes {
+        off: u16,
+        len: u16,
+    },
     /// Slice inside `VmScratch::str_arena` (for allocated/concat/host byte slices).
-    ArenaBytes { off: u16, len: u16 },
-    Cap { resource: ResourceId, token_id: u64 },
-    Sum { sum_idx: u16, tag: u16, field_off: u16, field_len: u8 },
+    ArenaBytes {
+        off: u16,
+        len: u16,
+    },
+    Cap {
+        resource: ResourceId,
+        token_id: u64,
+    },
+    Sum {
+        sum_idx: u16,
+        tag: u16,
+        field_off: u16,
+        field_len: u8,
+    },
 }
 
 impl SlotVal {
@@ -1566,13 +1616,25 @@ pub trait EmbedHost {
     }
     /// Plays a sine tone on audio output `out` (`freq_hz == 0` is a rest); returns once it is
     /// queued. `(ok, errno)`.
-    fn tone_play(&mut self, _out: u16, _freq_hz: i64, _duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        _out: u16,
+        _freq_hz: i64,
+        _duration_ms: i64,
+        _volume_bp: i64,
+    ) -> (bool, i64) {
         (false, 38)
     }
     /// Reads up to `out.len()` bytes of file `name` (a valid 8.3 name) in directory `dir`,
     /// from byte `offset`: `(ok, bytes_written_to_out, errno)`. Short at end of file;
     /// `ENOENT` if the file does not exist.
-    fn file_read(&mut self, _dir: u16, _name: &str, _offset: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+    fn file_read(
+        &mut self,
+        _dir: u16,
+        _name: &str,
+        _offset: i64,
+        _out: &mut [u8],
+    ) -> (bool, usize, i64) {
         (false, 0, 38)
     }
     /// Creates or replaces file `name` in directory `dir` with `data`: `(ok, errno)`.
@@ -1581,11 +1643,26 @@ pub trait EmbedHost {
     }
     /// Draws `text` at `(x, y)` on display `display` (a valid style and at most
     /// `TEXT_MAX_BYTES`; the engines check), clipped; see `text_runs`. `(ok, errno)`.
-    fn draw_text(&mut self, _display: u16, _x: i64, _y: i64, _text: &str, _style: TextStyle) -> (bool, i64) {
+    fn draw_text(
+        &mut self,
+        _display: u16,
+        _x: i64,
+        _y: i64,
+        _text: &str,
+        _style: TextStyle,
+    ) -> (bool, i64) {
         (false, 38)
     }
     /// Fills a rectangle on display `display` with an RGB565 colour, clipped: `(ok, errno)`.
-    fn fill_rect(&mut self, _display: u16, _x: i64, _y: i64, _w: i64, _h: i64, _rgb565: i64) -> (bool, i64) {
+    fn fill_rect(
+        &mut self,
+        _display: u16,
+        _x: i64,
+        _y: i64,
+        _w: i64,
+        _h: i64,
+        _rgb565: i64,
+    ) -> (bool, i64) {
         (false, 38)
     }
     /// Samples touch panel `panel`: `(ok, count, x, y, errno)`; `count == 0` is untouched.
@@ -1598,7 +1675,13 @@ pub trait EmbedHost {
     }
     /// I2C write-then-read; fill all of `out` (its length is the requested read length).
     /// `(ok, bytes_written_to_out, errno)`.
-    fn i2c_xfer(&mut self, _bus: u16, _addr: i64, _write: &[u8], _out: &mut [u8]) -> (bool, usize, i64) {
+    fn i2c_xfer(
+        &mut self,
+        _bus: u16,
+        _addr: i64,
+        _write: &[u8],
+        _out: &mut [u8],
+    ) -> (bool, usize, i64) {
         (false, 0, 38)
     }
     /// Full-duplex SPI; `rx.len() == tx.len()`. `(ok, bytes_written_to_rx, errno)`.
@@ -1721,7 +1804,12 @@ pub trait EmbedHost {
     ) -> (bool, usize, usize, i64, i64) {
         (false, 0, 0, 0, 38)
     }
-    fn crypto_random_bytes(&mut self, _rng_tok: u64, _len: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+    fn crypto_random_bytes(
+        &mut self,
+        _rng_tok: u64,
+        _len: i64,
+        _out: &mut [u8],
+    ) -> (bool, usize, i64) {
         (false, 0, 38)
     }
     fn crypto_sha256(&mut self, _data: &[u8], _out: &mut [u8]) -> (bool, usize) {
@@ -1855,7 +1943,10 @@ fn write_slot<const REGS: usize, const STR_BUF: usize>(
         return Err(EmbedError::RegOutOfBounds);
     }
     let abs = reg_base + idx as usize;
-    let slot = scratch.regs.get_mut(abs).ok_or(EmbedError::RegOutOfBounds)?;
+    let slot = scratch
+        .regs
+        .get_mut(abs)
+        .ok_or(EmbedError::RegOutOfBounds)?;
     *slot = val;
     Ok(())
 }
@@ -2045,7 +2136,8 @@ fn promote_for_parent<const REGS: usize, const STR_BUF: usize>(
                 return Err(EmbedError::TypeMismatch { pc });
             }
             let mut tmp = [SlotVal::Empty; MAX_SUM_FIELDS];
-            tmp[..n].copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
+            tmp[..n]
+                .copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
             for field in tmp.iter_mut().take(n) {
                 *field = promote_for_parent(*field, src_img, dst_img, scratch, pc)?;
             }
@@ -2084,7 +2176,8 @@ fn remap_sum_for_target<const REGS: usize, const STR_BUF: usize>(
                 return Err(EmbedError::TypeMismatch { pc });
             }
             let mut tmp = [SlotVal::Empty; MAX_SUM_FIELDS];
-            tmp[..n].copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
+            tmp[..n]
+                .copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
             for field in tmp.iter_mut().take(n) {
                 *field = remap_sum_for_target(*field, src_img, dst_img, scratch, pc)?;
             }
@@ -2350,7 +2443,8 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
                     let start = off as usize;
                     let end = start + len as usize;
                     if str::from_utf8(&image.bytes[start..end]).is_ok() {
-                        let (aoff, alen) = scratch.alloc_str_bytes(&image.bytes[start..end], pc_u32)?;
+                        let (aoff, alen) =
+                            scratch.alloc_str_bytes(&image.bytes[start..end], pc_u32)?;
                         (
                             true,
                             SlotVal::ArenaStr {
@@ -2488,8 +2582,14 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 let cap_dst = r.read_u16()?;
                 let cap_src = r.read_u16()?;
                 let msg = r.read_u16()?;
-                let token_id =
-                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stdout, pc_u32)?;
+                let token_id = read_cap_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_src,
+                    ResourceId::Stdout,
+                    pc_u32,
+                )?;
                 let msg_slot = read_slot(scratch, reg_base, nregs, msg, pc_u32)?;
                 let s = resolve_str_ref(msg_slot, image, scratch, pc_u32)?;
                 host.stdout_write(s);
@@ -2628,13 +2728,8 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                     return Err(EmbedError::ArgMismatch);
                 }
                 for (i, &dst_reg) in dst_regs.iter().take(dstc).enumerate() {
-                    let mapped = remap_sum_for_target(
-                        child_out.vals[i],
-                        callee,
-                        image,
-                        scratch,
-                        pc_u32,
-                    )?;
+                    let mapped =
+                        remap_sum_for_target(child_out.vals[i], callee, image, scratch, pc_u32)?;
                     write_slot(scratch, reg_base, nregs, dst_reg, mapped)?;
                 }
                 pc += 1;
@@ -2704,8 +2799,14 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 let val_dst = r.read_u16()?;
                 let cap_src = r.read_u16()?;
                 let key = r.read_u16()?;
-                let token_id =
-                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Secret, pc_u32)?;
+                let token_id = read_cap_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_src,
+                    ResourceId::Secret,
+                    pc_u32,
+                )?;
                 let key_slot = read_slot(scratch, reg_base, nregs, key, pc_u32)?;
                 let k = resolve_str_ref(key_slot, image, scratch, pc_u32)?;
                 let off = scratch.str_used;
@@ -2717,7 +2818,8 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 key_copy[..k.len()].copy_from_slice(k.as_bytes());
                 let key_str =
                     str::from_utf8(&key_copy[..k.len()]).map_err(|_| EmbedError::InvalidUtf8)?;
-                let written = host.secret_get(key_str, &mut scratch.str_arena[off..off + max_avail]);
+                let written =
+                    host.secret_get(key_str, &mut scratch.str_arena[off..off + max_avail]);
                 if written > max_avail {
                     return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
                 }
@@ -2893,8 +2995,14 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 let cap_src = r.read_u16()?;
                 let name = r.read_u16()?;
                 let provided = r.read_u16()?;
-                let token_id =
-                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Secret, pc_u32)?;
+                let token_id = read_cap_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_src,
+                    ResourceId::Secret,
+                    pc_u32,
+                )?;
                 let name_slot = read_slot(scratch, reg_base, nregs, name, pc_u32)?;
                 let prov_slot = read_slot(scratch, reg_base, nregs, provided, pc_u32)?;
                 let nm = resolve_bytes_ref(name_slot, image, scratch, pc_u32)?;
@@ -2962,8 +3070,14 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 let n_dst = r.read_u16()?;
                 let cap_src = r.read_u16()?;
                 let data = r.read_u16()?;
-                let token_id =
-                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stdout, pc_u32)?;
+                let token_id = read_cap_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_src,
+                    ResourceId::Stdout,
+                    pc_u32,
+                )?;
                 let data_slot = read_slot(scratch, reg_base, nregs, data, pc_u32)?;
                 let d = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
                 let (ok, n) = host.stream_write(d);
@@ -2988,8 +3102,14 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 let n_dst = r.read_u16()?;
                 let cap_src = r.read_u16()?;
                 let data = r.read_u16()?;
-                let token_id =
-                    read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stderr, pc_u32)?;
+                let token_id = read_cap_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    cap_src,
+                    ResourceId::Stderr,
+                    pc_u32,
+                )?;
                 let data_slot = read_slot(scratch, reg_base, nregs, data, pc_u32)?;
                 let d = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
                 let (ok, n) = host.stderr_write(d);
@@ -3139,8 +3259,9 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                     return Err(EmbedError::ArgMismatch);
                 }
                 let mut tmp = [SlotVal::Empty; MAX_SUM_FIELDS];
-                tmp[..n]
-                    .copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
+                tmp[..n].copy_from_slice(
+                    &scratch.sum_fields[field_off as usize..field_off as usize + n],
+                );
                 for i in 0..n {
                     write_slot(scratch, reg_base, nregs, dst_regs[i], tmp[i])?;
                 }
@@ -3565,7 +3686,11 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
 
 // Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
 #[inline(never)]
-fn validate_periph(r: &mut Reader<'_>, num_regs: u16, declared_effects: u64) -> Result<(), EmbedError> {
+fn validate_periph(
+    r: &mut Reader<'_>,
+    num_regs: u16,
+    declared_effects: u64,
+) -> Result<(), EmbedError> {
     let op = r.read_u8()?;
     let (in_len, out_len) = periph_arity(op)?;
     let param = r.read_u16()?;
@@ -3717,7 +3842,8 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
                 if len > avail {
                     return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
                 }
-                let name = str::from_utf8(&name_buf[..name_len]).map_err(|_| EmbedError::InvalidUtf8)?;
+                let name =
+                    str::from_utf8(&name_buf[..name_len]).map_err(|_| EmbedError::InvalidUtf8)?;
                 let (_, free) = scratch.str_arena.split_at_mut(off);
                 let (ok, n, err) = host.file_read(inst, name, offset, &mut free[..len]);
                 if n > len {
@@ -3834,7 +3960,9 @@ fn validate_bedrock_ext(
     }
     if !matches!(spec.sum, ExtSumSpec::None) {
         let sidx = meta_a as usize;
-        let off = *sum_def_offsets.get(sidx).ok_or(EmbedError::SumIdxOutOfBounds)?;
+        let off = *sum_def_offsets
+            .get(sidx)
+            .ok_or(EmbedError::SumIdxOutOfBounds)?;
         let sdef = decode_sum_def_at(bytes, off, sidx, allow_param_caps)?;
         let vs = sdef.variant_slice();
         if vs.len() != 2 {
@@ -4014,7 +4142,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
     match op_byte {
         0 => {
             // TraceEmit
-            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Log, pc_u32)?;
+            let tok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Log,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Log, tok)?;
             let level = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
@@ -4069,8 +4204,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         4 => {
             // FsOpen
-            let rtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::FsRoot, rtok)?;
             let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
@@ -4106,8 +4247,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         5 => {
             // FsSubdir
-            let rtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::FsRoot, rtok)?;
             let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
@@ -4142,8 +4289,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         7 => {
             // FsRead
-            let ftok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::File, pc_u32)?;
+            let ftok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::File,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::File, ftok)?;
             let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
@@ -4175,8 +4328,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         8 => {
             // FsWrite
-            let ftok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::File, pc_u32)?;
+            let ftok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::File,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::File, ftok)?;
             let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
@@ -4192,12 +4351,24 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 },
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
-            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(n_or_err))?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[2],
+                SlotVal::I64(n_or_err),
+            )?;
         }
         9 => {
             // FsSync
-            let ftok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::File, pc_u32)?;
+            let ftok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::File,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::File, ftok)?;
             let (ok, err) = host.fs_sync(ftok);
             write_slot(
@@ -4215,8 +4386,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         11 => {
             // FsStat
-            let rtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::FsRoot, rtok)?;
             let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
@@ -4238,8 +4415,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         12 => {
             // FsList
-            let rtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::FsRoot, rtok)?;
             let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
@@ -4268,8 +4451,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         13 => {
             // FsRemove
-            let rtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::FsRoot, rtok)?;
             let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
@@ -4289,8 +4478,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         14 => {
             // FsRename
-            let rtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::FsRoot, rtok)?;
             let from_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let to_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
@@ -4312,8 +4507,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         15 => {
             // FsMkdir
-            let rtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::FsRoot, pc_u32)?;
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::FsRoot, rtok)?;
             let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
@@ -4333,8 +4534,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         16 => {
             // NetResolve
-            let dtok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Dns, pc_u32)?;
+            let dtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Dns,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Dns, dtok)?;
             let name_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
@@ -4363,8 +4570,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         17 => {
             // NetConnect
-            let ntok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            let ntok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Net,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Net, ntok)?;
             let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
@@ -4400,8 +4613,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         18 => {
             // NetListen
-            let ntok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            let ntok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Net,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Net, ntok)?;
             let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
@@ -4477,8 +4696,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         20 => {
             // NetRestrict
-            let ntok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            let ntok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Net,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Net, ntok)?;
             let pol_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let pol = resolve_bytes_ref(pol_slot, image, scratch, pc_u32)?;
@@ -4556,8 +4781,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         23 => {
             // ConnRead
-            let ctok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Conn, pc_u32)?;
+            let ctok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Conn,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Conn, ctok)?;
             let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
@@ -4589,8 +4820,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         24 => {
             // ConnWrite
-            let ctok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Conn, pc_u32)?;
+            let ctok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Conn,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Conn, ctok)?;
             let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
@@ -4606,12 +4843,24 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 },
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
-            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(n_or_err))?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[2],
+                SlotVal::I64(n_or_err),
+            )?;
         }
         27 => {
             // UdpSend
-            let ntok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            let ntok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Net,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Net, ntok)?;
             let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
@@ -4630,12 +4879,24 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 },
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
-            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(n_or_err))?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[2],
+                SlotVal::I64(n_or_err),
+            )?;
         }
         28 => {
             // UdpRecv
-            let ntok =
-                read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Net, pc_u32)?;
+            let ntok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Net,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Net, ntok)?;
             let bh_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let bp = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
@@ -4680,7 +4941,13 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
             write_slot(scratch, reg_base, nregs, out_regs[3], peer_slot)?;
-            write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(peer_port))?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[4],
+                SlotVal::I64(peer_port),
+            )?;
             write_slot(scratch, reg_base, nregs, out_regs[5], SlotVal::I64(err))?;
         }
         29 => {
@@ -4697,7 +4964,8 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let len = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
             let free_len = STR_BUF.saturating_sub(off);
-            let (ok, written, err) = host.crypto_random_bytes(rtok, len, &mut scratch.str_arena[off..]);
+            let (ok, written, err) =
+                host.crypto_random_bytes(rtok, len, &mut scratch.str_arena[off..]);
             if written > free_len {
                 return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
             }
@@ -5031,7 +5299,14 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
         }
         47 => {
             // OtaApply
-            let otok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Ota, pc_u32)?;
+            let otok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Ota,
+                pc_u32,
+            )?;
             ledger.require_live(ResourceId::Ota, otok)?;
             let payload_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let payload = resolve_bytes_ref(payload_slot, image, scratch, pc_u32)?;
@@ -5102,14 +5377,8 @@ fn mint_embed_arg<const REGS: usize, const STR_BUF: usize>(
             }
             let mut field_vals = [SlotVal::Empty; MAX_SUM_FIELDS];
             for i in 0..fields.len() {
-                field_vals[i] = mint_embed_arg(
-                    &fields[i],
-                    variant.fields[i],
-                    image,
-                    scratch,
-                    host,
-                    ledger,
-                )?;
+                field_vals[i] =
+                    mint_embed_arg(&fields[i], variant.fields[i], image, scratch, host, ledger)?;
             }
             let field_off = scratch.alloc_sum_fields(&field_vals[..fields.len()], 0)?;
             Ok(SlotVal::Sum {
@@ -5272,14 +5541,8 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
         };
         let mut init_slots = [SlotVal::Empty; MAX_ARGS];
         for (idx, arg) in args.iter().enumerate() {
-            init_slots[idx] = mint_embed_arg(
-                arg,
-                image.arg_types[idx],
-                image,
-                scratch,
-                host,
-                &mut ledger,
-            )?;
+            init_slots[idx] =
+                mint_embed_arg(arg, image.arg_types[idx], image, scratch, host, &mut ledger)?;
         }
 
         run_frame(
@@ -5411,7 +5674,13 @@ pub fn bota_key_id(public_key: &[u8]) -> [u8; 8] {
 }
 
 /// The 32-byte `BOTA` header. The signature covers this header and the image after it.
-pub fn bota_header(alg: u8, key_id: [u8; 8], seq: u32, birc_len: u32, target: [u8; 8]) -> [u8; BOTA_HEADER_LEN] {
+pub fn bota_header(
+    alg: u8,
+    key_id: [u8; 8],
+    seq: u32,
+    birc_len: u32,
+    target: [u8; 8],
+) -> [u8; BOTA_HEADER_LEN] {
     let sig_len = sig_alg_sizes(alg).map_or(0, |(_, s)| s) as u16;
     let mut h = [0u8; BOTA_HEADER_LEN];
     h[..4].copy_from_slice(BOTA_MAGIC);
@@ -5442,7 +5711,9 @@ pub struct Bota<'a> {
 /// Parses a `BOTA` envelope. Lengths must add up exactly; the signature size must be the
 /// algorithm's. Unknown algorithms parse (they are rejected later as unsupported or unknown).
 pub fn parse_bota(bytes: &[u8]) -> Result<Bota<'_>, EmbedError> {
-    let h = bytes.get(..BOTA_HEADER_LEN).ok_or(EmbedError::BadEnvelope)?;
+    let h = bytes
+        .get(..BOTA_HEADER_LEN)
+        .ok_or(EmbedError::BadEnvelope)?;
     if &h[..4] != BOTA_MAGIC || h[4] != BOTA_FORMAT {
         return Err(EmbedError::BadEnvelope);
     }
@@ -5459,7 +5730,9 @@ pub fn parse_bota(bytes: &[u8]) -> Result<Bota<'_>, EmbedError> {
     let birc_len = u32::from_le_bytes([h[20], h[21], h[22], h[23]]) as usize;
     let mut target = [0u8; 8];
     target.copy_from_slice(&h[24..32]);
-    let signed_len = BOTA_HEADER_LEN.checked_add(birc_len).ok_or(EmbedError::BadEnvelope)?;
+    let signed_len = BOTA_HEADER_LEN
+        .checked_add(birc_len)
+        .ok_or(EmbedError::BadEnvelope)?;
     if signed_len.checked_add(sig_len) != Some(bytes.len()) {
         return Err(EmbedError::BadEnvelope);
     }
@@ -5475,23 +5748,34 @@ pub fn parse_bota(bytes: &[u8]) -> Result<Bota<'_>, EmbedError> {
 }
 
 /// Verifies a `BOTA` signature over `signed` with `public_key`.
-pub fn verify_bota_signature(alg: u8, public_key: &[u8], signed: &[u8], signature: &[u8]) -> Result<(), EmbedError> {
+pub fn verify_bota_signature(
+    alg: u8,
+    public_key: &[u8],
+    signed: &[u8],
+    signature: &[u8],
+) -> Result<(), EmbedError> {
     let _ = (public_key, signed, signature);
     match alg {
         #[cfg(feature = "ota-ed25519")]
         SIG_ALG_ED25519 => {
-            let pk: &[u8; ED25519_PK_LEN] = public_key.try_into().map_err(|_| EmbedError::UnknownKey)?;
-            let sig: &[u8; ED25519_SIG_LEN] = signature.try_into().map_err(|_| EmbedError::BadEnvelope)?;
-            let key = ed25519_dalek::VerifyingKey::from_bytes(pk).map_err(|_| EmbedError::UnknownKey)?;
+            let pk: &[u8; ED25519_PK_LEN] =
+                public_key.try_into().map_err(|_| EmbedError::UnknownKey)?;
+            let sig: &[u8; ED25519_SIG_LEN] =
+                signature.try_into().map_err(|_| EmbedError::BadEnvelope)?;
+            let key =
+                ed25519_dalek::VerifyingKey::from_bytes(pk).map_err(|_| EmbedError::UnknownKey)?;
             key.verify_strict(signed, &ed25519_dalek::Signature::from_bytes(sig))
                 .map_err(|_| EmbedError::BadSignature)
         }
         #[cfg(feature = "ota-mldsa87")]
         SIG_ALG_MLDSA87 => {
             use fips204::traits::{SerDes, Verifier};
-            let pk: [u8; MLDSA87_PK_LEN] = public_key.try_into().map_err(|_| EmbedError::UnknownKey)?;
-            let sig: &[u8; MLDSA87_SIG_LEN] = signature.try_into().map_err(|_| EmbedError::BadEnvelope)?;
-            let key = fips204::ml_dsa_87::PublicKey::try_from_bytes(pk).map_err(|_| EmbedError::UnknownKey)?;
+            let pk: [u8; MLDSA87_PK_LEN] =
+                public_key.try_into().map_err(|_| EmbedError::UnknownKey)?;
+            let sig: &[u8; MLDSA87_SIG_LEN] =
+                signature.try_into().map_err(|_| EmbedError::BadEnvelope)?;
+            let key = fips204::ml_dsa_87::PublicKey::try_from_bytes(pk)
+                .map_err(|_| EmbedError::UnknownKey)?;
             if key.verify(signed, sig, BOTA_CTX) {
                 Ok(())
             } else {
@@ -5593,7 +5877,10 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
             return self.reject(EmbedError::UnknownKey);
         }
         if env.seq <= trust.last_seq {
-            return self.reject(EmbedError::Rollback { seq: env.seq, last: trust.last_seq });
+            return self.reject(EmbedError::Rollback {
+                seq: env.seq,
+                last: trust.last_seq,
+            });
         }
         if let Err(e) = self.precheck(env.birc) {
             return self.reject(e);
@@ -5798,7 +6085,8 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
         self.slots[staging_idx][..birc.len()].copy_from_slice(birc);
         self.slot_lens[staging_idx] = birc.len();
 
-        let immediate = !self.in_flight || (active_is_pure && new_img.declared_effects == EFFECT_PURE);
+        let immediate =
+            !self.in_flight || (active_is_pure && new_img.declared_effects == EFFECT_PURE);
         if immediate {
             self.active_idx = staging_idx;
             self.staged_valid = false;

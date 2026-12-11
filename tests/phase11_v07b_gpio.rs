@@ -6,9 +6,7 @@ use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::check::{check_commit, CheckError};
 use binaric::embed_demo::embed_outputs_to_host;
 use binaric::hash::{canonicalize_and_hash, decode_and_verify_canonical, CommittedProgram};
-use binaric::interp::{
-    exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost,
-};
+use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost};
 use binaric::ir::{EffectMask, ResourceId};
 use binaric::llvm::{emit_llvm_module, LlvmError};
 use binaric::sexpr::{parse_program, print_program};
@@ -42,10 +40,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "binaric_p11_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("binaric_p11_{label}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -126,9 +122,14 @@ fn v07b_gpio_three_way_equivalence() {
 
     // 1. RVSDG interpreter.
     let mut h_interp = RecordingHost::default();
-    let r_interp =
-        exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000)
-            .unwrap();
+    let r_interp = exec_with_resolver(
+        &committed,
+        args.clone(),
+        &mut h_interp,
+        &EmptyResolver,
+        10_000,
+    )
+    .unwrap();
     assert_eq!(r_interp, expected);
     assert_eq!(h_interp.gpio_writes, vec![(5, true), (5, false)]);
 
@@ -223,8 +224,7 @@ fn v07b_cli_pin_grants_are_default_deny() {
     let store = Store::open(dir.path.join("store")).unwrap();
     let h = store.put(&compile_src(BLINK_SRC)).unwrap();
     store.bind_name("blink", h).unwrap();
-    let (bytes, _) =
-        Bundle::export_from_store(&store, &["blink".to_string()], true, None).unwrap();
+    let (bytes, _) = Bundle::export_from_store(&store, &["blink".to_string()], true, None).unwrap();
     let bnr = dir.path.join("blink.bnr");
     std::fs::write(&bnr, bytes).unwrap();
 
@@ -235,7 +235,10 @@ fn v07b_cli_pin_grants_are_default_deny() {
         .unwrap();
     assert!(inspect.status.success());
     let inspect_out = String::from_utf8_lossy(&inspect.stdout);
-    assert!(inspect_out.contains("binaric.hw.gpio_set/1"), "{inspect_out}");
+    assert!(
+        inspect_out.contains("binaric.hw.gpio_set/1"),
+        "{inspect_out}"
+    );
     assert!(inspect_out.contains("pin:5"), "{inspect_out}");
 
     let run = |extra: &[&str]| {
@@ -269,7 +272,9 @@ fn v07b_cli_pin_grants_are_default_deny() {
 fn v07b_embed_rejects_pins_beyond_u8() {
     // The host IR allows any u16 pin, but the MCU VM stores pins as u8 to keep its stack small;
     // an image naming pin 300 is refused at load instead of silently truncated.
-    let src = BLINK_SRC.replace("pin:5", "pin:300").replace(" 5 %", " 300 %");
+    let src = BLINK_SRC
+        .replace("pin:5", "pin:300")
+        .replace(" 5 %", " 300 %");
     let committed = compile_src(&src);
     let exec_b = compile_to_bytecode(&committed).to_exec_bytes();
     assert!(XipImage::validate(&exec_b, ALL_EMBED_EFFECTS).is_err());

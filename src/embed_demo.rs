@@ -71,8 +71,7 @@ impl SubgraphResolver for EmbeddedDemoBundle {
 
 fn compile_artifact(name: &'static str, src: &str) -> Result<EmbeddedProgramArtifact, String> {
     let prog = parse_program(src).map_err(|e| format!("{name} parse error: {e}"))?;
-    let committed =
-        canonicalize_and_hash(&prog).map_err(|e| format!("{name} hash error: {e}"))?;
+    let committed = canonicalize_and_hash(&prog).map_err(|e| format!("{name} hash error: {e}"))?;
     let image = compile_to_bytecode(&committed);
     Ok(EmbeddedProgramArtifact {
         name,
@@ -574,7 +573,11 @@ pub fn run_embed_demo() -> Result<(), String> {
             &d2_img,
             vec![(20i64, 25i64), (26, 25), (30, 25), (85, 25)],
         ),
-        (&bundle.sensor_filter, &sf_img, vec![(42, 0), (42, 100), (42, 1000)]),
+        (
+            &bundle.sensor_filter,
+            &sf_img,
+            vec![(42, 0), (42, 100), (42, 1000)],
+        ),
     ] {
         let elf_path = tmp_dir.join(art.name);
         compile_to_native(&art.committed, &bundle, &elf_path).map_err(|e| e.to_string())?;
@@ -710,9 +713,7 @@ pub fn run_embed_demo() -> Result<(), String> {
     let rogue_err = ctrl_mgr
         .apply_ota(&bundle.rogue_exfil.exec_bytes)
         .unwrap_err();
-    println!(
-        "4-Way Pure Match (Interp == Std VM == LLVM 18 ELF == #![no_std] XIP): PASS"
-    );
+    println!("4-Way Pure Match (Interp == Std VM == LLVM 18 ELF == #![no_std] XIP): PASS");
     println!(
         "Quiescent OTA Hot-Swap (v1 duty={duty_v1} -> deferred -> v2 duty={duty_v2}, peak_temp=30): PASS"
     );

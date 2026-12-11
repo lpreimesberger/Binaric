@@ -1,13 +1,11 @@
-use crate::fastpath::{
-    eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind,
-};
+use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
     HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
-    BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, RegionId,
-    ResourceId, SrcPort, SubgraphHash, Type,
+    BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
+    RegionId, ResourceId, SrcPort, SubgraphHash, Type,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -255,37 +253,164 @@ pub struct CallSiteMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Instr {
-    ConstI64 { dst: u16, val: i64 },
-    ConstBool { dst: u16, val: bool },
-    ConstStr { dst: u16, str_idx: u16 },
-    Move { dst: u16, src: u16 },
-    PrimOp { op: PrimOp, dst: u16, lhs: u16, rhs: u16 },
-    StdoutWrite { cap_dst: u16, cap_src: u16, msg: u16 },
-    KvGet { cap_dst: u16, val_dst: u16, cap_src: u16, key: u16 },
-    KvPut { cap_dst: u16, cap_src: u16, key: u16, val: u16 },
-    Call { target_idx: u16, args: Vec<u16>, dsts: Vec<u16> },
-    JumpIfFalse { cond: u16, target_pc: u32 },
-    JumpIfTrue { cond: u16, target_pc: u32 },
-    Jump { target_pc: u32 },
-    Return { srcs: Vec<u16> },
-    I64ToStr { dst: u16, src: u16 },
-    SecretGet { cap_dst: u16, val_dst: u16, cap_src: u16, key: u16 },
-    ClockNowMs { cap_dst: u16, ts_dst: u16, cap_src: u16 },
-    HttpRespond { cap_dst: u16, cap_src: u16, status: u16, body: u16 },
-    Not { dst: u16, src: u16 },
-    ConstBytes { dst: u16, bytes_idx: u16 },
-    PrimUnary { op: PrimOp, dst: u16, src: u16 },
-    PrimMulti { op: PrimOp, args: Vec<u16>, dsts: Vec<u16> },
-    KvLookup { cap_dst: u16, hit_dst: u16, val_dst: u16, cap_src: u16, key: u16 },
-    SecretEq { cap_dst: u16, eq_dst: u16, cap_src: u16, name: u16, provided: u16 },
-    MonoNowNs { cap_dst: u16, ns_dst: u16, cap_src: u16 },
-    SleepMs { cap_dst: u16, cap_src: u16, ms: u16 },
-    StreamWrite { cap_dst: u16, ok_dst: u16, n_dst: u16, cap_src: u16, data: u16 },
-    StderrWrite { cap_dst: u16, ok_dst: u16, n_dst: u16, cap_src: u16, data: u16 },
-    StreamRead { cap_dst: u16, ok_dst: u16, data_dst: u16, err_dst: u16, cap_src: u16, max_len: u16 },
-    Inject { dst: u16, sum_idx: u16, tag: u16, args: Vec<u16> },
-    SwitchTag { scrutinee: u16, targets: Vec<u32> },
-    UnpackSum { scrutinee: u16, expected_tag: u16, dsts: Vec<u16> },
+    ConstI64 {
+        dst: u16,
+        val: i64,
+    },
+    ConstBool {
+        dst: u16,
+        val: bool,
+    },
+    ConstStr {
+        dst: u16,
+        str_idx: u16,
+    },
+    Move {
+        dst: u16,
+        src: u16,
+    },
+    PrimOp {
+        op: PrimOp,
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    StdoutWrite {
+        cap_dst: u16,
+        cap_src: u16,
+        msg: u16,
+    },
+    KvGet {
+        cap_dst: u16,
+        val_dst: u16,
+        cap_src: u16,
+        key: u16,
+    },
+    KvPut {
+        cap_dst: u16,
+        cap_src: u16,
+        key: u16,
+        val: u16,
+    },
+    Call {
+        target_idx: u16,
+        args: Vec<u16>,
+        dsts: Vec<u16>,
+    },
+    JumpIfFalse {
+        cond: u16,
+        target_pc: u32,
+    },
+    JumpIfTrue {
+        cond: u16,
+        target_pc: u32,
+    },
+    Jump {
+        target_pc: u32,
+    },
+    Return {
+        srcs: Vec<u16>,
+    },
+    I64ToStr {
+        dst: u16,
+        src: u16,
+    },
+    SecretGet {
+        cap_dst: u16,
+        val_dst: u16,
+        cap_src: u16,
+        key: u16,
+    },
+    ClockNowMs {
+        cap_dst: u16,
+        ts_dst: u16,
+        cap_src: u16,
+    },
+    HttpRespond {
+        cap_dst: u16,
+        cap_src: u16,
+        status: u16,
+        body: u16,
+    },
+    Not {
+        dst: u16,
+        src: u16,
+    },
+    ConstBytes {
+        dst: u16,
+        bytes_idx: u16,
+    },
+    PrimUnary {
+        op: PrimOp,
+        dst: u16,
+        src: u16,
+    },
+    PrimMulti {
+        op: PrimOp,
+        args: Vec<u16>,
+        dsts: Vec<u16>,
+    },
+    KvLookup {
+        cap_dst: u16,
+        hit_dst: u16,
+        val_dst: u16,
+        cap_src: u16,
+        key: u16,
+    },
+    SecretEq {
+        cap_dst: u16,
+        eq_dst: u16,
+        cap_src: u16,
+        name: u16,
+        provided: u16,
+    },
+    MonoNowNs {
+        cap_dst: u16,
+        ns_dst: u16,
+        cap_src: u16,
+    },
+    SleepMs {
+        cap_dst: u16,
+        cap_src: u16,
+        ms: u16,
+    },
+    StreamWrite {
+        cap_dst: u16,
+        ok_dst: u16,
+        n_dst: u16,
+        cap_src: u16,
+        data: u16,
+    },
+    StderrWrite {
+        cap_dst: u16,
+        ok_dst: u16,
+        n_dst: u16,
+        cap_src: u16,
+        data: u16,
+    },
+    StreamRead {
+        cap_dst: u16,
+        ok_dst: u16,
+        data_dst: u16,
+        err_dst: u16,
+        cap_src: u16,
+        max_len: u16,
+    },
+    Inject {
+        dst: u16,
+        sum_idx: u16,
+        tag: u16,
+        args: Vec<u16>,
+    },
+    SwitchTag {
+        scrutinee: u16,
+        targets: Vec<u32>,
+    },
+    UnpackSum {
+        scrutinee: u16,
+        expected_tag: u16,
+        dsts: Vec<u16>,
+    },
     BedrockExt {
         op: BedrockExtOp,
         inputs: Vec<u16>,
@@ -421,8 +546,8 @@ impl<'a> Compiler<'a> {
         if let Some(&idx) = self.str_intern.get(s) {
             return idx;
         }
-        let idx = u16::try_from(self.const_strs.len())
-            .expect("const string pool exceeded u16::MAX");
+        let idx =
+            u16::try_from(self.const_strs.len()).expect("const string pool exceeded u16::MAX");
         self.const_strs.push(s.to_owned());
         self.str_intern.insert(s.to_owned(), idx);
         idx
@@ -432,8 +557,8 @@ impl<'a> Compiler<'a> {
         if let Some(&idx) = self.bytes_intern.get(b) {
             return idx;
         }
-        let idx = u16::try_from(self.const_bytes.len())
-            .expect("const bytes pool exceeded u16::MAX");
+        let idx =
+            u16::try_from(self.const_bytes.len()).expect("const bytes pool exceeded u16::MAX");
         let owned = b.to_vec();
         self.const_bytes.push(owned.clone());
         self.bytes_intern.insert(owned, idx);
@@ -444,8 +569,8 @@ impl<'a> Compiler<'a> {
         if let Some(pos) = self.call_targets.iter().position(|m| m == &meta) {
             return pos as u16;
         }
-        let idx = u16::try_from(self.call_targets.len())
-            .expect("call target table exceeded u16::MAX");
+        let idx =
+            u16::try_from(self.call_targets.len()).expect("call target table exceeded u16::MAX");
         self.call_targets.push(meta);
         idx
     }
@@ -976,7 +1101,8 @@ impl<'a> Compiler<'a> {
                         .insert(SrcPort::RegionArg(*body, i as u16), dst);
                 }
 
-                let loop_start = u32::try_from(self.code.len()).expect("code len exceeded u32::MAX");
+                let loop_start =
+                    u32::try_from(self.code.len()).expect("code len exceeded u32::MAX");
                 let body_res = self.lower_region(*body);
                 let mut cont_reg = body_res[0];
                 let next_regs = &body_res[1..];
@@ -1067,7 +1193,8 @@ impl<'a> Compiler<'a> {
                     self.emit(
                         Instr::UnpackSum {
                             scrutinee: scrut_reg,
-                            expected_tag: u16::try_from(tag_idx).expect("arm tag exceeded u16::MAX"),
+                            expected_tag: u16::try_from(tag_idx)
+                                .expect("arm tag exceeded u16::MAX"),
                             dsts: payload_regs.clone(),
                         },
                         region_id,
@@ -1201,19 +1328,38 @@ fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
             f(rhs, false);
             f(dst, true);
         }
-        Instr::StdoutWrite { cap_dst, cap_src, msg } => {
+        Instr::StdoutWrite {
+            cap_dst,
+            cap_src,
+            msg,
+        } => {
             f(cap_src, false);
             f(msg, false);
             f(cap_dst, true);
         }
-        Instr::KvGet { cap_dst, val_dst, cap_src, key }
-        | Instr::SecretGet { cap_dst, val_dst, cap_src, key } => {
+        Instr::KvGet {
+            cap_dst,
+            val_dst,
+            cap_src,
+            key,
+        }
+        | Instr::SecretGet {
+            cap_dst,
+            val_dst,
+            cap_src,
+            key,
+        } => {
             f(cap_src, false);
             f(key, false);
             f(cap_dst, true);
             f(val_dst, true);
         }
-        Instr::KvPut { cap_dst, cap_src, key, val } => {
+        Instr::KvPut {
+            cap_dst,
+            cap_src,
+            key,
+            val,
+        } => {
             f(cap_src, false);
             f(key, false);
             f(val, false);
@@ -1221,54 +1367,110 @@ fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
         }
         Instr::Call { args, dsts, .. }
         | Instr::PrimMulti { args, dsts, .. }
-        | Instr::BedrockExt { inputs: args, outputs: dsts, .. }
-        | Instr::Periph { inputs: args, outputs: dsts, .. } => {
+        | Instr::BedrockExt {
+            inputs: args,
+            outputs: dsts,
+            ..
+        }
+        | Instr::Periph {
+            inputs: args,
+            outputs: dsts,
+            ..
+        } => {
             args.iter_mut().for_each(|r| f(r, false));
             dsts.iter_mut().for_each(|r| f(r, true));
         }
         Instr::JumpIfFalse { cond, .. } | Instr::JumpIfTrue { cond, .. } => f(cond, false),
         Instr::Jump { .. } => {}
         Instr::Return { srcs } => srcs.iter_mut().for_each(|r| f(r, false)),
-        Instr::ClockNowMs { cap_dst, ts_dst: out, cap_src }
-        | Instr::MonoNowNs { cap_dst, ns_dst: out, cap_src } => {
+        Instr::ClockNowMs {
+            cap_dst,
+            ts_dst: out,
+            cap_src,
+        }
+        | Instr::MonoNowNs {
+            cap_dst,
+            ns_dst: out,
+            cap_src,
+        } => {
             f(cap_src, false);
             f(cap_dst, true);
             f(out, true);
         }
-        Instr::HttpRespond { cap_dst, cap_src, status, body } => {
+        Instr::HttpRespond {
+            cap_dst,
+            cap_src,
+            status,
+            body,
+        } => {
             f(cap_src, false);
             f(status, false);
             f(body, false);
             f(cap_dst, true);
         }
-        Instr::KvLookup { cap_dst, hit_dst, val_dst, cap_src, key } => {
+        Instr::KvLookup {
+            cap_dst,
+            hit_dst,
+            val_dst,
+            cap_src,
+            key,
+        } => {
             f(cap_src, false);
             f(key, false);
             f(cap_dst, true);
             f(hit_dst, true);
             f(val_dst, true);
         }
-        Instr::SecretEq { cap_dst, eq_dst, cap_src, name, provided } => {
+        Instr::SecretEq {
+            cap_dst,
+            eq_dst,
+            cap_src,
+            name,
+            provided,
+        } => {
             f(cap_src, false);
             f(name, false);
             f(provided, false);
             f(cap_dst, true);
             f(eq_dst, true);
         }
-        Instr::SleepMs { cap_dst, cap_src, ms } => {
+        Instr::SleepMs {
+            cap_dst,
+            cap_src,
+            ms,
+        } => {
             f(cap_src, false);
             f(ms, false);
             f(cap_dst, true);
         }
-        Instr::StreamWrite { cap_dst, ok_dst, n_dst, cap_src, data }
-        | Instr::StderrWrite { cap_dst, ok_dst, n_dst, cap_src, data } => {
+        Instr::StreamWrite {
+            cap_dst,
+            ok_dst,
+            n_dst,
+            cap_src,
+            data,
+        }
+        | Instr::StderrWrite {
+            cap_dst,
+            ok_dst,
+            n_dst,
+            cap_src,
+            data,
+        } => {
             f(cap_src, false);
             f(data, false);
             f(cap_dst, true);
             f(ok_dst, true);
             f(n_dst, true);
         }
-        Instr::StreamRead { cap_dst, ok_dst, data_dst, err_dst, cap_src, max_len } => {
+        Instr::StreamRead {
+            cap_dst,
+            ok_dst,
+            data_dst,
+            err_dst,
+            cap_src,
+            max_len,
+        } => {
             f(cap_src, false);
             f(max_len, false);
             f(cap_dst, true);
@@ -1281,7 +1483,9 @@ fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
             f(dst, true);
         }
         Instr::SwitchTag { scrutinee, .. } => f(scrutinee, false),
-        Instr::UnpackSum { scrutinee, dsts, .. } => {
+        Instr::UnpackSum {
+            scrutinee, dsts, ..
+        } => {
             f(scrutinee, false);
             dsts.iter_mut().for_each(|r| f(r, true));
         }
@@ -1316,7 +1520,13 @@ fn allocate_registers(code: &mut [Instr], num_args: usize, num_vregs: u16) -> u1
     let mut defs = Vec::with_capacity(code.len());
     for instr in code.iter_mut() {
         let (mut u, mut d) = (Vec::new(), Vec::new());
-        for_each_reg(instr, &mut |r, is_def| if is_def { d.push(*r) } else { u.push(*r) });
+        for_each_reg(instr, &mut |r, is_def| {
+            if is_def {
+                d.push(*r)
+            } else {
+                u.push(*r)
+            }
+        });
         uses.push(u);
         defs.push(d);
     }
@@ -1847,7 +2057,11 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
     let mut out = Vec::new();
     out.extend_from_slice(BIRC_MAGIC);
     out.push(BIRC_VERSION);
-    let mut flags = if include_source_map { FLAG_SOURCE_MAP } else { 0 };
+    let mut flags = if include_source_map {
+        FLAG_SOURCE_MAP
+    } else {
+        0
+    };
     if !image.const_bytes.is_empty() {
         flags |= FLAG_BYTES_POOL;
     }
@@ -1928,8 +2142,7 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
     }
 
     if include_source_map {
-        let sm_count =
-            u32::try_from(image.source_map.len()).expect("source_map exceeded u32::MAX");
+        let sm_count = u32::try_from(image.source_map.len()).expect("source_map exceeded u32::MAX");
         out.extend_from_slice(&sm_count.to_le_bytes());
         for entry in &image.source_map {
             out.extend_from_slice(&entry.pc.to_le_bytes());
@@ -2368,9 +2581,8 @@ impl<'a> Reader<'a> {
             }
             32 => {
                 let code = self.read_u8("Periph.op")?;
-                let op = PeriphOp::from_wire_code(code).ok_or_else(|| {
-                    BytecodeError::Malformed(format!("unknown Periph op {code}"))
-                })?;
+                let op = PeriphOp::from_wire_code(code)
+                    .ok_or_else(|| BytecodeError::Malformed(format!("unknown Periph op {code}")))?;
                 let param = self.read_u16("Periph.param")?;
                 let inputs = self.read_reg_list(num_regs, "Periph.inputs")?;
                 let outputs = self.read_reg_list(num_regs, "Periph.outputs")?;
@@ -2448,7 +2660,11 @@ impl BytecodeImage {
                 }
                 let mut variants = Vec::with_capacity(vcount);
                 for _ in 0..vcount {
-                    variants.push(r.read_type_list("sum variant fields", &defs, allow_param_caps)?);
+                    variants.push(r.read_type_list(
+                        "sum variant fields",
+                        &defs,
+                        allow_param_caps,
+                    )?);
                 }
                 defs.push(variants);
             }
@@ -2494,8 +2710,10 @@ impl BytecodeImage {
         let mut call_targets = Vec::with_capacity(call_count);
         for _ in 0..call_count {
             let target = r.read_hash("CallSiteMeta.target")?;
-            let ct_args = r.read_type_list("CallSiteMeta.arg_types", &sum_defs, allow_param_caps)?;
-            let ct_results = r.read_type_list("CallSiteMeta.result_types", &sum_defs, allow_param_caps)?;
+            let ct_args =
+                r.read_type_list("CallSiteMeta.arg_types", &sum_defs, allow_param_caps)?;
+            let ct_results =
+                r.read_type_list("CallSiteMeta.result_types", &sum_defs, allow_param_caps)?;
             let effects = EffectMask(r.read_u64("CallSiteMeta.effects")?);
             call_targets.push(CallSiteMeta {
                 target,
@@ -2655,7 +2873,13 @@ fn read_reg(
     regs.get(idx as usize)
         .and_then(|slot| slot.as_ref())
         .cloned()
-        .ok_or_else(|| vm_err(image, pc, format!("read of uninitialized or out-of-bounds r{idx}")))
+        .ok_or_else(|| {
+            vm_err(
+                image,
+                pc,
+                format!("read of uninitialized or out-of-bounds r{idx}"),
+            )
+        })
 }
 
 fn read_i64(
@@ -2667,7 +2891,11 @@ fn read_i64(
 ) -> Result<i64, VmError> {
     match read_reg(regs, idx, image, pc)? {
         Value::I64(v) => Ok(v),
-        other => Err(vm_err(image, pc, format!("{role} expected I64, got {other:?}"))),
+        other => Err(vm_err(
+            image,
+            pc,
+            format!("{role} expected I64, got {other:?}"),
+        )),
     }
 }
 
@@ -2680,7 +2908,11 @@ fn read_bool(
 ) -> Result<bool, VmError> {
     match read_reg(regs, idx, image, pc)? {
         Value::Bool(v) => Ok(v),
-        other => Err(vm_err(image, pc, format!("{role} expected Bool, got {other:?}"))),
+        other => Err(vm_err(
+            image,
+            pc,
+            format!("{role} expected Bool, got {other:?}"),
+        )),
     }
 }
 
@@ -2693,7 +2925,11 @@ fn read_str(
 ) -> Result<String, VmError> {
     match read_reg(regs, idx, image, pc)? {
         Value::Str(s) => Ok(s),
-        other => Err(vm_err(image, pc, format!("{role} expected Str, got {other:?}"))),
+        other => Err(vm_err(
+            image,
+            pc,
+            format!("{role} expected Str, got {other:?}"),
+        )),
     }
 }
 
@@ -2706,7 +2942,11 @@ fn read_bytes(
 ) -> Result<Vec<u8>, VmError> {
     match read_reg(regs, idx, image, pc)? {
         Value::Bytes(b) => Ok(b),
-        other => Err(vm_err(image, pc, format!("{role} expected Bytes, got {other:?}"))),
+        other => Err(vm_err(
+            image,
+            pc,
+            format!("{role} expected Bytes, got {other:?}"),
+        )),
     }
 }
 
@@ -3352,13 +3592,27 @@ fn exec_vm_bedrock_ext(
             write_reg(
                 regs,
                 outputs[1],
-                vm_make_mint_sum(variants, ResourceId::Listener, ok, ltok, Some(bound_port), err),
+                vm_make_mint_sum(
+                    variants,
+                    ResourceId::Listener,
+                    ok,
+                    ltok,
+                    Some(bound_port),
+                    err,
+                ),
                 image,
                 pc,
             )?;
         }
         BedrockId::NetAccept => {
-            let ltok = read_cap(regs, inputs[0], ResourceId::Listener, image, pc, "NetAccept")?;
+            let ltok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::Listener,
+                image,
+                pc,
+                "NetAccept",
+            )?;
             check_live(tracker, ResourceId::Listener, ltok)?;
             let variants = get_sum_variants()?;
             let ctok = tracker.alloc_id();
@@ -3920,7 +4174,11 @@ fn vm_run_frame(
     let mut pc: usize = 0;
     loop {
         let Some(instr) = image.code.get(pc) else {
-            return Err(vm_err(image, pc, format!("pc {pc} fell off end of bytecode")));
+            return Err(vm_err(
+                image,
+                pc,
+                format!("pc {pc} fell off end of bytecode"),
+            ));
         };
 
         match instr {
@@ -3961,13 +4219,17 @@ fn vm_run_frame(
             }
             Instr::PrimOp { op, dst, lhs, rhs } => {
                 let mut outs = eval_bytecode_prim(*op, &[*lhs, *rhs], &regs, image, pc)?;
-                let out = outs.pop().ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
+                let out = outs
+                    .pop()
+                    .ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
                 write_reg(&mut regs, *dst, out, image, pc)?;
                 pc += 1;
             }
             Instr::PrimUnary { op, dst, src } => {
                 let mut outs = eval_bytecode_prim(*op, &[*src], &regs, image, pc)?;
-                let out = outs.pop().ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
+                let out = outs
+                    .pop()
+                    .ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
                 write_reg(&mut regs, *dst, out, image, pc)?;
                 pc += 1;
             }
@@ -4053,8 +4315,7 @@ fn vm_run_frame(
                 ns_dst,
                 cap_src,
             } => {
-                let token_id =
-                    read_cap(&regs, *cap_src, ResourceId::Mono, image, pc, "MonoNowNs")?;
+                let token_id = read_cap(&regs, *cap_src, ResourceId::Mono, image, pc, "MonoNowNs")?;
                 let ns = host.mono_now_ns();
                 write_reg(
                     &mut regs,
@@ -4096,8 +4357,14 @@ fn vm_run_frame(
                 cap_src,
                 data,
             } => {
-                let token_id =
-                    read_cap(&regs, *cap_src, ResourceId::Stdout, image, pc, "StreamWrite")?;
+                let token_id = read_cap(
+                    &regs,
+                    *cap_src,
+                    ResourceId::Stdout,
+                    image,
+                    pc,
+                    "StreamWrite",
+                )?;
                 let d = read_bytes(&regs, *data, image, pc, "StreamWrite data")?;
                 let (ok, n) = host.stream_write(&d);
                 write_reg(
@@ -4121,8 +4388,14 @@ fn vm_run_frame(
                 cap_src,
                 data,
             } => {
-                let token_id =
-                    read_cap(&regs, *cap_src, ResourceId::Stderr, image, pc, "StderrWrite")?;
+                let token_id = read_cap(
+                    &regs,
+                    *cap_src,
+                    ResourceId::Stderr,
+                    image,
+                    pc,
+                    "StderrWrite",
+                )?;
                 let d = read_bytes(&regs, *data, image, pc, "StderrWrite data")?;
                 let (ok, n) = host.stderr_write(&d);
                 write_reg(
@@ -4238,8 +4511,14 @@ fn vm_run_frame(
                 cap_src,
                 msg,
             } => {
-                let token_id =
-                    read_cap(&regs, *cap_src, ResourceId::Stdout, image, pc, "StdoutWrite")?;
+                let token_id = read_cap(
+                    &regs,
+                    *cap_src,
+                    ResourceId::Stdout,
+                    image,
+                    pc,
+                    "StdoutWrite",
+                )?;
                 let s = read_str(&regs, *msg, image, pc, "StdoutWrite msg")?;
                 host.stdout_write(&s);
                 write_reg(
@@ -4308,9 +4587,16 @@ fn vm_run_frame(
                 }
                 *fuel -= 1;
 
-                let meta = image.call_targets.get(*target_idx as usize).ok_or_else(|| {
-                    vm_err(image, pc, format!("call_targets[{target_idx}] out of bounds"))
-                })?;
+                let meta = image
+                    .call_targets
+                    .get(*target_idx as usize)
+                    .ok_or_else(|| {
+                        vm_err(
+                            image,
+                            pc,
+                            format!("call_targets[{target_idx}] out of bounds"),
+                        )
+                    })?;
 
                 if arg_regs.len() != meta.arg_types.len() {
                     return Err(vm_err(
@@ -4336,8 +4622,7 @@ fn vm_run_frame(
                 }
 
                 let mut call_args = Vec::with_capacity(arg_regs.len());
-                for (i, (&r, expected_ty)) in
-                    arg_regs.iter().zip(meta.arg_types.iter()).enumerate()
+                for (i, (&r, expected_ty)) in arg_regs.iter().zip(meta.arg_types.iter()).enumerate()
                 {
                     let val = read_reg(&regs, r, image, pc)?;
                     if value_ty(&val) != *expected_ty {
@@ -4438,17 +4723,16 @@ fn vm_run_frame(
                     enable_fastpath,
                 )
                 .map_err(|err| match err {
-                            VmError::OutOfFuel(None) => VmError::OutOfFuel(prov_at(image, pc)),
-                            VmError::RuntimeError {
-                                message,
-                                provenance: None,
-                            } => VmError::RuntimeError {
-                                message,
-                                provenance: prov_at(image, pc),
-                            },
-                            other => other,
-                        },
-                    )?;
+                    VmError::OutOfFuel(None) => VmError::OutOfFuel(prov_at(image, pc)),
+                    VmError::RuntimeError {
+                        message,
+                        provenance: None,
+                    } => VmError::RuntimeError {
+                        message,
+                        provenance: prov_at(image, pc),
+                    },
+                    other => other,
+                })?;
 
                 if call_outs.len() != dsts.len() {
                     return Err(vm_err(
@@ -4617,16 +4901,7 @@ fn vm_run_frame(
                 meta_b,
             } => {
                 exec_vm_bedrock_ext(
-                    *op,
-                    inputs,
-                    outputs,
-                    *meta_a,
-                    *meta_b,
-                    &mut regs,
-                    image,
-                    pc,
-                    host,
-                    tracker,
+                    *op, inputs, outputs, *meta_a, *meta_b, &mut regs, image, pc, host, tracker,
                 )?;
                 pc += 1;
             }
@@ -4682,11 +4957,12 @@ fn vm_run_frame(
                             fg: read_i64(&regs, inputs[5], image, pc, "draw_text fg")?,
                             bg: read_i64(&regs, inputs[6], image, pc, "draw_text bg")?,
                         };
-                        let (ok, err) = if style.is_valid() && text.len() <= binaric_embed::TEXT_MAX_BYTES {
-                            host.draw_text(*param, x, y, &text, style)
-                        } else {
-                            (false, crate::interp::ERRNO_EINVAL)
-                        };
+                        let (ok, err) =
+                            if style.is_valid() && text.len() <= binaric_embed::TEXT_MAX_BYTES {
+                                host.draw_text(*param, x, y, &text, style)
+                            } else {
+                                (false, crate::interp::ERRNO_EINVAL)
+                            };
                         write_reg(&mut regs, outputs[0], cap, image, pc)?;
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
@@ -4842,7 +5118,11 @@ fn collect_vm_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64)
     }
 }
 
-fn vm_value_to_host_result(val: Value, expected_ty: &Type, idx: usize) -> Result<HostResult, VmError> {
+fn vm_value_to_host_result(
+    val: Value,
+    expected_ty: &Type,
+    idx: usize,
+) -> Result<HostResult, VmError> {
     let actual_ty = value_ty(&val);
     if actual_ty != *expected_ty {
         return Err(VmError::RuntimeError {
@@ -4861,13 +5141,16 @@ fn vm_value_to_host_result(val: Value, expected_ty: &Type, idx: usize) -> Result
             tag,
             fields,
         } => {
-            let expected_fields = variants.get(tag as usize).ok_or_else(|| VmError::RuntimeError {
-                message: format!(
-                    "result {idx}: sum tag {tag} out of bounds for {} variant(s)",
-                    variants.len()
-                ),
-                provenance: None,
-            })?;
+            let expected_fields =
+                variants
+                    .get(tag as usize)
+                    .ok_or_else(|| VmError::RuntimeError {
+                        message: format!(
+                            "result {idx}: sum tag {tag} out of bounds for {} variant(s)",
+                            variants.len()
+                        ),
+                        provenance: None,
+                    })?;
             let mut host_fields = Vec::with_capacity(fields.len());
             for (field, field_ty) in fields.into_iter().zip(expected_fields.iter()) {
                 host_fields.push(vm_value_to_host_result(field, field_ty, idx)?);
@@ -4911,13 +5194,7 @@ pub fn vm_exec_with_fastpath(
     let mut init_values = Vec::with_capacity(args.len());
 
     for (idx, (arg, expected_ty)) in args.into_iter().zip(image.arg_types.iter()).enumerate() {
-        init_values.push(mint_vm_host_arg(
-            arg,
-            expected_ty,
-            idx,
-            &mut tracker,
-            host,
-        )?);
+        init_values.push(mint_vm_host_arg(arg, expected_ty, idx, &mut tracker, host)?);
     }
 
     let results = vm_run_frame(
@@ -4954,7 +5231,11 @@ pub fn vm_exec_with_fastpath(
     }
 
     let mut host_results = Vec::with_capacity(results.len());
-    for (idx, (val, expected_ty)) in results.into_iter().zip(image.result_types.iter()).enumerate() {
+    for (idx, (val, expected_ty)) in results
+        .into_iter()
+        .zip(image.result_types.iter())
+        .enumerate()
+    {
         host_results.push(vm_value_to_host_result(val, expected_ty, idx)?);
     }
 
@@ -5104,7 +5385,10 @@ mod tests {
                 assert_eq!(res, vec![HostResult::Cap(ResourceId::Stdout)]);
                 assert_eq!(
                     host.lines,
-                    expected.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+                    expected
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect::<Vec<_>>()
                 );
             }
         }
@@ -5305,14 +5589,8 @@ mod tests {
 
         let image = compile_to_bytecode(&committed);
         let mut host = RecordingHost::default();
-        let err = vm_exec(
-            &image,
-            vec![HostArg::I64(42)],
-            &mut host,
-            &EmptyResolver,
-            5,
-        )
-        .expect_err("infinite loop must run out of fuel");
+        let err = vm_exec(&image, vec![HostArg::I64(42)], &mut host, &EmptyResolver, 5)
+            .expect_err("infinite loop must run out of fuel");
 
         let prov = match err {
             VmError::OutOfFuel(Some(p)) => p,

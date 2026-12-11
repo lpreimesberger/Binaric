@@ -1,4 +1,6 @@
-use crate::hash::{decode_and_verify_canonical, CommittedProgram, DecodeError, HASH_FORMAT_VERSION};
+use crate::hash::{
+    decode_and_verify_canonical, CommittedProgram, DecodeError, HASH_FORMAT_VERSION,
+};
 use crate::interp::SubgraphResolver;
 use crate::ir::{EffectMask, NodeKind, SubgraphHash, Type};
 use crate::store::{Manifest, Store, StoreError};
@@ -255,9 +257,9 @@ pub fn derive_root_imports(
         let prog = if curr == root_hash {
             root
         } else {
-            owned = resolver.resolve(curr).map_err(|e| {
-                format!("failed to resolve callee #{}: {e}", curr.to_hex())
-            })?;
+            owned = resolver
+                .resolve(curr)
+                .map_err(|e| format!("failed to resolve callee #{}: {e}", curr.to_hex()))?;
             if owned.hash != curr.0 {
                 return Err(format!(
                     "callee hash mismatch: expected #{}, got #{}",
@@ -408,7 +410,9 @@ impl<'a> SecCursor<'a> {
             .checked_add(len)
             .ok_or_else(|| BundleError::Hygiene("unexpected end of section".to_string()))?;
         if end > self.buf.len() {
-            return Err(BundleError::Hygiene("unexpected end of section".to_string()));
+            return Err(BundleError::Hygiene(
+                "unexpected end of section".to_string(),
+            ));
         }
         let s = &self.buf[self.pos..end];
         self.pos = end;
@@ -445,9 +449,7 @@ impl<'a> SecCursor<'a> {
             return Err(BundleError::Hygiene("empty name entry".to_string()));
         }
         if len > MAX_BUNDLE_STRING_LEN || len > self.remaining() {
-            return Err(BundleError::Hygiene(format!(
-                "invalid name length {len}"
-            )));
+            return Err(BundleError::Hygiene(format!("invalid name length {len}")));
         }
         let raw = self.read_slice(len)?;
         std::str::from_utf8(raw)
@@ -602,14 +604,16 @@ pub fn write_keypair_files(
 
 pub fn load_key_file(path: &Path) -> Result<BundleKeyFile, BundleError> {
     let raw = std::fs::read_to_string(path)?;
-    serde_json::from_str(&raw)
-        .map_err(|e| BundleError::InvalidArgument(format!("invalid key file '{}': {e}", path.display())))
+    serde_json::from_str(&raw).map_err(|e| {
+        BundleError::InvalidArgument(format!("invalid key file '{}': {e}", path.display()))
+    })
 }
 
 pub fn load_pubkey_file(path: &Path) -> Result<BundlePubKeyFile, BundleError> {
     let raw = std::fs::read_to_string(path)?;
-    serde_json::from_str(&raw)
-        .map_err(|e| BundleError::InvalidArgument(format!("invalid public key file '{}': {e}", path.display())))
+    serde_json::from_str(&raw).map_err(|e| {
+        BundleError::InvalidArgument(format!("invalid public key file '{}': {e}", path.display()))
+    })
 }
 
 pub fn encode_signatures_section(sigs: &[BundleSignature]) -> Vec<u8> {
@@ -823,9 +827,7 @@ impl Bundle {
         }
         for (name, h) in &sorted_roots {
             if name.is_empty() {
-                return Err(BundleError::InvalidArgument(
-                    "empty root name".to_string(),
-                ));
+                return Err(BundleError::InvalidArgument("empty root name".to_string()));
             }
             if !objects.contains_key(h) {
                 return Err(BundleError::UnreachableObject(h.to_hex()));
@@ -980,9 +982,7 @@ impl Bundle {
             .checked_add(table_bytes)
             .ok_or_else(|| BundleError::Hygiene("section table end overflow".to_string()))?;
         if bytes.len() < table_end {
-            return Err(BundleError::Hygiene(
-                "truncated section table".to_string(),
-            ));
+            return Err(BundleError::Hygiene("truncated section table".to_string()));
         }
 
         // Step 2: Container hygiene.
@@ -1080,8 +1080,7 @@ impl Bundle {
             .collect();
         let root_names: BTreeSet<&str> = roots.iter().map(|r| r.name.as_str()).collect();
 
-        let mut bundle_id_preimage =
-            Vec::with_capacity(BUNDLE_ID_DOMAIN.len() + roots_bytes.len());
+        let mut bundle_id_preimage = Vec::with_capacity(BUNDLE_ID_DOMAIN.len() + roots_bytes.len());
         bundle_id_preimage.extend_from_slice(BUNDLE_ID_DOMAIN);
         bundle_id_preimage.extend_from_slice(roots_bytes);
         let bundle_id = *blake3::hash(&bundle_id_preimage).as_bytes();
@@ -1266,10 +1265,12 @@ impl Bundle {
                     effects,
                 } = &node.kind
                 {
-                    let callee = objects.get(target).ok_or_else(|| BundleError::MissingCallee {
-                        caller: caller_hash.to_hex(),
-                        target: target.to_hex(),
-                    })?;
+                    let callee = objects
+                        .get(target)
+                        .ok_or_else(|| BundleError::MissingCallee {
+                            caller: caller_hash.to_hex(),
+                            target: target.to_hex(),
+                        })?;
                     let callee_body = callee
                         .program
                         .regions
@@ -1339,8 +1340,8 @@ impl Bundle {
         let mut recomputed = Vec::with_capacity(roots.len());
         let mut imports = Vec::with_capacity(roots.len());
         for r in &roots {
-            let imp = derive_root_imports_from_map(r.hash, &objects)
-                .map_err(BundleError::Hygiene)?;
+            let imp =
+                derive_root_imports_from_map(r.hash, &objects).map_err(BundleError::Hygiene)?;
             recomputed.push(imp.clone());
             imports.push((r.name.clone(), imp));
         }
@@ -1441,7 +1442,11 @@ impl Bundle {
         let mut objects_imported = 0usize;
         for hash in order {
             let prog = &self.objects[&hash];
-            let existed = store.root().join("objects").join(format!("{}.bin", hash.to_hex())).exists();
+            let existed = store
+                .root()
+                .join("objects")
+                .join(format!("{}.bin", hash.to_hex()))
+                .exists();
             store.put(prog)?;
             if !existed {
                 objects_imported += 1;
@@ -1543,13 +1548,14 @@ impl Bundle {
         map
     }
 
-    pub fn select_root(&self, root_name: Option<&str>) -> Result<(&BundleRoot, &CommittedProgram, &RootImports), BundleError> {
+    pub fn select_root(
+        &self,
+        root_name: Option<&str>,
+    ) -> Result<(&BundleRoot, &CommittedProgram, &RootImports), BundleError> {
         let chosen = match root_name {
-            Some(name) => self
-                .roots
-                .iter()
-                .find(|r| r.name == name)
-                .ok_or_else(|| BundleError::InvalidArgument(format!("root '{name}' not found in bundle")))?,
+            Some(name) => self.roots.iter().find(|r| r.name == name).ok_or_else(|| {
+                BundleError::InvalidArgument(format!("root '{name}' not found in bundle"))
+            })?,
             None => {
                 if self.roots.len() == 1 {
                     &self.roots[0]
@@ -1668,7 +1674,7 @@ fn parse_signatures_section(bytes: &[u8]) -> Result<Vec<BundleSignature>, Bundle
             "SIGNATURES count {count} exceeds section length"
         )));
     }
-        let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let alg = cur.read_u16()?;
         let pk_len = cur.read_u32()? as usize;
@@ -1707,9 +1713,7 @@ fn extract_preserved_ancillary(raw: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, Bundle
         let kind = u16::from_le_bytes([raw[base], raw[base + 1]]);
         let offset = u64::from_le_bytes(raw[base + 2..base + 10].try_into().unwrap()) as usize;
         let len = u64::from_le_bytes(raw[base + 10..base + 18].try_into().unwrap()) as usize;
-        if !is_critical_section(kind)
-            && !matches!(kind, SEC_NAMES | SEC_SIGNATURES | SEC_META)
-        {
+        if !is_critical_section(kind) && !matches!(kind, SEC_NAMES | SEC_SIGNATURES | SEC_META) {
             out.push((kind, raw[offset..offset + len].to_vec()));
         }
     }
@@ -1808,6 +1812,9 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(h_a, make_caller(h_b, h_a));
         map.insert(h_b, make_caller(h_a, h_b));
-        assert!(matches!(check_call_dag(&map), Err(BundleError::CallCycle(_))));
+        assert!(matches!(
+            check_call_dag(&map),
+            Err(BundleError::CallCycle(_))
+        ));
     }
 }

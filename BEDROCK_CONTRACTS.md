@@ -167,7 +167,7 @@ Two rules keep hardware support from turning into Rust's "everything is `unsafe`
 | Bounded peripherals | `HW` | The physical world (a motor, an LED) but **not** Binaric's guarantees | GPIO, PWM, ADC, I2C, SPI, UART, timers, NVS | Grantable per instance |
 | Raw hardware | `RAW` | **The model itself**: can write arbitrary memory, forge caps, overwrite the VM (DMA is a bus master; most MCUs have no IOMMU) | MMIO, port I/O, DMA, PCIe config space | **Never granted by default**; explicit per-device opt-in |
 
-> **Status (v0.7b):** shipped `HW`/`RAW` bits, `PeriphCall`, `Cap<Pin(n)>`, `gpio_set`/`gpio_get` (Interp, BIRC, `no_std` VM; LLVM refuses hardware caps), `IMPORTS` coverage, `run --allow-pin <n>`, **device policy + board files** (`src/device.rs`, `devices/`), `binaric device check`, `run --policy` / `--ota-stage`, **`ota_apply`** (`Cap<Ota>`, contract `binaric.ota.apply/1`, error codes 1 malformed / 2 effect denied / 3 cap or pin denied / 4 signature / 5 no policy), and the `no_std` pin gate (`PinSet` + `OtaSlotManager::with_pins`, `EmbedError::PinDenied`). **PWM / I2C / SPI** shipped on the same rails: `Cap<Pwm(ch)>` / `Cap<I2c(bus)>` / `Cap<Spi(dev)>` (families 3/4/5), `pwm_set(cap, freq_hz, duty_bp) -> (cap, ok, err)`, `i2c_xfer(cap, addr, write, read_len) -> (cap, ok, read, err)` (write then repeated-start read), `spi_xfer(cap, tx) -> (cap, ok, rx, err)` (full duplex); errors are values (`EINVAL` 22, `ENXIO` 6, `ENOSYS` 38). Granting an I2C bus grants every address on it; an SPI `dev` is a slot the host maps to bus + chip-select. Policies list them in `caps` (`"pwm:0"`), board files declare `pwm_channels` / `i2c_buses` / `spi_devices`, `run --allow-hw <cap>` grants them ad hoc, and the `no_std` gate is `HwGrants` / `OtaSlotManager::with_hw` (`EmbedError::HwDenied`). The `no_std` VM stores pins as `u8` (RV32 stack), so images naming pin >= 256 are rejected at load. Not yet: other peripherals, any `RAW` contract, signature checks inside the `no_std` OTA path (the std host checks `.bnr` signatures; on-device images are BIRC). ESP32-S3: `firmware/esp32s3` runs on silicon (Freenove FNK0104): `gpio_set`/`gpio_get` on esp-hal `Flex` pins, then `pwm_set` on LEDC (breathing backlight, `pwm:0`), then **audio**: `Cap<Audio(out)>` (family 6) and `tone_play(cap, freq_hz, duration_ms, volume_bp) -> (cap, ok, err)` (sine; `freq_hz == 0` is a rest; returns once queued; `EINVAL` outside 0..=20000 Hz / 0..=10000 ms / 0..=10000 bp). On the FNK0104 the host brings up the ES8311 codec over I2C and streams 16 kHz 16-bit I2S from a DMA ring; the Binaric app sequences a 32-step song from a bytes table and is hot-swapped an octave up. Board files declare `audio_outputs`, policies grant `"audio:0"`, `run --allow-hw audio:0`. Each firmware revision gives only granted instances a driver, rejects apps naming anything else, and hot-swaps over OTA. I2C/SPI are not yet exposed to apps on hardware (the firmware uses the I2C bus itself for the codec). Raw PCM output (`audio_write(cap, bytes)`) is the obvious next audio contract.
+> **Status (v0.7b):** shipped `HW`/`RAW` bits, `PeriphCall`, `Cap<Pin(n)>`, `gpio_set`/`gpio_get` (Interp, BIRC, `no_std` VM; LLVM refuses hardware caps), `IMPORTS` coverage, `run --allow-pin <n>`, **device policy + board files** (`src/device.rs`, `devices/`), `binaric device check`, `run --policy` / `--ota-stage`, **`ota_apply`** (`Cap<Ota>`, contract `binaric.ota.apply/1`, error codes 1 malformed / 2 effect denied / 3 cap or pin denied / 4 signature / 5 no policy), and the `no_std` pin gate (`PinSet` + `OtaSlotManager::with_pins`, `EmbedError::PinDenied`). **PWM / I2C / SPI** shipped on the same rails: `Cap<Pwm(ch)>` / `Cap<I2c(bus)>` / `Cap<Spi(dev)>` (families 3/4/5), `pwm_set(cap, freq_hz, duty_bp) -> (cap, ok, err)`, `i2c_xfer(cap, addr, write, read_len) -> (cap, ok, read, err)` (write then repeated-start read), `spi_xfer(cap, tx) -> (cap, ok, rx, err)` (full duplex); errors are values (`EINVAL` 22, `ENXIO` 6, `ENOSYS` 38). Granting an I2C bus grants every address on it; an SPI `dev` is a slot the host maps to bus + chip-select. Policies list them in `caps` (`"pwm:0"`), board files declare `pwm_channels` / `i2c_buses` / `spi_devices`, `run --allow-hw <cap>` grants them ad hoc, and the `no_std` gate is `HwGrants` / `OtaSlotManager::with_hw` (`EmbedError::HwDenied`). The `no_std` VM stores pins as `u8` (RV32 stack), so images naming pin >= 256 are rejected at load. Not yet: other peripherals, any `RAW` contract, signature checks inside the `no_std` OTA path (the std host checks `.bnr` signatures; on-device images are BIRC). ESP32-S3: `firmware/esp32s3` runs on silicon (Freenove FNK0104): `gpio_set`/`gpio_get` on esp-hal `Flex` pins, then `pwm_set` on LEDC (breathing backlight, `pwm:0`), then **audio**: `Cap<Audio(out)>` (family 6) and `tone_play(cap, freq_hz, duration_ms, volume_bp) -> (cap, ok, err)` (sine; `freq_hz == 0` is a rest; returns once queued; `EINVAL` outside 0..=20000 Hz / 0..=10000 ms / 0..=10000 bp). On the FNK0104 the host brings up the ES8311 codec over I2C and streams 16 kHz 16-bit I2S from a DMA ring; the Binaric app sequences a 32-step song from a bytes table and is hot-swapped an octave up. Board files declare `audio_outputs`, policies grant `"audio:0"`, `run --allow-hw audio:0`. Then **addressable LEDs**: `Cap<Led(strip)>` (family 7) and `led_write(cap, rgb) -> (cap, ok, err)` (R, G, B per pixel; `EINVAL` unless whole pixels that fit the strip; board files declare `led_strips`). On the FNK0104 the host drives the WS2812 on GPIO42 with RMT and latches each colour when the queued audio is down to ~25 ms, so a `disco_tick` app holding both `audio:0` and `led:0` lights each note in time with the sound. Each firmware revision gives only granted instances a driver, rejects apps naming anything else, and hot-swaps over OTA. I2C/SPI are not yet exposed to apps on hardware (the firmware uses the I2C bus itself for the codec). Raw PCM output (`audio_write(cap, bytes)`) is the obvious next audio contract.
 
 #### Caps
 
@@ -178,6 +178,7 @@ Each peripheral is a **nominal, host-minted** cap, one per instance actually gra
 | `Cap<Pin(n)>` | HW | GPIO number |
 | `Cap<Pwm(ch)>`, `Cap<Adc(ch)>` | HW | channel |
 | `Cap<Audio(out)>` | HW | audio output (codec, sample rate and DMA are the host's) |
+| `Cap<Led(strip)>` | HW | addressable-LED strip (colour order and timing are the host's) |
 | `Cap<I2c(bus)>`, `Cap<Spi(bus)>`, `Cap<Uart(port)>` | HW | bus / port |
 | `Cap<Nvs>`, `Cap<Ota>` | HW | none |
 | `Cap<Mmio(region)>` | RAW | index into the board file's region table (never a raw address in the type) |
@@ -193,6 +194,7 @@ Contracts are generic over the instance: the node carries the `param`, so its ty
 | `gpio_set` / `gpio_get` | `(Cap<Pin(n)>, Bool) -> (Cap<Pin(n)>)` / `(Cap<Pin(n)>) -> (Cap<Pin(n)>, Bool)` | HW | Preserve |
 | `pwm_set`, `adc_read` | per-channel cap, `I64` duty / sample | HW | Preserve |
 | `tone_play` | `(Cap<Audio(n)>, I64 freq_hz, I64 duration_ms, I64 volume_bp) -> (Cap, Bool, I64)` | HW | Preserve |
+| `led_write` | `(Cap<Led(n)>, Bytes rgb) -> (Cap, Bool, I64)` | HW | Preserve |
 | `i2c_xfer` / `spi_xfer` / `uart_*` | `(Cap<Bus>, Bytes) -> (Cap<Bus>, Bool, Bytes, I64)` | HW | Preserve |
 | `timer_wait`, `watchdog_feed` | monotonic, hardware-backed | HW | Preserve |
 | `nvs_get` / `nvs_set` | `Cap<Nvs>`, triples | HW | Preserve |
@@ -202,6 +204,17 @@ Contracts are generic over the instance: the node carries the `param`, so its ty
 | `dma_submit` | `Cap<Dma(ch)>` + descriptors | RAW | Preserve |
 | `wifi_*`, `ble_*` | yields `Cap<Net>` | NET | MintDerived |
 | `deep_sleep`, `reset` | | HW | Preserve |
+
+#### Ordering across devices
+
+Each cap is its own linear chain, so effects on **one** device are totally ordered, and effects on
+**different** devices are not ordered at all: the graph says nothing about whether the LED write
+or the tone comes first, and the engines are free to pick (the BIRC scheduler ran a whole LED
+chain before the audio chain). When real-time order matters across devices, say it as data
+flow: feed one contract's output into the next one's input. The disco apps thread each step's
+`err` through `err & 0` into the next step's argument, which forces LED on, then the note, then
+LED off, then the rest, on every engine. That is honest but idiomatic. A first-class sequencing
+form (e.g. a `seq` node joining caps) is the cleaner fix and is on the list.
 
 #### Device policy and OTA
 

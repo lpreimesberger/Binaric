@@ -163,6 +163,7 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
         ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(*n).expect("embed hw instances are u8")),
         ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(*n).expect("embed hw instances are u8")),
         ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(*n).expect("embed hw instances are u8")),
+        ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(*n).expect("embed hw instances are u8")),
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),
     }

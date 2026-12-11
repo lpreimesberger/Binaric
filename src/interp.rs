@@ -299,6 +299,11 @@ pub trait HostEnv {
         let _ = (out, freq_hz, duration_ms, volume_bp);
         (false, ERRNO_ENOSYS)
     }
+    /// Latches `rgb.len() / 3` pixels on addressable-LED strip `strip`. `(ok, errno)`.
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        let _ = (strip, rgb);
+        (false, ERRNO_ENOSYS)
+    }
     /// I2C write-then-read on `bus` to 7-bit `addr`. `(ok, read_bytes, errno)`.
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
         let _ = (bus, addr, write, read_len);
@@ -698,6 +703,10 @@ impl HostEnv for RecordingHost {
 
     fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
         self.periph.tone_play(out, freq_hz, duration_ms, volume_bp)
+    }
+
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        self.periph.led_write(strip, rgb)
     }
 
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
@@ -1973,6 +1982,11 @@ fn eval_periph_call(
             let (ok, err) = host.tone_play(param, freq, dur, vol);
             Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
         }
+        PeriphOp::LedWrite => {
+            let rgb = extract_bytes(&inputs[1], "led_write", 1)?;
+            let (ok, err) = host.led_write(param, rgb);
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
         PeriphOp::I2cXfer => {
             let addr = extract_i64(&inputs[1], "i2c_xfer", 1)?;
             let write = extract_bytes(&inputs[2], "i2c_xfer", 2)?;
@@ -1998,6 +2012,8 @@ pub const ERRNO_ENXIO: i64 = 6;
 pub const ERRNO_EINVAL: i64 = 22;
 pub const ERRNO_ENOSYS: i64 = 38;
 /// Largest simulated I2C read.
+/// Longest strip the simulated hosts accept.
+pub const LED_SIM_MAX_PIXELS: usize = 1024;
 pub const I2C_SIM_MAX_READ: i64 = 4096;
 
 /// One simulated I2C device: a 256-byte register file with an auto-incrementing pointer.
@@ -2023,15 +2039,25 @@ impl Default for I2cRegDevice {
 ///   pointer, later bytes are stored there; reads return `read_len` bytes from the pointer.
 /// - SPI: loopback (`rx == tx`).
 /// - Audio: `tone_play` validates its ranges (`EINVAL`) and records `(out, freq, ms, vol)`.
+/// - LED strips: `led_write` needs whole pixels, at most `LED_SIM_MAX_PIXELS`; records frames.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PeriphSim {
     pub pwm: BTreeMap<u16, (i64, i64)>,
     pub tones: Vec<(u16, i64, i64, i64)>,
+    pub led_frames: Vec<(u16, Vec<u8>)>,
     pub i2c_devices: BTreeMap<(u16, u8), I2cRegDevice>,
     pub spi_log: Vec<(u16, Vec<u8>)>,
 }
 
 impl PeriphSim {
+    pub fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        if rgb.len() % 3 != 0 || rgb.len() / 3 > LED_SIM_MAX_PIXELS {
+            return (false, ERRNO_EINVAL);
+        }
+        self.led_frames.push((strip, rgb.to_vec()));
+        (true, 0)
+    }
+
     pub fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
         if !(0..=20_000).contains(&freq_hz)
             || !(0..=10_000).contains(&duration_ms)

@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 7] = [
+const APPS: [&str; 9] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -21,6 +21,8 @@ const APPS: [&str; 7] = [
     "breathe_tick_v2",
     "ode_tick",
     "ode_tick_v2",
+    "disco_tick",
+    "disco_tick_v2",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
@@ -30,6 +32,7 @@ const GRANTS: HwGrants = HwGrants {
     i2c: 0,
     spi: 0,
     audio: 0,
+    led: 0,
 };
 
 fn app_path(name: &str, ext: &str) -> PathBuf {
@@ -135,6 +138,7 @@ const BREATHE_GRANTS: HwGrants = HwGrants {
     i2c: 0,
     spi: 0,
     audio: 0,
+    led: 0,
 };
 
 #[derive(Default)]
@@ -219,6 +223,7 @@ const SPEAKER_GRANTS: HwGrants = HwGrants {
     i2c: 0,
     spi: 0,
     audio: 1,
+    led: 0,
 };
 
 #[derive(Default)]
@@ -355,4 +360,117 @@ fn tone_play_ranges_and_board_audio_outputs() {
     let err = DevicePolicy::load(&tmp).unwrap_err();
     let _ = std::fs::remove_file(&tmp);
     assert!(err.to_string().contains("audio output 1"), "{err}");
+}
+
+#[derive(Default)]
+struct DiscoHost {
+    /// `(event, value)`: `("tone", freq)` or `("led", 0xRRGGBB)`, in call order.
+    events: Vec<(&'static str, i64)>,
+}
+
+impl EmbedHost for DiscoHost {
+    fn stdout_write(&mut self, _msg: &str) {}
+    fn kv_get(&mut self, _key: &str) -> i64 {
+        0
+    }
+    fn kv_put(&mut self, _key: &str, _val: i64) {}
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn tone_play(&mut self, _out: u16, freq_hz: i64, _duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
+        self.events.push(("tone", freq_hz));
+        (true, 0)
+    }
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        assert_eq!((strip, rgb.len()), (0, 3));
+        self.events.push(("led", i64::from(rgb[0]) << 16 | i64::from(rgb[1]) << 8 | i64::from(rgb[2])));
+        (true, 0)
+    }
+}
+
+#[test]
+fn esp32s3_disco_led_follows_the_song() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, RecordingHost};
+    use binaric::ir::ResourceId as StdId;
+
+    let src = std::fs::read_to_string(app_path("disco_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+    let mut h_interp = RecordingHost::default();
+    let mut h_birc = RecordingHost::default();
+    for t in 0..32 {
+        let args = vec![StdArg::Cap(StdId::Audio(0)), StdArg::Cap(StdId::Led(0)), StdArg::I64(t)];
+        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
+        assert_eq!(a, b);
+    }
+    assert_eq!(h_interp.periph.led_frames, h_birc.periph.led_frames);
+    assert_eq!(h_interp.periph.tones, h_birc.periph.tones);
+    assert_eq!(h_interp.periph.led_frames.len(), 64);
+
+    // Firmware policy: audio:0 + led:0. The audio-only song is a subset and loads; a device
+    // granting only audio refuses the disco app (it names led:0).
+    let disco_grants = HwGrants { led: 1, ..SPEAKER_GRANTS };
+    let mut audio_only: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(SPEAKER_GRANTS);
+    assert!(matches!(
+        audio_only.install_initial(&birc("disco_tick")).unwrap_err(),
+        EmbedError::HwDenied { family: 7, instance: 0 }
+    ));
+    let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(disco_grants);
+    mgr.install_initial(&birc("ode_tick")).unwrap();
+    let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(disco_grants);
+    mgr.install_initial(&birc("disco_tick")).unwrap();
+
+    let mut host = DiscoHost::default();
+    let mut scratch: VmScratch<64, 64> = VmScratch::new();
+    let mut step = |mgr: &mut OtaSlotManager<1024>, host: &mut DiscoHost, t: i64| {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let out = vm_exec(
+            &img,
+            &[HostArg::Cap(ResourceId::Audio(0)), HostArg::Cap(ResourceId::Led(0)), HostArg::I64(t)],
+            host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        assert!(matches!(
+            out.as_slice(),
+            [
+                HostResult::Cap(ResourceId::Audio(0)),
+                HostResult::Cap(ResourceId::Led(0)),
+                HostResult::Bool(true),
+                HostResult::I64(0)
+            ]
+        ));
+        mgr.end_frame_quiescent();
+    };
+    for t in [0, 3, 30] {
+        step(&mut mgr, &mut host, t);
+    }
+    // Colour on, note, dark, rest. E5 = warm yellow, G5 = blue, the closing rests stay dark.
+    assert_eq!(
+        host.events,
+        [
+            ("led", 0x201c00), ("tone", 659), ("led", 0), ("tone", 0),
+            ("led", 0x001028), ("tone", 784), ("led", 0), ("tone", 0),
+            ("led", 0), ("tone", 0), ("led", 0), ("tone", 0),
+        ]
+    );
+
+    // v2: an octave up, cool palette.
+    assert!(matches!(
+        mgr.apply_ota(&birc("disco_tick_v2")),
+        Ok(OtaApplyOutcome::SwappedImmediately(_))
+    ));
+    host.events.clear();
+    step(&mut mgr, &mut host, 32);
+    assert_eq!(host.events[..2], [("led", 0x24001e), ("tone", 1318)]);
+
+    // The std sim refuses strips that aren't whole pixels.
+    let mut sim = binaric::interp::PeriphSim::default();
+    assert_eq!(sim.led_write(0, &[1, 2]), (false, 22));
+    assert_eq!(sim.led_write(0, &[1, 2, 3, 4, 5, 6]), (true, 0));
 }

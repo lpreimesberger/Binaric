@@ -129,6 +129,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8")),
     }
 }
 

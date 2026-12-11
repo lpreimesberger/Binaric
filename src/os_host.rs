@@ -252,6 +252,13 @@ impl HostEnv for OsHost {
         r
     }
 
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        let r = self.periph.led_write(strip, rgb);
+        let hex: String = rgb.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("[led sim] strip {strip} <- #{hex} ({} px) -> {r:?}", rgb.len() / 3);
+        r
+    }
+
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
         let r = self.periph.i2c_xfer(bus, addr, write, read_len);
         eprintln!(

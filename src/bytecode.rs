@@ -4430,6 +4430,13 @@ fn vm_run_frame(
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
                     }
+                    PeriphOp::LedWrite => {
+                        let rgb = read_bytes(&regs, inputs[1], image, pc, "led_write rgb")?;
+                        let (ok, err) = host.led_write(*param, &rgb);
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
+                    }
                     PeriphOp::I2cXfer | PeriphOp::SpiXfer => {
                         let (ok, data, err) = if *op == PeriphOp::I2cXfer {
                             let addr = read_i64(&regs, inputs[1], image, pc, "i2c_xfer addr")?;

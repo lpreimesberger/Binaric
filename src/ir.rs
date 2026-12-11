@@ -109,6 +109,8 @@ pub const CAP_FAMILY_I2C: u8 = 4;
 pub const CAP_FAMILY_SPI: u8 = 5;
 /// `param` = audio output (speaker / line out; the host owns codec, sample rate and DMA).
 pub const CAP_FAMILY_AUDIO: u8 = 6;
+/// `param` = addressable-LED strip (WS2812-style; pixel count and timing are the host's).
+pub const CAP_FAMILY_LED: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
@@ -145,6 +147,8 @@ pub enum ResourceId {
     Spi(u16),
     /// `Cap<Audio(out)>`: one audio output (HW tier).
     Audio(u16),
+    /// `Cap<Led(strip)>`: one addressable-LED strip (HW tier).
+    Led(u16),
 }
 
 impl ResourceId {
@@ -221,6 +225,10 @@ impl ResourceId {
                 family: CAP_FAMILY_AUDIO,
                 param: *n,
             },
+            ResourceId::Led(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_LED,
+                param: *n,
+            },
         }
     }
 
@@ -261,6 +269,7 @@ impl ResourceId {
             CAP_FAMILY_I2C => Some(ResourceId::I2c(param)),
             CAP_FAMILY_SPI => Some(ResourceId::Spi(param)),
             CAP_FAMILY_AUDIO => Some(ResourceId::Audio(param)),
+            CAP_FAMILY_LED => Some(ResourceId::Led(param)),
             _ => None,
         }
     }
@@ -274,6 +283,7 @@ impl ResourceId {
                 | ResourceId::I2c(_)
                 | ResourceId::Spi(_)
                 | ResourceId::Audio(_)
+                | ResourceId::Led(_)
                 | ResourceId::Ota
         )
     }
@@ -285,6 +295,7 @@ impl ResourceId {
             ResourceId::I2c(n) => return std::borrow::Cow::Owned(format!("i2c:{n}")),
             ResourceId::Spi(n) => return std::borrow::Cow::Owned(format!("spi:{n}")),
             ResourceId::Audio(n) => return std::borrow::Cow::Owned(format!("audio:{n}")),
+            ResourceId::Led(n) => return std::borrow::Cow::Owned(format!("led:{n}")),
             _ => {}
         }
         std::borrow::Cow::Borrowed(self.static_name())
@@ -297,6 +308,7 @@ impl ResourceId {
             ResourceId::I2c(_) => "i2c",
             ResourceId::Spi(_) => "spi",
             ResourceId::Audio(_) => "audio",
+            ResourceId::Led(_) => "led",
             ResourceId::Stdout => "stdout",
             ResourceId::Kv => "kv",
             ResourceId::Secret => "secret",
@@ -365,6 +377,7 @@ impl ResourceId {
                     "i2c" => Some(ResourceId::I2c(n)),
                     "spi" => Some(ResourceId::Spi(n)),
                     "audio" => Some(ResourceId::Audio(n)),
+                    "led" => Some(ResourceId::Led(n)),
                     _ => None,
                 }
             }
@@ -1531,6 +1544,10 @@ pub enum PeriphOp {
     /// sample rate, codec and DMA. `freq_hz` 0..=20000, `duration_ms` 0..=10000, `volume_bp`
     /// 0..=10000, else `EINVAL`.
     TonePlay,
+    /// `(Cap<Led(strip)>, Bytes rgb) -> (Cap, Bool, I64 err)`: latch `rgb.len() / 3` pixels
+    /// (R, G, B per pixel, from the first pixel); the host handles colour order and timing.
+    /// `EINVAL` unless `rgb.len()` is a multiple of 3 and fits the strip.
+    LedWrite,
 }
 
 impl PeriphOp {
@@ -1541,6 +1558,7 @@ impl PeriphOp {
         PeriphOp::I2cXfer,
         PeriphOp::SpiXfer,
         PeriphOp::TonePlay,
+        PeriphOp::LedWrite,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1551,6 +1569,7 @@ impl PeriphOp {
             PeriphOp::I2cXfer => "i2c_xfer",
             PeriphOp::SpiXfer => "spi_xfer",
             PeriphOp::TonePlay => "tone_play",
+            PeriphOp::LedWrite => "led_write",
         }
     }
 
@@ -1566,6 +1585,7 @@ impl PeriphOp {
             PeriphOp::I2cXfer => "binaric.hw.i2c_xfer/1",
             PeriphOp::SpiXfer => "binaric.hw.spi_xfer/1",
             PeriphOp::TonePlay => "binaric.hw.tone_play/1",
+            PeriphOp::LedWrite => "binaric.hw.led_write/1",
         }
     }
 
@@ -1581,6 +1601,7 @@ impl PeriphOp {
             PeriphOp::I2cXfer => 3,
             PeriphOp::SpiXfer => 4,
             PeriphOp::TonePlay => 5,
+            PeriphOp::LedWrite => 6,
         }
     }
 
@@ -1592,6 +1613,7 @@ impl PeriphOp {
             3 => Some(PeriphOp::I2cXfer),
             4 => Some(PeriphOp::SpiXfer),
             5 => Some(PeriphOp::TonePlay),
+            6 => Some(PeriphOp::LedWrite),
             _ => None,
         }
     }
@@ -1604,6 +1626,7 @@ impl PeriphOp {
             PeriphOp::I2cXfer => ResourceId::I2c(param),
             PeriphOp::SpiXfer => ResourceId::Spi(param),
             PeriphOp::TonePlay => ResourceId::Audio(param),
+            PeriphOp::LedWrite => ResourceId::Led(param),
         }
     }
 
@@ -1616,6 +1639,7 @@ impl PeriphOp {
             PeriphOp::I2cXfer => vec![cap, Type::I64, Type::Bytes, Type::I64],
             PeriphOp::SpiXfer => vec![cap, Type::Bytes],
             PeriphOp::TonePlay => vec![cap, Type::I64, Type::I64, Type::I64],
+            PeriphOp::LedWrite => vec![cap, Type::Bytes],
         }
     }
 
@@ -1624,7 +1648,9 @@ impl PeriphOp {
         match self {
             PeriphOp::GpioSet => vec![cap],
             PeriphOp::GpioGet => vec![cap, Type::Bool],
-            PeriphOp::PwmSet | PeriphOp::TonePlay => vec![cap, Type::Bool, Type::I64],
+            PeriphOp::PwmSet | PeriphOp::TonePlay | PeriphOp::LedWrite => {
+                vec![cap, Type::Bool, Type::I64]
+            }
             PeriphOp::I2cXfer | PeriphOp::SpiXfer => {
                 vec![cap, Type::Bool, Type::Bytes, Type::I64]
             }

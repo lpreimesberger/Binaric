@@ -105,6 +105,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8")),
     }
 }
 
@@ -141,6 +142,7 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::I2c(n) => ResourceId::I2c(u16::from(n)),
         EmbedResourceId::Spi(n) => ResourceId::Spi(u16::from(n)),
         EmbedResourceId::Audio(n) => ResourceId::Audio(u16::from(n)),
+        EmbedResourceId::Led(n) => ResourceId::Led(u16::from(n)),
     }
 }
 

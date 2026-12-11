@@ -1,18 +1,21 @@
 //! Binaric on a real ESP32-S3: the `#![no_std]` XIP BIRC VM playing music through the board's
-//! ES8311 codec (I2S + DMA via esp-hal). The Binaric app sequences the notes; the host owns
-//! the codec, the sample rate and the DMA ring, and synthesizes each `tone_play`.
+//! ES8311 codec (I2S + DMA via esp-hal) and lighting its WS2812 RGB LED (RMT) in time with it.
+//! The Binaric app sequences notes and colours; the host owns the codec, the sample rate, the
+//! DMA ring and the LED timing.
 //!
 //! What this firmware demonstrates, in order:
-//! 1. The device policy is compiled in: effect `HW`, capability `audio:0`, nothing else. The
-//!    host builds only the audio path (I2S0 + codec + amp enable).
-//! 2. `breathe_tick` (wants `pwm:0`) and `rogue_pin` (wants pin 6) are rejected at load.
-//! 3. `ode_tick` (v1) installs; each tick plays one note of a 32-step song table held in the
-//!    image (`tone_play(audio:0, freq, ms, volume)`, then a short rest).
-//! 4. After one pass, `ode_tick_v2` (an octave up) is applied as an OTA at a quiescent
-//!    boundary; the music continues without a reset.
+//! 1. The device policy is compiled in: effect `HW`, capabilities `audio:0` and `led:0`,
+//!    nothing else. The host builds only those two paths.
+//! 2. `ode_tick` (audio only, still well-formed) installs fine; `breathe_tick` (wants `pwm:0`)
+//!    and `rogue_pin` (wants pin 6) are rejected at load.
+//! 3. `disco_tick` (v1) replaces it: each tick lights the note's colour, plays the note, goes
+//!    dark for a short rest. Warm palette.
+//! 4. After one pass, `disco_tick_v2` (an octave up, cool palette) is applied as an OTA at a
+//!    quiescent boundary; the show continues without a reset.
 //!
 //! Target board: Freenove FNK0104 (ESP32-S3, 2.8" ILI9341). Audio: ES8311 at I2C 0x18 on
 //! SDA 16 / SCL 15; I2S MCLK 4, BCLK 5, WS 7, DOUT 8; amplifier enable GPIO1 (active low).
+//! RGB LED: one WS2812 on GPIO42 (GRB, driven by RMT channel 0).
 #![no_std]
 #![no_main]
 #![deny(
@@ -36,6 +39,7 @@ use esp_hal::{
     i2c::master::{Config as I2cConfig, I2c},
     i2s::master::{Channels, DataFormat, I2s, I2sTxDmaTransfer, TdmConfig},
     main,
+    rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator},
     time::{Instant, Rate},
     Blocking,
 };
@@ -44,12 +48,14 @@ use esp_println::println;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 static ODE_V1: &[u8] = include_bytes!("../../apps/ode_tick.birc");
-static ODE_V2: &[u8] = include_bytes!("../../apps/ode_tick_v2.birc");
+static DISCO_V1: &[u8] = include_bytes!("../../apps/disco_tick.birc");
+static DISCO_V2: &[u8] = include_bytes!("../../apps/disco_tick_v2.birc");
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
-/// The compiled-in device policy (mirror of `devices/policies/fnk0104-speaker.policy.json`).
+/// The compiled-in device policy (mirror of `devices/policies/fnk0104-disco.policy.json`).
 const SPEAKER: u8 = 0;
+const RGB_LED: u8 = 0;
 const ALLOWED_EFFECTS: u64 = EFFECT_HW;
 const GRANTS: HwGrants = HwGrants {
     pins: PinSet::NONE,
@@ -57,9 +63,21 @@ const GRANTS: HwGrants = HwGrants {
     i2c: 0,
     spi: 0,
     audio: 1 << SPEAKER,
+    led: 1 << RGB_LED,
 };
 
 const SAMPLE_RATE: u32 = 16_000;
+/// DMA ring: ~0.5 s of 16-bit stereo, so slow logging can't starve the I2S.
+const RING_BYTES: usize = 32_000;
+/// DMA descriptor size: 5 ms of audio. `available_bytes` only counts whole descriptors, so
+/// this is the granularity of "how much audio is still queued".
+const RING_CHUNK: usize = (SAMPLE_RATE as usize / 200) * 4;
+/// `led_write` latches once the queued audio is down to ~25 ms (5 descriptors), so the colour
+/// changes when the sound does (not ~0.5 s early) without letting the DMA run dry.
+const LED_SYNC_BYTES: usize = 5 * RING_CHUNK;
+/// One WS2812 pixel on this board.
+const LED_PIXELS: usize = 1;
+static SILENCE: [u8; 400] = [0; 400];
 const ES8311_ADDR: u8 = 0x18;
 const ERRNO_EIO: i64 = 5;
 const ERRNO_ENXIO: i64 = 6;
@@ -82,9 +100,16 @@ const SINE: [i16; 64] = [
 
 type TxTransfer<'d> = I2sTxDmaTransfer<'d, Blocking, DmaTxStreamBuf>;
 
-/// esp-hal backed host: one audio output, which is all the policy grants.
+/// WS2812 bit timings at 80 MHz RMT ticks (12.5 ns): 0 = 0.4/0.85 us, 1 = 0.8/0.45 us.
+const WS_BIT0: PulseCode = PulseCode::new(Level::High, 32, Level::Low, 68);
+const WS_BIT1: PulseCode = PulseCode::new(Level::High, 64, Level::Low, 36);
+
+/// esp-hal backed host: one audio output and one LED strip, which is all the policy grants.
 struct Esp32S3Host<'d> {
-    tx: TxTransfer<'d>,
+    /// Always `Some` outside `restart_audio`.
+    tx: Option<TxTransfer<'d>>,
+    led: Option<Channel<'d, Blocking, Tx>>,
+    led_writes: u32,
     /// DDS phase accumulator (top 6 bits index `SINE`); continuous across notes, so note
     /// boundaries do not click.
     phase: u32,
@@ -92,22 +117,39 @@ struct Esp32S3Host<'d> {
     underruns: u32,
 }
 
-impl Esp32S3Host<'_> {
+impl<'d> Esp32S3Host<'d> {
+    fn tx(&mut self) -> &mut TxTransfer<'d> {
+        self.tx.as_mut().expect("audio stream is only taken inside restart_audio")
+    }
+
+    /// The DMA ran dry and stopped: take the stream back, refill it with silence, restart.
+    fn restart_audio(&mut self) -> Result<(), ()> {
+        self.underruns += 1;
+        let (i2s_tx, mut ring) = self.tx.take().ok_or(())?.stop();
+        while ring.push(&SILENCE) > 0 {}
+        self.tx = Some(i2s_tx.write(ring).map_err(|_| ())?);
+        Ok(())
+    }
+
+    /// Bytes of audio queued but not yet played.
+    fn queued_bytes(&mut self) -> usize {
+        RING_BYTES.saturating_sub(self.tx().available_bytes())
+    }
+
     /// Queue `frames` stereo frames of a sine at `freq_hz`, amplitude `volume_bp` / 10000.
     fn synth(&mut self, freq_hz: u32, frames: u32, volume_bp: i32) -> Result<(), ()> {
         let step = ((u64::from(freq_hz) << 32) / u64::from(SAMPLE_RATE)) as u32;
         let mut left = frames as usize;
         while left > 0 {
-            if self.tx.available_bytes() < 4 {
-                if self.tx.is_done() {
-                    // The DMA ran dry and stopped: the stream would need a restart.
-                    self.underruns += 1;
-                    return Err(());
+            if self.tx().available_bytes() < 4 {
+                if self.tx().is_done() {
+                    self.restart_audio()?;
                 }
                 continue;
             }
             let phase = &mut self.phase;
-            let pushed = self.tx.push_with(|buf| {
+            let tx = self.tx.as_mut().ok_or(())?;
+            let pushed = tx.push_with(|buf| {
                 let n = core::cmp::min(buf.len() / 4, left);
                 for frame in buf[..n * 4].as_chunks_mut::<4>().0 {
                     let s = if step == 0 {
@@ -140,6 +182,42 @@ impl EmbedHost for Esp32S3Host<'_> {
     }
     fn mono_now_ns(&mut self) -> i64 {
         Instant::now().duration_since_epoch().as_micros() as i64 * 1_000
+    }
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        if strip != u16::from(RGB_LED) {
+            return (false, ERRNO_ENXIO);
+        }
+        if !rgb.len().is_multiple_of(3) || rgb.len() / 3 > LED_PIXELS {
+            return (false, ERRNO_EINVAL);
+        }
+        let Some(px) = rgb.get(..3) else {
+            return (true, 0); // zero pixels: nothing to latch
+        };
+        // Line the colour up with the audio: wait for the queued sound to drain.
+        while self.queued_bytes() > LED_SYNC_BYTES && !self.tx().is_done() {}
+        let mut codes = [PulseCode::end_marker(); 25];
+        for (i, byte) in [px[1], px[0], px[2]].into_iter().enumerate() {
+            for bit in 0..8 {
+                codes[i * 8 + bit] = if byte & (0x80 >> bit) != 0 { WS_BIT1 } else { WS_BIT0 };
+            }
+        }
+        let Some(ch) = self.led.take() else {
+            return (false, ERRNO_EIO);
+        };
+        let (ch, ok) = match ch.transmit(&codes) {
+            Ok(txn) => match txn.wait() {
+                Ok(ch) => (ch, true),
+                Err((_, ch)) => (ch, false),
+            },
+            Err((_, ch)) => (ch, false),
+        };
+        self.led = Some(ch);
+        if ok {
+            self.led_writes += 1;
+            (true, 0)
+        } else {
+            (false, ERRNO_EIO)
+        }
     }
     fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
         if out != u16::from(SPEAKER) {
@@ -228,7 +306,11 @@ fn run_tick(
     let img = mgr.active_image()?;
     let out = vm_exec(
         &img,
-        &[HostArg::Cap(ResourceId::Audio(SPEAKER)), HostArg::I64(tick)],
+        &[
+            HostArg::Cap(ResourceId::Audio(SPEAKER)),
+            HostArg::Cap(ResourceId::Led(RGB_LED)),
+            HostArg::I64(tick),
+        ],
         host,
         &SliceResolver(&[]),
         scratch,
@@ -236,11 +318,12 @@ fn run_tick(
     );
     let res = match out {
         Ok(o) => match o.as_slice() {
-            [HostResult::Cap(ResourceId::Audio(c)), HostResult::Bool(ok), HostResult::I64(err)]
-                if *c == SPEAKER =>
-            {
-                Ok((*ok, *err))
-            }
+            [
+                HostResult::Cap(ResourceId::Audio(a)),
+                HostResult::Cap(ResourceId::Led(l)),
+                HostResult::Bool(ok),
+                HostResult::I64(err),
+            ] if *a == SPEAKER && *l == RGB_LED => Ok((*ok, *err)),
             _ => Err(EmbedError::ArgMismatch),
         },
         Err(e) => Err(e),
@@ -282,8 +365,8 @@ fn main() -> ! {
         .with_dout(peripherals.GPIO8)
         .build();
     // ~0.5 s ring, pre-filled with silence, so slow logging can't starve the DMA.
-    let mut ring = dma_tx_stream_buffer!(32_000, 4_000);
-    while ring.push(&[0u8; 400]) > 0 {}
+    let mut ring = dma_tx_stream_buffer!(RING_BYTES, RING_CHUNK);
+    while ring.push(&SILENCE) > 0 {}
     let tx = match i2s_tx.write(ring) {
         Ok(t) => t,
         Err(_) => halt("i2s start", EmbedError::ArgMismatch),
@@ -306,14 +389,34 @@ fn main() -> ! {
     }
     amp.set_low();
 
+    // WS2812 on GPIO42 via RMT channel 0 (80 MHz, no divider), dark at boot.
+    let led = match Rmt::new(peripherals.RMT, Rate::from_mhz(80)) {
+        Ok(rmt) => match rmt.channel0.configure_tx(
+            &TxChannelConfig::default()
+                .with_clk_divider(1)
+                .with_idle_output_level(Level::Low)
+                .with_idle_output(true),
+        ) {
+            Ok(ch) => ch.with_pin(peripherals.GPIO42),
+            Err(_) => halt("rmt channel", EmbedError::ArgMismatch),
+        },
+        Err(_) => halt("rmt", EmbedError::ArgMismatch),
+    };
+
     let mut host = Esp32S3Host {
-        tx,
+        tx: Some(tx),
+        led: Some(led),
+        led_writes: 0,
         phase: 0,
         notes: 0,
         underruns: 0,
     };
 
-    println!("binaric-esp32s3: policy effects=HW caps=[audio:{SPEAKER}] pins=[] (audio:0 = ES8311 speaker)");
+    let _ = host.led_write(u16::from(RGB_LED), &[0, 0, 0]);
+    println!(
+        "binaric-esp32s3: policy effects=HW caps=[audio:{SPEAKER}, led:{RGB_LED}] pins=[] \
+         (audio:0 = ES8311 speaker, led:0 = WS2812 on GPIO42)"
+    );
 
     let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     let mut scratch: VmScratch<64, 64> = VmScratch::new();
@@ -322,39 +425,49 @@ fn main() -> ! {
         Err(e) => println!("install breathe_tick (wants pwm:0): REJECTED {e:?}"),
         Ok(_) => halt("breathe_tick was accepted", EmbedError::ArgMismatch),
     }
+    // Audio-only is within policy (a subset of the grants), so the old song still loads...
     match mgr.install_initial(ODE_V1) {
-        Ok(_) => println!("install ode_tick v1: OK ({} B)", ODE_V1.len()),
-        Err(e) => halt("install ode_tick v1", e),
+        Ok(_) => println!("install ode_tick (audio only): OK ({} B)", ODE_V1.len()),
+        Err(e) => halt("install ode_tick", e),
     }
     match mgr.apply_ota(ROGUE_PIN) {
         Err(e) => println!("ota rogue_pin (wants pin 6): REJECTED {e:?}"),
         Ok(_) => halt("rogue_pin was accepted", EmbedError::ArgMismatch),
     }
+    // ...but its signature differs from the disco apps', so this unit starts fresh with disco.
+    let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    match mgr.install_initial(DISCO_V1) {
+        Ok(_) => println!("install disco_tick v1: OK ({} B)", DISCO_V1.len()),
+        Err(e) => halt("install disco_tick v1", e),
+    }
 
     let mut tick: i64 = 0;
     loop {
         if tick == SONG_STEPS {
-            match mgr.apply_ota(ODE_V2) {
+            match mgr.apply_ota(DISCO_V2) {
                 Ok(OtaApplyOutcome::SwappedImmediately(_)) => println!(
-                    "ota ode_tick v2 (octave up) at tick {tick}: SWAPPED (swap_count={})",
+                    "ota disco_tick v2 (octave up, cool palette) at tick {tick}: SWAPPED (swap_count={})",
                     mgr.swap_count
                 ),
                 Ok(OtaApplyOutcome::DeferredUntilQuiescent(_)) => {
-                    println!("ota ode_tick v2 at tick {tick}: DEFERRED")
+                    println!("ota disco_tick v2 at tick {tick}: DEFERRED")
                 }
-                Err(e) => println!("ota ode_tick v2: REJECTED {e:?}"),
+                Err(e) => println!("ota disco_tick v2: REJECTED {e:?}"),
             }
         }
         match run_tick(&mut mgr, &mut host, &mut scratch, tick) {
             Ok((true, _)) => {
                 if tick % 8 == 0 {
-                    println!("tick {tick:>4}: notes={} underruns={}", host.notes, host.underruns);
+                    println!(
+                        "tick {tick:>4}: notes={} led_writes={} underruns={}",
+                        host.notes, host.led_writes, host.underruns
+                    );
                 }
             }
             Ok((false, err)) => {
                 println!("tick {tick}: tone_play failed errno={err}");
                 if err == ERRNO_EIO {
-                    halt("audio DMA underrun", EmbedError::ArgMismatch);
+                    halt("audio/LED I/O error", EmbedError::ArgMismatch);
                 }
             }
             Err(e) => println!("tick {tick}: exec error {e:?}"),

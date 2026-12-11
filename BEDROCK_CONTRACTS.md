@@ -356,6 +356,27 @@ Design points, all agreed *(G, Ge)*:
 - **Randomness is split by cap:** `Cap<KeyRng>` is consumed only by key generation; `Cap<PublicRng>` backs `random_bytes` (§3). Secrets cannot leak out of key generation.
 - **TLS is a sealed library**, not a bedrock contract *(unanimous)*: a subgraph over `Cap<Stream>`/`Cap<Conn>` plus the crypto contracts above. Its error path must either return or deterministically close the underlying stream cap (never drop it). Not before v0.7.
 
+### TLS, sealed (v0.8b)
+
+> **Status: in progress (v0.8b).** Host engines (interp/BIRC over `OsHost`); LLVM and the `no_std` VM refuse or return `ENOSYS` for now.
+
+TLS ships as **sealed contracts implemented in `binaric-crypto-rt`** (rustls, aws-lc-rs provider: TLS 1.3 + 1.2, hybrid `X25519MLKEM768` key exchange offered first), not as a graph. The record layer needs per-record nonces (`iv ^ seq`), which our rule against caller-supplied nonces forbids in graph form, and nobody should hand-roll a handshake in a graph *(review r1)*. It is still a library in the sense that matters: it sits *on top of* `Cap<Conn>` and adds no new authority.
+
+| Contract | Signature | Law | Effect |
+| :--- | :--- | :--- | :--- |
+| `tls_connect` | `(Cap<Conn>, Bytes server_name) -> (Cap<Conn>, Sum[(Cap<Tls>), (I64 err)])` | `MintDerived{Conn -> Tls}` | `NET \| CRYPTO` |
+| `tls_accept` | `(Cap<Conn>) -> (Cap<Conn>, Sum[(Cap<Tls>), (I64 err)])` | `MintDerived{Conn -> Tls}` | `NET \| CRYPTO` |
+| `tls_read` | `(Cap<Tls>, I64 max) -> (Cap<Tls>, Bool, Bytes, I64 err)` | `Preserve` | `NET \| CRYPTO` |
+| `tls_write` | `(Cap<Tls>, Bytes) -> (Cap<Tls>, Bool, I64 err)` | `Preserve` | `NET \| CRYPTO` |
+| `tls_close` | `(Cap<Tls>) -> Sum[(), (Cap<Tls>, I64 err)]` | `Destroy{Tls}` | `NET \| CRYPTO` |
+
+- **No dropped streams.** The handshake is `MintDerived`: the `Cap<Conn>` always comes back, so a failed handshake hands the program its connection to `conn_close` (the host has already shut its socket down; further `conn_*` fail). A linear `Conn` can never be silently dropped *(the unanimous requirement)*.
+- **The `Conn` is busy while a `Tls` is live.** `conn_read`/`conn_write`/`conn_close` on it fail with `EBUSY` (16) until `tls_close`, so plaintext can't be interleaved into the TLS stream. After `tls_close` (which sends `close_notify`) the `Conn` must still be closed.
+- **Trust and identity are host policy, never graph data.** Client roots are Mozilla's (`webpki-roots`) plus any CA the host adds (`--tls-ca <pem>`); a server's chain and key come from `--tls-cert`/`--tls-key`. Keys never appear as `Bytes`. A host with no server identity fails `tls_accept` with `ENOENT` (2). Certificate and name checks are rustls' and cannot be turned off from a graph.
+- **Errors** (`I64 err`): `EBUSY` 16 as above, `ENOSYS` 38 when the host has no TLS, `EPROTO` 71 handshake/protocol failure (bad cert, wrong name, alert), `ECONNRESET` 104 peer closed without `close_notify`, otherwise the socket errno.
+- **Engines:** interp and BIRC call the host; the `no_std` VM validates the ops and its default host returns `ENOSYS`; LLVM refuses `Cap<Tls>` until the crypto-rt staticlib carries rustls.
+- **Wire:** `Cap<Tls>` is simple cap code 20; BIRC bedrock ops 48-52 (`tls_connect`, `tls_accept`, `tls_read`, `tls_write`, `tls_close`).
+
 ---
 
 ## 6. Concurrency and Accelerators (later)
@@ -424,6 +445,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.7a: Sealed (shipped)** | Sealed crypto, `Cap<Key<_>>`, `Cap<NonceCounter>`, `Cap<PublicRng>`/`KeyRng`, `random_bytes`, ML-DSA-87/Ed25519 signed `.bnr`, BIRC `(family, param)` cap encoding |
 | **v0.7b: Hardware** | `HW`/`RAW` effect tiers, `PeriphCall`, `Cap<Pin(n)>` + GPIO first, then PWM/I2C/SPI, device policy + board file, `ota_apply`, then ESP32-S3 silicon; TLS sealed library |
 | **v0.8a: Buf** | Linear mutable byte buffer: 8 primops, in place in the `no_std` arena, consumer tie-break in canonicalization; LLVM refuses it for now |
+| **v0.8b: TLS** | Sealed `tls_connect`/`tls_accept`/`tls_read`/`tls_write`/`tls_close` over `Cap<Conn>` (rustls, hybrid PQ key exchange); host-configured trust and identity |
 | **later** | async/`Pending`, tasks/channels, `proc_spawn`, `env_get`, GPU/audio |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.

@@ -25,7 +25,7 @@ Boot sequence (serial log):
 2. `install breathe_tick (wants pwm:0): REJECTED HwDenied { family: 3, instance: 0 }`, then
    `ota rogue_pin (wants pin 6): REJECTED PinDenied(6)`.
 3. `install ode_tick v1: OK (522 B)`: each tick plays one step of a 32-step song table held in
-   the image as bytes (freq, duration, volume per note), then a 30 ms rest.
+   the image as bytes (freq, duration, volume per note; volume 8% after the first listen), then a 30 ms rest.
 4. After one pass (tick 32), `ode_tick_v2` (same song an octave up) is hot-swapped at a
    quiescent boundary, with no reset.
 

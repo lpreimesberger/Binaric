@@ -305,7 +305,7 @@ fn esp32s3_speaker_song_three_way_and_policy() {
     assert_eq!(notes[..4], [659, 659, 698, 784]);
     assert_eq!(notes[30..], [0, 0]);
     assert!(host.tones.iter().skip(1).step_by(2).all(|t| *t == (0, 0, 30, 0)));
-    assert_eq!(host.tones[0], (0, 659, 270, 3000));
+    assert_eq!(host.tones[0], (0, 659, 270, 800));
 
     // v2 is the same song an octave up.
     assert!(matches!(

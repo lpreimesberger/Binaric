@@ -31,8 +31,8 @@ The contracts on the board:
 - `file_read(dir:0, name, offset, len)` / `file_write(dir:0, name, data)` on `/BINARIC`, 8.3
   names only (checked before the host sees them). Missing files are `ENOENT`.
 - `touch_read(touch:0)` reads TD_STATUS and the first point (registers 0x02..0x06) in one
-  burst; a count outside 1..=2 is read as untouched. y grows toward the USB-C end; x is
-  mirrored (239 - raw) to match the panel, so (0, 0) is the top-left as you read the screen.
+  burst; a count outside 1..=2 is read as untouched. y grows toward the USB-C end, and (0, 0)
+  is the top-left as you read the screen, the same as the panel.
 - `draw_text(display:0, x, y, text, scale, fg, bg)` paints `binaric_embed::text_runs` (the
   same rasterizer the simulator uses) through the clipping fill.
 - `fill_rect(display:0, x, y, w, h, rgb565)` clips to 240x320 and streams the colour with
@@ -62,8 +62,9 @@ Boot sequence (serial log; steps 5-7 are with `QUIET = false`, see below):
    (`apps/gen_keys.py` generates both versions). The pressed key is state: the app returns it
    (7 = none) and the host passes it back, so the app redraws only when it changes (the old
    key dim, the new one bright). Verified on the board: colours right, and the lit key is the
-   one under the finger. Text later showed the columns were mirrored: MADCTL is now 0x48 (MX)
-   and touch x is mirrored to match.
+   one under the finger. Text later showed the panel's columns were mirrored: MADCTL is now 0x48
+   (MX). The touch controller was already right; verified on the board: text reads left to
+   right and dots land under the finger.
 7. A two-finger tap hot-swaps `keys_tick_v2` (C minor pentatonic an octave down, magenta to
    lime) at a quiescent boundary; the host restarts the tick count so v2 draws its own keys.
    Another tap goes back to v1.

@@ -1,22 +1,26 @@
-//! Binaric on a real ESP32-S3: a touch piano. The `#![no_std]` XIP BIRC VM reads the board's
-//! FT6336G touch panel, lights its WS2812 RGB LED (RMT) and plays notes through its ES8311
-//! codec (I2S + DMA via esp-hal). The Binaric app maps touches to keys, colours and pitches; the
-//! host owns the touch controller, the codec, the sample rate, the DMA ring and the LED timing.
+//! Binaric on a real ESP32-S3: a touch piano with a screen. The `#![no_std]` XIP BIRC VM reads
+//! the board's FT6336G touch panel, draws on its ILI9341 display (SPI), lights its WS2812 RGB
+//! LED (RMT) and plays notes through its ES8311 codec (I2S + DMA via esp-hal). The Binaric app
+//! draws the keys, maps touches to keys, colours and pitches; the host owns the controllers, the
+//! panel geometry, the sample rate, the DMA ring and the LED timing.
 //!
 //! What this firmware demonstrates, in order:
-//! 1. The device policy is compiled in: effect `HW`, capabilities `touch:0`, `audio:0` and
-//!    `led:0`, nothing else. The host builds only those three paths.
-//! 2. `disco_tick` (audio + LED, a subset) installs fine; `breathe_tick` (wants `pwm:0`) and
-//!    `rogue_pin` (wants pin 6) are rejected at load.
-//! 3. `piano_tick` (v1) runs: the long axis of the screen is five keys (C D E G A); each tick
-//!    samples the panel, shows the key's colour and plays 40 ms of its note (silence and a dark
-//!    LED when untouched), so a held key sounds continuously.
+//! 1. The device policy is compiled in: effect `HW`, capabilities `touch:0`, `audio:0`, `led:0`
+//!    and `display:0`, nothing else. The host builds only those four paths.
+//! 2. `piano_tick` (touch + audio + LED, a subset) installs fine; `breathe_tick` (wants
+//!    `pwm:0`) and `rogue_pin` (wants pin 6) are rejected at load.
+//! 3. `keys_tick` (v1) runs: on its first tick it draws five dim keys across the long axis
+//!    (C D E G A); each tick it samples the panel, lights the pressed key on screen and on the
+//!    LED, and plays 40 ms of its note. The pressed key is state the app returns and the host
+//!    passes back in, so the app redraws only when it changes.
 //! 4. A two-finger tap applies the other version as an OTA at a quiescent boundary:
-//!    `piano_tick_v2` (C minor pentatonic an octave down, violet-to-lime), and back.
+//!    `keys_tick_v2` (C minor pentatonic an octave down, magenta to lime), and back. The host
+//!    restarts the tick count on a swap so the new version draws its own keys.
 //!
-//! Target board: Freenove FNK0104 (ESP32-S3, 2.8" ILI9341). Touch: FT6336G at I2C 0x38, RST 18.
-//! Audio: ES8311 at I2C 0x18; both on SDA 16 / SCL 15. I2S MCLK 4, BCLK 5, WS 7, DOUT 8;
-//! amplifier enable GPIO1 (active low). RGB LED: one WS2812 on GPIO42 (GRB, RMT channel 0).
+//! Target board: Freenove FNK0104 (ESP32-S3, 2.8" ILI9341 240x320 on SPI2: SCK 12, MOSI 11,
+//! MISO 13, CS 10, DC 46, backlight 45). Touch: FT6336G at I2C 0x38, RST 18. Audio: ES8311 at
+//! I2C 0x18; both on SDA 16 / SCL 15. I2S MCLK 4, BCLK 5, WS 7, DOUT 8; amplifier enable GPIO1
+//! (active low). RGB LED: one WS2812 on GPIO42 (GRB, RMT channel 0).
 #![no_std]
 #![no_main]
 #![deny(
@@ -37,6 +41,10 @@ use esp_hal::{
     dma::DmaTxStreamBuf,
     dma_tx_stream_buffer,
     gpio::{Level, Output, OutputConfig},
+    spi::{
+        master::{Config as SpiConfig, Spi},
+        Mode as SpiMode,
+    },
     i2c::master::{Config as I2cConfig, I2c},
     i2s::master::{Channels, DataFormat, I2s, I2sTxDmaTransfer, TdmConfig},
     main,
@@ -48,14 +56,15 @@ use esp_println::println;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-static DISCO_V1: &[u8] = include_bytes!("../../apps/disco_tick.birc");
 static PIANO_V1: &[u8] = include_bytes!("../../apps/piano_tick.birc");
-static PIANO_V2: &[u8] = include_bytes!("../../apps/piano_tick_v2.birc");
+static KEYS_V1: &[u8] = include_bytes!("../../apps/keys_tick.birc");
+static KEYS_V2: &[u8] = include_bytes!("../../apps/keys_tick_v2.birc");
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
-/// The compiled-in device policy (mirror of `devices/policies/fnk0104-piano.policy.json`).
+/// The compiled-in device policy (mirror of `devices/policies/fnk0104-keys.policy.json`).
 const TOUCH: u8 = 0;
+const DISPLAY: u8 = 0;
 const SPEAKER: u8 = 0;
 const RGB_LED: u8 = 0;
 const ALLOWED_EFFECTS: u64 = EFFECT_HW;
@@ -67,6 +76,7 @@ const GRANTS: HwGrants = HwGrants {
     audio: 1 << SPEAKER,
     led: 1 << RGB_LED,
     touch: 1 << TOUCH,
+    display: 1 << DISPLAY,
 };
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -83,6 +93,13 @@ const LED_PIXELS: usize = 1;
 static SILENCE: [u8; 400] = [0; 400];
 const ES8311_ADDR: u8 = 0x18;
 const FT6336_ADDR: u8 = 0x38;
+const LCD_W: i64 = 240;
+const LCD_H: i64 = 320;
+/// ILI9341 MADCTL: BGR panel, native portrait. Picked so panel pixels line up with the touch
+/// controller's coordinates (the host's job: apps see one coordinate space).
+const LCD_MADCTL: u8 = 0x08;
+/// "No key" for the keys app's state (its table entry 7 is silent and drawn off-panel).
+const NO_KEY: i64 = 7;
 const ERRNO_EIO: i64 = 5;
 const ERRNO_ENXIO: i64 = 6;
 const ERRNO_EINVAL: i64 = 22;
@@ -107,9 +124,66 @@ type TxTransfer<'d> = I2sTxDmaTransfer<'d, Blocking, DmaTxStreamBuf>;
 const WS_BIT0: PulseCode = PulseCode::new(Level::High, 32, Level::Low, 68);
 const WS_BIT1: PulseCode = PulseCode::new(Level::High, 64, Level::Low, 36);
 
+/// ILI9341 on SPI2, write-only (MISO is wired but unused).
+struct Lcd<'d> {
+    spi: Spi<'d, Blocking>,
+    dc: Output<'d>,
+    cs: Output<'d>,
+}
+
+impl Lcd<'_> {
+    fn cmd(&mut self, cmd: u8, data: &[u8]) -> Result<(), esp_hal::spi::Error> {
+        self.cs.set_low();
+        self.dc.set_low();
+        let r = self.spi.write(&[cmd]).and_then(|()| {
+            self.dc.set_high();
+            if data.is_empty() { Ok(()) } else { self.spi.write(data) }
+        });
+        self.cs.set_high();
+        r
+    }
+
+    fn init(&mut self, delay: &Delay) -> Result<(), esp_hal::spi::Error> {
+        self.cmd(0x01, &[])?; // software reset
+        delay.delay_millis(150);
+        self.cmd(0x11, &[])?; // sleep out
+        delay.delay_millis(120);
+        self.cmd(0x3A, &[0x55])?; // 16 bits per pixel
+        self.cmd(0x36, &[LCD_MADCTL])?;
+        self.cmd(0x29, &[])?; // display on
+        delay.delay_millis(20);
+        Ok(())
+    }
+
+    /// Fills the already-clipped, non-empty rectangle `[x0, x1) x [y0, y1)`.
+    fn fill(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, rgb565: u16) -> Result<(), esp_hal::spi::Error> {
+        let (xe, ye) = (x1 - 1, y1 - 1);
+        self.cmd(0x2A, &[(x0 >> 8) as u8, x0 as u8, (xe >> 8) as u8, xe as u8])?;
+        self.cmd(0x2B, &[(y0 >> 8) as u8, y0 as u8, (ye >> 8) as u8, ye as u8])?;
+        let mut line = [0u8; 480];
+        for px in line.as_chunks_mut::<2>().0 {
+            *px = rgb565.to_be_bytes();
+        }
+        let mut left = usize::from(x1 - x0) * usize::from(y1 - y0) * 2;
+        self.cs.set_low();
+        self.dc.set_low();
+        let mut r = self.spi.write(&[0x2C]); // memory write
+        self.dc.set_high();
+        while r.is_ok() && left > 0 {
+            let n = core::cmp::min(left, line.len());
+            r = self.spi.write(&line[..n]);
+            left -= n;
+        }
+        self.cs.set_high();
+        r
+    }
+}
+
 /// esp-hal backed host: one touch panel, one audio output and one LED strip, which is all the
 /// policy grants.
 struct Esp32S3Host<'d> {
+    lcd: Lcd<'d>,
+    rects: u32,
     /// I2C0, shared by the codec (configured once at boot) and the touch controller.
     i2c: I2c<'d, Blocking>,
     /// Last touch count reported, to log presses and releases (not every sample).
@@ -191,6 +265,26 @@ impl EmbedHost for Esp32S3Host<'_> {
     }
     fn mono_now_ns(&mut self) -> i64 {
         Instant::now().duration_since_epoch().as_micros() as i64 * 1_000
+    }
+    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+        if display != u16::from(DISPLAY) {
+            return (false, ERRNO_ENXIO);
+        }
+        if w < 0 || h < 0 || !(0..=0xFFFF).contains(&rgb565) {
+            return (false, ERRNO_EINVAL);
+        }
+        let (x0, x1) = (x.clamp(0, LCD_W), x.saturating_add(w).clamp(0, LCD_W));
+        let (y0, y1) = (y.clamp(0, LCD_H), y.saturating_add(h).clamp(0, LCD_H));
+        if x0 == x1 || y0 == y1 {
+            return (true, 0); // clipped away (or empty): nothing to draw
+        }
+        match self.lcd.fill(x0 as u16, y0 as u16, x1 as u16, y1 as u16, rgb565 as u16) {
+            Ok(()) => {
+                self.rects += 1;
+                (true, 0)
+            }
+            Err(_) => (false, ERRNO_EIO),
+        }
     }
     fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
         if panel != u16::from(TOUCH) {
@@ -333,11 +427,12 @@ fn es8311_init(i2c: &mut I2c<'_, Blocking>, delay: &Delay) -> Result<(), esp_hal
     reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
 )]
 fn run_tick(
-    mgr: &mut OtaSlotManager<1024>,
+    mgr: &mut OtaSlotManager<2048>,
     host: &mut Esp32S3Host<'_>,
-    scratch: &mut VmScratch<64, 64>,
+    scratch: &mut VmScratch<160, 64>,
     tick: i64,
-) -> Result<(bool, i64), EmbedError> {
+    key: i64,
+) -> Result<(bool, i64, i64), EmbedError> {
     mgr.begin_frame()?;
     let img = mgr.active_image()?;
     let out = vm_exec(
@@ -346,7 +441,9 @@ fn run_tick(
             HostArg::Cap(ResourceId::Touch(TOUCH)),
             HostArg::Cap(ResourceId::Audio(SPEAKER)),
             HostArg::Cap(ResourceId::Led(RGB_LED)),
+            HostArg::Cap(ResourceId::Display(DISPLAY)),
             HostArg::I64(tick),
+            HostArg::I64(key),
         ],
         host,
         &SliceResolver(&[]),
@@ -359,9 +456,11 @@ fn run_tick(
                 HostResult::Cap(ResourceId::Touch(p)),
                 HostResult::Cap(ResourceId::Audio(a)),
                 HostResult::Cap(ResourceId::Led(l)),
+                HostResult::Cap(ResourceId::Display(d)),
                 HostResult::Bool(ok),
                 HostResult::I64(err),
-            ] if *p == TOUCH && *a == SPEAKER && *l == RGB_LED => Ok((*ok, *err)),
+                HostResult::I64(key),
+            ] if *p == TOUCH && *a == SPEAKER && *l == RGB_LED && *d == DISPLAY => Ok((*ok, *err, *key)),
             _ => Err(EmbedError::ArgMismatch),
         },
         Err(e) => Err(e),
@@ -452,7 +551,34 @@ fn main() -> ! {
         Err(_) => halt("rmt", EmbedError::ArgMismatch),
     };
 
+    // ILI9341 on SPI2 at 40 MHz; backlight (GPIO45) on once the panel is initialised.
+    let spi = match Spi::new(
+        peripherals.SPI2,
+        SpiConfig::default().with_frequency(Rate::from_mhz(40)).with_mode(SpiMode::_0),
+    ) {
+        Ok(s) => s
+            .with_sck(peripherals.GPIO12)
+            .with_mosi(peripherals.GPIO11)
+            .with_miso(peripherals.GPIO13),
+        Err(_) => halt("spi config", EmbedError::ArgMismatch),
+    };
+    let mut lcd = Lcd {
+        spi,
+        dc: Output::new(peripherals.GPIO46, Level::High, OutputConfig::default()),
+        cs: Output::new(peripherals.GPIO10, Level::High, OutputConfig::default()),
+    };
+    match lcd.init(&delay) {
+        Ok(()) => println!("ili9341: ready (240x320, RGB565, MADCTL {LCD_MADCTL:#04x})"),
+        Err(e) => {
+            println!("ili9341: init failed: {e:?}");
+            halt("display", EmbedError::ArgMismatch);
+        }
+    }
+    let _backlight = Output::new(peripherals.GPIO45, Level::High, OutputConfig::default());
+
     let mut host = Esp32S3Host {
+        lcd,
+        rects: 0,
         i2c,
         last_touch: 0,
         touch_errors: 0,
@@ -466,68 +592,73 @@ fn main() -> ! {
 
     let _ = host.led_write(u16::from(RGB_LED), &[0, 0, 0]);
     println!(
-        "binaric-esp32s3: policy effects=HW caps=[touch:{TOUCH}, audio:{SPEAKER}, led:{RGB_LED}] \
-         pins=[] (touch:0 = FT6336G, audio:0 = ES8311 speaker, led:0 = WS2812 on GPIO42)"
+        "binaric-esp32s3: policy effects=HW caps=[touch:{TOUCH}, audio:{SPEAKER}, led:{RGB_LED}, \
+         display:{DISPLAY}] pins=[] (FT6336G, ES8311 speaker, WS2812 on GPIO42, ILI9341)"
     );
 
-    let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
-    let mut scratch: VmScratch<64, 64> = VmScratch::new();
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    let mut scratch: VmScratch<160, 64> = VmScratch::new();
 
     match mgr.install_initial(BREATHE) {
         Err(e) => println!("install breathe_tick (wants pwm:0): REJECTED {e:?}"),
         Ok(_) => halt("breathe_tick was accepted", EmbedError::ArgMismatch),
     }
-    // Audio + LED is within policy (a subset of the grants), so the disco app still loads...
-    match mgr.install_initial(DISCO_V1) {
-        Ok(_) => println!("install disco_tick (audio + led): OK ({} B)", DISCO_V1.len()),
-        Err(e) => halt("install disco_tick", e),
+    // Touch + audio + LED is within policy (a subset of the grants), so the plain piano loads...
+    match mgr.install_initial(PIANO_V1) {
+        Ok(_) => println!("install piano_tick (touch + audio + led): OK ({} B)", PIANO_V1.len()),
+        Err(e) => halt("install piano_tick", e),
     }
     match mgr.apply_ota(ROGUE_PIN) {
         Err(e) => println!("ota rogue_pin (wants pin 6): REJECTED {e:?}"),
         Ok(_) => halt("rogue_pin was accepted", EmbedError::ArgMismatch),
     }
-    // ...but its signature differs from the piano's, so this unit starts fresh with the piano.
-    let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
-    match mgr.install_initial(PIANO_V1) {
-        Ok(_) => println!("install piano_tick v1: OK ({} B) - touch the screen", PIANO_V1.len()),
-        Err(e) => halt("install piano_tick v1", e),
+    // ...but its signature differs from the keys app's, so this unit starts fresh with that.
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    match mgr.install_initial(KEYS_V1) {
+        Ok(_) => println!("install keys_tick v1: OK ({} B) - touch the keys", KEYS_V1.len()),
+        Err(e) => halt("install keys_tick v1", e),
     }
 
+    // `tick` counts from the active version's install: tick 0 is its first frame.
     let mut tick: i64 = 0;
+    let mut key = NO_KEY;
     let mut on_v2 = false;
     let mut prev_touch = 0;
     loop {
-        match run_tick(&mut mgr, &mut host, &mut scratch, tick) {
-            Ok((true, _)) => {}
-            Ok((false, err)) => {
-                println!("tick {tick}: piano step failed errno={err}");
+        match run_tick(&mut mgr, &mut host, &mut scratch, tick, key) {
+            Ok((true, _, k)) => key = k,
+            Ok((false, err, k)) => {
+                key = k;
+                println!("tick {tick}: keys step failed errno={err}");
                 if err == ERRNO_EIO && host.touch_errors == 0 {
-                    halt("audio/LED I/O error", EmbedError::ArgMismatch);
+                    halt("audio/LED/display I/O error", EmbedError::ArgMismatch);
                 }
             }
             Err(e) => println!("tick {tick}: exec error {e:?}"),
         }
+        tick += 1;
         // A two-finger tap swaps the app between v1 and v2 (the host decides when; the app
-        // just keeps playing whichever version is active).
+        // draws and plays whichever version is active).
         if host.last_touch == 2 && prev_touch != 2 {
-            let (next, name) = if on_v2 { (PIANO_V1, "v1") } else { (PIANO_V2, "v2") };
+            let (next, name) = if on_v2 { (KEYS_V1, "v1") } else { (KEYS_V2, "v2") };
             match mgr.apply_ota(next) {
                 Ok(OtaApplyOutcome::SwappedImmediately(_)) => {
                     on_v2 = !on_v2;
                     println!(
-                        "ota piano_tick {name} at tick {tick}: SWAPPED (swap_count={}, notes={}, \
+                        "ota keys_tick {name}: SWAPPED (swap_count={}, notes={}, rects={}, \
                          underruns={}, touch_errors={})",
-                        mgr.swap_count, host.notes, host.underruns, host.touch_errors
+                        mgr.swap_count, host.notes, host.rects, host.underruns, host.touch_errors
                     );
+                    tick = 0;
+                    key = NO_KEY;
                 }
                 Ok(OtaApplyOutcome::DeferredUntilQuiescent(_)) => {
-                    println!("ota piano_tick {name} at tick {tick}: DEFERRED")
+                    println!("ota keys_tick {name}: DEFERRED")
                 }
-                Err(e) => println!("ota piano_tick {name}: REJECTED {e:?}"),
+                Err(e) => println!("ota keys_tick {name}: REJECTED {e:?}"),
             }
         }
         prev_touch = host.last_touch;
-        tick += 1;
     }
 }
 

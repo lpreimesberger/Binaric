@@ -83,6 +83,9 @@ struct BoardFileJson {
     /// Number of touch controllers.
     #[serde(default)]
     touch_panels: u16,
+    /// Number of display panels.
+    #[serde(default)]
+    displays: u16,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +108,7 @@ pub struct Board {
     pub audio_outputs: u16,
     pub led_strips: u16,
     pub touch_panels: u16,
+    pub displays: u16,
 }
 
 impl Board {
@@ -150,6 +154,7 @@ impl Board {
             audio_outputs: f.audio_outputs,
             led_strips: f.led_strips,
             touch_panels: f.touch_panels,
+            displays: f.displays,
         })
     }
 }
@@ -291,6 +296,7 @@ impl DevicePolicy {
                     ResourceId::Audio(n) => (*n, board.audio_outputs, "audio output"),
                     ResourceId::Led(n) => (*n, board.led_strips, "LED strip"),
                     ResourceId::Touch(n) => (*n, board.touch_panels, "touch panel"),
+                    ResourceId::Display(n) => (*n, board.displays, "display"),
                     _ => continue,
                 };
                 if n >= have {

@@ -1,0 +1,18 @@
+{
+  "format": "binaric-device-policy/1",
+  "device": "fnk0104-keys",
+  "note": "Mirror of the compiled-in policy in firmware/esp32s3 (touch piano with a screen): HW effect, the FT6336G touch panel as touch:0, the speaker as audio:0, the RGB LED as led:0 and the ILI9341 as display:0, nothing else.",
+  "board": "../boards/freenove-fnk0104.board.json",
+  "allow_effects": [
+    "hw"
+  ],
+  "caps": [
+    "touch:0",
+    "audio:0",
+    "led:0",
+    "display:0"
+  ],
+  "pins": [],
+  "require_signed": false,
+  "trust": []
+}

@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 11] = [
+const APPS: [&str; 13] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -25,6 +25,8 @@ const APPS: [&str; 11] = [
     "disco_tick_v2",
     "piano_tick",
     "piano_tick_v2",
+    "keys_tick",
+    "keys_tick_v2",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
@@ -36,6 +38,7 @@ const GRANTS: HwGrants = HwGrants {
     audio: 0,
     led: 0,
     touch: 0,
+    display: 0,
 };
 
 fn app_path(name: &str, ext: &str) -> PathBuf {
@@ -143,6 +146,7 @@ const BREATHE_GRANTS: HwGrants = HwGrants {
     audio: 0,
     led: 0,
     touch: 0,
+    display: 0,
 };
 
 #[derive(Default)]
@@ -229,6 +233,7 @@ const SPEAKER_GRANTS: HwGrants = HwGrants {
     audio: 1,
     led: 0,
     touch: 0,
+    display: 0,
 };
 
 #[derive(Default)]
@@ -634,4 +639,173 @@ fn esp32s3_piano_policy_and_board() {
     let err = DevicePolicy::load(&bad).unwrap_err().to_string();
     assert!(err.contains("touch panel 1 does not exist on board"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn rgb565(r: u16, g: u16, b: u16) -> u16 {
+    (r >> 3) << 11 | (g >> 2) << 5 | (b >> 3)
+}
+
+/// Keys host: touch script in, every touch / rect / LED / tone call recorded in order.
+#[derive(Default)]
+struct KeysHost {
+    piano: PianoHost,
+    rects: Vec<(i64, i64, i64, i64, i64)>,
+}
+
+impl EmbedHost for KeysHost {
+    fn stdout_write(&mut self, _msg: &str) {}
+    fn kv_get(&mut self, _key: &str) -> i64 {
+        0
+    }
+    fn kv_put(&mut self, _key: &str, _val: i64) {}
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
+        self.piano.touch_read(panel)
+    }
+    fn tone_play(&mut self, out: u16, f: i64, d: i64, v: i64) -> (bool, i64) {
+        self.piano.tone_play(out, f, d, v)
+    }
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        self.piano.led_write(strip, rgb)
+    }
+    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, c: i64) -> (bool, i64) {
+        assert_eq!(display, 0);
+        if w > 0 && h > 0 {
+            self.piano.events.push(("rect", y));
+            self.rects.push((x, y, w, h, c));
+        }
+        (true, 0)
+    }
+}
+
+#[test]
+fn esp32s3_keys_draws_the_piano() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost};
+    use binaric::ir::ResourceId as StdId;
+
+    // Tick 0 untouched, then E held for two ticks, then A, then release.
+    let script = [(0, 0, 0), (1, 120, 150), (1, 120, 160), (1, 120, 300), (0, 0, 0)];
+    let src = std::fs::read_to_string(app_path("keys_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+    let mut h_interp = RecordingHost::default();
+    let mut h_birc = RecordingHost::default();
+    h_interp.periph.touch_script = script.into_iter().collect();
+    h_birc.periph.touch_script = script.into_iter().collect();
+    let dim = [rgb565(56, 8, 8), rgb565(56, 30, 0), rgb565(56, 50, 0), rgb565(8, 48, 13), rgb565(8, 26, 56)];
+    let bright = [rgb565(255, 40, 40), rgb565(255, 140, 0), rgb565(255, 230, 0), rgb565(40, 220, 60), rgb565(40, 120, 255)];
+    let band = |h: &RecordingHost| -> Vec<u16> { (0..5).map(|k| h.periph.pixel(100, k * 64 + 30)).collect() };
+    let mut prev = 7;
+    let mut seen = Vec::new();
+    for t in 0..5 {
+        let args = vec![
+            StdArg::Cap(StdId::Touch(0)),
+            StdArg::Cap(StdId::Audio(0)),
+            StdArg::Cap(StdId::Led(0)),
+            StdArg::Cap(StdId::Display(0)),
+            StdArg::I64(t),
+            StdArg::I64(prev),
+        ];
+        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a[4], StdRes::Bool(true));
+        let StdRes::I64(k) = a[6] else { panic!("key state") };
+        prev = k;
+        seen.push(band(&h_interp));
+    }
+    assert_eq!(h_interp.periph.framebuffer, h_birc.periph.framebuffer);
+    // Tick 0: all keys dim, with 2 px black gaps between them.
+    assert_eq!(seen[0], dim);
+    assert_eq!(h_interp.periph.pixel(100, 63), 0);
+    // E (key 2) bright while held, then A (key 4), then all dim again.
+    let lit = |k: usize| -> Vec<u16> { (0..5).map(|i| if i == k { bright[i] } else { dim[i] }).collect() };
+    assert_eq!(seen[1], lit(2));
+    assert_eq!(seen[2], lit(2));
+    assert_eq!(seen[3], lit(4));
+    assert_eq!(seen[4], dim);
+    // Redraws only on change: clear + 5 dim bands at tick 0, then 2 rects per key change
+    // (zero-height draws are recorded but paint nothing).
+    let painted = h_interp.periph.rects.iter().filter(|r| r.3 > 0 && r.4 > 0).count();
+    assert_eq!(painted, 6 + 2 + 2 + 2);
+
+    // The no_std VM, under the firmware policy (touch + audio + LED + display).
+    let keys_grants = HwGrants { touch: 1, led: 1, display: 1, ..SPEAKER_GRANTS };
+    let mut no_display: OtaSlotManager<2048> =
+        OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants { display: 0, ..keys_grants });
+    assert!(matches!(
+        no_display.install_initial(&birc("keys_tick")).unwrap_err(),
+        EmbedError::HwDenied { family: 9, instance: 0 }
+    ));
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(keys_grants);
+    mgr.install_initial(&birc("keys_tick")).unwrap();
+    let mut host = KeysHost::default();
+    host.piano.script = script.into_iter().collect();
+    let mut scratch: VmScratch<160, 64> = VmScratch::new();
+    let mut prev = 7;
+    let mut step = |mgr: &mut OtaSlotManager<2048>, host: &mut KeysHost, t: i64, prev: &mut i64| {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let out = vm_exec(
+            &img,
+            &[
+                HostArg::Cap(ResourceId::Touch(0)),
+                HostArg::Cap(ResourceId::Audio(0)),
+                HostArg::Cap(ResourceId::Led(0)),
+                HostArg::Cap(ResourceId::Display(0)),
+                HostArg::I64(t),
+                HostArg::I64(*prev),
+            ],
+            host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        match out.as_slice() {
+            [
+                HostResult::Cap(ResourceId::Touch(0)),
+                HostResult::Cap(ResourceId::Audio(0)),
+                HostResult::Cap(ResourceId::Led(0)),
+                HostResult::Cap(ResourceId::Display(0)),
+                HostResult::Bool(true),
+                HostResult::I64(0),
+                HostResult::I64(k),
+            ] => *prev = *k,
+            other => panic!("{other:?}"),
+        }
+        mgr.end_frame_quiescent();
+    };
+    for t in 0..2 {
+        step(&mut mgr, &mut host, t, &mut prev);
+    }
+    // touch -> draw -> LED -> tone. Tick 0: clear + 5 dim keys, silence; tick 1: E key.
+    // (The previous key was "none", entry 7, drawn off-panel at y = 448.)
+    assert_eq!(
+        host.piano.events,
+        [
+            ("touch", 0), ("rect", 0), ("rect", 0), ("rect", 64), ("rect", 128), ("rect", 192), ("rect", 256),
+            ("led", 0), ("tone", 0),
+            ("touch", 1), ("rect", 448), ("rect", 128), ("led", 0x1e1e00), ("tone", 659),
+        ]
+    );
+    assert_eq!(host.rects.last(), Some(&(0, 128, 240, 62, i64::from(bright[2]))));
+
+    // v2 swaps in: minor pentatonic an octave down, new palette.
+    assert!(matches!(mgr.apply_ota(&birc("keys_tick_v2")), Ok(OtaApplyOutcome::SwappedImmediately(_))));
+    host.piano.events.clear();
+    host.piano.script.clear();
+    host.piano.script.push_back((1, 0, 64));
+    step(&mut mgr, &mut host, 2, &mut prev);
+    assert_eq!(host.piano.events, [("touch", 1), ("rect", 128), ("rect", 64), ("led", 0x180028), ("tone", 311)]);
+
+    // The std sim: bad sizes and colours are EINVAL; off-panel rects clip to nothing.
+    let mut sim = binaric::interp::PeriphSim::default();
+    assert_eq!(sim.fill_rect(0, 0, 0, -1, 4, 0), (false, 22));
+    assert_eq!(sim.fill_rect(0, 0, 0, 4, 4, 0x1_0000), (false, 22));
+    assert_eq!(sim.fill_rect(0, -10, 300, 20, 100, 0xFFFF), (true, 0));
+    assert_eq!((sim.pixel(9, 319), sim.pixel(10, 319), sim.pixel(9, 299)), (0xFFFF, 0, 0));
 }

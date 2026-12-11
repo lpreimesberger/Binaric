@@ -252,6 +252,12 @@ impl HostEnv for OsHost {
         r
     }
 
+    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+        let r = self.periph.fill_rect(display, x, y, w, h, rgb565);
+        eprintln!("[display sim] panel {display} <- {w}x{h} at ({x}, {y}) #{rgb565:04x} -> {r:?}");
+        r
+    }
+
     fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
         let r = self.periph.touch_read(panel);
         eprintln!("[touch sim] panel {panel} -> count {} at ({}, {})", r.1, r.2, r.3);

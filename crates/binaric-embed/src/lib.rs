@@ -37,6 +37,7 @@ pub const PERIPH_SPI_XFER: u8 = 4;
 pub const PERIPH_TONE_PLAY: u8 = 5;
 pub const PERIPH_LED_WRITE: u8 = 6;
 pub const PERIPH_TOUCH_READ: u8 = 7;
+pub const PERIPH_FILL_RECT: u8 = 8;
 /// `errno` returned when a request is malformed (e.g. negative read length).
 pub const ERRNO_EINVAL: i64 = 22;
 
@@ -101,6 +102,8 @@ pub enum ResourceId {
     Led(u8),
     /// One touch controller (HW tier, input).
     Touch(u8),
+    /// One display panel (HW tier, output).
+    Display(u8),
 }
 
 impl ResourceId {
@@ -143,6 +146,7 @@ impl ResourceId {
             (6, n) if n <= u8::MAX as u16 => Ok(Self::Audio(n as u8)),
             (7, n) if n <= u8::MAX as u16 => Ok(Self::Led(n as u8)),
             (8, n) if n <= u8::MAX as u16 => Ok(Self::Touch(n as u8)),
+            (9, n) if n <= u8::MAX as u16 => Ok(Self::Display(n as u8)),
             _ => Err(EmbedError::BadParamResource(family, param)),
         }
     }
@@ -577,6 +581,8 @@ pub struct HwGrants {
     pub led: u32,
     /// Touch controllers (bit n = `touch:n`).
     pub touch: u32,
+    /// Display panels (bit n = `display:n`).
+    pub display: u32,
 }
 
 impl HwGrants {
@@ -588,6 +594,7 @@ impl HwGrants {
         audio: 0,
         led: 0,
         touch: 0,
+        display: 0,
     };
 
     const fn mask_has(mask: u32, n: u8) -> bool {
@@ -609,6 +616,7 @@ impl HwGrants {
             ResourceId::Audio(n) => (6, n, Self::mask_has(self.audio, n)),
             ResourceId::Led(n) => (7, n, Self::mask_has(self.led, n)),
             ResourceId::Touch(n) => (8, n, Self::mask_has(self.touch, n)),
+            ResourceId::Display(n) => (9, n, Self::mask_has(self.display, n)),
             _ => return Ok(()),
         };
         if ok {
@@ -1464,6 +1472,10 @@ pub trait EmbedHost {
     /// Plays a sine tone on audio output `out` (`freq_hz == 0` is a rest); returns once it is
     /// queued. `(ok, errno)`.
     fn tone_play(&mut self, _out: u16, _freq_hz: i64, _duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Fills a rectangle on display `display` with an RGB565 colour, clipped: `(ok, errno)`.
+    fn fill_rect(&mut self, _display: u16, _x: i64, _y: i64, _w: i64, _h: i64, _rgb565: i64) -> (bool, i64) {
         (false, 38)
     }
     /// Samples touch panel `panel`: `(ok, count, x, y, errno)`; `count == 0` is untouched.
@@ -3433,6 +3445,7 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
         PERIPH_TONE_PLAY => Ok((4, 3)),
         PERIPH_LED_WRITE => Ok((2, 3)),
         PERIPH_TOUCH_READ => Ok((1, 6)),
+        PERIPH_FILL_RECT => Ok((6, 3)),
         other => Err(EmbedError::BadOpcode(other)),
     }
 }
@@ -3494,6 +3507,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
         PERIPH_TONE_PLAY => ResourceId::Audio(param),
         PERIPH_LED_WRITE => ResourceId::Led(param),
         PERIPH_TOUCH_READ => ResourceId::Touch(param),
+        PERIPH_FILL_RECT => ResourceId::Display(param),
         _ => ResourceId::Pin(param),
     };
     let inst = u16::from(param);
@@ -3527,6 +3541,17 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             let dur = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
             let vol = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
             let (ok, err) = host.tone_play(inst, freq, dur, vol);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        PERIPH_FILL_RECT => {
+            let x = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let y = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let w = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let h = read_i64_slot(scratch, reg_base, nregs, in_regs[4], pc_u32)?;
+            let c = read_i64_slot(scratch, reg_base, nregs, in_regs[5], pc_u32)?;
+            let (ok, err) = host.fill_rect(inst, x, y, w, h, c);
             write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;

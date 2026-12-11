@@ -4430,6 +4430,17 @@ fn vm_run_frame(
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
                     }
+                    PeriphOp::FillRect => {
+                        let x = read_i64(&regs, inputs[1], image, pc, "fill_rect x")?;
+                        let y = read_i64(&regs, inputs[2], image, pc, "fill_rect y")?;
+                        let w = read_i64(&regs, inputs[3], image, pc, "fill_rect w")?;
+                        let h = read_i64(&regs, inputs[4], image, pc, "fill_rect h")?;
+                        let c = read_i64(&regs, inputs[5], image, pc, "fill_rect rgb565")?;
+                        let (ok, err) = host.fill_rect(*param, x, y, w, h, c);
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
+                    }
                     PeriphOp::TouchRead => {
                         let (ok, count, x, y, err) = host.touch_read(*param);
                         write_reg(&mut regs, outputs[0], cap, image, pc)?;

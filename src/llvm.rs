@@ -2548,7 +2548,8 @@ fn res_code(r: ResourceId) -> i32 {
         | ResourceId::Spi(n)
         | ResourceId::Audio(n)
         | ResourceId::Led(n)
-        | ResourceId::Touch(n) => {
+        | ResourceId::Touch(n)
+        | ResourceId::Display(n) => {
             1000 + i32::from(n)
         }
         ResourceId::Ota => 23,

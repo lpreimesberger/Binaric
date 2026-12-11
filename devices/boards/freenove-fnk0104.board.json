@@ -9,6 +9,7 @@
   "audio_outputs": 1,
   "led_strips": 1,
   "touch_panels": 1,
+  "displays": 1,
   "reserved": [
     { "pins": [0, 0], "reason": "strapping (boot mode) / BOOT key" },
     { "pins": [19, 20], "reason": "USB D-/D+ (USB-Serial-JTAG console)" },

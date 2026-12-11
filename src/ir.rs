@@ -113,6 +113,8 @@ pub const CAP_FAMILY_AUDIO: u8 = 6;
 pub const CAP_FAMILY_LED: u8 = 7;
 /// `param` = touch controller (panel geometry and orientation are the host's).
 pub const CAP_FAMILY_TOUCH: u8 = 8;
+/// `param` = display panel (resolution, orientation and colour order are the host's).
+pub const CAP_FAMILY_DISPLAY: u8 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
@@ -153,6 +155,8 @@ pub enum ResourceId {
     Led(u16),
     /// `Cap<Touch(panel)>`: one touch controller (HW tier, input).
     Touch(u16),
+    /// `Cap<Display(panel)>`: one display panel (HW tier, output).
+    Display(u16),
 }
 
 impl ResourceId {
@@ -237,6 +241,10 @@ impl ResourceId {
                 family: CAP_FAMILY_TOUCH,
                 param: *n,
             },
+            ResourceId::Display(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_DISPLAY,
+                param: *n,
+            },
         }
     }
 
@@ -279,6 +287,7 @@ impl ResourceId {
             CAP_FAMILY_AUDIO => Some(ResourceId::Audio(param)),
             CAP_FAMILY_LED => Some(ResourceId::Led(param)),
             CAP_FAMILY_TOUCH => Some(ResourceId::Touch(param)),
+            CAP_FAMILY_DISPLAY => Some(ResourceId::Display(param)),
             _ => None,
         }
     }
@@ -294,6 +303,7 @@ impl ResourceId {
                 | ResourceId::Audio(_)
                 | ResourceId::Led(_)
                 | ResourceId::Touch(_)
+                | ResourceId::Display(_)
                 | ResourceId::Ota
         )
     }
@@ -307,6 +317,7 @@ impl ResourceId {
             ResourceId::Audio(n) => return std::borrow::Cow::Owned(format!("audio:{n}")),
             ResourceId::Led(n) => return std::borrow::Cow::Owned(format!("led:{n}")),
             ResourceId::Touch(n) => return std::borrow::Cow::Owned(format!("touch:{n}")),
+            ResourceId::Display(n) => return std::borrow::Cow::Owned(format!("display:{n}")),
             _ => {}
         }
         std::borrow::Cow::Borrowed(self.static_name())
@@ -321,6 +332,7 @@ impl ResourceId {
             ResourceId::Audio(_) => "audio",
             ResourceId::Led(_) => "led",
             ResourceId::Touch(_) => "touch",
+            ResourceId::Display(_) => "display",
             ResourceId::Stdout => "stdout",
             ResourceId::Kv => "kv",
             ResourceId::Secret => "secret",
@@ -391,6 +403,7 @@ impl ResourceId {
                     "audio" => Some(ResourceId::Audio(n)),
                     "led" => Some(ResourceId::Led(n)),
                     "touch" => Some(ResourceId::Touch(n)),
+                    "display" => Some(ResourceId::Display(n)),
                     _ => None,
                 }
             }
@@ -1566,6 +1579,11 @@ pub enum PeriphOp {
     /// point in panel pixels (0 when untouched). An `I64` count, not a `Bool`, so apps can mask
     /// with it arithmetically.
     TouchRead,
+    /// `(Cap<Display(panel)>, I64 x, I64 y, I64 w, I64 h, I64 rgb565) -> (Cap, Bool ok, I64 err)`:
+    /// fill a rectangle with one RGB565 colour. The rectangle is clipped to the panel (fully
+    /// outside, or `w`/`h` = 0, draws nothing and succeeds); negative `w`/`h` or a colour
+    /// outside 0..=0xFFFF is `EINVAL`.
+    FillRect,
 }
 
 impl PeriphOp {
@@ -1578,6 +1596,7 @@ impl PeriphOp {
         PeriphOp::TonePlay,
         PeriphOp::LedWrite,
         PeriphOp::TouchRead,
+        PeriphOp::FillRect,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1590,6 +1609,7 @@ impl PeriphOp {
             PeriphOp::TonePlay => "tone_play",
             PeriphOp::LedWrite => "led_write",
             PeriphOp::TouchRead => "touch_read",
+            PeriphOp::FillRect => "fill_rect",
         }
     }
 
@@ -1607,6 +1627,7 @@ impl PeriphOp {
             PeriphOp::TonePlay => "binaric.hw.tone_play/1",
             PeriphOp::LedWrite => "binaric.hw.led_write/1",
             PeriphOp::TouchRead => "binaric.hw.touch_read/1",
+            PeriphOp::FillRect => "binaric.hw.fill_rect/1",
         }
     }
 
@@ -1624,6 +1645,7 @@ impl PeriphOp {
             PeriphOp::TonePlay => 5,
             PeriphOp::LedWrite => 6,
             PeriphOp::TouchRead => 7,
+            PeriphOp::FillRect => 8,
         }
     }
 
@@ -1637,6 +1659,7 @@ impl PeriphOp {
             5 => Some(PeriphOp::TonePlay),
             6 => Some(PeriphOp::LedWrite),
             7 => Some(PeriphOp::TouchRead),
+            8 => Some(PeriphOp::FillRect),
             _ => None,
         }
     }
@@ -1651,6 +1674,7 @@ impl PeriphOp {
             PeriphOp::TonePlay => ResourceId::Audio(param),
             PeriphOp::LedWrite => ResourceId::Led(param),
             PeriphOp::TouchRead => ResourceId::Touch(param),
+            PeriphOp::FillRect => ResourceId::Display(param),
         }
     }
 
@@ -1665,6 +1689,7 @@ impl PeriphOp {
             PeriphOp::TonePlay => vec![cap, Type::I64, Type::I64, Type::I64],
             PeriphOp::LedWrite => vec![cap, Type::Bytes],
             PeriphOp::TouchRead => vec![cap],
+            PeriphOp::FillRect => vec![cap, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64],
         }
     }
 
@@ -1673,7 +1698,7 @@ impl PeriphOp {
         match self {
             PeriphOp::GpioSet => vec![cap],
             PeriphOp::GpioGet => vec![cap, Type::Bool],
-            PeriphOp::PwmSet | PeriphOp::TonePlay | PeriphOp::LedWrite => {
+            PeriphOp::PwmSet | PeriphOp::TonePlay | PeriphOp::LedWrite | PeriphOp::FillRect => {
                 vec![cap, Type::Bool, Type::I64]
             }
             PeriphOp::TouchRead => vec![cap, Type::Bool, Type::I64, Type::I64, Type::I64, Type::I64],

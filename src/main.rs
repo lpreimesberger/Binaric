@@ -108,7 +108,7 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|ota>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|ota>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -281,6 +281,7 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
             || c.starts_with("audio:")
             || c.starts_with("led:")
             || c.starts_with("touch:")
+            || c.starts_with("display:")
             || c == "ota" =>
         {
             "--allow-hw <cap> or --policy <device.json>"

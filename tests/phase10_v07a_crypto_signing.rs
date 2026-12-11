@@ -131,6 +131,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Audio(n) => EmbedResourceId::Audio(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Led(n) => EmbedResourceId::Led(u8::try_from(n).expect("embed hw instances are u8")),
         ResourceId::Touch(n) => EmbedResourceId::Touch(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Display(n) => EmbedResourceId::Display(u8::try_from(n).expect("embed hw instances are u8")),
     }
 }
 

@@ -304,6 +304,11 @@ pub trait HostEnv {
         let _ = (strip, rgb);
         (false, ERRNO_ENOSYS)
     }
+    /// Fills a rectangle on display `display` with an RGB565 colour (clipped). `(ok, errno)`.
+    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+        let _ = (display, x, y, w, h, rgb565);
+        (false, ERRNO_ENOSYS)
+    }
     /// Samples touch panel `panel`. `(ok, count, x, y, errno)`.
     fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
         let _ = panel;
@@ -716,6 +721,10 @@ impl HostEnv for RecordingHost {
 
     fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
         self.periph.touch_read(panel)
+    }
+
+    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+        self.periph.fill_rect(display, x, y, w, h, rgb565)
     }
 
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
@@ -1991,6 +2000,15 @@ fn eval_periph_call(
             let (ok, err) = host.tone_play(param, freq, dur, vol);
             Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
         }
+        PeriphOp::FillRect => {
+            let x = extract_i64(&inputs[1], "fill_rect", 1)?;
+            let y = extract_i64(&inputs[2], "fill_rect", 2)?;
+            let w = extract_i64(&inputs[3], "fill_rect", 3)?;
+            let h = extract_i64(&inputs[4], "fill_rect", 4)?;
+            let c = extract_i64(&inputs[5], "fill_rect", 5)?;
+            let (ok, err) = host.fill_rect(param, x, y, w, h, c);
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
         PeriphOp::TouchRead => {
             let (ok, count, x, y, err) = host.touch_read(param);
             Ok(vec![
@@ -2061,8 +2079,12 @@ impl Default for I2cRegDevice {
 /// - Audio: `tone_play` validates its ranges (`EINVAL`) and records `(out, freq, ms, vol)`.
 /// - LED strips: `led_write` needs whole pixels, at most `LED_SIM_MAX_PIXELS`; records frames.
 /// - Touch: `touch_read` pops `touch_script` (`(count, x, y)` per sample); empty = untouched.
+/// - Displays: `fill_rect` records each call and paints a `DISPLAY_SIM_W` x `DISPLAY_SIM_H`
+///   RGB565 framebuffer (allocated on first draw; one shared by all panels), clipped.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PeriphSim {
+    pub rects: Vec<(u16, i64, i64, i64, i64, i64)>,
+    pub framebuffer: Vec<u16>,
     pub touch_script: std::collections::VecDeque<(i64, i64, i64)>,
     pub pwm: BTreeMap<u16, (i64, i64)>,
     pub tones: Vec<(u16, i64, i64, i64)>,
@@ -2071,7 +2093,35 @@ pub struct PeriphSim {
     pub spi_log: Vec<(u16, Vec<u8>)>,
 }
 
+pub const DISPLAY_SIM_W: i64 = 240;
+pub const DISPLAY_SIM_H: i64 = 320;
+
 impl PeriphSim {
+    pub fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+        if w < 0 || h < 0 || !(0..=0xFFFF).contains(&rgb565) {
+            return (false, ERRNO_EINVAL);
+        }
+        self.rects.push((display, x, y, w, h, rgb565));
+        if self.framebuffer.is_empty() {
+            self.framebuffer = vec![0; (DISPLAY_SIM_W * DISPLAY_SIM_H) as usize];
+        }
+        let (x0, x1) = (x.clamp(0, DISPLAY_SIM_W), x.saturating_add(w).clamp(0, DISPLAY_SIM_W));
+        let (y0, y1) = (y.clamp(0, DISPLAY_SIM_H), y.saturating_add(h).clamp(0, DISPLAY_SIM_H));
+        for py in y0..y1 {
+            let row = (py * DISPLAY_SIM_W) as usize;
+            self.framebuffer[row + x0 as usize..row + x1 as usize].fill(rgb565 as u16);
+        }
+        (true, 0)
+    }
+
+    /// The simulated panel's pixel at `(x, y)` (0 before anything is drawn).
+    pub fn pixel(&self, x: i64, y: i64) -> u16 {
+        if !(0..DISPLAY_SIM_W).contains(&x) || !(0..DISPLAY_SIM_H).contains(&y) {
+            return 0;
+        }
+        self.framebuffer.get((y * DISPLAY_SIM_W + x) as usize).copied().unwrap_or(0)
+    }
+
     pub fn touch_read(&mut self, _panel: u16) -> (bool, i64, i64, i64, i64) {
         let (count, x, y) = self.touch_script.pop_front().unwrap_or((0, 0, 0));
         (true, count, x, y, 0)

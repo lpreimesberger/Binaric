@@ -2542,7 +2542,11 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Key(KeyAlg::Aes256Gcm) => 21,
         ResourceId::Key(KeyAlg::HmacSha256) => 22,
         // Unreachable in practice: emission rejects hardware caps up front.
-        ResourceId::Pin(n) | ResourceId::Pwm(n) | ResourceId::I2c(n) | ResourceId::Spi(n) => {
+        ResourceId::Pin(n)
+        | ResourceId::Pwm(n)
+        | ResourceId::I2c(n)
+        | ResourceId::Spi(n)
+        | ResourceId::Audio(n) => {
             1000 + i32::from(n)
         }
         ResourceId::Ota => 23,

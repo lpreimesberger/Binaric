@@ -293,6 +293,12 @@ pub trait HostEnv {
         let _ = (ch, freq_hz, duty_bp);
         (false, ERRNO_ENOSYS)
     }
+    /// Plays a sine tone on audio output `out` (`freq_hz == 0` is a rest) and returns once it
+    /// is queued. `(ok, errno)`.
+    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+        let _ = (out, freq_hz, duration_ms, volume_bp);
+        (false, ERRNO_ENOSYS)
+    }
     /// I2C write-then-read on `bus` to 7-bit `addr`. `(ok, read_bytes, errno)`.
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
         let _ = (bus, addr, write, read_len);
@@ -688,6 +694,10 @@ impl HostEnv for RecordingHost {
 
     fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
         self.periph.pwm_set(ch, freq_hz, duty_bp)
+    }
+
+    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+        self.periph.tone_play(out, freq_hz, duration_ms, volume_bp)
     }
 
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
@@ -1956,6 +1966,13 @@ fn eval_periph_call(
             let (ok, err) = host.pwm_set(param, freq, duty);
             Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
         }
+        PeriphOp::TonePlay => {
+            let freq = extract_i64(&inputs[1], "tone_play", 1)?;
+            let dur = extract_i64(&inputs[2], "tone_play", 2)?;
+            let vol = extract_i64(&inputs[3], "tone_play", 3)?;
+            let (ok, err) = host.tone_play(param, freq, dur, vol);
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
         PeriphOp::I2cXfer => {
             let addr = extract_i64(&inputs[1], "i2c_xfer", 1)?;
             let write = extract_bytes(&inputs[2], "i2c_xfer", 2)?;
@@ -2005,14 +2022,27 @@ impl Default for I2cRegDevice {
 /// - I2C: 7-bit address; absent device `ENXIO`. The first written byte sets the register
 ///   pointer, later bytes are stored there; reads return `read_len` bytes from the pointer.
 /// - SPI: loopback (`rx == tx`).
+/// - Audio: `tone_play` validates its ranges (`EINVAL`) and records `(out, freq, ms, vol)`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PeriphSim {
     pub pwm: BTreeMap<u16, (i64, i64)>,
+    pub tones: Vec<(u16, i64, i64, i64)>,
     pub i2c_devices: BTreeMap<(u16, u8), I2cRegDevice>,
     pub spi_log: Vec<(u16, Vec<u8>)>,
 }
 
 impl PeriphSim {
+    pub fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+        if !(0..=20_000).contains(&freq_hz)
+            || !(0..=10_000).contains(&duration_ms)
+            || !(0..=10_000).contains(&volume_bp)
+        {
+            return (false, ERRNO_EINVAL);
+        }
+        self.tones.push((out, freq_hz, duration_ms, volume_bp));
+        (true, 0)
+    }
+
     pub fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
         if freq_hz <= 0 || !(0..=10_000).contains(&duty_bp) {
             return (false, ERRNO_EINVAL);

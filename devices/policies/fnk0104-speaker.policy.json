@@ -1,0 +1,15 @@
+{
+  "format": "binaric-device-policy/1",
+  "device": "fnk0104-jukebox",
+  "note": "Mirror of the compiled-in policy in firmware/esp32s3: HW effect, the speaker as audio:0, nothing else.",
+  "board": "../boards/freenove-fnk0104.board.json",
+  "allow_effects": [
+    "hw"
+  ],
+  "caps": [
+    "audio:0"
+  ],
+  "pins": [],
+  "require_signed": false,
+  "trust": []
+}

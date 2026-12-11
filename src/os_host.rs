@@ -246,6 +246,12 @@ impl HostEnv for OsHost {
         r
     }
 
+    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+        let r = self.periph.tone_play(out, freq_hz, duration_ms, volume_bp);
+        eprintln!("[audio sim] out {out} <- {freq_hz} Hz for {duration_ms} ms @ {volume_bp} bp -> {r:?}");
+        r
+    }
+
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
         let r = self.periph.i2c_xfer(bus, addr, write, read_len);
         eprintln!(

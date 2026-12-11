@@ -34,6 +34,7 @@ pub const PERIPH_GPIO_GET: u8 = 1;
 pub const PERIPH_PWM_SET: u8 = 2;
 pub const PERIPH_I2C_XFER: u8 = 3;
 pub const PERIPH_SPI_XFER: u8 = 4;
+pub const PERIPH_TONE_PLAY: u8 = 5;
 /// `errno` returned when a request is malformed (e.g. negative read length).
 pub const ERRNO_EINVAL: i64 = 22;
 
@@ -92,6 +93,8 @@ pub enum ResourceId {
     I2c(u8),
     /// One SPI device slot (HW tier).
     Spi(u8),
+    /// One audio output (HW tier).
+    Audio(u8),
 }
 
 impl ResourceId {
@@ -131,6 +134,7 @@ impl ResourceId {
             (3, n) if n <= u8::MAX as u16 => Ok(Self::Pwm(n as u8)),
             (4, n) if n <= u8::MAX as u16 => Ok(Self::I2c(n as u8)),
             (5, n) if n <= u8::MAX as u16 => Ok(Self::Spi(n as u8)),
+            (6, n) if n <= u8::MAX as u16 => Ok(Self::Audio(n as u8)),
             _ => Err(EmbedError::BadParamResource(family, param)),
         }
     }
@@ -559,6 +563,8 @@ pub struct HwGrants {
     pub pwm: u32,
     pub i2c: u32,
     pub spi: u32,
+    /// Audio outputs (bit n = `audio:n`).
+    pub audio: u32,
 }
 
 impl HwGrants {
@@ -567,6 +573,7 @@ impl HwGrants {
         pwm: 0,
         i2c: 0,
         spi: 0,
+        audio: 0,
     };
 
     const fn mask_has(mask: u32, n: u8) -> bool {
@@ -585,6 +592,7 @@ impl HwGrants {
             ResourceId::Pwm(n) => (3, n, Self::mask_has(self.pwm, n)),
             ResourceId::I2c(n) => (4, n, Self::mask_has(self.i2c, n)),
             ResourceId::Spi(n) => (5, n, Self::mask_has(self.spi, n)),
+            ResourceId::Audio(n) => (6, n, Self::mask_has(self.audio, n)),
             _ => return Ok(()),
         };
         if ok {
@@ -1435,6 +1443,11 @@ pub trait EmbedHost {
     }
     /// Sets PWM channel `ch` to `freq_hz` at `duty_bp` basis points. `(ok, errno)`.
     fn pwm_set(&mut self, _ch: u16, _freq_hz: i64, _duty_bp: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Plays a sine tone on audio output `out` (`freq_hz == 0` is a rest); returns once it is
+    /// queued. `(ok, errno)`.
+    fn tone_play(&mut self, _out: u16, _freq_hz: i64, _duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
         (false, 38)
     }
     /// I2C write-then-read; fill all of `out` (its length is the requested read length).
@@ -3393,6 +3406,7 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
         PERIPH_PWM_SET => Ok((3, 3)),
         PERIPH_I2C_XFER => Ok((4, 4)),
         PERIPH_SPI_XFER => Ok((2, 4)),
+        PERIPH_TONE_PLAY => Ok((4, 3)),
         other => Err(EmbedError::BadOpcode(other)),
     }
 }
@@ -3451,6 +3465,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
         PERIPH_PWM_SET => ResourceId::Pwm(param),
         PERIPH_I2C_XFER => ResourceId::I2c(param),
         PERIPH_SPI_XFER => ResourceId::Spi(param),
+        PERIPH_TONE_PLAY => ResourceId::Audio(param),
         _ => ResourceId::Pin(param),
     };
     let inst = u16::from(param);
@@ -3475,6 +3490,15 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             let freq = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let duty = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
             let (ok, err) = host.pwm_set(inst, freq, duty);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        PERIPH_TONE_PLAY => {
+            let freq = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let dur = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let vol = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let (ok, err) = host.tone_play(inst, freq, dur, vol);
             write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;

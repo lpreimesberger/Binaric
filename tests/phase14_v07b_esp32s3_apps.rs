@@ -13,7 +13,15 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 5] = ["blink_tick", "blink_tick_v2", "rogue_pin", "breathe_tick", "breathe_tick_v2"];
+const APPS: [&str; 7] = [
+    "blink_tick",
+    "blink_tick_v2",
+    "rogue_pin",
+    "breathe_tick",
+    "breathe_tick_v2",
+    "ode_tick",
+    "ode_tick_v2",
+];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
 const GRANTS: HwGrants = HwGrants {
@@ -21,6 +29,7 @@ const GRANTS: HwGrants = HwGrants {
     pwm: 0,
     i2c: 0,
     spi: 0,
+    audio: 0,
 };
 
 fn app_path(name: &str, ext: &str) -> PathBuf {
@@ -125,6 +134,7 @@ const BREATHE_GRANTS: HwGrants = HwGrants {
     pwm: 1,
     i2c: 0,
     spi: 0,
+    audio: 0,
 };
 
 #[derive(Default)]
@@ -200,4 +210,149 @@ fn esp32s3_breathing_backlight_policy_and_curve() {
         locked.install_initial(&birc("breathe_tick")).unwrap_err(),
         EmbedError::HwDenied { .. }
     ));
+}
+
+/// Mirror of the speaker firmware's compiled-in policy.
+const SPEAKER_GRANTS: HwGrants = HwGrants {
+    pins: PinSet::NONE,
+    pwm: 0,
+    i2c: 0,
+    spi: 0,
+    audio: 1,
+};
+
+#[derive(Default)]
+struct ToneHost {
+    tones: Vec<(u16, i64, i64, i64)>,
+}
+
+impl EmbedHost for ToneHost {
+    fn stdout_write(&mut self, _msg: &str) {}
+    fn kv_get(&mut self, _key: &str) -> i64 {
+        0
+    }
+    fn kv_put(&mut self, _key: &str, _val: i64) {}
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+        self.tones.push((out, freq_hz, duration_ms, volume_bp));
+        (true, 0)
+    }
+}
+
+fn embed_song(mgr: &mut OtaSlotManager<1024>, host: &mut ToneHost, ticks: std::ops::Range<i64>) {
+    let mut scratch: VmScratch<64, 64> = VmScratch::new();
+    for t in ticks {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let res = vm_exec(
+            &img,
+            &[HostArg::Cap(ResourceId::Audio(0)), HostArg::I64(t)],
+            host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        assert!(matches!(
+            res.as_slice(),
+            [HostResult::Cap(ResourceId::Audio(0)), HostResult::Bool(true), HostResult::I64(0)]
+        ));
+        mgr.end_frame_quiescent();
+    }
+}
+
+#[test]
+fn esp32s3_speaker_song_three_way_and_policy() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{
+        exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost,
+    };
+    use binaric::ir::ResourceId as StdId;
+
+    let src = std::fs::read_to_string(app_path("ode_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+
+    // Interp and the std BIRC VM over one pass of the song.
+    let mut h_interp = RecordingHost::default();
+    let mut h_birc = RecordingHost::default();
+    for t in 0..32 {
+        let args = vec![StdArg::Cap(StdId::Audio(0)), StdArg::I64(t)];
+        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a[1..], [StdRes::Bool(true), StdRes::I64(0)]);
+    }
+    assert_eq!(h_interp.periph.tones, h_birc.periph.tones);
+
+    // The no_std VM, under the firmware's policy, plays the same notes.
+    let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(SPEAKER_GRANTS);
+    assert!(matches!(
+        mgr.install_initial(&birc("breathe_tick")).unwrap_err(),
+        EmbedError::HwDenied { family: 3, instance: 0 }
+    ));
+    mgr.install_initial(&birc("ode_tick")).unwrap();
+    assert_eq!(mgr.apply_ota(&birc("rogue_pin")).unwrap_err(), EmbedError::PinDenied(6));
+    let mut host = ToneHost::default();
+    embed_song(&mut mgr, &mut host, 0..32);
+    assert_eq!(host.tones, h_interp.periph.tones);
+
+    // Each step is a note then a 30 ms rest; the song opens E5 E5 F5 G5 and ends on two rests.
+    assert_eq!(host.tones.len(), 64);
+    let notes: Vec<i64> = host.tones.iter().step_by(2).map(|t| t.1).collect();
+    assert_eq!(notes[..4], [659, 659, 698, 784]);
+    assert_eq!(notes[30..], [0, 0]);
+    assert!(host.tones.iter().skip(1).step_by(2).all(|t| *t == (0, 0, 30, 0)));
+    assert_eq!(host.tones[0], (0, 659, 270, 3000));
+
+    // v2 is the same song an octave up.
+    assert!(matches!(
+        mgr.apply_ota(&birc("ode_tick_v2")),
+        Ok(OtaApplyOutcome::SwappedImmediately(_))
+    ));
+    let mut up = ToneHost::default();
+    embed_song(&mut mgr, &mut up, 32..36);
+    let up_notes: Vec<i64> = up.tones.iter().step_by(2).map(|t| t.1).collect();
+    assert_eq!(up_notes, [1318, 1318, 1396, 1568]);
+
+    // A device that grants no audio output refuses the song.
+    let mut locked: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW);
+    assert!(matches!(
+        locked.install_initial(&birc("ode_tick")).unwrap_err(),
+        EmbedError::HwDenied { family: 6, instance: 0 }
+    ));
+}
+
+#[test]
+fn tone_play_ranges_and_board_audio_outputs() {
+    use binaric::device::DevicePolicy;
+    use binaric::interp::PeriphSim;
+
+    let mut sim = PeriphSim::default();
+    assert_eq!(sim.tone_play(0, 440, 100, 5000), (true, 0));
+    assert_eq!(sim.tone_play(0, 0, 100, 0), (true, 0)); // rest
+    for (f, d, v) in [(-1, 100, 0), (20_001, 100, 0), (440, -1, 0), (440, 10_001, 0), (440, 100, 10_001)] {
+        assert_eq!(sim.tone_play(0, f, d, v), (false, 22), "{f} {d} {v}");
+    }
+    assert_eq!(sim.tones.len(), 2);
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("devices/policies");
+    DevicePolicy::load(&root.join("fnk0104-speaker.policy.json")).expect("speaker policy loads");
+
+    // The FNK0104 board has one audio output: audio:1 is refused when the policy loads.
+    let tmp = std::env::temp_dir().join(format!("binaric_p14_audio1_{}.policy.json", std::process::id()));
+    let board = root.join("../boards/freenove-fnk0104.board.json");
+    std::fs::write(
+        &tmp,
+        format!(
+            r#"{{"format":"binaric-device-policy/1","device":"x","board":{:?},"allow_effects":["hw"],"caps":["audio:1"],"pins":[],"require_signed":false,"trust":[]}}"#,
+            board.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let err = DevicePolicy::load(&tmp).unwrap_err();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(err.to_string().contains("audio output 1"), "{err}");
 }

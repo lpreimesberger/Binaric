@@ -74,6 +74,9 @@ struct BoardFileJson {
     i2c_buses: u16,
     #[serde(default)]
     spi_devices: u16,
+    /// Number of audio outputs (speaker / line out).
+    #[serde(default)]
+    audio_outputs: u16,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +96,7 @@ pub struct Board {
     pub pwm_channels: u16,
     pub i2c_buses: u16,
     pub spi_devices: u16,
+    pub audio_outputs: u16,
 }
 
 impl Board {
@@ -135,6 +139,7 @@ impl Board {
             pwm_channels: f.pwm_channels,
             i2c_buses: f.i2c_buses,
             spi_devices: f.spi_devices,
+            audio_outputs: f.audio_outputs,
         })
     }
 }
@@ -273,6 +278,7 @@ impl DevicePolicy {
                     ResourceId::Pwm(n) => (*n, board.pwm_channels, "PWM channel"),
                     ResourceId::I2c(n) => (*n, board.i2c_buses, "I2C bus"),
                     ResourceId::Spi(n) => (*n, board.spi_devices, "SPI device slot"),
+                    ResourceId::Audio(n) => (*n, board.audio_outputs, "audio output"),
                     _ => continue,
                 };
                 if n >= have {

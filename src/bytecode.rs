@@ -4421,6 +4421,15 @@ fn vm_run_frame(
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
                     }
+                    PeriphOp::TonePlay => {
+                        let freq = read_i64(&regs, inputs[1], image, pc, "tone_play freq_hz")?;
+                        let dur = read_i64(&regs, inputs[2], image, pc, "tone_play duration_ms")?;
+                        let vol = read_i64(&regs, inputs[3], image, pc, "tone_play volume_bp")?;
+                        let (ok, err) = host.tone_play(*param, freq, dur, vol);
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
+                    }
                     PeriphOp::I2cXfer | PeriphOp::SpiXfer => {
                         let (ok, data, err) = if *op == PeriphOp::I2cXfer {
                             let addr = read_i64(&regs, inputs[1], image, pc, "i2c_xfer addr")?;

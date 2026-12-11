@@ -296,6 +296,7 @@ fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
             binaric_embed::KeyAlg::Aes256Gcm => crate::ir::KeyAlg::Aes256Gcm,
             binaric_embed::KeyAlg::HmacSha256 => crate::ir::KeyAlg::HmacSha256,
         }),
+        binaric_embed::ResourceId::Pin(n) => ResourceId::Pin(u16::from(n)),
     }
 }
 

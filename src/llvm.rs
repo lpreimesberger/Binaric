@@ -1847,6 +1847,12 @@ fn lower_region(
                     "cannot lower uncommitted Hole node {nid:?}"
                 )));
             }
+            NodeKind::PeriphCall { op, param } => {
+                return Err(LlvmError::Unsupported(format!(
+                    "hardware contract {}({param}) has no native host target; use BIRC/embed",
+                    op.name()
+                )));
+            }
         };
 
         node_outputs.insert(nid, outs);
@@ -2237,6 +2243,14 @@ pub fn emit_llvm_module_with_options(
     opts: LlvmEmitOptions,
 ) -> Result<LlvmModule, LlvmError> {
     let root_hash = SubgraphHash(root.hash);
+    if let Some(res) = root.program.regions.get(&root.program.body).and_then(|r| {
+        r.args.iter().chain(r.results.iter()).find_map(hw_cap_in)
+    }) {
+        return Err(LlvmError::Unsupported(format!(
+            "hardware cap {} has no native host target; use BIRC/embed",
+            res.name()
+        )));
+    }
     if !root.program.regions.contains_key(&root.program.body) {
         return Err(InterpError::RuntimeError(format!(
             "missing root region {:?}",
@@ -2522,10 +2536,20 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Key(KeyAlg::Ed25519) => 20,
         ResourceId::Key(KeyAlg::Aes256Gcm) => 21,
         ResourceId::Key(KeyAlg::HmacSha256) => 22,
+        // Unreachable in practice: emission rejects hardware caps up front.
+        ResourceId::Pin(n) => 1000 + i32::from(n),
     }
 }
 
-fn res_name(r: ResourceId) -> &'static str {
+fn hw_cap_in(ty: &Type) -> Option<ResourceId> {
+    match ty {
+        Type::Cap(r) if r.is_hw() => Some(*r),
+        Type::Sum(vs) => vs.iter().flatten().find_map(hw_cap_in),
+        _ => None,
+    }
+}
+
+fn res_name(r: ResourceId) -> std::borrow::Cow<'static, str> {
     r.name()
 }
 

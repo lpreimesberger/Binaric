@@ -22,6 +22,15 @@ pub const EFFECT_HTTP: u64 = 1 << 4;
 pub const EFFECT_FS: u64 = 1 << 5;
 pub const EFFECT_NET: u64 = 1 << 6;
 pub const EFFECT_CRYPTO: u64 = 1 << 7;
+/// Bounded peripherals (GPIO, PWM, I2C, ...).
+pub const EFFECT_HW: u64 = 1 << 8;
+/// Raw hardware (MMIO, port I/O, DMA). Reserved; device policies should deny it.
+pub const EFFECT_RAW: u64 = 1 << 9;
+
+/// BIRC opcode for v0.7b hardware contracts: `op u8, param u16, in-regs, out-regs`.
+pub const OP_PERIPH: u8 = 32;
+pub const PERIPH_GPIO_SET: u8 = 0;
+pub const PERIPH_GPIO_GET: u8 = 1;
 
 pub const MAX_INSTRS: usize = 512;
 pub const MAX_STRS: usize = 32;
@@ -66,6 +75,10 @@ pub enum ResourceId {
     KeyRng,
     NonceCounter,
     Key(KeyAlg),
+    /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
+    /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
+    /// images naming a pin >= 256 are rejected (no target MCU has that many GPIOs).
+    Pin(u8),
 }
 
 impl ResourceId {
@@ -100,6 +113,7 @@ impl ResourceId {
             (1, 1) => Ok(Self::Key(KeyAlg::Ed25519)),
             (1, 2) => Ok(Self::Key(KeyAlg::Aes256Gcm)),
             (1, 3) => Ok(Self::Key(KeyAlg::HmacSha256)),
+            (2, n) if n <= u8::MAX as u16 => Ok(Self::Pin(n as u8)),
             _ => Err(EmbedError::BadParamResource(family, param)),
         }
     }
@@ -913,6 +927,9 @@ impl<'a> XipImage<'a> {
                         allow_param_caps,
                     )?;
                 }
+                OP_PERIPH => {
+                    validate_periph(&mut r, num_regs, declared_effects)?;
+                }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
         }
@@ -1298,6 +1315,12 @@ pub trait EmbedHost {
         0
     }
     fn sleep_ms(&mut self, _ms: i64) {}
+    /// Drives GPIO `pin`. The VM has already checked the caller holds a live `Cap<Pin(pin)>`.
+    fn gpio_set(&mut self, _pin: u16, _level: bool) {}
+    /// Samples GPIO `pin`.
+    fn gpio_get(&mut self, _pin: u16) -> bool {
+        false
+    }
     fn stream_write(&mut self, data: &[u8]) -> (bool, i64) {
         (true, data.len() as i64)
     }
@@ -2848,6 +2871,20 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 )?;
                 pc += 1;
             }
+            OP_PERIPH => {
+                exec_periph(
+                    &mut r,
+                    scratch,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                    host,
+                    ledger,
+                )?;
+                pc += 1;
+            }
             other => return Err(EmbedError::BadOpcode(other)),
         }
     }
@@ -3210,6 +3247,86 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
 }
 
 #[inline(never)]
+/// `(in_len, out_len)` for a periph op, or `BadOpcode` for an unknown op.
+const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
+    match op {
+        PERIPH_GPIO_SET => Ok((2, 1)),
+        PERIPH_GPIO_GET => Ok((1, 2)),
+        other => Err(EmbedError::BadOpcode(other)),
+    }
+}
+
+// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+#[inline(never)]
+fn validate_periph(r: &mut Reader<'_>, num_regs: u16, declared_effects: u64) -> Result<(), EmbedError> {
+    let op = r.read_u8()?;
+    let (in_len, out_len) = periph_arity(op)?;
+    let param = r.read_u16()?;
+    if param > u16::from(u8::MAX) {
+        return Err(EmbedError::BadParamResource(2, param));
+    }
+    // Every v0.7b periph op is HW; an image that did not declare HW is refused at load.
+    if (EFFECT_HW & !declared_effects) != 0 {
+        return Err(EmbedError::EffectPolicyDenied {
+            declared: EFFECT_HW,
+            allowed: declared_effects,
+        });
+    }
+    let mut tmp = [0u16; MAX_CALL_ARGS];
+    let argc = r.read_reg_list_into(&mut tmp, num_regs, "Periph.in")?;
+    let outc = r.read_reg_list_into(&mut tmp, num_regs, "Periph.out")?;
+    if argc != in_len || outc != out_len {
+        return Err(EmbedError::ArgMismatch);
+    }
+    Ok(())
+}
+
+// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+#[inline(never)]
+fn exec_periph<const REGS: usize, const STR_BUF: usize>(
+    r: &mut Reader<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fw: FrameWindow,
+    host: &mut dyn EmbedHost,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let op = r.read_u8()?;
+    let (in_len, out_len) = periph_arity(op)?;
+    let param = u8::try_from(r.read_u16()?).map_err(|_| EmbedError::BadOpcode(op))?;
+    let mut in_regs = [0u16; MAX_CALL_ARGS];
+    let mut out_regs = [0u16; MAX_CALL_ARGS];
+    let argc = r.read_reg_list_into(&mut in_regs, nregs, "Periph.in")?;
+    let outc = r.read_reg_list_into(&mut out_regs, nregs, "Periph.out")?;
+    if argc != in_len || outc != out_len {
+        return Err(EmbedError::ArgMismatch);
+    }
+    let res = ResourceId::Pin(param);
+    let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+    ledger.require_live(res, tok)?;
+    let cap = SlotVal::Cap {
+        resource: res,
+        token_id: tok,
+    };
+    match op {
+        PERIPH_GPIO_SET => {
+            let level = read_bool_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            host.gpio_set(u16::from(param), level);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+        }
+        _ => {
+            let level = host.gpio_get(u16::from(param));
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(level))?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_bedrock_ext(
     r: &mut Reader<'_>,
     bytes: &[u8],

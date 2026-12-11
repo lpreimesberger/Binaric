@@ -1,6 +1,6 @@
 use crate::hash::CommittedProgram;
 use crate::ir::{
-    BedrockId, KeyAlg, Lit, NodeId, NodeKind, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash,
+    BedrockId, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash,
     Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
 use binaric_crypto_rt::{mldsa87_verify, ed25519_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX};
@@ -279,6 +279,15 @@ pub trait HostEnv {
     fn sleep_ms(&mut self, ms: i64) {
         let _ = ms;
     }
+    /// Drives GPIO `pin` (HW tier). The cap proves the program was granted this pin.
+    fn gpio_set(&mut self, pin: u16, level: bool) {
+        let _ = (pin, level);
+    }
+    /// Samples GPIO `pin` (HW tier).
+    fn gpio_get(&mut self, pin: u16) -> bool {
+        let _ = pin;
+        false
+    }
     fn stream_write(&mut self, data: &[u8]) -> (bool, i64) {
         (true, data.len() as i64)
     }
@@ -510,6 +519,10 @@ pub struct RecordingHost {
     pub vnet_policies: BTreeMap<u64, NetPolicy>,
     pub vnet_next_ephemeral: u16,
     pub crypto_vault: CryptoVaultBox,
+    /// Simulated GPIO levels (HW tier).
+    pub gpio_levels: BTreeMap<u16, bool>,
+    /// Every `gpio_set` in order, for tests: `(pin, level)`.
+    pub gpio_writes: Vec<(u16, bool)>,
 }
 
 impl RecordingHost {
@@ -632,6 +645,15 @@ impl HostEnv for RecordingHost {
 
     fn mono_now_ns(&mut self) -> i64 {
         self.mono_ns
+    }
+
+    fn gpio_set(&mut self, pin: u16, level: bool) {
+        self.gpio_levels.insert(pin, level);
+        self.gpio_writes.push((pin, level));
+    }
+
+    fn gpio_get(&mut self, pin: u16) -> bool {
+        self.gpio_levels.get(&pin).copied().unwrap_or(false)
     }
 
     fn sleep_ms(&mut self, ms: i64) {
@@ -1547,6 +1569,9 @@ fn eval_region(
             NodeKind::BedrockCall(id) => {
                 eval_bedrock_call(*id, subgraph_hash, region_id, nid, &inputs, host, tracker)?
             }
+            NodeKind::PeriphCall { op, param } => {
+                eval_periph_call(*op, *param, &inputs, host, tracker)?
+            }
             NodeKind::Call {
                 target,
                 arg_types,
@@ -1829,6 +1854,48 @@ fn eval_region(
         results.push(resolve_src(region_id, args, &node_outputs, src)?);
     }
     Ok(results)
+}
+
+fn eval_periph_call(
+    op: PeriphOp,
+    param: u16,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let expected_in = op.input_types(param).len();
+    if inputs.len() != expected_in {
+        return Err(InterpError::RuntimeError(format!(
+            "{} expected {expected_in} inputs, got {}",
+            op.name(),
+            inputs.len()
+        )));
+    }
+    let res = op.cap(param);
+    let token_id = extract_cap(&inputs[0], res, op.name())?;
+    tracker.require_live(res, token_id)?;
+    let cap = Value::Cap {
+        resource: res,
+        token_id,
+    };
+    match op {
+        PeriphOp::GpioSet => {
+            let level = match &inputs[1] {
+                Value::Bool(b) => *b,
+                other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "gpio_set arg 1 expected Bool, got {other:?}"
+                    )))
+                }
+            };
+            host.gpio_set(param, level);
+            Ok(vec![cap])
+        }
+        PeriphOp::GpioGet => {
+            let level = host.gpio_get(param);
+            Ok(vec![cap, Value::Bool(level)])
+        }
+    }
 }
 
 fn extract_cap(val: &Value, expected: ResourceId, op_name: &str) -> Result<u64, InterpError> {

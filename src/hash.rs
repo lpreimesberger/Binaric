@@ -1,6 +1,6 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
-    BedrockId, CapWire, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, Region,
+    BedrockId, CapWire, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region,
     RegionId, ResourceId, SrcPort, SubgraphHash, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -136,7 +136,10 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
     for &nid in &reg.nodes {
         let node = &work.nodes[&nid];
         let intrinsically_live = match &node.kind {
-            NodeKind::BedrockCall(_) | NodeKind::Theta { .. } | NodeKind::Call { .. } => true,
+            NodeKind::BedrockCall(_)
+            | NodeKind::PeriphCall { .. }
+            | NodeKind::Theta { .. }
+            | NodeKind::Call { .. } => true,
             NodeKind::Gamma { .. } | NodeKind::Match { .. } => {
                 !work.direct_node_effect(nid).is_pure()
                     || node.input_types().iter().any(Type::is_linear)
@@ -445,6 +448,13 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             payload.extend_from_slice(&(cid.len() as u32).to_le_bytes());
             payload.extend_from_slice(cid);
             (2u8, payload)
+        }
+        NodeKind::PeriphCall { op, param } => {
+            let cid = op.contract_id().as_bytes();
+            payload.extend_from_slice(&(cid.len() as u32).to_le_bytes());
+            payload.extend_from_slice(cid);
+            payload.extend_from_slice(&param.to_le_bytes());
+            (9u8, payload)
         }
         NodeKind::Gamma {
             forwarded_types,
@@ -1008,6 +1018,13 @@ fn decode_region(
                     forwarded_types,
                     output_types,
                 }
+            }
+            9 => {
+                let cid = cursor.read_utf8_string()?;
+                let op = PeriphOp::from_contract_id(&cid)
+                    .ok_or(DecodeError::UnknownContractId(cid))?;
+                let param = cursor.read_u16()?;
+                NodeKind::PeriphCall { op, param }
             }
             other => return Err(DecodeError::UnknownNodeKind(other)),
         };

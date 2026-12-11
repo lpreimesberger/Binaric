@@ -123,6 +123,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             KeyAlg::Aes256Gcm => EmbedKeyAlg::Aes256Gcm,
             KeyAlg::HmacSha256 => EmbedKeyAlg::HmacSha256,
         }),
+        ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
     }
 }
 

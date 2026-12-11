@@ -99,6 +99,8 @@ pub enum CapWire {
 }
 
 pub const CAP_FAMILY_KEY: u8 = 1;
+/// v0.7b hardware tier: one GPIO pin per cap; `param` = GPIO number.
+pub const CAP_FAMILY_PIN: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
@@ -122,6 +124,8 @@ pub enum ResourceId {
     KeyRng,
     NonceCounter,
     Key(KeyAlg),
+    /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
+    Pin(u16),
 }
 
 impl ResourceId {
@@ -176,6 +180,10 @@ impl ResourceId {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
             },
+            ResourceId::Pin(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_PIN,
+                param: *n,
+            },
         }
     }
 
@@ -210,12 +218,26 @@ impl ResourceId {
                 Some(alg) => Some(ResourceId::Key(alg)),
                 None => None,
             },
+            CAP_FAMILY_PIN => Some(ResourceId::Pin(param)),
             _ => None,
         }
     }
 
-    pub const fn name(&self) -> &'static str {
+    /// True for hardware-tier caps (`HW` effect family).
+    pub const fn is_hw(&self) -> bool {
+        matches!(self, ResourceId::Pin(_))
+    }
+
+    pub fn name(&self) -> std::borrow::Cow<'static, str> {
+        if let ResourceId::Pin(n) = self {
+            return std::borrow::Cow::Owned(format!("pin:{n}"));
+        }
+        std::borrow::Cow::Borrowed(self.static_name())
+    }
+
+    const fn static_name(&self) -> &'static str {
         match self {
+            ResourceId::Pin(_) => "pin",
             ResourceId::Stdout => "stdout",
             ResourceId::Kv => "kv",
             ResourceId::Secret => "secret",
@@ -273,7 +295,10 @@ impl ResourceId {
             "key:hmac_sha256" | "key:hmac-sha256" | "key:hmacsha256" => {
                 Some(ResourceId::Key(KeyAlg::HmacSha256))
             }
-            _ => None,
+            other => other
+                .strip_prefix("pin:")
+                .and_then(|n| n.parse::<u16>().ok())
+                .map(ResourceId::Pin),
         }
     }
 }
@@ -311,6 +336,11 @@ impl EffectMask {
     pub const FS: Self = Self(1 << 5);
     pub const NET: Self = Self(1 << 6);
     pub const CRYPTO: Self = Self(1 << 7);
+    /// Bounded peripherals (GPIO, PWM, I2C, ...): can affect the physical world, not the model.
+    pub const HW: Self = Self(1 << 8);
+    /// Raw hardware (MMIO, port I/O, DMA): can break the capability model. Reserved; no
+    /// contract emits it yet, and policies should deny it by default.
+    pub const RAW: Self = Self(1 << 9);
     pub const ALL_KNOWN_BITS: u64 = Self::IO.0
         | Self::KV.0
         | Self::SECRET.0
@@ -318,7 +348,9 @@ impl EffectMask {
         | Self::HTTP.0
         | Self::FS.0
         | Self::NET.0
-        | Self::CRYPTO.0;
+        | Self::CRYPTO.0
+        | Self::HW.0
+        | Self::RAW.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -1373,6 +1405,7 @@ pub enum NodeKind {
     Const(Lit),
     PrimOp(PrimOp),
     BedrockCall(BedrockId),
+    PeriphCall { op: PeriphOp, param: u16 },
     Call {
         target: SubgraphHash,
         arg_types: Vec<Type>,
@@ -1401,11 +1434,94 @@ pub enum NodeKind {
     Hole(Type),
 }
 
+/// v0.7b hardware contracts. Generic over the instance: the node carries `param` (pin,
+/// channel, bus), so `Cap<Pin(param)>` is a static type and each pin stays single-owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PeriphOp {
+    GpioSet,
+    GpioGet,
+}
+
+impl PeriphOp {
+    pub const ALL: &'static [PeriphOp] = &[PeriphOp::GpioSet, PeriphOp::GpioGet];
+
+    pub const fn name(&self) -> &'static str {
+        match self {
+            PeriphOp::GpioSet => "gpio_set",
+            PeriphOp::GpioGet => "gpio_get",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|op| op.name() == name)
+    }
+
+    pub const fn contract_id(&self) -> &'static str {
+        match self {
+            PeriphOp::GpioSet => "binaric.hw.gpio_set/1",
+            PeriphOp::GpioGet => "binaric.hw.gpio_get/1",
+        }
+    }
+
+    pub fn from_contract_id(cid: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|op| op.contract_id() == cid)
+    }
+
+    pub const fn wire_code(&self) -> u8 {
+        match self {
+            PeriphOp::GpioSet => 0,
+            PeriphOp::GpioGet => 1,
+        }
+    }
+
+    pub const fn from_wire_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(PeriphOp::GpioSet),
+            1 => Some(PeriphOp::GpioGet),
+            _ => None,
+        }
+    }
+
+    /// The cap this op threads for instance `param`.
+    pub const fn cap(&self, param: u16) -> ResourceId {
+        match self {
+            PeriphOp::GpioSet | PeriphOp::GpioGet => ResourceId::Pin(param),
+        }
+    }
+
+    pub fn input_types(&self, param: u16) -> Vec<Type> {
+        let cap = Type::Cap(self.cap(param));
+        match self {
+            PeriphOp::GpioSet => vec![cap, Type::Bool],
+            PeriphOp::GpioGet => vec![cap],
+        }
+    }
+
+    pub fn output_types(&self, param: u16) -> Vec<Type> {
+        let cap = Type::Cap(self.cap(param));
+        match self {
+            PeriphOp::GpioSet => vec![cap],
+            PeriphOp::GpioGet => vec![cap, Type::Bool],
+        }
+    }
+
+    /// Every v0.7b op is `HW`; `RAW` ops (MMIO/DMA) will return `EffectMask::RAW`.
+    pub const fn effect(&self) -> EffectMask {
+        EffectMask::HW
+    }
+
+    /// All hardware contracts are `Preserve`: the cap comes back unchanged.
+    pub const fn cap_law(&self) -> CapLaw {
+        CapLaw::Preserve
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeBlueprint {
     Const(Lit),
     PrimOp(PrimOp),
     BedrockCall(BedrockId),
+    PeriphCall { op: PeriphOp, param: u16 },
     Call {
         target: SubgraphHash,
         arg_types: Vec<Type>,
@@ -1436,6 +1552,7 @@ impl NodeBlueprint {
             NodeBlueprint::Const(_) => Vec::new(),
             NodeBlueprint::PrimOp(op) => op.input_types().to_vec(),
             NodeBlueprint::BedrockCall(id) => id.input_types(),
+            NodeBlueprint::PeriphCall { op, param } => op.input_types(*param),
             NodeBlueprint::Call { arg_types, .. } => arg_types.clone(),
             NodeBlueprint::Gamma { forwarded_types, .. } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
@@ -1465,6 +1582,7 @@ impl NodeBlueprint {
             NodeBlueprint::Const(lit) => vec![lit.ty()],
             NodeBlueprint::PrimOp(op) => op.output_types().to_vec(),
             NodeBlueprint::BedrockCall(id) => id.output_types(),
+            NodeBlueprint::PeriphCall { op, param } => op.output_types(*param),
             NodeBlueprint::Call { result_types, .. } => result_types.clone(),
             NodeBlueprint::Gamma { output_types, .. } => output_types.clone(),
             NodeBlueprint::Theta { loop_types } => loop_types.clone(),
@@ -1477,6 +1595,7 @@ impl NodeBlueprint {
     pub fn leaf_effect(&self) -> EffectMask {
         match self {
             NodeBlueprint::BedrockCall(id) => id.effect(),
+            NodeBlueprint::PeriphCall { op, .. } => op.effect(),
             NodeBlueprint::Call { effects, .. } => *effects,
             _ => EffectMask::PURE,
         }
@@ -1497,6 +1616,7 @@ impl Node {
             NodeKind::Const(_) | NodeKind::Hole(_) => Vec::new(),
             NodeKind::PrimOp(op) => op.input_types().to_vec(),
             NodeKind::BedrockCall(id) => id.input_types(),
+            NodeKind::PeriphCall { op, param } => op.input_types(*param),
             NodeKind::Call { arg_types, .. } => arg_types.clone(),
             NodeKind::Gamma { forwarded_types, .. } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
@@ -1526,6 +1646,7 @@ impl Node {
             NodeKind::Const(lit) => vec![lit.ty()],
             NodeKind::PrimOp(op) => op.output_types().to_vec(),
             NodeKind::BedrockCall(id) => id.output_types(),
+            NodeKind::PeriphCall { op, param } => op.output_types(*param),
             NodeKind::Call { result_types, .. } => result_types.clone(),
             NodeKind::Gamma { output_types, .. } => output_types.clone(),
             NodeKind::Theta { loop_types, .. } => loop_types.clone(),
@@ -1754,6 +1875,7 @@ impl Program {
             | NodeKind::Hole(_)
             | NodeKind::Inject { .. } => EffectMask::PURE,
             NodeKind::BedrockCall(id) => id.effect(),
+            NodeKind::PeriphCall { op, .. } => op.effect(),
             NodeKind::Call { effects, .. } => *effects,
             NodeKind::Gamma { branches, .. } => self
                 .region_effect(branches[0])

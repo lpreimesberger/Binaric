@@ -157,10 +157,16 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::CRYPTO) {
         out.push("crypto".to_string());
     }
+    if mask.contains(EffectMask::HW) {
+        out.push("hw".to_string());
+    }
+    if mask.contains(EffectMask::RAW) {
+        out.push("raw".to_string());
+    }
     out
 }
 
-pub fn resource_name(res: ResourceId) -> &'static str {
+pub fn resource_name(res: ResourceId) -> std::borrow::Cow<'static, str> {
     res.name()
 }
 
@@ -302,6 +308,11 @@ pub fn audit_cloud_function(
             match &node.kind {
                 NodeKind::BedrockCall(id) => {
                     let b = bedrock_name(*id).to_string();
+                    local_bedrock.insert(b.clone());
+                    all_bedrock.insert(b);
+                }
+                NodeKind::PeriphCall { op, .. } => {
+                    let b = op.name().to_string();
                     local_bedrock.insert(b.clone());
                     all_bedrock.insert(b);
                 }

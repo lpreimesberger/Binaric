@@ -167,6 +167,8 @@ Two rules keep hardware support from turning into Rust's "everything is `unsafe`
 | Bounded peripherals | `HW` | The physical world (a motor, an LED) but **not** Binaric's guarantees | GPIO, PWM, ADC, I2C, SPI, UART, timers, NVS | Grantable per instance |
 | Raw hardware | `RAW` | **The model itself**: can write arbitrary memory, forge caps, overwrite the VM (DMA is a bus master; most MCUs have no IOMMU) | MMIO, port I/O, DMA, PCIe config space | **Never granted by default**; explicit per-device opt-in |
 
+> **Status (v0.7b, first slice):** shipped `HW`/`RAW` bits, `PeriphCall`, `Cap<Pin(n)>`, `gpio_set`/`gpio_get` (Interp, BIRC, `no_std` VM; LLVM refuses hardware caps), `IMPORTS` coverage, and `run --allow-pin <n>`. The `no_std` VM stores pins as `u8` to keep `ValType` at 2 bytes (RV32 stack), so images naming pin >= 256 are rejected at load. Not yet: device policy file, board file, `ota_apply`, other peripherals, any `RAW` contract.
+
 #### Caps
 
 Each peripheral is a **nominal, host-minted** cap, one per instance actually granted *(G)*. Not `Named(String)` (an open string in the type is the hole v0.1 closed on purpose), and not an `I64` index on a shared bank (a runtime index lets two nodes own pin 5). Caps are parameterized (`CapWire::Parameterized { family, param }`, `FLAG_PARAM_CAPS`), so `Cap<Pin(5)>` and `Cap<Pin(6)>` are different types and linearity keeps each pin single-owner.

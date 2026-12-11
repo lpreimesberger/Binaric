@@ -91,7 +91,7 @@ binaric check program.sexpr [--store .binaric] --graph-json
   - Kind-specific optional fields (`omitted` when absent):
     - `const`: `lit_kind` (`"i64"|"bool"|"str"|"bytes"`), `lit_value` (`#x"..."` for bytes).
     - `prim`: `prim` (canonical operator name, e.g. `"bytes_slice"`).
-    - `bedrock`: `bedrock`, `contract_id` (e.g. `"binaric.fs.open/1"`), `cap_law` (`"preserve"` \| `"mint_derived(parent->child)"` \| `"destroy(target)"`), `effect`.
+    - `bedrock`: `bedrock`, `contract_id` (e.g. `"binaric.fs.open/1"`), `cap_law` (`"preserve"` \| `"mint_derived(parent->child)"` \| `"destroy(target)"`), `effect`. Hardware contracts (v0.7b `PeriphCall`) also use `kind: "bedrock"`: `contract_id` is `binaric.hw.*`, `effect` is `hw` (or later `raw`), and the instance is in the label and the cap type (e.g. `"bedrock gpio_set pin:5"`, cap `"pin:5"`). Viewers that want a hardware badge can key off the `binaric.hw.` prefix or the `hw`/`raw` effect.
     - `call`: `call_target` (64-hex hash), `call_target_name` (if resolved), `effect`.
     - `inject`: `inject_tag`, `sum_type`.
     - `match`: `sum_type`.

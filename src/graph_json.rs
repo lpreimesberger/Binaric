@@ -346,6 +346,17 @@ fn build_node_json(
             out.cap_law = Some(format_cap_law(id.cap_law()));
             out.effect = effect_label_single(id.effect());
         }
+        // Hardware contracts reuse the v1 `bedrock` kind so existing viewers render them;
+        // the instance is in the label and `contract_id` is `binaric.hw.*`.
+        NodeKind::PeriphCall { op, param } => {
+            let bname = op.name();
+            out.kind = "bedrock".to_string();
+            out.label = format!("bedrock {bname} {}", op.cap(*param).name());
+            out.bedrock = Some(bname.to_string());
+            out.contract_id = Some(op.contract_id().to_string());
+            out.cap_law = Some(format_cap_law(op.cap_law()));
+            out.effect = effect_label_single(op.effect());
+        }
         NodeKind::Call {
             target, effects, ..
         } => {

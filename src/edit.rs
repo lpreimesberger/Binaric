@@ -1094,6 +1094,7 @@ fn instantiate_blueprint(
         NodeBlueprint::Const(lit) => NodeKind::Const(lit),
         NodeBlueprint::PrimOp(op) => NodeKind::PrimOp(op),
         NodeBlueprint::BedrockCall(id) => NodeKind::BedrockCall(id),
+        NodeBlueprint::PeriphCall { op, param } => NodeKind::PeriphCall { op, param },
         NodeBlueprint::Call {
             target,
             arg_types,

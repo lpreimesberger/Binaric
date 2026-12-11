@@ -273,6 +273,10 @@ pub fn derive_root_imports(
                     contracts.insert(id.contract_id().to_string());
                     effects = effects.union(id.effect());
                 }
+                NodeKind::PeriphCall { op, .. } => {
+                    contracts.insert(op.contract_id().to_string());
+                    effects = effects.union(op.effect());
+                }
                 NodeKind::Call { target, .. } => {
                     if visited.insert(*target) {
                         queue.push_back(*target);
@@ -316,6 +320,10 @@ pub fn derive_root_imports_from_map(
                 NodeKind::BedrockCall(id) => {
                     contracts.insert(id.contract_id().to_string());
                     effects = effects.union(id.effect());
+                }
+                NodeKind::PeriphCall { op, .. } => {
+                    contracts.insert(op.contract_id().to_string());
+                    effects = effects.union(op.effect());
                 }
                 NodeKind::Call { target, .. } => {
                     if visited.insert(*target) {

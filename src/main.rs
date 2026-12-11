@@ -106,7 +106,7 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -271,6 +271,7 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "kv" => "--kv <path|:memory:>",
         "http" => "--allow-http",
         "public_rng" | "key_rng" | "nonce_counter" => "--allow-crypto",
+        c if c.starts_with("pin:") => "--allow-pin <n>",
         _ => "(no grant flag supported in this runtime)",
     }
 }
@@ -306,6 +307,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut kv_spec: Option<String> = None;
     let mut grant_http = false;
     let mut grant_crypto = false;
+    let mut granted_pins: Vec<u16> = Vec::new();
     let mut trust_paths: Vec<PathBuf> = Vec::new();
     let mut require_signed = false;
     let mut fixed_clock_ms: Option<i64> = None;
@@ -382,6 +384,16 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 grant_crypto = true;
                 i += 1;
             }
+            "--allow-pin" => {
+                let raw_pin = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--allow-pin requires a GPIO number".to_string())?;
+                let pin = raw_pin
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --allow-pin '{raw_pin}': {e}"))?;
+                granted_pins.push(pin);
+                i += 2;
+            }
             "--trust" => {
                 let p = args
                     .get(i + 1)
@@ -438,30 +450,35 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     // Step 11: Default-deny authority check against entry caps.
-    let mut granted: BTreeSet<&'static str> =
-        BTreeSet::from(["stdout", "stderr", "stdin", "log", "clock", "mono"]);
+    let mut granted: BTreeSet<String> = ["stdout", "stderr", "stdin", "log", "clock", "mono"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for pin in &granted_pins {
+        granted.insert(ResourceId::Pin(*pin).name().into_owned());
+    }
     if fs_root.is_some() {
-        granted.insert("fs_root");
+        granted.insert("fs_root".to_string());
     }
     if grant_net {
-        granted.insert("net");
+        granted.insert("net".to_string());
     }
     if grant_dns {
-        granted.insert("dns");
+        granted.insert("dns".to_string());
     }
     if grant_secret {
-        granted.insert("secret");
+        granted.insert("secret".to_string());
     }
     if kv_spec.is_some() {
-        granted.insert("kv");
+        granted.insert("kv".to_string());
     }
     if grant_http {
-        granted.insert("http");
+        granted.insert("http".to_string());
     }
     if grant_crypto {
-        granted.insert("public_rng");
-        granted.insert("key_rng");
-        granted.insert("nonce_counter");
+        granted.insert("public_rng".to_string());
+        granted.insert("key_rng".to_string());
+        granted.insert("nonce_counter".to_string());
     }
 
     let mut missing: Vec<String> = Vec::new();
@@ -730,9 +747,11 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "fs" => mask = mask.union(EffectMask::FS),
             "net" => mask = mask.union(EffectMask::NET),
             "crypto" => mask = mask.union(EffectMask::CRYPTO),
+            "hw" => mask = mask.union(EffectMask::HW),
+            "raw" => mask = mask.union(EffectMask::RAW),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw)"
                 ))
             }
         }
@@ -878,6 +897,12 @@ fn format_effects_compact(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::CRYPTO) {
         flags.push("crypto");
+    }
+    if effects.contains(EffectMask::HW) {
+        flags.push("hw");
+    }
+    if effects.contains(EffectMask::RAW) {
+        flags.push("raw");
     }
     format!("[{}]", flags.join(" "))
 }

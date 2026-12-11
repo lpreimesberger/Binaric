@@ -78,8 +78,8 @@ impl SubgraphResolver for MapResolver {
     }
 }
 
-fn res_cli_name(r: ResourceId) -> &'static str {
-    r.name()
+fn res_cli_name(r: ResourceId) -> String {
+    r.name().into_owned()
 }
 
 fn format_bytes_hex(bytes: &[u8]) -> String {
@@ -157,6 +157,7 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
                 binaric::ir::KeyAlg::Aes256Gcm => binaric_embed::KeyAlg::Aes256Gcm,
                 binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
             }),
+            ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(*n).expect("embed pins are u8")),
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),
     }

@@ -1,5 +1,5 @@
 use crate::ir::{
-    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, Region, RegionId,
+    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region, RegionId,
     ResourceId, SrcPort, SubgraphHash, Type,
 };
 use std::cmp::Reverse;
@@ -81,6 +81,12 @@ fn format_effects(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::CRYPTO) {
         flags.push("crypto");
+    }
+    if effects.contains(EffectMask::HW) {
+        flags.push("hw");
+    }
+    if effects.contains(EffectMask::RAW) {
+        flags.push("raw");
     }
     format!("[{}]", flags.join(" "))
 }
@@ -319,6 +325,19 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             } else {
                 let _ = write!(out, "({lhs} (bedrock {} {}))", id.name(), args.join(" "));
             }
+        }
+        NodeKind::PeriphCall { op, param } => {
+            let args: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&src| format_src(prog, src))
+                .collect();
+            let _ = write!(
+                out,
+                "({lhs} (periph {} {param} {}))",
+                op.name(),
+                args.join(" ")
+            );
         }
         NodeKind::Call {
             target,
@@ -1022,6 +1041,12 @@ impl<'a> Parser<'a> {
                 TokenKind::Atom(ref flag) if flag == "crypto" => {
                     mask = mask.union(EffectMask::CRYPTO);
                 }
+                TokenKind::Atom(ref flag) if flag == "hw" => {
+                    mask = mask.union(EffectMask::HW);
+                }
+                TokenKind::Atom(ref flag) if flag == "raw" => {
+                    mask = mask.union(EffectMask::RAW);
+                }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(
                         tok.line,
@@ -1603,6 +1628,36 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_rparen()?;
                 (NodeKind::BedrockCall(id), inputs)
+            }
+            "periph" => {
+                let (op_str, oline, ocol) = self.expect_atom("periph op")?;
+                let op = PeriphOp::from_name(&op_str).ok_or_else(|| {
+                    ParseError::at(oline, ocol, format!("unknown periph op '{op_str}'"))
+                })?;
+                let (p_str, pline, pcol) = self.expect_atom("periph instance (u16)")?;
+                let param = p_str.parse::<u16>().map_err(|_| {
+                    ParseError::at(
+                        pline,
+                        pcol,
+                        format!("periph instance must be a u16, got '{p_str}'"),
+                    )
+                })?;
+                let expected_tys = op.input_types(param);
+                let mut inputs = Vec::with_capacity(expected_tys.len());
+                for (idx, expected_ty) in expected_tys.into_iter().enumerate() {
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    if actual_ty != expected_ty {
+                        return Err(ParseError::at(
+                            l,
+                            c,
+                            format!("{op_str} {param} arg {idx} expects {expected_ty:?}, got {actual_ty:?}"),
+                        ));
+                    }
+                    inputs.push(src);
+                }
+                self.expect_rparen()?;
+                (NodeKind::PeriphCall { op, param }, inputs)
             }
             "call" => {
                 let (target_atom, tline, tcol) =

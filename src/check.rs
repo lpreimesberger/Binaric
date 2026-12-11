@@ -168,6 +168,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 NodeKind::BedrockCall(id) => {
                     id.verify_cap_law();
                 }
+                NodeKind::PeriphCall { .. } => {}
                 NodeKind::Call {
                     target: _,
                     arg_types,
@@ -351,6 +352,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
 
             let enforce_flat_cap_conservation = match &node.kind {
                 NodeKind::BedrockCall(id) => !matches!(id.cap_law(), CapLaw::Destroy { .. }),
+                NodeKind::PeriphCall { .. } => true,
                 NodeKind::PrimOp(_) | NodeKind::Const(_) | NodeKind::Theta { .. } => true,
                 NodeKind::Call {
                     arg_types,

@@ -6,7 +6,7 @@ use crate::interp::{
     HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
-    BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId,
+    BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, RegionId,
     ResourceId, SrcPort, SubgraphHash, Type,
 };
 use serde::{Deserialize, Serialize};
@@ -288,6 +288,13 @@ pub enum Instr {
         outputs: Vec<u16>,
         meta_a: u32,
         meta_b: u32,
+    },
+    /// v0.7b hardware contract; `param` is the instance (pin, channel, bus). Opcode 32.
+    Periph {
+        op: PeriphOp,
+        param: u16,
+        inputs: Vec<u16>,
+        outputs: Vec<u16>,
     },
 }
 
@@ -613,6 +620,22 @@ impl<'a> Compiler<'a> {
                         Some(nid),
                     );
                     self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
+                }
+            }
+            NodeKind::PeriphCall { op, param } => {
+                let dsts = self.alloc_regs(op.output_types(*param).len());
+                self.emit(
+                    Instr::Periph {
+                        op: *op,
+                        param: *param,
+                        inputs: in_regs,
+                        outputs: dsts.clone(),
+                    },
+                    region_id,
+                    Some(nid),
+                );
+                for (i, &r) in dsts.iter().enumerate() {
+                    self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), r);
                 }
             }
             NodeKind::BedrockCall(id) => match id {
@@ -1558,6 +1581,18 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
             out.extend_from_slice(&meta_a.to_le_bytes());
             out.extend_from_slice(&meta_b.to_le_bytes());
         }
+        Instr::Periph {
+            op,
+            param,
+            inputs,
+            outputs,
+        } => {
+            out.push(32);
+            out.push(op.wire_code());
+            out.extend_from_slice(&param.to_le_bytes());
+            encode_u16_list(out, inputs);
+            encode_u16_list(out, outputs);
+        }
     }
 }
 
@@ -2082,6 +2117,28 @@ impl<'a> Reader<'a> {
                     outputs,
                     meta_a,
                     meta_b,
+                })
+            }
+            32 => {
+                let code = self.read_u8("Periph.op")?;
+                let op = PeriphOp::from_wire_code(code).ok_or_else(|| {
+                    BytecodeError::Malformed(format!("unknown Periph op {code}"))
+                })?;
+                let param = self.read_u16("Periph.param")?;
+                let inputs = self.read_reg_list(num_regs, "Periph.inputs")?;
+                let outputs = self.read_reg_list(num_regs, "Periph.outputs")?;
+                if inputs.len() != op.input_types(param).len()
+                    || outputs.len() != op.output_types(param).len()
+                {
+                    return Err(BytecodeError::Malformed(format!(
+                        "Periph {op:?} arity mismatch"
+                    )));
+                }
+                Ok(Instr::Periph {
+                    op,
+                    param,
+                    inputs,
+                    outputs,
                 })
             }
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
@@ -4308,6 +4365,35 @@ fn vm_run_frame(
                 )?;
                 pc += 1;
             }
+            Instr::Periph {
+                op,
+                param,
+                inputs,
+                outputs,
+            } => {
+                let res = op.cap(*param);
+                let tok = read_cap(&regs, inputs[0], res, image, pc, op.name())?;
+                tracker
+                    .require_live(res, tok)
+                    .map_err(|e| vm_err_from_interp(image, pc, e))?;
+                let cap = Value::Cap {
+                    resource: res,
+                    token_id: tok,
+                };
+                match op {
+                    PeriphOp::GpioSet => {
+                        let level = read_bool(&regs, inputs[1], image, pc, "gpio_set level")?;
+                        host.gpio_set(*param, level);
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                    }
+                    PeriphOp::GpioGet => {
+                        let level = host.gpio_get(*param);
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(level), image, pc)?;
+                    }
+                }
+                pc += 1;
+            }
         }
     }
 }
@@ -4505,6 +4591,7 @@ fn summarize_node(node: &Node) -> String {
         NodeKind::Const(lit) => format!("Const({lit:?})"),
         NodeKind::PrimOp(op) => format!("PrimOp({op:?})"),
         NodeKind::BedrockCall(id) => format!("BedrockCall({id:?})"),
+        NodeKind::PeriphCall { op, param } => format!("PeriphCall({op:?}, {param})"),
         NodeKind::Call { target, .. } => format!("Call(#{})", &target.to_hex()[..12]),
         NodeKind::Gamma { branches, .. } => {
             format!("Gamma({:?}, {:?})", branches[0], branches[1])

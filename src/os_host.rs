@@ -124,6 +124,8 @@ fn split_rel_parent_base(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), i64> {
 }
 
 pub struct OsHost {
+    /// Simulated GPIO levels. A desktop has no pins: `gpio_set` logs to stderr instead.
+    pub gpio_levels: BTreeMap<u16, bool>,
     pub fs_root_path: Option<PathBuf>,
     pub trace_out_path: Option<PathBuf>,
     pub lines: Vec<String>,
@@ -155,6 +157,7 @@ impl Default for OsHost {
 impl OsHost {
     pub fn new() -> Self {
         Self {
+            gpio_levels: BTreeMap::new(),
             fs_root_path: None,
             trace_out_path: None,
             lines: Vec::new(),
@@ -219,6 +222,15 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
 impl HostEnv for OsHost {
     fn stdout_write(&mut self, msg: &str) {
         self.lines.push(msg.to_string());
+    }
+
+    fn gpio_set(&mut self, pin: u16, level: bool) {
+        eprintln!("[gpio sim] pin {pin} <- {}", if level { "high" } else { "low" });
+        self.gpio_levels.insert(pin, level);
+    }
+
+    fn gpio_get(&mut self, pin: u16) -> bool {
+        self.gpio_levels.get(&pin).copied().unwrap_or(false)
     }
 
     fn kv_get(&mut self, key: &str) -> i64 {

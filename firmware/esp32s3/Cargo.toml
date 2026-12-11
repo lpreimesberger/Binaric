@@ -37,3 +37,9 @@ codegen-units = 1     # LLVM can perform better optimizations using a single thr
 debug         = 2     # prefer slower builds but better debugging experience
 lto           = 'fat'
 opt-level     = 's'
+
+# esp-hal 1.2.3 pins xtensa-lx-rt 0.23.0, whose `Reset` is split across `global_asm!` blocks
+# that rustc 1.100 (esp) emits out of order (the board never reaches `main`). The vendored
+# copy merges them; see patches/xtensa-lx-rt/src/lib.rs ("binaric patch").
+[patch.crates-io]
+xtensa-lx-rt = { path = "patches/xtensa-lx-rt" }

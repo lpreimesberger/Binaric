@@ -40,8 +40,15 @@ and OTA sequence on the host with the same VM.
 
 ## Status
 
-- Hardware-verified: not yet; waiting on a board that enumerates.
+- **Hardware-verified** on an ESP32-S3 (rev v0.2, 16 MB flash) over the built-in USB-Serial-JTAG:
+  `install blink_tick v1: OK (132 B)`, `ota rogue_pin (wants pin 6): REJECTED PinDenied(6)`,
+  40 ticks with GPIO5 readback alternating, then `ota blink_tick v2 at tick 16: SWAPPED` and the
+  half-rate pattern. It matches `phase14` tick for tick.
+- **`patches/xtensa-lx-rt`**: esp-hal 1.2.3 pins xtensa-lx-rt 0.23.0, which splits `Reset`
+  across three `global_asm!` blocks. rustc 1.100 (esp) emits them out of order, so `Reset` ran
+  off its end into the exception vector, and even the stock esp-generate template never reaches
+  `main`. The vendored copy merges the blocks; drop it once esp-hal moves to a fixed xtensa-lx-rt.
 - PWM / I2C / SPI: the contracts exist on all four backends. This firmware doesn't wire them
   to LEDC / I2C / SPI yet, so they return the default `ENOSYS`.
-- Espressif QEMU (`-machine esp32s3`, esp_develop 9.2.2) faults in esp-hal's Xtensa reset path
-  before `main`, so there is no emulator run for this target.
+- Espressif QEMU (`-machine esp32s3`, esp_develop 9.2.2) now reaches `main` but stalls inside
+  `esp_hal::init` (clock setup), so use real silicon.

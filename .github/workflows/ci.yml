@@ -127,3 +127,52 @@ jobs:
 
       - name: Check workspace (all crates)
         run: cargo check --workspace
+
+  # ---------------------------------------------------------------------------
+  # ESP32-S3 firmware: build for the Xtensa target. Build only — this never
+  # flashes a board, opens a serial port, or runs espflash. The firmware pins
+  # `channel = "esp"` (see firmware/esp32s3/rust-toolchain.toml), which needs
+  # the Espressif Rust toolchain plus the xtensa-esp-elf GCC / esp-clang
+  # toolchain, all installed under ~/.rustup/toolchains/esp by espup.
+  # ---------------------------------------------------------------------------
+  firmware-esp32s3:
+    name: firmware-esp32s3 (Xtensa, build only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # espup is itself installed with cargo, so bring a stable cargo first.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Espressif toolchain (espup)
+        uses: actions/cache@v4
+        with:
+          path: ~/.rustup/toolchains/esp
+          key: esp-toolchain-${{ hashFiles('firmware/esp32s3/Cargo.lock', 'firmware/esp32s3/rust-toolchain.toml') }}
+
+      - name: Cache firmware build artifacts
+        uses: actions/cache@v4
+        with:
+          path: firmware/esp32s3/target
+          key: esp32s3-target-${{ hashFiles('firmware/esp32s3/Cargo.lock', 'firmware/esp32s3/rust-toolchain.toml') }}
+
+      - name: Install espup
+        run: cargo install espup --locked
+
+      - name: Install Espressif toolchain for ESP32-S3
+        run: espup install --targets esp32s3
+
+      - name: Clippy (warnings denied)
+        working-directory: firmware/esp32s3
+        run: |
+          source ~/export-esp.sh
+          cargo clippy --release -- -D warnings
+
+      - name: Build firmware (build only, never flash)
+        working-directory: firmware/esp32s3
+        run: |
+          source ~/export-esp.sh
+          cargo build --release
+
+      - name: Report firmware binary size
+        run: ls -l firmware/esp32s3/target/xtensa-esp32s3-none-elf/release/binaric-esp32s3

@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Binaric Viewer</title>
+<style>
+  :root {
+    --bg: #f7f8fb; --panel: #ffffff; --ink: #1e293b; --muted: #64748b; --line: #e2e8f0;
+    --accent: #2563eb; --warn: #b45309; --warn-bg: #fef3c7;
+    --io: #2563eb; --kv: #0d9488; --secret: #dc2626; --clock: #64748b;
+    --http: #ea580c; --fs: #a16207; --net: #7c3aed; --pure: #94a3b8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  #app { display: grid; grid-template-rows: auto 1fr; grid-template-columns: 1fr 380px; height: 100vh; }
+  header { grid-column: 1 / 3; display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+  .crumbs { display: flex; gap: 6px; align-items: center; color: var(--muted); }
+  .crumbs a { color: var(--accent); text-decoration: none; cursor: pointer; }
+  .crumbs a:hover { text-decoration: underline; }
+  .spacer { flex: 1; }
+  .badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #eef2ff; color: #3730a3; white-space: nowrap; }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.mono, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  button { font: inherit; font-size: 13px; padding: 4px 10px; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; cursor: pointer; color: var(--ink); }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  main { position: relative; overflow: hidden; }
+  svg#canvas { width: 100%; height: 100%; display: block; cursor: grab; user-select: none; }
+  svg#canvas.dragging { cursor: grabbing; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; padding: 16px; }
+  aside h2 { font-size: 15px; margin: 0 0 4px; }
+  aside h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 6px; }
+  aside p { margin: 4px 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid currentColor; background: #fff; }
+  .chip .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  ul.plain { list-style: none; padding: 0; margin: 0; }
+  ul.plain li { padding: 5px 0; border-bottom: 1px dashed var(--line); }
+  ul.plain li:last-child { border-bottom: 0; }
+  .law { font-size: 11px; padding: 1px 6px; border-radius: 4px; margin-left: 6px; }
+  .law.mint { background: #dcfce7; color: #166534; }
+  .law.destroy { background: #fee2e2; color: #991b1b; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 12px; background: #fcfdff; }
+  .card.root { border-color: #c7d2fe; }
+  .note { font-size: 12px; color: var(--muted); }
+  .callout { background: var(--warn-bg); color: var(--warn); padding: 8px 10px; border-radius: 8px; font-size: 13px; margin: 8px 0; }
+  a.link { color: var(--accent); cursor: pointer; text-decoration: none; }
+  a.link:hover { text-decoration: underline; }
+  pre.sexpr { background: #0f172a; color: #e2e8f0; padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 11.5px; line-height: 1.4; max-height: 420px; }
+  details summary { cursor: pointer; color: var(--accent); margin-top: 12px; }
+  #drop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #drop[hidden], .legend[hidden] { display: none; }
+  #drop .box { border: 2px dashed #cbd5e1; border-radius: 16px; padding: 40px 48px; text-align: center; background: var(--panel); max-width: 520px; }
+  #drop.hover .box { border-color: var(--accent); background: #eff6ff; }
+  #drop code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  .legend { position: absolute; left: 12px; bottom: 12px; background: rgba(255,255,255,.92); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font-size: 12px; display: flex; flex-wrap: wrap; gap: 8px; max-width: 70%; }
+  .hint { position: absolute; right: 12px; top: 12px; font-size: 12px; color: var(--muted); background: rgba(255,255,255,.9); padding: 4px 8px; border-radius: 6px; }
+  /* SVG */
+  .planet-label { font-size: 13px; font-weight: 600; fill: var(--ink); }
+  .planet-sub { font-size: 10.5px; fill: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+  .route { fill: none; stroke: #cbd5e1; stroke-width: 2; }
+  .route.hot { stroke: var(--accent); stroke-width: 3; }
+  .planet { cursor: pointer; }
+  .planet:hover .body { filter: drop-shadow(0 2px 6px rgba(37,99,235,.35)); }
+  .selected .body { stroke: var(--accent) !important; stroke-width: 3 !important; }
+  .node { cursor: pointer; }
+  .node text { font-size: 12px; pointer-events: none; }
+  .region-title { font-size: 11px; fill: var(--muted); font-weight: 600; letter-spacing: .03em; }
+  .port-label { font-size: 9.5px; fill: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>Binaric Viewer</h1>
+    <div class="crumbs" id="crumbs"></div>
+    <div class="spacer"></div>
+    <div id="header-badges" class="chips"></div>
+    <button id="btn-fit" title="Fit to screen (F)">Fit</button>
+    <button id="btn-open" title="Open a .graph.json file">Open…</button>
+    <input type="file" id="file" accept=".json" hidden>
+  </header>
+  <main id="main">
+    <svg id="canvas"><g id="viewport"></g></svg>
+    <div id="drop" hidden>
+      <div class="box">
+        <h2 style="margin-top:0">Drop a Binaric graph here</h2>
+        <p>Drag a <code>.graph.json</code> file onto this page, or click <b>Open…</b>.</p>
+        <p class="note">Make one with<br><code>binaric bundle inspect app.bnr --graph-json &gt; app.graph.json</code><br>
+          or build a double-clickable page with <code>tools/viewer/view.sh app.bnr</code>.</p>
+      </div>
+    </div>
+    <div class="legend" id="legend" hidden></div>
+    <div class="hint" id="hint"></div>
+  </main>
+  <aside id="side"></aside>
+</div>
+
+<!-- view.sh replaces the contents of this tag with graph JSON. Leave it empty for drag-and-drop mode. -->
+<script id="binaric-data" type="application/json">/*BINARIC_DATA*/</script>
+
+<script>
+"use strict";
+/* ======================================================================
+ * Binaric Viewer (prototype). Read-only, auditor-first.
+ * Two levels: the GALAXY (call graph between subgraphs) and a PLANET
+ * (one subgraph's nested regions). Input: GRAPH_JSON_v1 documents.
+ *
+ * SECURITY: bundles are untrusted. All data reaches the DOM via
+ * textContent / setAttribute, never innerHTML.
+ * ==================================================================== */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// ---------- vocabulary --------------------------------------------------
+const EFFECTS = ["io", "kv", "secret", "clock", "http", "fs", "net"];
+const EFFECT_TEXT = {
+  io: "Terminal & logs", kv: "Key-value store", secret: "Secrets", clock: "Clock",
+  http: "HTTP responses", fs: "Files", net: "Network",
+};
+const CAP_FAMILY = {
+  stdout: "io", stderr: "io", stdin: "io", log: "io",
+  kv: "kv", secret: "secret", clock: "clock", mono: "clock", http: "http",
+  fs_root: "fs", file: "fs", dns: "net", net: "net", net_scoped: "net", conn: "net", listener: "net",
+};
+const CAP_TEXT = {
+  stdout: "print to the terminal", stderr: "print errors", stdin: "read typed input", log: "write logs",
+  kv: "use the key-value store", secret: "read secrets", clock: "read the clock", mono: "use a timer",
+  http: "send HTTP responses", fs_root: "use a folder on disk", file: "an open file",
+  dns: "look up hostnames", net: "use the network", net_scoped: "use a restricted network",
+  conn: "an open connection", listener: "accept connections",
+};
+const CONTRACT_TEXT = {
+  "stdout.write": "Prints to the terminal", "stderr.write": "Prints an error message",
+  "stdin.read": "Reads typed input", "kv.get": "Reads from the key-value store",
+  "kv.put": "Writes to the key-value store", "kv.lookup": "Looks up a key in the key-value store",
+  "secret.get": "Reads a secret value", "secret.eq": "Checks a secret (without revealing it)",
+  "clock.now_ms": "Reads the wall clock", "mono.now_ns": "Reads a timer", "mono.sleep_ms": "Waits (sleeps)",
+  "http.respond": "Sends an HTTP response", "trace.emit": "Writes a log/trace record",
+  "fs.open": "Opens a file inside its granted folder", "fs.read": "Reads a file", "fs.write": "Writes a file",
+  "fs.close": "Closes a file", "fs.stat": "Looks at file info", "fs.list": "Lists a folder",
+  "fs.remove": "Deletes a file", "fs.rename": "Renames a file", "fs.mkdir": "Creates a folder",
+  "fs.subdir": "Narrows access to a subfolder", "fs.sync": "Flushes a file to disk",
+  "net.connect": "Opens a network connection", "net.listen": "Listens for connections",
+  "net.accept": "Accepts a connection", "net.resolve": "Looks up a hostname",
+  "net.restrict": "Narrows network access", "udp.send": "Sends a UDP packet", "udp.recv": "Receives a UDP packet",
+};
+function contractKey(id) {
+  const m = /^binaric\.([a-z0-9_]+)\.([a-z0-9_]+)\/(\d+)$/.exec(id || "");
+  return m ? { key: m[1] + "." + m[2], family: m[1], verb: m[2], version: m[3] } : null;
+}
+function describeContract(id) {
+  const k = contractKey(id);
+  if (!k) return id;
+  return CONTRACT_TEXT[k.key] || (k.verb.replace(/_/g, " ") + " (" + k.family + ")");
+}
+function effectColor(eff) {
+  return getComputedStyle(document.documentElement).getPropertyValue("--" + eff).trim() || "#94a3b8";
+}
+function capColor(res) { return CAP_FAMILY[res] ? effectColor(CAP_FAMILY[res]) : "#334155"; }
+const short = h => (h ? h.slice(0, 8) : "unsaved");
+
+// ---------- tiny DOM helpers ------------------------------------------
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null) e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    e.appendChild(typeof kid === "string" || typeof kid === "number" ? document.createTextNode(String(kid)) : kid);
+  }
+  return e;
+}
+function svg(tag, attrs, ...kids) {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.setAttribute("class", v);
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null) e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    e.appendChild(typeof kid === "string" || typeof kid === "number" ? document.createTextNode(String(kid)) : kid);
+  }
+  return e;
+}
+function effectChip(eff) {
+  return el("span", { class: "chip", style: "color:" + effectColor(eff), title: EFFECT_TEXT[eff] || eff },
+    el("span", { class: "dot" }), EFFECT_TEXT[eff] || eff);
+}
+function capChip(res) {
+  return el("span", { class: "chip", style: "color:" + capColor(res), title: CAP_TEXT[res] || res },
+    el("span", { class: "dot" }), res);
+}
+function link(text, href) { return el("a", { class: "link", href }, text); }
+
+// ---------- model -----------------------------------------------------
+let DOC = null;      // the graph JSON document
+let M = null;        // derived model
+let SOURCE_NAME = "";
+
+function buildModel(doc) {
+  const subs = doc.subgraphs.map((s, i) => ({
+    ...s,
+    key: s.hash ? s.hash.slice(0, 8) : "unsaved" + i,
+    display: s.name || (s.hash ? "#" + s.hash.slice(0, 8) : "(unsaved edit)"),
+  }));
+  const byHash = new Map(), byKey = new Map();
+  subs.forEach(s => { if (s.hash) byHash.set(s.hash, s); byKey.set(s.key, s); });
+
+  for (const s of subs) {
+    s.regionById = new Map(s.regions.map(r => [r.id, r]));
+    s.nodeCount = s.regions.reduce((a, r) => a + r.nodes.length, 0);
+    s.bedrock = []; s.callSites = []; s.holes = [];
+    for (const r of s.regions) for (const n of r.nodes) {
+      if (n.kind === "bedrock") s.bedrock.push({ node: n, region: r.id });
+      if (n.kind === "call") s.callSites.push({ node: n, region: r.id });
+      if (n.kind === "hole") s.holes.push({ node: n, region: r.id });
+    }
+    s.effects = s.derived_effect_names && s.derived_effects !== null ? s.derived_effect_names : s.declared_effect_names;
+    s.callers = []; s.routesOut = new Map();
+  }
+  // routes: aggregate call sites per (caller, target); cargo = linear caps carried in
+  for (const s of subs) {
+    for (const cs of s.callSites) {
+      const t = byHash.get(cs.node.call_target);
+      if (!t) continue;
+      let r = s.routesOut.get(t.key);
+      if (!r) { r = { from: s, to: t, count: 0, cargo: new Set() }; s.routesOut.set(t.key, r); }
+      r.count++;
+      for (const p of cs.node.inputs || []) if (p.is_linear) r.cargo.add(p.cap_resource || "linear");
+      if (!t.callers.includes(s)) t.callers.push(s);
+    }
+  }
+  // depth = longest call path from a subgraph nobody calls (DAG guaranteed by the format)
+  const depth = new Map();
+  const visiting = new Set();
+  function d(s) {
+    if (depth.has(s.key)) return depth.get(s.key);
+    if (visiting.has(s.key)) return 0; // defensive: cycles are invalid bundles
+    visiting.add(s.key);
+    const v = s.callers.length ? Math.max(...s.callers.map(c => d(c) + 1)) : 0;
+    visiting.delete(s.key); depth.set(s.key, v); return v;
+  }
+  subs.forEach(s => { s.depth = d(s); });
+
+  // authority per root: from bundle IMPORTS when present, else derived from the closure
+  const roots = subs.filter(s => s.is_root);
+  const rootInfo = roots.map(s => {
+    const imp = doc.bundle && doc.bundle.roots.find(r => r.hash === s.hash);
+    if (imp) return { sub: s, contracts: imp.imports.contracts, caps: imp.imports.entry_caps, effects: s.effects };
+    const contracts = new Set(); const seen = new Set();
+    (function walk(x) {
+      if (seen.has(x.key)) return; seen.add(x.key);
+      x.bedrock.forEach(b => b.node.contract_id && contracts.add(b.node.contract_id));
+      x.routesOut.forEach(r => walk(r.to));
+    })(s);
+    const body = s.regionById.get(s.body_region);
+    const caps = body ? body.args.filter(p => p.cap_resource).map(p => p.cap_resource) : [];
+    return { sub: s, contracts: [...contracts].sort(), caps, effects: s.effects };
+  });
+  return { subs, byHash, byKey, roots, rootInfo };
+}
+
+// ---------- routing ---------------------------------------------------
+// #/                    galaxy
+// #/g/<key>             galaxy with a planet selected
+// #/p/<key>             planet surface
+// #/p/<key>/r<R>/n<N>   planet surface with a node selected
+function parseRoute() {
+  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  if (parts[0] === "p" && parts[1]) {
+    const r = parts[2] && /^r(\d+)$/.exec(parts[2]); const n = parts[3] && /^n(\d+)$/.exec(parts[3]);
+    return { view: "planet", key: parts[1], region: r ? +r[1] : null, node: n ? +n[1] : null };
+  }
+  if (parts[0] === "g" && parts[1]) return { view: "galaxy", key: parts[1] };
+  return { view: "galaxy", key: null };
+}
+function go(hash) { if (location.hash !== hash) location.hash = hash; else render(); }
+window.addEventListener("hashchange", () => render());
+
+// ---------- pan & zoom ------------------------------------------------
+const canvas = document.getElementById("canvas");
+const viewport = document.getElementById("viewport");
+let T = { k: 1, x: 0, y: 0 };
+let contentBox = { w: 100, h: 100 };
+function applyT() {
+  viewport.setAttribute("transform", `translate(${T.x},${T.y}) scale(${T.k})`);
+  // Galaxy labels keep a readable on-screen size when zoomed out (up to 2x their drawn size).
+  const f = T.k < 1 ? 1 / Math.max(T.k, 0.5) : 1;
+  for (const g of viewport.querySelectorAll("[data-ax]")) {
+    g.setAttribute("transform", `translate(${g.dataset.ax},${g.dataset.ay}) scale(${f})`);
+  }
+}
+function fit() {
+  const r = canvas.getBoundingClientRect();
+  const k = Math.min(1.4, Math.max(0.15, Math.min((r.width - 60) / contentBox.w, (r.height - 60) / contentBox.h)));
+  T = { k, x: (r.width - contentBox.w * k) / 2, y: (r.height - contentBox.h * k) / 2 };
+  applyT();
+}
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+  const k2 = Math.min(4, Math.max(0.1, T.k * Math.exp(-e.deltaY * 0.0015)));
+  T.x = mx - (mx - T.x) * (k2 / T.k); T.y = my - (my - T.y) * (k2 / T.k); T.k = k2; applyT();
+}, { passive: false });
+let drag = null;
+canvas.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY, tx: T.x, ty: T.y, moved: false }; canvas.classList.add("dragging"); });
+window.addEventListener("mousemove", e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+  T.x = drag.tx + dx; T.y = drag.ty + dy; applyT();
+});
+window.addEventListener("mouseup", () => { canvas.classList.remove("dragging"); setTimeout(() => { drag = null; }, 0); });
+canvas.addEventListener("click", e => {
+  if (drag && drag.moved) return;
+  if (e.target === canvas) { const r = parseRoute(); go(r.view === "planet" ? "#/p/" + r.key : "#/"); }
+});
+document.getElementById("btn-fit").onclick = fit;
+window.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "f" || e.key === "F") fit();
+  if (e.key === "Escape") { const r = parseRoute(); go(r.view === "planet" && r.node !== null ? "#/p/" + r.key : "#/"); }
+});
+const wasDrag = () => drag && drag.moved;
+
+// ---------- header, legend --------------------------------------------
+function renderHeader(route) {
+  const crumbs = document.getElementById("crumbs"); crumbs.replaceChildren();
+  crumbs.append(link("Galaxy", "#/"));
+  if (route.view === "planet") {
+    const s = M.byKey.get(route.key);
+    crumbs.append(el("span", {}, "›"), link(s ? s.display : route.key, "#/p/" + route.key));
+    if (route.node !== null) crumbs.append(el("span", {}, "›"), el("span", { class: "mono" }, `region ${route.region} · node ${route.node}`));
+  }
+  const b = document.getElementById("header-badges"); b.replaceChildren();
+  if (DOC.bundle) {
+    b.append(el("span", { class: "badge", title: DOC.bundle.meta || "" }, "bundle " + (SOURCE_NAME || "")));
+    b.append(el("span", { class: "badge mono", title: "BUNDLE_ID " + DOC.bundle.bundle_id }, "id " + DOC.bundle.bundle_id.slice(0, 10)));
+    const unsigned = DOC.bundle.signature_status === "unsigned" || /not verified/.test(DOC.bundle.signature_status);
+    b.append(el("span", { class: "badge" + (unsigned ? " warn" : ""), title: DOC.bundle.signature_status }, unsigned ? "⚠ unsigned" : "signed"));
+    b.append(el("span", { class: "badge" }, DOC.bundle.file_bytes.toLocaleString() + " bytes"));
+  } else {
+    b.append(el("span", { class: "badge" }, DOC.source_kind + (SOURCE_NAME ? " · " + SOURCE_NAME : "")));
+  }
+  if (DOC.open_holes && DOC.open_holes.length) b.append(el("span", { class: "badge warn" }, `${DOC.open_holes.length} unfinished holes`));
+}
+function renderLegend(view) {
+  const lg = document.getElementById("legend"); lg.replaceChildren(); lg.hidden = false;
+  const present = new Set(); M.subs.forEach(s => s.effects.forEach(e => present.add(e)));
+  EFFECTS.filter(e => present.has(e)).forEach(e => lg.append(effectChip(e)));
+  lg.append(el("span", { class: "chip", style: "color:var(--pure)" }, el("span", { class: "dot" }), "Pure (touches nothing)"));
+  document.getElementById("hint").textContent = view === "galaxy"
+    ? "Click a function to inspect · double-click to open · scroll to zoom · F to fit"
+    : "Thick colored wires carry capabilities · click a node · Esc to go back · F to fit";
+}
+
+// ---------- GALAXY ----------------------------------------------------
+function planetRadius(s) { return 26 + 4 * Math.sqrt(s.nodeCount); }
+function renderGalaxy(route) {
+  viewport.replaceChildren();
+  const cols = new Map();
+  M.subs.forEach(s => { if (!cols.has(s.depth)) cols.set(s.depth, []); cols.get(s.depth).push(s); });
+  const COLW = cols.size > 4 ? 230 : 290, ROWH = 190;
+  const maxRows = Math.max(...[...cols.values()].map(c => c.length));
+  const pos = new Map();
+  [...cols.keys()].sort((a, b) => a - b).forEach(dep => {
+    const col = cols.get(dep).sort((a, b) => (b.is_root - a.is_root) || a.display.localeCompare(b.display));
+    const off = (maxRows - col.length) * ROWH / 2;
+    col.forEach((s, i) => pos.set(s.key, { x: 120 + dep * COLW, y: 110 + off + i * ROWH }));
+  });
+  contentBox = { w: 240 + (cols.size - 1) * COLW, h: 220 + (maxRows - 1) * ROWH };
+
+  const selKey = route.key;
+  const routeLayer = svg("g"), planetLayer = svg("g");
+  viewport.append(routeLayer, planetLayer);
+
+  // routes
+  for (const s of M.subs) for (const r of s.routesOut.values()) {
+    const a = pos.get(r.from.key), b = pos.get(r.to.key);
+    const ra = planetRadius(r.from), rb = planetRadius(r.to);
+    const x1 = a.x + ra, y1 = a.y, x2 = b.x - rb, y2 = b.y, mx = (x1 + x2) / 2;
+    const hot = selKey && (r.from.key === selKey || r.to.key === selKey);
+    routeLayer.append(svg("path", { class: "route" + (hot ? " hot" : ""), d: `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`, "marker-end": "url(#arrow)" }));
+    // cargo chips at midpoint
+    const cargo = [...r.cargo];
+    const cy = (y1 + y2) / 2 - 14;
+    const tag = svg("g", { "data-ax": mx, "data-ay": cy });
+    if (r.count > 1 && hot) tag.append(svg("text", { x: 0, y: -6, "text-anchor": "middle", class: "planet-sub" }, `×${r.count} call sites`));
+    cargo.forEach((c, i) => {
+      tag.append(svg("g", { transform: `translate(${-(cargo.length * 58) / 2 + i * 58},0)` },
+        svg("title", {}, "carries " + c + ": " + (CAP_TEXT[c] || "")),
+        svg("rect", { width: 54, height: 18, rx: 9, fill: "#fff", stroke: capColor(c), "stroke-width": 1.5 }),
+        svg("text", { x: 27, y: 12.5, "text-anchor": "middle", "font-size": 10.5, fill: capColor(c) }, c)));
+    });
+    routeLayer.append(tag);
+  }
+  // planets
+  for (const s of M.subs) {
+    const p = pos.get(s.key), R = planetRadius(s);
+    const g = svg("g", { class: "planet" + (s.key === selKey ? " selected" : ""), transform: `translate(${p.x},${p.y})` });
+    g.append(svg("title", {}, s.display + (s.hash ? "\n" + s.hash : "")));
+    g.append(svg("circle", { class: "body", r: R, fill: s.is_root ? "#eef2ff" : "#ffffff", stroke: "#cbd5e1", "stroke-width": 1.5 }));
+    // effect ring: one arc segment per effect
+    const effs = s.effects;
+    if (!effs.length) {
+      g.append(svg("circle", { r: R + 6, fill: "none", stroke: effectColor("pure"), "stroke-width": 2, "stroke-dasharray": "3 5" }));
+    } else {
+      const gap = effs.length > 1 ? 0.12 : 0, seg = (2 * Math.PI) / effs.length;
+      effs.forEach((e, i) => {
+        const a0 = -Math.PI / 2 + i * seg + gap / 2, a1 = a0 + seg - gap, rr = R + 6;
+        const large = a1 - a0 > Math.PI ? 1 : 0;
+        const d = effs.length === 1
+          ? `M${rr},0 A${rr},${rr} 0 1 1 ${-rr},0 A${rr},${rr} 0 1 1 ${rr},0`
+          : `M${rr * Math.cos(a0)},${rr * Math.sin(a0)} A${rr},${rr} 0 ${large} 1 ${rr * Math.cos(a1)},${rr * Math.sin(a1)}`;
+        g.append(svg("path", { d, fill: "none", stroke: effectColor(e), "stroke-width": 6, "stroke-linecap": "round" }, svg("title", {}, EFFECT_TEXT[e])));
+      });
+    }
+    if (s.is_root) g.append(svg("g", { "data-ax": 0, "data-ay": -R - 10 },
+      svg("text", { y: -4, "text-anchor": "middle", "font-size": 11, fill: "#4338ca", "font-weight": 700 }, "★ ENTRY")));
+    if (s.holes.length) g.append(svg("text", { y: 5, "text-anchor": "middle", "font-size": 18, fill: "#dc2626" }, "?"));
+    else g.append(svg("text", { y: 5, "text-anchor": "middle", "font-size": 12, fill: "#475569" }, `${s.nodeCount} nodes`));
+    g.append(svg("g", { "data-ax": 0, "data-ay": R + 12 },
+      svg("text", { y: 14, "text-anchor": "middle", class: "planet-label" }, s.display),
+      svg("text", { y: 29, "text-anchor": "middle", class: "planet-sub" }, short(s.hash))));
+    g.addEventListener("click", e => { e.stopPropagation(); if (!wasDrag()) go("#/g/" + s.key); });
+    g.addEventListener("dblclick", e => { e.stopPropagation(); go("#/p/" + s.key); });
+    planetLayer.append(g);
+  }
+  addDefs();
+  renderSideGalaxy(selKey ? M.byKey.get(selKey) : null);
+}
+function addDefs() {
+  canvas.querySelector("defs")?.remove();
+  canvas.prepend(svg("defs", {},
+    svg("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" },
+      svg("path", { d: "M0,0 L10,5 L0,10 z", fill: "#94a3b8" }))));
+}
+
+// ---------- side panel: galaxy ----------------------------------------
+function renderSideGalaxy(sel) {
+  const side = document.getElementById("side"); side.replaceChildren();
+  if (!sel) {
+    side.append(el("h2", {}, "What can this app do?"));
+    if (DOC.bundle && DOC.bundle.meta) side.append(el("p", { class: "note" }, DOC.bundle.meta));
+    for (const ri of M.rootInfo) {
+      const card = el("div", { class: "card root" });
+      card.append(el("p", {}, el("b", {}, "★ " + ri.sub.display), " ", link("open", "#/p/" + ri.sub.key)));
+      if (!ri.contracts.length && !ri.caps.length) {
+        card.append(el("p", {}, "Pure: it only computes. It can't touch the terminal, files, network or anything else."));
+      } else {
+        card.append(el("h3", {}, "Needs from the host to start"));
+        card.append(el("div", { class: "chips" }, ri.caps.length ? ri.caps.map(capChip) : el("span", { class: "note" }, "nothing")));
+        card.append(el("h3", {}, "Can do"));
+        card.append(el("ul", { class: "plain" }, ri.contracts.map(c => el("li", {}, describeContract(c), " ", el("span", { class: "note mono" }, c)))));
+      }
+      side.append(card);
+    }
+    if (DOC.bundle) {
+      const st = DOC.bundle.signature_status;
+      if (st !== "signed") side.append(el("div", { class: "callout" }, "This bundle isn't signed, so you can't tell who made it. That's normal for v0.1, but only run it if you trust where it came from."));
+    }
+    if (DOC.open_linear_obligations && DOC.open_linear_obligations.length) {
+      side.append(el("div", { class: "callout" }, `Unfinished edit: ${DOC.open_holes.length} holes and ${DOC.open_linear_obligations.length} capabilities that still need to go somewhere.`));
+    }
+    side.append(el("h3", {}, "Functions"));
+    side.append(el("ul", { class: "plain" }, M.subs.map(s => el("li", {},
+      link(s.display, "#/g/" + s.key), " ", el("span", { class: "note mono" }, short(s.hash)),
+      el("div", { class: "chips", style: "margin-top:3px" }, s.effects.length ? s.effects.map(effectChip) : el("span", { class: "note" }, "pure"))))));
+    return;
+  }
+  side.append(...subgraphSummary(sel));
+}
+function subgraphSummary(s) {
+  const out = [];
+  out.push(el("h2", {}, (s.is_root ? "★ " : "") + s.display));
+  out.push(el("p", { class: "note mono", style: "word-break:break-all" }, s.hash || "not committed yet"));
+  if (parseRoute().view !== "planet") out.push(el("p", {}, el("button", { onclick: () => go("#/p/" + s.key) }, "Open this function →")));
+  out.push(el("h3", {}, "Touches"));
+  out.push(el("div", { class: "chips" }, s.effects.length ? s.effects.map(effectChip) : el("span", {}, "Nothing. This function is pure.")));
+  if (s.derived_effects !== null && s.declared_effects !== s.derived_effects) {
+    const extra = s.declared_effect_names.filter(e => !s.derived_effect_names.includes(e));
+    out.push(el("div", { class: "callout" }, "Declares more than it uses: " + extra.join(", ") + ". Harmless, but it asks for more trust than it needs."));
+  }
+  if (s.bedrock.length) {
+    out.push(el("h3", {}, "Host calls"));
+    out.push(el("ul", { class: "plain" }, s.bedrock.map(b => el("li", {},
+      link(describeContract(b.node.contract_id), `#/p/${s.key}/r${b.region}/n${b.node.id}`),
+      lawBadge(b.node.cap_law), el("div", { class: "note mono" }, b.node.contract_id)))));
+  }
+  const outR = [...s.routesOut.values()];
+  if (outR.length) {
+    out.push(el("h3", {}, "Calls"));
+    out.push(el("ul", { class: "plain" }, outR.map(r => el("li", {}, link(r.to.display, "#/g/" + r.to.key),
+      r.count > 1 ? ` (×${r.count})` : "", " ",
+      r.cargo.size ? el("span", { class: "chips", style: "display:inline-flex" }, [...r.cargo].map(capChip)) : el("span", { class: "note" }, "no capabilities passed")))));
+  }
+  if (s.callers.length) {
+    out.push(el("h3", {}, "Called by"));
+    out.push(el("ul", { class: "plain" }, s.callers.map(c => el("li", {}, link(c.display, "#/g/" + c.key)))));
+  }
+  const d = el("details", {}, el("summary", {}, "Show text form (s-expression)"), el("pre", { class: "sexpr" }, s.sexpr || ""));
+  out.push(d);
+  return out;
+}
+function lawBadge(law) {
+  if (!law || law === "preserve") return null;
+  if (law.startsWith("mint")) return el("span", { class: "law mint", title: law }, "creates " + (law.match(/->([a-z_]+)/) || [, "cap"])[1]);
+  if (law.startsWith("destroy")) return el("span", { class: "law destroy", title: law }, "closes " + (law.match(/\(([a-z_]+)\)/) || [, "cap"])[1]);
+  return el("span", { class: "law", title: law }, law);
+}
+
+// ---------- PLANET (one subgraph's regions) ----------------------------
+const P = { NODE_H: 34, GAP_X: 22, GAP_Y: 46, PAD: 16, HEAD: 22, PORT: 20, CHILD_TOP: 28 };
+const textW = t => Math.ceil(String(t).length * 7) + 22;
+const ROLE_TEXT = { body: null, gamma_false: "if NO", gamma_true: "if YES", theta_body: "↻ loop body (repeats while first result is true)" };
+
+function nodeLabel(n) {
+  switch (n.kind) {
+    case "const": return n.lit_kind === "str" ? `"${n.lit_value}"` : n.lit_kind === "bytes" ? bytesText(n.lit_value) : String(n.lit_value);
+    case "prim": return n.prim;
+    case "bedrock": return describeContract(n.contract_id);
+    case "call": return "→ " + (n.call_target_name || "#" + (n.call_target || "").slice(0, 8));
+    case "gamma": return "if / else";
+    case "theta": return "loop";
+    case "match": return n.label;
+    case "inject": return n.label;
+    case "hole": return "? " + (n.hole_type || "");
+    default: return n.label;
+  }
+}
+// #x"68656c6c6f" -> "hello" (bytes) when it is printable ASCII; otherwise keep the hex
+function bytesText(v) {
+  const m = /^#x"([0-9a-fA-F]*)"$/.exec(String(v)); if (!m) return String(v);
+  const hex = m[1]; let t = "";
+  for (let i = 0; i < hex.length; i += 2) { const c = parseInt(hex.slice(i, i + 2), 16); if (c < 32 || c > 126) return String(v); t += String.fromCharCode(c); }
+  return `"${t}" (bytes)`;
+}
+function nodeStyle(n) {
+  switch (n.kind) {
+    case "const": return { fill: "#f8fafc", stroke: "#cbd5e1" };
+    case "prim": return { fill: "#ffffff", stroke: "#94a3b8" };
+    case "bedrock": { const c = effectColor(n.effect); return { fill: "#ffffff", stroke: c, sw: 2.5, ink: c }; }
+    case "call": return { fill: "#eef2ff", stroke: "#6366f1", sw: 2, ink: "#3730a3" };
+    case "hole": return { fill: "#fff1f2", stroke: "#e11d48", dash: "5 4", ink: "#be123c" };
+    case "gamma": case "theta": case "match": return { fill: "rgba(241,245,249,.6)", stroke: "#94a3b8" };
+    default: return { fill: "#ffffff", stroke: "#94a3b8" };
+  }
+}
+// Constants are drawn as labels on the port they feed, not as boxes with wires.
+function constText(n) {
+  const v = n.lit_value;
+  if (n.lit_kind === "i64") {
+    try { const b = BigInt(String(v)); if (b >= 4096n) return "0x" + b.toString(16).toUpperCase(); } catch (e) { /* show as-is */ }
+    return String(v);
+  }
+  const t = n.lit_kind === "str" ? `"${v}"` : n.lit_kind === "bytes" ? bytesText(v).replace(/ \(bytes\)$/, "") : String(v);
+  return t.length > 18 ? t.slice(0, 17) + "…" : t;
+}
+function layoutRegion(s, rid) {
+  const region = s.regionById.get(rid);
+  const items = new Map();
+  const consts = new Map(region.nodes.filter(n => n.kind === "const").map(n => [n.id, n]));
+  const inLabels = new Map(), resLabels = new Map(), hidden = new Set();
+  for (const e of region.edges) {
+    if (e.from.kind !== "node_out" || !consts.has(e.from.node)) continue;
+    const t = constText(consts.get(e.from.node));
+    if (e.to.kind === "node_in") inLabels.set(e.to.node + ":" + e.to.port, t); else resLabels.set(e.to.port, t);
+    hidden.add(e.from.node); // unused constants (possible mid-edit) stay visible as boxes
+  }
+  const inputsW = n => n.inputs.reduce((a, p, i) => a + (inLabels.has(n.id + ":" + i) ? textW(inLabels.get(n.id + ":" + i)) - 4 : 18), 0) + 12;
+  for (const n of region.nodes) {
+    if (hidden.has(n.id)) continue;
+    let w, h, children = [];
+    if (n.child_regions && n.child_regions.length) {
+      children = n.child_regions.map(c => layoutRegion(s, c));
+      w = children.reduce((a, c) => a + c.w, 0) + P.GAP_X * (children.length - 1) + 2 * P.PAD;
+      h = Math.max(...children.map(c => c.h)) + P.CHILD_TOP + P.PAD;
+      w = Math.max(w, textW(nodeLabel(n)) + 2 * P.PAD, inputsW(n));
+    } else {
+      const label = nodeLabel(n).length > 38 ? nodeLabel(n).slice(0, 36) + "…" : nodeLabel(n);
+      w = Math.max(90, textW(label), n.outputs.length * 16 + 16, inputsW(n));
+      h = P.NODE_H;
+    }
+    items.set(n.id, { node: n, w, h, children, layer: 0 });
+  }
+  // layer = longest path from region args (nodes arrive in topological order)
+  for (const n of region.nodes) {
+    if (hidden.has(n.id)) continue;
+    let L = 0;
+    for (const e of region.edges) if (e.to.kind === "node_in" && e.to.node === n.id && e.from.kind === "node_out") {
+      const src = items.get(e.from.node); if (src) L = Math.max(L, src.layer + 1);
+    }
+    items.get(n.id).layer = L;
+  }
+  const layers = [];
+  for (const it of items.values()) (layers[it.layer] ||= []).push(it);
+  const layerW = layers.map(l => l.reduce((a, it) => a + it.w, 0) + P.GAP_X * (l.length - 1));
+  const portsW = Math.max(region.args.length, region.results.length) * 34;
+  const W = Math.max(160, ...layerW, portsW) + 2 * P.PAD;
+  let y = P.HEAD + P.PORT + P.GAP_Y * 0.6;
+  layers.forEach((l, i) => {
+    let x = (W - layerW[i]) / 2; const H = Math.max(...l.map(it => it.h));
+    l.forEach(it => { it.x = x; it.y = y + (H - it.h) / 2; x += it.w + P.GAP_X; });
+    y += H + P.GAP_Y;
+  });
+  if (!layers.length) y += 20;
+  const Hh = y - P.GAP_Y * 0.4 + P.PORT + 6;
+  const portX = (i, k) => W * (i + 1) / (k + 1);
+  return {
+    region, w: W, h: Hh, items, inLabels, resLabels, hidden,
+    argPos: i => ({ x: portX(i, region.args.length), y: P.HEAD + 8 }),
+    resPos: i => ({ x: portX(i, region.results.length), y: Hh - 8 }),
+  };
+}
+function renderRegion(s, L, parent, depth, sel) {
+  const g = svg("g");
+  parent.append(g);
+  const role = L.region.role === "match_arm" ? "arm " + L.region.arm_index : ROLE_TEXT[L.region.role];
+  g.append(svg("rect", { width: L.w, height: L.h, rx: 12, fill: depth % 2 ? "#ffffff" : "#f8fafc", stroke: "#cbd5e1", "stroke-dasharray": depth ? "0" : "0" }));
+  g.append(svg("text", { x: 10, y: 15, class: "region-title" }, depth === 0 ? "function " + s.display : (role || L.region.role)));
+  // region ports
+  const portDot = (p, pos, labelAbove) => {
+    const c = p.is_linear ? capColor(p.cap_resource) : "#94a3b8";
+    const pg = svg("g", {}, svg("title", {}, p.type));
+    pg.append(svg("circle", { cx: pos.x, cy: pos.y, r: p.is_linear ? 5 : 3.5, fill: c }));
+    pg.append(svg("text", { x: pos.x, y: pos.y + (labelAbove ? -7 : 14), "text-anchor": "middle", class: "port-label" }, p.cap_resource || p.type));
+    g.append(pg);
+  };
+  L.region.args.forEach((p, i) => portDot(p, L.argPos(i), false));
+  L.region.results.forEach((p, i) => portDot(p, L.resPos(i), true));
+  // edges (under nodes)
+  const inPos = (id, port) => { const it = L.items.get(id); const k = it.node.inputs.length; return { x: it.x + it.w * (port + 1) / (k + 1), y: it.y }; };
+  const outPos = (id, port) => { const it = L.items.get(id); const k = it.node.outputs.length; return { x: it.x + it.w * (port + 1) / (k + 1), y: it.y + it.h }; };
+  const eg = svg("g"); g.append(eg);
+  for (const e of L.region.edges) {
+    if (e.from.kind === "node_out" && L.hidden.has(e.from.node)) continue; // inlined constant
+    const a = e.from.kind === "region_arg" ? L.argPos(e.from.port) : outPos(e.from.node, e.from.port);
+    const b = e.to.kind === "region_result" ? L.resPos(e.to.port) : inPos(e.to.node, e.to.port);
+    if (!a || !b) continue;
+    const my = (a.y + b.y) / 2;
+    const color = e.is_linear ? capColor(e.cap_resource) : "#b6c2d2";
+    eg.append(svg("path", { d: `M${a.x},${a.y} C${a.x},${my} ${b.x},${my} ${b.x},${b.y}`, fill: "none", stroke: color,
+      "stroke-width": e.is_linear ? 3 : 1.4, opacity: e.is_linear ? 0.95 : 0.9 }, svg("title", {}, e.type)));
+  }
+  // nodes
+  for (const it of L.items.values()) {
+    const n = it.node, st = nodeStyle(n);
+    const isSel = sel && sel.region === L.region.id && sel.node === n.id;
+    const ng = svg("g", { class: "node", transform: `translate(${it.x},${it.y})` });
+    ng.append(svg("title", {}, n.label + (n.contract_id ? "\n" + n.contract_id : "")));
+    ng.append(svg("rect", { width: it.w, height: it.h, rx: it.children.length ? 10 : 8, fill: st.fill, stroke: isSel ? "#2563eb" : st.stroke,
+      "stroke-width": isSel ? 3.5 : (st.sw || 1.5), "stroke-dasharray": st.dash || null }));
+    const label = nodeLabel(n).length > 38 && !it.children.length ? nodeLabel(n).slice(0, 36) + "…" : nodeLabel(n);
+    ng.append(svg("text", { x: it.children.length ? 12 : it.w / 2, y: it.children.length ? 18 : it.h / 2 + 4,
+      "text-anchor": it.children.length ? "start" : "middle", fill: st.ink || "#334155", "font-weight": it.children.length || n.kind === "call" ? 650 : 400 }, label));
+    n.inputs.forEach((p, i) => { const x = it.w * (i + 1) / (n.inputs.length + 1); ng.append(svg("circle", { cx: x, cy: 0, r: p.is_linear ? 4 : 2.8, fill: p.is_linear ? capColor(p.cap_resource) : "#94a3b8" })); });
+    n.outputs.forEach((p, i) => { const x = it.w * (i + 1) / (n.outputs.length + 1); ng.append(svg("circle", { cx: x, cy: it.h, r: p.is_linear ? 4 : 2.8, fill: p.is_linear ? capColor(p.cap_resource) : "#94a3b8" })); });
+    ng.addEventListener("click", e => { e.stopPropagation(); if (!wasDrag()) go(`#/p/${s.key}/r${L.region.id}/n${n.id}`); });
+    if (n.kind === "call") ng.addEventListener("dblclick", e => { e.stopPropagation(); const t = M.byHash.get(n.call_target); if (t) go("#/p/" + t.key); });
+    g.append(ng);
+    // child regions inside structured nodes
+    let cx = it.x + P.PAD;
+    for (const c of it.children) {
+      const cg = svg("g", { transform: `translate(${cx},${it.y + P.CHILD_TOP})` }); g.append(cg);
+      renderRegion(s, c, cg, depth + 1, sel); cx += c.w + P.GAP_X;
+    }
+  }
+  // inlined constants: a small tag sitting on the port it feeds
+  const constTag = (pos, text, dy) => {
+    const w = textW(text) - 8;
+    g.append(svg("g", { transform: `translate(${pos.x - w / 2},${pos.y + dy})` },
+      svg("title", {}, "constant " + text),
+      svg("rect", { width: w, height: 16, rx: 4, fill: "#fff7ed", stroke: "#fdba74" }),
+      svg("text", { x: w / 2, y: 11.5, "text-anchor": "middle", "font-size": 10.5, fill: "#9a3412", class: "mono" }, text)));
+  };
+  for (const [k, text] of L.inLabels) { const [id, port] = k.split(":").map(Number); if (L.items.has(id)) constTag(inPos(id, port), text, -19); }
+  for (const [port, text] of L.resLabels) constTag(L.resPos(port), text, -34);
+  return g;
+}
+function renderPlanet(route) {
+  viewport.replaceChildren(); addDefs();
+  const s = M.byKey.get(route.key);
+  if (!s) { renderSideMessage("No function " + route.key + " in this graph."); return; }
+  const L = layoutRegion(s, s.body_region);
+  contentBox = { w: L.w, h: L.h };
+  renderRegion(s, L, viewport, 0, route.node !== null ? route : null);
+  const side = document.getElementById("side"); side.replaceChildren();
+  if (route.node !== null) side.append(...nodeDetails(s, route.region, route.node));
+  else side.append(...subgraphSummary(s));
+}
+function nodeDetails(s, rid, nid) {
+  const r = s.regionById.get(rid); const n = r && r.nodes.find(x => x.id === nid);
+  if (!n) return [el("p", {}, "Node not found.")];
+  const out = [el("p", {}, link("← " + s.display, "#/p/" + s.key))];
+  out.push(el("h2", {}, nodeLabel(n)));
+  out.push(el("p", { class: "note" }, kindText(n)));
+  if (n.kind === "bedrock") {
+    out.push(el("p", {}, el("span", { class: "mono" }, n.contract_id), lawBadge(n.cap_law)));
+    out.push(el("div", { class: "chips" }, effectChip(n.effect)));
+  }
+  if (n.kind === "call") {
+    const t = M.byHash.get(n.call_target);
+    out.push(el("p", {}, t ? el("button", { onclick: () => go("#/p/" + t.key) }, "Go to " + t.display + " →") : "Target not in this graph."));
+  }
+  if (n.kind === "const") out.push(el("pre", { class: "sexpr" }, n.lit_kind + ": " + n.lit_value + (n.lit_kind === "bytes" ? "\n= " + bytesText(n.lit_value) : "")));
+  const ports = (title, list) => list.length ? [el("h3", {}, title), el("ul", { class: "plain" }, list.map(p =>
+    el("li", {}, el("span", { class: "mono" }, `#${p.index}  ${p.type}`), p.is_linear ? el("span", { class: "law mint", style: "background:#e0e7ff;color:#3730a3" }, "must be used exactly once") : null)))] : [];
+  out.push(...ports("Inputs", n.inputs), ...ports("Outputs", n.outputs));
+  out.push(el("h3", {}, "Address"));
+  out.push(el("p", { class: "mono note", style: "word-break:break-all" }, location.hash));
+  out.push(el("p", { class: "note" }, "Paste this address into a chat with your navigator LLM to point at this exact node."));
+  return out;
+}
+function kindText(n) {
+  return {
+    const: "A fixed value.", prim: "A built-in operation (pure: no side effects).",
+    bedrock: "A call into the host: this is where the program touches the outside world.",
+    call: "Calls another function in this app. Double-click it to go there.",
+    gamma: "Chooses one of two branches.", theta: "Repeats its body until told to stop.",
+    match: "Chooses an arm based on which kind of value it got.", inject: "Wraps a value as one specific case of a choice type.",
+    hole: "Unfinished: something still needs to be plugged in here.",
+  }[n.kind] || n.kind;
+}
+function renderSideMessage(msg) { const side = document.getElementById("side"); side.replaceChildren(el("p", {}, msg)); }
+
+// ---------- main render ----------------------------------------------
+let lastView = null;
+function render() {
+  if (!M) return;
+  const route = parseRoute();
+  renderHeader(route);
+  renderLegend(route.view);
+  const viewKey = route.view + ":" + (route.view === "planet" ? route.key : "");
+  if (route.view === "planet") renderPlanet(route); else renderGalaxy(route);
+  if (viewKey !== lastView) { fit(); lastView = viewKey; }
+}
+
+// ---------- loading ----------------------------------------------------
+function load(doc, name) {
+  if (!doc || doc.schema_version !== 1 || !Array.isArray(doc.subgraphs)) {
+    alertBox("This doesn't look like a Binaric graph JSON (schema_version 1)."); return;
+  }
+  DOC = doc; SOURCE_NAME = name || ""; M = buildModel(doc); lastView = null;
+  document.getElementById("drop").hidden = true;
+  document.title = "Binaric Viewer · " + (name || doc.source_kind);
+  render();
+}
+function alertBox(msg) { renderSideMessage(msg); }
+function readFile(f) {
+  const r = new FileReader();
+  r.onload = () => { try { load(JSON.parse(r.result), f.name.replace(/\.graph\.json$|\.json$/, "")); } catch (e) { alertBox("Couldn't read " + f.name + ": " + e.message); } };
+  r.readAsText(f);
+}
+document.getElementById("btn-open").onclick = () => document.getElementById("file").click();
+document.getElementById("file").onchange = e => e.target.files[0] && readFile(e.target.files[0]);
+const dropEl = document.getElementById("drop");
+["dragenter", "dragover"].forEach(t => document.addEventListener(t, e => { e.preventDefault(); dropEl.classList.add("hover"); }));
+document.addEventListener("dragleave", () => dropEl.classList.remove("hover"));
+document.addEventListener("drop", e => { e.preventDefault(); dropEl.classList.remove("hover"); const f = e.dataTransfer.files[0]; if (f) readFile(f); });
+window.addEventListener("resize", () => fit());
+
+(function boot() {
+  const raw = document.getElementById("binaric-data").textContent.trim();
+  if (raw && raw !== "/*BINARIC_DATA*/") {
+    try { const d = JSON.parse(raw); load(d.doc || d, d.name); return; } catch (e) { alertBox("Embedded data is invalid: " + e.message); }
+  }
+  dropEl.hidden = false;
+  renderSideMessage("Open a graph to see what an app can do.");
+})();
+</script>
+</body>
+</html>

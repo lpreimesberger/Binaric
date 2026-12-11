@@ -1,0 +1,30 @@
+(program [io] ((%r0_a0 i64) (%r0_a1 (cap stdout))) -> ((cap stdout)) ; r0
+  (%n7 (const i64 0))
+  (%n8 (prim lt %n7 %r0_a0))
+  (%n1
+    (gamma %n8 ((%g1_a0 i64 %r0_a0) (%g1_a1 (cap stdout) %r0_a1)) -> ((cap stdout))
+      (branch false ((%r1_a0 i64) (%r1_a1 (cap stdout))) -> ((cap stdout)) ; r1
+        (results %r1_a1))
+      (branch true ((%r2_a0 i64) (%r2_a1 (cap stdout))) -> ((cap stdout)) ; r2
+        (%n11 (const i64 0))
+        ((%n12_0 %n12_1 %n12_2)
+          (theta ((%r3_a0 i64 %r2_a0) (%r3_a1 i64 %n11) (%r3_a2 (cap stdout) %r2_a1)) ; r3
+            (%n21 (const i64 0))
+            (%n20 (const i64 1))
+            (%n41 (prim add %r3_a1 %n20))
+            (%n22 (prim bitand %r3_a1 %n20))
+            (%n25 (prim eq %n22 %n21))
+            (%n44 (prim lt %n41 %r3_a0))
+            (%n28
+              (gamma %n25 ((%g28_a0 (cap stdout) %r3_a2)) -> ((cap stdout))
+                (branch false ((%r4_a0 (cap stdout))) -> ((cap stdout)) ; r4
+                  (%n33 (const str "world"))
+                  (%n34 (bedrock stdout_write %r4_a0 %n33))
+                  (results %n34))
+                (branch true ((%r5_a0 (cap stdout))) -> ((cap stdout)) ; r5
+                  (%n37 (const str "hello"))
+                  (%n38 (bedrock stdout_write %r5_a0 %n37))
+                  (results %n38))))
+            (results %n44 %r3_a0 %n41 %n28)))
+        (results %n12_2))))
+  (results %n1))

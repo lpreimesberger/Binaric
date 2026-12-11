@@ -252,6 +252,12 @@ impl HostEnv for OsHost {
         r
     }
 
+    fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
+        let r = self.periph.touch_read(panel);
+        eprintln!("[touch sim] panel {panel} -> count {} at ({}, {})", r.1, r.2, r.3);
+        r
+    }
+
     fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
         let r = self.periph.led_write(strip, rgb);
         let hex: String = rgb.iter().map(|b| format!("{b:02x}")).collect();

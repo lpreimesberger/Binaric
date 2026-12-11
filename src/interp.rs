@@ -304,6 +304,11 @@ pub trait HostEnv {
         let _ = (strip, rgb);
         (false, ERRNO_ENOSYS)
     }
+    /// Samples touch panel `panel`. `(ok, count, x, y, errno)`.
+    fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
+        let _ = panel;
+        (false, 0, 0, 0, ERRNO_ENOSYS)
+    }
     /// I2C write-then-read on `bus` to 7-bit `addr`. `(ok, read_bytes, errno)`.
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
         let _ = (bus, addr, write, read_len);
@@ -707,6 +712,10 @@ impl HostEnv for RecordingHost {
 
     fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
         self.periph.led_write(strip, rgb)
+    }
+
+    fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
+        self.periph.touch_read(panel)
     }
 
     fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
@@ -1982,6 +1991,17 @@ fn eval_periph_call(
             let (ok, err) = host.tone_play(param, freq, dur, vol);
             Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
         }
+        PeriphOp::TouchRead => {
+            let (ok, count, x, y, err) = host.touch_read(param);
+            Ok(vec![
+                cap,
+                Value::Bool(ok),
+                Value::I64(count),
+                Value::I64(x),
+                Value::I64(y),
+                Value::I64(err),
+            ])
+        }
         PeriphOp::LedWrite => {
             let rgb = extract_bytes(&inputs[1], "led_write", 1)?;
             let (ok, err) = host.led_write(param, rgb);
@@ -2040,8 +2060,10 @@ impl Default for I2cRegDevice {
 /// - SPI: loopback (`rx == tx`).
 /// - Audio: `tone_play` validates its ranges (`EINVAL`) and records `(out, freq, ms, vol)`.
 /// - LED strips: `led_write` needs whole pixels, at most `LED_SIM_MAX_PIXELS`; records frames.
+/// - Touch: `touch_read` pops `touch_script` (`(count, x, y)` per sample); empty = untouched.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PeriphSim {
+    pub touch_script: std::collections::VecDeque<(i64, i64, i64)>,
     pub pwm: BTreeMap<u16, (i64, i64)>,
     pub tones: Vec<(u16, i64, i64, i64)>,
     pub led_frames: Vec<(u16, Vec<u8>)>,
@@ -2050,6 +2072,11 @@ pub struct PeriphSim {
 }
 
 impl PeriphSim {
+    pub fn touch_read(&mut self, _panel: u16) -> (bool, i64, i64, i64, i64) {
+        let (count, x, y) = self.touch_script.pop_front().unwrap_or((0, 0, 0));
+        (true, count, x, y, 0)
+    }
+
     pub fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
         if rgb.len() % 3 != 0 || rgb.len() / 3 > LED_SIM_MAX_PIXELS {
             return (false, ERRNO_EINVAL);

@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 9] = [
+const APPS: [&str; 11] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -23,6 +23,8 @@ const APPS: [&str; 9] = [
     "ode_tick_v2",
     "disco_tick",
     "disco_tick_v2",
+    "piano_tick",
+    "piano_tick_v2",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
@@ -33,6 +35,7 @@ const GRANTS: HwGrants = HwGrants {
     spi: 0,
     audio: 0,
     led: 0,
+    touch: 0,
 };
 
 fn app_path(name: &str, ext: &str) -> PathBuf {
@@ -139,6 +142,7 @@ const BREATHE_GRANTS: HwGrants = HwGrants {
     spi: 0,
     audio: 0,
     led: 0,
+    touch: 0,
 };
 
 #[derive(Default)]
@@ -224,6 +228,7 @@ const SPEAKER_GRANTS: HwGrants = HwGrants {
     spi: 0,
     audio: 1,
     led: 0,
+    touch: 0,
 };
 
 #[derive(Default)]
@@ -473,4 +478,160 @@ fn esp32s3_disco_led_follows_the_song() {
     let mut sim = binaric::interp::PeriphSim::default();
     assert_eq!(sim.led_write(0, &[1, 2]), (false, 22));
     assert_eq!(sim.led_write(0, &[1, 2, 3, 4, 5, 6]), (true, 0));
+}
+
+/// Touch piano host: replays a touch script and records touch / LED / tone calls in order.
+#[derive(Default)]
+struct PianoHost {
+    script: std::collections::VecDeque<(i64, i64, i64)>,
+    events: Vec<(&'static str, i64)>,
+}
+
+impl EmbedHost for PianoHost {
+    fn stdout_write(&mut self, _msg: &str) {}
+    fn kv_get(&mut self, _key: &str) -> i64 {
+        0
+    }
+    fn kv_put(&mut self, _key: &str, _val: i64) {}
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
+        assert_eq!(panel, 0);
+        let (count, x, y) = self.script.pop_front().unwrap_or((0, 0, 0));
+        self.events.push(("touch", count));
+        (true, count, x, y, 0)
+    }
+    fn tone_play(&mut self, _out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+        assert_eq!((duration_ms, volume_bp), (40, 800));
+        self.events.push(("tone", freq_hz));
+        (true, 0)
+    }
+    fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
+        assert_eq!((strip, rgb.len()), (0, 3));
+        self.events.push(("led", i64::from(rgb[0]) << 16 | i64::from(rgb[1]) << 8 | i64::from(rgb[2])));
+        (true, 0)
+    }
+}
+
+/// `(count, x, y)` samples: C key, release, two fingers on the A key, G key, junk y past the panel.
+const PIANO_SCRIPT: [(i64, i64, i64); 5] = [(1, 100, 10), (0, 0, 0), (2, 50, 300), (1, 0, 200), (1, 0, 1000)];
+
+#[test]
+fn esp32s3_touch_piano() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, RecordingHost};
+    use binaric::ir::ResourceId as StdId;
+
+    // interp == BIRC on the std side, driven by the same scripted touches.
+    let src = std::fs::read_to_string(app_path("piano_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+    let mut h_interp = RecordingHost::default();
+    let mut h_birc = RecordingHost::default();
+    h_interp.periph.touch_script = PIANO_SCRIPT.into_iter().collect();
+    h_birc.periph.touch_script = PIANO_SCRIPT.into_iter().collect();
+    for t in 0..5 {
+        let args = vec![
+            StdArg::Cap(StdId::Touch(0)),
+            StdArg::Cap(StdId::Audio(0)),
+            StdArg::Cap(StdId::Led(0)),
+            StdArg::I64(t),
+        ];
+        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
+        assert_eq!(a, b);
+    }
+    assert_eq!(h_interp.periph.tones, h_birc.periph.tones);
+    assert_eq!(h_interp.periph.led_frames, h_birc.periph.led_frames);
+    let freqs: Vec<i64> = h_interp.periph.tones.iter().map(|t| t.1).collect();
+    assert_eq!(freqs, [523, 0, 880, 784, 0]);
+
+    // Firmware policy: touch:0 + audio:0 + led:0. Without the touch grant the piano is refused.
+    let disco_grants = HwGrants { led: 1, ..SPEAKER_GRANTS };
+    let piano_grants = HwGrants { touch: 1, ..disco_grants };
+    let mut no_touch: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(disco_grants);
+    assert!(matches!(
+        no_touch.install_initial(&birc("piano_tick")).unwrap_err(),
+        EmbedError::HwDenied { family: 8, instance: 0 }
+    ));
+    let mut mgr: OtaSlotManager<1024> = OtaSlotManager::new(EFFECT_HW).with_hw(piano_grants);
+    mgr.install_initial(&birc("piano_tick")).unwrap();
+
+    let mut host = PianoHost { script: PIANO_SCRIPT.into_iter().collect(), ..Default::default() };
+    let mut scratch: VmScratch<64, 64> = VmScratch::new();
+    let mut step = |mgr: &mut OtaSlotManager<1024>, host: &mut PianoHost, t: i64| {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let out = vm_exec(
+            &img,
+            &[
+                HostArg::Cap(ResourceId::Touch(0)),
+                HostArg::Cap(ResourceId::Audio(0)),
+                HostArg::Cap(ResourceId::Led(0)),
+                HostArg::I64(t),
+            ],
+            host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        assert!(matches!(
+            out.as_slice(),
+            [
+                HostResult::Cap(ResourceId::Touch(0)),
+                HostResult::Cap(ResourceId::Audio(0)),
+                HostResult::Cap(ResourceId::Led(0)),
+                HostResult::Bool(true),
+                HostResult::I64(0)
+            ]
+        ));
+        mgr.end_frame_quiescent();
+    };
+    for t in 0..5 {
+        step(&mut mgr, &mut host, t);
+    }
+    // touch -> LED -> tone every tick, in that order. y >= 320 masks into a silent dark entry.
+    assert_eq!(
+        host.events,
+        [
+            ("touch", 1), ("led", 0x280000), ("tone", 523),
+            ("touch", 0), ("led", 0), ("tone", 0),
+            ("touch", 2), ("led", 0x000c28), ("tone", 880),
+            ("touch", 1), ("led", 0x002800), ("tone", 784),
+            ("touch", 1), ("led", 0), ("tone", 0),
+        ]
+    );
+
+    // v2: C minor pentatonic an octave down.
+    assert!(matches!(
+        mgr.apply_ota(&birc("piano_tick_v2")),
+        Ok(OtaApplyOutcome::SwappedImmediately(_))
+    ));
+    host.events.clear();
+    host.script.push_back((1, 0, 64));
+    step(&mut mgr, &mut host, 5);
+    assert_eq!(host.events, [("touch", 1), ("led", 0x180028), ("tone", 311)]);
+}
+
+#[test]
+fn esp32s3_piano_policy_and_board() {
+    use binaric::device::DevicePolicy;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let policy = DevicePolicy::load(&root.join("devices/policies/fnk0104-piano.policy.json")).unwrap();
+    let caps: Vec<&str> = policy.caps.iter().map(String::as_str).collect();
+    assert_eq!(caps, ["audio:0", "led:0", "touch:0"]);
+    // The board has exactly one touch panel.
+    let dir = std::env::temp_dir().join(format!("binaric-touch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.policy.json");
+    let text = std::fs::read_to_string(root.join("devices/policies/fnk0104-piano.policy.json"))
+        .unwrap()
+        .replace("\"touch:0\"", "\"touch:1\"")
+        .replace("../boards/", &format!("{}/devices/boards/", root.display()));
+    std::fs::write(&bad, text).unwrap();
+    let err = DevicePolicy::load(&bad).unwrap_err().to_string();
+    assert!(err.contains("touch panel 1 does not exist on board"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

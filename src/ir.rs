@@ -111,6 +111,8 @@ pub const CAP_FAMILY_SPI: u8 = 5;
 pub const CAP_FAMILY_AUDIO: u8 = 6;
 /// `param` = addressable-LED strip (WS2812-style; pixel count and timing are the host's).
 pub const CAP_FAMILY_LED: u8 = 7;
+/// `param` = touch controller (panel geometry and orientation are the host's).
+pub const CAP_FAMILY_TOUCH: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
@@ -149,6 +151,8 @@ pub enum ResourceId {
     Audio(u16),
     /// `Cap<Led(strip)>`: one addressable-LED strip (HW tier).
     Led(u16),
+    /// `Cap<Touch(panel)>`: one touch controller (HW tier, input).
+    Touch(u16),
 }
 
 impl ResourceId {
@@ -229,6 +233,10 @@ impl ResourceId {
                 family: CAP_FAMILY_LED,
                 param: *n,
             },
+            ResourceId::Touch(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_TOUCH,
+                param: *n,
+            },
         }
     }
 
@@ -270,6 +278,7 @@ impl ResourceId {
             CAP_FAMILY_SPI => Some(ResourceId::Spi(param)),
             CAP_FAMILY_AUDIO => Some(ResourceId::Audio(param)),
             CAP_FAMILY_LED => Some(ResourceId::Led(param)),
+            CAP_FAMILY_TOUCH => Some(ResourceId::Touch(param)),
             _ => None,
         }
     }
@@ -284,6 +293,7 @@ impl ResourceId {
                 | ResourceId::Spi(_)
                 | ResourceId::Audio(_)
                 | ResourceId::Led(_)
+                | ResourceId::Touch(_)
                 | ResourceId::Ota
         )
     }
@@ -296,6 +306,7 @@ impl ResourceId {
             ResourceId::Spi(n) => return std::borrow::Cow::Owned(format!("spi:{n}")),
             ResourceId::Audio(n) => return std::borrow::Cow::Owned(format!("audio:{n}")),
             ResourceId::Led(n) => return std::borrow::Cow::Owned(format!("led:{n}")),
+            ResourceId::Touch(n) => return std::borrow::Cow::Owned(format!("touch:{n}")),
             _ => {}
         }
         std::borrow::Cow::Borrowed(self.static_name())
@@ -309,6 +320,7 @@ impl ResourceId {
             ResourceId::Spi(_) => "spi",
             ResourceId::Audio(_) => "audio",
             ResourceId::Led(_) => "led",
+            ResourceId::Touch(_) => "touch",
             ResourceId::Stdout => "stdout",
             ResourceId::Kv => "kv",
             ResourceId::Secret => "secret",
@@ -378,6 +390,7 @@ impl ResourceId {
                     "spi" => Some(ResourceId::Spi(n)),
                     "audio" => Some(ResourceId::Audio(n)),
                     "led" => Some(ResourceId::Led(n)),
+                    "touch" => Some(ResourceId::Touch(n)),
                     _ => None,
                 }
             }
@@ -1548,6 +1561,11 @@ pub enum PeriphOp {
     /// (R, G, B per pixel, from the first pixel); the host handles colour order and timing.
     /// `EINVAL` unless `rgb.len()` is a multiple of 3 and fits the strip.
     LedWrite,
+    /// `(Cap<Touch(panel)>) -> (Cap, Bool ok, I64 count, I64 x, I64 y, I64 err)`: sample the
+    /// panel now. `count` is the number of touch points (0 = not touched); `x`/`y` are the first
+    /// point in panel pixels (0 when untouched). An `I64` count, not a `Bool`, so apps can mask
+    /// with it arithmetically.
+    TouchRead,
 }
 
 impl PeriphOp {
@@ -1559,6 +1577,7 @@ impl PeriphOp {
         PeriphOp::SpiXfer,
         PeriphOp::TonePlay,
         PeriphOp::LedWrite,
+        PeriphOp::TouchRead,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1570,6 +1589,7 @@ impl PeriphOp {
             PeriphOp::SpiXfer => "spi_xfer",
             PeriphOp::TonePlay => "tone_play",
             PeriphOp::LedWrite => "led_write",
+            PeriphOp::TouchRead => "touch_read",
         }
     }
 
@@ -1586,6 +1606,7 @@ impl PeriphOp {
             PeriphOp::SpiXfer => "binaric.hw.spi_xfer/1",
             PeriphOp::TonePlay => "binaric.hw.tone_play/1",
             PeriphOp::LedWrite => "binaric.hw.led_write/1",
+            PeriphOp::TouchRead => "binaric.hw.touch_read/1",
         }
     }
 
@@ -1602,6 +1623,7 @@ impl PeriphOp {
             PeriphOp::SpiXfer => 4,
             PeriphOp::TonePlay => 5,
             PeriphOp::LedWrite => 6,
+            PeriphOp::TouchRead => 7,
         }
     }
 
@@ -1614,6 +1636,7 @@ impl PeriphOp {
             4 => Some(PeriphOp::SpiXfer),
             5 => Some(PeriphOp::TonePlay),
             6 => Some(PeriphOp::LedWrite),
+            7 => Some(PeriphOp::TouchRead),
             _ => None,
         }
     }
@@ -1627,6 +1650,7 @@ impl PeriphOp {
             PeriphOp::SpiXfer => ResourceId::Spi(param),
             PeriphOp::TonePlay => ResourceId::Audio(param),
             PeriphOp::LedWrite => ResourceId::Led(param),
+            PeriphOp::TouchRead => ResourceId::Touch(param),
         }
     }
 
@@ -1640,6 +1664,7 @@ impl PeriphOp {
             PeriphOp::SpiXfer => vec![cap, Type::Bytes],
             PeriphOp::TonePlay => vec![cap, Type::I64, Type::I64, Type::I64],
             PeriphOp::LedWrite => vec![cap, Type::Bytes],
+            PeriphOp::TouchRead => vec![cap],
         }
     }
 
@@ -1651,6 +1676,7 @@ impl PeriphOp {
             PeriphOp::PwmSet | PeriphOp::TonePlay | PeriphOp::LedWrite => {
                 vec![cap, Type::Bool, Type::I64]
             }
+            PeriphOp::TouchRead => vec![cap, Type::Bool, Type::I64, Type::I64, Type::I64, Type::I64],
             PeriphOp::I2cXfer | PeriphOp::SpiXfer => {
                 vec![cap, Type::Bool, Type::Bytes, Type::I64]
             }

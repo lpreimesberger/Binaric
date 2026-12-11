@@ -36,6 +36,7 @@ pub const PERIPH_I2C_XFER: u8 = 3;
 pub const PERIPH_SPI_XFER: u8 = 4;
 pub const PERIPH_TONE_PLAY: u8 = 5;
 pub const PERIPH_LED_WRITE: u8 = 6;
+pub const PERIPH_TOUCH_READ: u8 = 7;
 /// `errno` returned when a request is malformed (e.g. negative read length).
 pub const ERRNO_EINVAL: i64 = 22;
 
@@ -98,6 +99,8 @@ pub enum ResourceId {
     Audio(u8),
     /// One addressable-LED strip (HW tier).
     Led(u8),
+    /// One touch controller (HW tier, input).
+    Touch(u8),
 }
 
 impl ResourceId {
@@ -139,6 +142,7 @@ impl ResourceId {
             (5, n) if n <= u8::MAX as u16 => Ok(Self::Spi(n as u8)),
             (6, n) if n <= u8::MAX as u16 => Ok(Self::Audio(n as u8)),
             (7, n) if n <= u8::MAX as u16 => Ok(Self::Led(n as u8)),
+            (8, n) if n <= u8::MAX as u16 => Ok(Self::Touch(n as u8)),
             _ => Err(EmbedError::BadParamResource(family, param)),
         }
     }
@@ -571,6 +575,8 @@ pub struct HwGrants {
     pub audio: u32,
     /// Addressable-LED strips (bit n = `led:n`).
     pub led: u32,
+    /// Touch controllers (bit n = `touch:n`).
+    pub touch: u32,
 }
 
 impl HwGrants {
@@ -581,6 +587,7 @@ impl HwGrants {
         spi: 0,
         audio: 0,
         led: 0,
+        touch: 0,
     };
 
     const fn mask_has(mask: u32, n: u8) -> bool {
@@ -601,6 +608,7 @@ impl HwGrants {
             ResourceId::Spi(n) => (5, n, Self::mask_has(self.spi, n)),
             ResourceId::Audio(n) => (6, n, Self::mask_has(self.audio, n)),
             ResourceId::Led(n) => (7, n, Self::mask_has(self.led, n)),
+            ResourceId::Touch(n) => (8, n, Self::mask_has(self.touch, n)),
             _ => return Ok(()),
         };
         if ok {
@@ -1457,6 +1465,10 @@ pub trait EmbedHost {
     /// queued. `(ok, errno)`.
     fn tone_play(&mut self, _out: u16, _freq_hz: i64, _duration_ms: i64, _volume_bp: i64) -> (bool, i64) {
         (false, 38)
+    }
+    /// Samples touch panel `panel`: `(ok, count, x, y, errno)`; `count == 0` is untouched.
+    fn touch_read(&mut self, _panel: u16) -> (bool, i64, i64, i64, i64) {
+        (false, 0, 0, 0, 38)
     }
     /// Latches `rgb.len() / 3` pixels (R, G, B each) on LED strip `strip`. `(ok, errno)`.
     fn led_write(&mut self, _strip: u16, _rgb: &[u8]) -> (bool, i64) {
@@ -3420,6 +3432,7 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
         PERIPH_SPI_XFER => Ok((2, 4)),
         PERIPH_TONE_PLAY => Ok((4, 3)),
         PERIPH_LED_WRITE => Ok((2, 3)),
+        PERIPH_TOUCH_READ => Ok((1, 6)),
         other => Err(EmbedError::BadOpcode(other)),
     }
 }
@@ -3480,6 +3493,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
         PERIPH_SPI_XFER => ResourceId::Spi(param),
         PERIPH_TONE_PLAY => ResourceId::Audio(param),
         PERIPH_LED_WRITE => ResourceId::Led(param),
+        PERIPH_TOUCH_READ => ResourceId::Touch(param),
         _ => ResourceId::Pin(param),
     };
     let inst = u16::from(param);
@@ -3516,6 +3530,15 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        PERIPH_TOUCH_READ => {
+            let (ok, count, x, y, err) = host.touch_read(inst);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(count))?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(x))?;
+            write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(y))?;
+            write_slot(scratch, reg_base, nregs, out_regs[5], SlotVal::I64(err))?;
         }
         PERIPH_LED_WRITE => {
             let rgb_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;

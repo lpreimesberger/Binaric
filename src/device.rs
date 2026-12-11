@@ -80,6 +80,9 @@ struct BoardFileJson {
     /// Number of addressable-LED strips.
     #[serde(default)]
     led_strips: u16,
+    /// Number of touch controllers.
+    #[serde(default)]
+    touch_panels: u16,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +104,7 @@ pub struct Board {
     pub spi_devices: u16,
     pub audio_outputs: u16,
     pub led_strips: u16,
+    pub touch_panels: u16,
 }
 
 impl Board {
@@ -145,6 +149,7 @@ impl Board {
             spi_devices: f.spi_devices,
             audio_outputs: f.audio_outputs,
             led_strips: f.led_strips,
+            touch_panels: f.touch_panels,
         })
     }
 }
@@ -285,6 +290,7 @@ impl DevicePolicy {
                     ResourceId::Spi(n) => (*n, board.spi_devices, "SPI device slot"),
                     ResourceId::Audio(n) => (*n, board.audio_outputs, "audio output"),
                     ResourceId::Led(n) => (*n, board.led_strips, "LED strip"),
+                    ResourceId::Touch(n) => (*n, board.touch_panels, "touch panel"),
                     _ => continue,
                 };
                 if n >= have {

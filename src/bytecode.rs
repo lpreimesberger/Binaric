@@ -4430,6 +4430,15 @@ fn vm_run_frame(
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
                     }
+                    PeriphOp::TouchRead => {
+                        let (ok, count, x, y, err) = host.touch_read(*param);
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(count), image, pc)?;
+                        write_reg(&mut regs, outputs[3], Value::I64(x), image, pc)?;
+                        write_reg(&mut regs, outputs[4], Value::I64(y), image, pc)?;
+                        write_reg(&mut regs, outputs[5], Value::I64(err), image, pc)?;
+                    }
                     PeriphOp::LedWrite => {
                         let rgb = read_bytes(&regs, inputs[1], image, pc, "led_write rgb")?;
                         let (ok, err) = host.led_write(*param, &rgb);

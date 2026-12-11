@@ -2,124 +2,122 @@ use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, TraceRecord};
 use crate::ir::{ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
+// Synthesized sandbox error codes. These are Binaric policy codes (treated as
+// POSIX errno values so Linux/macOS behavior stays identical), NOT the host OS's
+// errno. Real OS failures flow through `errno_of` -> `raw_os_error`.
+const ENOENT: i64 = 2;
+const EXDEV: i64 = 18;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
+const EINVAL: i64 = 22;
+const ELOOP: i64 = 40;
+
+fn errno_of(err: &std::io::Error) -> i64 {
+    err.raw_os_error().map(i64::from).unwrap_or(EINVAL)
 }
 
-const SYS_OPENAT2: i64 = 437;
-#[cfg(target_arch = "x86_64")]
-const SYS_GETDENTS64: i64 = 217;
-#[cfg(not(target_arch = "x86_64"))]
-const SYS_GETDENTS64: i64 = 61;
-
-const O_RDONLY: u64 = 0;
-const O_WRONLY: u64 = 1;
-const O_RDWR: u64 = 2;
-const O_CREAT: u64 = 0o100;
-const O_TRUNC: u64 = 0o1000;
-const O_APPEND: u64 = 0o2000;
-const O_DIRECTORY: u64 = 0o200000;
-const O_NOFOLLOW: u64 = 0o400000;
-const O_CLOEXEC: u64 = 0o2000000;
-const O_PATH: u64 = 0o10000000;
-
-const AT_REMOVEDIR: i32 = 0x200;
-
-const RESOLVE_NO_SYMLINKS: u64 = 0x4;
-const RESOLVE_BENEATH: u64 = 0x8;
-
-extern "C" {
-    fn syscall(num: i64, ...) -> i64;
-    fn mkdirat(dirfd: i32, pathname: *const core::ffi::c_char, mode: u32) -> i32;
-    fn unlinkat(dirfd: i32, pathname: *const core::ffi::c_char, flags: i32) -> i32;
-    fn renameat(
-        olddirfd: i32,
-        oldpath: *const core::ffi::c_char,
-        newdirfd: i32,
-        newpath: *const core::ffi::c_char,
-    ) -> i32;
-}
-
-fn last_errno() -> i64 {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .map_or(5, i64::from)
-}
-
-fn io_errno(err: &std::io::Error) -> i64 {
-    err.raw_os_error().map_or(5, i64::from)
-}
-
-fn cstr_from_bytes(raw: &[u8]) -> Result<CString, i64> {
+fn path_str(raw: &[u8]) -> Result<&str, i64> {
     if raw.contains(&0) {
-        return Err(22);
+        return Err(EINVAL);
     }
-    let s = std::str::from_utf8(raw).map_err(|_| 22i64)?;
-    CString::new(s).map_err(|_| 22i64)
+    std::str::from_utf8(raw).map_err(|_| EINVAL)
 }
 
-fn open_beneath(dirfd: RawFd, path: &[u8], flags: u64, mode: u64) -> Result<OwnedFd, i64> {
-    let c_path = cstr_from_bytes(path)?;
-    let how = OpenHow {
-        flags: flags | O_CLOEXEC,
-        mode: if (flags & O_CREAT) != 0 { mode } else { 0 },
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    let rc = unsafe {
-        syscall(
-            SYS_OPENAT2,
-            dirfd as i64,
-            c_path.as_ptr(),
-            (&how as *const OpenHow) as usize,
-            core::mem::size_of::<OpenHow>(),
-        )
-    };
-    if rc < 0 {
-        Err(last_errno())
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(rc as RawFd) })
+/// Validate a relative sandbox path: no NUL, non-empty, no absolute paths, no
+/// `..`, no root/prefix components, no empty components. Uses `Path::components`
+/// so Windows treats `\` as a separator too (closing a backslash escape).
+fn validate_rel(raw: &[u8]) -> Result<String, i64> {
+    let s = path_str(raw)?;
+    if s.is_empty() {
+        return Err(EINVAL);
     }
+    let p = Path::new(s);
+    if p.is_absolute() {
+        return Err(EXDEV);
+    }
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return Err(EXDEV),
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    for part in s.split('/') {
+        if part.is_empty() {
+            return Err(EINVAL);
+        }
+    }
+    Ok(s.to_string())
 }
 
-fn split_rel_parent_base(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), i64> {
-    if raw.is_empty() || raw.contains(&0) {
-        return Err(22);
-    }
-    let s = std::str::from_utf8(raw).map_err(|_| 22i64)?;
-    if s.starts_with('/') {
-        return Err(18);
-    }
-    let trimmed = s.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return Err(22);
-    }
-    for comp in trimmed.split('/') {
-        if comp.is_empty() {
-            return Err(22);
+/// Resolve `rel` against `root`, rejecting symlinks at every component. This is
+/// a path-based sandbox (component-by-component `symlink_metadata` walk); unlike
+/// the Linux `openat2` it replaces, it has a small TOCTOU window on macOS/Windows
+/// but is race-free enough for the default-deny grant model.
+fn resolve_no_symlinks(root: &Path, rel: &str) -> Result<PathBuf, i64> {
+    let mut current = root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    let last = parts.len() - 1;
+    for (i, comp) in parts.iter().enumerate() {
+        if *comp == "." || comp.is_empty() {
+            continue;
         }
-        if comp == ".." {
-            return Err(18);
-        }
-    }
-    match trimmed.rsplit_once('/') {
-        Some((parent, base)) => {
-            if base == "." || base == ".." || base.is_empty() {
-                return Err(22);
+        current.push(comp);
+        match std::fs::symlink_metadata(&current) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(ELOOP);
+                }
+                if i < last && !md.is_dir() {
+                    return Err(ENOTDIR);
+                }
             }
-            Ok((parent.as_bytes().to_vec(), base.as_bytes().to_vec()))
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if i < last {
+                    return Err(ENOENT);
+                }
+            }
+            Err(e) => return Err(errno_of(&e)),
         }
-        None => Ok((b".".to_vec(), trimmed.as_bytes().to_vec())),
+    }
+    Ok(current)
+}
+
+fn split_parent_base(raw: &[u8]) -> Result<(String, String), i64> {
+    let rel = validate_rel(raw)?;
+    match rel.rsplit_once('/') {
+        Some((parent, base)) => {
+            if base.is_empty() || base == "." || base == ".." {
+                return Err(EINVAL);
+            }
+            Ok((parent.to_string(), base.to_string()))
+        }
+        None => Ok((".".to_string(), rel)),
+    }
+}
+
+#[cfg(unix)]
+fn entry_name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    name.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn entry_name_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    name.to_string_lossy().into_owned().into_bytes()
+}
+
+fn canonical_root(path: &Path) -> Result<PathBuf, i64> {
+    let canon = std::fs::canonicalize(path).map_err(|e| errno_of(&e))?;
+    match std::fs::metadata(&canon) {
+        Ok(md) if md.is_dir() => Ok(canon),
+        Ok(_) => Err(ENOTDIR),
+        Err(e) => Err(errno_of(&e)),
     }
 }
 
@@ -144,7 +142,7 @@ pub struct OsHost {
     pub http_response: Option<(i64, String)>,
     pub fixed_clock_ms: Option<i64>,
     pub root_net_policy: Option<NetPolicy>,
-    fs_roots: BTreeMap<u64, OwnedFd>,
+    fs_roots: BTreeMap<u64, PathBuf>,
     open_files: BTreeMap<u64, File>,
     listeners: BTreeMap<u64, TcpListener>,
     conns: BTreeMap<u64, TcpStream>,
@@ -196,13 +194,13 @@ impl OsHost {
         h
     }
 
-    fn root_fd(&self, tok: u64) -> Result<RawFd, i64> {
-        if let Some(fd) = self.fs_roots.get(&tok) {
-            Ok(fd.as_raw_fd())
+    fn root_path(&self, tok: u64) -> Result<&Path, i64> {
+        if let Some(p) = self.fs_roots.get(&tok) {
+            Ok(p.as_path())
         } else if let Some(err) = self.root_open_err {
             Err(err)
         } else {
-            Err(2)
+            Err(ENOENT)
         }
     }
 }
@@ -344,7 +342,7 @@ impl HostEnv for OsHost {
                 let _ = out.flush();
                 (true, n as i64)
             }
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -355,7 +353,7 @@ impl HostEnv for OsHost {
                 let _ = err.flush();
                 (true, n as i64)
             }
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -373,13 +371,12 @@ impl HostEnv for OsHost {
     fn on_root_cap_minted(&mut self, resource: ResourceId, token_id: u64) {
         if resource == ResourceId::FsRoot {
             if let Some(path) = &self.fs_root_path {
-                match std::fs::OpenOptions::new().read(true).open(path) {
-                    Ok(f) => {
-                        let fd = OwnedFd::from(f);
-                        self.fs_roots.insert(token_id, fd);
+                match canonical_root(path) {
+                    Ok(canon) => {
+                        self.fs_roots.insert(token_id, canon);
                     }
                     Err(e) => {
-                        self.root_open_err = Some(io_errno(&e));
+                        self.root_open_err = Some(e);
                     }
                 }
             }
@@ -438,59 +435,72 @@ impl HostEnv for OsHost {
     }
 
     fn fs_open(&mut self, root_tok: u64, path: &[u8], flags: i64, new_tok: u64) -> (bool, i64) {
-        let dirfd = match self.root_fd(root_tok) {
-            Ok(fd) => fd,
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
             Err(e) => return (false, e),
         };
         if path.is_empty() || path == b"." {
-            return (false, 22);
+            return (false, EINVAL);
         }
         if (flags & !31) != 0 || (flags & 3) == 0 {
-            return (false, 22); // EINVAL
+            return (false, EINVAL);
         }
         let can_read = (flags & FS_O_READ) != 0;
         let can_write = (flags & FS_O_WRITE) != 0;
-        let mut o_flags = if can_read && can_write {
-            O_RDWR
-        } else if can_write {
-            O_WRONLY
-        } else {
-            O_RDONLY
-        };
-        if (flags & FS_O_CREATE) != 0 {
-            o_flags |= O_CREAT;
-        }
-        if (flags & FS_O_TRUNC) != 0 {
-            o_flags |= O_TRUNC;
-        }
-        if (flags & FS_O_APPEND) != 0 {
-            o_flags |= O_APPEND;
-        }
-        o_flags |= O_NOFOLLOW;
-        let owned = match open_beneath(dirfd, path, o_flags, 0o644) {
-            Ok(fd) => fd,
+        let rel = match validate_rel(path) {
+            Ok(v) => v,
             Err(e) => return (false, e),
         };
-        let file = File::from(owned);
+        let target = match resolve_no_symlinks(&root, &rel) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(can_read).write(can_write);
+        if (flags & FS_O_CREATE) != 0 {
+            opts.create(true);
+        }
+        if (flags & FS_O_TRUNC) != 0 {
+            opts.truncate(true);
+        }
+        if can_write && (flags & FS_O_APPEND) != 0 {
+            opts.append(true);
+        }
+        let file = match opts.open(&target) {
+            Ok(f) => f,
+            Err(e) => return (false, errno_of(&e)),
+        };
         if file.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-            return (false, 21);
+            return (false, EISDIR);
         }
         self.open_files.insert(new_tok, file);
         (true, 0)
     }
 
     fn fs_subdir(&mut self, root_tok: u64, path: &[u8], new_tok: u64) -> (bool, i64) {
-        let dirfd = match self.root_fd(root_tok) {
-            Ok(fd) => fd,
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
             Err(e) => return (false, e),
         };
-        let rel = if path.is_empty() { b"." as &[u8] } else { path };
-        match open_beneath(dirfd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0) {
-            Ok(fd) => {
-                self.fs_roots.insert(new_tok, fd);
+        let rel = if path.is_empty() {
+            ".".to_string()
+        } else {
+            match validate_rel(path) {
+                Ok(v) => v,
+                Err(e) => return (false, e),
+            }
+        };
+        let target = match resolve_no_symlinks(&root, &rel) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        match std::fs::metadata(&target) {
+            Ok(md) if md.is_dir() => {
+                self.fs_roots.insert(new_tok, target);
                 (true, 0)
             }
-            Err(e) => (false, e),
+            Ok(_) => (false, ENOTDIR),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -508,7 +518,7 @@ impl HostEnv for OsHost {
                 buf.truncate(n);
                 (true, buf, 0)
             }
-            Err(e) => (false, Vec::new(), io_errno(&e)),
+            Err(e) => (false, Vec::new(), errno_of(&e)),
         }
     }
 
@@ -518,7 +528,7 @@ impl HostEnv for OsHost {
         };
         match file.write(data) {
             Ok(n) => (true, n as i64),
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -528,22 +538,28 @@ impl HostEnv for OsHost {
         };
         match file.sync_all() {
             Ok(()) => (true, 0),
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
     fn fs_stat(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64, i64, i64) {
-        let dirfd = match self.root_fd(root_tok) {
-            Ok(fd) => fd,
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
             Err(e) => return (false, 0, 0, e),
         };
-        let rel = if path.is_empty() { b"." as &[u8] } else { path };
-        let owned = match open_beneath(dirfd, rel, O_PATH | O_NOFOLLOW, 0) {
-            Ok(fd) => fd,
+        let rel = if path.is_empty() {
+            ".".to_string()
+        } else {
+            match validate_rel(path) {
+                Ok(v) => v,
+                Err(e) => return (false, 0, 0, e),
+            }
+        };
+        let target = match resolve_no_symlinks(&root, &rel) {
+            Ok(p) => p,
             Err(e) => return (false, 0, 0, e),
         };
-        let file = File::from(owned);
-        match file.metadata() {
+        match std::fs::metadata(&target) {
             Ok(m) => {
                 if m.is_file() {
                     (true, m.len() as i64, 1, 0)
@@ -553,164 +569,131 @@ impl HostEnv for OsHost {
                     (true, 0, 3, 0)
                 }
             }
-            Err(e) => (false, 0, 0, io_errno(&e)),
+            Err(e) => (false, 0, 0, errno_of(&e)),
         }
     }
 
     fn fs_list(&mut self, root_tok: u64, path: &[u8]) -> (bool, Vec<u8>, i64) {
-        let dirfd = match self.root_fd(root_tok) {
-            Ok(fd) => fd,
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
             Err(e) => return (false, Vec::new(), e),
         };
-        let rel = if path.is_empty() { b"." as &[u8] } else { path };
-        let owned = match open_beneath(dirfd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0) {
-            Ok(fd) => fd,
+        let rel = if path.is_empty() {
+            ".".to_string()
+        } else {
+            match validate_rel(path) {
+                Ok(v) => v,
+                Err(e) => return (false, Vec::new(), e),
+            }
+        };
+        let target = match resolve_no_symlinks(&root, &rel) {
+            Ok(p) => p,
             Err(e) => return (false, Vec::new(), e),
         };
         let mut entries: Vec<Vec<u8>> = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let nread = unsafe {
-                syscall(
-                    SYS_GETDENTS64,
-                    owned.as_raw_fd() as i64,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                )
-            };
-            if nread < 0 {
-                return (false, Vec::new(), last_errno());
-            }
-            if nread == 0 {
-                break;
-            }
-            let mut off = 0usize;
-            while off < nread as usize {
-                let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
-                let name_ptr = unsafe { buf.as_ptr().add(off + 19) as *const core::ffi::c_char };
-                let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
-                if name != b"." && name != b".." {
-                    entries.push(name.to_vec());
-                }
-                off += reclen;
+        let rd = match std::fs::read_dir(&target) {
+            Ok(rd) => rd,
+            Err(e) => return (false, Vec::new(), errno_of(&e)),
+        };
+        for ent in rd {
+            match ent {
+                Ok(e) => entries.push(entry_name_bytes(&e.file_name())),
+                Err(e) => return (false, Vec::new(), errno_of(&e)),
             }
         }
         (true, encode_framed_entries(&entries), 0)
     }
 
     fn fs_remove(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64) {
-        let dirfd = match self.root_fd(root_tok) {
-            Ok(fd) => fd,
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
             Err(e) => return (false, e),
         };
-        let (parent_rel, base) = match split_rel_parent_base(path) {
+        let (parent_rel, base) = match split_parent_base(path) {
             Ok(v) => v,
             Err(e) => return (false, e),
         };
-        let parent_fd = match open_beneath(dirfd, &parent_rel, O_PATH | O_DIRECTORY | O_NOFOLLOW, 0) {
-            Ok(fd) => fd,
+        let parent = match resolve_no_symlinks(&root, &parent_rel) {
+            Ok(p) => p,
             Err(e) => return (false, e),
         };
-        let target_fd = match open_beneath(parent_fd.as_raw_fd(), &base, O_PATH | O_NOFOLLOW, 0) {
-            Ok(fd) => fd,
-            Err(e) => return (false, e),
+        let target = parent.join(base.as_str());
+        let md = match std::fs::symlink_metadata(&target) {
+            Ok(md) => md,
+            Err(e) => return (false, errno_of(&e)),
         };
-        let is_dir = File::from(target_fd)
-            .metadata()
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        let c_base = match cstr_from_bytes(&base) {
-            Ok(s) => s,
-            Err(e) => return (false, e),
-        };
-        let rc = unsafe {
-            unlinkat(
-                parent_fd.as_raw_fd(),
-                c_base.as_ptr(),
-                if is_dir { AT_REMOVEDIR } else { 0 },
-            )
-        };
-        if rc == 0 {
-            (true, 0)
+        if md.file_type().is_symlink() {
+            return (false, ELOOP);
+        }
+        let res = if md.is_dir() {
+            std::fs::remove_dir(&target)
         } else {
-            (false, last_errno())
+            std::fs::remove_file(&target)
+        };
+        match res {
+            Ok(()) => (true, 0),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
     fn fs_rename(&mut self, root_tok: u64, from: &[u8], to: &[u8]) -> (bool, i64) {
-        let dirfd = match self.root_fd(root_tok) {
-            Ok(fd) => fd,
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
             Err(e) => return (false, e),
         };
-        let (p_from, b_from) = match split_rel_parent_base(from) {
+        let (p_from, b_from) = match split_parent_base(from) {
             Ok(v) => v,
             Err(e) => return (false, e),
         };
-        let (p_to, b_to) = match split_rel_parent_base(to) {
+        let (p_to, b_to) = match split_parent_base(to) {
             Ok(v) => v,
             Err(e) => return (false, e),
         };
-        let from_pfd = match open_beneath(dirfd, &p_from, O_PATH | O_DIRECTORY | O_NOFOLLOW, 0) {
-            Ok(fd) => fd,
+        let from_parent = match resolve_no_symlinks(&root, &p_from) {
+            Ok(p) => p,
             Err(e) => return (false, e),
         };
-        let to_pfd = match open_beneath(dirfd, &p_to, O_PATH | O_DIRECTORY | O_NOFOLLOW, 0) {
-            Ok(fd) => fd,
+        let to_parent = match resolve_no_symlinks(&root, &p_to) {
+            Ok(p) => p,
             Err(e) => return (false, e),
         };
-        if let Err(e) = open_beneath(from_pfd.as_raw_fd(), &b_from, O_PATH | O_NOFOLLOW, 0) {
-            return (false, e);
+        let from_path = from_parent.join(b_from.as_str());
+        let to_path = to_parent.join(b_to.as_str());
+        match std::fs::symlink_metadata(&from_path) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return (false, ELOOP);
+                }
+            }
+            Err(e) => return (false, errno_of(&e)),
         }
-        if let Err(e) = open_beneath(to_pfd.as_raw_fd(), &b_to, O_PATH | O_NOFOLLOW, 0) {
-            if e != 2 {
-                return (false, e);
+        if let Ok(md) = std::fs::symlink_metadata(&to_path) {
+            if md.file_type().is_symlink() {
+                return (false, ELOOP);
             }
         }
-        let c_from = match cstr_from_bytes(&b_from) {
-            Ok(s) => s,
-            Err(e) => return (false, e),
-        };
-        let c_to = match cstr_from_bytes(&b_to) {
-            Ok(s) => s,
-            Err(e) => return (false, e),
-        };
-        let rc = unsafe {
-            renameat(
-                from_pfd.as_raw_fd(),
-                c_from.as_ptr(),
-                to_pfd.as_raw_fd(),
-                c_to.as_ptr(),
-            )
-        };
-        if rc == 0 {
-            (true, 0)
-        } else {
-            (false, last_errno())
+        match std::fs::rename(&from_path, &to_path) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
     fn fs_mkdir(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64) {
-        let dirfd = match self.root_fd(root_tok) {
-            Ok(fd) => fd,
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
             Err(e) => return (false, e),
         };
-        let (parent_rel, base) = match split_rel_parent_base(path) {
+        let (parent_rel, base) = match split_parent_base(path) {
             Ok(v) => v,
             Err(e) => return (false, e),
         };
-        let parent_fd = match open_beneath(dirfd, &parent_rel, O_PATH | O_DIRECTORY | O_NOFOLLOW, 0) {
-            Ok(fd) => fd,
+        let parent = match resolve_no_symlinks(&root, &parent_rel) {
+            Ok(p) => p,
             Err(e) => return (false, e),
         };
-        let c_base = match cstr_from_bytes(&base) {
-            Ok(s) => s,
-            Err(e) => return (false, e),
-        };
-        let rc = unsafe { mkdirat(parent_fd.as_raw_fd(), c_base.as_ptr(), 0o755) };
-        if rc == 0 {
-            (true, 0)
-        } else {
-            (false, last_errno())
+        match std::fs::create_dir(parent.join(base.as_str())) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -733,7 +716,7 @@ impl HostEnv for OsHost {
                 let entries: Vec<Vec<u8>> = unique.into_iter().collect();
                 (true, encode_framed_entries(&entries), 0)
             }
-            Err(e) => (false, Vec::new(), io_errno(&e)),
+            Err(e) => (false, Vec::new(), errno_of(&e)),
         }
     }
 
@@ -755,7 +738,7 @@ impl HostEnv for OsHost {
                 self.conns.insert(new_tok, stream);
                 (true, 0)
             }
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -778,7 +761,7 @@ impl HostEnv for OsHost {
                 self.listeners.insert(new_tok, listener);
                 (true, bound, 0)
             }
-            Err(e) => (false, 0, io_errno(&e)),
+            Err(e) => (false, 0, errno_of(&e)),
         }
     }
 
@@ -792,7 +775,7 @@ impl HostEnv for OsHost {
                 self.conns.insert(new_tok, stream);
                 (true, 0)
             }
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -842,7 +825,7 @@ impl HostEnv for OsHost {
                 buf.truncate(n);
                 (true, buf, 0)
             }
-            Err(e) => (false, Vec::new(), io_errno(&e)),
+            Err(e) => (false, Vec::new(), errno_of(&e)),
         }
     }
 
@@ -852,7 +835,7 @@ impl HostEnv for OsHost {
         };
         match stream.write(data) {
             Ok(n) => (true, n as i64),
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -878,13 +861,13 @@ impl HostEnv for OsHost {
                 Ok(s) => {
                     e.insert(s);
                 }
-                Err(e) => return (false, io_errno(&e)),
+                Err(e) => return (false, errno_of(&e)),
             }
         }
         let sock = &self.udp_socks[&net_tok];
         match sock.send_to(data, (host_str, port as u16)) {
             Ok(n) => (true, n as i64),
-            Err(e) => (false, io_errno(&e)),
+            Err(e) => (false, errno_of(&e)),
         }
     }
 
@@ -913,7 +896,7 @@ impl HostEnv for OsHost {
                         self.udp_socks.insert(net_tok, s);
                         &self.udp_socks[&net_tok]
                     }
-                    Err(e) => return (false, Vec::new(), Vec::new(), 0, io_errno(&e)),
+                    Err(e) => return (false, Vec::new(), Vec::new(), 0, errno_of(&e)),
                 }
             }
         } else {
@@ -922,7 +905,7 @@ impl HostEnv for OsHost {
                     owned_sock = s;
                     &owned_sock
                 }
-                Err(e) => return (false, Vec::new(), Vec::new(), 0, io_errno(&e)),
+                Err(e) => return (false, Vec::new(), Vec::new(), 0, errno_of(&e)),
             }
         };
         if timeout_ms == 0 {
@@ -948,7 +931,7 @@ impl HostEnv for OsHost {
                     0,
                 )
             }
-            Err(e) => (false, Vec::new(), Vec::new(), 0, io_errno(&e)),
+            Err(e) => (false, Vec::new(), Vec::new(), 0, errno_of(&e)),
         }
     }
 

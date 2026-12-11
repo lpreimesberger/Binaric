@@ -1,0 +1,612 @@
+//! Standalone Binaric runtime.
+//!
+//! This binary is the *portable* half of Binaric: it loads, verifies, and runs
+//! pre-built `.bnr` bundles (the interpreter and `BIRC` bytecode VM) and can
+//! expose a bundle over the stdlib HTTP/1.1 micro-runner. It intentionally does
+//! **not** pull in the editor, store, or LLVM native compiler, so the shipped
+//! binary has no dependency on `clang`/`llc` at runtime.
+//!
+//! Subcommands:
+//!   binaric-runtime run   <file.bnr> [options] [args...]
+//!   binaric-runtime serve <file.bnr> [options]
+//!   binaric-runtime version
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+use binaric::bundle::{is_bundle_bytes, load_pubkey_file, Bundle, VerifiedSignature};
+use binaric::bytecode::{compile_to_bytecode, vm_exec_with_fastpath};
+use binaric::cloud::{serve_http, CloudEngine, ServeConfig};
+use binaric::device::DevicePolicy;
+use binaric::interp::{exec_with_resolver, HostArg, HostResult, NetPolicy};
+use binaric::ir::{EffectMask, ResourceId, Type};
+use binaric::os_host::OsHost;
+
+const DEFAULT_FUEL: u64 = 10_000;
+
+fn main() {
+    if let Err(msg) = run_cli() {
+        eprintln!("error: {msg}");
+        process::exit(1);
+    }
+}
+
+fn run_cli() -> Result<(), String> {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        None | Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", help());
+            Ok(())
+        }
+        Some("version") | Some("--version") | Some("-V") => {
+            println!("binaric-runtime {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("run") => {
+            let path = args.get(2).ok_or_else(|| {
+                "usage: binaric-runtime run <file.bnr> [options] [args...]".to_string()
+            })?;
+            cmd_run(path, &args[3..])
+        }
+        Some("serve") => {
+            let path = args.get(2).ok_or_else(|| {
+                "usage: binaric-runtime serve <file.bnr> [options]".to_string()
+            })?;
+            cmd_serve(path, &args[3..])
+        }
+        Some(other) => Err(format!("unknown command '{other}'\n\n{}", help())),
+    }
+}
+
+fn help() -> String {
+    [
+        "usage: binaric-runtime <command> [options]",
+        "",
+        "commands:",
+        "  run <file.bnr> [options] [args...]",
+        "      Verify and execute a .bnr bundle in place with default-deny authority grants.",
+        "",
+        "      options:",
+        "        --root <name>             Root name when the bundle has multiple roots",
+        "        --engine birc|interp      Execution backend (default: birc)",
+        "        --fs-root <dir>           Grant rooted FS capability",
+        "        --allow-net <policy|any>  Grant attenuated TCP/UDP networking",
+        "        --allow-dns               Grant DNS resolution",
+        "        --secret KEY=VALUE        Grant a secret (repeatable)",
+        "        --kv <path|:memory:>      Grant a KV store",
+        "        --allow-http              Grant outbound HTTP",
+        "        --allow-crypto            Grant crypto capability families",
+        "        --allow-pin <n>           Grant a GPIO pin (repeatable)",
+        "        --policy <device.json>    Enforce a device policy",
+        "        --ota-stage <out.bnr>     Stage an accepted OTA update",
+        "        --trust <key.bpub.json>   Trust a bundle signing public key (repeatable)",
+        "        --require-signed          Reject unsigned or unverified bundles",
+        "        --clock-ms <ms>           Pin the monotonic/clock time",
+        "        --trace-out <file>        Emit provenance trace events as JSONL",
+        "        --no-fastpath             Disable hash-pinned native fast-paths",
+        "",
+        "  serve <file.bnr> [options]",
+        "      Serve a .bnr bundle over the stdlib HTTP/1.1 micro-runner (cloud functions).",
+        "",
+        "      options:",
+        "        --root <name>             Root name when the bundle has multiple roots",
+        "        --host <host>             Bind host (default: 127.0.0.1)",
+        "        --port <port>             Bind port (default: 8080)",
+        "        --engine birc|interp      Execution backend (default: birc)",
+        "        --secret KEY=VALUE        Grant a secret (repeatable)",
+        "        --clock-ms <ms>           Pin the monotonic/clock time",
+        "        --allow <effects>         Effect allow-list (csv)",
+        "        --deny <effects>          Effect deny-list (csv, default: pure)",
+        "        --max-requests <n>        Exit after serving N requests",
+        "",
+        "  version",
+        "      Print the runtime version.",
+    ]
+    .join("\n")
+}
+
+fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    let v = args
+        .get(*i + 1)
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    *i += 2;
+    Ok(v.clone())
+}
+
+fn read_bundle(path: &str) -> Result<Vec<u8>, String> {
+    let raw = fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    if !is_bundle_bytes(&raw) {
+        return Err(format!(
+            "'{path}' is not a .bnr bundle (bad magic, expected 'BINARIC\\0')"
+        ));
+    }
+    Ok(raw)
+}
+
+fn grant_hint(cap: &str) -> &'static str {
+    match cap {
+        "fs_root" => "--fs-root <dir>",
+        "net" => "--allow-net <policy|any>",
+        "dns" => "--allow-dns",
+        "secret" => "--secret KEY=VALUE",
+        "kv" => "--kv <path|:memory:>",
+        "http" => "--allow-http",
+        "public_rng" | "key_rng" | "nonce_counter" => "--allow-crypto",
+        c if c.starts_with("pin:") => "--allow-pin <n>",
+        _ => "(no grant flag supported in this runtime)",
+    }
+}
+
+fn verify_bundle_trust(
+    bundle: &Bundle,
+    trust_paths: &[PathBuf],
+    require_signed: bool,
+) -> Result<Vec<VerifiedSignature>, String> {
+    if !trust_paths.is_empty() || require_signed {
+        let mut trusted = Vec::with_capacity(trust_paths.len());
+        for p in trust_paths {
+            let pk = load_pubkey_file(p).map_err(|e| e.to_string())?;
+            trusted.push(pk.to_trusted().map_err(|e| e.to_string())?);
+        }
+        bundle
+            .verify_against_trusted(&trusted)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(bundle.verified_signers().into_iter().cloned().collect())
+    }
+}
+
+fn parse_cloud_engine(raw: &str) -> Result<CloudEngine, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "birc" => Ok(CloudEngine::Birc),
+        "interp" => Ok(CloudEngine::Interp),
+        other => Err(format!("unknown cloud engine '{other}' (expected birc or interp)")),
+    }
+}
+
+fn parse_secret_kv(raw: &str) -> Result<(String, String), String> {
+    let (k, v) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --secret '{raw}' (expected KEY=VALUE)"))?;
+    if k.is_empty() {
+        return Err(format!("invalid --secret '{raw}': empty key"));
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
+    let mut mask = EffectMask::PURE;
+    for part in raw.split(',') {
+        let flag = part.trim().to_ascii_lowercase();
+        if flag.is_empty() || flag == "pure" {
+            continue;
+        }
+        match flag.as_str() {
+            "io" => mask = mask.union(EffectMask::IO),
+            "kv" => mask = mask.union(EffectMask::KV),
+            "secret" => mask = mask.union(EffectMask::SECRET),
+            "clock" => mask = mask.union(EffectMask::CLOCK),
+            "http" => mask = mask.union(EffectMask::HTTP),
+            "fs" => mask = mask.union(EffectMask::FS),
+            "net" => mask = mask.union(EffectMask::NET),
+            "crypto" => mask = mask.union(EffectMask::CRYPTO),
+            "hw" => mask = mask.union(EffectMask::HW),
+            "raw" => mask = mask.union(EffectMask::RAW),
+            other => {
+                return Err(format!(
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw)"
+                ))
+            }
+        }
+    }
+    Ok(mask)
+}
+
+fn decode_hex_str(hex: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(format!("hex byte literal must have even length: '{hex}'"));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+        let b = u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, String> {
+    match expected {
+        Type::I64 => raw
+            .parse::<i64>()
+            .map(HostArg::I64)
+            .map_err(|e| format!("arg {idx} expected i64, got '{raw}': {e}")),
+        Type::Bool => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(HostArg::Bool(true)),
+            "false" => Ok(HostArg::Bool(false)),
+            _ => Err(format!("arg {idx} expected bool (true/false), got '{raw}'")),
+        },
+        Type::Str => Ok(HostArg::Str(raw.to_string())),
+        Type::Bytes => {
+            if let Some(rest) = raw.strip_prefix("#x\"") {
+                let Some(hex) = rest.strip_suffix('"') else {
+                    return Err(format!("arg {idx} unterminated #x\"...\" bytes literal"));
+                };
+                decode_hex_str(hex).map(HostArg::Bytes)
+            } else if let Some(hex) = raw.strip_prefix("0x") {
+                decode_hex_str(hex).map(HostArg::Bytes)
+            } else {
+                Ok(HostArg::Bytes(raw.as_bytes().to_vec()))
+            }
+        }
+        Type::Cap(res) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            let inner = trimmed
+                .strip_prefix("cap:")
+                .or_else(|| trimmed.strip_prefix("cap(").and_then(|s| s.strip_suffix(')')))
+                .unwrap_or(trimmed.as_str());
+            if ResourceId::from_name(inner) == Some(*res) {
+                Ok(HostArg::Cap(*res))
+            } else {
+                Err(format!("arg {idx} expected cap:{}, got '{raw}'", res.name()))
+            }
+        }
+        Type::Sum(_) => Err(format!(
+            "arg {idx}: sum type CLI arguments are not supported directly (got '{raw}')"
+        )),
+    }
+}
+
+fn format_host_result_cli(r: &HostResult) -> String {
+    match r {
+        HostResult::I64(v) => v.to_string(),
+        HostResult::Bool(b) => b.to_string(),
+        HostResult::Str(s) => s.clone(),
+        HostResult::Bytes(b) => format!("#x\"{}\"", format_hex_bytes(b)),
+        HostResult::Cap(res) => format!("(cap {res:?})"),
+        HostResult::Sum { tag, fields, .. } => {
+            if fields.is_empty() {
+                format!("(sum {tag})")
+            } else {
+                let parts: Vec<String> = fields.iter().map(format_host_result_cli).collect();
+                format!("(sum {tag} {})", parts.join(" "))
+            }
+        }
+    }
+}
+
+fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
+    let raw = read_bundle(path)?;
+
+    let mut root_name: Option<String> = None;
+    let mut engine = CloudEngine::Birc;
+    let mut fs_root: Option<PathBuf> = None;
+    let mut grant_net = false;
+    let mut root_net_policy: Option<NetPolicy> = None;
+    let mut grant_dns = false;
+    let mut grant_secret = false;
+    let mut secrets: BTreeMap<String, String> = BTreeMap::new();
+    let mut kv_spec: Option<String> = None;
+    let mut grant_http = false;
+    let mut grant_crypto = false;
+    let mut granted_pins: Vec<u16> = Vec::new();
+    let mut policy_path: Option<PathBuf> = None;
+    let mut ota_stage: Option<PathBuf> = None;
+    let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut require_signed = false;
+    let mut fixed_clock_ms: Option<i64> = None;
+    let mut trace_out: Option<PathBuf> = None;
+    let mut no_fastpath = false;
+    let mut pos_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => root_name = Some(take_value(args, &mut i, "--root")?),
+            "--engine" => engine = parse_cloud_engine(&take_value(args, &mut i, "--engine")?)?,
+            "--fs-root" => fs_root = Some(PathBuf::from(take_value(args, &mut i, "--fs-root")?)),
+            "--allow-net" => {
+                let pol_raw = take_value(args, &mut i, "--allow-net")?;
+                grant_net = true;
+                if pol_raw != "any" && pol_raw != "*" {
+                    root_net_policy = Some(NetPolicy::parse(pol_raw.as_bytes()).map_err(|_| {
+                        format!(
+                            "invalid --allow-net policy '{pol_raw}' (expected 'any', '*', or 'host:...;port:...')"
+                        )
+                    })?);
+                }
+            }
+            "--allow-dns" => {
+                grant_dns = true;
+                i += 1;
+            }
+            "--secret" => {
+                let (k, v) = parse_secret_kv(&take_value(args, &mut i, "--secret")?)?;
+                grant_secret = true;
+                secrets.insert(k, v);
+            }
+            "--kv" => kv_spec = Some(take_value(args, &mut i, "--kv")?),
+            "--allow-http" => {
+                grant_http = true;
+                i += 1;
+            }
+            "--allow-crypto" => {
+                grant_crypto = true;
+                i += 1;
+            }
+            "--policy" => policy_path = Some(PathBuf::from(take_value(args, &mut i, "--policy")?)),
+            "--ota-stage" => {
+                ota_stage = Some(PathBuf::from(take_value(args, &mut i, "--ota-stage")?))
+            }
+            "--allow-pin" => {
+                let raw_pin = take_value(args, &mut i, "--allow-pin")?;
+                let pin = raw_pin
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --allow-pin '{raw_pin}': {e}"))?;
+                granted_pins.push(pin);
+            }
+            "--trust" => trust_paths.push(PathBuf::from(take_value(args, &mut i, "--trust")?)),
+            "--require-signed" => {
+                require_signed = true;
+                i += 1;
+            }
+            "--clock-ms" => {
+                let raw_ms = take_value(args, &mut i, "--clock-ms")?;
+                fixed_clock_ms = Some(
+                    raw_ms
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid --clock-ms '{raw_ms}': {e}"))?,
+                );
+            }
+            "--trace-out" => trace_out = Some(PathBuf::from(take_value(args, &mut i, "--trace-out")?)),
+            "--no-fastpath" => {
+                no_fastpath = true;
+                i += 1;
+            }
+            "--" => {
+                pos_args.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown option '{flag}' for bundle run"));
+            }
+            arg => {
+                pos_args.push(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+    let _ = verify_bundle_trust(&bundle, &trust_paths, require_signed)?;
+
+    let policy = match &policy_path {
+        Some(p) => {
+            let policy = DevicePolicy::load(p).map_err(|e| e.to_string())?;
+            let report = policy.check_bundle(&bundle);
+            if !report.accepted() {
+                return Err(format!(
+                    "device policy '{}' rejects this bundle: {}",
+                    policy.device,
+                    serde_json::to_string(&report.violations).unwrap_or_default()
+                ));
+            }
+            Some(policy)
+        }
+        None => None,
+    };
+
+    let (_root_meta, committed, imports) = bundle
+        .select_root(root_name.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    // Default-deny authority check against the entry capabilities.
+    let mut granted: BTreeSet<String> = ["stdout", "stderr", "stdin", "log", "clock", "mono"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for pin in &granted_pins {
+        granted.insert(ResourceId::Pin(*pin).name().into_owned());
+    }
+    if let Some(policy) = &policy {
+        granted.extend(policy.granted_cap_names());
+    }
+    if fs_root.is_some() {
+        granted.insert("fs_root".to_string());
+    }
+    if grant_net {
+        granted.insert("net".to_string());
+    }
+    if grant_dns {
+        granted.insert("dns".to_string());
+    }
+    if grant_secret {
+        granted.insert("secret".to_string());
+    }
+    if kv_spec.is_some() {
+        granted.insert("kv".to_string());
+    }
+    if grant_http {
+        granted.insert("http".to_string());
+    }
+    if grant_crypto {
+        granted.insert("public_rng".to_string());
+        granted.insert("key_rng".to_string());
+        granted.insert("nonce_counter".to_string());
+    }
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_missing = BTreeSet::new();
+    for cap in &imports.entry_caps {
+        if !granted.contains(cap.as_str()) && seen_missing.insert(cap.clone()) {
+            missing.push(format!("{cap} (pass {})", grant_hint(cap)));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "permission denied: bundle requires explicit capability grant(s): {}",
+            missing.join(", ")
+        ));
+    }
+
+    let body_args = &committed.program.regions[&committed.program.body].args;
+    let non_cap_types: Vec<&Type> = body_args
+        .iter()
+        .filter(|ty| !matches!(ty, Type::Cap(_)))
+        .collect();
+    if pos_args.len() != non_cap_types.len() {
+        return Err(format!(
+            "root expects {} positional value argument(s) ({:?}), got {}",
+            non_cap_types.len(),
+            non_cap_types,
+            pos_args.len()
+        ));
+    }
+
+    let mut host_args = Vec::with_capacity(body_args.len());
+    let mut pos_cursor = 0usize;
+    for ty in body_args {
+        match ty {
+            Type::Cap(res) => host_args.push(HostArg::Cap(*res)),
+            other => {
+                host_args.push(parse_host_arg(&pos_args[pos_cursor], other, pos_cursor)?);
+                pos_cursor += 1;
+            }
+        }
+    }
+
+    let mut host = OsHost::new();
+    host.fs_root_path = fs_root;
+    host.root_net_policy = root_net_policy;
+    host.secrets = secrets;
+    host.fixed_clock_ms = fixed_clock_ms;
+    host.trace_out_path = trace_out;
+    host.ota_policy = policy;
+    host.ota_stage_path = ota_stage;
+    if let Some(ref kv_path) = kv_spec {
+        if kv_path != ":memory:" && Path::new(kv_path).exists() {
+            let kv_raw = fs::read(kv_path)
+                .map_err(|e| format!("failed to read --kv file '{kv_path}': {e}"))?;
+            host.kv = serde_json::from_slice(&kv_raw)
+                .map_err(|e| format!("invalid --kv JSON '{kv_path}': {e}"))?;
+        }
+    }
+
+    let results = match engine {
+        CloudEngine::Birc => {
+            let image = compile_to_bytecode(committed);
+            vm_exec_with_fastpath(&image, host_args, &mut host, &bundle, DEFAULT_FUEL, !no_fastpath)
+                .map_err(|e| format!("{e}"))?
+        }
+        CloudEngine::Interp => {
+            exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
+                .map_err(|e| e.to_string())?
+        }
+    };
+
+    if let Some(ref kv_path) = kv_spec {
+        if kv_path != ":memory:" {
+            let bytes = serde_json::to_vec_pretty(&host.kv).map_err(|e| e.to_string())?;
+            fs::write(kv_path, bytes)
+                .map_err(|e| format!("failed to write --kv file '{kv_path}': {e}"))?;
+        }
+    }
+
+    for line in &host.lines {
+        println!("{line}");
+    }
+    if let Some((status, ref body)) = host.http_response {
+        println!("HTTP {status}");
+        println!("{body}");
+    }
+    for r in &results {
+        if !matches!(r, HostResult::Cap(_)) {
+            println!("{}", format_host_result_cli(r));
+        }
+    }
+    eprintln!("results={results:?}");
+    Ok(())
+}
+
+fn cmd_serve(path: &str, args: &[String]) -> Result<(), String> {
+    let raw = read_bundle(path)?;
+    let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+
+    let mut root_name: Option<String> = None;
+    let mut cfg = ServeConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => root_name = Some(take_value(args, &mut i, "--root")?),
+            "--host" => cfg.host = take_value(args, &mut i, "--host")?,
+            "--port" => {
+                let raw_port = take_value(args, &mut i, "--port")?;
+                cfg.port = raw_port
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --port '{raw_port}': {e}"))?;
+            }
+            "--engine" => cfg.engine = parse_cloud_engine(&take_value(args, &mut i, "--engine")?)?,
+            "--secret" => {
+                let (k, v) = parse_secret_kv(&take_value(args, &mut i, "--secret")?)?;
+                cfg.secrets.insert(k, v);
+            }
+            "--clock-ms" => {
+                let raw_ms = take_value(args, &mut i, "--clock-ms")?;
+                cfg.fixed_clock_ms = Some(
+                    raw_ms
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid --clock-ms '{raw_ms}': {e}"))?,
+                );
+            }
+            "--allow" => {
+                let mask = parse_effect_flag(&take_value(args, &mut i, "--allow")?)?;
+                cfg.allow = Some(cfg.allow.unwrap_or(EffectMask::PURE).union(mask));
+            }
+            "--deny" => {
+                let mask = parse_effect_flag(&take_value(args, &mut i, "--deny")?)?;
+                cfg.deny = cfg.deny.union(mask);
+            }
+            "--max-requests" => {
+                let raw_n = take_value(args, &mut i, "--max-requests")?;
+                cfg.max_requests = Some(
+                    raw_n
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid --max-requests '{raw_n}': {e}"))?,
+                );
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown option '{flag}' for serve"));
+            }
+            other => {
+                return Err(format!("unexpected positional argument '{other}' for serve"));
+            }
+        }
+    }
+
+    let (root_meta, committed, _) = bundle
+        .select_root(root_name.as_deref())
+        .map_err(|e| e.to_string())?;
+    let known_names = bundle.known_names_map();
+
+    serve_http(
+        committed.clone(),
+        Some(&root_meta.name),
+        &bundle,
+        Some(&known_names),
+        cfg,
+    )
+}

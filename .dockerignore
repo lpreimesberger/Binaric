@@ -1,0 +1,33 @@
+# Build artifacts and caches
+target/
+**/target/
+.cargo/
+
+# Version control
+.git/
+.gitignore
+.github/
+
+# Content-addressed store (large, machine-local)
+.binaric/
+
+# Ignored local build tooling
+tools/bin/
+
+# Firmware / non-workspace subtrees (not needed for the runtime image)
+firmware/
+
+# Docs, specs, and review notes
+*.md
+!README.md
+
+# Sample fixture noise: keep only the two bundles the image ships
+tools/samples/*.graph.json
+tools/samples/*.session.json
+tools/samples/*.trace.jsonl
+tools/samples/*.sexpr
+
+# Editor cruft
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,11 @@
+{
+  "format": "binaric-device-policy/1",
+  "device": "fnk0104-demo",
+  "note": "Mirror of the compiled-in policy in firmware/esp32s3: HW effect, backlight pin only.",
+  "board": "../boards/freenove-fnk0104.board.json",
+  "allow_effects": ["hw"],
+  "caps": [],
+  "pins": [45],
+  "require_signed": false,
+  "trust": []
+}

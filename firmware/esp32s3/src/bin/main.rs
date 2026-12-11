@@ -1,16 +1,18 @@
 //! Binaric on a real ESP32-S3: the `#![no_std]` XIP BIRC VM driving GPIO through esp-hal.
 //!
 //! What this firmware demonstrates, in order:
-//! 1. The device policy is compiled in: effects `HW` only, pin 5 only. The HAL itself only
+//! 1. The device policy is compiled in: effects `HW` only, pin 45 only. The HAL itself only
 //!    configures the granted pins, so an ungranted pin has no driver at all (default-deny twice).
-//! 2. `blink_tick` (v1) installs into the ping-pong OTA slots and toggles GPIO5 every tick,
+//! 2. `blink_tick` (v1) installs into the ping-pong OTA slots and toggles GPIO45 every tick,
 //!    reading the level back through the input buffer.
 //! 3. `rogue_pin` asks for `Cap<Pin(6)>`. It is a perfectly well-formed image, and it is
 //!    rejected before it ever runs (`PinDenied(6)`).
 //! 4. After a few ticks `blink_tick_v2` (half the blink rate) is applied as an OTA at a
 //!    quiescent boundary; the pin keeps going without a reset.
 //!
-//! Wire an LED (with resistor) from GPIO5 to GND to see it; the serial log shows it either way.
+//! Target board: Freenove FNK0104 (ESP32-S3, 2.8" ILI9341). GPIO45 is the LCD backlight, so the
+//! whole screen blinks; the serial log shows the readback either way. (GPIO45 is a strapping pin,
+//! sampled only at reset; driving it afterwards is what the board's own firmware does.)
 #![no_std]
 #![no_main]
 #![deny(
@@ -41,7 +43,7 @@ static BLINK_V2: &[u8] = include_bytes!("../../apps/blink_tick_v2.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
 /// The compiled-in device policy (mirror of a `binaric-device-policy/1` file).
-const LED_PIN: u8 = 5;
+const LED_PIN: u8 = 45;
 const ALLOWED_EFFECTS: u64 = EFFECT_HW;
 const GRANTS: HwGrants = HwGrants {
     pins: PinSet::NONE.with(LED_PIN),
@@ -129,7 +131,7 @@ fn main() -> ! {
     let delay = Delay::new();
 
     // Only the granted pin gets a driver.
-    let mut led = Flex::new(peripherals.GPIO5);
+    let mut led = Flex::new(peripherals.GPIO45);
     led.apply_output_config(&OutputConfig::default());
     led.apply_input_config(&InputConfig::default());
     led.set_input_enable(true);

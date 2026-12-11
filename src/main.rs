@@ -114,7 +114,7 @@ fn usage() -> String {
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
         "  binaric store <put|list|show|run|propagate|migrate|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
-        "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--run <args...>]",
+        "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
         "  binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
         "  binaric bench-backends",

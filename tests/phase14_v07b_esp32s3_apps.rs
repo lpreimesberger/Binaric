@@ -1,6 +1,6 @@
 //! The ESP32-S3 firmware (`firmware/esp32s3`) embeds committed `.birc` images. These tests keep
 //! them honest on the host: each image must be exactly what its `.sexpr` compiles to, and the
-//! firmware's compiled-in policy (effects `HW`, pin 5 only) must accept the blink apps and
+//! firmware's compiled-in policy (effects `HW`, pin 45 only) must accept the blink apps and
 //! reject the rogue one, with the same `#![no_std]` VM the board runs.
 
 use binaric::bytecode::compile_to_bytecode;
@@ -16,7 +16,7 @@ const APPS: [&str; 3] = ["blink_tick", "blink_tick_v2", "rogue_pin"];
 
 /// Mirror of the firmware's compiled-in policy (`firmware/esp32s3/src/bin/main.rs`).
 const GRANTS: HwGrants = HwGrants {
-    pins: PinSet::NONE.with(5),
+    pins: PinSet::NONE.with(45),
     pwm: 0,
     i2c: 0,
     spi: 0,
@@ -48,12 +48,12 @@ impl EmbedHost for PinHost {
         0
     }
     fn gpio_set(&mut self, pin: u16, level: bool) {
-        assert_eq!(pin, 5);
+        assert_eq!(pin, 45);
         self.level = level;
         self.writes.push(level);
     }
     fn gpio_get(&mut self, pin: u16) -> bool {
-        assert_eq!(pin, 5);
+        assert_eq!(pin, 45);
         self.level
     }
 }
@@ -66,7 +66,7 @@ fn run_ticks(mgr: &mut OtaSlotManager<512>, host: &mut PinHost, ticks: std::ops:
         let img = mgr.active_image().unwrap();
         let res = vm_exec(
             &img,
-            &[HostArg::Cap(ResourceId::Pin(5)), HostArg::I64(t)],
+            &[HostArg::Cap(ResourceId::Pin(45)), HostArg::I64(t)],
             host,
             &SliceResolver(&[]),
             &mut scratch,
@@ -74,7 +74,7 @@ fn run_ticks(mgr: &mut OtaSlotManager<512>, host: &mut PinHost, ticks: std::ops:
         )
         .unwrap();
         match res.as_slice() {
-            [HostResult::Cap(ResourceId::Pin(5)), HostResult::Bool(b)] => out.push(*b),
+            [HostResult::Cap(ResourceId::Pin(45)), HostResult::Bool(b)] => out.push(*b),
             other => panic!("unexpected outputs {other:?}"),
         }
         mgr.end_frame_quiescent();
@@ -115,5 +115,5 @@ fn esp32s3_policy_runs_blink_rejects_rogue_and_hot_swaps() {
 
     // Same images on a device that grants no pins: nothing installs.
     let mut locked: OtaSlotManager<512> = OtaSlotManager::new(EFFECT_HW);
-    assert_eq!(locked.install_initial(&v1).unwrap_err(), EmbedError::PinDenied(5));
+    assert_eq!(locked.install_initial(&v1).unwrap_err(), EmbedError::PinDenied(45));
 }

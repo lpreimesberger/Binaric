@@ -155,22 +155,65 @@ Notes:
 
 **Removed:** `tls_wrap` (see §5, sealed library). **Later:** `proc_spawn` (its argument vector needs the length-prefix rule or a real array type); keep it behind its own cap.
 
-### Tier 3: embedded / ESP32 (v0.7)
+### Tier 3: hardware (v0.7b)
 
-Each peripheral is a **nominal, host-minted** cap, one per pin or channel actually granted *(G)*. Not `Named(String)` (an open string in the type is the hole v0.1 closed on purpose), and not an `I64` index on a shared bank (a runtime index lets two nodes own pin 5).
+Two rules keep hardware support from turning into Rust's "everything is `unsafe`":
 
-| Contract | Signature | Law |
+1. **Grow the cap parameter, not the contract list.** A small fixed set of generic contracts; the cap's `(family, param)` says *which* pin, bus or region. Thirty pins and a dozen I2C buses are data, not code.
+2. **Two danger tiers, as effect bits.** Policy, `IMPORTS` and the viewer all key off the effect, so a device can say "blinking lights expected, raw memory never".
+
+| Tier | Effect | What it can break | Examples | Default |
+| :--- | :--- | :--- | :--- | :--- |
+| Bounded peripherals | `HW` | The physical world (a motor, an LED) but **not** Binaric's guarantees | GPIO, PWM, ADC, I2C, SPI, UART, timers, NVS | Grantable per instance |
+| Raw hardware | `RAW` | **The model itself**: can write arbitrary memory, forge caps, overwrite the VM (DMA is a bus master; most MCUs have no IOMMU) | MMIO, port I/O, DMA, PCIe config space | **Never granted by default**; explicit per-device opt-in |
+
+#### Caps
+
+Each peripheral is a **nominal, host-minted** cap, one per instance actually granted *(G)*. Not `Named(String)` (an open string in the type is the hole v0.1 closed on purpose), and not an `I64` index on a shared bank (a runtime index lets two nodes own pin 5). Caps are parameterized (`CapWire::Parameterized { family, param }`, `FLAG_PARAM_CAPS`), so `Cap<Pin(5)>` and `Cap<Pin(6)>` are different types and linearity keeps each pin single-owner.
+
+| Cap | Tier | `param` |
 | :--- | :--- | :--- |
-| `gpio_set` / `gpio_get` | `(Cap<Pin>, Bool) -> (Cap<Pin>)` / `... -> (Cap<Pin>, Bool)` | Preserve |
-| `adc_read`, `pwm_set` | per channel cap | Preserve |
-| `i2c_xfer` / `spi_xfer` / `uart_*` | `(Cap<Bus>, Bytes) -> (Cap<Bus>, Bool, Bytes, I64)` | Preserve |
-| `timer_wait` | monotonic, hardware-backed | Preserve |
-| `nvs_get` / `nvs_set` | `Cap<Nvs>`, triples | Preserve |
-| `ota_apply` | `(Cap<Ota>, Bytes subgraph) -> (Cap<Ota>, Bool, I64)`; verifies BLAKE3 + effect mask against policy, then hot-swaps | Preserve |
-| `wifi_*`, `ble_*` | yields `Cap<Net>` | MintDerived (needs sums) |
-| `watchdog_feed`, `deep_sleep`, `reset` | | Preserve |
+| `Cap<Pin(n)>` | HW | GPIO number |
+| `Cap<Pwm(ch)>`, `Cap<Adc(ch)>` | HW | channel |
+| `Cap<I2c(bus)>`, `Cap<Spi(bus)>`, `Cap<Uart(port)>` | HW | bus / port |
+| `Cap<Nvs>`, `Cap<Ota>` | HW | none |
+| `Cap<Mmio(region)>` | RAW | index into the board file's region table (never a raw address in the type) |
+| `Cap<Port(range)>` | RAW | index into the board file's port-range table |
+| `Cap<Dma(ch)>` | RAW | channel |
 
-**BIRC wire impact** *(Ge)*: `Type::Cap(ResourceId)` is a single `u8` today (`0..=4` used). When indexed hardware caps arrive, widen to `(family: u8, instance: u16)`, a fixed 3 bytes, keeping ESP32 payloads sub-kilobyte. Version the BIRC format when this lands.
+#### Contracts
+
+Contracts are generic over the instance: the node carries the `param`, so its types stay static (`NodeKind::PeriphCall { op, param }`; input and output cap are both `Cap<Family(param)>`).
+
+| Contract | Signature | Effect | Law |
+| :--- | :--- | :--- | :--- |
+| `gpio_set` / `gpio_get` | `(Cap<Pin(n)>, Bool) -> (Cap<Pin(n)>)` / `(Cap<Pin(n)>) -> (Cap<Pin(n)>, Bool)` | HW | Preserve |
+| `pwm_set`, `adc_read` | per-channel cap, `I64` duty / sample | HW | Preserve |
+| `i2c_xfer` / `spi_xfer` / `uart_*` | `(Cap<Bus>, Bytes) -> (Cap<Bus>, Bool, Bytes, I64)` | HW | Preserve |
+| `timer_wait`, `watchdog_feed` | monotonic, hardware-backed | HW | Preserve |
+| `nvs_get` / `nvs_set` | `Cap<Nvs>`, triples | HW | Preserve |
+| `ota_apply` | `(Cap<Ota>, Bytes bundle) -> (Cap<Ota>, Bool, I64)` (see below) | HW | Preserve |
+| `mmio_read32` / `mmio_write32` | `(Cap<Mmio(r)>, I64 offset[, I64 v])`, offset bounds-checked against the region | RAW | Preserve |
+| `port_in` / `port_out` | `(Cap<Port(r)>, I64 port[, I64 v])`, port checked against the range | RAW | Preserve |
+| `dma_submit` | `Cap<Dma(ch)>` + descriptors | RAW | Preserve |
+| `wifi_*`, `ble_*` | yields `Cap<Net>` | NET | MintDerived |
+| `deep_sleep`, `reset` | | HW | Preserve |
+
+#### Device policy and OTA
+
+Each device keeps a **policy**: allowed effect bits plus allowed cap instances, e.g. "`HW` only; `Pin(2)`, `Pin(4)`, `Pin(5)`; `I2c(0)`". A `.bnr`/BIRC image already exposes everything the code *might* do: its `IMPORTS` and effect mask are derived from the graph, not claimed by the author. So `ota_apply` (and any loader) checks, in order and **before executing anything**:
+
+1. Header, hygiene, object hashes, canonical fixed points (as `bundle verify`).
+2. **Policy:** effect mask is a subset of the policy's bits, and every entry cap in `IMPORTS` is an allowed instance. A build that asks for `RAW` or `Pin(9)` is rejected here.
+3. Signatures against the device's trust roots, if the policy requires them.
+
+**A valid signature never overrides policy.** `RAW::Dma` in a refrigerator update is refused even when the vendor's key signed it: signing proves *who* built it, policy decides *what* this device permits.
+
+#### Board file
+
+A small data file per board maps instances to silicon and marks what may never be minted: e.g. on ESP32-S3 the pins wired to SPI flash/PSRAM, strapping pins, and the USB pins. The host refuses to mint caps for reserved instances, so a policy typo cannot brick the board. MMIO regions and port ranges are declared here, which is why `RAW` caps carry a table index and not an address.
+
+**BIRC wire impact:** shipped in v0.7a as `(family: u8, param: u16)` under `FLAG_PARAM_CAPS`; programs without parameterized caps keep their old encoding and hashes.
 
 ---
 
@@ -255,6 +298,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | 10 | `Key<alg>` typing | **Closed enum.** `ResourceId::Key(KeyAlg)` with `KeyAlg` a small closed enum (`Ed25519`, `MlDsa87`, …); never an open string. BIRC cap tag widens to `(family: u8, param: u16)` for both uses: `param` = instance for granted caps (pins), algorithm for family-typed caps (keys). `ResourceId` stays `Copy`. **`Pending<T>` deferred** (it would make `ResourceId` recursive; nothing needs it before async). |
 | 11 | Versioned contract IDs | **One flag day at the start of v0.6**, bundled with the sum-type hash-format change, and **after the current benchmark runs finish**. Canonical names (`binaric.kv.lookup/1`) replace the `u8` ordinal in `src/hash.rs`; the domain tag is bumped; stored programs and benchmark baselines are re-hashed once. Until then, ordinals are append-only. |
 | 12 | `Bytes` representation | **Value semantics, no view promise.** v0.5 keeps `Vec<u8>` in the interpreter, so `bytes_slice`/`bytes_concat` are O(n). Moving to `Rc<[u8]>` plus a range later is invisible to programs. LLVM backend: per-invocation bump arena freed on return (fits Lambda/CLI). If a long-running `theta` grows it, reset the arena per iteration and copy results out; RVSDG regions provide the lifetimes. Deferred until a program needs it. |
+| 13 | Hardware tiers | **Two effect bits, `HW` and `RAW`**, not a single `unsafe`. `HW` = bounded peripherals that cannot break the capability model; `RAW` = MMIO/port I/O/DMA, which can. Contracts are generic; the instance lives in the cap's `param` and in `NodeKind::PeriphCall { op, param }`. Device policy (effects + instances) is checked from `IMPORTS` before load, and **a valid signature never overrides policy**. |
 
 **Remaining detail work (decisions 9-12 settle the direction; these are the details to specify when v0.6 starts):**
 
@@ -272,7 +316,8 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **Shipped v0.1-v0.4** | `stdout_write`, `kv_get`/`kv_put`, `secret_get`, `clock_now_ms`, `http_respond`; `Not/And/Or`; auto-capturing `if`; `@name`/`@prev` store calls; BIRC VM; LLVM 18 ELF; `binaric cloud` CBOM audit + HTTP runner |
 | **v0.5: Byte Foundation** | `Bytes`, the 8 byte/str primops + hex literal, 6 bit/shift primops, multi-output `PrimOp` + CSE port rewriting, `kv_lookup`, `secret_eq`, `Cap<Mono>` + `mono_now_ns` + `sleep_ms`, cap-preserving `stream_read`/`stream_write` triples |
 | **v0.6: Sums, Minting, Reference Graphs** | Tagged `Gamma`/`Match` sum types, `MintDerived`/`Destroy` laws, `stream_close`, rooted `fs_*`, `net_*`, BLAKE3 reference graph + hash-pinned fast-path table, versioned contract IDs, `trace_emit` wired to `CrashProvenance` |
-| **v0.7: Sealed and Embedded** | Sealed crypto, `Cap<Key<_>>`, `Cap<NonceCounter>`, `Cap<PublicRng>`/`KeyRng`, `random_bytes`, TLS sealed library, ESP32 nominal peripheral caps + `ota_apply`, BIRC `(family, instance)` cap encoding |
+| **v0.7a: Sealed (shipped)** | Sealed crypto, `Cap<Key<_>>`, `Cap<NonceCounter>`, `Cap<PublicRng>`/`KeyRng`, `random_bytes`, ML-DSA-87/Ed25519 signed `.bnr`, BIRC `(family, param)` cap encoding |
+| **v0.7b: Hardware** | `HW`/`RAW` effect tiers, `PeriphCall`, `Cap<Pin(n)>` + GPIO first, then PWM/I2C/SPI, device policy + board file, `ota_apply`, then ESP32-S3 silicon; TLS sealed library |
 | **later** | `Buf`, async/`Pending`, tasks/channels, `proc_spawn`, `env_get`, GPU/audio |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.

@@ -4413,6 +4413,34 @@ fn vm_run_frame(
                         write_reg(&mut regs, outputs[0], cap, image, pc)?;
                         write_reg(&mut regs, outputs[1], Value::Bool(level), image, pc)?;
                     }
+                    PeriphOp::PwmSet => {
+                        let freq = read_i64(&regs, inputs[1], image, pc, "pwm_set freq_hz")?;
+                        let duty = read_i64(&regs, inputs[2], image, pc, "pwm_set duty_bp")?;
+                        let (ok, err) = host.pwm_set(*param, freq, duty);
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
+                    }
+                    PeriphOp::I2cXfer | PeriphOp::SpiXfer => {
+                        let (ok, data, err) = if *op == PeriphOp::I2cXfer {
+                            let addr = read_i64(&regs, inputs[1], image, pc, "i2c_xfer addr")?;
+                            let wr = read_bytes(&regs, inputs[2], image, pc, "i2c_xfer write")?;
+                            let rd = read_i64(&regs, inputs[3], image, pc, "i2c_xfer read_len")?;
+                            if rd < 0 {
+                                (false, Vec::new(), crate::interp::ERRNO_EINVAL)
+                            } else {
+                                host.i2c_xfer(*param, addr, &wr, rd)
+                            }
+                        } else {
+                            let tx = read_bytes(&regs, inputs[1], image, pc, "spi_xfer tx")?;
+                            host.spi_xfer(*param, &tx)
+                        };
+                        let data = if ok { data } else { Vec::new() };
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::Bytes(data), image, pc)?;
+                        write_reg(&mut regs, outputs[3], Value::I64(err), image, pc)?;
+                    }
                 }
                 pc += 1;
             }

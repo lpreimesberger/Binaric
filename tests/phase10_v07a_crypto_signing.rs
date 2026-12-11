@@ -125,6 +125,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             KeyAlg::HmacSha256 => EmbedKeyAlg::HmacSha256,
         }),
         ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
+        ResourceId::Pwm(n) => EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8")),
     }
 }
 

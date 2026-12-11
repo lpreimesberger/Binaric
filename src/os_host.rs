@@ -126,6 +126,8 @@ fn split_rel_parent_base(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), i64> {
 pub struct OsHost {
     /// Simulated GPIO levels. A desktop has no pins: `gpio_set` logs to stderr instead.
     pub gpio_levels: BTreeMap<u16, bool>,
+    /// Simulated PWM / I2C / SPI bank; every call is also logged to stderr.
+    pub periph: crate::interp::PeriphSim,
     /// The device policy `ota_apply` enforces; `None` rejects every update.
     pub ota_policy: Option<crate::device::DevicePolicy>,
     /// Where an accepted update is written (the next boot's image).
@@ -162,6 +164,7 @@ impl OsHost {
     pub fn new() -> Self {
         Self {
             gpio_levels: BTreeMap::new(),
+            periph: crate::interp::PeriphSim::default(),
             ota_policy: None,
             ota_stage_path: None,
             fs_root_path: None,
@@ -237,6 +240,28 @@ impl HostEnv for OsHost {
 
     fn gpio_get(&mut self, pin: u16) -> bool {
         self.gpio_levels.get(&pin).copied().unwrap_or(false)
+    }
+
+    fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
+        let r = self.periph.pwm_set(ch, freq_hz, duty_bp);
+        eprintln!("[pwm sim] ch {ch} <- {freq_hz} Hz @ {duty_bp} bp -> {r:?}");
+        r
+    }
+
+    fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+        let r = self.periph.i2c_xfer(bus, addr, write, read_len);
+        eprintln!(
+            "[i2c sim] bus {bus} addr {addr:#04x} write {} B read {read_len} B -> ok={} err={}",
+            write.len(),
+            r.0,
+            r.2
+        );
+        r
+    }
+
+    fn spi_xfer(&mut self, dev: u16, tx: &[u8]) -> (bool, Vec<u8>, i64) {
+        eprintln!("[spi sim] dev {dev} loopback {} B", tx.len());
+        self.periph.spi_xfer(dev, tx)
     }
 
     fn ota_apply(&mut self, payload: &[u8]) -> (bool, i64) {

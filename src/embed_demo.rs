@@ -298,6 +298,9 @@ fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
             binaric_embed::KeyAlg::HmacSha256 => crate::ir::KeyAlg::HmacSha256,
         }),
         binaric_embed::ResourceId::Pin(n) => ResourceId::Pin(u16::from(n)),
+        binaric_embed::ResourceId::Pwm(n) => ResourceId::Pwm(u16::from(n)),
+        binaric_embed::ResourceId::I2c(n) => ResourceId::I2c(u16::from(n)),
+        binaric_embed::ResourceId::Spi(n) => ResourceId::Spi(u16::from(n)),
     }
 }
 

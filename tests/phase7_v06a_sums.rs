@@ -159,6 +159,9 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
                 binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
             }),
             ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(*n).expect("embed pins are u8")),
+        ResourceId::Pwm(n) => EmbedResourceId::Pwm(u8::try_from(*n).expect("embed hw instances are u8")),
+        ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(*n).expect("embed hw instances are u8")),
+        ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(*n).expect("embed hw instances are u8")),
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),
     }

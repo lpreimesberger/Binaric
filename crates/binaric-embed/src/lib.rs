@@ -31,6 +31,11 @@ pub const EFFECT_RAW: u64 = 1 << 9;
 pub const OP_PERIPH: u8 = 32;
 pub const PERIPH_GPIO_SET: u8 = 0;
 pub const PERIPH_GPIO_GET: u8 = 1;
+pub const PERIPH_PWM_SET: u8 = 2;
+pub const PERIPH_I2C_XFER: u8 = 3;
+pub const PERIPH_SPI_XFER: u8 = 4;
+/// `errno` returned when a request is malformed (e.g. negative read length).
+pub const ERRNO_EINVAL: i64 = 22;
 
 pub const MAX_INSTRS: usize = 512;
 pub const MAX_STRS: usize = 32;
@@ -81,6 +86,12 @@ pub enum ResourceId {
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
     /// images naming a pin >= 256 are rejected (no target MCU has that many GPIOs).
     Pin(u8),
+    /// One PWM channel (HW tier).
+    Pwm(u8),
+    /// One I2C bus (HW tier).
+    I2c(u8),
+    /// One SPI device slot (HW tier).
+    Spi(u8),
 }
 
 impl ResourceId {
@@ -117,6 +128,9 @@ impl ResourceId {
             (1, 2) => Ok(Self::Key(KeyAlg::Aes256Gcm)),
             (1, 3) => Ok(Self::Key(KeyAlg::HmacSha256)),
             (2, n) if n <= u8::MAX as u16 => Ok(Self::Pin(n as u8)),
+            (3, n) if n <= u8::MAX as u16 => Ok(Self::Pwm(n as u8)),
+            (4, n) if n <= u8::MAX as u16 => Ok(Self::I2c(n as u8)),
+            (5, n) if n <= u8::MAX as u16 => Ok(Self::Spi(n as u8)),
             _ => Err(EmbedError::BadParamResource(family, param)),
         }
     }
@@ -222,6 +236,9 @@ pub enum EmbedError {
     EffectPolicyDenied { declared: u64, allowed: u64 },
     /// The image asks for a GPIO the device policy does not grant.
     PinDenied(u8),
+    /// The image asks for a PWM channel / I2C bus / SPI slot the policy does not grant
+    /// (`family` is the cap family: 3 PWM, 4 I2C, 5 SPI).
+    HwDenied { family: u8, instance: u8 },
     SignatureMismatch,
     HashMismatch,
     CalleeNotFound,
@@ -534,6 +551,53 @@ impl PinSet {
     }
 }
 
+/// Hardware grants for a device policy (`no_std`): pins plus 32-bit masks for PWM channels,
+/// I2C buses and SPI slots (instances >= 32 are never granted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HwGrants {
+    pub pins: PinSet,
+    pub pwm: u32,
+    pub i2c: u32,
+    pub spi: u32,
+}
+
+impl HwGrants {
+    pub const NONE: Self = Self {
+        pins: PinSet::NONE,
+        pwm: 0,
+        i2c: 0,
+        spi: 0,
+    };
+
+    const fn mask_has(mask: u32, n: u8) -> bool {
+        n < 32 && mask & (1 << n) != 0
+    }
+
+    fn check(&self, res: ResourceId) -> Result<(), EmbedError> {
+        let (family, n, ok) = match res {
+            ResourceId::Pin(p) => {
+                return if self.pins.contains(p) {
+                    Ok(())
+                } else {
+                    Err(EmbedError::PinDenied(p))
+                }
+            }
+            ResourceId::Pwm(n) => (3, n, Self::mask_has(self.pwm, n)),
+            ResourceId::I2c(n) => (4, n, Self::mask_has(self.i2c, n)),
+            ResourceId::Spi(n) => (5, n, Self::mask_has(self.spi, n)),
+            _ => return Ok(()),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(EmbedError::HwDenied {
+                family,
+                instance: n,
+            })
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XipImage<'a> {
     pub bytes: &'a [u8],
@@ -561,11 +625,9 @@ impl<'a> XipImage<'a> {
     /// Checks every `Cap<Pin(n)>` the image can receive against `allowed`. Pins are only ever
     /// host-minted entry arguments (possibly inside sums), and every GPIO instruction needs a
     /// live cap for its exact pin, so checking the signature covers the whole image.
-    pub fn check_pins(&self, allowed: &PinSet) -> Result<(), EmbedError> {
+    pub fn check_grants(&self, allowed: &HwGrants) -> Result<(), EmbedError> {
         let check = |t: &ValType| match t {
-            ValType::Cap(ResourceId::Pin(p)) if !allowed.contains(*p) => {
-                Err(EmbedError::PinDenied(*p))
-            }
+            ValType::Cap(res) => allowed.check(*res),
             _ => Ok(()),
         };
         for t in self.arg_types[..self.arg_len as usize]
@@ -1370,6 +1432,19 @@ pub trait EmbedHost {
     /// Samples GPIO `pin`.
     fn gpio_get(&mut self, _pin: u16) -> bool {
         false
+    }
+    /// Sets PWM channel `ch` to `freq_hz` at `duty_bp` basis points. `(ok, errno)`.
+    fn pwm_set(&mut self, _ch: u16, _freq_hz: i64, _duty_bp: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// I2C write-then-read; fill all of `out` (its length is the requested read length).
+    /// `(ok, bytes_written_to_out, errno)`.
+    fn i2c_xfer(&mut self, _bus: u16, _addr: i64, _write: &[u8], _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    /// Full-duplex SPI; `rx.len() == tx.len()`. `(ok, bytes_written_to_rx, errno)`.
+    fn spi_xfer(&mut self, _dev: u16, _tx: &[u8], _rx: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
     }
     /// Offers an update (BIRC image bytes on-device). The firmware checks it against its
     /// policy (e.g. `OtaSlotManager` effects + pins) and stages it at the next quiescent
@@ -2930,6 +3005,7 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
             OP_PERIPH => {
                 exec_periph(
                     &mut r,
+                    image,
                     scratch,
                     FrameWindow {
                         reg_base,
@@ -3314,6 +3390,9 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
     match op {
         PERIPH_GPIO_SET => Ok((2, 1)),
         PERIPH_GPIO_GET => Ok((1, 2)),
+        PERIPH_PWM_SET => Ok((3, 3)),
+        PERIPH_I2C_XFER => Ok((4, 4)),
+        PERIPH_SPI_XFER => Ok((2, 4)),
         other => Err(EmbedError::BadOpcode(other)),
     }
 }
@@ -3347,6 +3426,7 @@ fn validate_periph(r: &mut Reader<'_>, num_regs: u16, declared_effects: u64) -> 
 #[inline(never)]
 fn exec_periph<const REGS: usize, const STR_BUF: usize>(
     r: &mut Reader<'_>,
+    image: &XipImage<'_>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fw: FrameWindow,
     host: &mut dyn EmbedHost,
@@ -3367,7 +3447,13 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
     if argc != in_len || outc != out_len {
         return Err(EmbedError::ArgMismatch);
     }
-    let res = ResourceId::Pin(param);
+    let res = match op {
+        PERIPH_PWM_SET => ResourceId::Pwm(param),
+        PERIPH_I2C_XFER => ResourceId::I2c(param),
+        PERIPH_SPI_XFER => ResourceId::Spi(param),
+        _ => ResourceId::Pin(param),
+    };
+    let inst = u16::from(param);
     let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
     ledger.require_live(res, tok)?;
     let cap = SlotVal::Cap {
@@ -3380,10 +3466,61 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             host.gpio_set(u16::from(param), level);
             write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
         }
-        _ => {
-            let level = host.gpio_get(u16::from(param));
+        PERIPH_GPIO_GET => {
+            let level = host.gpio_get(inst);
             write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(level))?;
+        }
+        PERIPH_PWM_SET => {
+            let freq = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let duty = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let (ok, err) = host.pwm_set(inst, freq, duty);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        _ => {
+            // I2C / SPI: input bytes come from consts or the used arena; the reply is written
+            // into the free arena, so the two borrows never overlap.
+            let off = scratch.str_used;
+            let avail = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = if op == PERIPH_I2C_XFER {
+                let addr = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                let wr_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+                let rd = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+                if rd < 0 {
+                    (false, 0, ERRNO_EINVAL)
+                } else {
+                    let rd = usize::try_from(rd).unwrap_or(usize::MAX);
+                    if rd > avail {
+                        return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                    }
+                    let (used, free) = scratch.str_arena.split_at_mut(off);
+                    let wr = resolve_bytes_split(wr_slot, image, used, pc_u32)?;
+                    let (ok, n, err) = host.i2c_xfer(inst, addr, wr, &mut free[..rd]);
+                    if n > rd {
+                        return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                    }
+                    (ok, n, err)
+                }
+            } else {
+                let tx_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let tx = resolve_bytes_split(tx_slot, image, used, pc_u32)?;
+                if tx.len() > avail {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                let (ok, n, err) = host.spi_xfer(inst, tx, &mut free[..tx.len()]);
+                if n > tx.len() {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                (ok, n, err)
+            };
+            let data = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
         }
     }
     Ok(())
@@ -4954,7 +5091,7 @@ pub struct OtaSlotManager<const SLOT_BYTES: usize = 2048> {
     active_valid: bool,
     staged_valid: bool,
     allowed_effects: u64,
-    allowed_pins: PinSet,
+    allowed_hw: HwGrants,
     expected_sig: Option<SlotSignature>,
     in_flight: bool,
     pub swap_count: u32,
@@ -4970,7 +5107,7 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
             active_valid: false,
             staged_valid: false,
             allowed_effects,
-            allowed_pins: PinSet::NONE,
+            allowed_hw: HwGrants::NONE,
             expected_sig: None,
             in_flight: false,
             swap_count: 0,
@@ -4993,7 +5130,13 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
     /// Device policy pin half: images whose signature names any other pin are rejected.
     /// Without this, no pin is granted.
     pub const fn with_pins(mut self, pins: PinSet) -> Self {
-        self.allowed_pins = pins;
+        self.allowed_hw.pins = pins;
+        self
+    }
+
+    /// Full hardware grants (pins, PWM channels, I2C buses, SPI slots).
+    pub const fn with_hw(mut self, grants: HwGrants) -> Self {
+        self.allowed_hw = grants;
         self
     }
 
@@ -5016,7 +5159,7 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
             Ok(img) => {
                 // Checked in place: chaining through `and_then` moved the ~2 KB image
                 // through a closure and cost an extra copy of it on the RV32 stack.
-                if let Err(e) = img.check_pins(&self.allowed_pins) {
+                if let Err(e) = img.check_grants(&self.allowed_hw) {
                     self.rejected_count += 1;
                     return Err(e);
                 }
@@ -5110,7 +5253,7 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
                 return Err(e);
             }
         };
-        if let Err(e) = new_img.check_pins(&self.allowed_pins) {
+        if let Err(e) = new_img.check_grants(&self.allowed_hw) {
             self.rejected_count += 1;
             return Err(e);
         }

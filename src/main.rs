@@ -108,7 +108,7 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|ota>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -275,6 +275,9 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "http" => "--allow-http",
         "public_rng" | "key_rng" | "nonce_counter" => "--allow-crypto",
         c if c.starts_with("pin:") => "--allow-pin <n>",
+        c if c.starts_with("pwm:") || c.starts_with("i2c:") || c.starts_with("spi:") || c == "ota" => {
+            "--allow-hw <cap> or --policy <device.json>"
+        }
         _ => "(no grant flag supported in this runtime)",
     }
 }
@@ -311,6 +314,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut grant_http = false;
     let mut grant_crypto = false;
     let mut granted_pins: Vec<u16> = Vec::new();
+    let mut granted_hw: Vec<ResourceId> = Vec::new();
     let mut policy_path: Option<PathBuf> = None;
     let mut ota_stage: Option<PathBuf> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
@@ -403,6 +407,16 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 ota_stage = Some(PathBuf::from(p));
                 i += 2;
             }
+            "--allow-hw" => {
+                let raw_cap = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--allow-hw requires a cap like pwm:0, i2c:0, spi:0".to_string())?;
+                match ResourceId::from_name(raw_cap) {
+                    Some(r) if r.is_hw() => granted_hw.push(r),
+                    _ => return Err(format!("--allow-hw: '{raw_cap}' is not a hardware cap")),
+                }
+                i += 2;
+            }
             "--allow-pin" => {
                 let raw_pin = args
                     .get(i + 1)
@@ -491,6 +505,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
         .collect();
     for pin in &granted_pins {
         granted.insert(ResourceId::Pin(*pin).name().into_owned());
+    }
+    for r in &granted_hw {
+        granted.insert(r.name().into_owned());
     }
     if let Some(policy) = &policy {
         granted.extend(policy.granted_cap_names());

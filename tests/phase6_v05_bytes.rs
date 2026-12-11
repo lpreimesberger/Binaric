@@ -150,6 +150,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
         }),
         ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
+        ResourceId::Pwm(n) => EmbedResourceId::Pwm(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::I2c(n) => EmbedResourceId::I2c(u8::try_from(n).expect("embed hw instances are u8")),
+        ResourceId::Spi(n) => EmbedResourceId::Spi(u8::try_from(n).expect("embed hw instances are u8")),
     }
 }
 
@@ -182,6 +185,9 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
             binaric_embed::KeyAlg::HmacSha256 => binaric::ir::KeyAlg::HmacSha256,
         }),
         EmbedResourceId::Pin(n) => ResourceId::Pin(u16::from(n)),
+        EmbedResourceId::Pwm(n) => ResourceId::Pwm(u16::from(n)),
+        EmbedResourceId::I2c(n) => ResourceId::I2c(u16::from(n)),
+        EmbedResourceId::Spi(n) => ResourceId::Spi(u16::from(n)),
     }
 }
 

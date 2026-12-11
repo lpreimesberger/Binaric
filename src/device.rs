@@ -67,6 +67,13 @@ struct BoardFileJson {
     gpio: Vec<[u16; 2]>,
     #[serde(default)]
     reserved: Vec<ReservedJson>,
+    /// Number of PWM channels / I2C buses / SPI device slots (0 if absent).
+    #[serde(default)]
+    pwm_channels: u16,
+    #[serde(default)]
+    i2c_buses: u16,
+    #[serde(default)]
+    spi_devices: u16,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +90,9 @@ pub struct Board {
     pub name: String,
     pub gpio: BTreeSet<u16>,
     pub reserved: BTreeMap<u16, String>,
+    pub pwm_channels: u16,
+    pub i2c_buses: u16,
+    pub spi_devices: u16,
 }
 
 impl Board {
@@ -122,6 +132,9 @@ impl Board {
             name: f.board,
             gpio,
             reserved,
+            pwm_channels: f.pwm_channels,
+            i2c_buses: f.i2c_buses,
+            spi_devices: f.spi_devices,
         })
     }
 }
@@ -243,8 +256,32 @@ impl DevicePolicy {
         if self.require_signed && self.trust.is_empty() {
             return Err("require_signed needs at least one \"trust\" key".to_string());
         }
-        if !self.pins.is_empty() && !self.allow_effects.contains(EffectMask::HW) {
-            return Err("granting pins requires \"hw\" in allow_effects".to_string());
+        let hw_caps: Vec<ResourceId> = self
+            .caps
+            .iter()
+            .filter_map(|c| ResourceId::from_name(c))
+            .filter(ResourceId::is_hw)
+            .collect();
+        if (!self.pins.is_empty() || !hw_caps.is_empty())
+            && !self.allow_effects.contains(EffectMask::HW)
+        {
+            return Err("granting pins or hardware caps requires \"hw\" in allow_effects".to_string());
+        }
+        if let Some(board) = &self.board {
+            for cap in &hw_caps {
+                let (n, have, what) = match cap {
+                    ResourceId::Pwm(n) => (*n, board.pwm_channels, "PWM channel"),
+                    ResourceId::I2c(n) => (*n, board.i2c_buses, "I2C bus"),
+                    ResourceId::Spi(n) => (*n, board.spi_devices, "SPI device slot"),
+                    _ => continue,
+                };
+                if n >= have {
+                    return Err(format!(
+                        "{what} {n} does not exist on board '{}' (it has {have})",
+                        board.name
+                    ));
+                }
+            }
         }
         if let Some(board) = &self.board {
             for pin in &self.pins {

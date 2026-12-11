@@ -101,6 +101,12 @@ pub enum CapWire {
 pub const CAP_FAMILY_KEY: u8 = 1;
 /// v0.7b hardware tier: one GPIO pin per cap; `param` = GPIO number.
 pub const CAP_FAMILY_PIN: u8 = 2;
+/// `param` = PWM channel.
+pub const CAP_FAMILY_PWM: u8 = 3;
+/// `param` = I2C bus. Granting a bus grants every address on it.
+pub const CAP_FAMILY_I2C: u8 = 4;
+/// `param` = SPI device slot (bus + chip-select, configured by the host / board).
+pub const CAP_FAMILY_SPI: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
@@ -129,6 +135,12 @@ pub enum ResourceId {
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
+    /// `Cap<Pwm(ch)>`: one PWM channel (HW tier).
+    Pwm(u16),
+    /// `Cap<I2c(bus)>`: one I2C bus (HW tier).
+    I2c(u16),
+    /// `Cap<Spi(dev)>`: one SPI device slot (HW tier).
+    Spi(u16),
 }
 
 impl ResourceId {
@@ -189,6 +201,18 @@ impl ResourceId {
                 family: CAP_FAMILY_PIN,
                 param: *n,
             },
+            ResourceId::Pwm(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_PWM,
+                param: *n,
+            },
+            ResourceId::I2c(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_I2C,
+                param: *n,
+            },
+            ResourceId::Spi(n) => CapWire::Parameterized {
+                family: CAP_FAMILY_SPI,
+                param: *n,
+            },
         }
     }
 
@@ -225,18 +249,32 @@ impl ResourceId {
                 None => None,
             },
             CAP_FAMILY_PIN => Some(ResourceId::Pin(param)),
+            CAP_FAMILY_PWM => Some(ResourceId::Pwm(param)),
+            CAP_FAMILY_I2C => Some(ResourceId::I2c(param)),
+            CAP_FAMILY_SPI => Some(ResourceId::Spi(param)),
             _ => None,
         }
     }
 
     /// True for hardware-tier caps (`HW` effect family).
     pub const fn is_hw(&self) -> bool {
-        matches!(self, ResourceId::Pin(_) | ResourceId::Ota)
+        matches!(
+            self,
+            ResourceId::Pin(_)
+                | ResourceId::Pwm(_)
+                | ResourceId::I2c(_)
+                | ResourceId::Spi(_)
+                | ResourceId::Ota
+        )
     }
 
     pub fn name(&self) -> std::borrow::Cow<'static, str> {
-        if let ResourceId::Pin(n) = self {
-            return std::borrow::Cow::Owned(format!("pin:{n}"));
+        match self {
+            ResourceId::Pin(n) => return std::borrow::Cow::Owned(format!("pin:{n}")),
+            ResourceId::Pwm(n) => return std::borrow::Cow::Owned(format!("pwm:{n}")),
+            ResourceId::I2c(n) => return std::borrow::Cow::Owned(format!("i2c:{n}")),
+            ResourceId::Spi(n) => return std::borrow::Cow::Owned(format!("spi:{n}")),
+            _ => {}
         }
         std::borrow::Cow::Borrowed(self.static_name())
     }
@@ -244,6 +282,9 @@ impl ResourceId {
     const fn static_name(&self) -> &'static str {
         match self {
             ResourceId::Pin(_) => "pin",
+            ResourceId::Pwm(_) => "pwm",
+            ResourceId::I2c(_) => "i2c",
+            ResourceId::Spi(_) => "spi",
             ResourceId::Stdout => "stdout",
             ResourceId::Kv => "kv",
             ResourceId::Secret => "secret",
@@ -303,10 +344,17 @@ impl ResourceId {
             "key:hmac_sha256" | "key:hmac-sha256" | "key:hmacsha256" => {
                 Some(ResourceId::Key(KeyAlg::HmacSha256))
             }
-            other => other
-                .strip_prefix("pin:")
-                .and_then(|n| n.parse::<u16>().ok())
-                .map(ResourceId::Pin),
+            other => {
+                let (fam, n) = other.split_once(':')?;
+                let n = n.parse::<u16>().ok()?;
+                match fam {
+                    "pin" => Some(ResourceId::Pin(n)),
+                    "pwm" => Some(ResourceId::Pwm(n)),
+                    "i2c" => Some(ResourceId::I2c(n)),
+                    "spi" => Some(ResourceId::Spi(n)),
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -1456,15 +1504,33 @@ pub enum NodeKind {
 pub enum PeriphOp {
     GpioSet,
     GpioGet,
+    /// `(Cap<Pwm(ch)>, I64 freq_hz, I64 duty_bp) -> (Cap, Bool, I64 err)`; duty in basis
+    /// points (0..=10000).
+    PwmSet,
+    /// `(Cap<I2c(bus)>, I64 addr, Bytes write, I64 read_len) -> (Cap, Bool, Bytes read, I64 err)`:
+    /// write then read with a repeated start (register reads are `write [reg]`, `read n`).
+    I2cXfer,
+    /// `(Cap<Spi(dev)>, Bytes tx) -> (Cap, Bool, Bytes rx, I64 err)`: full duplex,
+    /// `rx.len() == tx.len()`.
+    SpiXfer,
 }
 
 impl PeriphOp {
-    pub const ALL: &'static [PeriphOp] = &[PeriphOp::GpioSet, PeriphOp::GpioGet];
+    pub const ALL: &'static [PeriphOp] = &[
+        PeriphOp::GpioSet,
+        PeriphOp::GpioGet,
+        PeriphOp::PwmSet,
+        PeriphOp::I2cXfer,
+        PeriphOp::SpiXfer,
+    ];
 
     pub const fn name(&self) -> &'static str {
         match self {
             PeriphOp::GpioSet => "gpio_set",
             PeriphOp::GpioGet => "gpio_get",
+            PeriphOp::PwmSet => "pwm_set",
+            PeriphOp::I2cXfer => "i2c_xfer",
+            PeriphOp::SpiXfer => "spi_xfer",
         }
     }
 
@@ -1476,6 +1542,9 @@ impl PeriphOp {
         match self {
             PeriphOp::GpioSet => "binaric.hw.gpio_set/1",
             PeriphOp::GpioGet => "binaric.hw.gpio_get/1",
+            PeriphOp::PwmSet => "binaric.hw.pwm_set/1",
+            PeriphOp::I2cXfer => "binaric.hw.i2c_xfer/1",
+            PeriphOp::SpiXfer => "binaric.hw.spi_xfer/1",
         }
     }
 
@@ -1487,6 +1556,9 @@ impl PeriphOp {
         match self {
             PeriphOp::GpioSet => 0,
             PeriphOp::GpioGet => 1,
+            PeriphOp::PwmSet => 2,
+            PeriphOp::I2cXfer => 3,
+            PeriphOp::SpiXfer => 4,
         }
     }
 
@@ -1494,6 +1566,9 @@ impl PeriphOp {
         match code {
             0 => Some(PeriphOp::GpioSet),
             1 => Some(PeriphOp::GpioGet),
+            2 => Some(PeriphOp::PwmSet),
+            3 => Some(PeriphOp::I2cXfer),
+            4 => Some(PeriphOp::SpiXfer),
             _ => None,
         }
     }
@@ -1502,6 +1577,9 @@ impl PeriphOp {
     pub const fn cap(&self, param: u16) -> ResourceId {
         match self {
             PeriphOp::GpioSet | PeriphOp::GpioGet => ResourceId::Pin(param),
+            PeriphOp::PwmSet => ResourceId::Pwm(param),
+            PeriphOp::I2cXfer => ResourceId::I2c(param),
+            PeriphOp::SpiXfer => ResourceId::Spi(param),
         }
     }
 
@@ -1510,6 +1588,9 @@ impl PeriphOp {
         match self {
             PeriphOp::GpioSet => vec![cap, Type::Bool],
             PeriphOp::GpioGet => vec![cap],
+            PeriphOp::PwmSet => vec![cap, Type::I64, Type::I64],
+            PeriphOp::I2cXfer => vec![cap, Type::I64, Type::Bytes, Type::I64],
+            PeriphOp::SpiXfer => vec![cap, Type::Bytes],
         }
     }
 
@@ -1518,6 +1599,10 @@ impl PeriphOp {
         match self {
             PeriphOp::GpioSet => vec![cap],
             PeriphOp::GpioGet => vec![cap, Type::Bool],
+            PeriphOp::PwmSet => vec![cap, Type::Bool, Type::I64],
+            PeriphOp::I2cXfer | PeriphOp::SpiXfer => {
+                vec![cap, Type::Bool, Type::Bytes, Type::I64]
+            }
         }
     }
 

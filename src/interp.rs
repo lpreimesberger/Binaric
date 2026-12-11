@@ -288,6 +288,21 @@ pub trait HostEnv {
         let _ = pin;
         false
     }
+    /// Sets PWM channel `ch` to `freq_hz` at `duty_bp` basis points. `(ok, errno)`.
+    fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
+        let _ = (ch, freq_hz, duty_bp);
+        (false, ERRNO_ENOSYS)
+    }
+    /// I2C write-then-read on `bus` to 7-bit `addr`. `(ok, read_bytes, errno)`.
+    fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+        let _ = (bus, addr, write, read_len);
+        (false, Vec::new(), ERRNO_ENOSYS)
+    }
+    /// Full-duplex SPI transfer on device slot `dev`. `(ok, rx, errno)`, `rx.len() == tx.len()`.
+    fn spi_xfer(&mut self, dev: u16, tx: &[u8]) -> (bool, Vec<u8>, i64) {
+        let _ = (dev, tx);
+        (false, Vec::new(), ERRNO_ENOSYS)
+    }
     /// Offers an update to the device. The host checks it against the device policy
     /// (effects, caps, pins, then signatures) and stages it only if accepted. Returns
     /// `(accepted, code)`; codes are `crate::device::OTA_ERR_*`. Default-deny: no policy.
@@ -530,6 +545,8 @@ pub struct RecordingHost {
     pub gpio_levels: BTreeMap<u16, bool>,
     /// Every `gpio_set` in order, for tests: `(pin, level)`.
     pub gpio_writes: Vec<(u16, bool)>,
+    /// Simulated PWM / I2C / SPI bank (HW tier).
+    pub periph: PeriphSim,
     /// Device policy `ota_apply` checks against; `None` rejects every update.
     pub ota_policy: Option<crate::device::DevicePolicy>,
     /// Updates `ota_apply` accepted, in order.
@@ -667,6 +684,18 @@ impl HostEnv for RecordingHost {
 
     fn gpio_get(&mut self, pin: u16) -> bool {
         self.gpio_levels.get(&pin).copied().unwrap_or(false)
+    }
+
+    fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
+        self.periph.pwm_set(ch, freq_hz, duty_bp)
+    }
+
+    fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+        self.periph.i2c_xfer(bus, addr, write, read_len)
+    }
+
+    fn spi_xfer(&mut self, dev: u16, tx: &[u8]) -> (bool, Vec<u8>, i64) {
+        self.periph.spi_xfer(dev, tx)
     }
 
     fn ota_apply(&mut self, payload: &[u8]) -> (bool, i64) {
@@ -1921,6 +1950,102 @@ fn eval_periph_call(
             let level = host.gpio_get(param);
             Ok(vec![cap, Value::Bool(level)])
         }
+        PeriphOp::PwmSet => {
+            let freq = extract_i64(&inputs[1], "pwm_set", 1)?;
+            let duty = extract_i64(&inputs[2], "pwm_set", 2)?;
+            let (ok, err) = host.pwm_set(param, freq, duty);
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
+        PeriphOp::I2cXfer => {
+            let addr = extract_i64(&inputs[1], "i2c_xfer", 1)?;
+            let write = extract_bytes(&inputs[2], "i2c_xfer", 2)?;
+            let read_len = extract_i64(&inputs[3], "i2c_xfer", 3)?;
+            let (ok, data, err) = if read_len < 0 {
+                (false, Vec::new(), ERRNO_EINVAL)
+            } else {
+                host.i2c_xfer(param, addr, write, read_len)
+            };
+            let data = if ok { data } else { Vec::new() };
+            Ok(vec![cap, Value::Bool(ok), Value::Bytes(data), Value::I64(err)])
+        }
+        PeriphOp::SpiXfer => {
+            let tx = extract_bytes(&inputs[1], "spi_xfer", 1)?;
+            let (ok, rx, err) = host.spi_xfer(param, tx);
+            let rx = if ok { rx } else { Vec::new() };
+            Ok(vec![cap, Value::Bool(ok), Value::Bytes(rx), Value::I64(err)])
+        }
+    }
+}
+
+pub const ERRNO_ENXIO: i64 = 6;
+pub const ERRNO_EINVAL: i64 = 22;
+pub const ERRNO_ENOSYS: i64 = 38;
+/// Largest simulated I2C read.
+pub const I2C_SIM_MAX_READ: i64 = 4096;
+
+/// One simulated I2C device: a 256-byte register file with an auto-incrementing pointer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct I2cRegDevice {
+    pub regs: Vec<u8>,
+    pub ptr: u8,
+}
+
+impl Default for I2cRegDevice {
+    fn default() -> Self {
+        Self {
+            regs: vec![0; 256],
+            ptr: 0,
+        }
+    }
+}
+
+/// Deterministic PWM / I2C / SPI bank shared by the simulated hosts, so every engine sees
+/// the same semantics:
+/// - PWM: `freq_hz > 0` and `0 <= duty_bp <= 10000`, else `EINVAL`.
+/// - I2C: 7-bit address; absent device `ENXIO`. The first written byte sets the register
+///   pointer, later bytes are stored there; reads return `read_len` bytes from the pointer.
+/// - SPI: loopback (`rx == tx`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PeriphSim {
+    pub pwm: BTreeMap<u16, (i64, i64)>,
+    pub i2c_devices: BTreeMap<(u16, u8), I2cRegDevice>,
+    pub spi_log: Vec<(u16, Vec<u8>)>,
+}
+
+impl PeriphSim {
+    pub fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
+        if freq_hz <= 0 || !(0..=10_000).contains(&duty_bp) {
+            return (false, ERRNO_EINVAL);
+        }
+        self.pwm.insert(ch, (freq_hz, duty_bp));
+        (true, 0)
+    }
+
+    pub fn i2c_xfer(&mut self, bus: u16, addr: i64, write: &[u8], read_len: i64) -> (bool, Vec<u8>, i64) {
+        if !(0..=0x7f).contains(&addr) || !(0..=I2C_SIM_MAX_READ).contains(&read_len) {
+            return (false, Vec::new(), ERRNO_EINVAL);
+        }
+        let Some(dev) = self.i2c_devices.get_mut(&(bus, addr as u8)) else {
+            return (false, Vec::new(), ERRNO_ENXIO);
+        };
+        if let Some((&reg, data)) = write.split_first() {
+            dev.ptr = reg;
+            for &b in data {
+                dev.regs[dev.ptr as usize] = b;
+                dev.ptr = dev.ptr.wrapping_add(1);
+            }
+        }
+        let mut out = Vec::with_capacity(read_len as usize);
+        for _ in 0..read_len {
+            out.push(dev.regs[dev.ptr as usize]);
+            dev.ptr = dev.ptr.wrapping_add(1);
+        }
+        (true, out, 0)
+    }
+
+    pub fn spi_xfer(&mut self, dev: u16, tx: &[u8]) -> (bool, Vec<u8>, i64) {
+        self.spi_log.push((dev, tx.to_vec()));
+        (true, tx.to_vec(), 0)
     }
 }
 

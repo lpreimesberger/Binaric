@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 14] = [
+const APPS: [&str; 15] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -28,6 +28,7 @@ const APPS: [&str; 14] = [
     "keys_tick",
     "keys_tick_v2",
     "jukebox_tick",
+    "sketch_tick",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
@@ -1005,4 +1006,185 @@ fn esp32s3_sd_policy_matches_the_board() {
     let policy = DevicePolicy::load(&root.join("devices/policies/fnk0104-sd.policy.json")).unwrap();
     let caps: Vec<&str> = policy.caps.iter().map(String::as_str).collect();
     assert_eq!(caps, ["audio:0", "dir:0", "display:0", "led:0", "touch:0"]);
+}
+
+/// Writes the simulated panel as a PNG (only when `BINARIC_DUMP_PNG` names a file).
+fn dump_png(sim: &binaric::interp::PeriphSim) {
+    let Ok(path) = std::env::var("BINARIC_DUMP_PNG") else { return };
+    let (w, h) = (binaric::interp::DISPLAY_SIM_W as usize, binaric::interp::DISPLAY_SIM_H as usize);
+    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            let p = sim.pixel(x as i64, y as i64);
+            raw.extend([((p >> 11) << 3) as u8, (((p >> 5) & 63) << 2) as u8, ((p & 31) << 3) as u8]);
+        }
+    }
+    // Stored (uncompressed) deflate blocks keep this dependency-free.
+    let mut z = vec![0x78, 0x01];
+    for (i, chunk) in raw.chunks(65535).enumerate() {
+        let last = (i + 1) * 65535 >= raw.len();
+        z.push(u8::from(last));
+        z.extend((chunk.len() as u16).to_le_bytes());
+        z.extend((!(chunk.len() as u16)).to_le_bytes());
+        z.extend(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend((b << 16 | a).to_be_bytes());
+    let crc = |data: &[u8]| {
+        let mut c = 0xFFFF_FFFFu32;
+        for &x in data {
+            c ^= u32::from(x);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        png.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend(data);
+        png.extend(&body);
+        png.extend(crc(&body).to_be_bytes());
+    };
+    let mut ihdr = (w as u32).to_be_bytes().to_vec();
+    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    std::fs::write(path, png).unwrap();
+}
+
+/// Sketch host: replays touches, records the order of touch and display calls.
+#[derive(Default)]
+struct SketchHost {
+    script: std::collections::VecDeque<(i64, i64, i64)>,
+    events: Vec<&'static str>,
+    texts: Vec<String>,
+}
+
+impl EmbedHost for SketchHost {
+    fn stdout_write(&mut self, _msg: &str) {}
+    fn kv_get(&mut self, _key: &str) -> i64 {
+        0
+    }
+    fn kv_put(&mut self, _key: &str, _val: i64) {}
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn touch_read(&mut self, _panel: u16) -> (bool, i64, i64, i64, i64) {
+        let (c, x, y) = self.script.pop_front().unwrap_or((0, 0, 0));
+        self.events.push("touch");
+        (true, c, x, y, 0)
+    }
+    fn fill_rect(&mut self, _d: u16, _x: i64, _y: i64, _w: i64, _h: i64, _c: i64) -> (bool, i64) {
+        self.events.push("rect");
+        (true, 0)
+    }
+    fn draw_text(&mut self, _d: u16, _x: i64, _y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+        assert!(style.is_valid());
+        self.events.push("text");
+        self.texts.push(text.to_string());
+        (true, 0)
+    }
+}
+
+#[test]
+fn esp32s3_sketch_draws_text_and_dots() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, RecordingHost};
+    use binaric::ir::ResourceId as StdId;
+
+    let src = std::fs::read_to_string(app_path("sketch_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+    let script = [(0, 0, 0), (1, 120, 200), (1, 100, 210), (2, 50, 150), (1, 60, 160)];
+    let mut h_interp = RecordingHost::default();
+    let mut h_birc = RecordingHost::default();
+    h_interp.periph.touch_script = script.into_iter().collect();
+    h_birc.periph.touch_script = script.into_iter().collect();
+    let (bg, ink) = (rgb565(0, 0, 48), rgb565(255, 220, 0));
+    let mut snaps = Vec::new();
+    for t in 0..5 {
+        let args = vec![StdArg::Cap(StdId::Touch(0)), StdArg::Cap(StdId::Display(0)), StdArg::I64(t)];
+        let a = exec_with_resolver(&committed, args.clone(), &mut h_interp, &EmptyResolver, 10_000).unwrap();
+        let b = birc_exec(&image, args, &mut h_birc, &EmptyResolver, 10_000).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(h_interp.periph.framebuffer, h_birc.periph.framebuffer);
+        snaps.push(h_interp.periph.clone());
+    }
+    // Tick 0: the title's "B" (top-left pixel of its first row, at scale 4) is white.
+    assert_eq!(snaps[0].pixel(36, 16), 0xFFFF);
+    assert_eq!(snaps[0].pixel(5, 200), bg);
+    // Dots under the finger, then two fingers clear the canvas, then a new dot.
+    assert_eq!(snaps[1].pixel(120, 200), ink);
+    assert_eq!((snaps[2].pixel(120, 200), snaps[2].pixel(100, 210)), (ink, ink));
+    assert_eq!((snaps[3].pixel(120, 200), snaps[3].pixel(50, 150)), (bg, bg));
+    assert_eq!(snaps[4].pixel(60, 160), ink);
+    assert_eq!(snaps[4].texts.last().unwrap().3, "x=60 y=160     ");
+    dump_png(&snaps[2]);
+
+    // The no_std VM: touch first, then the display; title text only on redraw frames.
+    let sketch_grants = HwGrants { touch: 1, display: 1, ..HwGrants::NONE };
+    let mut no_touch: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(HwGrants { touch: 0, ..sketch_grants });
+    assert!(matches!(
+        no_touch.install_initial(&birc("sketch_tick")).unwrap_err(),
+        EmbedError::HwDenied { family: 8, instance: 0 }
+    ));
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(sketch_grants);
+    mgr.install_initial(&birc("sketch_tick")).unwrap();
+    let mut host = SketchHost { script: script.into_iter().collect(), ..Default::default() };
+    let mut scratch: VmScratch<160, 256> = VmScratch::new();
+    for t in 0..2 {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let out = vm_exec(
+            &img,
+            &[HostArg::Cap(ResourceId::Touch(0)), HostArg::Cap(ResourceId::Display(0)), HostArg::I64(t)],
+            &mut host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        assert!(matches!(out.as_slice(), [_, _, HostResult::Bool(true), HostResult::I64(0)]));
+        mgr.end_frame_quiescent();
+    }
+    let tick = ["touch", "rect", "text", "text", "text", "text", "rect", "text"];
+    assert_eq!(host.events, [tick, tick].concat());
+    assert_eq!(host.texts[..5], ["Binaric", "on ESP32-S3", "draw with a finger", "two fingers clear", "x=0 y=0     "]);
+    assert_eq!(host.texts[9], "x=120 y=200     ");
+}
+
+#[test]
+fn draw_text_style_and_font() {
+    use binaric_embed::{text_runs, TextStyle};
+    let mut sim = binaric::interp::PeriphSim::default();
+    let bad = [TextStyle { scale: 0, fg: 0, bg: 0 }, TextStyle { scale: 9, fg: 0, bg: 0 }, TextStyle { scale: 1, fg: 0x1_0000, bg: 0 }, TextStyle { scale: 1, fg: 0, bg: -2 }];
+    for st in bad {
+        assert_eq!(sim.draw_text(0, 0, 0, "x", st), (false, 22));
+    }
+    assert_eq!(sim.draw_text(0, 0, 0, &"x".repeat(256), TextStyle { scale: 1, fg: 1, bg: 0 }), (false, 22));
+    // "I" at scale 1, opaque: its cell is 6x8; the stem is the middle column.
+    let mut sim = binaric::interp::PeriphSim::default();
+    assert_eq!(sim.draw_text(0, 10, 20, "I", TextStyle { scale: 1, fg: 0xFFFF, bg: 0x0001 }), (true, 0));
+    let col: Vec<u16> = (20..28).map(|y| sim.pixel(12, y)).collect();
+    assert_eq!(col, [0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0x0001, 0x0001]);
+    assert_eq!(sim.pixel(15, 20), 0x0001); // spacing column
+    assert_eq!(sim.pixel(16, 20), 0); // outside the cell
+    // Transparent background paints only the glyph; non-ASCII draws as '?'.
+    let mut n = 0;
+    text_runs("\u{e9}", 0, 0, TextStyle { scale: 2, fg: 1, bg: -1 }, |_, _, w, h, c| {
+        assert_eq!((h, c), (2, 1));
+        n += w / 2;
+    });
+    let q: u32 = binaric_embed::glyph(b'?').iter().map(|r| r.count_ones()).sum();
+    assert_eq!(n as u32, q);
 }

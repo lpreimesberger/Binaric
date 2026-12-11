@@ -4438,6 +4438,24 @@ fn vm_run_frame(
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
                     }
+                    PeriphOp::DrawText => {
+                        let x = read_i64(&regs, inputs[1], image, pc, "draw_text x")?;
+                        let y = read_i64(&regs, inputs[2], image, pc, "draw_text y")?;
+                        let text = read_str(&regs, inputs[3], image, pc, "draw_text text")?;
+                        let style = binaric_embed::TextStyle {
+                            scale: read_i64(&regs, inputs[4], image, pc, "draw_text scale")?,
+                            fg: read_i64(&regs, inputs[5], image, pc, "draw_text fg")?,
+                            bg: read_i64(&regs, inputs[6], image, pc, "draw_text bg")?,
+                        };
+                        let (ok, err) = if style.is_valid() && text.len() <= binaric_embed::TEXT_MAX_BYTES {
+                            host.draw_text(*param, x, y, &text, style)
+                        } else {
+                            (false, crate::interp::ERRNO_EINVAL)
+                        };
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
+                    }
                     PeriphOp::FileRead => {
                         let name = read_str(&regs, inputs[1], image, pc, "file_read name")?;
                         let offset = read_i64(&regs, inputs[2], image, pc, "file_read offset")?;

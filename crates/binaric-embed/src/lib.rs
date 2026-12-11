@@ -40,6 +40,59 @@ pub const PERIPH_TOUCH_READ: u8 = 7;
 pub const PERIPH_FILL_RECT: u8 = 8;
 pub const PERIPH_FILE_READ: u8 = 9;
 pub const PERIPH_FILE_WRITE: u8 = 10;
+pub const PERIPH_DRAW_TEXT: u8 = 11;
+
+mod font5x7;
+pub use font5x7::{glyph, FONT_5X7, GLYPH_ADVANCE, GLYPH_H, GLYPH_W};
+
+/// Longest text `draw_text` accepts, in bytes.
+pub const TEXT_MAX_BYTES: usize = 255;
+/// Text cell height at scale 1: the 7-row glyph plus one row of spacing.
+pub const TEXT_CELL_H: i64 = 8;
+
+/// How `draw_text` paints: `scale` 1..=8 (pixels per font pixel), RGB565 `fg`, and `bg` as
+/// RGB565 or `-1` for transparent (only the glyphs' pixels are drawn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextStyle {
+    pub scale: i64,
+    pub fg: i64,
+    pub bg: i64,
+}
+
+impl TextStyle {
+    pub fn is_valid(&self) -> bool {
+        (1..=8).contains(&self.scale) && (0..=0xFFFF).contains(&self.fg) && (-1..=0xFFFF).contains(&self.bg)
+    }
+}
+
+/// Rasterizes `text` at `(x, y)` into horizontal runs `paint(x, y, w, h, colour)`, left to
+/// right, top to bottom. Each character is a `GLYPH_ADVANCE` x `TEXT_CELL_H` cell (scaled):
+/// the 5x7 glyph, then one column and one row of background. Characters outside printable
+/// ASCII draw as `?`. Every engine and host paints with this, so pixels agree everywhere.
+pub fn text_runs(text: &str, x: i64, y: i64, style: TextStyle, mut paint: impl FnMut(i64, i64, i64, i64, u16)) {
+    let s = style.scale;
+    let fg = style.fg as u16;
+    let bg = (style.bg >= 0).then_some(style.bg as u16);
+    for (i, ch) in text.chars().enumerate() {
+        let g = glyph(if ch.is_ascii() { ch as u8 } else { b'?' });
+        let cx = x.saturating_add((i as i64).saturating_mul(GLYPH_ADVANCE * s));
+        for row in 0..TEXT_CELL_H {
+            let bits = if row < GLYPH_H { g[row as usize] } else { 0 };
+            let mut col = 0;
+            while col < GLYPH_ADVANCE {
+                let on = col < GLYPH_W && bits & (0x10 >> col) != 0;
+                let start = col;
+                while col < GLYPH_ADVANCE && (col < GLYPH_W && bits & (0x10 >> col) != 0) == on {
+                    col += 1;
+                }
+                let colour = if on { Some(fg) } else { bg };
+                if let Some(c) = colour {
+                    paint(cx + start * s, y.saturating_add(row * s), (col - start) * s, s, c);
+                }
+            }
+        }
+    }
+}
 /// `errno` returned when a request is malformed (e.g. negative read length).
 pub const ERRNO_EINVAL: i64 = 22;
 pub const ERRNO_ENOENT: i64 = 2;
@@ -1510,6 +1563,11 @@ pub trait EmbedHost {
     }
     /// Creates or replaces file `name` in directory `dir` with `data`: `(ok, errno)`.
     fn file_write(&mut self, _dir: u16, _name: &str, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Draws `text` at `(x, y)` on display `display` (a valid style and at most
+    /// `TEXT_MAX_BYTES`; the engines check), clipped; see `text_runs`. `(ok, errno)`.
+    fn draw_text(&mut self, _display: u16, _x: i64, _y: i64, _text: &str, _style: TextStyle) -> (bool, i64) {
         (false, 38)
     }
     /// Fills a rectangle on display `display` with an RGB565 colour, clipped: `(ok, errno)`.
@@ -3486,6 +3544,7 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
         PERIPH_FILL_RECT => Ok((6, 3)),
         PERIPH_FILE_READ => Ok((4, 4)),
         PERIPH_FILE_WRITE => Ok((3, 3)),
+        PERIPH_DRAW_TEXT => Ok((7, 3)),
         other => Err(EmbedError::BadOpcode(other)),
     }
 }
@@ -3547,7 +3606,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
         PERIPH_TONE_PLAY => ResourceId::Audio(param),
         PERIPH_LED_WRITE => ResourceId::Led(param),
         PERIPH_TOUCH_READ => ResourceId::Touch(param),
-        PERIPH_FILL_RECT => ResourceId::Display(param),
+        PERIPH_FILL_RECT | PERIPH_DRAW_TEXT => ResourceId::Display(param),
         PERIPH_FILE_READ | PERIPH_FILE_WRITE => ResourceId::Dir(param),
         _ => ResourceId::Pin(param),
     };
@@ -3582,6 +3641,25 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             let dur = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
             let vol = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
             let (ok, err) = host.tone_play(inst, freq, dur, vol);
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        PERIPH_DRAW_TEXT => {
+            let x = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let y = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let text_slot = read_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let style = TextStyle {
+                scale: read_i64_slot(scratch, reg_base, nregs, in_regs[4], pc_u32)?,
+                fg: read_i64_slot(scratch, reg_base, nregs, in_regs[5], pc_u32)?,
+                bg: read_i64_slot(scratch, reg_base, nregs, in_regs[6], pc_u32)?,
+            };
+            let text = resolve_str_ref(text_slot, image, scratch, pc_u32)?;
+            let (ok, err) = if style.is_valid() && text.len() <= TEXT_MAX_BYTES {
+                host.draw_text(inst, x, y, text, style)
+            } else {
+                (false, ERRNO_EINVAL)
+            };
             write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;

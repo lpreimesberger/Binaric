@@ -32,6 +32,8 @@ The contracts on the board:
   names only (checked before the host sees them). Missing files are `ENOENT`.
 - `touch_read(touch:0)` reads TD_STATUS and the first point (registers 0x02..0x06) in one
   burst; a count outside 1..=2 is read as untouched. Raw y grows toward the USB-C end.
+- `draw_text(display:0, x, y, text, scale, fg, bg)` paints `binaric_embed::text_runs` (the
+  same rasterizer the simulator uses) through the clipping fill.
 - `fill_rect(display:0, x, y, w, h, rgb565)` clips to 240x320 and streams the colour with
   CASET / PASET / RAMWR. Panel pixels use the touch panel's coordinates.
 - `tone_play(audio:0, freq_hz, duration_ms, volume_bp)` synthesizes a phase-continuous sine
@@ -43,7 +45,7 @@ The contracts on the board:
 Errors: out-of-range arguments are `EINVAL`, another instance is `ENXIO`, and an I2C, SPI or RMT
 failure is `EIO`. If the DMA ever runs dry, the stream is restarted and counted as an underrun.
 
-Boot sequence (serial log):
+Boot sequence (serial log; steps 5-7 are with `QUIET = false`, see below):
 
 1. `es8311: ready`, `ft6336g: ready (vendor id 0x11)`, `ili9341: ready`.
 2. `install breathe_tick (wants pwm:0): REJECTED HwDenied { family: 3, instance: 0 }`.
@@ -71,6 +73,15 @@ Earlier revisions (kept as apps and in `phase14`):
 - `disco_tick*` lit the LED in time with the song (`audio:0` + `led:0`).
 - `piano_tick*` was the touch piano without the screen (`touch:0` + `audio:0` + `led:0`;
   orientation and the v2 swap verified on the board).
+
+## Quiet mode
+
+`QUIET` in `src/bin/main.rs` (on by default) skips the boot jukebox and runs `sketch_tick`
+instead of the piano: no sound at all. Sketch draws "Binaric / on ESP32-S3" and two hint lines
+in the built-in font, a yellow dot wherever a finger is, and a live `x=... y=...` readout at
+the bottom; two fingers clear the canvas (the app redraws its first frame while `count == 2`).
+Text and one-off rectangles are skipped on other ticks by drawing them off-panel, where they
+clip to nothing. Set `QUIET = false` for the jukebox and the piano.
 
 ## Your own song
 

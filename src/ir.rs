@@ -1612,6 +1612,11 @@ pub enum PeriphOp {
     /// `(Cap<Dir(n)>, Str name, Bytes data) -> (Cap, Bool ok, I64 err)`: create or replace
     /// `name` with `data` (whole file).
     FileWrite,
+    /// `(Cap<Display(n)>, I64 x, I64 y, Str text, I64 scale, I64 fg565, I64 bg565) -> (Cap,
+    /// Bool ok, I64 err)`: draw `text` in the built-in 5x7 font, each character a 6x8 cell
+    /// times `scale` (1..=8), clipped to the panel. `bg = -1` is transparent. Characters
+    /// outside printable ASCII draw as `?`. `EINVAL` for a bad style or more than 255 bytes.
+    DrawText,
 }
 
 impl PeriphOp {
@@ -1627,6 +1632,7 @@ impl PeriphOp {
         PeriphOp::FillRect,
         PeriphOp::FileRead,
         PeriphOp::FileWrite,
+        PeriphOp::DrawText,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1642,6 +1648,7 @@ impl PeriphOp {
             PeriphOp::FillRect => "fill_rect",
             PeriphOp::FileRead => "file_read",
             PeriphOp::FileWrite => "file_write",
+            PeriphOp::DrawText => "draw_text",
         }
     }
 
@@ -1662,6 +1669,7 @@ impl PeriphOp {
             PeriphOp::FillRect => "binaric.hw.fill_rect/1",
             PeriphOp::FileRead => "binaric.hw.file_read/1",
             PeriphOp::FileWrite => "binaric.hw.file_write/1",
+            PeriphOp::DrawText => "binaric.hw.draw_text/1",
         }
     }
 
@@ -1682,6 +1690,7 @@ impl PeriphOp {
             PeriphOp::FillRect => 8,
             PeriphOp::FileRead => 9,
             PeriphOp::FileWrite => 10,
+            PeriphOp::DrawText => 11,
         }
     }
 
@@ -1698,6 +1707,7 @@ impl PeriphOp {
             8 => Some(PeriphOp::FillRect),
             9 => Some(PeriphOp::FileRead),
             10 => Some(PeriphOp::FileWrite),
+            11 => Some(PeriphOp::DrawText),
             _ => None,
         }
     }
@@ -1712,7 +1722,7 @@ impl PeriphOp {
             PeriphOp::TonePlay => ResourceId::Audio(param),
             PeriphOp::LedWrite => ResourceId::Led(param),
             PeriphOp::TouchRead => ResourceId::Touch(param),
-            PeriphOp::FillRect => ResourceId::Display(param),
+            PeriphOp::FillRect | PeriphOp::DrawText => ResourceId::Display(param),
             PeriphOp::FileRead | PeriphOp::FileWrite => ResourceId::Dir(param),
         }
     }
@@ -1731,6 +1741,7 @@ impl PeriphOp {
             PeriphOp::FillRect => vec![cap, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64],
             PeriphOp::FileRead => vec![cap, Type::Str, Type::I64, Type::I64],
             PeriphOp::FileWrite => vec![cap, Type::Str, Type::Bytes],
+            PeriphOp::DrawText => vec![cap, Type::I64, Type::I64, Type::Str, Type::I64, Type::I64, Type::I64],
         }
     }
 
@@ -1744,7 +1755,8 @@ impl PeriphOp {
             | PeriphOp::TonePlay
             | PeriphOp::LedWrite
             | PeriphOp::FillRect
-            | PeriphOp::FileWrite => {
+            | PeriphOp::FileWrite
+            | PeriphOp::DrawText => {
                 vec![cap, Type::Bool, Type::I64]
             }
             PeriphOp::TouchRead => vec![cap, Type::Bool, Type::I64, Type::I64, Type::I64, Type::I64],

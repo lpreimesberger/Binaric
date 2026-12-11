@@ -258,6 +258,12 @@ impl HostEnv for OsHost {
         r
     }
 
+    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+        let r = self.periph.draw_text(display, x, y, text, style);
+        eprintln!("[display sim] panel {display} <- text {text:?} at ({x}, {y}) x{} -> {r:?}", style.scale);
+        r
+    }
+
     fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
         let r = self.periph.file_read(dir, name, offset, len);
         eprintln!("[dir sim] dir {dir} read {name} @{offset} len {len} -> ({}, {} B, {})", r.0, r.1.len(), r.2);

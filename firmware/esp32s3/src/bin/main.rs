@@ -37,8 +37,9 @@
 mod sd;
 
 use binaric_embed::{
-    vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants, OtaApplyOutcome,
-    OtaSlotManager, PinSet, ResourceId, SliceResolver, VmScratch, EFFECT_HW,
+    text_runs, vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants, OtaApplyOutcome,
+    OtaSlotManager, PinSet, ResourceId, SliceResolver, TextStyle, VmScratch, EFFECT_HW,
+    TEXT_MAX_BYTES,
 };
 use embedded_sdmmc::{Mode, RawDirectory, VolumeIdx, VolumeManager};
 use esp_backtrace as _;
@@ -68,6 +69,11 @@ static PIANO_V1: &[u8] = include_bytes!("../../apps/piano_tick.birc");
 static KEYS_V1: &[u8] = include_bytes!("../../apps/keys_tick.birc");
 static KEYS_V2: &[u8] = include_bytes!("../../apps/keys_tick_v2.birc");
 static JUKEBOX: &[u8] = include_bytes!("../../apps/jukebox_tick.birc");
+static SKETCH: &[u8] = include_bytes!("../../apps/sketch_tick.birc");
+
+/// Quiet mode: skip the boot jukebox and run the silent `sketch_tick` (touch + display only)
+/// instead of the piano. For when someone nearby would rather not hear the board.
+const QUIET: bool = true;
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
@@ -195,6 +201,17 @@ impl Lcd<'_> {
     }
 }
 
+/// Clips `[x, x + w) x [y, y + h)` to the panel and fills what is left (nothing is fine).
+fn clip_fill(lcd: &mut Lcd<'_>, x: i64, y: i64, w: i64, h: i64, rgb565: u16) -> Result<bool, esp_hal::spi::Error> {
+    let (x0, x1) = (x.clamp(0, LCD_W), x.saturating_add(w).clamp(0, LCD_W));
+    let (y0, y1) = (y.clamp(0, LCD_H), y.saturating_add(h).clamp(0, LCD_H));
+    if x0 == x1 || y0 == y1 {
+        return Ok(false);
+    }
+    lcd.fill(x0 as u16, y0 as u16, x1 as u16, y1 as u16, rgb565)?;
+    Ok(true)
+}
+
 type Volumes<'d> = VolumeManager<sd::SdCard<'d>, sd::FixedClock, 4, 4, 1>;
 
 /// The FAT volume on the card and the folder `dir:0` maps to, kept open.
@@ -235,6 +252,7 @@ impl Fs<'_> {
 /// policy grants.
 struct Esp32S3Host<'d, 's> {
     lcd: Lcd<'d>,
+    texts: u32,
     /// `None` without a usable card: the file contracts then report `EIO`.
     fs: Option<Fs<'s>>,
     file_ops: u32,
@@ -374,18 +392,34 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
         if w < 0 || h < 0 || !(0..=0xFFFF).contains(&rgb565) {
             return (false, ERRNO_EINVAL);
         }
-        let (x0, x1) = (x.clamp(0, LCD_W), x.saturating_add(w).clamp(0, LCD_W));
-        let (y0, y1) = (y.clamp(0, LCD_H), y.saturating_add(h).clamp(0, LCD_H));
-        if x0 == x1 || y0 == y1 {
-            return (true, 0); // clipped away (or empty): nothing to draw
-        }
-        match self.lcd.fill(x0 as u16, y0 as u16, x1 as u16, y1 as u16, rgb565 as u16) {
-            Ok(()) => {
-                self.rects += 1;
+        match clip_fill(&mut self.lcd, x, y, w, h, rgb565 as u16) {
+            Ok(drawn) => {
+                self.rects += u32::from(drawn);
                 (true, 0)
             }
             Err(_) => (false, ERRNO_EIO),
         }
+    }
+    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: TextStyle) -> (bool, i64) {
+        if display != u16::from(DISPLAY) {
+            return (false, ERRNO_ENXIO);
+        }
+        if !style.is_valid() || text.len() > TEXT_MAX_BYTES {
+            return (false, ERRNO_EINVAL);
+        }
+        // The shared rasterizer, so the panel matches the simulator pixel for pixel.
+        let lcd = &mut self.lcd;
+        let mut failed = false;
+        text_runs(text, x, y, style, |rx, ry, rw, rh, c| {
+            if !failed {
+                failed = clip_fill(lcd, rx, ry, rw, rh, c).is_err();
+            }
+        });
+        if failed {
+            return (false, ERRNO_EIO);
+        }
+        self.texts += 1;
+        (true, 0)
     }
     fn touch_read(&mut self, panel: u16) -> (bool, i64, i64, i64, i64) {
         if panel != u16::from(TOUCH) {
@@ -741,6 +775,7 @@ fn main() -> ! {
 
     let mut host = Esp32S3Host {
         lcd,
+        texts: 0,
         fs,
         file_ops: 0,
         rects: 0,
@@ -780,6 +815,9 @@ fn main() -> ! {
     }
     if host.rearm_audio().is_err() {
         halt("audio re-arm", EmbedError::ArgMismatch);
+    }
+    if QUIET {
+        run_sketch(&mut host, &mut scratch);
     }
     // The jukebox: one pass of SONG.BIN from the card (its own unit: a different signature).
     let mut juke: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
@@ -852,6 +890,56 @@ fn main() -> ! {
             }
         }
         prev_touch = host.last_touch;
+    }
+}
+
+/// Quiet mode: the silent sketch app forever (touch + display; it clears itself on two fingers).
+#[allow(
+    clippy::large_stack_frames,
+    reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
+)]
+fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>) -> ! {
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    match mgr.install_initial(SKETCH) {
+        Ok(_) => println!("install sketch_tick: OK ({} B) - quiet mode, draw on the screen", SKETCH.len()),
+        Err(e) => halt("install sketch_tick", e),
+    }
+    let delay = Delay::new();
+    let mut tick: i64 = 0;
+    loop {
+        let ok = match mgr.begin_frame().and_then(|()| mgr.active_image()) {
+            Ok(img) => match vm_exec(
+                &img,
+                &[
+                    HostArg::Cap(ResourceId::Touch(TOUCH)),
+                    HostArg::Cap(ResourceId::Display(DISPLAY)),
+                    HostArg::I64(tick),
+                ],
+                host,
+                &SliceResolver(&[]),
+                scratch,
+                FUEL,
+            ) {
+                Ok(o) => matches!(o.as_slice(), [_, _, HostResult::Bool(true), HostResult::I64(0)]),
+                Err(e) => {
+                    println!("tick {tick}: exec error {e:?}");
+                    false
+                }
+            },
+            Err(e) => {
+                println!("tick {tick}: frame error {e:?}");
+                false
+            }
+        };
+        mgr.end_frame_quiescent();
+        if !ok {
+            println!("tick {tick}: sketch step failed");
+        }
+        if tick % 500 == 0 {
+            println!("tick {tick:>5}: texts={} rects={} touch_errors={}", host.texts, host.rects, host.touch_errors);
+        }
+        tick += 1;
+        delay.delay_millis(10);
     }
 }
 

@@ -315,6 +315,12 @@ pub trait HostEnv {
         let _ = (dir, name, data);
         (false, ERRNO_ENOSYS)
     }
+    /// Draws `text` on display `display` (style and length already checked by the engines),
+    /// clipped; pixels per `binaric_embed::text_runs`. `(ok, errno)`.
+    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+        let _ = (display, x, y, text, style);
+        (false, ERRNO_ENOSYS)
+    }
     /// Fills a rectangle on display `display` with an RGB565 colour (clipped). `(ok, errno)`.
     fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
         let _ = (display, x, y, w, h, rgb565);
@@ -740,6 +746,10 @@ impl HostEnv for RecordingHost {
 
     fn file_read(&mut self, dir: u16, name: &str, offset: i64, len: i64) -> (bool, Vec<u8>, i64) {
         self.periph.file_read(dir, name, offset, len)
+    }
+
+    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+        self.periph.draw_text(display, x, y, text, style)
     }
 
     fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
@@ -2021,6 +2031,22 @@ fn eval_periph_call(
             let (ok, err) = host.tone_play(param, freq, dur, vol);
             Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
         }
+        PeriphOp::DrawText => {
+            let x = extract_i64(&inputs[1], "draw_text", 1)?;
+            let y = extract_i64(&inputs[2], "draw_text", 2)?;
+            let text = extract_str(&inputs[3], "draw_text", 3)?;
+            let style = binaric_embed::TextStyle {
+                scale: extract_i64(&inputs[4], "draw_text", 4)?,
+                fg: extract_i64(&inputs[5], "draw_text", 5)?,
+                bg: extract_i64(&inputs[6], "draw_text", 6)?,
+            };
+            let (ok, err) = if style.is_valid() && text.len() <= binaric_embed::TEXT_MAX_BYTES {
+                host.draw_text(param, x, y, text, style)
+            } else {
+                (false, ERRNO_EINVAL)
+            };
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
         PeriphOp::FileRead => {
             let name = extract_str(&inputs[1], "file_read", 1)?;
             let offset = extract_i64(&inputs[2], "file_read", 2)?;
@@ -2133,6 +2159,8 @@ pub struct PeriphSim {
     /// Simulated storage: `(dir, upper-cased 8.3 name) -> contents`.
     pub files: std::collections::BTreeMap<(u16, String), Vec<u8>>,
     pub rects: Vec<(u16, i64, i64, i64, i64, i64)>,
+    /// `draw_text` calls: `(display, x, y, text)`.
+    pub texts: Vec<(u16, i64, i64, String)>,
     pub framebuffer: Vec<u16>,
     pub touch_script: std::collections::VecDeque<(i64, i64, i64)>,
     pub pwm: BTreeMap<u16, (i64, i64)>,
@@ -2175,6 +2203,20 @@ impl PeriphSim {
             return (false, ERRNO_EINVAL);
         }
         self.rects.push((display, x, y, w, h, rgb565));
+        self.paint(x, y, w, h, rgb565 as u16);
+        (true, 0)
+    }
+
+    pub fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: binaric_embed::TextStyle) -> (bool, i64) {
+        if !style.is_valid() || text.len() > binaric_embed::TEXT_MAX_BYTES {
+            return (false, ERRNO_EINVAL);
+        }
+        self.texts.push((display, x, y, text.to_string()));
+        binaric_embed::text_runs(text, x, y, style, |rx, ry, rw, rh, c| self.paint(rx, ry, rw, rh, c));
+        (true, 0)
+    }
+
+    fn paint(&mut self, x: i64, y: i64, w: i64, h: i64, rgb565: u16) {
         if self.framebuffer.is_empty() {
             self.framebuffer = vec![0; (DISPLAY_SIM_W * DISPLAY_SIM_H) as usize];
         }
@@ -2182,9 +2224,8 @@ impl PeriphSim {
         let (y0, y1) = (y.clamp(0, DISPLAY_SIM_H), y.saturating_add(h).clamp(0, DISPLAY_SIM_H));
         for py in y0..y1 {
             let row = (py * DISPLAY_SIM_W) as usize;
-            self.framebuffer[row + x0 as usize..row + x1 as usize].fill(rgb565 as u16);
+            self.framebuffer[row + x0 as usize..row + x1 as usize].fill(rgb565);
         }
-        (true, 0)
     }
 
     /// The simulated panel's pixel at `(x, y)` (0 before anything is drawn).

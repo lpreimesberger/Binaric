@@ -116,9 +116,11 @@ const ES8311_ADDR: u8 = 0x18;
 const FT6336_ADDR: u8 = 0x38;
 const LCD_W: i64 = 240;
 const LCD_H: i64 = 320;
-/// ILI9341 MADCTL: BGR panel, native portrait. Picked so panel pixels line up with the touch
-/// controller's coordinates (the host's job: apps see one coordinate space).
-const LCD_MADCTL: u8 = 0x08;
+/// ILI9341 MADCTL: BGR panel, portrait, columns mirrored (MX) so text reads left to right.
+/// Rows were verified against the touch panel by the keys app; columns only showed up once
+/// there was text. Touch x is mirrored to match (`touch_read`), so apps see one coordinate
+/// space where (0, 0) is the top-left as you read the screen.
+const LCD_MADCTL: u8 = 0x48;
 /// "No key" for the keys app's state (its table entry 7 is silent and drawn off-panel).
 const NO_KEY: i64 = 7;
 const ERRNO_EIO: i64 = 5;
@@ -434,9 +436,10 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
         let count = i64::from(b[0] & 0x0F);
         // The FT6336G tracks at most two points; anything else is a glitch, read as untouched.
         let (count, x, y) = if (1..=2).contains(&count) {
+            let raw_x = i64::from(b[1] & 0x0F) << 8 | i64::from(b[2]);
             (
                 count,
-                i64::from(b[1] & 0x0F) << 8 | i64::from(b[2]),
+                (LCD_W - 1 - raw_x).max(0), // mirrored with the panel's columns (LCD_MADCTL)
                 i64::from(b[3] & 0x0F) << 8 | i64::from(b[4]),
             )
         } else {

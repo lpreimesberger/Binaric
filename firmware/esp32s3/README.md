@@ -20,7 +20,7 @@ The host owns the hardware. At boot it:
 - checks the FT6336G answers at I2C 0x38 on the same bus (vendor id 0x11);
 - sets up RMT channel 0 on GPIO42 for the WS2812 (GRB, 80 MHz ticks);
 - initialises the ILI9341 on SPI2 at 40 MHz (SCK 12, MOSI 11, MISO 13, CS 10, DC 46; RGB565,
-  MADCTL 0x08) and turns on the backlight (GPIO45);
+  MADCTL 0x48: portrait, columns mirrored so text reads left to right) and turns on the backlight (GPIO45);
 - brings up the microSD card on the SDMMC host (4-bit, 20 MHz; CLK 38, CMD 40, D0-D3
   39/41/48/47; `src/sd.rs`: SD init on esp-hal's raw host, single-block DMA through a bounce
   buffer), mounts its first FAT volume with `embedded-sdmmc`, and opens `/BINARIC` (created
@@ -31,7 +31,8 @@ The contracts on the board:
 - `file_read(dir:0, name, offset, len)` / `file_write(dir:0, name, data)` on `/BINARIC`, 8.3
   names only (checked before the host sees them). Missing files are `ENOENT`.
 - `touch_read(touch:0)` reads TD_STATUS and the first point (registers 0x02..0x06) in one
-  burst; a count outside 1..=2 is read as untouched. Raw y grows toward the USB-C end.
+  burst; a count outside 1..=2 is read as untouched. y grows toward the USB-C end; x is
+  mirrored (239 - raw) to match the panel, so (0, 0) is the top-left as you read the screen.
 - `draw_text(display:0, x, y, text, scale, fg, bg)` paints `binaric_embed::text_runs` (the
   same rasterizer the simulator uses) through the clipping fill.
 - `fill_rect(display:0, x, y, w, h, rgb565)` clips to 240x320 and streams the colour with
@@ -47,7 +48,7 @@ failure is `EIO`. If the DMA ever runs dry, the stream is restarted and counted 
 
 Boot sequence (serial log; steps 5-7 are with `QUIET = false`, see below):
 
-1. `es8311: ready`, `ft6336g: ready (vendor id 0x11)`, `ili9341: ready`.
+1. `es8311: ready`, `ft6336g: ready (vendor id 0x11)`, `ili9341: ready (..., MADCTL 0x48)`.
 2. `install breathe_tick (wants pwm:0): REJECTED HwDenied { family: 3, instance: 0 }`.
 3. `install piano_tick (touch + audio + led): OK`: a subset of the grants is fine.
 4. `ota rogue_pin (wants pin 6): REJECTED PinDenied(6)`.
@@ -61,7 +62,8 @@ Boot sequence (serial log; steps 5-7 are with `QUIET = false`, see below):
    (`apps/gen_keys.py` generates both versions). The pressed key is state: the app returns it
    (7 = none) and the host passes it back, so the app redraws only when it changes (the old
    key dim, the new one bright). Verified on the board: colours right, and the lit key is the
-   one under the finger (MADCTL 0x08 lines the panel up with the touch controller).
+   one under the finger. Text later showed the columns were mirrored: MADCTL is now 0x48 (MX)
+   and touch x is mirrored to match.
 7. A two-finger tap hot-swaps `keys_tick_v2` (C minor pentatonic an octave down, magenta to
    lime) at a quiescent boundary; the host restarts the tick count so v2 draws its own keys.
    Another tap goes back to v1.

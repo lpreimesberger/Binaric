@@ -142,6 +142,9 @@ pub enum ResourceId {
     /// `Cap<Ota>`: may submit an update to `ota_apply` (HW tier). The device's policy still
     /// decides whether the update loads.
     Ota,
+    /// `Cap<Tls>`: a TLS session riding on a `Cap<Conn>` (v0.8b, sealed). Minted by
+    /// `tls_connect`/`tls_accept`; while it lives its `Conn` is busy.
+    Tls,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -185,6 +188,7 @@ impl ResourceId {
         ResourceId::KeyRng,
         ResourceId::NonceCounter,
         ResourceId::Ota,
+        ResourceId::Tls,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -213,6 +217,7 @@ impl ResourceId {
             ResourceId::KeyRng => CapWire::Simple(17),
             ResourceId::NonceCounter => CapWire::Simple(18),
             ResourceId::Ota => CapWire::Simple(19),
+            ResourceId::Tls => CapWire::Simple(20),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -278,6 +283,7 @@ impl ResourceId {
             17 => Some(ResourceId::KeyRng),
             18 => Some(ResourceId::NonceCounter),
             19 => Some(ResourceId::Ota),
+            20 => Some(ResourceId::Tls),
             _ => None,
         }
     }
@@ -365,6 +371,7 @@ impl ResourceId {
             ResourceId::KeyRng => "key_rng",
             ResourceId::NonceCounter => "nonce_counter",
             ResourceId::Ota => "ota",
+            ResourceId::Tls => "tls",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -394,6 +401,7 @@ impl ResourceId {
             "key_rng" | "keyrng" => Some(ResourceId::KeyRng),
             "nonce_counter" | "noncecounter" => Some(ResourceId::NonceCounter),
             "ota" => Some(ResourceId::Ota),
+            "tls" => Some(ResourceId::Tls),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -828,6 +836,11 @@ pub enum BedrockId {
     HmacSha256Verify,
     KeyDestroyHmacSha256,
     OtaApply,
+    TlsConnect,
+    TlsAccept,
+    TlsRead,
+    TlsWrite,
+    TlsClose,
 }
 
 impl BedrockId {
@@ -893,6 +906,11 @@ impl BedrockId {
         BedrockId::HmacSha256Verify,
         BedrockId::KeyDestroyHmacSha256,
         BedrockId::OtaApply,
+        BedrockId::TlsConnect,
+        BedrockId::TlsAccept,
+        BedrockId::TlsRead,
+        BedrockId::TlsWrite,
+        BedrockId::TlsClose,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -958,6 +976,11 @@ impl BedrockId {
             BedrockId::HmacSha256Verify => "hmac_sha256_verify",
             BedrockId::KeyDestroyHmacSha256 => "key_destroy_hmac_sha256",
             BedrockId::OtaApply => "ota_apply",
+            BedrockId::TlsConnect => "tls_connect",
+            BedrockId::TlsAccept => "tls_accept",
+            BedrockId::TlsRead => "tls_read",
+            BedrockId::TlsWrite => "tls_write",
+            BedrockId::TlsClose => "tls_close",
         }
     }
 
@@ -1035,6 +1058,11 @@ impl BedrockId {
             BedrockId::HmacSha256Verify => "binaric.crypto.hmac_sha256_verify/1",
             BedrockId::KeyDestroyHmacSha256 => "binaric.crypto.key_destroy_hmac_sha256/1",
             BedrockId::OtaApply => "binaric.ota.apply/1",
+            BedrockId::TlsConnect => "binaric.tls.connect/1",
+            BedrockId::TlsAccept => "binaric.tls.accept/1",
+            BedrockId::TlsRead => "binaric.tls.read/1",
+            BedrockId::TlsWrite => "binaric.tls.write/1",
+            BedrockId::TlsClose => "binaric.tls.close/1",
         }
     }
 
@@ -1081,7 +1109,16 @@ impl BedrockId {
             | BedrockId::AeadOpenAes256Gcm
             | BedrockId::HmacSha256Sign
             | BedrockId::HmacSha256Verify
-            | BedrockId::OtaApply => CapLaw::Preserve,
+            | BedrockId::OtaApply
+            | BedrockId::TlsRead
+            | BedrockId::TlsWrite => CapLaw::Preserve,
+            BedrockId::TlsConnect | BedrockId::TlsAccept => CapLaw::MintDerived {
+                parent: ResourceId::Conn,
+                child: ResourceId::Tls,
+            },
+            BedrockId::TlsClose => CapLaw::Destroy {
+                target: ResourceId::Tls,
+            },
             BedrockId::StreamClose => CapLaw::Destroy {
                 target: ResourceId::Stdout,
             },
@@ -1268,6 +1305,11 @@ impl BedrockId {
                 vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha256))]
             }
             BedrockId::OtaApply => vec![Type::Cap(ResourceId::Ota), Type::Bytes],
+            BedrockId::TlsConnect => vec![Type::Cap(ResourceId::Conn), Type::Bytes],
+            BedrockId::TlsAccept => vec![Type::Cap(ResourceId::Conn)],
+            BedrockId::TlsRead => vec![Type::Cap(ResourceId::Tls), Type::I64],
+            BedrockId::TlsWrite => vec![Type::Cap(ResourceId::Tls), Type::Bytes],
+            BedrockId::TlsClose => vec![Type::Cap(ResourceId::Tls)],
         }
     }
 
@@ -1449,6 +1491,17 @@ impl BedrockId {
                 vec![close_sum(ResourceId::Key(KeyAlg::HmacSha256))]
             }
             BedrockId::OtaApply => vec![Type::Cap(ResourceId::Ota), Type::Bool, Type::I64],
+            BedrockId::TlsConnect | BedrockId::TlsAccept => {
+                vec![Type::Cap(ResourceId::Conn), open_sum(ResourceId::Tls)]
+            }
+            BedrockId::TlsRead => vec![
+                Type::Cap(ResourceId::Tls),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::TlsWrite => vec![Type::Cap(ResourceId::Tls), Type::Bool, Type::I64],
+            BedrockId::TlsClose => vec![close_sum(ResourceId::Tls)],
         }
     }
 
@@ -1510,6 +1563,12 @@ impl BedrockId {
             | BedrockId::HmacSha256Verify
             | BedrockId::KeyDestroyHmacSha256 => EffectMask::CRYPTO,
             BedrockId::OtaApply => EffectMask::HW,
+            // Sealed TLS: network I/O and cryptography both.
+            BedrockId::TlsConnect
+            | BedrockId::TlsAccept
+            | BedrockId::TlsRead
+            | BedrockId::TlsWrite
+            | BedrockId::TlsClose => EffectMask(EffectMask::NET.0 | EffectMask::CRYPTO.0),
         }
     }
 

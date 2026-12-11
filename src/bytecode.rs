@@ -61,6 +61,11 @@ pub enum BedrockExtOp {
     HmacSha256Verify = 45,
     KeyDestroyHmacSha256 = 46,
     OtaApply = 47,
+    TlsConnect = 48,
+    TlsAccept = 49,
+    TlsRead = 50,
+    TlsWrite = 51,
+    TlsClose = 52,
 }
 
 impl BedrockExtOp {
@@ -114,6 +119,11 @@ impl BedrockExtOp {
             45 => Some(Self::HmacSha256Verify),
             46 => Some(Self::KeyDestroyHmacSha256),
             47 => Some(Self::OtaApply),
+            48 => Some(Self::TlsConnect),
+            49 => Some(Self::TlsAccept),
+            50 => Some(Self::TlsRead),
+            51 => Some(Self::TlsWrite),
+            52 => Some(Self::TlsClose),
             _ => None,
         }
     }
@@ -168,6 +178,11 @@ impl BedrockExtOp {
             BedrockId::HmacSha256Verify => Some(Self::HmacSha256Verify),
             BedrockId::KeyDestroyHmacSha256 => Some(Self::KeyDestroyHmacSha256),
             BedrockId::OtaApply => Some(Self::OtaApply),
+            BedrockId::TlsConnect => Some(Self::TlsConnect),
+            BedrockId::TlsAccept => Some(Self::TlsAccept),
+            BedrockId::TlsRead => Some(Self::TlsRead),
+            BedrockId::TlsWrite => Some(Self::TlsWrite),
+            BedrockId::TlsClose => Some(Self::TlsClose),
             _ => None,
         }
     }
@@ -222,6 +237,11 @@ impl BedrockExtOp {
             Self::HmacSha256Verify => BedrockId::HmacSha256Verify,
             Self::KeyDestroyHmacSha256 => BedrockId::KeyDestroyHmacSha256,
             Self::OtaApply => BedrockId::OtaApply,
+            Self::TlsConnect => BedrockId::TlsConnect,
+            Self::TlsAccept => BedrockId::TlsAccept,
+            Self::TlsRead => BedrockId::TlsRead,
+            Self::TlsWrite => BedrockId::TlsWrite,
+            Self::TlsClose => BedrockId::TlsClose,
         }
     }
 }
@@ -3230,6 +3250,7 @@ fn exec_vm_bedrock_ext(
         | BedrockId::FsClose
         | BedrockId::NetScopedClose
         | BedrockId::ConnClose
+        | BedrockId::TlsClose
         | BedrockId::ListenerClose
         | BedrockId::KeyDestroyMlDsa87
         | BedrockId::KeyDestroyEd25519
@@ -3701,6 +3722,85 @@ fn exec_vm_bedrock_ext(
                 Value::Cap {
                     resource: ResourceId::Conn,
                     token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(n_or_err), image, pc)?;
+        }
+        BedrockId::TlsConnect | BedrockId::TlsAccept => {
+            let name = bid.name();
+            let ctok = read_cap(regs, inputs[0], ResourceId::Conn, image, pc, name)?;
+            check_live(tracker, ResourceId::Conn, ctok)?;
+            let server_name = if bid == BedrockId::TlsConnect {
+                Some(read_bytes(
+                    regs,
+                    inputs[1],
+                    image,
+                    pc,
+                    "TlsConnect server_name",
+                )?)
+            } else {
+                None
+            };
+            let variants = get_sum_variants()?;
+            let ttok = tracker.alloc_id();
+            let (ok, err) = match &server_name {
+                Some(n) => host.tls_connect(ctok, n, ttok),
+                None => host.tls_accept(ctok, ttok),
+            };
+            if ok {
+                tracker.mint_live(ResourceId::Tls, ttok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Tls, ok, ttok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::TlsRead => {
+            let ttok = read_cap(regs, inputs[0], ResourceId::Tls, image, pc, "TlsRead")?;
+            check_live(tracker, ResourceId::Tls, ttok)?;
+            let max_len = read_i64(regs, inputs[1], image, pc, "TlsRead max_len")?;
+            let (ok, data, err) = host.tls_read(ttok, max_len);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Tls,
+                    token_id: ttok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::TlsWrite => {
+            let ttok = read_cap(regs, inputs[0], ResourceId::Tls, image, pc, "TlsWrite")?;
+            check_live(tracker, ResourceId::Tls, ttok)?;
+            let data = read_bytes(regs, inputs[1], image, pc, "TlsWrite data")?;
+            let (ok, n_or_err) = host.tls_write(ttok, &data);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Tls,
+                    token_id: ttok,
                 },
                 image,
                 pc,

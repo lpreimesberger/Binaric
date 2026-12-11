@@ -358,7 +358,7 @@ Design points, all agreed *(G, Ge)*:
 
 ### TLS, sealed (v0.8b)
 
-> **Status: in progress (v0.8b).** Host engines (interp/BIRC over `OsHost`); LLVM and the `no_std` VM refuse or return `ENOSYS` for now.
+> **Status: shipped v0.8b.** interp and BIRC over `OsHost` (graph-to-graph handshake on loopback: `tests/phase18b_tls_e2e.rs`; `X25519MLKEM768` negotiation asserted in `binaric-crypto-rt`'s `tls` tests); the `no_std` VM validates the ops (`ENOSYS` from its default host); LLVM refuses. `binaric run <bundle>` takes `--tls-ca`, `--tls-cert`, `--tls-key`.
 
 TLS ships as **sealed contracts implemented in `binaric-crypto-rt`** (rustls, aws-lc-rs provider: TLS 1.3 + 1.2, hybrid `X25519MLKEM768` key exchange offered first), not as a graph. The record layer needs per-record nonces (`iv ^ seq`), which our rule against caller-supplied nonces forbids in graph form, and nobody should hand-roll a handshake in a graph *(review r1)*. It is still a library in the sense that matters: it sits *on top of* `Cap<Conn>` and adds no new authority.
 
@@ -367,7 +367,7 @@ TLS ships as **sealed contracts implemented in `binaric-crypto-rt`** (rustls, aw
 | `tls_connect` | `(Cap<Conn>, Bytes server_name) -> (Cap<Conn>, Sum[(Cap<Tls>), (I64 err)])` | `MintDerived{Conn -> Tls}` | `NET \| CRYPTO` |
 | `tls_accept` | `(Cap<Conn>) -> (Cap<Conn>, Sum[(Cap<Tls>), (I64 err)])` | `MintDerived{Conn -> Tls}` | `NET \| CRYPTO` |
 | `tls_read` | `(Cap<Tls>, I64 max) -> (Cap<Tls>, Bool, Bytes, I64 err)` | `Preserve` | `NET \| CRYPTO` |
-| `tls_write` | `(Cap<Tls>, Bytes) -> (Cap<Tls>, Bool, I64 err)` | `Preserve` | `NET \| CRYPTO` |
+| `tls_write` | `(Cap<Tls>, Bytes) -> (Cap<Tls>, Bool, I64)` (bytes written, or errno; as `conn_write`) | `Preserve` | `NET \| CRYPTO` |
 | `tls_close` | `(Cap<Tls>) -> Sum[(), (Cap<Tls>, I64 err)]` | `Destroy{Tls}` | `NET \| CRYPTO` |
 
 - **No dropped streams.** The handshake is `MintDerived`: the `Cap<Conn>` always comes back, so a failed handshake hands the program its connection to `conn_close` (the host has already shut its socket down; further `conn_*` fail). A linear `Conn` can never be silently dropped *(the unanimous requirement)*.

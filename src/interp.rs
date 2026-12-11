@@ -470,6 +470,25 @@ pub trait HostEnv {
     fn conn_write(&mut self, _conn_tok: u64, _data: &[u8]) -> (bool, i64) {
         (false, 38)
     }
+    /// Sealed TLS client handshake over `conn_tok` (v0.8b). On success the host binds
+    /// session `new_tok` to the connection and marks the `Conn` busy (`EBUSY` 16 for
+    /// `conn_*`) until `cap_close(Tls, new_tok)`. On failure the `Conn` stays the
+    /// program's to close. Trust roots are host policy. Default: no TLS (`ENOSYS`).
+    fn tls_connect(&mut self, _conn_tok: u64, _server_name: &[u8], _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Sealed TLS server handshake with the host's configured identity (`ENOENT` 2 if none).
+    fn tls_accept(&mut self, _conn_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Up to `max_len` plaintext bytes; `(false, [], errno)` on failure.
+    fn tls_read(&mut self, _tls_tok: u64, _max_len: i64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    /// Like `conn_write`: `(true, bytes_written)` or `(false, errno)`.
+    fn tls_write(&mut self, _tls_tok: u64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
     fn udp_send(&mut self, _net_tok: u64, _host: &[u8], _port: i64, _data: &[u8]) -> (bool, i64) {
         (false, 38)
     }
@@ -2866,6 +2885,76 @@ fn eval_bedrock_call(
         ),
         BedrockId::ConnClose => {
             eval_destroy_bedrock(ResourceId::Conn, "ConnClose", inputs, host, tracker)
+        }
+        BedrockId::TlsClose => {
+            eval_destroy_bedrock(ResourceId::Tls, "TlsClose", inputs, host, tracker)
+        }
+        BedrockId::TlsConnect | BedrockId::TlsAccept => {
+            let name = id.name();
+            let want = id.input_types().len();
+            if inputs.len() != want {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected {want} inputs"
+                )));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Conn, name)?;
+            tracker.require_live(ResourceId::Conn, ctok)?;
+            let ttok = tracker.alloc_id();
+            let (ok, err) = if id == BedrockId::TlsConnect {
+                let server_name = extract_bytes(&inputs[1], name, 1)?;
+                host.tls_connect(ctok, server_name, ttok)
+            } else {
+                host.tls_accept(ctok, ttok)
+            };
+            if ok {
+                tracker.mint_live(ResourceId::Tls, ttok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                make_mint_sum(ResourceId::Tls, ok, ttok, None, err),
+            ])
+        }
+        BedrockId::TlsRead => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "TlsRead expected 2 inputs".into(),
+                ));
+            }
+            let ttok = extract_cap(&inputs[0], ResourceId::Tls, "TlsRead")?;
+            tracker.require_live(ResourceId::Tls, ttok)?;
+            let max_len = extract_i64(&inputs[1], "TlsRead", 1)?;
+            let (ok, data, err) = host.tls_read(ttok, max_len);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Tls,
+                    token_id: ttok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::TlsWrite => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "TlsWrite expected 2 inputs".into(),
+                ));
+            }
+            let ttok = extract_cap(&inputs[0], ResourceId::Tls, "TlsWrite")?;
+            tracker.require_live(ResourceId::Tls, ttok)?;
+            let data = extract_bytes(&inputs[1], "TlsWrite", 1)?;
+            let (ok, n_or_err) = host.tls_write(ttok, data);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Tls,
+                    token_id: ttok,
+                },
+                Value::Bool(ok),
+                Value::I64(n_or_err),
+            ])
         }
         BedrockId::ListenerClose => {
             eval_destroy_bedrock(ResourceId::Listener, "ListenerClose", inputs, host, tracker)

@@ -1,5 +1,6 @@
 use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, TraceRecord};
 use crate::ir::{ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
+use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -146,6 +147,11 @@ pub struct OsHost {
     open_files: BTreeMap<u64, File>,
     listeners: BTreeMap<u64, TcpListener>,
     conns: BTreeMap<u64, TcpStream>,
+    tls_cfg: TlsConfig,
+    /// tls tok -> (underlying conn tok, session)
+    tls_sessions: BTreeMap<u64, (u64, TlsSession)>,
+    /// Conns owned by a live TLS session (plaintext access is EBUSY).
+    tls_busy: BTreeSet<u64>,
     udp_socks: BTreeMap<u64, UdpSocket>,
     scoped_policies: BTreeMap<u64, NetPolicy>,
     root_open_err: Option<i64>,
@@ -181,6 +187,9 @@ impl OsHost {
             open_files: BTreeMap::new(),
             listeners: BTreeMap::new(),
             conns: BTreeMap::new(),
+            tls_cfg: TlsConfig::new(),
+            tls_sessions: BTreeMap::new(),
+            tls_busy: BTreeSet::new(),
             udp_socks: BTreeMap::new(),
             scoped_policies: BTreeMap::new(),
             root_open_err: None,
@@ -192,6 +201,72 @@ impl OsHost {
         let mut h = Self::new();
         h.fs_root_path = Some(root.into());
         h
+    }
+
+    /// Trust an extra CA (PEM file) for `tls_connect`, on top of the Mozilla roots.
+    pub fn with_tls_ca_pem(mut self, path: &str) -> Result<Self, String> {
+        self.tls_cfg.add_ca_pem_file(path)?;
+        Ok(self)
+    }
+
+    pub fn with_tls_ca_pem_bytes(mut self, pem: &[u8]) -> Result<Self, String> {
+        self.tls_cfg.add_ca_pem(pem)?;
+        Ok(self)
+    }
+
+    pub fn with_tls_ca_der(mut self, der: Vec<u8>) -> Self {
+        self.tls_cfg.add_ca_der(der);
+        self
+    }
+
+    /// Server identity (chain + key) for `tls_accept`, from PEM files.
+    pub fn with_tls_identity_pem(
+        mut self,
+        cert_path: &str,
+        key_path: &str,
+    ) -> Result<Self, String> {
+        self.tls_cfg.set_identity_pem_files(cert_path, key_path)?;
+        Ok(self)
+    }
+
+    pub fn with_tls_identity_pem_bytes(mut self, cert: &[u8], key: &[u8]) -> Result<Self, String> {
+        self.tls_cfg.set_identity_pem(cert, key)?;
+        Ok(self)
+    }
+
+    pub fn with_tls_identity_der(mut self, chain: Vec<Vec<u8>>, key_pkcs8: Vec<u8>) -> Self {
+        self.tls_cfg.set_identity_der(chain, key_pkcs8);
+        self
+    }
+
+    fn tls_start(
+        &mut self,
+        conn_tok: u64,
+        new_tok: u64,
+        make: impl FnOnce(&TlsConfig) -> Result<TlsSession, i64>,
+    ) -> (bool, i64) {
+        if !self.conns.contains_key(&conn_tok) {
+            return (false, 9);
+        }
+        if self.tls_busy.contains(&conn_tok) {
+            return (false, 16);
+        }
+        let mut sess = match make(&self.tls_cfg) {
+            Ok(s) => s,
+            Err(e) => return (false, e),
+        };
+        let stream = self.conns.get_mut(&conn_tok).expect("checked above");
+        match sess.handshake(stream) {
+            Ok(()) => {
+                self.tls_sessions.insert(new_tok, (conn_tok, sess));
+                self.tls_busy.insert(conn_tok);
+                (true, 0)
+            }
+            Err(e) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                (false, e)
+            }
+        }
     }
 
     fn root_path(&self, tok: u64) -> Result<&Path, i64> {
@@ -210,6 +285,7 @@ impl Drop for OsHost {
         self.open_files.clear();
         self.fs_roots.clear();
         self.listeners.clear();
+        self.tls_sessions.clear();
         self.conns.clear();
         self.udp_socks.clear();
         self.scoped_policies.clear();
@@ -510,7 +586,19 @@ impl HostEnv for OsHost {
             ResourceId::NetScoped => {
                 self.scoped_policies.remove(&token_id);
             }
+            ResourceId::Tls => {
+                let Some((conn_tok, mut sess)) = self.tls_sessions.remove(&token_id) else {
+                    return (false, 9);
+                };
+                if let Some(stream) = self.conns.get_mut(&conn_tok) {
+                    sess.close(stream);
+                }
+                self.tls_busy.remove(&conn_tok);
+            }
             ResourceId::Conn => {
+                if self.tls_busy.contains(&token_id) {
+                    return (false, 16);
+                }
                 self.conns.remove(&token_id);
             }
             ResourceId::Listener => {
@@ -907,6 +995,9 @@ impl HostEnv for OsHost {
         if max_len < 0 {
             return (false, Vec::new(), 22);
         }
+        if self.tls_busy.contains(&conn_tok) {
+            return (false, Vec::new(), 16);
+        }
         let Some(stream) = self.conns.get_mut(&conn_tok) else {
             return (false, Vec::new(), 9);
         };
@@ -922,12 +1013,62 @@ impl HostEnv for OsHost {
     }
 
     fn conn_write(&mut self, conn_tok: u64, data: &[u8]) -> (bool, i64) {
+        if self.tls_busy.contains(&conn_tok) {
+            return (false, 16);
+        }
         let Some(stream) = self.conns.get_mut(&conn_tok) else {
             return (false, 9);
         };
         match stream.write(data) {
             Ok(n) => (true, n as i64),
             Err(e) => (false, errno_of(&e)),
+        }
+    }
+
+    fn tls_connect(&mut self, conn_tok: u64, server_name: &[u8], new_tok: u64) -> (bool, i64) {
+        self.tls_start(conn_tok, new_tok, |cfg| {
+            let cc = cfg.client_config().map_err(|_| 71)?;
+            TlsSession::client(&cc, server_name)
+        })
+    }
+
+    fn tls_accept(&mut self, conn_tok: u64, new_tok: u64) -> (bool, i64) {
+        if !self.tls_cfg.has_identity() {
+            return (false, 2);
+        }
+        self.tls_start(conn_tok, new_tok, |cfg| {
+            let sc = cfg.server_config().map_err(|_| 71)?;
+            TlsSession::server(&sc)
+        })
+    }
+
+    fn tls_read(&mut self, tls_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {
+        if max_len < 0 {
+            return (false, Vec::new(), 22);
+        }
+        let Some((conn_tok, sess)) = self.tls_sessions.get_mut(&tls_tok) else {
+            return (false, Vec::new(), 9);
+        };
+        let Some(stream) = self.conns.get_mut(conn_tok) else {
+            return (false, Vec::new(), 9);
+        };
+        let cap = (max_len as usize).min(16 * 1024 * 1024);
+        match sess.read(stream, cap) {
+            Ok(b) => (true, b, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn tls_write(&mut self, tls_tok: u64, data: &[u8]) -> (bool, i64) {
+        let Some((conn_tok, sess)) = self.tls_sessions.get_mut(&tls_tok) else {
+            return (false, 9);
+        };
+        let Some(stream) = self.conns.get_mut(conn_tok) else {
+            return (false, 9);
+        };
+        match sess.write(stream, data) {
+            Ok(n) => (true, n as i64),
+            Err(e) => (false, e),
         }
     }
 

@@ -175,6 +175,8 @@ pub enum ResourceId {
     NonceCounter,
     /// May submit updates to `ota_apply` (HW tier).
     Ota,
+    /// A TLS session layered over a `Conn` (v0.8b; simple wire code 20).
+    Tls,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -221,6 +223,7 @@ impl ResourceId {
             17 => Ok(Self::KeyRng),
             18 => Ok(Self::NonceCounter),
             19 => Ok(Self::Ota),
+            20 => Ok(Self::Tls),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -1818,6 +1821,18 @@ pub trait EmbedHost {
         (false, 0, 38)
     }
     fn conn_write(&mut self, _conn_tok: u64, _data: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    fn tls_connect(&mut self, _conn_tok: u64, _server_name: &[u8], _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn tls_accept(&mut self, _conn_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn tls_read(&mut self, _tls_tok: u64, _max_len: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn tls_write(&mut self, _tls_tok: u64, _data: &[u8]) -> (bool, i64) {
         (false, 38)
     }
     fn udp_send(&mut self, _net_tok: u64, _host: &[u8], _port: i64, _data: &[u8]) -> (bool, i64) {
@@ -3916,6 +3931,36 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_HW,
             sum: ExtSumSpec::None,
         },
+        48 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 2,
+            effect: EFFECT_NET | EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(ResourceId::Tls),
+        },
+        49 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_NET | EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(ResourceId::Tls),
+        },
+        50 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_NET | EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        51 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_NET | EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        52 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_NET | EFFECT_CRYPTO,
+            sum: ExtSumSpec::Close(ResourceId::Tls),
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -4423,7 +4468,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 },
             )?;
         }
-        1 | 2 | 3 | 6 | 10 | 22 | 25 | 26 | 34 | 38 | 42 | 46 => {
+        1 | 2 | 3 | 6 | 10 | 22 | 25 | 26 | 34 | 38 | 42 | 46 | 52 => {
             let ExtSumSpec::Close(target) = spec.sum else {
                 return Err(EmbedError::BadOpcode(op_byte));
             };
@@ -5580,6 +5625,129 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(code))?;
+        }
+        48 | 49 => {
+            // TlsConnect / TlsAccept
+            let ctok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Conn,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Conn, ctok)?;
+            let name_slot = if op_byte == 48 {
+                Some(read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?)
+            } else {
+                None
+            };
+            let ttok = ledger.alloc_id();
+            let (ok, err) = match name_slot {
+                Some(slot) => {
+                    let name = resolve_bytes_ref(slot, image, scratch, pc_u32)?;
+                    host.tls_connect(ctok, name, ttok)
+                }
+                None => host.tls_accept(ctok, ttok),
+            };
+            if ok {
+                ledger.mint_live(ResourceId::Tls, ttok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Tls,
+                    ok,
+                    child_tok: ttok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        50 => {
+            // TlsRead
+            let ttok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Tls,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Tls, ttok)?;
+            let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let max_avail = STR_BUF.saturating_sub(off);
+            let req_cap = if max_l <= 0 {
+                0
+            } else {
+                usize::try_from(max_l).unwrap_or(max_avail).min(max_avail)
+            };
+            let (ok, written, err) =
+                host.tls_read(ttok, max_l, &mut scratch.str_arena[off..off + req_cap]);
+            if written > req_cap {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Tls,
+                    token_id: ttok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        51 => {
+            // TlsWrite
+            let ttok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Tls,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Tls, ttok)?;
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let (ok, n_or_err) = host.tls_write(ttok, data);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Tls,
+                    token_id: ttok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[2],
+                SlotVal::I64(n_or_err),
+            )?;
         }
         other => return Err(EmbedError::BadOpcode(other)),
     }

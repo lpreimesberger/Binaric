@@ -491,6 +491,16 @@ fn lower_region(
                 }
             }
             NodeKind::BedrockCall(bedrock) => match bedrock {
+                BedrockId::TlsConnect
+                | BedrockId::TlsAccept
+                | BedrockId::TlsRead
+                | BedrockId::TlsWrite
+                | BedrockId::TlsClose => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "{} (sealed TLS) has no native lowering yet; use the interpreter or BIRC",
+                        bedrock.name()
+                    )));
+                }
                 BedrockId::OtaApply => {
                     return Err(LlvmError::Unsupported(
                         "ota_apply has no native host target; use BIRC/embed".to_string(),
@@ -2668,6 +2678,7 @@ fn res_code(r: ResourceId) -> i32 {
         | ResourceId::Display(n)
         | ResourceId::Dir(n) => 1000 + i32::from(n),
         ResourceId::Ota => 23,
+        ResourceId::Tls => 24,
     }
 }
 

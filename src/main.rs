@@ -111,7 +111,7 @@ fn usage() -> String {
         "  binaric run <file.sexpr> <n>",
         "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -329,6 +329,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut granted_hw: Vec<ResourceId> = Vec::new();
     let mut policy_path: Option<PathBuf> = None;
     let mut ota_stage: Option<PathBuf> = None;
+    let mut tls_cas: Vec<String> = Vec::new();
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
     let mut require_signed = false;
     let mut fixed_clock_ms: Option<i64> = None;
@@ -400,6 +403,18 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
             "--allow-http" => {
                 grant_http = true;
                 i += 1;
+            }
+            "--tls-ca" | "--tls-cert" | "--tls-key" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{} requires a PEM path", args[i]))?
+                    .clone();
+                match args[i].as_str() {
+                    "--tls-ca" => tls_cas.push(v),
+                    "--tls-cert" => tls_cert = Some(v),
+                    _ => tls_key = Some(v),
+                }
+                i += 2;
             }
             "--allow-crypto" => {
                 grant_crypto = true;
@@ -596,6 +611,14 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     host.trace_out_path = trace_out;
     host.ota_policy = policy;
     host.ota_stage_path = ota_stage;
+    for ca in &tls_cas {
+        host = host.with_tls_ca_pem(ca)?;
+    }
+    match (&tls_cert, &tls_key) {
+        (Some(c), Some(k)) => host = host.with_tls_identity_pem(c, k)?,
+        (None, None) => {}
+        _ => return Err("--tls-cert and --tls-key must be given together".to_string()),
+    }
     if let Some(ref kv_path) = kv_spec {
         if kv_path != ":memory:" && Path::new(kv_path).exists() {
             let kv_raw = fs::read(kv_path)

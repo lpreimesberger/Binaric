@@ -84,7 +84,7 @@ enum BootApp {
     /// `echo_tick`, a repeat-the-sequence memory game (touch, speaker, LED, display).
     Echo,
 }
-const BOOT_APP: BootApp = BootApp::Echo;
+const BOOT_APP: BootApp = BootApp::Sketch;
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 

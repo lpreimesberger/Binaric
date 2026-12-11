@@ -81,8 +81,8 @@ Earlier revisions (kept as apps and in `phase14`):
 
 `BOOT_APP` in `src/bin/main.rs` picks what runs after the boot checks (steps 1-4):
 
-- `BootApp::Echo` (the default): `echo_tick`, below.
-- `BootApp::Sketch` (quiet mode): `sketch_tick`, with no sound at all. Sketch draws
+- `BootApp::Echo`: `echo_tick`, below.
+- `BootApp::Sketch` (quiet mode, the default): `sketch_tick`, with no sound at all. Sketch draws
   "Binaric / on ESP32-S3" and two hint lines in the built-in font, a yellow dot wherever a
   finger is, and a live `x=... y=...` readout at the bottom. Two fingers clear the canvas (the
   app redraws its first frame while `count == 2`). Text and one-off rectangles are skipped on

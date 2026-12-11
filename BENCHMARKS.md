@@ -387,3 +387,17 @@ Executed `5` deterministic runs per ELF under `qemu-system-riscv32 -machine virt
 2. **Remaining Gap & Post-POC Roadmap (`v0.5+`):**
    * **Zero-Shot Pre-Training Asymmetry:** Even after `v0.4` cut `fast_tier` output tokens by ~35%, stock weights still give Node.js/Python ~`15.4K–27.5K` `WorkTok` (vs Binaric `27.3K–43.5K`) and protect Node/Python on tiny `lite_tier` models because LLMs memorize `http.createServer` / `HTTPServer` from billions of training tokens. Binaric's own fast deterministic checker (`~1 ms`) makes generating a clean, synthetic verified graph/trace fine-tuning corpus straightforward.
    * **Next Milestones (`v0.5+`):** Binary Bedrock contracts + algebraic data/buffer primitives, synthetic verified `EditTrace` / `v0.4` fine-tuning corpus generator, hardware ESP32-S3/C3 Xtensa/RISC-V Wi-Fi/MQTT OTA transport integration, keep-alive/pooled HTTP worker mode, and DWARF native crash provenance.
+
+### Baseline refresh (2026-12-11)
+
+| Metric | Old | New |
+| :--- | ---: | ---: |
+| `flash_bytes` | 25,942 | 65,577 |
+| `static_sram_bytes` | 4,728 | 5,848 |
+| `peak_stack_bytes` | 14,868 | 26,928 |
+| `peak_regs` | 44 | 22 |
+| `ctrl_1000_minstret` | 29,808,014 | 38,434,014 |
+| `filter_minstret` | 9,252,104 | 9,893,928 |
+| `pure_ota_minstret` | 23,479 | 33,730 |
+
+The growth since Phase 5 is the hardware contracts (v0.7b) and the built-in 5x7 font in `binaric-embed`; register allocation (fb97241) halved `peak_regs`.

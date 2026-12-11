@@ -1,7 +1,7 @@
 {
   "format": "binaric-board/1",
   "board": "freenove-fnk0104",
-  "note": "Freenove FNK0104 ESP32-S3 2.8in display (ILI9341 SPI LCD, FT6336G touch, ES8311 codec + amp, WS2812 on IO42, microSD on SDMMC). GPIO45 is the LCD backlight: a strapping pin, but only sampled at reset, so it is grantable here. Audio: MCLK 4, BCLK 5, WS 7, DOUT 8, DIN 6, amp enable 1 (active low); I2C SDA 16 / SCL 15 shared by codec and touch. Free header pins: 2, 3, 14, 21.",
+  "note": "Freenove FNK0104 ESP32-S3 2.8in display (ILI9341 SPI LCD, FT6336G touch, ES8311 codec + amp, WS2812 on IO42, microSD on SDMMC). GPIO45 is the LCD backlight (firmware/esp32s3 maps pwm:0 to it, LEDC 5 kHz): a strapping pin, but only sampled at reset, so it is grantable here. Audio: MCLK 4, BCLK 5, WS 7, DOUT 8, DIN 6, amp enable 1 (active low); I2C SDA 16 / SCL 15 shared by codec and touch. Free header pins: 2, 3, 14, 21.",
   "gpio": [[0, 21], [26, 48]],
   "pwm_channels": 8,
   "i2c_buses": 2,

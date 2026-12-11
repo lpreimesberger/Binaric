@@ -1,7 +1,8 @@
 //! The ESP32-S3 firmware (`firmware/esp32s3`) embeds committed `.birc` images. These tests keep
 //! them honest on the host: each image must be exactly what its `.sexpr` compiles to, and the
-//! firmware's compiled-in policy (effects `HW`, pin 45 only) must accept the blink apps and
-//! reject the rogue one, with the same `#![no_std]` VM the board runs.
+//! firmware's compiled-in policy (effect `HW`, cap `pwm:0`, no pins) must accept the breathing
+//! apps and reject the pin apps, with the same `#![no_std]` VM the board runs. The GPIO blink
+//! apps are still checked under their own pin-45 policy (the previous firmware revision).
 
 use binaric::bytecode::compile_to_bytecode;
 use binaric::hash::canonicalize_and_hash;
@@ -12,9 +13,9 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 3] = ["blink_tick", "blink_tick_v2", "rogue_pin"];
+const APPS: [&str; 5] = ["blink_tick", "blink_tick_v2", "rogue_pin", "breathe_tick", "breathe_tick_v2"];
 
-/// Mirror of the firmware's compiled-in policy (`firmware/esp32s3/src/bin/main.rs`).
+/// Pin-45 policy used by the GPIO blink revision of the firmware.
 const GRANTS: HwGrants = HwGrants {
     pins: PinSet::NONE.with(45),
     pwm: 0,
@@ -116,4 +117,87 @@ fn esp32s3_policy_runs_blink_rejects_rogue_and_hot_swaps() {
     // Same images on a device that grants no pins: nothing installs.
     let mut locked: OtaSlotManager<512> = OtaSlotManager::new(EFFECT_HW);
     assert_eq!(locked.install_initial(&v1).unwrap_err(), EmbedError::PinDenied(45));
+}
+
+/// Mirror of the firmware's compiled-in policy (`firmware/esp32s3/src/bin/main.rs`).
+const BREATHE_GRANTS: HwGrants = HwGrants {
+    pins: PinSet::NONE,
+    pwm: 1,
+    i2c: 0,
+    spi: 0,
+};
+
+#[derive(Default)]
+struct PwmHost {
+    duties: Vec<i64>,
+}
+
+impl EmbedHost for PwmHost {
+    fn stdout_write(&mut self, _msg: &str) {}
+    fn kv_get(&mut self, _key: &str) -> i64 {
+        0
+    }
+    fn kv_put(&mut self, _key: &str, _val: i64) {}
+    fn clock_now_ms(&mut self) -> i64 {
+        0
+    }
+    fn pwm_set(&mut self, ch: u16, freq_hz: i64, duty_bp: i64) -> (bool, i64) {
+        assert_eq!((ch, freq_hz), (0, 5000));
+        assert!((0..=10_000).contains(&duty_bp));
+        self.duties.push(duty_bp);
+        (true, 0)
+    }
+}
+
+fn breathe(mgr: &mut OtaSlotManager<512>, host: &mut PwmHost, ticks: &[i64]) {
+    let mut scratch: VmScratch<32, 64> = VmScratch::new();
+    for &t in ticks {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let res = vm_exec(
+            &img,
+            &[HostArg::Cap(ResourceId::Pwm(0)), HostArg::I64(t)],
+            host,
+            &SliceResolver(&[]),
+            &mut scratch,
+            10_000,
+        )
+        .unwrap();
+        assert!(matches!(
+            res.as_slice(),
+            [HostResult::Cap(ResourceId::Pwm(0)), HostResult::Bool(true), HostResult::I64(0)]
+        ));
+        mgr.end_frame_quiescent();
+    }
+}
+
+#[test]
+fn esp32s3_breathing_backlight_policy_and_curve() {
+    let mut mgr: OtaSlotManager<512> = OtaSlotManager::new(EFFECT_HW).with_hw(BREATHE_GRANTS);
+
+    // The backlight is granted as a PWM channel, not as a raw pin.
+    assert_eq!(mgr.install_initial(&birc("blink_tick")).unwrap_err(), EmbedError::PinDenied(45));
+    mgr.install_initial(&birc("breathe_tick")).unwrap();
+    assert_eq!(mgr.apply_ota(&birc("rogue_pin")).unwrap_err(), EmbedError::PinDenied(6));
+
+    // Triangle wave (period 64 ticks), squared: the values the board logs.
+    let mut host = PwmHost::default();
+    breathe(&mut mgr, &mut host, &[0, 16, 31, 32, 40, 48, 63, 64]);
+    assert_eq!(host.duties, [0, 2560, 9610, 9610, 5290, 2250, 0, 0]);
+
+    // v2 breathes twice as fast.
+    assert!(matches!(
+        mgr.apply_ota(&birc("breathe_tick_v2")),
+        Ok(OtaApplyOutcome::SwappedImmediately(_))
+    ));
+    host.duties.clear();
+    breathe(&mut mgr, &mut host, &[320, 336, 352]);
+    assert_eq!(host.duties, [0, 9610, 0]);
+
+    // A device that grants no PWM channel refuses the breathing app.
+    let mut locked: OtaSlotManager<512> = OtaSlotManager::new(EFFECT_HW);
+    assert!(matches!(
+        locked.install_initial(&birc("breathe_tick")).unwrap_err(),
+        EmbedError::HwDenied { .. }
+    ));
 }

@@ -1,0 +1,7 @@
+(program [hw] ((%p (cap pin:6)) (%t i64)) -> ((cap pin:6) bool)
+  (%one (const i64 1))
+  (%b (prim bitand %t %one))
+  (%lvl (prim eq %b %one))
+  (%p1 (periph gpio_set 6 %p %lvl))
+  ((%p2 %r) (periph gpio_get 6 %p1))
+  (results %p2 %r))

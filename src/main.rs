@@ -2760,13 +2760,31 @@ fn parse_target_cli_opts<'a>(
 }
 
 fn cmd_bytecode(args: &[String]) -> Result<(), String> {
-    let usage_msg = "usage: binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--run <args...>]";
+    let usage_msg = "usage: binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]";
     let run_pos = args.iter().position(|a| a == "--run");
     let head_args = match run_pos {
         Some(idx) => &args[..idx],
         None => args,
     };
-    let opts = parse_target_cli_opts(head_args, false, usage_msg)?;
+    // `--emit <path>` writes the exec-only BIRC image (what an MCU embeds or receives OTA).
+    let mut emit_path: Option<&str> = None;
+    let mut rest: Vec<String> = Vec::with_capacity(head_args.len());
+    let mut i = 0;
+    while i < head_args.len() {
+        if head_args[i] == "--emit" {
+            emit_path = Some(
+                head_args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| usage_msg.to_string())?,
+            );
+            i += 2;
+        } else {
+            rest.push(head_args[i].clone());
+            i += 1;
+        }
+    }
+    let opts = parse_target_cli_opts(&rest, false, usage_msg)?;
 
     let (committed, resolver) = load_target_and_resolver(
         opts.target,
@@ -2776,6 +2794,9 @@ fn cmd_bytecode(args: &[String]) -> Result<(), String> {
     let image = compile_to_bytecode(&committed);
     let exec_bytes = image.to_exec_bytes();
     let full_bytes = image.to_bytes();
+    if let Some(path) = emit_path {
+        std::fs::write(path, &exec_bytes).map_err(|e| format!("write {path}: {e}"))?;
+    }
 
     if let Some(idx) = run_pos {
         let raw_args = &args[idx + 1..];

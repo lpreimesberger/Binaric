@@ -45,7 +45,8 @@ Boot sequence (serial log):
    (C D E G A, 62 px bands with 2 px gaps; high notes at the USB end). Each tick runs
    touch -> draw -> LED -> 40 ms of the note. The pressed key is state: the app returns it
    (7 = none) and the host passes it back, so the app redraws only when it changes (the old
-   key dim, the new one bright).
+   key dim, the new one bright). Verified on the board: colours right, and the lit key is the
+   one under the finger (MADCTL 0x08 lines the panel up with the touch controller).
 6. A two-finger tap hot-swaps `keys_tick_v2` (C minor pentatonic an octave down, magenta to
    lime) at a quiescent boundary; the host restarts the tick count so v2 draws its own keys.
    Another tap goes back to v1.

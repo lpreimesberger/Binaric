@@ -46,7 +46,7 @@ The contracts on the board:
 Errors: out-of-range arguments are `EINVAL`, another instance is `ENXIO`, and an I2C, SPI or RMT
 failure is `EIO`. If the DMA ever runs dry, the stream is restarted and counted as an underrun.
 
-Boot sequence (serial log; steps 5-7 are with `QUIET = false`, see below):
+Boot sequence (serial log; steps 5-7 are with `BOOT_APP = BootApp::Piano`, see below):
 
 1. `es8311: ready`, `ft6336g: ready (vendor id 0x11)`, `ili9341: ready (..., MADCTL 0x48)`.
 2. `install breathe_tick (wants pwm:0): REJECTED HwDenied { family: 3, instance: 0 }`.
@@ -77,14 +77,46 @@ Earlier revisions (kept as apps and in `phase14`):
 - `piano_tick*` was the touch piano without the screen (`touch:0` + `audio:0` + `led:0`;
   orientation and the v2 swap verified on the board).
 
-## Quiet mode
+## Boot app
 
-`QUIET` in `src/bin/main.rs` (on by default) skips the boot jukebox and runs `sketch_tick`
-instead of the piano: no sound at all. Sketch draws "Binaric / on ESP32-S3" and two hint lines
-in the built-in font, a yellow dot wherever a finger is, and a live `x=... y=...` readout at
-the bottom; two fingers clear the canvas (the app redraws its first frame while `count == 2`).
-Text and one-off rectangles are skipped on other ticks by drawing them off-panel, where they
-clip to nothing. Set `QUIET = false` for the jukebox and the piano.
+`BOOT_APP` in `src/bin/main.rs` picks what runs after the boot checks (steps 1-4):
+
+- `BootApp::Echo` (the default): `echo_tick`, below.
+- `BootApp::Sketch` (quiet mode): `sketch_tick`, with no sound at all. Sketch draws
+  "Binaric / on ESP32-S3" and two hint lines in the built-in font, a yellow dot wherever a
+  finger is, and a live `x=... y=...` readout at the bottom. Two fingers clear the canvas (the
+  app redraws its first frame while `count == 2`). Text and one-off rectangles are skipped on
+  other ticks by drawing them off-panel, where they clip to nothing.
+- `BootApp::Piano`: the jukebox and the keys piano (steps 5-7).
+
+## Echo
+
+`echo_tick` (`apps/gen_echo.py`; touch + audio + LED + display) is a repeat-the-sequence memory
+game. There are four pads in the screen's quadrants (teal, orange, violet, lime; G4 C5 E5 G5)
+below a status bar.
+
+1. Tap a pad to start.
+2. The board plays a sequence: each pad lights with its note and the RGB LED in its colour.
+3. Tap the sequence back.
+4. Each round adds one pad. A wrong pad buzzes (110 Hz) and shows the score.
+
+The whole game state is two `i64`s that the app returns and the host passes back:
+
+- the seed, which is the tick count and position of the starting tap;
+- a packed word: phase, length, position and the last pad under the finger. Holding a finger
+  down counts as one press.
+
+The sequence is never stored. Step `i` is `splitmix64(seed + (i + 1) * golden) & 3`. Every
+decision is branch-free arithmetic.
+
+Every tick does the same effects with computed arguments: touch, then status text, a pause, LED
+on, pad bright, the note, LED off, pad dim, and a 20 ms rest. Where nothing should happen, the
+rects are zero-size and the tones are silent. The loop paces itself on the audio queue.
+
+Echo compiles to 3093 B and 343 registers, larger than the other apps. The host gives it its own
+`OtaSlotManager<4096>` and `VmScratch<352, 256>`. The game is replayed on interp, BIRC and the
+`no_std` VM by `phase14` (`esp32s3_echo_plays_a_game`). On the board it runs about 20 ticks a
+second with 0 underruns.
 
 ## Your own song
 

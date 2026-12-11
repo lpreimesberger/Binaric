@@ -70,10 +70,21 @@ static KEYS_V1: &[u8] = include_bytes!("../../apps/keys_tick.birc");
 static KEYS_V2: &[u8] = include_bytes!("../../apps/keys_tick_v2.birc");
 static JUKEBOX: &[u8] = include_bytes!("../../apps/jukebox_tick.birc");
 static SKETCH: &[u8] = include_bytes!("../../apps/sketch_tick.birc");
+static ECHO: &[u8] = include_bytes!("../../apps/echo_tick.birc");
 
-/// Quiet mode: skip the boot jukebox and run the silent `sketch_tick` (touch + display only)
-/// instead of the piano. For when someone nearby would rather not hear the board.
-const QUIET: bool = true;
+/// What the board runs after the boot checks.
+#[allow(dead_code, reason = "one mode is compiled in; the others stay buildable")]
+#[derive(PartialEq, Eq)]
+enum BootApp {
+    /// The boot jukebox, then the keys piano with the two-finger OTA swap.
+    Piano,
+    /// Quiet mode: the silent `sketch_tick` (touch + display only), for when someone nearby
+    /// would rather not hear the board.
+    Sketch,
+    /// `echo_tick`, a repeat-the-sequence memory game (touch, speaker, LED, display).
+    Echo,
+}
+const BOOT_APP: BootApp = BootApp::Echo;
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
@@ -819,8 +830,10 @@ fn main() -> ! {
     if host.rearm_audio().is_err() {
         halt("audio re-arm", EmbedError::ArgMismatch);
     }
-    if QUIET {
-        run_sketch(&mut host, &mut scratch);
+    match BOOT_APP {
+        BootApp::Sketch => run_sketch(&mut host, &mut scratch),
+        BootApp::Echo => run_echo(&mut host),
+        BootApp::Piano => {}
     }
     // The jukebox: one pass of SONG.BIN from the card (its own unit: a different signature).
     let mut juke: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
@@ -943,6 +956,85 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>)
         }
         tick += 1;
         delay.delay_millis(10);
+    }
+}
+
+/// Echo: state in, state out. The app returns (seed, packed state); the host passes both back.
+/// Its tick paces itself on the audio queue (every tick plays at least a 20 ms rest), so there
+/// is no delay here. Echo is bigger than the other apps: it gets its own slot and registers.
+#[allow(
+    clippy::large_stack_frames,
+    reason = "XipImage is a ~4 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
+)]
+fn run_echo(host: &mut Esp32S3Host<'_, '_>) -> ! {
+    let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    let mut scratch: VmScratch<352, 256> = VmScratch::new();
+    match mgr.install_initial(ECHO) {
+        Ok(_) => println!("install echo_tick: OK ({} B) - tap a pad to start", ECHO.len()),
+        Err(e) => halt("install echo_tick", e),
+    }
+    let (mut tick, mut seed, mut state): (i64, i64, i64) = (0, 0, 0);
+    let mut best = 0;
+    loop {
+        let next = match mgr.begin_frame().and_then(|()| mgr.active_image()) {
+            Ok(img) => match vm_exec(
+                &img,
+                &[
+                    HostArg::Cap(ResourceId::Touch(TOUCH)),
+                    HostArg::Cap(ResourceId::Audio(SPEAKER)),
+                    HostArg::Cap(ResourceId::Led(RGB_LED)),
+                    HostArg::Cap(ResourceId::Display(DISPLAY)),
+                    HostArg::I64(tick),
+                    HostArg::I64(seed),
+                    HostArg::I64(state),
+                ],
+                host,
+                &SliceResolver(&[]),
+                &mut scratch,
+                FUEL,
+            ) {
+                Ok(o) => match o.as_slice() {
+                    [.., HostResult::Bool(ok), HostResult::I64(err), HostResult::I64(s0), HostResult::I64(s1)] => {
+                        if !ok {
+                            println!("tick {tick}: echo step failed (errno {err})");
+                        }
+                        Some((*s0, *s1))
+                    }
+                    _ => None,
+                },
+                Err(e) => {
+                    println!("tick {tick}: exec error {e:?}");
+                    None
+                }
+            },
+            Err(e) => {
+                println!("tick {tick}: frame error {e:?}");
+                None
+            }
+        };
+        mgr.end_frame_quiescent();
+        if let Some((s0, s1)) = next {
+            let (was, now, len) = (state & 15, s1 & 15, (s1 >> 4) & 255);
+            if was != now {
+                match now {
+                    1 if was == 0 => println!("tick {tick}: new game (seed {s0:#x})"),
+                    1 => println!("tick {tick}: round {len}"),
+                    3 => {
+                        best = best.max(len - 1);
+                        println!("tick {tick}: miss - score {} (best {best})", len - 1);
+                    }
+                    _ => {}
+                }
+            }
+            (seed, state) = (s0, s1);
+        }
+        if tick % 1000 == 0 {
+            println!(
+                "tick {tick:>6}: notes={} rects={} texts={} underruns={} touch_errors={} regs={}",
+                host.notes, host.rects, host.texts, host.underruns, host.touch_errors, scratch.peak_regs_used
+            );
+        }
+        tick += 1;
     }
 }
 

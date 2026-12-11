@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 15] = [
+const APPS: [&str; 16] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -29,6 +29,7 @@ const APPS: [&str; 15] = [
     "keys_tick_v2",
     "jukebox_tick",
     "sketch_tick",
+    "echo_tick",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
@@ -1094,6 +1095,14 @@ impl EmbedHost for SketchHost {
         self.texts.push(text.to_string());
         (true, 0)
     }
+    fn tone_play(&mut self, _out: u16, _f: i64, _d: i64, _v: i64) -> (bool, i64) {
+        self.events.push("tone");
+        (true, 0)
+    }
+    fn led_write(&mut self, _strip: u16, _rgb: &[u8]) -> (bool, i64) {
+        self.events.push("led");
+        (true, 0)
+    }
 }
 
 #[test]
@@ -1187,4 +1196,136 @@ fn draw_text_style_and_font() {
     });
     let q: u32 = binaric_embed::glyph(b'?').iter().map(|r| r.count_ones()).sum();
     assert_eq!(n as u32, q);
+}
+
+/// Echo's sequence: splitmix64(seed + (k + 1) * golden) & 3, as gen_echo.py emits it.
+fn echo_pad(seed: i64, k: i64) -> i64 {
+    let mut h = (seed as u64).wrapping_add(((k + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((h ^ (h >> 31)) & 3) as i64
+}
+
+fn echo_touch(pad: i64) -> (i64, i64, i64) {
+    (1, 60 + 120 * (pad & 1), 110 + 140 * (pad >> 1))
+}
+
+#[test]
+fn esp32s3_echo_plays_a_game() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost};
+    use binaric::ir::ResourceId as StdId;
+
+    let src = std::fs::read_to_string(app_path("echo_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+    let mut hi = RecordingHost::default();
+    let mut hb = RecordingHost::default();
+    let (mut s0, mut s1) = (0i64, 0i64);
+    let mut t = 0i64;
+    let mut step = |touch: (i64, i64, i64), hi: &mut RecordingHost, hb: &mut RecordingHost| {
+        hi.periph.touch_script.push_back(touch);
+        hb.periph.touch_script.push_back(touch);
+        let args = vec![
+            StdArg::Cap(StdId::Touch(0)),
+            StdArg::Cap(StdId::Audio(0)),
+            StdArg::Cap(StdId::Led(0)),
+            StdArg::Cap(StdId::Display(0)),
+            StdArg::I64(t),
+            StdArg::I64(s0),
+            StdArg::I64(s1),
+        ];
+        let a = exec_with_resolver(&committed, args.clone(), hi, &EmptyResolver, 10_000).unwrap();
+        let b = birc_exec(&image, args, hb, &EmptyResolver, 10_000).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(hi.periph.framebuffer, hb.periph.framebuffer);
+        let [.., StdRes::Bool(ok), StdRes::I64(err), StdRes::I64(n0), StdRes::I64(n1)] = a.as_slice() else { panic!("{a:?}") };
+        assert!(*ok, "err {err}");
+        (s0, s1) = (*n0, *n1);
+        t += 1;
+        (s0, s1)
+    };
+    let none = (0, 0, 0);
+    let phase = |s1: i64| s1 & 15;
+    let status = |h: &RecordingHost| h.periph.texts.last().unwrap().3.clone();
+
+    // Attract: the board is drawn, nothing plays.
+    let (_, s) = step(none, &mut hi, &mut hb);
+    assert_eq!(phase(s), 0);
+    assert_eq!(status(&hi), "tap! score:0 ");
+    assert_eq!(hi.periph.texts[0].3, "ECHO");
+    // A tap starts round 1; the seed is the tap's time and place.
+    let (seed, s) = step(echo_touch(0), &mut hi, &mut hb);
+    assert_eq!(seed, 2_654_435_761 + 60 * 31 + 110);
+    assert_eq!(phase(s), 1);
+    assert_eq!(status(&hi), "watch round1 ");
+    // The board shows one pad (with its note and LED color), then it is the player's turn.
+    let notes_before = hi.periph.tones.len();
+    let (_, s) = step(none, &mut hi, &mut hb);
+    assert_eq!(phase(s), 2);
+    let first = echo_pad(seed, 0);
+    let freqs = [392, 523, 659, 784];
+    let played: Vec<i64> = hi.periph.tones[notes_before..].iter().map(|t| t.1).filter(|&f| f > 0).collect();
+    assert_eq!(played, [freqs[first as usize]]);
+    // Correct: round 2 replays two pads.
+    let (_, s) = step(echo_touch(first), &mut hi, &mut hb);
+    assert_eq!((phase(s), (s >> 4) & 255), (1, 2));
+    assert_eq!(status(&hi), "watch round2 ");
+    let (_, s) = step(none, &mut hi, &mut hb);
+    assert_eq!(phase(s), 1);
+    let (_, s) = step(none, &mut hi, &mut hb);
+    assert_eq!(phase(s), 2);
+    assert_eq!(status(&hi), "go!   round2 ");
+    let (_, s) = step(echo_touch(first), &mut hi, &mut hb);
+    assert_eq!(phase(s), 2);
+    // Holding a finger down is one press, not many.
+    let (_, s) = step(echo_touch(first), &mut hi, &mut hb);
+    assert_eq!((phase(s), (s >> 12) & 255), (2, 1));
+    step(none, &mut hi, &mut hb);
+    dump_png(&hi.periph);
+    // Wrong pad: buzz, then back to attract with the score.
+    let wrong = (echo_pad(seed, 1) + 1) & 3;
+    let (_, s) = step(echo_touch(wrong), &mut hi, &mut hb);
+    assert_eq!(phase(s), 3);
+    let (_, s) = step(none, &mut hi, &mut hb);
+    assert_eq!(phase(s), 0);
+    assert_eq!(hi.periph.tones.last().unwrap().1, 0);
+    assert!(hi.periph.tones.iter().any(|t| t.1 == 110 && t.2 == 700));
+    assert_eq!(status(&hi), "tap! score:1 ");
+    // Touches in the status bar are not pads.
+    let (_, s) = step((1, 60, 20), &mut hi, &mut hb);
+    assert_eq!(phase(s), 0);
+
+    // The no_std VM, with the firmware's Echo budget, agrees on state.
+    let grants = HwGrants { touch: 1, audio: 1, led: 1, display: 1, ..HwGrants::NONE };
+    let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(EFFECT_HW).with_hw(grants);
+    mgr.install_initial(&birc("echo_tick")).unwrap();
+    let mut host = SketchHost { script: [none, echo_touch(2)].into_iter().collect(), ..Default::default() };
+    let mut scratch: VmScratch<352, 256> = VmScratch::new();
+    let mut state = (0, 0);
+    for t in 0..2 {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let args = [
+            HostArg::Cap(ResourceId::Touch(0)),
+            HostArg::Cap(ResourceId::Audio(0)),
+            HostArg::Cap(ResourceId::Led(0)),
+            HostArg::Cap(ResourceId::Display(0)),
+            HostArg::I64(t),
+            HostArg::I64(state.0),
+            HostArg::I64(state.1),
+        ];
+        let out = vm_exec(&img, &args, &mut host, &SliceResolver(&[]), &mut scratch, 10_000).unwrap();
+        let [.., HostResult::Bool(true), HostResult::I64(0), HostResult::I64(a), HostResult::I64(b)] = out.as_slice() else {
+            panic!("echo returned an error")
+        };
+        state = (*a, *b);
+        mgr.end_frame_quiescent();
+    }
+    assert_eq!(state.0, 2_654_435_761 + 60 * 31 + 250);
+    assert_eq!(state.1 & 15, 1);
+    // One tick's effect order: touch, screen, pause, LED on, pad lit, note, LED off, pad dim, rest.
+    let tick = ["touch", "rect", "rect", "rect", "rect", "rect", "text", "text", "tone", "led", "rect", "tone", "led", "rect", "tone"];
+    assert_eq!(host.events, [tick, tick].concat());
+    assert!(scratch.peak_regs_used <= 352);
 }

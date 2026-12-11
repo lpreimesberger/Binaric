@@ -39,11 +39,12 @@ Boot sequence (serial log):
 3. `install disco_tick (audio + led): OK`: a subset of the grants is fine.
 4. `ota rogue_pin (wants pin 6): REJECTED PinDenied(6)`.
 5. `install piano_tick v1: OK (540 B)`. The panel's long axis is five keys (`y >> 6`):
-   C D E G A, red to blue. Each tick runs touch -> LED -> 40 ms of the note, in that order
+   C D E G A, red to blue. Raw y grows toward the USB-C end, so the high notes are on the USB
+   side (verified on the board: y 2..319 reach all five keys). Each tick runs touch -> LED -> 40 ms of the note, in that order
    (data flow; see "Ordering across devices" in BEDROCK_CONTRACTS.md). Untouched is silence
    and a dark LED.
 6. A two-finger tap hot-swaps `piano_tick_v2` (C minor pentatonic an octave down,
-   violet-to-lime) at a quiescent boundary; another goes back to v1.
+   violet-to-lime) at a quiescent boundary; another goes back to v1 (verified on the board).
 
 Earlier revisions (kept as apps and in `phase14`):
 - `blink_tick*` toggled GPIO45 (the backlight) as `Cap<Pin(45)>`.

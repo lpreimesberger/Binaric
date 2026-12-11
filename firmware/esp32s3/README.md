@@ -81,13 +81,38 @@ Earlier revisions (kept as apps and in `phase14`):
 
 `BOOT_APP` in `src/bin/main.rs` picks what runs after the boot checks (steps 1-4):
 
+- `BootApp::Canvas` (quiet mode, the default): `canvas_tick`, below. No sound at all.
 - `BootApp::Echo`: `echo_tick`, below.
-- `BootApp::Sketch` (quiet mode, the default): `sketch_tick`, with no sound at all. Sketch draws
-  "Binaric / on ESP32-S3" and two hint lines in the built-in font, a yellow dot wherever a
-  finger is, and a live `x=... y=...` readout at the bottom. Two fingers clear the canvas (the
-  app redraws its first frame while `count == 2`). Text and one-off rectangles are skipped on
-  other ticks by drawing them off-panel, where they clip to nothing.
+- `BootApp::Sketch`: the earlier quiet app, `sketch_tick`. It draws "Binaric / on ESP32-S3" and
+  two hint lines in the built-in font, a yellow dot wherever a finger is, and a live
+  `x=... y=...` readout at the bottom. Two fingers clear the canvas (the app redraws its first
+  frame while `count == 2`). Text and one-off rectangles are skipped on other ticks by drawing
+  them off-panel, where they clip to nothing. Nothing is saved.
 - `BootApp::Piano`: the jukebox and the keys piano (steps 5-7).
+
+## Canvas
+
+`canvas_tick` (`apps/gen_canvas.py`; touch + display + dir) is a pixel canvas that survives a
+reboot. Below a 24 px status bar is a grid of 30 x 37 cells, 8 px each.
+
+- One finger paints the cell under it.
+- Two fingers clear the canvas.
+- Lifting the finger after a change saves the drawing to `/BINARIC/SKETCH.BIN`, and the bar
+  says `saved SKETCH.BIN`.
+- On boot the app reads the file back and redraws it. A missing or short file is an empty
+  canvas.
+
+The drawing is a 139-byte bitmap (bit `i` is cell `i`, row-major). It is state in, state out:
+the app returns it and the host keeps it in a buffer and passes it back next tick. A second
+state word holds "touched last tick" and "changed since the last save".
+
+Tick 0 redraws the saved cells in a `theta` loop over all 1110 cells: about 47k instructions
+and 121 ms on the board. That loop needs more fuel than an ordinary tick, so the host gives
+canvas 10x `FUEL`. Updating the bitmap uses `bytes_slice` and `bytes_concat`, so the VM's
+string/bytes arena is now 1 KB (`VmScratch<160, 1024>`; peak 314 B).
+
+`phase14` (`esp32s3_canvas_saves_to_the_card`) draws, saves, "reboots" with the same card,
+clears and saves again on interp and BIRC, then runs the `no_std` VM against a card.
 
 ## Echo
 

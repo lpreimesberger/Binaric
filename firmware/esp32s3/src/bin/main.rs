@@ -71,6 +71,7 @@ static KEYS_V2: &[u8] = include_bytes!("../../apps/keys_tick_v2.birc");
 static JUKEBOX: &[u8] = include_bytes!("../../apps/jukebox_tick.birc");
 static SKETCH: &[u8] = include_bytes!("../../apps/sketch_tick.birc");
 static ECHO: &[u8] = include_bytes!("../../apps/echo_tick.birc");
+static CANVAS: &[u8] = include_bytes!("../../apps/canvas_tick.birc");
 
 /// What the board runs after the boot checks.
 #[allow(dead_code, reason = "one mode is compiled in; the others stay buildable")]
@@ -83,8 +84,10 @@ enum BootApp {
     Sketch,
     /// `echo_tick`, a repeat-the-sequence memory game (touch, speaker, LED, display).
     Echo,
+    /// `canvas_tick`, a silent pixel canvas that keeps its drawing in `/BINARIC/SKETCH.BIN`.
+    Canvas,
 }
-const BOOT_APP: BootApp = BootApp::Sketch;
+const BOOT_APP: BootApp = BootApp::Canvas;
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
@@ -578,7 +581,7 @@ fn es8311_init(i2c: &mut I2c<'_, Blocking>, delay: &Delay) -> Result<(), esp_hal
 fn run_jukebox(
     mgr: &mut OtaSlotManager<2048>,
     host: &mut Esp32S3Host<'_, '_>,
-    scratch: &mut VmScratch<160, 256>,
+    scratch: &mut VmScratch<160, 1024>,
     tick: i64,
 ) -> Result<(bool, i64), EmbedError> {
     mgr.begin_frame()?;
@@ -620,7 +623,7 @@ fn run_jukebox(
 fn run_tick(
     mgr: &mut OtaSlotManager<2048>,
     host: &mut Esp32S3Host<'_, '_>,
-    scratch: &mut VmScratch<160, 256>,
+    scratch: &mut VmScratch<160, 1024>,
     tick: i64,
     key: i64,
 ) -> Result<(bool, i64, i64), EmbedError> {
@@ -812,7 +815,7 @@ fn main() -> ! {
     );
 
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
-    let mut scratch: VmScratch<160, 256> = VmScratch::new();
+    let mut scratch: VmScratch<160, 1024> = VmScratch::new();
 
     match mgr.install_initial(BREATHE) {
         Err(e) => println!("install breathe_tick (wants pwm:0): REJECTED {e:?}"),
@@ -833,6 +836,7 @@ fn main() -> ! {
     match BOOT_APP {
         BootApp::Sketch => run_sketch(&mut host, &mut scratch),
         BootApp::Echo => run_echo(&mut host, &mut scratch),
+        BootApp::Canvas => run_canvas(&mut host, &mut scratch),
         BootApp::Piano => {}
     }
     // The jukebox: one pass of SONG.BIN from the card (its own unit: a different signature).
@@ -914,7 +918,7 @@ fn main() -> ! {
     clippy::large_stack_frames,
     reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
 )]
-fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>) -> ! {
+fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) -> ! {
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     match mgr.install_initial(SKETCH) {
         Ok(_) => println!("install sketch_tick: OK ({} B) - quiet mode, draw on the screen", SKETCH.len()),
@@ -959,6 +963,84 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>)
     }
 }
 
+/// Canvas: the drawing is a 139-byte bitmap the app returns and the host passes back (state in,
+/// state out). The app reads it from the card on tick 0 and writes it when a finger lifts.
+/// Tick 0's redraw loop visits every cell, so it gets more fuel than an ordinary tick.
+#[allow(
+    clippy::large_stack_frames,
+    reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
+)]
+fn run_canvas(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) -> ! {
+    const BITMAP: usize = 139;
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    match mgr.install_initial(CANVAS) {
+        Ok(_) => println!("install canvas_tick: OK ({} B) - quiet mode, draws to {SONGS_FOLDER}/SKETCH.BIN", CANVAS.len()),
+        Err(e) => halt("install canvas_tick", e),
+    }
+    let delay = Delay::new();
+    let (mut tick, mut state): (i64, i64) = (0, 0);
+    let mut bitmap = [0u8; BITMAP];
+    loop {
+        let start = Instant::now();
+        let ok = match mgr.begin_frame().and_then(|()| mgr.active_image()) {
+            Ok(img) => match vm_exec(
+                &img,
+                &[
+                    HostArg::Cap(ResourceId::Touch(TOUCH)),
+                    HostArg::Cap(ResourceId::Display(DISPLAY)),
+                    HostArg::Cap(ResourceId::Dir(SONGS)),
+                    HostArg::I64(tick),
+                    HostArg::Bytes(&bitmap),
+                    HostArg::I64(state),
+                ],
+                host,
+                &SliceResolver(&[]),
+                scratch,
+                FUEL * 10,
+            ) {
+                Ok(o) => match o.as_slice() {
+                    [.., HostResult::Bool(ok), HostResult::I64(err), HostResult::Bytes(bm), HostResult::I64(s)]
+                        if bm.len() == BITMAP =>
+                    {
+                        bitmap.copy_from_slice(bm);
+                        state = *s;
+                        if !ok {
+                            println!("tick {tick}: canvas step failed (errno {err})");
+                        }
+                        *ok
+                    }
+                    _ => false,
+                },
+                Err(e) => {
+                    println!("tick {tick}: exec error {e:?}");
+                    false
+                }
+            },
+            Err(e) => {
+                println!("tick {tick}: frame error {e:?}");
+                false
+            }
+        };
+        mgr.end_frame_quiescent();
+        if tick == 0 {
+            let cells: u32 = bitmap.iter().map(|b| b.count_ones()).sum();
+            println!(
+                "tick 0: {cells} cells from the card in {} ms ({} instrs)",
+                start.elapsed().as_millis(),
+                scratch.instrs_executed
+            );
+        }
+        if !ok || tick % 1000 == 0 {
+            println!(
+                "tick {tick:>5}: ok={ok} file_ops={} rects={} texts={} touch_errors={} str_peak={}",
+                host.file_ops, host.rects, host.texts, host.touch_errors, scratch.peak_str_used
+            );
+        }
+        tick += 1;
+        delay.delay_millis(10);
+    }
+}
+
 /// Echo: state in, state out. The app returns (seed, packed state); the host passes both back.
 /// Its tick paces itself on the audio queue (every tick plays at least a 20 ms rest), so there
 /// is no delay here. Its 3 KB image needs a bigger slot than the other apps.
@@ -966,7 +1048,7 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>)
     clippy::large_stack_frames,
     reason = "XipImage is a ~4 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
 )]
-fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>) -> ! {
+fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) -> ! {
     let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     match mgr.install_initial(ECHO) {
         Ok(_) => println!("install echo_tick: OK ({} B) - tap a pad to start", ECHO.len()),

@@ -13,7 +13,7 @@ use binaric_embed::{
 };
 use std::path::PathBuf;
 
-const APPS: [&str; 16] = [
+const APPS: [&str; 17] = [
     "blink_tick",
     "blink_tick_v2",
     "rogue_pin",
@@ -30,6 +30,7 @@ const APPS: [&str; 16] = [
     "jukebox_tick",
     "sketch_tick",
     "echo_tick",
+    "canvas_tick",
 ];
 
 /// Pin-45 policy used by the GPIO blink revision of the firmware.
@@ -1069,6 +1070,7 @@ struct SketchHost {
     script: std::collections::VecDeque<(i64, i64, i64)>,
     events: Vec<&'static str>,
     texts: Vec<String>,
+    files: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 impl EmbedHost for SketchHost {
@@ -1101,6 +1103,19 @@ impl EmbedHost for SketchHost {
     }
     fn led_write(&mut self, _strip: u16, _rgb: &[u8]) -> (bool, i64) {
         self.events.push("led");
+        (true, 0)
+    }
+    fn file_read(&mut self, _dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
+        self.events.push("read");
+        let Some(data) = self.files.get(name) else { return (false, 0, 2) };
+        let rest = data.get(offset as usize..).unwrap_or(&[]);
+        let n = rest.len().min(out.len());
+        out[..n].copy_from_slice(&rest[..n]);
+        (true, n, 0)
+    }
+    fn file_write(&mut self, _dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
+        self.events.push("write");
+        self.files.insert(name.to_string(), data.to_vec());
         (true, 0)
     }
 }
@@ -1329,4 +1344,112 @@ fn esp32s3_echo_plays_a_game() {
     assert_eq!(host.events, [tick, tick].concat());
     // Register allocation reuses registers: Echo fits the budget every other app uses.
     assert!(scratch.peak_regs_used <= 80, "{}", scratch.peak_regs_used);
+}
+
+#[test]
+fn esp32s3_canvas_saves_to_the_card() {
+    use binaric::bytecode::vm_exec as birc_exec;
+    use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg as StdArg, HostResult as StdRes, RecordingHost};
+    use binaric::ir::ResourceId as StdId;
+
+    const NBYTES: usize = 139;
+    let src = std::fs::read_to_string(app_path("canvas_tick", "sexpr")).unwrap();
+    let committed = canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap();
+    let image = compile_to_bytecode(&committed);
+    let (bg, ink) = (6u16, 65248u16);
+    // One "boot" of the board: ticks from 0, state threaded, the card (files) kept across boots.
+    let boot = |files: &std::collections::BTreeMap<(u16, String), Vec<u8>>, script: &[(i64, i64, i64)]| {
+        let mut hi = RecordingHost::default();
+        let mut hb = RecordingHost::default();
+        hi.periph.files = files.clone();
+        hb.periph.files = files.clone();
+        hi.periph.touch_script = script.iter().copied().collect();
+        hb.periph.touch_script = script.iter().copied().collect();
+        let (mut bm, mut s) = (vec![0u8; NBYTES], 0i64);
+        let mut frames = Vec::new();
+        for t in 0..script.len() as i64 {
+            let args = vec![
+                StdArg::Cap(StdId::Touch(0)),
+                StdArg::Cap(StdId::Display(0)),
+                StdArg::Cap(StdId::Dir(0)),
+                StdArg::I64(t),
+                StdArg::Bytes(bm.clone()),
+                StdArg::I64(s),
+            ];
+            let a = exec_with_resolver(&committed, args.clone(), &mut hi, &EmptyResolver, 100_000).unwrap();
+            let b = birc_exec(&image, args, &mut hb, &EmptyResolver, 100_000).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(hi.periph.framebuffer, hb.periph.framebuffer);
+            let [.., StdRes::Bool(true), StdRes::I64(0), StdRes::Bytes(nbm), StdRes::I64(ns)] = a.as_slice() else {
+                panic!("tick {t}: {a:?}")
+            };
+            (bm, s) = (nbm.clone(), *ns);
+            frames.push(hi.periph.clone());
+        }
+        (hi.periph, frames, bm)
+    };
+    // Cell (col, row) -> a pixel inside it.
+    let at = |c: i64, r: i64| (c * 8 + 3, 24 + r * 8 + 3);
+
+    // First boot, empty card: draw two cells, lift (saves), touch the bar (ignored).
+    let empty = Default::default();
+    let (sim, frames, bm) = boot(&empty, &[(0, 0, 0), (1, 100, 100), (1, 140, 100), (0, 0, 0), (1, 50, 10), (0, 0, 0)]);
+    assert_eq!(frames[0].texts.last().unwrap().3, "Binaric canvas      ");
+    assert_eq!(frames[0].pixel(at(12, 9).0, at(12, 9).1), bg);
+    assert_eq!(frames[1].pixel(at(12, 9).0, at(12, 9).1), ink);
+    assert_eq!(frames[1].texts.last().unwrap().3, "x=100 y=100         ");
+    assert_eq!(frames[2].pixel(at(17, 9).0, at(17, 9).1), ink);
+    assert_eq!(frames[3].texts.last().unwrap().3, "saved SKETCH.BIN    ");
+    let saved = sim.files.get(&(0, "SKETCH.BIN".to_string())).expect("saved on lift").clone();
+    assert_eq!(saved, bm);
+    let cell = |i: usize| saved[i / 8] >> (i % 8) & 1;
+    assert_eq!((0..1110).filter(|&i| cell(i) == 1).collect::<Vec<_>>(), [9 * 30 + 12, 9 * 30 + 17]);
+    // Only one write: the bar touch changed nothing, so its lift does not save.
+    assert_eq!(frames[5].files, frames[3].files);
+    dump_png(&frames[2]);
+
+    // Second boot: the drawing comes back from the card.
+    let (_, frames, _) = boot(&sim.files, &[(0, 0, 0)]);
+    assert_eq!(frames[0].pixel(at(12, 9).0, at(12, 9).1), ink);
+    assert_eq!(frames[0].pixel(at(17, 9).0, at(17, 9).1), ink);
+    assert_eq!(frames[0].pixel(at(13, 9).0, at(13, 9).1), bg);
+
+    // Two fingers clear, and the cleared canvas is saved on lift.
+    let (sim2, frames, bm) = boot(&sim.files, &[(0, 0, 0), (2, 60, 60), (0, 0, 0)]);
+    assert_eq!(frames[1].pixel(at(12, 9).0, at(12, 9).1), bg);
+    assert_eq!(bm, vec![0; NBYTES]);
+    assert_eq!(sim2.files[&(0, "SKETCH.BIN".to_string())], vec![0; NBYTES]);
+
+    // The no_std VM with the firmware's budget: read the card, draw, save.
+    let grants = HwGrants { touch: 1, display: 1, dir: 1, ..HwGrants::NONE };
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(EFFECT_HW).with_hw(grants);
+    mgr.install_initial(&birc("canvas_tick")).unwrap();
+    let mut host = SketchHost { script: [(0, 0, 0), (1, 100, 100), (0, 0, 0)].into_iter().collect(), ..Default::default() };
+    host.files.insert("SKETCH.BIN".into(), saved.clone());
+    let mut scratch: VmScratch<160, 1024> = VmScratch::new();
+    let (mut bm, mut s) = ([0u8; NBYTES], 0i64);
+    for t in 0..3 {
+        mgr.begin_frame().unwrap();
+        let img = mgr.active_image().unwrap();
+        let args = [
+            HostArg::Cap(ResourceId::Touch(0)),
+            HostArg::Cap(ResourceId::Display(0)),
+            HostArg::Cap(ResourceId::Dir(0)),
+            HostArg::I64(t),
+            HostArg::Bytes(&bm),
+            HostArg::I64(s),
+        ];
+        let out = vm_exec(&img, &args, &mut host, &SliceResolver(&[]), &mut scratch, 100_000).unwrap();
+        let [.., HostResult::Bool(true), HostResult::I64(0), HostResult::Bytes(nbm), HostResult::I64(ns)] = out.as_slice() else {
+            panic!("canvas returned an error")
+        };
+        bm.copy_from_slice(nbm);
+        s = *ns;
+        mgr.end_frame_quiescent();
+    }
+    // Tick 0 read the card and redrew it; the touch on a set cell changed nothing, so no write.
+    assert_eq!(bm.to_vec(), saved);
+    assert_eq!(host.events.iter().filter(|e| **e == "read").count(), 1);
+    assert_eq!(host.events.iter().filter(|e| **e == "write").count(), 0);
+    assert!(scratch.peak_str_used <= 1024);
 }

@@ -116,7 +116,7 @@ clears and saves again on interp and BIRC, then runs the `no_std` VM against a c
 
 ## Echo
 
-`echo_tick` (`apps/gen_echo.py`; touch + audio + LED + display) is a repeat-the-sequence memory
+`echo_tick` (`apps/gen_echo.py`; touch + audio + LED + display + dir) is a repeat-the-sequence memory
 game. There are four pads in the screen's quadrants (teal, orange, violet, lime; G4 C5 E5 G5)
 below a status bar.
 
@@ -124,11 +124,13 @@ below a status bar.
 2. The board plays a sequence: each pad lights with its note and the RGB LED in its colour.
 3. Tap the sequence back.
 4. Each round adds one pad. A wrong pad buzzes (110 Hz) and shows the score.
+5. The best score is kept on the card in `/BINARIC/ECHO.BIN` (one byte). It is read on tick 0 and
+   written when a game beats it, and the start screen shows `best:N`.
 
 The whole game state is two `i64`s that the app returns and the host passes back:
 
 - the seed, which is the tick count and position of the starting tap;
-- a packed word: phase, length, position and the last pad under the finger. Holding a finger
+- a packed word: phase, length, position, the last pad under the finger and the best score. Holding a finger
   down counts as one press.
 
 The sequence is never stored. Step `i` is `splitmix64(seed + (i + 1) * golden) & 3`. Every
@@ -138,7 +140,7 @@ Every tick does the same effects with computed arguments: touch, then status tex
 on, pad bright, the note, LED off, pad dim, and a 20 ms rest. Where nothing should happen, the
 rects are zero-size and the tones are silent. The loop paces itself on the audio queue.
 
-Echo compiles to 3093 B and 73 registers (343 before the compiler's register allocation). Its
+Echo compiles to 3473 B and 79 registers (343 before the compiler's register allocation). Its
 image needs a bigger slot than the other apps (`OtaSlotManager<4096>`); its registers fit the
 shared `VmScratch<160, 256>`. The game is replayed on interp, BIRC and the
 `no_std` VM by `phase14` (`esp32s3_echo_plays_a_game`). On the board it runs about 20 ticks a

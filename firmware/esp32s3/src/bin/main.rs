@@ -1055,7 +1055,6 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) 
         Err(e) => halt("install echo_tick", e),
     }
     let (mut tick, mut seed, mut state): (i64, i64, i64) = (0, 0, 0);
-    let mut best = 0;
     loop {
         let next = match mgr.begin_frame().and_then(|()| mgr.active_image()) {
             Ok(img) => match vm_exec(
@@ -1065,6 +1064,7 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) 
                     HostArg::Cap(ResourceId::Audio(SPEAKER)),
                     HostArg::Cap(ResourceId::Led(RGB_LED)),
                     HostArg::Cap(ResourceId::Display(DISPLAY)),
+                    HostArg::Cap(ResourceId::Dir(SONGS)),
                     HostArg::I64(tick),
                     HostArg::I64(seed),
                     HostArg::I64(state),
@@ -1101,8 +1101,7 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) 
                     1 if was == 0 => println!("tick {tick}: new game (seed {s0:#x})"),
                     1 => println!("tick {tick}: round {len}"),
                     3 => {
-                        best = best.max(len - 1);
-                        println!("tick {tick}: miss - score {} (best {best})", len - 1);
+                        println!("tick {tick}: miss - score {} (best {})", len - 1, (s1 >> 24) & 255);
                     }
                     _ => {}
                 }

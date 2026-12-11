@@ -1246,6 +1246,7 @@ fn esp32s3_echo_plays_a_game() {
             StdArg::Cap(StdId::Audio(0)),
             StdArg::Cap(StdId::Led(0)),
             StdArg::Cap(StdId::Display(0)),
+            StdArg::Cap(StdId::Dir(0)),
             StdArg::I64(t),
             StdArg::I64(s0),
             StdArg::I64(s1),
@@ -1267,7 +1268,7 @@ fn esp32s3_echo_plays_a_game() {
     // Attract: the board is drawn, nothing plays.
     let (_, s) = step(none, &mut hi, &mut hb);
     assert_eq!(phase(s), 0);
-    assert_eq!(status(&hi), "tap! score:0 ");
+    assert_eq!(status(&hi), "tap!  best:0 ");
     assert_eq!(hi.periph.texts[0].3, "ECHO");
     // A tap starts round 1; the seed is the tap's time and place.
     let (seed, s) = step(echo_touch(0), &mut hi, &mut hb);
@@ -1306,13 +1307,33 @@ fn esp32s3_echo_plays_a_game() {
     assert_eq!(phase(s), 0);
     assert_eq!(hi.periph.tones.last().unwrap().1, 0);
     assert!(hi.periph.tones.iter().any(|t| t.1 == 110 && t.2 == 700));
-    assert_eq!(status(&hi), "tap! score:1 ");
+    assert_eq!(status(&hi), "tap!  best:1 ");
+    // The best score went to the card, and the attract screen shows it.
+    assert_eq!(hi.periph.files[&(0, "ECHO.BIN".to_string())], [1]);
+    assert_eq!((s >> 24) & 255, 1);
     // Touches in the status bar are not pads.
     let (_, s) = step((1, 60, 20), &mut hi, &mut hb);
     assert_eq!(phase(s), 0);
+    assert_eq!(status(&hi), "tap!  best:1 ");
+    // A fresh boot with the same card reads the best score back.
+    let mut fresh = RecordingHost::default();
+    fresh.periph.files = hi.periph.files.clone();
+    fresh.periph.touch_script.push_back(none);
+    let args = vec![
+        StdArg::Cap(StdId::Touch(0)),
+        StdArg::Cap(StdId::Audio(0)),
+        StdArg::Cap(StdId::Led(0)),
+        StdArg::Cap(StdId::Display(0)),
+        StdArg::Cap(StdId::Dir(0)),
+        StdArg::I64(0),
+        StdArg::I64(0),
+        StdArg::I64(0),
+    ];
+    exec_with_resolver(&committed, args, &mut fresh, &EmptyResolver, 10_000).unwrap();
+    assert_eq!(status(&fresh), "tap!  best:1 ");
 
     // The no_std VM, with the firmware's register budget, agrees on state.
-    let grants = HwGrants { touch: 1, audio: 1, led: 1, display: 1, ..HwGrants::NONE };
+    let grants = HwGrants { touch: 1, audio: 1, led: 1, display: 1, dir: 1, ..HwGrants::NONE };
     let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(EFFECT_HW).with_hw(grants);
     mgr.install_initial(&birc("echo_tick")).unwrap();
     let mut host = SketchHost { script: [none, echo_touch(2)].into_iter().collect(), ..Default::default() };
@@ -1326,6 +1347,7 @@ fn esp32s3_echo_plays_a_game() {
             HostArg::Cap(ResourceId::Audio(0)),
             HostArg::Cap(ResourceId::Led(0)),
             HostArg::Cap(ResourceId::Display(0)),
+            HostArg::Cap(ResourceId::Dir(0)),
             HostArg::I64(t),
             HostArg::I64(state.0),
             HostArg::I64(state.1),
@@ -1340,8 +1362,10 @@ fn esp32s3_echo_plays_a_game() {
     assert_eq!(state.0, 2_654_435_761 + 60 * 31 + 250);
     assert_eq!(state.1 & 15, 1);
     // One tick's effect order: touch, screen, pause, LED on, pad lit, note, LED off, pad dim, rest.
+    // Tick 0 also reads the best score; the card is independent of the screen, so it lands where the schedule puts it.
+    let tick0 = ["touch", "rect", "read", "rect", "rect", "rect", "rect", "text", "text", "tone", "led", "rect", "tone", "led", "rect", "tone"];
     let tick = ["touch", "rect", "rect", "rect", "rect", "rect", "text", "text", "tone", "led", "rect", "tone", "led", "rect", "tone"];
-    assert_eq!(host.events, [tick, tick].concat());
+    assert_eq!(host.events, [&tick0[..], &tick[..]].concat());
     // Register allocation reuses registers: Echo fits the budget every other app uses.
     assert!(scratch.peak_regs_used <= 80, "{}", scratch.peak_regs_used);
 }

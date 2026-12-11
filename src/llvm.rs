@@ -1,3 +1,4 @@
+use crate::fastpath::{lookup_fastpath, matches_fastpath_sig, FastPathEntry, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{InterpError, SubgraphResolver};
 use crate::ir::{
@@ -27,6 +28,19 @@ pub struct LlvmModule {
     pub root_hash: SubgraphHash,
     pub ir_text: String,
     pub functions: Vec<SubgraphHash>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlvmEmitOptions {
+    pub enable_fastpath: bool,
+}
+
+impl Default for LlvmEmitOptions {
+    fn default() -> Self {
+        Self {
+            enable_fastpath: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1845,9 +1859,34 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
     Ok(out)
 }
 
+fn matched_fastpath(
+    hash: SubgraphHash,
+    prog: &Program,
+    opts: LlvmEmitOptions,
+) -> Option<&'static FastPathEntry> {
+    if !opts.enable_fastpath {
+        return None;
+    }
+    let entry = lookup_fastpath(hash)?;
+    let body = prog.regions.get(&prog.body)?;
+    if matches_fastpath_sig(entry, prog.declared_effects, &body.args, &body.results) {
+        Some(entry)
+    } else {
+        None
+    }
+}
+
 pub fn emit_llvm_module(
     root: &CommittedProgram,
     resolver: &dyn SubgraphResolver,
+) -> Result<LlvmModule, LlvmError> {
+    emit_llvm_module_with_options(root, resolver, LlvmEmitOptions::default())
+}
+
+pub fn emit_llvm_module_with_options(
+    root: &CommittedProgram,
+    resolver: &dyn SubgraphResolver,
+    opts: LlvmEmitOptions,
 ) -> Result<LlvmModule, LlvmError> {
     let root_hash = SubgraphHash(root.hash);
     if !root.program.regions.contains_key(&root.program.body) {
@@ -1866,36 +1905,38 @@ pub fn emit_llvm_module(
     queue.push_back(root_hash);
 
     while let Some(curr_hash) = queue.pop_front() {
-        type CallSiteSpec = (NodeId, SubgraphHash, Vec<Type>, Vec<Type>, crate::ir::EffectMask);
-        let calls: Vec<CallSiteSpec> = {
-            let prog = if curr_hash == root_hash {
-                &root.program
-            } else {
-                &callees[&curr_hash].program
-            };
-            prog.nodes
-                .iter()
-                .filter_map(|(&nid, node)| {
-                    if let NodeKind::Call {
-                        target,
-                        arg_types,
-                        result_types,
-                        effects,
-                    } = &node.kind
-                    {
-                        Some((
-                            nid,
-                            *target,
-                            arg_types.clone(),
-                            result_types.clone(),
-                            *effects,
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+        let curr_prog = if curr_hash == root_hash {
+            &root.program
+        } else {
+            &callees[&curr_hash].program
         };
+        if matched_fastpath(curr_hash, curr_prog, opts).is_some() {
+            continue;
+        }
+        type CallSiteSpec = (NodeId, SubgraphHash, Vec<Type>, Vec<Type>, crate::ir::EffectMask);
+        let calls: Vec<CallSiteSpec> = curr_prog
+            .nodes
+            .iter()
+            .filter_map(|(&nid, node)| {
+                if let NodeKind::Call {
+                    target,
+                    arg_types,
+                    result_types,
+                    effects,
+                } = &node.kind
+                {
+                    Some((
+                        nid,
+                        *target,
+                        arg_types.clone(),
+                        result_types.clone(),
+                        *effects,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         for (nid, target, arg_types, result_types, effects) in calls {
             if target != root_hash && !callees.contains_key(&target) {
@@ -1957,13 +1998,28 @@ pub fn emit_llvm_module(
 
     let mut pools = LiteralPools::default();
     let mut fn_ir_blocks = Vec::with_capacity(functions.len());
+    let mut used_fastpath_blake3 = false;
     for &fn_hash in &functions {
         let prog = if fn_hash == root_hash {
             &root.program
         } else {
             &callees[&fn_hash].program
         };
-        fn_ir_blocks.push(lower_function(prog, fn_hash, &mut pools)?);
+        if let Some(fp) = matched_fastpath(fn_hash, prog, opts) {
+            match fp.kind {
+                FastPathKind::Blake3Hash => {
+                    used_fastpath_blake3 = true;
+                    let hex = fn_hash.to_hex();
+                    let ir = format!(
+                        "; fast-path pinned to reference graph #{hex} ({})\ndefine ptr @binaric_fn_{hex}(ptr %arg0) {{\nentry:\n  %fp = call ptr @{}(ptr %arg0)\n  ret ptr %fp\n}}\n",
+                        fp.name, fp.c_symbol
+                    );
+                    fn_ir_blocks.push(ir);
+                }
+            }
+        } else {
+            fn_ir_blocks.push(lower_function(prog, fn_hash, &mut pools)?);
+        }
     }
 
     let entry_ir = emit_entry_wrapper(root)?;
@@ -2018,6 +2074,9 @@ pub fn emit_llvm_module(
     let _ = writeln!(ir_text, "declare i64 @binaric_conn_write(i64, ptr, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_udp_send(i64, ptr, i64, ptr, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_udp_recv(i64, ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)");
+    if used_fastpath_blake3 {
+        let _ = writeln!(ir_text, "declare ptr @binaric_fastpath_blake3_hash(ptr)");
+    }
 
     if !pools.strs.entries.is_empty() {
         ir_text.push('\n');
@@ -2501,7 +2560,16 @@ pub fn compile_to_native(
     resolver: &dyn SubgraphResolver,
     out_path: &Path,
 ) -> Result<NativeBuildReport, LlvmError> {
-    let module = emit_llvm_module(root, resolver)?;
+    compile_to_native_with_options(root, resolver, out_path, LlvmEmitOptions::default())
+}
+
+pub fn compile_to_native_with_options(
+    root: &CommittedProgram,
+    resolver: &dyn SubgraphResolver,
+    out_path: &Path,
+    opts: LlvmEmitOptions,
+) -> Result<NativeBuildReport, LlvmError> {
+    let module = emit_llvm_module_with_options(root, resolver, opts)?;
     let c_shim = emit_c_runtime_shim(root);
 
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);

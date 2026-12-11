@@ -1,3 +1,6 @@
+use crate::fastpath::{
+    eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind,
+};
 use crate::hash::CommittedProgram;
 use crate::interp::{
     HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker, TraceRecord, Value,
@@ -3054,6 +3057,28 @@ fn exec_vm_bedrock_ext(
     Ok(())
 }
 
+fn try_eval_fastpath(
+    hash: SubgraphHash,
+    effects: EffectMask,
+    arg_types: &[Type],
+    result_types: &[Type],
+    args: &[Value],
+) -> Option<Vec<Value>> {
+    let entry = lookup_fastpath(hash)?;
+    if !matches_fastpath_sig(entry, effects, arg_types, result_types) {
+        return None;
+    }
+    match entry.kind {
+        FastPathKind::Blake3Hash => {
+            if let [Value::Bytes(bytes)] = args {
+                Some(vec![Value::Bytes(eval_fastpath_bytes(entry.kind, bytes))])
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn vm_run_frame(
     image: &BytecodeImage,
     args: &[Value],
@@ -3061,7 +3086,19 @@ fn vm_run_frame(
     resolver: &dyn SubgraphResolver,
     tracker: &mut TokenTracker,
     fuel: &mut u64,
+    enable_fastpath: bool,
 ) -> Result<Vec<Value>, VmError> {
+    if enable_fastpath {
+        if let Some(out) = try_eval_fastpath(
+            image.core_hash,
+            image.declared_effects,
+            &image.arg_types,
+            &image.result_types,
+            args,
+        ) {
+            return Ok(out);
+        }
+    }
     let mut regs: Vec<Option<Value>> = vec![None; image.num_regs as usize];
     if args.len() > regs.len() {
         return Err(vm_err(
@@ -3514,6 +3551,22 @@ fn vm_run_frame(
                     call_args.push(val);
                 }
 
+                if enable_fastpath {
+                    if let Some(fast_outs) = try_eval_fastpath(
+                        meta.target,
+                        meta.effects,
+                        &meta.arg_types,
+                        &meta.result_types,
+                        &call_args,
+                    ) {
+                        for (&dst, val) in dsts.iter().zip(fast_outs.into_iter()) {
+                            write_reg(&mut regs, dst, val, image, pc)?;
+                        }
+                        pc += 1;
+                        continue;
+                    }
+                }
+
                 let callee = resolver.resolve(meta.target).map_err(|e| match e {
                     InterpError::OutOfFuel => VmError::OutOfFuel(prov_at(image, pc)),
                     other => vm_err(image, pc, other.to_string()),
@@ -3573,9 +3626,16 @@ fn vm_run_frame(
                 }
 
                 let callee_image = compile_to_bytecode(&callee);
-                let call_outs =
-                    vm_run_frame(&callee_image, &call_args, host, resolver, tracker, fuel)
-                        .map_err(|err| match err {
+                let call_outs = vm_run_frame(
+                    &callee_image,
+                    &call_args,
+                    host,
+                    resolver,
+                    tracker,
+                    fuel,
+                    enable_fastpath,
+                )
+                .map_err(|err| match err {
                             VmError::OutOfFuel(None) => VmError::OutOfFuel(prov_at(image, pc)),
                             VmError::RuntimeError {
                                 message,
@@ -3885,7 +3945,18 @@ pub fn vm_exec(
     args: Vec<HostArg>,
     host: &mut dyn HostEnv,
     resolver: &dyn SubgraphResolver,
+    fuel: u64,
+) -> Result<Vec<HostResult>, VmError> {
+    vm_exec_with_fastpath(image, args, host, resolver, fuel, true)
+}
+
+pub fn vm_exec_with_fastpath(
+    image: &BytecodeImage,
+    args: Vec<HostArg>,
+    host: &mut dyn HostEnv,
+    resolver: &dyn SubgraphResolver,
     mut fuel: u64,
+    enable_fastpath: bool,
 ) -> Result<Vec<HostResult>, VmError> {
     if args.len() != image.arg_types.len() {
         return Err(VmError::ArgMismatch(format!(
@@ -3908,7 +3979,15 @@ pub fn vm_exec(
         )?);
     }
 
-    let results = vm_run_frame(image, &init_values, host, resolver, &mut tracker, &mut fuel)?;
+    let results = vm_run_frame(
+        image,
+        &init_values,
+        host,
+        resolver,
+        &mut tracker,
+        &mut fuel,
+        enable_fastpath,
+    )?;
 
     if results.len() != image.result_types.len() {
         return Err(VmError::RuntimeError {

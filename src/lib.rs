@@ -1,10 +1,12 @@
 pub mod batch;
+pub mod blake3_ref;
 pub mod bundle;
 pub mod bytecode;
 pub mod check;
 pub mod cloud;
 pub mod edit;
 pub mod embed_demo;
+pub mod fastpath;
 pub mod graph_json;
 pub mod hash;
 pub mod interp;

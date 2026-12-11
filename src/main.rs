@@ -1,6 +1,7 @@
 use binaric::batch::{apply_batch_script, BatchError};
+use binaric::blake3_ref::install_blake3_ref_into_store;
 use binaric::bundle::{is_bundle_bytes, Bundle};
-use binaric::bytecode::{compile_to_bytecode, vm_exec};
+use binaric::bytecode::{compile_to_bytecode, vm_exec, vm_exec_with_fastpath};
 use binaric::cloud::{
     audit_cloud_function, check_policy, format_effect_names, init_cloud_demo_store,
     parse_query_string, serve_http, CloudCbom, CloudEngine, CloudRuntime, HttpRequest, ServeConfig,
@@ -9,15 +10,19 @@ use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
 use binaric::embed_demo::run_embed_cli;
+use binaric::fastpath::fastpath_table;
 use binaric::graph_json;
 use binaric::hash::{canonicalize_and_hash, CommittedProgram};
 use binaric::hello_loop_trace;
 use binaric::interp::{
-    exec, exec_with_resolver, EmptyResolver, HostArg, HostResult, NetPolicy, RecordingHost,
-    SubgraphResolver,
+    exec, exec_with_resolver, EmptyResolver, HostArg, HostResult, InterpError, NetPolicy,
+    RecordingHost, SubgraphResolver,
 };
 use binaric::ir::{DstPort, EffectMask, NodeId, RegionId, ResourceId, SrcPort, SubgraphHash, Type};
-use binaric::llvm::{compile_to_native, emit_llvm_module};
+use binaric::llvm::{
+    compile_to_native, compile_to_native_with_options, emit_llvm_module_with_options,
+    LlvmEmitOptions,
+};
 use binaric::os_host::OsHost;
 use binaric::sexpr::{
     parse_program, parse_program_with_resolver, print_program, CallTargetResolver,
@@ -87,6 +92,7 @@ fn run_cli() -> Result<(), String> {
         Some("bench-backends") => cmd_bench_backends(),
         Some("cloud") => cmd_cloud(&args[2..]),
         Some("embed") => run_embed_cli(&args[2..]),
+        Some("fastpaths") => cmd_fastpaths(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -97,18 +103,19 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
-        "  binaric store <put|list|show|run|propagate|migrate|export|import|demo-cloud|help> [--store <dir>] ...",
+        "  binaric store <put|list|show|run|propagate|migrate|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
         "  binaric bundle <verify|inspect|help> ...",
-        "  binaric bytecode <file.sexpr|demo> [--store <dir>] [--run <args...>]",
-        "  binaric emit-ll <file.sexpr|demo> [--store <dir>]",
-        "  binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]",
+        "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--run <args...>]",
+        "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
+        "  binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
         "  binaric bench-backends",
         "  binaric cloud <demo|init-demo|audit|invoke|serve|help> ...",
         "  binaric embed <demo|export|help> ...",
+        "  binaric fastpaths",
     ]
     .join("\n")
 }
@@ -124,6 +131,7 @@ fn store_help() -> String {
         "  binaric store migrate [--store <dir>] [--compact]",
         "  binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]",
         "  binaric store import <file.bnr> [--as <ns>] [--store <dir>]",
+        "  binaric store init-blake3 [--store <dir>]",
         "  binaric store demo-cloud",
     ]
     .join("\n")
@@ -276,6 +284,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut grant_http = false;
     let mut fixed_clock_ms: Option<i64> = None;
     let mut trace_out: Option<PathBuf> = None;
+    let mut no_fastpath = false;
     let mut pos_args: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -360,6 +369,10 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "--trace-out requires a file path".to_string())?;
                 trace_out = Some(PathBuf::from(p));
                 i += 2;
+            }
+            "--no-fastpath" => {
+                no_fastpath = true;
+                i += 1;
             }
             "--" => {
                 for a in &args[i + 1..] {
@@ -462,7 +475,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let results = match engine {
         CloudEngine::Birc => {
             let image = compile_to_bytecode(committed);
-            vm_exec(&image, host_args, &mut host, &bundle, DEFAULT_FUEL)
+            vm_exec_with_fastpath(&image, host_args, &mut host, &bundle, DEFAULT_FUEL, !no_fastpath)
                 .map_err(|e| format!("{e}"))?
         }
         CloudEngine::Interp => exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
@@ -1796,9 +1809,68 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("init-blake3") => {
+            if pos.len() != 1 {
+                return Err("usage: binaric store init-blake3 [--store <dir>]".to_string());
+            }
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let subgraphs_map = install_blake3_ref_into_store(&store).map_err(|e| e.to_string())?;
+            let root_hash = subgraphs_map["blake3_hash"].to_hex();
+            let subgraphs: BTreeMap<String, String> = subgraphs_map
+                .into_iter()
+                .map(|(k, v)| (k, v.to_hex()))
+                .collect();
+            #[derive(Serialize)]
+            struct InitBlake3Out {
+                store: String,
+                root: &'static str,
+                root_hash: String,
+                subgraphs: BTreeMap<String, String>,
+            }
+            let out = InitBlake3Out {
+                store: store_dir.display().to_string(),
+                root: "blake3_hash",
+                root_hash,
+                subgraphs,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Some("demo-cloud") => cmd_store_demo_cloud(),
         _ => Err(store_help()),
     }
+}
+
+fn cmd_fastpaths(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("usage: binaric fastpaths".to_string());
+    }
+    #[derive(Serialize)]
+    struct FastPathJson<'a> {
+        name: &'a str,
+        hash: String,
+        signature: &'a str,
+        effects: &'static str,
+        c_symbol: &'a str,
+    }
+    let rows: Vec<FastPathJson<'_>> = fastpath_table()
+        .iter()
+        .map(|entry| FastPathJson {
+            name: entry.name,
+            hash: entry.hash.to_hex(),
+            signature: entry.signature,
+            effects: "pure",
+            c_symbol: entry.c_symbol,
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+    );
+    Ok(())
 }
 
 fn bundle_help() -> String {
@@ -2137,40 +2209,99 @@ fn cmd_step() -> Result<(), String> {
     Ok(())
 }
 
+enum CliResolver {
+    Empty,
+    Store(Store),
+    Bundle(Box<Bundle>),
+}
+
+impl SubgraphResolver for CliResolver {
+    fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
+        match self {
+            CliResolver::Empty => EmptyResolver.resolve(hash),
+            CliResolver::Store(st) => st.resolve(hash),
+            CliResolver::Bundle(b) => b.resolve(hash),
+        }
+    }
+}
+
 fn load_target_and_resolver(
     target: &str,
     store_dir: Option<&Path>,
-) -> Result<(CommittedProgram, Option<Store>), String> {
-    let store = match store_dir {
-        Some(dir) => Some(Store::open(dir).map_err(|e| e.to_string())?),
-        None => None,
-    };
-
+    root_name: Option<&str>,
+) -> Result<(CommittedProgram, CliResolver), String> {
     if target == "demo" {
+        if root_name.is_some() {
+            return Err("--root applies only to .bnr bundles, not 'demo'".to_string());
+        }
+        let store = match store_dir {
+            Some(dir) => Some(Store::open(dir).map_err(|e| e.to_string())?),
+            None => None,
+        };
         let trace = hello_loop_trace();
         let (_ed, committed) = Editor::replay_trace(&trace)
             .map_err(|rej| format!("demo replay failed: {}", rej.reason))?;
-        return Ok((committed, store));
+        let resolver = match store {
+            Some(st) => CliResolver::Store(st),
+            None => CliResolver::Empty,
+        };
+        return Ok((committed, resolver));
     }
 
-    if let Some(ref st) = store {
-        if !Path::new(target).exists() {
-            if let Ok(hash) = st.resolve_name(target) {
-                let committed = st.get(hash).map_err(|e| e.to_string())?;
-                return Ok((committed, store));
+    let target_path = Path::new(target);
+    if target_path.is_dir() {
+        return Err(format!(
+            "'{target}' is a directory (expected a .sexpr, .bnr bundle, or store name)"
+        ));
+    }
+    if target_path.is_file() {
+        let raw = fs::read(target_path).map_err(|e| format!("failed to read '{target}': {e}"))?;
+        if is_bundle_bytes(&raw) {
+            if store_dir.is_some() {
+                return Err(
+                    "--store cannot be combined with a .bnr bundle (bundles are self-contained)"
+                        .to_string(),
+                );
             }
+            let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+            let (_meta, committed, _) = bundle.select_root(root_name).map_err(|e| e.to_string())?;
+            let cloned = committed.clone();
+            return Ok((cloned, CliResolver::Bundle(Box::new(bundle))));
+        }
+        if root_name.is_some() {
+            return Err("--root applies only to .bnr bundles, not .sexpr files".to_string());
+        }
+        let src = std::str::from_utf8(&raw)
+            .map_err(|e| format!("failed to read '{target}' as UTF-8 S-expression: {e}"))?;
+        let store = match store_dir {
+            Some(dir) => Some(Store::open(dir).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let prog = parse_program_with_resolver(
+            src,
+            store.as_ref().map(|s| s as &dyn CallTargetResolver),
+        )
+        .map_err(|e| e.to_string())?;
+        let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
+        let resolver = match store {
+            Some(st) => CliResolver::Store(st),
+            None => CliResolver::Empty,
+        };
+        return Ok((committed, resolver));
+    }
+
+    if root_name.is_some() {
+        return Err("--root applies only to .bnr bundles".to_string());
+    }
+    if let Some(dir) = store_dir {
+        let store = Store::open(dir).map_err(|e| e.to_string())?;
+        if let Ok(hash) = store.resolve_name(target) {
+            let committed = store.get(hash).map_err(|e| e.to_string())?;
+            return Ok((committed, CliResolver::Store(store)));
         }
     }
 
-    let src =
-        fs::read_to_string(target).map_err(|e| format!("failed to read '{target}': {e}"))?;
-    let prog = parse_program_with_resolver(
-        &src,
-        store.as_ref().map(|s| s as &dyn CallTargetResolver),
-    )
-    .map_err(|e| e.to_string())?;
-    let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
-    Ok((committed, store))
+    Err(format!("failed to open target '{target}' (not a readable file or store target)"))
 }
 
 fn split_optional_store(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
@@ -2192,20 +2323,98 @@ fn split_optional_store(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>
     Ok((store_dir, rest))
 }
 
-fn cmd_bytecode(args: &[String]) -> Result<(), String> {
-    let (store_dir, rest) = split_optional_store(args)?;
-    let target = rest
-        .first()
-        .ok_or_else(|| "usage: binaric bytecode <file.sexpr|demo> [--store <dir>] [--run <args...>]".to_string())?;
+struct TargetCliOpts<'a> {
+    target: &'a str,
+    store_dir: Option<PathBuf>,
+    root_name: Option<String>,
+    no_fastpath: bool,
+    out_path: Option<&'a str>,
+}
 
-    let (committed, store_opt) = load_target_and_resolver(target, store_dir.as_deref())?;
+fn parse_target_cli_opts<'a>(
+    args: &'a [String],
+    allow_out: bool,
+    usage_msg: &str,
+) -> Result<TargetCliOpts<'a>, String> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut root_name: Option<String> = None;
+    let mut no_fastpath = false;
+    let mut out_path: Option<&'a str> = None;
+    let mut target: Option<&'a str> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                let dir = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--store requires a directory path".to_string())?;
+                store_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--root" => {
+                let r = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--root requires a root name".to_string())?;
+                root_name = Some(r.clone());
+                i += 2;
+            }
+            "--no-fastpath" => {
+                no_fastpath = true;
+                i += 1;
+            }
+            "-o" if allow_out => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "-o requires an output path".to_string())?;
+                out_path = Some(p.as_str());
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'\n{usage_msg}"));
+            }
+            pos if target.is_none() => {
+                target = Some(pos);
+                i += 1;
+            }
+            _ => return Err(usage_msg.to_string()),
+        }
+    }
+
+    let target = target.ok_or_else(|| usage_msg.to_string())?;
+    if allow_out && out_path.is_none() {
+        return Err(usage_msg.to_string());
+    }
+
+    Ok(TargetCliOpts {
+        target,
+        store_dir,
+        root_name,
+        no_fastpath,
+        out_path,
+    })
+}
+
+fn cmd_bytecode(args: &[String]) -> Result<(), String> {
+    let usage_msg = "usage: binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--run <args...>]";
+    let run_pos = args.iter().position(|a| a == "--run");
+    let head_args = match run_pos {
+        Some(idx) => &args[..idx],
+        None => args,
+    };
+    let opts = parse_target_cli_opts(head_args, false, usage_msg)?;
+
+    let (committed, resolver) = load_target_and_resolver(
+        opts.target,
+        opts.store_dir.as_deref(),
+        opts.root_name.as_deref(),
+    )?;
     let image = compile_to_bytecode(&committed);
     let exec_bytes = image.to_exec_bytes();
     let full_bytes = image.to_bytes();
 
-    let run_pos = rest.iter().position(|a| a == "--run");
     if let Some(idx) = run_pos {
-        let raw_args = &rest[idx + 1..];
+        let raw_args = &args[idx + 1..];
         if raw_args.len() != image.arg_types.len() {
             return Err(format!(
                 "program expects {} argument(s) ({:?}), got {}",
@@ -2220,13 +2429,16 @@ fn cmd_bytecode(args: &[String]) -> Result<(), String> {
             .enumerate()
             .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
             .collect::<Result<Vec<_>, _>>()?;
-        let resolver: &dyn SubgraphResolver = match &store_opt {
-            Some(st) => st,
-            None => &EmptyResolver,
-        };
         let mut host = RecordingHost::default();
-        let results = vm_exec(&image, host_args, &mut host, resolver, DEFAULT_FUEL)
-            .map_err(|e| format!("{e}"))?;
+        let results = vm_exec_with_fastpath(
+            &image,
+            host_args,
+            &mut host,
+            &resolver,
+            DEFAULT_FUEL,
+            !opts.no_fastpath,
+        )
+        .map_err(|e| format!("{e}"))?;
 
         #[derive(Serialize)]
         struct BytecodeRunOut {
@@ -2278,52 +2490,43 @@ fn cmd_bytecode(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_emit_ll(args: &[String]) -> Result<(), String> {
-    let (store_dir, rest) = split_optional_store(args)?;
-    let target = rest
-        .first()
-        .ok_or_else(|| "usage: binaric emit-ll <file.sexpr|demo> [--store <dir>]".to_string())?;
-    let (committed, store_opt) = load_target_and_resolver(target, store_dir.as_deref())?;
-    let resolver: &dyn SubgraphResolver = match &store_opt {
-        Some(st) => st,
-        None => &EmptyResolver,
-    };
-    let module = emit_llvm_module(&committed, resolver).map_err(|e| e.to_string())?;
+    let usage_msg = "usage: binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]";
+    let opts = parse_target_cli_opts(args, false, usage_msg)?;
+    let (committed, resolver) = load_target_and_resolver(
+        opts.target,
+        opts.store_dir.as_deref(),
+        opts.root_name.as_deref(),
+    )?;
+    let module = emit_llvm_module_with_options(
+        &committed,
+        &resolver,
+        LlvmEmitOptions {
+            enable_fastpath: !opts.no_fastpath,
+        },
+    )
+    .map_err(|e| e.to_string())?;
     print!("{}", module.ir_text);
     Ok(())
 }
 
 fn cmd_compile(args: &[String]) -> Result<(), String> {
-    let (store_dir, rest) = split_optional_store(args)?;
-    let mut target: Option<&str> = None;
-    let mut out_path: Option<&str> = None;
-    let mut i = 0;
-    while i < rest.len() {
-        if rest[i] == "-o" {
-            let p = rest
-                .get(i + 1)
-                .ok_or_else(|| "-o requires an output path".to_string())?;
-            out_path = Some(p.as_str());
-            i += 2;
-        } else if target.is_none() {
-            target = Some(rest[i].as_str());
-            i += 1;
-        } else {
-            return Err("usage: binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]".to_string());
-        }
-    }
-
-    let target = target
-        .ok_or_else(|| "usage: binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]".to_string())?;
-    let out_path = out_path
-        .ok_or_else(|| "usage: binaric compile <file.sexpr|demo> -o <out_bin> [--store <dir>]".to_string())?;
-
-    let (committed, store_opt) = load_target_and_resolver(target, store_dir.as_deref())?;
-    let resolver: &dyn SubgraphResolver = match &store_opt {
-        Some(st) => st,
-        None => &EmptyResolver,
-    };
-    let report =
-        compile_to_native(&committed, resolver, Path::new(out_path)).map_err(|e| e.to_string())?;
+    let usage_msg = "usage: binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]";
+    let opts = parse_target_cli_opts(args, true, usage_msg)?;
+    let out_path = opts.out_path.expect("validated out_path");
+    let (committed, resolver) = load_target_and_resolver(
+        opts.target,
+        opts.store_dir.as_deref(),
+        opts.root_name.as_deref(),
+    )?;
+    let report = compile_to_native_with_options(
+        &committed,
+        &resolver,
+        Path::new(out_path),
+        LlvmEmitOptions {
+            enable_fastpath: !opts.no_fastpath,
+        },
+    )
+    .map_err(|e| e.to_string())?;
 
     #[derive(Serialize)]
     struct CompileReportJson {
@@ -2600,10 +2803,11 @@ fn load_cloud_target(
         None => None,
     };
 
-    let (committed, store_opt) = load_target_and_resolver(target, effective_store.as_deref())?;
+    let (committed, resolver_kind) =
+        load_target_and_resolver(target, effective_store.as_deref(), None)?;
     let mut known_names = BTreeMap::new();
-    let resolver: Box<dyn SubgraphResolver> = match store_opt {
-        Some(st) => {
+    let resolver: Box<dyn SubgraphResolver> = match resolver_kind {
+        CliResolver::Store(st) => {
             if let Ok(names) = st.list_names() {
                 for (name, hash) in names {
                     known_names.entry(hash).or_insert(name);
@@ -2611,7 +2815,11 @@ fn load_cloud_target(
             }
             Box::new(st)
         }
-        None => Box::new(EmptyResolver),
+        CliResolver::Bundle(b) => {
+            known_names = b.known_names_map();
+            Box::new(*b)
+        }
+        CliResolver::Empty => Box::new(EmptyResolver),
     };
 
     let resolved_root = if target != "demo" && !target_path.exists() {

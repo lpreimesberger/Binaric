@@ -1656,3 +1656,202 @@ void binaric_print_quoted_str(const char *s) {
     putchar('"');
 }
 
+#define BINARIC_B3_CHUNK_START 1u
+#define BINARIC_B3_CHUNK_END 2u
+#define BINARIC_B3_PARENT 4u
+#define BINARIC_B3_ROOT 8u
+
+static const uint32_t BINARIC_B3_IV[8] = {
+    0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+    0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
+};
+
+static uint32_t binaric_b3_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static uint32_t binaric_b3_load32_le(const uint8_t *p) {
+    return ((uint32_t)p[0])
+        | (((uint32_t)p[1]) << 8u)
+        | (((uint32_t)p[2]) << 16u)
+        | (((uint32_t)p[3]) << 24u);
+}
+
+static void binaric_b3_store32_le(uint8_t *p, uint32_t w) {
+    p[0] = (uint8_t)(w & 0xffu);
+    p[1] = (uint8_t)((w >> 8u) & 0xffu);
+    p[2] = (uint8_t)((w >> 16u) & 0xffu);
+    p[3] = (uint8_t)((w >> 24u) & 0xffu);
+}
+
+static void binaric_b3_g(
+    uint32_t state[16],
+    size_t a,
+    size_t b,
+    size_t c,
+    size_t d,
+    uint32_t mx,
+    uint32_t my
+) {
+    state[a] = state[a] + state[b] + mx;
+    state[d] = binaric_b3_rotr32(state[d] ^ state[a], 16u);
+    state[c] = state[c] + state[d];
+    state[b] = binaric_b3_rotr32(state[b] ^ state[c], 12u);
+    state[a] = state[a] + state[b] + my;
+    state[d] = binaric_b3_rotr32(state[d] ^ state[a], 8u);
+    state[c] = state[c] + state[d];
+    state[b] = binaric_b3_rotr32(state[b] ^ state[c], 7u);
+}
+
+static void binaric_b3_compress(
+    const uint32_t cv[8],
+    const uint8_t block[64],
+    uint64_t counter,
+    uint32_t block_len,
+    uint32_t flags,
+    uint32_t out_cv[8]
+) {
+    static const uint8_t perm[16] = {
+        2u, 6u, 3u, 10u, 7u, 0u, 4u, 13u, 1u, 11u, 12u, 5u, 9u, 14u, 15u, 8u
+    };
+    uint32_t m[16];
+    for (size_t i = 0u; i < 16u; i++) {
+        m[i] = binaric_b3_load32_le(block + i * 4u);
+    }
+    uint32_t s[16] = {
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        BINARIC_B3_IV[0], BINARIC_B3_IV[1], BINARIC_B3_IV[2], BINARIC_B3_IV[3],
+        (uint32_t)(counter & 0xffffffffULL),
+        (uint32_t)(counter >> 32u),
+        block_len,
+        flags
+    };
+    for (size_t r = 0u; r < 7u; r++) {
+        binaric_b3_g(s, 0u, 4u, 8u, 12u, m[0], m[1]);
+        binaric_b3_g(s, 1u, 5u, 9u, 13u, m[2], m[3]);
+        binaric_b3_g(s, 2u, 6u, 10u, 14u, m[4], m[5]);
+        binaric_b3_g(s, 3u, 7u, 11u, 15u, m[6], m[7]);
+        binaric_b3_g(s, 0u, 5u, 10u, 15u, m[8], m[9]);
+        binaric_b3_g(s, 1u, 6u, 11u, 12u, m[10], m[11]);
+        binaric_b3_g(s, 2u, 7u, 8u, 13u, m[12], m[13]);
+        binaric_b3_g(s, 3u, 4u, 9u, 14u, m[14], m[15]);
+        if (r + 1u < 7u) {
+            uint32_t permuted[16];
+            for (size_t i = 0u; i < 16u; i++) {
+                permuted[i] = m[perm[i]];
+            }
+            memcpy(m, permuted, sizeof(m));
+        }
+    }
+    for (size_t i = 0u; i < 8u; i++) {
+        out_cv[i] = s[i] ^ s[i + 8u];
+    }
+}
+
+static void binaric_b3_compress_chunk(
+    const uint8_t *data,
+    size_t len,
+    uint64_t chunk_counter,
+    uint32_t is_root,
+    uint32_t out_cv[8]
+) {
+    uint32_t cv[8];
+    memcpy(cv, BINARIC_B3_IV, sizeof(cv));
+    size_t off = 0u;
+    for (;;) {
+        size_t rem = len - off;
+        size_t blen = rem > 64u ? 64u : rem;
+        uint8_t block[64];
+        memset(block, 0, sizeof(block));
+        if (blen > 0u) {
+            memcpy(block, data + off, blen);
+        }
+        uint32_t flags = 0u;
+        if (off == 0u) {
+            flags |= BINARIC_B3_CHUNK_START;
+        }
+        if (off + blen == len) {
+            flags |= BINARIC_B3_CHUNK_END;
+            if (is_root) {
+                flags |= BINARIC_B3_ROOT;
+            }
+        }
+        binaric_b3_compress(cv, block, chunk_counter, (uint32_t)blen, flags, cv);
+        off += blen;
+        if (off == len) {
+            break;
+        }
+    }
+    memcpy(out_cv, cv, sizeof(cv));
+}
+
+const BinaricBytes *binaric_fastpath_blake3_hash(const BinaricBytes *input) {
+    size_t total_len = (input && input->len > 0 && input->data) ? (size_t)input->len : 0u;
+    const uint8_t *data = total_len > 0u ? input->data : g_empty_byte;
+    uint32_t root_cv[8];
+
+    if (total_len <= 1024u) {
+        binaric_b3_compress_chunk(data, total_len, 0ULL, 1u, root_cv);
+    } else {
+        uint32_t cv_stack[54][8];
+        size_t stack_len = 0u;
+        size_t off = 0u;
+        uint64_t chunk_idx = 0ULL;
+
+        while (total_len - off > 1024u) {
+            uint32_t chunk_cv[8];
+            binaric_b3_compress_chunk(data + off, 1024u, chunk_idx, 0u, chunk_cv);
+            off += 1024u;
+            chunk_idx += 1ULL;
+
+            uint64_t total_chunks = chunk_idx;
+            while ((total_chunks & 1ULL) == 0ULL && stack_len > 0u) {
+                uint8_t pblock[64];
+                stack_len--;
+                for (size_t i = 0u; i < 8u; i++) {
+                    binaric_b3_store32_le(pblock + i * 4u, cv_stack[stack_len][i]);
+                    binaric_b3_store32_le(pblock + 32u + i * 4u, chunk_cv[i]);
+                }
+                binaric_b3_compress(
+                    BINARIC_B3_IV,
+                    pblock,
+                    0ULL,
+                    64u,
+                    BINARIC_B3_PARENT,
+                    chunk_cv
+                );
+                total_chunks >>= 1u;
+            }
+            memcpy(cv_stack[stack_len], chunk_cv, sizeof(chunk_cv));
+            stack_len++;
+        }
+
+        uint32_t cur_cv[8];
+        binaric_b3_compress_chunk(data + off, total_len - off, chunk_idx, 0u, cur_cv);
+        while (stack_len > 0u) {
+            uint8_t pblock[64];
+            stack_len--;
+            uint32_t flags = BINARIC_B3_PARENT | (stack_len == 0u ? BINARIC_B3_ROOT : 0u);
+            for (size_t i = 0u; i < 8u; i++) {
+                binaric_b3_store32_le(pblock + i * 4u, cv_stack[stack_len][i]);
+                binaric_b3_store32_le(pblock + 32u + i * 4u, cur_cv[i]);
+            }
+            binaric_b3_compress(BINARIC_B3_IV, pblock, 0ULL, 64u, flags, cur_cv);
+        }
+        memcpy(root_cv, cur_cv, sizeof(root_cv));
+    }
+
+    BinaricBytes *out = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));
+    uint8_t *buf = out ? (uint8_t *)binaric_arena_alloc(32u) : NULL;
+    if (!out || !buf) {
+        return &g_empty_bytes;
+    }
+    for (size_t i = 0u; i < 8u; i++) {
+        binaric_b3_store32_le(buf + i * 4u, root_cv[i]);
+    }
+    out->len = 32;
+    out->data = buf;
+    return out;
+}
+

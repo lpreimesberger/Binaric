@@ -62,6 +62,7 @@ pub enum BedrockExtOp {
     HmacSha256Sign = 44,
     HmacSha256Verify = 45,
     KeyDestroyHmacSha256 = 46,
+    OtaApply = 47,
 }
 
 impl BedrockExtOp {
@@ -114,6 +115,7 @@ impl BedrockExtOp {
             44 => Some(Self::HmacSha256Sign),
             45 => Some(Self::HmacSha256Verify),
             46 => Some(Self::KeyDestroyHmacSha256),
+            47 => Some(Self::OtaApply),
             _ => None,
         }
     }
@@ -167,6 +169,7 @@ impl BedrockExtOp {
             BedrockId::HmacSha256Sign => Some(Self::HmacSha256Sign),
             BedrockId::HmacSha256Verify => Some(Self::HmacSha256Verify),
             BedrockId::KeyDestroyHmacSha256 => Some(Self::KeyDestroyHmacSha256),
+            BedrockId::OtaApply => Some(Self::OtaApply),
             _ => None,
         }
     }
@@ -220,6 +223,7 @@ impl BedrockExtOp {
             Self::HmacSha256Sign => BedrockId::HmacSha256Sign,
             Self::HmacSha256Verify => BedrockId::HmacSha256Verify,
             Self::KeyDestroyHmacSha256 => BedrockId::KeyDestroyHmacSha256,
+            Self::OtaApply => BedrockId::OtaApply,
         }
     }
 }
@@ -2885,6 +2889,24 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
             write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::OtaApply => {
+            let otok = read_cap(regs, inputs[0], ResourceId::Ota, image, pc, "OtaApply")?;
+            check_live(tracker, ResourceId::Ota, otok)?;
+            let payload = read_bytes(regs, inputs[1], image, pc, "OtaApply payload")?;
+            let (ok, code) = host.ota_apply(&payload);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Ota,
+                    token_id: otok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(code), image, pc)?;
         }
         BedrockId::FsWrite => {
             let ftok = read_cap(regs, inputs[0], ResourceId::File, image, pc, "FsWrite")?;

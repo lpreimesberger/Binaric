@@ -288,6 +288,13 @@ pub trait HostEnv {
         let _ = pin;
         false
     }
+    /// Offers an update to the device. The host checks it against the device policy
+    /// (effects, caps, pins, then signatures) and stages it only if accepted. Returns
+    /// `(accepted, code)`; codes are `crate::device::OTA_ERR_*`. Default-deny: no policy.
+    fn ota_apply(&mut self, payload: &[u8]) -> (bool, i64) {
+        let _ = payload;
+        (false, crate::device::OTA_ERR_NO_POLICY)
+    }
     fn stream_write(&mut self, data: &[u8]) -> (bool, i64) {
         (true, data.len() as i64)
     }
@@ -523,6 +530,12 @@ pub struct RecordingHost {
     pub gpio_levels: BTreeMap<u16, bool>,
     /// Every `gpio_set` in order, for tests: `(pin, level)`.
     pub gpio_writes: Vec<(u16, bool)>,
+    /// Device policy `ota_apply` checks against; `None` rejects every update.
+    pub ota_policy: Option<crate::device::DevicePolicy>,
+    /// Updates `ota_apply` accepted, in order.
+    pub ota_staged: Vec<Vec<u8>>,
+    /// The policy report for every `ota_apply` call, accepted or not.
+    pub ota_reports: Vec<crate::device::PolicyReport>,
 }
 
 impl RecordingHost {
@@ -654,6 +667,19 @@ impl HostEnv for RecordingHost {
 
     fn gpio_get(&mut self, pin: u16) -> bool {
         self.gpio_levels.get(&pin).copied().unwrap_or(false)
+    }
+
+    fn ota_apply(&mut self, payload: &[u8]) -> (bool, i64) {
+        let Some(policy) = &self.ota_policy else {
+            return (false, crate::device::OTA_ERR_NO_POLICY);
+        };
+        let report = policy.check_bytes(payload);
+        let (ok, code) = (report.accepted(), report.code());
+        self.ota_reports.push(report);
+        if ok {
+            self.ota_staged.push(payload.to_vec());
+        }
+        (ok, code)
     }
 
     fn sleep_ms(&mut self, ms: i64) {
@@ -2386,6 +2412,23 @@ fn eval_bedrock_call(
                 Value::Bool(ok),
                 Value::Bytes(data),
                 Value::I64(err),
+            ])
+        }
+        BedrockId::OtaApply => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("OtaApply expected 2 inputs".into()));
+            }
+            let otok = extract_cap(&inputs[0], ResourceId::Ota, "OtaApply")?;
+            tracker.require_live(ResourceId::Ota, otok)?;
+            let payload = extract_bytes(&inputs[1], "OtaApply", 1)?;
+            let (ok, code) = host.ota_apply(payload);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Ota,
+                    token_id: otok,
+                },
+                Value::Bool(ok),
+                Value::I64(code),
             ])
         }
         BedrockId::FsWrite => {

@@ -123,6 +123,9 @@ pub enum ResourceId {
     PublicRng,
     KeyRng,
     NonceCounter,
+    /// `Cap<Ota>`: may submit an update to `ota_apply` (HW tier). The device's policy still
+    /// decides whether the update loads.
+    Ota,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -149,6 +152,7 @@ impl ResourceId {
         ResourceId::PublicRng,
         ResourceId::KeyRng,
         ResourceId::NonceCounter,
+        ResourceId::Ota,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -176,6 +180,7 @@ impl ResourceId {
             ResourceId::PublicRng => CapWire::Simple(16),
             ResourceId::KeyRng => CapWire::Simple(17),
             ResourceId::NonceCounter => CapWire::Simple(18),
+            ResourceId::Ota => CapWire::Simple(19),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -208,6 +213,7 @@ impl ResourceId {
             16 => Some(ResourceId::PublicRng),
             17 => Some(ResourceId::KeyRng),
             18 => Some(ResourceId::NonceCounter),
+            19 => Some(ResourceId::Ota),
             _ => None,
         }
     }
@@ -225,7 +231,7 @@ impl ResourceId {
 
     /// True for hardware-tier caps (`HW` effect family).
     pub const fn is_hw(&self) -> bool {
-        matches!(self, ResourceId::Pin(_))
+        matches!(self, ResourceId::Pin(_) | ResourceId::Ota)
     }
 
     pub fn name(&self) -> std::borrow::Cow<'static, str> {
@@ -257,6 +263,7 @@ impl ResourceId {
             ResourceId::PublicRng => "public_rng",
             ResourceId::KeyRng => "key_rng",
             ResourceId::NonceCounter => "nonce_counter",
+            ResourceId::Ota => "ota",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -285,6 +292,7 @@ impl ResourceId {
             "public_rng" | "publicrng" => Some(ResourceId::PublicRng),
             "key_rng" | "keyrng" => Some(ResourceId::KeyRng),
             "nonce_counter" | "noncecounter" => Some(ResourceId::NonceCounter),
+            "ota" => Some(ResourceId::Ota),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -651,6 +659,7 @@ pub enum BedrockId {
     HmacSha256Sign,
     HmacSha256Verify,
     KeyDestroyHmacSha256,
+    OtaApply,
 }
 
 impl BedrockId {
@@ -715,6 +724,7 @@ impl BedrockId {
         BedrockId::HmacSha256Sign,
         BedrockId::HmacSha256Verify,
         BedrockId::KeyDestroyHmacSha256,
+        BedrockId::OtaApply,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -779,6 +789,7 @@ impl BedrockId {
             BedrockId::HmacSha256Sign => "hmac_sha256_sign",
             BedrockId::HmacSha256Verify => "hmac_sha256_verify",
             BedrockId::KeyDestroyHmacSha256 => "key_destroy_hmac_sha256",
+            BedrockId::OtaApply => "ota_apply",
         }
     }
 
@@ -855,6 +866,7 @@ impl BedrockId {
             BedrockId::HmacSha256Sign => "binaric.crypto.hmac_sha256_sign/1",
             BedrockId::HmacSha256Verify => "binaric.crypto.hmac_sha256_verify/1",
             BedrockId::KeyDestroyHmacSha256 => "binaric.crypto.key_destroy_hmac_sha256/1",
+            BedrockId::OtaApply => "binaric.ota.apply/1",
         }
     }
 
@@ -900,7 +912,8 @@ impl BedrockId {
             | BedrockId::AeadSealAes256Gcm
             | BedrockId::AeadOpenAes256Gcm
             | BedrockId::HmacSha256Sign
-            | BedrockId::HmacSha256Verify => CapLaw::Preserve,
+            | BedrockId::HmacSha256Verify
+            | BedrockId::OtaApply => CapLaw::Preserve,
             BedrockId::StreamClose => CapLaw::Destroy {
                 target: ResourceId::Stdout,
             },
@@ -1081,6 +1094,7 @@ impl BedrockId {
             BedrockId::KeyDestroyHmacSha256 => {
                 vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha256))]
             }
+            BedrockId::OtaApply => vec![Type::Cap(ResourceId::Ota), Type::Bytes],
         }
     }
 
@@ -1234,6 +1248,7 @@ impl BedrockId {
             BedrockId::KeyDestroyHmacSha256 => {
                 vec![close_sum(ResourceId::Key(KeyAlg::HmacSha256))]
             }
+            BedrockId::OtaApply => vec![Type::Cap(ResourceId::Ota), Type::Bool, Type::I64],
         }
     }
 
@@ -1294,6 +1309,7 @@ impl BedrockId {
             | BedrockId::HmacSha256Sign
             | BedrockId::HmacSha256Verify
             | BedrockId::KeyDestroyHmacSha256 => EffectMask::CRYPTO,
+            BedrockId::OtaApply => EffectMask::HW,
         }
     }
 

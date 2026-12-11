@@ -1,0 +1,11 @@
+{
+  "format": "binaric-device-policy/1",
+  "device": "fridge-door",
+  "note": "Example only. Blinking lights expected; raw memory never. For production set require_signed: true and list your .bpub.json keys in trust.",
+  "board": "../boards/esp32s3-devkitc-1.board.json",
+  "allow_effects": ["io", "clock", "hw"],
+  "caps": ["stdout", "log", "mono", "ota"],
+  "pins": [4, 5],
+  "require_signed": false,
+  "trust": []
+}

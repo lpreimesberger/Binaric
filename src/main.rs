@@ -12,6 +12,7 @@ use binaric::cloud::{
 use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
+use binaric::device::DevicePolicy;
 use binaric::embed_demo::run_embed_cli;
 use binaric::fastpath::fastpath_table;
 use binaric::graph_json;
@@ -89,6 +90,7 @@ fn run_cli() -> Result<(), String> {
         Some("session") => cmd_session(&args[2..]),
         Some("store") => cmd_store(&args[2..]),
         Some("bundle") => cmd_bundle(&args[2..]),
+        Some("device") => cmd_device(&args[2..]),
         Some("bytecode") => cmd_bytecode(&args[2..]),
         Some("emit-ll") => cmd_emit_ll(&args[2..]),
         Some("compile") => cmd_compile(&args[2..]),
@@ -106,7 +108,7 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-pin <n>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -133,6 +135,7 @@ fn store_help() -> String {
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
         "  binaric store migrate [--store <dir>] [--compact]",
         "  binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]",
+        "  binaric device check <file.bnr> --policy <device.json>",
         "  binaric store import <file.bnr> [--as <ns>] [--trust <file.bpub>]... [--require-signed] [--store <dir>]",
         "  binaric store init-blake3 [--store <dir>]",
         "  binaric store demo-cloud",
@@ -308,6 +311,8 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut grant_http = false;
     let mut grant_crypto = false;
     let mut granted_pins: Vec<u16> = Vec::new();
+    let mut policy_path: Option<PathBuf> = None;
+    let mut ota_stage: Option<PathBuf> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
     let mut require_signed = false;
     let mut fixed_clock_ms: Option<i64> = None;
@@ -384,6 +389,20 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 grant_crypto = true;
                 i += 1;
             }
+            "--policy" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--policy requires a device policy JSON path".to_string())?;
+                policy_path = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--ota-stage" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--ota-stage requires an output path".to_string())?;
+                ota_stage = Some(PathBuf::from(p));
+                i += 2;
+            }
             "--allow-pin" => {
                 let raw_pin = args
                     .get(i + 1)
@@ -445,6 +464,22 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
 
     let bundle = Bundle::from_bytes(raw).map_err(|e| e.to_string())?;
     verify_bundle_trust(&bundle, &trust_paths, require_signed)?;
+    let policy = match &policy_path {
+        Some(p) => {
+            let policy = DevicePolicy::load(p).map_err(|e| e.to_string())?;
+            // The device policy governs the running app as well as anything it OTA-applies.
+            let report = policy.check_bundle(&bundle);
+            if !report.accepted() {
+                return Err(format!(
+                    "device policy '{}' rejects this bundle: {}",
+                    policy.device,
+                    serde_json::to_string(&report.violations).unwrap_or_default()
+                ));
+            }
+            Some(policy)
+        }
+        None => None,
+    };
     let (_root_meta, committed, imports) = bundle
         .select_root(root_name.as_deref())
         .map_err(|e| e.to_string())?;
@@ -456,6 +491,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
         .collect();
     for pin in &granted_pins {
         granted.insert(ResourceId::Pin(*pin).name().into_owned());
+    }
+    if let Some(policy) = &policy {
+        granted.extend(policy.granted_cap_names());
     }
     if fs_root.is_some() {
         granted.insert("fs_root".to_string());
@@ -527,6 +565,8 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     host.secrets = secrets;
     host.fixed_clock_ms = fixed_clock_ms;
     host.trace_out_path = trace_out;
+    host.ota_policy = policy;
+    host.ota_stage_path = ota_stage;
     if let Some(ref kv_path) = kv_spec {
         if kv_path != ":memory:" && Path::new(kv_path).exists() {
             let kv_raw = fs::read(kv_path)
@@ -1961,6 +2001,44 @@ fn cmd_fastpaths(args: &[String]) -> Result<(), String> {
         serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+fn cmd_device(args: &[String]) -> Result<(), String> {
+    let usage = "usage: binaric device check <file.bnr> --policy <policy.json>";
+    match args.first().map(String::as_str) {
+        Some("check") => {
+            let mut bnr: Option<&str> = None;
+            let mut policy_path: Option<&str> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--policy" => {
+                        policy_path = Some(args.get(i + 1).ok_or(usage)?.as_str());
+                        i += 2;
+                    }
+                    other if bnr.is_none() && !other.starts_with("--") => {
+                        bnr = Some(other);
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown argument '{other}'\n{usage}")),
+                }
+            }
+            let (bnr, policy_path) = bnr.zip(policy_path).ok_or(usage)?;
+            let policy = DevicePolicy::load(Path::new(policy_path)).map_err(|e| e.to_string())?;
+            let raw = fs::read(bnr).map_err(|e| format!("failed to read '{bnr}': {e}"))?;
+            let report = policy.check_bytes(&raw);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            if report.accepted() {
+                Ok(())
+            } else {
+                Err(format!("REJECT (code {})", report.code()))
+            }
+        }
+        _ => Err(usage.to_string()),
+    }
 }
 
 fn bundle_help() -> String {

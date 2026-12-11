@@ -1,0 +1,15 @@
+{
+  "format": "binaric-board/1",
+  "board": "esp32-s3-devkitc-1",
+  "note": "Conservative defaults for ESP32-S3 modules. Verify against your module's datasheet: octal flash/PSRAM variants also use GPIO33-37, and the on-board RGB LED is GPIO48 or GPIO38 depending on DevKitC revision.",
+  "gpio": [[0, 21], [26, 48]],
+  "reserved": [
+    { "pins": [0, 0], "reason": "strapping (boot mode)" },
+    { "pins": [3, 3], "reason": "strapping (JTAG source)" },
+    { "pins": [19, 20], "reason": "USB D-/D+ (USB-Serial-JTAG)" },
+    { "pins": [26, 32], "reason": "SPI flash / PSRAM" },
+    { "pins": [33, 37], "reason": "octal flash / PSRAM on R8/N8R8 modules" },
+    { "pins": [43, 44], "reason": "UART0 console TX/RX" },
+    { "pins": [45, 46], "reason": "strapping (VDD_SPI voltage, ROM log)" }
+  ]
+}

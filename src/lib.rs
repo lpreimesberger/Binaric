@@ -3,6 +3,7 @@ pub mod blake3_ref;
 pub mod bundle;
 pub mod bytecode;
 pub mod check;
+pub mod device;
 pub mod cloud;
 pub mod edit;
 pub mod embed_demo;

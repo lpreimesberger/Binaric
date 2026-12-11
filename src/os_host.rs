@@ -126,6 +126,10 @@ fn split_rel_parent_base(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), i64> {
 pub struct OsHost {
     /// Simulated GPIO levels. A desktop has no pins: `gpio_set` logs to stderr instead.
     pub gpio_levels: BTreeMap<u16, bool>,
+    /// The device policy `ota_apply` enforces; `None` rejects every update.
+    pub ota_policy: Option<crate::device::DevicePolicy>,
+    /// Where an accepted update is written (the next boot's image).
+    pub ota_stage_path: Option<PathBuf>,
     pub fs_root_path: Option<PathBuf>,
     pub trace_out_path: Option<PathBuf>,
     pub lines: Vec<String>,
@@ -158,6 +162,8 @@ impl OsHost {
     pub fn new() -> Self {
         Self {
             gpio_levels: BTreeMap::new(),
+            ota_policy: None,
+            ota_stage_path: None,
             fs_root_path: None,
             trace_out_path: None,
             lines: Vec::new(),
@@ -231,6 +237,28 @@ impl HostEnv for OsHost {
 
     fn gpio_get(&mut self, pin: u16) -> bool {
         self.gpio_levels.get(&pin).copied().unwrap_or(false)
+    }
+
+    fn ota_apply(&mut self, payload: &[u8]) -> (bool, i64) {
+        let Some(policy) = &self.ota_policy else {
+            eprintln!("[ota] REJECT: no device policy configured");
+            return (false, crate::device::OTA_ERR_NO_POLICY);
+        };
+        let report = policy.check_bytes(payload);
+        eprintln!(
+            "[ota] {}",
+            serde_json::to_string(&report).unwrap_or_else(|_| report.status.clone())
+        );
+        if !report.accepted() {
+            return (false, report.code());
+        }
+        if let Some(path) = &self.ota_stage_path {
+            if let Err(e) = std::fs::write(path, payload) {
+                eprintln!("[ota] staging to '{}' failed: {e}", path.display());
+                return (false, crate::device::OTA_ERR_MALFORMED);
+            }
+        }
+        (true, 0)
     }
 
     fn kv_get(&mut self, key: &str) -> i64 {

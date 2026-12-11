@@ -480,6 +480,11 @@ fn lower_region(
                 }
             }
             NodeKind::BedrockCall(bedrock) => match bedrock {
+                BedrockId::OtaApply => {
+                    return Err(LlvmError::Unsupported(
+                        "ota_apply has no native host target; use BIRC/embed".to_string(),
+                    ));
+                }
                 BedrockId::StdoutWrite => {
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
@@ -2538,6 +2543,7 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Key(KeyAlg::HmacSha256) => 22,
         // Unreachable in practice: emission rejects hardware caps up front.
         ResourceId::Pin(n) => 1000 + i32::from(n),
+        ResourceId::Ota => 23,
     }
 }
 

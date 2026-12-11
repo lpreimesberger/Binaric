@@ -74,6 +74,8 @@ pub enum ResourceId {
     PublicRng,
     KeyRng,
     NonceCounter,
+    /// May submit updates to `ota_apply` (HW tier).
+    Ota,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -103,6 +105,7 @@ impl ResourceId {
             16 => Ok(Self::PublicRng),
             17 => Ok(Self::KeyRng),
             18 => Ok(Self::NonceCounter),
+            19 => Ok(Self::Ota),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -217,6 +220,8 @@ pub enum EmbedError {
     TrailingBytes,
     CapacityExceeded(&'static str),
     EffectPolicyDenied { declared: u64, allowed: u64 },
+    /// The image asks for a GPIO the device policy does not grant.
+    PinDenied(u8),
     SignatureMismatch,
     HashMismatch,
     CalleeNotFound,
@@ -511,6 +516,24 @@ fn decode_sum_def_at(
     Ok(def)
 }
 
+/// 256-bit GPIO allowlist: the pin half of a device policy (`no_std`, 32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PinSet([u32; 8]);
+
+impl PinSet {
+    /// Grants no pins (default-deny).
+    pub const NONE: Self = Self([0; 8]);
+
+    pub const fn with(mut self, pin: u8) -> Self {
+        self.0[(pin / 32) as usize] |= 1 << (pin % 32);
+        self
+    }
+
+    pub const fn contains(&self, pin: u8) -> bool {
+        self.0[(pin / 32) as usize] & (1 << (pin % 32)) != 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XipImage<'a> {
     pub bytes: &'a [u8],
@@ -535,6 +558,33 @@ pub struct XipImage<'a> {
 }
 
 impl<'a> XipImage<'a> {
+    /// Checks every `Cap<Pin(n)>` the image can receive against `allowed`. Pins are only ever
+    /// host-minted entry arguments (possibly inside sums), and every GPIO instruction needs a
+    /// live cap for its exact pin, so checking the signature covers the whole image.
+    pub fn check_pins(&self, allowed: &PinSet) -> Result<(), EmbedError> {
+        let check = |t: &ValType| match t {
+            ValType::Cap(ResourceId::Pin(p)) if !allowed.contains(*p) => {
+                Err(EmbedError::PinDenied(*p))
+            }
+            _ => Ok(()),
+        };
+        for t in self.arg_types[..self.arg_len as usize]
+            .iter()
+            .chain(self.result_types[..self.result_len as usize].iter())
+        {
+            check(t)?;
+        }
+        for idx in 0..u16::from(self.sum_len) {
+            let def = self.sum_def(idx)?;
+            for v in def.variant_slice() {
+                for t in v.fields_slice() {
+                    check(t)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn sum_def(&self, idx: u16) -> Result<SumDefMeta, EmbedError> {
         if (idx as usize) >= (self.sum_len as usize) {
             return Err(EmbedError::SumIdxOutOfBounds);
@@ -1320,6 +1370,12 @@ pub trait EmbedHost {
     /// Samples GPIO `pin`.
     fn gpio_get(&mut self, _pin: u16) -> bool {
         false
+    }
+    /// Offers an update (BIRC image bytes on-device). The firmware checks it against its
+    /// policy (e.g. `OtaSlotManager` effects + pins) and stages it at the next quiescent
+    /// boundary. Returns `(accepted, code)`; default-deny with code 5 (no policy).
+    fn ota_apply(&mut self, _payload: &[u8]) -> (bool, i64) {
+        (false, 5)
     }
     fn stream_write(&mut self, data: &[u8]) -> (bool, i64) {
         (true, data.len() as i64)
@@ -3241,6 +3297,12 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_CRYPTO,
             sum: ExtSumSpec::Close(ResourceId::Key(KeyAlg::HmacSha256)),
         },
+        47 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_HW,
+            sum: ExtSumSpec::None,
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -4548,6 +4610,26 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(valid))?;
         }
+        47 => {
+            // OtaApply
+            let otok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Ota, pc_u32)?;
+            ledger.require_live(ResourceId::Ota, otok)?;
+            let payload_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let payload = resolve_bytes_ref(payload_slot, image, scratch, pc_u32)?;
+            let (ok, code) = host.ota_apply(payload);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Ota,
+                    token_id: otok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(code))?;
+        }
         other => return Err(EmbedError::BadOpcode(other)),
     }
     Ok(())
@@ -4872,6 +4954,7 @@ pub struct OtaSlotManager<const SLOT_BYTES: usize = 2048> {
     active_valid: bool,
     staged_valid: bool,
     allowed_effects: u64,
+    allowed_pins: PinSet,
     expected_sig: Option<SlotSignature>,
     in_flight: bool,
     pub swap_count: u32,
@@ -4887,6 +4970,7 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
             active_valid: false,
             staged_valid: false,
             allowed_effects,
+            allowed_pins: PinSet::NONE,
             expected_sig: None,
             in_flight: false,
             swap_count: 0,
@@ -4906,6 +4990,13 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
         self.allowed_effects
     }
 
+    /// Device policy pin half: images whose signature names any other pin are rejected.
+    /// Without this, no pin is granted.
+    pub const fn with_pins(mut self, pins: PinSet) -> Self {
+        self.allowed_pins = pins;
+        self
+    }
+
     fn meta_of(img: &XipImage<'_>, bytes_len: usize) -> OtaMeta {
         OtaMeta {
             core_hash: img.core_hash,
@@ -4923,6 +5014,12 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
         }
         let meta = match XipImage::validate(birc, self.allowed_effects) {
             Ok(img) => {
+                // Checked in place: chaining through `and_then` moved the ~2 KB image
+                // through a closure and cost an extra copy of it on the RV32 stack.
+                if let Err(e) = img.check_pins(&self.allowed_pins) {
+                    self.rejected_count += 1;
+                    return Err(e);
+                }
                 if let Some(sig) = &self.expected_sig {
                     if !sig.matches(&img) {
                         self.rejected_count += 1;
@@ -5013,6 +5110,10 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
                 return Err(e);
             }
         };
+        if let Err(e) = new_img.check_pins(&self.allowed_pins) {
+            self.rejected_count += 1;
+            return Err(e);
+        }
 
         if let Some(sig) = &self.expected_sig {
             if !sig.matches(&new_img) {

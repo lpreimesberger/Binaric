@@ -832,7 +832,7 @@ fn main() -> ! {
     }
     match BOOT_APP {
         BootApp::Sketch => run_sketch(&mut host, &mut scratch),
-        BootApp::Echo => run_echo(&mut host),
+        BootApp::Echo => run_echo(&mut host, &mut scratch),
         BootApp::Piano => {}
     }
     // The jukebox: one pass of SONG.BIN from the card (its own unit: a different signature).
@@ -961,14 +961,13 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>)
 
 /// Echo: state in, state out. The app returns (seed, packed state); the host passes both back.
 /// Its tick paces itself on the audio queue (every tick plays at least a 20 ms rest), so there
-/// is no delay here. Echo is bigger than the other apps: it gets its own slot and registers.
+/// is no delay here. Its 3 KB image needs a bigger slot than the other apps.
 #[allow(
     clippy::large_stack_frames,
     reason = "XipImage is a ~4 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
 )]
-fn run_echo(host: &mut Esp32S3Host<'_, '_>) -> ! {
+fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 256>) -> ! {
     let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
-    let mut scratch: VmScratch<352, 256> = VmScratch::new();
     match mgr.install_initial(ECHO) {
         Ok(_) => println!("install echo_tick: OK ({} B) - tap a pad to start", ECHO.len()),
         Err(e) => halt("install echo_tick", e),
@@ -990,7 +989,7 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>) -> ! {
                 ],
                 host,
                 &SliceResolver(&[]),
-                &mut scratch,
+                scratch,
                 FUEL,
             ) {
                 Ok(o) => match o.as_slice() {

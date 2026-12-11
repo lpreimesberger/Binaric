@@ -1296,12 +1296,12 @@ fn esp32s3_echo_plays_a_game() {
     let (_, s) = step((1, 60, 20), &mut hi, &mut hb);
     assert_eq!(phase(s), 0);
 
-    // The no_std VM, with the firmware's Echo budget, agrees on state.
+    // The no_std VM, with the firmware's register budget, agrees on state.
     let grants = HwGrants { touch: 1, audio: 1, led: 1, display: 1, ..HwGrants::NONE };
     let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(EFFECT_HW).with_hw(grants);
     mgr.install_initial(&birc("echo_tick")).unwrap();
     let mut host = SketchHost { script: [none, echo_touch(2)].into_iter().collect(), ..Default::default() };
-    let mut scratch: VmScratch<352, 256> = VmScratch::new();
+    let mut scratch: VmScratch<160, 256> = VmScratch::new();
     let mut state = (0, 0);
     for t in 0..2 {
         mgr.begin_frame().unwrap();
@@ -1327,5 +1327,6 @@ fn esp32s3_echo_plays_a_game() {
     // One tick's effect order: touch, screen, pause, LED on, pad lit, note, LED off, pad dim, rest.
     let tick = ["touch", "rect", "rect", "rect", "rect", "rect", "text", "text", "tone", "led", "rect", "tone", "led", "rect", "tone"];
     assert_eq!(host.events, [tick, tick].concat());
-    assert!(scratch.peak_regs_used <= 352);
+    // Register allocation reuses registers: Echo fits the budget every other app uses.
+    assert!(scratch.peak_regs_used <= 80, "{}", scratch.peak_regs_used);
 }

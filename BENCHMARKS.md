@@ -347,7 +347,7 @@ Reproduce locally (`python3 benchmarks/run_embed_bench.py`; raw results in [`ben
 | *WAMR Classic Interpreter (reference)* | — | — | — | — | *~`50–85 KB` Flash* | *VM heap + stack* | — | *Published upstream range* |
 | *MicroPython ESP32 Firmware (reference)* | — | — | — | — | *~`600 KB–1.5 MB` Flash* | *~`100 KB+` heap/RAM* | — | *Published upstream range* |
 
-Inside `binaric-embed`, peak runtime resource consumption across the nested `control_tick_v2` -> `compute_duty_v2` workload was **`44` register slots**, **`0 B` dynamic string arena** (constant keys live XIP zero-copy in Flash `.rodata`), and **zero heap allocations (`alloc` not linked)**.
+Inside `binaric-embed`, peak runtime resource consumption across the nested `control_tick_v2` -> `compute_duty_v2` workload was **`44` register slots** (`22` since the compiler's register allocation, December 2026), **`0 B` dynamic string arena** (constant keys live XIP zero-copy in Flash `.rodata`), and **zero heap allocations (`alloc` not linked)**.
 
 ### 6.2 Subgraph OTA Payload Size, Quiescent Hot-Swap Safety & Policy Guards
 

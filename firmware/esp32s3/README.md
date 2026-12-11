@@ -113,8 +113,9 @@ Every tick does the same effects with computed arguments: touch, then status tex
 on, pad bright, the note, LED off, pad dim, and a 20 ms rest. Where nothing should happen, the
 rects are zero-size and the tones are silent. The loop paces itself on the audio queue.
 
-Echo compiles to 3093 B and 343 registers, larger than the other apps. The host gives it its own
-`OtaSlotManager<4096>` and `VmScratch<352, 256>`. The game is replayed on interp, BIRC and the
+Echo compiles to 3093 B and 73 registers (343 before the compiler's register allocation). Its
+image needs a bigger slot than the other apps (`OtaSlotManager<4096>`); its registers fit the
+shared `VmScratch<160, 256>`. The game is replayed on interp, BIRC and the
 `no_std` VM by `phase14` (`esp32s3_echo_plays_a_game`). On the board it runs about 20 ticks a
 second with 0 underruns.
 

@@ -1109,7 +1109,7 @@ impl<'a> Compiler<'a> {
             NodeKind::Hole(_) => {
                 panic!("cannot compile uncommitted Hole node {nid:?}");
             }
-            // Free at run time: registers are single-assignment and code is emitted in
+            // Free at run time: lowering gives each value its own register and emits code in
             // topological order, so aliasing each output to its input register already puts
             // every consumer of a `seq` output after every producer of a `seq` input.
             NodeKind::Seq { .. } => {
@@ -1158,13 +1158,14 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
 
     let root_res = compiler.lower_region(body_id);
     compiler.emit(Instr::Return { srcs: root_res }, body_id, None);
+    let num_regs = allocate_registers(&mut compiler.code, body.args.len(), compiler.next_reg);
 
     let mut image = BytecodeImage {
         core_hash: SubgraphHash(prog.hash),
         declared_effects: prog.program.declared_effects,
         arg_types: body.args.clone(),
         result_types: body.results.clone(),
-        num_regs: compiler.next_reg,
+        num_regs,
         sum_defs: compiler.sum_defs,
         const_strs: compiler.const_strs,
         const_bytes: compiler.const_bytes,
@@ -1179,6 +1180,240 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
     }
 
     image
+}
+
+/// Visits every register operand of `instr`; the flag is true for registers it writes.
+fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
+    match instr {
+        Instr::ConstI64 { dst, .. }
+        | Instr::ConstBool { dst, .. }
+        | Instr::ConstStr { dst, .. }
+        | Instr::ConstBytes { dst, .. } => f(dst, true),
+        Instr::Move { dst, src }
+        | Instr::I64ToStr { dst, src }
+        | Instr::Not { dst, src }
+        | Instr::PrimUnary { dst, src, .. } => {
+            f(src, false);
+            f(dst, true);
+        }
+        Instr::PrimOp { dst, lhs, rhs, .. } => {
+            f(lhs, false);
+            f(rhs, false);
+            f(dst, true);
+        }
+        Instr::StdoutWrite { cap_dst, cap_src, msg } => {
+            f(cap_src, false);
+            f(msg, false);
+            f(cap_dst, true);
+        }
+        Instr::KvGet { cap_dst, val_dst, cap_src, key }
+        | Instr::SecretGet { cap_dst, val_dst, cap_src, key } => {
+            f(cap_src, false);
+            f(key, false);
+            f(cap_dst, true);
+            f(val_dst, true);
+        }
+        Instr::KvPut { cap_dst, cap_src, key, val } => {
+            f(cap_src, false);
+            f(key, false);
+            f(val, false);
+            f(cap_dst, true);
+        }
+        Instr::Call { args, dsts, .. }
+        | Instr::PrimMulti { args, dsts, .. }
+        | Instr::BedrockExt { inputs: args, outputs: dsts, .. }
+        | Instr::Periph { inputs: args, outputs: dsts, .. } => {
+            args.iter_mut().for_each(|r| f(r, false));
+            dsts.iter_mut().for_each(|r| f(r, true));
+        }
+        Instr::JumpIfFalse { cond, .. } | Instr::JumpIfTrue { cond, .. } => f(cond, false),
+        Instr::Jump { .. } => {}
+        Instr::Return { srcs } => srcs.iter_mut().for_each(|r| f(r, false)),
+        Instr::ClockNowMs { cap_dst, ts_dst: out, cap_src }
+        | Instr::MonoNowNs { cap_dst, ns_dst: out, cap_src } => {
+            f(cap_src, false);
+            f(cap_dst, true);
+            f(out, true);
+        }
+        Instr::HttpRespond { cap_dst, cap_src, status, body } => {
+            f(cap_src, false);
+            f(status, false);
+            f(body, false);
+            f(cap_dst, true);
+        }
+        Instr::KvLookup { cap_dst, hit_dst, val_dst, cap_src, key } => {
+            f(cap_src, false);
+            f(key, false);
+            f(cap_dst, true);
+            f(hit_dst, true);
+            f(val_dst, true);
+        }
+        Instr::SecretEq { cap_dst, eq_dst, cap_src, name, provided } => {
+            f(cap_src, false);
+            f(name, false);
+            f(provided, false);
+            f(cap_dst, true);
+            f(eq_dst, true);
+        }
+        Instr::SleepMs { cap_dst, cap_src, ms } => {
+            f(cap_src, false);
+            f(ms, false);
+            f(cap_dst, true);
+        }
+        Instr::StreamWrite { cap_dst, ok_dst, n_dst, cap_src, data }
+        | Instr::StderrWrite { cap_dst, ok_dst, n_dst, cap_src, data } => {
+            f(cap_src, false);
+            f(data, false);
+            f(cap_dst, true);
+            f(ok_dst, true);
+            f(n_dst, true);
+        }
+        Instr::StreamRead { cap_dst, ok_dst, data_dst, err_dst, cap_src, max_len } => {
+            f(cap_src, false);
+            f(max_len, false);
+            f(cap_dst, true);
+            f(ok_dst, true);
+            f(data_dst, true);
+            f(err_dst, true);
+        }
+        Instr::Inject { dst, args, .. } => {
+            args.iter_mut().for_each(|r| f(r, false));
+            f(dst, true);
+        }
+        Instr::SwitchTag { scrutinee, .. } => f(scrutinee, false),
+        Instr::UnpackSum { scrutinee, dsts, .. } => {
+            f(scrutinee, false);
+            dsts.iter_mut().for_each(|r| f(r, true));
+        }
+    }
+}
+
+fn successors(code: &[Instr], pc: usize) -> Vec<usize> {
+    let next = (pc + 1 < code.len()).then_some(pc + 1);
+    match &code[pc] {
+        Instr::Return { .. } => vec![],
+        Instr::Jump { target_pc } => vec![*target_pc as usize],
+        Instr::JumpIfFalse { target_pc, .. } | Instr::JumpIfTrue { target_pc, .. } => {
+            next.into_iter().chain([*target_pc as usize]).collect()
+        }
+        Instr::SwitchTag { targets, .. } => targets.iter().map(|&t| t as usize).collect(),
+        _ => next.into_iter().collect(),
+    }
+}
+
+/// Register allocation: lowering gives every value its own register; this pass reuses them.
+///
+/// Classic liveness over the instruction CFG (loops included), then greedy colouring of the
+/// interference graph. Two registers interfere when one is written while the other is live,
+/// when both are written by one instruction, or when one is written by an instruction that
+/// reads the other (so no engine ever sees an instruction overwrite its own inputs). The
+/// program's arguments keep registers `0..args`, where every VM puts them. Registers are
+/// clone-on-read and overwrite-on-write in every engine, so reuse never changes behaviour.
+fn allocate_registers(code: &mut [Instr], num_args: usize, num_vregs: u16) -> u16 {
+    let n = num_vregs as usize;
+    let words = n.div_ceil(64).max(1);
+    let mut uses = Vec::with_capacity(code.len());
+    let mut defs = Vec::with_capacity(code.len());
+    for instr in code.iter_mut() {
+        let (mut u, mut d) = (Vec::new(), Vec::new());
+        for_each_reg(instr, &mut |r, is_def| if is_def { d.push(*r) } else { u.push(*r) });
+        uses.push(u);
+        defs.push(d);
+    }
+    let succs: Vec<Vec<usize>> = (0..code.len()).map(|pc| successors(code, pc)).collect();
+
+    // live_in[pc] = uses[pc] | (live_out[pc] - defs[pc]); iterate to a fixpoint.
+    let mut live_in = vec![vec![0u64; words]; code.len()];
+    let mut live_out = vec![vec![0u64; words]; code.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pc in (0..code.len()).rev() {
+            let mut out = vec![0u64; words];
+            for &s in &succs[pc] {
+                for (o, i) in out.iter_mut().zip(&live_in[s]) {
+                    *o |= i;
+                }
+            }
+            let mut inn = out.clone();
+            for &d in &defs[pc] {
+                inn[d as usize / 64] &= !(1 << (d % 64));
+            }
+            for &u in &uses[pc] {
+                inn[u as usize / 64] |= 1 << (u % 64);
+            }
+            if inn != live_in[pc] || out != live_out[pc] {
+                live_in[pc] = inn;
+                live_out[pc] = out;
+                changed = true;
+            }
+        }
+    }
+
+    let mut adj = vec![vec![0u64; words]; n];
+    let mut link = |a: u16, b: u16| {
+        if a != b {
+            adj[a as usize][b as usize / 64] |= 1 << (b % 64);
+            adj[b as usize][a as usize / 64] |= 1 << (a % 64);
+        }
+    };
+    for pc in 0..code.len() {
+        for &d in &defs[pc] {
+            for (w, &bits) in live_out[pc].iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    link(d, (w * 64 + b) as u16);
+                }
+            }
+            for &o in defs[pc].iter().chain(&uses[pc]) {
+                link(d, o);
+            }
+        }
+    }
+    for a in 0..num_args {
+        for b in 0..num_args {
+            link(a as u16, b as u16);
+        }
+    }
+
+    // Arguments are pre-coloured; the rest take the lowest free colour in order of appearance.
+    let mut color: Vec<Option<u16>> = vec![None; n];
+    for (a, c) in color.iter_mut().enumerate().take(num_args) {
+        *c = Some(a as u16);
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    seen[..num_args].iter_mut().for_each(|s| *s = true);
+    for (u, d) in uses.iter().zip(&defs) {
+        for &r in d.iter().chain(u) {
+            if !std::mem::replace(&mut seen[r as usize], true) {
+                order.push(r as usize);
+            }
+        }
+    }
+    let mut used = num_args as u16;
+    for r in order {
+        let mut taken = vec![false; n + 1];
+        for (w, &bits) in adj[r].iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(c) = color[w * 64 + b] {
+                    taken[c as usize] = true;
+                }
+            }
+        }
+        let c = taken.iter().position(|t| !t).unwrap() as u16;
+        color[r] = Some(c);
+        used = used.max(c + 1);
+    }
+    for instr in code.iter_mut() {
+        for_each_reg(instr, &mut |r, _| *r = color[*r as usize].unwrap());
+    }
+    used
 }
 
 const BIRC_MAGIC: &[u8; 4] = b"BIRC";

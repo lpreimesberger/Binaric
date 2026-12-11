@@ -235,7 +235,7 @@ impl Editor {
             }
             Type::Str => candidates.push(NodeBlueprint::Const(Lit::Str(String::new()))),
             Type::Bytes => candidates.push(NodeBlueprint::Const(Lit::Bytes(Vec::new()))),
-            Type::Cap(_) => {}
+            Type::Cap(_) | Type::Buf => {}
             Type::Sum(variants) => {
                 for tag in 0..variants.len() {
                     if let Ok(tag_u16) = u16::try_from(tag) {

@@ -116,7 +116,8 @@ Canonical hashing runs exclusively on committed (`⊢_commit`) graphs via a dete
    * Within each region, run Kahn's topological sort breaking ties among ready nodes solely by the structural key:
      `(kind_tag, canonical_payload_bytes, port_ordered_input_keys, child_region_hashes)`
      where each input key is `(0u8, arg_idx, 0u16)` for `RegionArg` or `(1u8, src_rank, src_port)` for `NodeOut`.
-   * **Hard Tie Invariant:** Any remaining tie among ready nodes after DCE + intra-region CSE + port-ordered keys returns `HashError::NonDeterministicTie`—never fall back to internal `NodeId`s.
+   * **Consumer tie-break (v0.8a):** two ready nodes with *equal* structural keys (nodes CSE must not merge, such as two `buf_new 4 0` or two linear `Inject`s) are ordered by a consumer signature: a BLAKE3 over the sorted list of each output's uses, as `(out_port, consumer kind_tag + payload, in_port, consumer signature)` or `(out_port, result index)`. It reads only graph shape, never `NodeId`s, and is consulted only on a structural tie, so every program that canonicalized before v0.8a keeps its bytes.
+   * **Hard Tie Invariant:** Any remaining tie after that returns `HashError::NonDeterministicTie`—never fall back to internal `NodeId`s.
 4. **Explicit Canonical Byte Encoding -> BLAKE3:** Hash syntax (never derived effect masks):
    * Domain prefix: `b"binaric-rvsdg-v0.1"`
    * Program `declared_effects` (`u64` LE) + root region bytes

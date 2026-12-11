@@ -903,6 +903,9 @@ fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, Str
             _ => Err(format!("arg {idx} expected bool (true/false), got '{raw}'")),
         },
         Type::Str => Ok(HostArg::Str(raw.to_string())),
+        Type::Buf => Err(format!(
+            "arg {idx}: Buf cannot be a program argument (pass bytes, then buf_of_bytes)"
+        )),
         Type::Bytes => {
             if let Some(rest) = raw.strip_prefix("#x\"") {
                 let Some(hex) = rest.strip_suffix('"') else {
@@ -999,6 +1002,7 @@ fn format_type_compact(ty: &Type) -> String {
         Type::Bool => "bool".to_string(),
         Type::Str => "str".to_string(),
         Type::Bytes => "bytes".to_string(),
+        Type::Buf => "buf".to_string(),
         Type::Cap(res) => format!("cap:{}", res.name()),
         Type::Sum(variants) => {
             let parts: Vec<String> = variants

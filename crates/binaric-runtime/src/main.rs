@@ -277,6 +277,7 @@ fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, Str
         Type::Sum(_) => Err(format!(
             "arg {idx}: sum type CLI arguments are not supported directly (got '{raw}')"
         )),
+        Type::Buf => Err(format!("arg {idx}: Buf cannot be a program argument")),
     }
 }
 

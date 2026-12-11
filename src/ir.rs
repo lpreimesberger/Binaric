@@ -432,12 +432,14 @@ pub enum Type {
     Cap(ResourceId),
     Bytes,
     Sum(Vec<Vec<Type>>),
+    /// A linear, mutable byte buffer (v0.8a): data, not authority.
+    Buf,
 }
 
 impl Type {
     pub fn is_linear(&self) -> bool {
         match self {
-            Type::Cap(_) => true,
+            Type::Cap(_) | Type::Buf => true,
             Type::Sum(variants) => variants
                 .iter()
                 .any(|fields| fields.iter().any(Type::is_linear)),
@@ -541,7 +543,18 @@ pub enum PrimOp {
     Shl,
     ShrU,
     ShrS,
+    BufNew,
+    BufOfBytes,
+    BufLen,
+    BufGet,
+    BufSet,
+    BufWrite,
+    BufRead,
+    BufFreeze,
 }
+
+/// Largest `Buf` `buf_new` makes (the `no_std` VM addresses its arena with `u16`).
+pub const BUF_MAX_LEN: i64 = 65535;
 
 impl PrimOp {
     pub fn input_types(&self) -> &'static [Type] {
@@ -566,6 +579,13 @@ impl PrimOp {
             PrimOp::BytesAt => &[Type::Bytes, Type::I64],
             PrimOp::BytesSlice => &[Type::Bytes, Type::I64, Type::I64],
             PrimOp::StrAsBytes => &[Type::Str],
+            PrimOp::BufNew => &[Type::I64, Type::I64],
+            PrimOp::BufOfBytes => &[Type::Bytes],
+            PrimOp::BufLen | PrimOp::BufFreeze => &[Type::Buf],
+            PrimOp::BufGet => &[Type::Buf, Type::I64],
+            PrimOp::BufSet => &[Type::Buf, Type::I64, Type::I64],
+            PrimOp::BufWrite => &[Type::Buf, Type::I64, Type::Bytes],
+            PrimOp::BufRead => &[Type::Buf, Type::I64, Type::I64],
         }
     }
 
@@ -594,6 +614,13 @@ impl PrimOp {
             PrimOp::BytesAt => &[Type::Bool, Type::I64],
             PrimOp::BytesSlice => &[Type::Bool, Type::Bytes],
             PrimOp::StrFromBytes => &[Type::Bool, Type::Str],
+            PrimOp::BufNew => &[Type::Bool, Type::Buf],
+            PrimOp::BufOfBytes => &[Type::Buf],
+            PrimOp::BufLen => &[Type::Buf, Type::I64],
+            PrimOp::BufGet => &[Type::Buf, Type::Bool, Type::I64],
+            PrimOp::BufSet | PrimOp::BufWrite => &[Type::Buf, Type::Bool],
+            PrimOp::BufRead => &[Type::Buf, Type::Bool, Type::Bytes],
+            PrimOp::BufFreeze => &[Type::Bytes],
         }
     }
 
@@ -629,6 +656,14 @@ impl PrimOp {
             PrimOp::Shl => "shl",
             PrimOp::ShrU => "shr_u",
             PrimOp::ShrS => "shr_s",
+            PrimOp::BufNew => "buf_new",
+            PrimOp::BufOfBytes => "buf_of_bytes",
+            PrimOp::BufLen => "buf_len",
+            PrimOp::BufGet => "buf_get",
+            PrimOp::BufSet => "buf_set",
+            PrimOp::BufWrite => "buf_write",
+            PrimOp::BufRead => "buf_read",
+            PrimOp::BufFreeze => "buf_freeze",
         }
     }
 
@@ -660,6 +695,14 @@ impl PrimOp {
             PrimOp::Shl => 23,
             PrimOp::ShrU => 24,
             PrimOp::ShrS => 25,
+            PrimOp::BufNew => 26,
+            PrimOp::BufOfBytes => 27,
+            PrimOp::BufLen => 28,
+            PrimOp::BufGet => 29,
+            PrimOp::BufSet => 30,
+            PrimOp::BufWrite => 31,
+            PrimOp::BufRead => 32,
+            PrimOp::BufFreeze => 33,
         }
     }
 
@@ -691,6 +734,14 @@ impl PrimOp {
             23 => Some(PrimOp::Shl),
             24 => Some(PrimOp::ShrU),
             25 => Some(PrimOp::ShrS),
+            26 => Some(PrimOp::BufNew),
+            27 => Some(PrimOp::BufOfBytes),
+            28 => Some(PrimOp::BufLen),
+            29 => Some(PrimOp::BufGet),
+            30 => Some(PrimOp::BufSet),
+            31 => Some(PrimOp::BufWrite),
+            32 => Some(PrimOp::BufRead),
+            33 => Some(PrimOp::BufFreeze),
             _ => None,
         }
     }

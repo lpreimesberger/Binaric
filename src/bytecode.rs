@@ -709,7 +709,12 @@ impl<'a> Compiler<'a> {
                     self.port_regs.insert(SrcPort::NodeOut(nid, 0), dst);
                 } else if matches!(
                     op,
-                    PrimOp::BytesLen | PrimOp::BytesOfU8 | PrimOp::StrAsBytes | PrimOp::BitNot
+                    PrimOp::BytesLen
+                        | PrimOp::BytesOfU8
+                        | PrimOp::StrAsBytes
+                        | PrimOp::BitNot
+                        | PrimOp::BufOfBytes
+                        | PrimOp::BufFreeze
                 ) {
                     let dst = self.alloc_reg();
                     self.emit(
@@ -1649,6 +1654,7 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type, sum_index: &HashMap<&[Vec<Type>], u
         Type::Bool => out.push(1),
         Type::Str => out.push(2),
         Type::Bytes => out.push(4),
+        Type::Buf => out.push(7),
         Type::Cap(res) => match res.wire_repr() {
             CapWire::Simple(code) => {
                 out.push(3);
@@ -1687,66 +1693,12 @@ fn encode_u16_list(out: &mut Vec<u8>, vals: &[u16]) {
 }
 
 fn encode_prim_op(op: PrimOp) -> u8 {
-    match op {
-        PrimOp::Add => 0,
-        PrimOp::Sub => 1,
-        PrimOp::Mul => 2,
-        PrimOp::BitAnd => 3,
-        PrimOp::Eq => 4,
-        PrimOp::Lt => 5,
-        PrimOp::StrEq => 6,
-        PrimOp::StrConcat => 7,
-        PrimOp::I64ToStr => 8,
-        PrimOp::Not => 9,
-        PrimOp::And => 10,
-        PrimOp::Or => 11,
-        PrimOp::BytesLen => 12,
-        PrimOp::BytesEq => 13,
-        PrimOp::BytesConcat => 14,
-        PrimOp::BytesAt => 15,
-        PrimOp::BytesSlice => 16,
-        PrimOp::BytesOfU8 => 17,
-        PrimOp::StrAsBytes => 18,
-        PrimOp::StrFromBytes => 19,
-        PrimOp::BitOr => 20,
-        PrimOp::BitXor => 21,
-        PrimOp::BitNot => 22,
-        PrimOp::Shl => 23,
-        PrimOp::ShrU => 24,
-        PrimOp::ShrS => 25,
-    }
+    op.wire_code()
 }
 
 fn decode_prim_op(tag: u8) -> Result<PrimOp, BytecodeError> {
-    match tag {
-        0 => Ok(PrimOp::Add),
-        1 => Ok(PrimOp::Sub),
-        2 => Ok(PrimOp::Mul),
-        3 => Ok(PrimOp::BitAnd),
-        4 => Ok(PrimOp::Eq),
-        5 => Ok(PrimOp::Lt),
-        6 => Ok(PrimOp::StrEq),
-        7 => Ok(PrimOp::StrConcat),
-        8 => Ok(PrimOp::I64ToStr),
-        9 => Ok(PrimOp::Not),
-        10 => Ok(PrimOp::And),
-        11 => Ok(PrimOp::Or),
-        12 => Ok(PrimOp::BytesLen),
-        13 => Ok(PrimOp::BytesEq),
-        14 => Ok(PrimOp::BytesConcat),
-        15 => Ok(PrimOp::BytesAt),
-        16 => Ok(PrimOp::BytesSlice),
-        17 => Ok(PrimOp::BytesOfU8),
-        18 => Ok(PrimOp::StrAsBytes),
-        19 => Ok(PrimOp::StrFromBytes),
-        20 => Ok(PrimOp::BitOr),
-        21 => Ok(PrimOp::BitXor),
-        22 => Ok(PrimOp::BitNot),
-        23 => Ok(PrimOp::Shl),
-        24 => Ok(PrimOp::ShrU),
-        25 => Ok(PrimOp::ShrS),
-        t => Err(BytecodeError::Malformed(format!("unknown PrimOp tag {t}"))),
-    }
+    PrimOp::from_wire_code(tag)
+        .ok_or_else(|| BytecodeError::Malformed(format!("unknown PrimOp tag {t}", t = tag)))
 }
 
 fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
@@ -2237,6 +2189,7 @@ impl<'a> Reader<'a> {
             1 => Ok(Type::Bool),
             2 => Ok(Type::Str),
             4 => Ok(Type::Bytes),
+            7 => Ok(Type::Buf),
             3 => {
                 let code = self.read_u8("resource id")?;
                 let res = ResourceId::from_simple_wire(code).ok_or_else(|| {
@@ -2826,6 +2779,7 @@ fn value_ty(val: &Value) -> Type {
         Value::Bool(_) => Type::Bool,
         Value::Str(_) => Type::Str,
         Value::Bytes(_) => Type::Bytes,
+        Value::Buf(_) => Type::Buf,
         Value::Cap { resource, .. } => Type::Cap(*resource),
         Value::Sum { variants, .. } => Type::Sum(variants.clone()),
     }
@@ -2969,6 +2923,21 @@ fn eval_bytecode_prim(
         }
     };
     match op {
+        PrimOp::BufNew
+        | PrimOp::BufOfBytes
+        | PrimOp::BufLen
+        | PrimOp::BufGet
+        | PrimOp::BufSet
+        | PrimOp::BufWrite
+        | PrimOp::BufRead
+        | PrimOp::BufFreeze => {
+            expect(op.input_types().len())?;
+            let vals = args
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            crate::interp::eval_buf_op(op, &vals).map_err(|e| vm_err_from_interp(image, pc, e))
+        }
         PrimOp::Add
         | PrimOp::Sub
         | PrimOp::Mul
@@ -5114,7 +5083,7 @@ fn collect_vm_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64)
                 collect_vm_tokens(f, actual_tokens);
             }
         }
-        Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) => {}
+        Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) | Value::Buf(_) => {}
     }
 }
 
@@ -5135,6 +5104,10 @@ fn vm_value_to_host_result(
         Value::Bool(v) => Ok(HostResult::Bool(v)),
         Value::Str(s) => Ok(HostResult::Str(s)),
         Value::Bytes(b) => Ok(HostResult::Bytes(b)),
+        Value::Buf(_) => Err(VmError::RuntimeError {
+            message: format!("result {idx}: Buf cannot cross the program boundary"),
+            provenance: None,
+        }),
         Value::Cap { resource, .. } => Ok(HostResult::Cap(resource)),
         Value::Sum {
             variants,

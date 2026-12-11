@@ -317,6 +317,7 @@ fn embed_val_type_to_std(
         binaric_embed::ValType::Bool => Ok(crate::ir::Type::Bool),
         binaric_embed::ValType::Str => Ok(crate::ir::Type::Str),
         binaric_embed::ValType::Bytes => Ok(crate::ir::Type::Bytes),
+        binaric_embed::ValType::Buf => Ok(crate::ir::Type::Buf),
         binaric_embed::ValType::Cap(r) => Ok(crate::ir::Type::Cap(embed_res_to_std(r))),
         binaric_embed::ValType::Sum(idx) => {
             let def = img.sum_def(idx as u16)?;

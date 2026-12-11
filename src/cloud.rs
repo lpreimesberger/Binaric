@@ -727,6 +727,9 @@ fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<Host
             Type::Sum(_) => {
                 return Err("sum type HTTP query arguments are not supported".to_string());
             }
+            Type::Buf => {
+                return Err("Buf cannot be a program argument".to_string());
+            }
         }
     }
 

@@ -87,7 +87,20 @@ Plus a literal: `(const bytes #x"deadbeef")`. Out-of-range is a **value**, so CS
 
 - **`U8`/`U32`: not now.** Byte values and indices fit `I64`; 32-bit mixers (BLAKE3, CRC32C) mask with `bitand 0xffffffff`. Revisit when public graphs do wrapping 32-bit math at scale. Sealed crypto takes `Bytes` and keeps width inside the host *(G, Ge)*.
 - **`Never`: dropped.** The root result is an `I64` and the host exits *(G)*.
-- **`Buf`: later.** `stream_read` returns a fresh immutable `Bytes`; the host allocates either way. A linear mutable buffer is an optimization for once programs are copy-bound. When it arrives it is **linear data, not authority**: it stays out of `EffectMask` and CBOM policy *(Ge)*, and its operations are linear primops, not host contracts.
+- **`Buf` (shipped v0.8a).** The only mutable memory: a **linear** byte buffer, used exactly once like a cap, so each write can happen in place with no one able to observe the old contents. It is **linear data, not authority**: no effect bit, no cap family, invisible to CBOM and device policy *(Ge)*, and its operations are pure primops, not host contracts. Every operation threads the buffer through; failures are values and leave it unchanged.
+
+  | Primop | Signature | Notes |
+  |---|---|---|
+  | `buf_new` | `(len, fill) -> (ok, Buf)` | `ok` false (empty buffer) unless `0 <= len <= 65535`; every byte is `fill & 0xff` |
+  | `buf_of_bytes` | `(Bytes) -> Buf` | copies |
+  | `buf_len` | `(Buf) -> (Buf, len)` | |
+  | `buf_get` | `(Buf, i) -> (Buf, ok, byte)` | `byte` is 0 when `i` is out of range |
+  | `buf_set` | `(Buf, i, byte) -> (Buf, ok)` | `ok` false unless `i` is in range and `0 <= byte <= 255` |
+  | `buf_write` | `(Buf, off, Bytes) -> (Buf, ok)` | copies all of `Bytes` at `off`, or nothing if it does not fit |
+  | `buf_read` | `(Buf, off, len) -> (Buf, ok, Bytes)` | a **copy** (a view would change under a later write); empty when out of range |
+  | `buf_freeze` | `(Buf) -> Bytes` | consumes the buffer; free (the bytes stay where they are) |
+
+  A `Buf` must be consumed: frozen, or threaded on. **Program arguments and results cannot be `Buf`** (freeze at the boundary, `buf_of_bytes` on the way in); calls between subgraphs may pass one; every engine refuses a `Buf` at the entry boundary. A `Buf` cannot be a sum field (v0.8a; the checker and the `no_std` loader both refuse it). Canonicalization never merges two `Buf`-producing nodes (CSE skips primops with linear outputs), so two `buf_new(8, 0)` stay two buffers, ordered by where their outputs go (SPEC §3, consumer tie-break). Engines: interp and BIRC hold a `Vec<u8>`; the `no_std` VM keeps the bytes in its arena and mutates them in place; LLVM refuses `Buf` for now.
 
 ### IR work this implies *(Ge)*
 
@@ -358,9 +371,9 @@ Design points, all agreed *(G, Ge)*:
 | Habit | Replacement |
 | :--- | :--- |
 | `puts` / `printf` / `sprintf` | Format in graph (pure) -> `stream_write`. Formatting is not an effect. |
-| `strlen` / `memcpy` / `memset` | **Primops**: `bytes_len`, `bytes_slice`, `bytes_concat`; threading `buf_set` once `Buf` exists. If these shipped as bedrock contracts this table would just be renamed libc *(G)*. |
+| `strlen` / `memcpy` / `memset` | **Primops**: `bytes_len`, `bytes_slice`, `bytes_concat`; threading `buf_set`/`buf_write` on a `Buf` (v0.8a). If these shipped as bedrock contracts this table would just be renamed libc *(G)*. |
 | `strcmp` / `strcpy` | `StrEq`/`bytes_eq` primops, `bytes_concat` |
-| `malloc` / `free` / `realloc` | Not exposed. Values are values; `Buf` (later) is the only mutable memory. |
+| `malloc` / `free` / `realloc` | Not exposed. Values are values; `Buf` (v0.8a) is the only mutable memory. |
 | `qsort` / `bsearch` / `atoi` / `strtol` | White-box `Call`s (parsers return triples, unlike `atoi`) |
 | `errno` / `perror` | Triples now; `Sum` later |
 | `getenv` / `setenv` | Entry values; optional read-only `Cap<Env>`; mutation is out |
@@ -410,7 +423,8 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.6: Sums, Minting, Reference Graphs** | Tagged `Gamma`/`Match` sum types, `MintDerived`/`Destroy` laws, `stream_close`, rooted `fs_*`, `net_*`, BLAKE3 reference graph + hash-pinned fast-path table, versioned contract IDs, `trace_emit` wired to `CrashProvenance` |
 | **v0.7a: Sealed (shipped)** | Sealed crypto, `Cap<Key<_>>`, `Cap<NonceCounter>`, `Cap<PublicRng>`/`KeyRng`, `random_bytes`, ML-DSA-87/Ed25519 signed `.bnr`, BIRC `(family, param)` cap encoding |
 | **v0.7b: Hardware** | `HW`/`RAW` effect tiers, `PeriphCall`, `Cap<Pin(n)>` + GPIO first, then PWM/I2C/SPI, device policy + board file, `ota_apply`, then ESP32-S3 silicon; TLS sealed library |
-| **later** | `Buf`, async/`Pending`, tasks/channels, `proc_spawn`, `env_get`, GPU/audio |
+| **v0.8a: Buf** | Linear mutable byte buffer: 8 primops, in place in the `no_std` arena, consumer tie-break in canonicalization; LLVM refuses it for now |
+| **later** | async/`Pending`, tasks/channels, `proc_spawn`, `env_get`, GPU/audio |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 

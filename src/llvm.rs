@@ -102,7 +102,7 @@ fn llvm_ty(ty: &Type) -> &'static str {
     match ty {
         Type::I64 | Type::Cap(_) => "i64",
         Type::Bool => "i1",
-        Type::Str | Type::Bytes | Type::Sum(_) => "ptr",
+        Type::Str | Type::Bytes | Type::Buf | Type::Sum(_) => "ptr",
     }
 }
 
@@ -316,6 +316,19 @@ fn lower_region(
                 }
                 let reg = format!("%n{id}_0");
                 match op {
+                    PrimOp::BufNew
+                    | PrimOp::BufOfBytes
+                    | PrimOp::BufLen
+                    | PrimOp::BufGet
+                    | PrimOp::BufSet
+                    | PrimOp::BufWrite
+                    | PrimOp::BufRead
+                    | PrimOp::BufFreeze => {
+                        return Err(LlvmError::Unsupported(format!(
+                            "{} (Buf) has no native lowering yet",
+                            op.name()
+                        )));
+                    }
                     PrimOp::Add
                     | PrimOp::Sub
                     | PrimOp::Mul
@@ -1706,7 +1719,7 @@ fn lower_region(
                                 let _ = writeln!(out, "  {ext} = zext i1 {val} to i64");
                                 ext
                             }
-                            Type::Str | Type::Bytes | Type::Sum(_) => {
+                            Type::Str | Type::Bytes | Type::Buf | Type::Sum(_) => {
                                 let p2i = format!("%inj{id}_p2i_{i}");
                                 let _ = writeln!(out, "  {p2i} = ptrtoint ptr {val} to i64");
                                 p2i
@@ -1795,7 +1808,7 @@ fn lower_region(
                                 let _ = writeln!(out, "  {b} = icmp ne i64 {raw}, 0");
                                 b
                             }
-                            Type::Str | Type::Bytes | Type::Sum(_) => {
+                            Type::Str | Type::Bytes | Type::Buf | Type::Sum(_) => {
                                 let p = format!("%m{id}_a{arm_idx}_p_{fidx}");
                                 let _ = writeln!(out, "  {p} = inttoptr i64 {raw} to ptr");
                                 p
@@ -2097,7 +2110,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
                 let _ = writeln!(out, "  %arg_{idx} = icmp ne i64 %arg_raw_{idx}, 0");
                 call_args.push(format!("i1 %arg_{idx}"));
             }
-            Type::Str | Type::Bytes | Type::Sum(_) => {
+            Type::Str | Type::Bytes | Type::Buf | Type::Sum(_) => {
                 let _ = writeln!(
                     out,
                     "  %arg_ptr_{idx} = getelementptr inbounds ptr, ptr %args_str, i64 {idx}"
@@ -2157,7 +2170,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
                 );
                 let _ = writeln!(out, "  store i64 %res_ext_{idx}, ptr %out_ptr_{idx}");
             }
-            Type::Str | Type::Bytes | Type::Sum(_) => {
+            Type::Str | Type::Bytes | Type::Buf | Type::Sum(_) => {
                 let _ = writeln!(
                     out,
                     "  %out_ptr_{idx} = getelementptr inbounds ptr, ptr %outs_str, i64 {idx}"
@@ -2268,6 +2281,15 @@ pub fn emit_llvm_module_with_options(
         };
         if matched_fastpath(curr_hash, curr_prog, opts).is_some() {
             continue;
+        }
+        if let Some(op) = curr_prog.nodes.values().find_map(|n| match &n.kind {
+            NodeKind::PrimOp(op) if op.name().starts_with("buf_") => Some(*op),
+            _ => None,
+        }) {
+            return Err(LlvmError::Unsupported(format!(
+                "{} (Buf) has no native lowering yet; use the interpreter or BIRC",
+                op.name()
+            )));
         }
         type CallSiteSpec = (
             NodeId,
@@ -2812,6 +2834,7 @@ fn emit_c_print_sum(
                             res_name(*r)
                         );
                     }
+                    Type::Buf => unreachable!("Buf is refused before native codegen"),
                     Type::Sum(inner_variants) => {
                         let inner_expr = format!("(const BinaricSum *)(uintptr_t){raw}");
                         emit_c_print_sum(c, &inner_expr, inner_variants, indent + 16, var_id);
@@ -2952,6 +2975,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
                 let _ = writeln!(c, "    args_i64[{idx}] = {tok};");
             }
             Type::Sum(_) => unreachable!("checked above"),
+            Type::Buf => unreachable!("Buf cannot be a program argument"),
         }
     }
 
@@ -3026,6 +3050,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
                 let _ = writeln!(c, "    putchar('\\n');");
             }
             Type::Cap(_) => {}
+            Type::Buf => unreachable!("Buf cannot be a program result"),
         }
     }
 

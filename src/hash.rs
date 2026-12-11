@@ -230,7 +230,10 @@ fn cse_region(work: &mut Program, region_id: RegionId) {
             let node = &work.nodes[&nid];
             let key = match &node.kind {
                 NodeKind::Const(lit) => CseKey::Const(lit.clone()),
-                NodeKind::PrimOp(op) => CseKey::PrimOp(*op, node.inputs.clone()),
+                // Never merge two nodes that make a linear value (`Buf`): each is its own buffer.
+                NodeKind::PrimOp(op) if !op.output_types().iter().any(Type::is_linear) => {
+                    CseKey::PrimOp(*op, node.inputs.clone())
+                }
                 NodeKind::Inject { variants, tag }
                     if !variants
                         .iter()
@@ -345,11 +348,18 @@ fn canonicalize_region(
 
     let mut rank: BTreeMap<NodeId, u32> = BTreeMap::new();
     let mut sorted_nodes = Vec::with_capacity(node_ids.len());
-    let mut ready: BTreeMap<StructuralKey, NodeId> = BTreeMap::new();
+    // Ordered by structure first; the consumer signature only breaks ties between
+    // nodes that are structurally identical (two `buf_new 4 0` that must stay two
+    // buffers), so every program that canonicalized before keeps its bytes.
+    let mut ready: BTreeMap<(StructuralKey, [u8; 32]), NodeId> = BTreeMap::new();
+    let fwd = consumer_signatures(work, region_id);
 
     for &nid in &node_ids {
         if in_degree[&nid] == 0 {
-            let key = build_structural_key(&work.nodes[&nid], &rank, region_hashes);
+            let key = (
+                build_structural_key(&work.nodes[&nid], &rank, region_hashes),
+                fwd[&nid],
+            );
             if ready.insert(key, nid).is_some() {
                 return Err(HashError::NonDeterministicTie { region: region_id });
             }
@@ -366,7 +376,10 @@ fn canonicalize_region(
                 let deg = in_degree.get_mut(&dep).expect("dep in region");
                 *deg -= 1;
                 if *deg == 0 {
-                    let key = build_structural_key(&work.nodes[&dep], &rank, region_hashes);
+                    let key = (
+                        build_structural_key(&work.nodes[&dep], &rank, region_hashes),
+                        fwd[&dep],
+                    );
                     if ready.insert(key, dep).is_some() {
                         return Err(HashError::NonDeterministicTie { region: region_id });
                     }
@@ -386,6 +399,81 @@ fn canonicalize_region(
     region_bytes.insert(region_id, bytes);
     region_hashes.insert(region_id, hash);
     Ok(())
+}
+
+/// A node's uses: (output port, consumer or `None` for a region result, input port or result index).
+type UseList = Vec<(u16, Option<NodeId>, u32)>;
+
+/// For each node of a region, a hash of where its outputs go: every use as
+/// (output port, consumer's syntax and child regions, input port, consumer's own
+/// signature) or (output port, region result index), sorted. It depends only on
+/// the graph's shape, never on node ids, so it is a deterministic tie-break.
+fn consumer_signatures(work: &Program, region_id: RegionId) -> BTreeMap<NodeId, [u8; 32]> {
+    let reg = &work.regions[&region_id];
+    let mut uses: BTreeMap<NodeId, UseList> = BTreeMap::new();
+    for &nid in &reg.nodes {
+        for (in_port, src) in work.nodes[&nid].inputs.iter().enumerate() {
+            if let SrcPort::NodeOut(p, out_port) = *src {
+                uses.entry(p)
+                    .or_default()
+                    .push((out_port, Some(nid), in_port as u32));
+            }
+        }
+    }
+    for (idx, src) in reg.result_srcs.iter().enumerate() {
+        if let SrcPort::NodeOut(p, out_port) = *src {
+            uses.entry(p)
+                .or_default()
+                .push((out_port, None, idx as u32));
+        }
+    }
+
+    fn sig(
+        nid: NodeId,
+        work: &Program,
+        uses: &BTreeMap<NodeId, UseList>,
+        memo: &mut BTreeMap<NodeId, [u8; 32]>,
+    ) -> [u8; 32] {
+        if let Some(s) = memo.get(&nid) {
+            return *s;
+        }
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        for &(out_port, consumer, in_port) in uses.get(&nid).map(Vec::as_slice).unwrap_or(&[]) {
+            let mut e = out_port.to_le_bytes().to_vec();
+            match consumer {
+                Some(c) => {
+                    e.push(1);
+                    let node = &work.nodes[&c];
+                    let (tag, payload) = encode_node_syntax(node);
+                    e.push(tag);
+                    e.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                    e.extend_from_slice(&payload);
+                    e.extend_from_slice(&in_port.to_le_bytes());
+                    e.extend_from_slice(&sig(c, work, uses, memo));
+                }
+                None => {
+                    e.push(0);
+                    e.extend_from_slice(&in_port.to_le_bytes());
+                }
+            }
+            entries.push(e);
+        }
+        entries.sort();
+        let mut h = blake3::Hasher::new();
+        for e in &entries {
+            h.update(&(e.len() as u32).to_le_bytes());
+            h.update(e);
+        }
+        let out = *h.finalize().as_bytes();
+        memo.insert(nid, out);
+        out
+    }
+
+    let mut memo = BTreeMap::new();
+    for &nid in &reg.nodes {
+        sig(nid, work, &uses, &mut memo);
+    }
+    memo
 }
 
 fn build_structural_key(
@@ -562,6 +650,7 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type) {
         Type::Bool => out.push(1u8),
         Type::Str => out.push(2u8),
         Type::Bytes => out.push(4u8),
+        Type::Buf => out.push(7u8),
         Type::Cap(res) => match res.wire_repr() {
             CapWire::Simple(code) => {
                 out.push(3u8);
@@ -795,6 +884,7 @@ fn decode_type(cursor: &mut ByteCursor<'_>, depth: usize) -> Result<Type, Decode
                 .ok_or(DecodeError::UnknownParamResource { family, param })
         }
         4 => Ok(Type::Bytes),
+        7 => Ok(Type::Buf),
         5 => {
             let var_count = cursor.read_u32()? as usize;
             if var_count == 0 {
@@ -1434,9 +1524,11 @@ mod tests {
     }
 
     #[test]
-    fn non_deterministic_tie_detected_for_identical_pure_gammas() {
+    fn identical_pure_gammas_tie_break_on_their_consumers() {
         // Two identical pure Gamma nodes fed by the same Bool & I64 inputs and feeding results 0 and 1.
-        // Neither can be CSE'd (only Const/PrimOp are CSE'd) and both are ready with identical keys.
+        // Neither can be CSE'd (only Const/PrimOp are CSE'd) and both are ready with identical
+        // structural keys; where their outputs go (result 0 vs result 1) orders them, so the
+        // bytes do not depend on which node id feeds which result.
         let mut prog = Program::new_with_holes(
             EffectMask::PURE,
             vec![Type::Bool, Type::I64],
@@ -1493,9 +1585,17 @@ mod tests {
         reg.nodes = vec![g1, g2];
         reg.result_srcs = vec![SrcPort::NodeOut(g1, 0), SrcPort::NodeOut(g2, 0)];
 
+        let a = canonicalize_and_hash(&prog).expect("tie broken by consumers");
+        let mut swapped = prog.clone();
+        swapped.regions.get_mut(&body).unwrap().result_srcs =
+            vec![SrcPort::NodeOut(g2, 0), SrcPort::NodeOut(g1, 0)];
+        let b = canonicalize_and_hash(&swapped).unwrap();
+        assert_eq!(a.hash, b.hash);
         assert_eq!(
-            canonicalize_and_hash(&prog),
-            Err(HashError::NonDeterministicTie { region: body })
+            decode_and_verify_canonical(HASH_FORMAT_VERSION, &a.canonical_bytes)
+                .unwrap()
+                .hash,
+            a.hash
         );
     }
 

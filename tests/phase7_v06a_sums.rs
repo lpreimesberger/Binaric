@@ -3,7 +3,7 @@ use binaric::check::{check_commit, check_edit, CheckError};
 use binaric::edit::{EditOp, EditOutcome, Editor};
 use binaric::embed_demo::{embed_outputs_to_host, EmbedHostBridge, DEFAULT_EMBED_FUEL};
 use binaric::hash::{
-    canonicalize_and_hash, CommittedProgram, HashError, HASH_DOMAIN_TAG, HASH_FORMAT_VERSION,
+    canonicalize_and_hash, CommittedProgram, HASH_DOMAIN_TAG, HASH_FORMAT_VERSION,
 };
 use binaric::hello_loop_trace;
 use binaric::interp::{
@@ -726,9 +726,18 @@ fn v06a_match_sugar_cse_dce_and_capture_outer() {
         )
         .unwrap(),
     );
-    assert!(
-        matches!(linear_dup_inject, Err(HashError::NonDeterministicTie { .. })),
-        "linear Sum Inject nodes must NOT be merged by CSE (stay distinct siblings): {linear_dup_inject:?}"
+    // Since v0.8a the structural tie is broken by where each node's output goes
+    // (result 0 vs result 1), so this commits, with both nodes kept.
+    let linear_dup_inject = linear_dup_inject.expect("tie broken by consumers");
+    let injects = linear_dup_inject
+        .program
+        .nodes
+        .values()
+        .filter(|n| matches!(n.kind, NodeKind::Inject { .. }))
+        .count();
+    assert_eq!(
+        injects, 2,
+        "linear Sum Inject nodes must NOT be merged by CSE (stay distinct siblings)"
     );
 
     let pure_same_shape_dup = canonicalize_and_hash(

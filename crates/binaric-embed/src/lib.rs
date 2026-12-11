@@ -253,7 +253,12 @@ pub enum ValType {
     Cap(ResourceId),
     Bytes,
     Sum(u8),
+    /// Linear mutable byte buffer (v0.8a); lives in the arena, mutated in place.
+    Buf,
 }
+
+/// Largest `Buf`; `buf_new` refuses anything longer (same as the host engines).
+pub const BUF_MAX_LEN: i64 = 65535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -284,6 +289,14 @@ pub enum PrimOpTag {
     Shl = 23,
     ShrU = 24,
     ShrS = 25,
+    BufNew = 26,
+    BufOfBytes = 27,
+    BufLen = 28,
+    BufGet = 29,
+    BufSet = 30,
+    BufWrite = 31,
+    BufRead = 32,
+    BufFreeze = 33,
 }
 
 impl PrimOpTag {
@@ -315,6 +328,14 @@ impl PrimOpTag {
             23 => Ok(Self::Shl),
             24 => Ok(Self::ShrU),
             25 => Ok(Self::ShrS),
+            26 => Ok(Self::BufNew),
+            27 => Ok(Self::BufOfBytes),
+            28 => Ok(Self::BufLen),
+            29 => Ok(Self::BufGet),
+            30 => Ok(Self::BufSet),
+            31 => Ok(Self::BufWrite),
+            32 => Ok(Self::BufRead),
+            33 => Ok(Self::BufFreeze),
             other => Err(EmbedError::BadPrimOp(other)),
         }
     }
@@ -582,6 +603,7 @@ impl<'a> Reader<'a> {
             2 => Ok(ValType::Str),
             3 => ResourceId::from_simple_wire(self.read_u8()?).map(ValType::Cap),
             4 => Ok(ValType::Bytes),
+            7 => Ok(ValType::Buf),
             5 => {
                 let sidx = self.read_u16()?;
                 if (sidx as usize) >= max_sum_idx || sidx > u8::MAX as u16 {
@@ -927,7 +949,10 @@ impl<'a> XipImage<'a> {
                         return Err(EmbedError::CapacityExceeded("sum_variant_fields"));
                     }
                     for _ in 0..flen {
-                        let _ = r.read_type(sidx, allow_param_caps)?;
+                        // Buf cannot be a sum field (v0.8a).
+                        if r.read_type(sidx, allow_param_caps)? == ValType::Buf {
+                            return Err(EmbedError::BadTypeTag(7));
+                        }
                     }
                 }
             }
@@ -1276,6 +1301,12 @@ enum SlotVal {
         off: u16,
         len: u16,
     },
+    /// A `Buf`: owned slice of `VmScratch::str_arena`, mutated in place. Sound
+    /// because `Buf` is linear: no other live slot can observe the old bytes.
+    ArenaBuf {
+        off: u16,
+        len: u16,
+    },
     Cap {
         resource: ResourceId,
         token_id: u64,
@@ -1296,6 +1327,7 @@ impl SlotVal {
             Self::Bool(_) => Some(ValType::Bool),
             Self::ConstStr(_) | Self::ArenaStr { .. } => Some(ValType::Str),
             Self::ConstBytes { .. } | Self::ArenaBytes { .. } => Some(ValType::Bytes),
+            Self::ArenaBuf { .. } => Some(ValType::Buf),
             Self::Cap { resource, .. } => Some(ValType::Cap(*resource)),
             Self::Sum { sum_idx, .. } => {
                 Some(ValType::Sum(u8::try_from(*sum_idx).unwrap_or(u8::MAX)))
@@ -2040,7 +2072,8 @@ fn val_types_equal(img_a: &XipImage<'_>, a: ValType, img_b: &XipImage<'_>, b: Va
         (ValType::I64, ValType::I64)
         | (ValType::Bool, ValType::Bool)
         | (ValType::Str, ValType::Str)
-        | (ValType::Bytes, ValType::Bytes) => true,
+        | (ValType::Bytes, ValType::Bytes)
+        | (ValType::Buf, ValType::Buf) => true,
         (ValType::Cap(ra), ValType::Cap(rb)) => ra == rb,
         (ValType::Sum(ia), ValType::Sum(ib)) => {
             let Ok(da) = img_a.sum_def(ia as u16) else {
@@ -2194,6 +2227,220 @@ fn remap_sum_for_target<const REGS: usize, const STR_BUF: usize>(
     }
 }
 
+/// `off..off+len` inside a buffer of `cap` bytes, or `None`.
+fn buf_range(off: i64, len: i64, cap: usize) -> Option<(usize, usize)> {
+    if off < 0 || len < 0 {
+        return None;
+    }
+    let end = off.checked_add(len)?;
+    if end as u64 > cap as u64 {
+        return None;
+    }
+    Some((off as usize, end as usize))
+}
+
+/// The `Buf` primops (v0.8a). Same results as the host engines; the bytes are
+/// mutated in place in the arena. Failures are values and leave the buffer unchanged.
+fn eval_buf_prim<const REGS: usize, const STR_BUF: usize>(
+    ptag: PrimOpTag,
+    arg_regs: &[u16],
+    dst_regs: &[u16],
+    image: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fw: FrameWindow,
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let (n_in, n_out) = match ptag {
+        PrimOpTag::BufNew => (2, 2),
+        PrimOpTag::BufOfBytes | PrimOpTag::BufFreeze => (1, 1),
+        PrimOpTag::BufLen => (1, 2),
+        PrimOpTag::BufGet => (2, 3),
+        PrimOpTag::BufSet | PrimOpTag::BufWrite => (3, 2),
+        PrimOpTag::BufRead => (3, 3),
+        _ => return Err(EmbedError::BadPrimOp(ptag as u8)),
+    };
+    if arg_regs.len() != n_in || dst_regs.len() != n_out {
+        return Err(EmbedError::ArgMismatch);
+    }
+    let read_buf = |scratch: &VmScratch<REGS, STR_BUF>| -> Result<(u16, u16), EmbedError> {
+        match read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)? {
+            SlotVal::ArenaBuf { off, len } => Ok((off, len)),
+            _ => Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+        }
+    };
+    let put = |scratch: &mut VmScratch<REGS, STR_BUF>, i: usize, v: SlotVal| {
+        write_slot(scratch, reg_base, nregs, dst_regs[i], v)
+    };
+    match ptag {
+        PrimOpTag::BufNew => {
+            let len = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let fill = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            if (0..=BUF_MAX_LEN).contains(&len) {
+                let off = scratch.str_used;
+                let end = off
+                    .checked_add(len as usize)
+                    .ok_or(EmbedError::StringArenaOverflow { pc: pc_u32 })?;
+                if end > STR_BUF || end > u16::MAX as usize {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                scratch.str_arena[off..end].fill((fill & 0xff) as u8);
+                scratch.str_used = end;
+                if end > scratch.peak_str_used {
+                    scratch.peak_str_used = end;
+                }
+                put(scratch, 0, SlotVal::Bool(true))?;
+                put(
+                    scratch,
+                    1,
+                    SlotVal::ArenaBuf {
+                        off: off as u16,
+                        len: len as u16,
+                    },
+                )?;
+            } else {
+                put(scratch, 0, SlotVal::Bool(false))?;
+                put(scratch, 1, SlotVal::ArenaBuf { off: 0, len: 0 })?;
+            }
+        }
+        PrimOpTag::BufOfBytes => {
+            let b_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let (src_off, len, from_img) = match b_slot {
+                SlotVal::ConstBytes { off, len } => (off as usize, len as usize, true),
+                SlotVal::ArenaBytes { off, len } => (off as usize, len as usize, false),
+                _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+            };
+            let off = scratch.str_used;
+            let end = off
+                .checked_add(len)
+                .ok_or(EmbedError::StringArenaOverflow { pc: pc_u32 })?;
+            if end > STR_BUF || end > u16::MAX as usize {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            if from_img {
+                scratch.str_arena[off..end].copy_from_slice(&image.bytes[src_off..src_off + len]);
+            } else {
+                scratch.str_arena.copy_within(src_off..src_off + len, off);
+            }
+            scratch.str_used = end;
+            if end > scratch.peak_str_used {
+                scratch.peak_str_used = end;
+            }
+            put(
+                scratch,
+                0,
+                SlotVal::ArenaBuf {
+                    off: off as u16,
+                    len: len as u16,
+                },
+            )?;
+        }
+        PrimOpTag::BufLen => {
+            let (off, len) = read_buf(scratch)?;
+            put(scratch, 0, SlotVal::ArenaBuf { off, len })?;
+            put(scratch, 1, SlotVal::I64(len as i64))?;
+        }
+        PrimOpTag::BufGet => {
+            let (off, len) = read_buf(scratch)?;
+            let i = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let (ok, byte) = match buf_range(i, 1, len as usize) {
+                Some((s, _)) => (true, scratch.str_arena[off as usize + s] as i64),
+                None => (false, 0),
+            };
+            put(scratch, 0, SlotVal::ArenaBuf { off, len })?;
+            put(scratch, 1, SlotVal::Bool(ok))?;
+            put(scratch, 2, SlotVal::I64(byte))?;
+        }
+        PrimOpTag::BufSet => {
+            let (off, len) = read_buf(scratch)?;
+            let i = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let byte = read_i64_slot(scratch, reg_base, nregs, arg_regs[2], pc_u32)?;
+            let ok = match buf_range(i, 1, len as usize) {
+                Some((s, _)) if (0..=255).contains(&byte) => {
+                    scratch.str_arena[off as usize + s] = byte as u8;
+                    true
+                }
+                _ => false,
+            };
+            put(scratch, 0, SlotVal::ArenaBuf { off, len })?;
+            put(scratch, 1, SlotVal::Bool(ok))?;
+        }
+        PrimOpTag::BufWrite => {
+            let (off, len) = read_buf(scratch)?;
+            let at = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let d_slot = read_slot(scratch, reg_base, nregs, arg_regs[2], pc_u32)?;
+            let (src_off, dlen, from_img) = match d_slot {
+                SlotVal::ConstBytes { off, len } => (off as usize, len as usize, true),
+                SlotVal::ArenaBytes { off, len } => (off as usize, len as usize, false),
+                _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+            };
+            let ok = match buf_range(at, dlen as i64, len as usize) {
+                Some((s, e)) => {
+                    let dst = off as usize + s..off as usize + e;
+                    if from_img {
+                        scratch.str_arena[dst]
+                            .copy_from_slice(&image.bytes[src_off..src_off + dlen]);
+                    } else {
+                        scratch
+                            .str_arena
+                            .copy_within(src_off..src_off + dlen, dst.start);
+                    }
+                    true
+                }
+                None => false,
+            };
+            put(scratch, 0, SlotVal::ArenaBuf { off, len })?;
+            put(scratch, 1, SlotVal::Bool(ok))?;
+        }
+        PrimOpTag::BufRead => {
+            let (off, len) = read_buf(scratch)?;
+            let at = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let rlen = read_i64_slot(scratch, reg_base, nregs, arg_regs[2], pc_u32)?;
+            let (ok, out) = match buf_range(at, rlen, len as usize) {
+                Some((s, e)) => {
+                    // A copy: a view would change under a later buf_set.
+                    let n = e - s;
+                    let dst = scratch.str_used;
+                    let end = dst
+                        .checked_add(n)
+                        .ok_or(EmbedError::StringArenaOverflow { pc: pc_u32 })?;
+                    if end > STR_BUF || end > u16::MAX as usize {
+                        return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                    }
+                    scratch
+                        .str_arena
+                        .copy_within(off as usize + s..off as usize + e, dst);
+                    scratch.str_used = end;
+                    if end > scratch.peak_str_used {
+                        scratch.peak_str_used = end;
+                    }
+                    (
+                        true,
+                        SlotVal::ArenaBytes {
+                            off: dst as u16,
+                            len: n as u16,
+                        },
+                    )
+                }
+                None => (false, SlotVal::ArenaBytes { off: 0, len: 0 }),
+            };
+            put(scratch, 0, SlotVal::ArenaBuf { off, len })?;
+            put(scratch, 1, SlotVal::Bool(ok))?;
+            put(scratch, 2, out)?;
+        }
+        PrimOpTag::BufFreeze => {
+            let (off, len) = read_buf(scratch)?;
+            // Free: the buffer is consumed, so its bytes can never change again.
+            put(scratch, 0, SlotVal::ArenaBytes { off, len })?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct FrameWindow {
     reg_base: usize,
@@ -2215,6 +2462,16 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
         pc_u32,
     } = fw;
     match ptag {
+        PrimOpTag::BufNew
+        | PrimOpTag::BufOfBytes
+        | PrimOpTag::BufLen
+        | PrimOpTag::BufGet
+        | PrimOpTag::BufSet
+        | PrimOpTag::BufWrite
+        | PrimOpTag::BufRead
+        | PrimOpTag::BufFreeze => {
+            eval_buf_prim(ptag, arg_regs, dst_regs, image, scratch, fw)?;
+        }
         PrimOpTag::Add
         | PrimOpTag::Sub
         | PrimOpTag::Mul
@@ -5479,6 +5736,8 @@ fn slot_to_host_result<'img, 'out, const REGS: usize, const STR_BUF: usize>(
             let end = start + len as usize;
             Ok(HostResult::Bytes(&scratch.str_arena[start..end]))
         }
+        // Buf never crosses the program boundary (freeze it first).
+        SlotVal::ArenaBuf { .. } => Err(EmbedError::TypeMismatch { pc: 0 }),
         SlotVal::Cap { resource, .. } => Ok(HostResult::Cap(resource)),
         SlotVal::Sum {
             sum_idx,

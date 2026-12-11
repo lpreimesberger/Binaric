@@ -54,6 +54,11 @@ fn check_type_well_formed(ty: &Type) -> Result<(), CheckError> {
         }
         for fields in variants {
             for field_ty in fields {
+                if *field_ty == Type::Buf {
+                    return Err(CheckError::Structural(
+                        "Buf cannot be a sum field (v0.8a)".to_string(),
+                    ));
+                }
                 check_type_well_formed(field_ty)?;
             }
         }

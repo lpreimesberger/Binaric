@@ -97,6 +97,7 @@ pub fn format_type(ty: &Type) -> String {
         Type::Bool => "bool".to_string(),
         Type::Str => "str".to_string(),
         Type::Bytes => "bytes".to_string(),
+        Type::Buf => "buf".to_string(),
         Type::Cap(res) => format!("(cap {})", res.name()),
         Type::Sum(variants) => {
             let parts: Vec<String> = variants
@@ -279,34 +280,7 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             let _ = write!(out, "({lhs} (const {lit_str}))");
         }
         NodeKind::PrimOp(op) => {
-            let op_str = match op {
-                PrimOp::Add => "add",
-                PrimOp::Sub => "sub",
-                PrimOp::Mul => "mul",
-                PrimOp::BitAnd => "bitand",
-                PrimOp::Eq => "eq",
-                PrimOp::Lt => "lt",
-                PrimOp::StrEq => "str_eq",
-                PrimOp::StrConcat => "str_concat",
-                PrimOp::I64ToStr => "i64_to_str",
-                PrimOp::Not => "not",
-                PrimOp::And => "and",
-                PrimOp::Or => "or",
-                PrimOp::BytesLen => "bytes_len",
-                PrimOp::BytesEq => "bytes_eq",
-                PrimOp::BytesConcat => "bytes_concat",
-                PrimOp::BytesAt => "bytes_at",
-                PrimOp::BytesSlice => "bytes_slice",
-                PrimOp::BytesOfU8 => "bytes_of_u8",
-                PrimOp::StrAsBytes => "str_as_bytes",
-                PrimOp::StrFromBytes => "str_from_bytes",
-                PrimOp::BitOr => "bitor",
-                PrimOp::BitXor => "bitxor",
-                PrimOp::BitNot => "bitnot",
-                PrimOp::Shl => "shl",
-                PrimOp::ShrU => "shr_u",
-                PrimOp::ShrS => "shr_s",
-            };
+            let op_str = op.name();
             let args: Vec<String> = node
                 .inputs
                 .iter()
@@ -1100,6 +1074,7 @@ impl<'a> Parser<'a> {
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
                 "bytes" => Ok(Type::Bytes),
+                "buf" => Ok(Type::Buf),
                 other => Err(ParseError::at(
                     tok.line,
                     tok.col,
@@ -1605,6 +1580,14 @@ impl<'a> Parser<'a> {
                     "shl" => PrimOp::Shl,
                     "shr_u" => PrimOp::ShrU,
                     "shr_s" => PrimOp::ShrS,
+                    "buf_new" => PrimOp::BufNew,
+                    "buf_of_bytes" => PrimOp::BufOfBytes,
+                    "buf_len" => PrimOp::BufLen,
+                    "buf_get" => PrimOp::BufGet,
+                    "buf_set" => PrimOp::BufSet,
+                    "buf_write" => PrimOp::BufWrite,
+                    "buf_read" => PrimOp::BufRead,
+                    "buf_freeze" => PrimOp::BufFreeze,
                     other => {
                         return Err(ParseError::at(
                             oline,

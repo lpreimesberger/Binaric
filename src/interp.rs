@@ -14,6 +14,8 @@ pub enum Value {
     Bool(bool),
     Str(String),
     Bytes(Vec<u8>),
+    /// A linear mutable byte buffer (v0.8a). Never crosses the program boundary.
+    Buf(Vec<u8>),
     Cap {
         resource: ResourceId,
         token_id: u64,
@@ -32,6 +34,7 @@ impl Value {
             Value::Bool(_) => Type::Bool,
             Value::Str(_) => Type::Str,
             Value::Bytes(_) => Type::Bytes,
+            Value::Buf(_) => Type::Buf,
             Value::Cap { resource, .. } => Type::Cap(*resource),
             Value::Sum { variants, .. } => Type::Sum(variants.clone()),
         }
@@ -1494,7 +1497,7 @@ fn collect_value_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u
                 collect_value_tokens(f, actual_tokens);
             }
         }
-        Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) => {}
+        Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) | Value::Buf(_) => {}
     }
 }
 
@@ -1514,6 +1517,9 @@ fn value_to_host_result(
         Value::Bool(v) => Ok(HostResult::Bool(v)),
         Value::Str(s) => Ok(HostResult::Str(s)),
         Value::Bytes(b) => Ok(HostResult::Bytes(b)),
+        Value::Buf(_) => Err(InterpError::RuntimeError(format!(
+            "result {idx}: Buf cannot cross the program boundary"
+        ))),
         Value::Cap { resource, .. } => Ok(HostResult::Cap(resource)),
         Value::Sum {
             variants,
@@ -3591,6 +3597,115 @@ fn eval_bedrock_call(
     }
 }
 
+fn extract_buf<'a>(val: &'a Value, op_name: &str, arg_idx: usize) -> Result<&'a [u8], InterpError> {
+    match val {
+        Value::Buf(b) => Ok(b),
+        other => Err(InterpError::RuntimeError(format!(
+            "{op_name} arg {arg_idx} expected Buf, got {other:?}"
+        ))),
+    }
+}
+
+/// `off..off+len` as a range inside a buffer of `cap` bytes, or `None`.
+fn buf_range(off: i64, len: i64, cap: usize) -> Option<std::ops::Range<usize>> {
+    if off < 0 || len < 0 {
+        return None;
+    }
+    let end = off.checked_add(len)?;
+    if end as u64 > cap as u64 {
+        return None;
+    }
+    Some(off as usize..end as usize)
+}
+
+/// The `Buf` primops (v0.8a). Shared by the interpreter and the BIRC VM so the
+/// two engines cannot disagree. Failures are values and leave the buffer unchanged.
+pub(crate) fn eval_buf_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError> {
+    let name = op.name();
+    match op {
+        PrimOp::BufNew => {
+            let len = extract_i64(&inputs[0], name, 0)?;
+            let fill = extract_i64(&inputs[1], name, 1)?;
+            if (0..=crate::ir::BUF_MAX_LEN).contains(&len) {
+                Ok(vec![
+                    Value::Bool(true),
+                    Value::Buf(vec![(fill & 0xff) as u8; len as usize]),
+                ])
+            } else {
+                Ok(vec![Value::Bool(false), Value::Buf(Vec::new())])
+            }
+        }
+        PrimOp::BufOfBytes => {
+            let b = extract_bytes(&inputs[0], name, 0)?;
+            Ok(vec![Value::Buf(b.to_vec())])
+        }
+        PrimOp::BufLen => {
+            let b = extract_buf(&inputs[0], name, 0)?;
+            Ok(vec![Value::Buf(b.to_vec()), Value::I64(b.len() as i64)])
+        }
+        PrimOp::BufGet => {
+            let b = extract_buf(&inputs[0], name, 0)?;
+            let i = extract_i64(&inputs[1], name, 1)?;
+            let (ok, byte) = match buf_range(i, 1, b.len()) {
+                Some(r) => (true, b[r.start] as i64),
+                None => (false, 0),
+            };
+            Ok(vec![
+                Value::Buf(b.to_vec()),
+                Value::Bool(ok),
+                Value::I64(byte),
+            ])
+        }
+        PrimOp::BufSet => {
+            let mut b = extract_buf(&inputs[0], name, 0)?.to_vec();
+            let i = extract_i64(&inputs[1], name, 1)?;
+            let byte = extract_i64(&inputs[2], name, 2)?;
+            let ok = match buf_range(i, 1, b.len()) {
+                Some(r) if (0..=255).contains(&byte) => {
+                    b[r.start] = byte as u8;
+                    true
+                }
+                _ => false,
+            };
+            Ok(vec![Value::Buf(b), Value::Bool(ok)])
+        }
+        PrimOp::BufWrite => {
+            let mut b = extract_buf(&inputs[0], name, 0)?.to_vec();
+            let off = extract_i64(&inputs[1], name, 1)?;
+            let data = extract_bytes(&inputs[2], name, 2)?;
+            let ok = match buf_range(off, data.len() as i64, b.len()) {
+                Some(r) => {
+                    b[r].copy_from_slice(data);
+                    true
+                }
+                None => false,
+            };
+            Ok(vec![Value::Buf(b), Value::Bool(ok)])
+        }
+        PrimOp::BufRead => {
+            let b = extract_buf(&inputs[0], name, 0)?;
+            let off = extract_i64(&inputs[1], name, 1)?;
+            let len = extract_i64(&inputs[2], name, 2)?;
+            let (ok, out) = match buf_range(off, len, b.len()) {
+                Some(r) => (true, b[r].to_vec()),
+                None => (false, Vec::new()),
+            };
+            Ok(vec![
+                Value::Buf(b.to_vec()),
+                Value::Bool(ok),
+                Value::Bytes(out),
+            ])
+        }
+        PrimOp::BufFreeze => {
+            let b = extract_buf(&inputs[0], name, 0)?;
+            Ok(vec![Value::Bytes(b.to_vec())])
+        }
+        _ => Err(InterpError::RuntimeError(format!(
+            "{name} is not a Buf primop"
+        ))),
+    }
+}
+
 fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError> {
     let expected = op.input_types().len();
     if inputs.len() != expected {
@@ -3600,6 +3715,14 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
         )));
     }
     match op {
+        PrimOp::BufNew
+        | PrimOp::BufOfBytes
+        | PrimOp::BufLen
+        | PrimOp::BufGet
+        | PrimOp::BufSet
+        | PrimOp::BufWrite
+        | PrimOp::BufRead
+        | PrimOp::BufFreeze => eval_buf_op(op, inputs),
         PrimOp::Add
         | PrimOp::Sub
         | PrimOp::Mul

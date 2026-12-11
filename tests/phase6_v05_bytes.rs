@@ -276,6 +276,7 @@ fn parse_cli_outputs(stdout: &str, result_tys: &[Type]) -> Vec<HostResult> {
                 }));
                 line_idx += 1;
             }
+            Type::Buf => unreachable!("Buf cannot be a program result"),
             Type::Str => {
                 out.push(HostResult::Str(raw_lines[line_idx].to_string()));
                 line_idx += 1;

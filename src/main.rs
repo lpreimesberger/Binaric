@@ -1,6 +1,9 @@
 use binaric::batch::{apply_batch_script, BatchError};
 use binaric::blake3_ref::install_blake3_ref_into_store;
-use binaric::bundle::{is_bundle_bytes, Bundle};
+use binaric::bundle::{
+    is_bundle_bytes, load_key_file, load_pubkey_file, parse_sig_alg_name, write_keypair_files,
+    Bundle, VerifiedSignature, SIG_ALG_ML_DSA_87,
+};
 use binaric::bytecode::{compile_to_bytecode, vm_exec, vm_exec_with_fastpath};
 use binaric::cloud::{
     audit_cloud_function, check_policy, format_effect_names, init_cloud_demo_store,
@@ -103,12 +106,12 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> <n>",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
         "  binaric store <put|list|show|run|propagate|migrate|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
-        "  binaric bundle <verify|inspect|help> ...",
+        "  binaric bundle <keygen|sign|verify|inspect|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
         "  binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -130,7 +133,7 @@ fn store_help() -> String {
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
         "  binaric store migrate [--store <dir>] [--compact]",
         "  binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]",
-        "  binaric store import <file.bnr> [--as <ns>] [--store <dir>]",
+        "  binaric store import <file.bnr> [--as <ns>] [--trust <file.bpub>]... [--require-signed] [--store <dir>]",
         "  binaric store init-blake3 [--store <dir>]",
         "  binaric store demo-cloud",
     ]
@@ -267,7 +270,27 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "secret" => "--secret KEY=VALUE",
         "kv" => "--kv <path|:memory:>",
         "http" => "--allow-http",
+        "public_rng" | "key_rng" | "nonce_counter" => "--allow-crypto",
         _ => "(no grant flag supported in this runtime)",
+    }
+}
+
+fn verify_bundle_trust(
+    bundle: &Bundle,
+    trust_paths: &[PathBuf],
+    require_signed: bool,
+) -> Result<Vec<VerifiedSignature>, String> {
+    if !trust_paths.is_empty() || require_signed {
+        let mut trusted = Vec::with_capacity(trust_paths.len());
+        for p in trust_paths {
+            let pk = load_pubkey_file(p).map_err(|e| e.to_string())?;
+            trusted.push(pk.to_trusted().map_err(|e| e.to_string())?);
+        }
+        bundle
+            .verify_against_trusted(&trusted)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(bundle.verified_signers().into_iter().cloned().collect())
     }
 }
 
@@ -282,6 +305,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut secrets: BTreeMap<String, String> = BTreeMap::new();
     let mut kv_spec: Option<String> = None;
     let mut grant_http = false;
+    let mut grant_crypto = false;
+    let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut require_signed = false;
     let mut fixed_clock_ms: Option<i64> = None;
     let mut trace_out: Option<PathBuf> = None;
     let mut no_fastpath = false;
@@ -352,6 +378,21 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 grant_http = true;
                 i += 1;
             }
+            "--allow-crypto" => {
+                grant_crypto = true;
+                i += 1;
+            }
+            "--trust" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--trust requires a .bpub.json public key path".to_string())?;
+                trust_paths.push(PathBuf::from(p));
+                i += 2;
+            }
+            "--require-signed" => {
+                require_signed = true;
+                i += 1;
+            }
             "--clock-ms" => {
                 let raw_ms = args
                     .get(i + 1)
@@ -391,6 +432,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     }
 
     let bundle = Bundle::from_bytes(raw).map_err(|e| e.to_string())?;
+    verify_bundle_trust(&bundle, &trust_paths, require_signed)?;
     let (_root_meta, committed, imports) = bundle
         .select_root(root_name.as_deref())
         .map_err(|e| e.to_string())?;
@@ -415,6 +457,11 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     }
     if grant_http {
         granted.insert("http");
+    }
+    if grant_crypto {
+        granted.insert("public_rng");
+        granted.insert("key_rng");
+        granted.insert("nonce_counter");
     }
 
     let mut missing: Vec<String> = Vec::new();
@@ -682,9 +729,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "http" => mask = mask.union(EffectMask::HTTP),
             "fs" => mask = mask.union(EffectMask::FS),
             "net" => mask = mask.union(EffectMask::NET),
+            "crypto" => mask = mask.union(EffectMask::CRYPTO),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto)"
                 ))
             }
         }
@@ -827,6 +875,9 @@ fn format_effects_compact(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::NET) {
         flags.push("net");
+    }
+    if effects.contains(EffectMask::CRYPTO) {
+        flags.push("crypto");
     }
     format!("[{}]", flags.join(" "))
 }
@@ -1771,6 +1822,8 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
         Some("import") => {
             let mut file_path: Option<String> = None;
             let mut ns: Option<String> = None;
+            let mut trust_paths: Vec<PathBuf> = Vec::new();
+            let mut require_signed = false;
             let mut i = 1usize;
             while i < pos.len() {
                 match pos[i].as_str() {
@@ -1780,6 +1833,17 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                             .ok_or_else(|| "--as requires a namespace prefix".to_string())?;
                         ns = Some(v.clone());
                         i += 2;
+                    }
+                    "--trust" => {
+                        let p = pos
+                            .get(i + 1)
+                            .ok_or_else(|| "--trust requires a .bpub.json public key path".to_string())?;
+                        trust_paths.push(PathBuf::from(p));
+                        i += 2;
+                    }
+                    "--require-signed" => {
+                        require_signed = true;
+                        i += 1;
                     }
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown option '{flag}' for store import"));
@@ -1794,11 +1858,12 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 }
             }
             let file_path = file_path.ok_or_else(|| {
-                "usage: binaric store import <file.bnr> [--as <ns>] [--store <dir>]".to_string()
+                "usage: binaric store import <file.bnr> [--as <ns>] [--trust <file.bpub>]... [--require-signed] [--store <dir>]".to_string()
             })?;
             let raw = fs::read(&file_path)
                 .map_err(|e| format!("failed to read '{file_path}': {e}"))?;
             let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+            verify_bundle_trust(&bundle, &trust_paths, require_signed)?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
             let report = bundle
                 .import_into_store(&store, ns.as_deref())
@@ -1876,8 +1941,12 @@ fn cmd_fastpaths(args: &[String]) -> Result<(), String> {
 fn bundle_help() -> String {
     [
         "usage: binaric bundle <subcommand> [options]",
-        "  verify <file.bnr>",
-        "      Verify header, hygiene, object hashes, canonical fixed points, closure, and IMPORTS",
+        "  keygen -o <prefix> [--alg ml-dsa-87|ed25519]",
+        "      Generate a bundle signing keypair (<prefix>.bkey.json & <prefix>.bpub.json; defaults to ml-dsa-87)",
+        "  sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]",
+        "      Sign a .bnr bundle in place or to -o <out.bnr>",
+        "  verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed]",
+        "      Verify header, hygiene, object hashes, canonical fixed points, closure, IMPORTS, and SIGNATURES",
         "  inspect <file.bnr> [--graph-json | --sexpr <name_or_hash>]",
         "      Print roots/IMPORTS/metadata, canonical graph JSON schema v1, or S-expr for one subgraph",
     ]
@@ -1890,18 +1959,184 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             println!("{}", bundle_help());
             Ok(())
         }
+        Some("keygen") => {
+            let mut prefix: Option<String> = None;
+            let mut alg = SIG_ALG_ML_DSA_87;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--out" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "-o requires a keypair file prefix".to_string())?;
+                        prefix = Some(p.clone());
+                        i += 2;
+                    }
+                    "--alg" => {
+                        let raw = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--alg requires ml-dsa-87 or ed25519".to_string())?;
+                        alg = parse_sig_alg_name(raw).map_err(|e| e.to_string())?;
+                        i += 2;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown option '{flag}' for bundle keygen"));
+                    }
+                    pos if prefix.is_none() => {
+                        prefix = Some(pos.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for bundle keygen"));
+                    }
+                }
+            }
+            let prefix = prefix.ok_or_else(|| {
+                "usage: binaric bundle keygen -o <prefix> [--alg ml-dsa-87|ed25519]".to_string()
+            })?;
+            let (sk_file, pk_file) =
+                write_keypair_files(Path::new(&prefix), alg).map_err(|e| e.to_string())?;
+
+            #[derive(Serialize)]
+            struct KeygenOut {
+                alg: String,
+                alg_id: u16,
+                secret_key_path: String,
+                public_key_path: String,
+                pubkey_sha256: String,
+            }
+            let out = KeygenOut {
+                alg: sk_file.alg,
+                alg_id: sk_file.alg_id,
+                secret_key_path: format!("{prefix}.bkey.json"),
+                public_key_path: format!("{prefix}.bpub.json"),
+                pubkey_sha256: pk_file.pubkey_sha256,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("sign") => {
+            let mut in_path: Option<String> = None;
+            let mut key_path: Option<String> = None;
+            let mut out_path: Option<String> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--key" => {
+                        let k = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--key requires a .bkey.json path".to_string())?;
+                        key_path = Some(k.clone());
+                        i += 2;
+                    }
+                    "-o" | "--out" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "-o requires an output .bnr path".to_string())?;
+                        out_path = Some(p.clone());
+                        i += 2;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown option '{flag}' for bundle sign"));
+                    }
+                    pos if in_path.is_none() => {
+                        in_path = Some(pos.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for bundle sign"));
+                    }
+                }
+            }
+            let in_path = in_path.ok_or_else(|| {
+                "usage: binaric bundle sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]".to_string()
+            })?;
+            let key_path = key_path.ok_or_else(|| {
+                "usage: binaric bundle sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]".to_string()
+            })?;
+            let out_path_str = out_path.unwrap_or_else(|| in_path.clone());
+            let key_file = load_key_file(Path::new(&key_path)).map_err(|e| e.to_string())?;
+            let (alg_id, pubkey, seckey) = key_file.decoded_keys().map_err(|e| e.to_string())?;
+            let raw = fs::read(&in_path).map_err(|e| format!("failed to read '{in_path}': {e}"))?;
+            let (signed_bytes, signed_bundle) =
+                Bundle::sign_bundle_bytes(&raw, alg_id, &pubkey, &seckey)
+                    .map_err(|e| e.to_string())?;
+            fs::write(&out_path_str, &signed_bytes)
+                .map_err(|e| format!("failed to write '{out_path_str}': {e}"))?;
+
+            #[derive(Serialize)]
+            struct SignOut {
+                status: &'static str,
+                bundle_id: String,
+                alg: String,
+                alg_id: u16,
+                output_path: String,
+                signature_count: usize,
+            }
+            let out = SignOut {
+                status: "SIGNED",
+                bundle_id: signed_bundle.bundle_id_hex(),
+                alg: key_file.alg,
+                alg_id,
+                output_path: out_path_str,
+                signature_count: signed_bundle.signatures.len(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Some("verify") => {
-            let path = args
-                .get(1)
-                .filter(|_| args.len() == 2)
-                .ok_or_else(|| "usage: binaric bundle verify <file.bnr>".to_string())?;
-            let p = Path::new(path);
+            let mut path: Option<String> = None;
+            let mut trust_paths: Vec<PathBuf> = Vec::new();
+            let mut require_signed = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--trust" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--trust requires a .bpub.json public key path".to_string())?;
+                        trust_paths.push(PathBuf::from(p));
+                        i += 2;
+                    }
+                    "--require-signed" => {
+                        require_signed = true;
+                        i += 1;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown option '{flag}' for bundle verify"));
+                    }
+                    pos if path.is_none() => {
+                        path = Some(pos.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected positional argument '{other}' for bundle verify"));
+                    }
+                }
+            }
+            let path = path.ok_or_else(|| {
+                "usage: binaric bundle verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed]".to_string()
+            })?;
+            let p = Path::new(&path);
             if p.is_dir() {
                 return Err(format!("'{path}' is a directory, not a .bnr bundle"));
             }
             let raw = fs::read(p).map_err(|e| format!("failed to read '{path}': {e}"))?;
             let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+            let signers = verify_bundle_trust(&bundle, &trust_paths, require_signed)?;
 
+            #[derive(Serialize)]
+            struct VerifiedSignerOut {
+                alg: String,
+                alg_id: u16,
+                pubkey_sha256: String,
+            }
             #[derive(Serialize)]
             struct VerifyOut {
                 status: &'static str,
@@ -1911,6 +2146,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 object_count: usize,
                 roots: Vec<String>,
                 signature_status: String,
+                verified_signers: Vec<VerifiedSignerOut>,
             }
             let out = VerifyOut {
                 status: "PASS",
@@ -1919,7 +2155,15 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 hash_version: bundle.hash_version,
                 object_count: bundle.index.len(),
                 roots: bundle.roots.iter().map(|r| r.name.clone()).collect(),
-                signature_status: bundle.signature_status().to_string(),
+                signature_status: bundle.signature_status(),
+                verified_signers: signers
+                    .into_iter()
+                    .map(|s| VerifiedSignerOut {
+                        alg: s.alg_name,
+                        alg_id: s.alg,
+                        pubkey_sha256: s.pubkey_sha256,
+                    })
+                    .collect(),
             };
             println!(
                 "{}",

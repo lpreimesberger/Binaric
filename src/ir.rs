@@ -48,6 +48,59 @@ pub struct RegionId(pub u32);
 pub struct NodeId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum KeyAlg {
+    MlDsa87,
+    Ed25519,
+    Aes256Gcm,
+    HmacSha256,
+}
+
+impl KeyAlg {
+    pub const ALL: &'static [KeyAlg] = &[
+        KeyAlg::MlDsa87,
+        KeyAlg::Ed25519,
+        KeyAlg::Aes256Gcm,
+        KeyAlg::HmacSha256,
+    ];
+
+    pub const fn wire_param(&self) -> u16 {
+        match self {
+            KeyAlg::MlDsa87 => 0,
+            KeyAlg::Ed25519 => 1,
+            KeyAlg::Aes256Gcm => 2,
+            KeyAlg::HmacSha256 => 3,
+        }
+    }
+
+    pub const fn from_wire_param(param: u16) -> Option<Self> {
+        match param {
+            0 => Some(KeyAlg::MlDsa87),
+            1 => Some(KeyAlg::Ed25519),
+            2 => Some(KeyAlg::Aes256Gcm),
+            3 => Some(KeyAlg::HmacSha256),
+            _ => None,
+        }
+    }
+
+    pub const fn name(&self) -> &'static str {
+        match self {
+            KeyAlg::MlDsa87 => "ml_dsa_87",
+            KeyAlg::Ed25519 => "ed25519",
+            KeyAlg::Aes256Gcm => "aes_256_gcm",
+            KeyAlg::HmacSha256 => "hmac_sha256",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapWire {
+    Simple(u8),
+    Parameterized { family: u8, param: u16 },
+}
+
+pub const CAP_FAMILY_KEY: u8 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
     Stdout,
     Kv,
@@ -65,6 +118,10 @@ pub enum ResourceId {
     NetScoped,
     Conn,
     Listener,
+    PublicRng,
+    KeyRng,
+    NonceCounter,
+    Key(KeyAlg),
 }
 
 impl ResourceId {
@@ -85,30 +142,44 @@ impl ResourceId {
         ResourceId::NetScoped,
         ResourceId::Conn,
         ResourceId::Listener,
+        ResourceId::PublicRng,
+        ResourceId::KeyRng,
+        ResourceId::NonceCounter,
+        ResourceId::Key(KeyAlg::MlDsa87),
+        ResourceId::Key(KeyAlg::Ed25519),
+        ResourceId::Key(KeyAlg::Aes256Gcm),
+        ResourceId::Key(KeyAlg::HmacSha256),
     ];
 
-    pub const fn wire_code(&self) -> u8 {
+    pub const fn wire_repr(&self) -> CapWire {
         match self {
-            ResourceId::Stdout => 0,
-            ResourceId::Kv => 1,
-            ResourceId::Secret => 2,
-            ResourceId::Clock => 3,
-            ResourceId::Http => 4,
-            ResourceId::Mono => 5,
-            ResourceId::Stdin => 6,
-            ResourceId::Stderr => 7,
-            ResourceId::Log => 8,
-            ResourceId::FsRoot => 9,
-            ResourceId::File => 10,
-            ResourceId::Dns => 11,
-            ResourceId::Net => 12,
-            ResourceId::NetScoped => 13,
-            ResourceId::Conn => 14,
-            ResourceId::Listener => 15,
+            ResourceId::Stdout => CapWire::Simple(0),
+            ResourceId::Kv => CapWire::Simple(1),
+            ResourceId::Secret => CapWire::Simple(2),
+            ResourceId::Clock => CapWire::Simple(3),
+            ResourceId::Http => CapWire::Simple(4),
+            ResourceId::Mono => CapWire::Simple(5),
+            ResourceId::Stdin => CapWire::Simple(6),
+            ResourceId::Stderr => CapWire::Simple(7),
+            ResourceId::Log => CapWire::Simple(8),
+            ResourceId::FsRoot => CapWire::Simple(9),
+            ResourceId::File => CapWire::Simple(10),
+            ResourceId::Dns => CapWire::Simple(11),
+            ResourceId::Net => CapWire::Simple(12),
+            ResourceId::NetScoped => CapWire::Simple(13),
+            ResourceId::Conn => CapWire::Simple(14),
+            ResourceId::Listener => CapWire::Simple(15),
+            ResourceId::PublicRng => CapWire::Simple(16),
+            ResourceId::KeyRng => CapWire::Simple(17),
+            ResourceId::NonceCounter => CapWire::Simple(18),
+            ResourceId::Key(alg) => CapWire::Parameterized {
+                family: CAP_FAMILY_KEY,
+                param: alg.wire_param(),
+            },
         }
     }
 
-    pub const fn from_wire_code(code: u8) -> Option<Self> {
+    pub const fn from_simple_wire(code: u8) -> Option<Self> {
         match code {
             0 => Some(ResourceId::Stdout),
             1 => Some(ResourceId::Kv),
@@ -126,6 +197,19 @@ impl ResourceId {
             13 => Some(ResourceId::NetScoped),
             14 => Some(ResourceId::Conn),
             15 => Some(ResourceId::Listener),
+            16 => Some(ResourceId::PublicRng),
+            17 => Some(ResourceId::KeyRng),
+            18 => Some(ResourceId::NonceCounter),
+            _ => None,
+        }
+    }
+
+    pub const fn from_param_wire(family: u8, param: u16) -> Option<Self> {
+        match family {
+            CAP_FAMILY_KEY => match KeyAlg::from_wire_param(param) {
+                Some(alg) => Some(ResourceId::Key(alg)),
+                None => None,
+            },
             _ => None,
         }
     }
@@ -148,6 +232,13 @@ impl ResourceId {
             ResourceId::NetScoped => "net_scoped",
             ResourceId::Conn => "conn",
             ResourceId::Listener => "listener",
+            ResourceId::PublicRng => "public_rng",
+            ResourceId::KeyRng => "key_rng",
+            ResourceId::NonceCounter => "nonce_counter",
+            ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
+            ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
+            ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
+            ResourceId::Key(KeyAlg::HmacSha256) => "key:hmac_sha256",
         }
     }
 
@@ -169,6 +260,19 @@ impl ResourceId {
             "net_scoped" | "netscoped" => Some(ResourceId::NetScoped),
             "conn" => Some(ResourceId::Conn),
             "listener" => Some(ResourceId::Listener),
+            "public_rng" | "publicrng" => Some(ResourceId::PublicRng),
+            "key_rng" | "keyrng" => Some(ResourceId::KeyRng),
+            "nonce_counter" | "noncecounter" => Some(ResourceId::NonceCounter),
+            "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
+                Some(ResourceId::Key(KeyAlg::MlDsa87))
+            }
+            "key:ed25519" => Some(ResourceId::Key(KeyAlg::Ed25519)),
+            "key:aes_256_gcm" | "key:aes-256-gcm" | "key:aes256gcm" => {
+                Some(ResourceId::Key(KeyAlg::Aes256Gcm))
+            }
+            "key:hmac_sha256" | "key:hmac-sha256" | "key:hmacsha256" => {
+                Some(ResourceId::Key(KeyAlg::HmacSha256))
+            }
             _ => None,
         }
     }
@@ -206,13 +310,15 @@ impl EffectMask {
     pub const HTTP: Self = Self(1 << 4);
     pub const FS: Self = Self(1 << 5);
     pub const NET: Self = Self(1 << 6);
+    pub const CRYPTO: Self = Self(1 << 7);
     pub const ALL_KNOWN_BITS: u64 = Self::IO.0
         | Self::KV.0
         | Self::SECRET.0
         | Self::CLOCK.0
         | Self::HTTP.0
         | Self::FS.0
-        | Self::NET.0;
+        | Self::NET.0
+        | Self::CRYPTO.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -495,6 +601,24 @@ pub enum BedrockId {
     ListenerClose,
     UdpSend,
     UdpRecv,
+    RandomBytes,
+    Sha256,
+    KeygenMlDsa87,
+    SignMlDsa87,
+    VerifyMlDsa87,
+    KeyDestroyMlDsa87,
+    KeygenEd25519,
+    SignEd25519,
+    VerifyEd25519,
+    KeyDestroyEd25519,
+    KeygenAes256Gcm,
+    AeadSealAes256Gcm,
+    AeadOpenAes256Gcm,
+    KeyDestroyAes256Gcm,
+    KeygenHmacSha256,
+    HmacSha256Sign,
+    HmacSha256Verify,
+    KeyDestroyHmacSha256,
 }
 
 impl BedrockId {
@@ -541,6 +665,24 @@ impl BedrockId {
         BedrockId::ListenerClose,
         BedrockId::UdpSend,
         BedrockId::UdpRecv,
+        BedrockId::RandomBytes,
+        BedrockId::Sha256,
+        BedrockId::KeygenMlDsa87,
+        BedrockId::SignMlDsa87,
+        BedrockId::VerifyMlDsa87,
+        BedrockId::KeyDestroyMlDsa87,
+        BedrockId::KeygenEd25519,
+        BedrockId::SignEd25519,
+        BedrockId::VerifyEd25519,
+        BedrockId::KeyDestroyEd25519,
+        BedrockId::KeygenAes256Gcm,
+        BedrockId::AeadSealAes256Gcm,
+        BedrockId::AeadOpenAes256Gcm,
+        BedrockId::KeyDestroyAes256Gcm,
+        BedrockId::KeygenHmacSha256,
+        BedrockId::HmacSha256Sign,
+        BedrockId::HmacSha256Verify,
+        BedrockId::KeyDestroyHmacSha256,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -587,6 +729,24 @@ impl BedrockId {
             BedrockId::ListenerClose => "listener_close",
             BedrockId::UdpSend => "udp_send",
             BedrockId::UdpRecv => "udp_recv",
+            BedrockId::RandomBytes => "random_bytes",
+            BedrockId::Sha256 => "sha256",
+            BedrockId::KeygenMlDsa87 => "keygen_mldsa87",
+            BedrockId::SignMlDsa87 => "sign_mldsa87",
+            BedrockId::VerifyMlDsa87 => "verify_mldsa87",
+            BedrockId::KeyDestroyMlDsa87 => "key_destroy_mldsa87",
+            BedrockId::KeygenEd25519 => "keygen_ed25519",
+            BedrockId::SignEd25519 => "sign_ed25519",
+            BedrockId::VerifyEd25519 => "verify_ed25519",
+            BedrockId::KeyDestroyEd25519 => "key_destroy_ed25519",
+            BedrockId::KeygenAes256Gcm => "keygen_aes256gcm",
+            BedrockId::AeadSealAes256Gcm => "aead_seal_aes256gcm",
+            BedrockId::AeadOpenAes256Gcm => "aead_open_aes256gcm",
+            BedrockId::KeyDestroyAes256Gcm => "key_destroy_aes256gcm",
+            BedrockId::KeygenHmacSha256 => "keygen_hmac_sha256",
+            BedrockId::HmacSha256Sign => "hmac_sha256_sign",
+            BedrockId::HmacSha256Verify => "hmac_sha256_verify",
+            BedrockId::KeyDestroyHmacSha256 => "key_destroy_hmac_sha256",
         }
     }
 
@@ -645,6 +805,24 @@ impl BedrockId {
             BedrockId::ListenerClose => "binaric.listener.close/1",
             BedrockId::UdpSend => "binaric.udp.send/1",
             BedrockId::UdpRecv => "binaric.udp.recv/1",
+            BedrockId::RandomBytes => "binaric.crypto.random_bytes/1",
+            BedrockId::Sha256 => "binaric.crypto.sha256/1",
+            BedrockId::KeygenMlDsa87 => "binaric.crypto.keygen_mldsa87/1",
+            BedrockId::SignMlDsa87 => "binaric.crypto.sign_mldsa87/1",
+            BedrockId::VerifyMlDsa87 => "binaric.crypto.verify_mldsa87/1",
+            BedrockId::KeyDestroyMlDsa87 => "binaric.crypto.key_destroy_mldsa87/1",
+            BedrockId::KeygenEd25519 => "binaric.crypto.keygen_ed25519/1",
+            BedrockId::SignEd25519 => "binaric.crypto.sign_ed25519/1",
+            BedrockId::VerifyEd25519 => "binaric.crypto.verify_ed25519/1",
+            BedrockId::KeyDestroyEd25519 => "binaric.crypto.key_destroy_ed25519/1",
+            BedrockId::KeygenAes256Gcm => "binaric.crypto.keygen_aes256gcm/1",
+            BedrockId::AeadSealAes256Gcm => "binaric.crypto.aead_seal_aes256gcm/1",
+            BedrockId::AeadOpenAes256Gcm => "binaric.crypto.aead_open_aes256gcm/1",
+            BedrockId::KeyDestroyAes256Gcm => "binaric.crypto.key_destroy_aes256gcm/1",
+            BedrockId::KeygenHmacSha256 => "binaric.crypto.keygen_hmac_sha256/1",
+            BedrockId::HmacSha256Sign => "binaric.crypto.hmac_sha256_sign/1",
+            BedrockId::HmacSha256Verify => "binaric.crypto.hmac_sha256_verify/1",
+            BedrockId::KeyDestroyHmacSha256 => "binaric.crypto.key_destroy_hmac_sha256/1",
         }
     }
 
@@ -680,7 +858,17 @@ impl BedrockId {
             | BedrockId::ConnRead
             | BedrockId::ConnWrite
             | BedrockId::UdpSend
-            | BedrockId::UdpRecv => CapLaw::Preserve,
+            | BedrockId::UdpRecv
+            | BedrockId::RandomBytes
+            | BedrockId::Sha256
+            | BedrockId::SignMlDsa87
+            | BedrockId::VerifyMlDsa87
+            | BedrockId::SignEd25519
+            | BedrockId::VerifyEd25519
+            | BedrockId::AeadSealAes256Gcm
+            | BedrockId::AeadOpenAes256Gcm
+            | BedrockId::HmacSha256Sign
+            | BedrockId::HmacSha256Verify => CapLaw::Preserve,
             BedrockId::StreamClose => CapLaw::Destroy {
                 target: ResourceId::Stdout,
             },
@@ -704,6 +892,18 @@ impl BedrockId {
             },
             BedrockId::ListenerClose => CapLaw::Destroy {
                 target: ResourceId::Listener,
+            },
+            BedrockId::KeyDestroyMlDsa87 => CapLaw::Destroy {
+                target: ResourceId::Key(KeyAlg::MlDsa87),
+            },
+            BedrockId::KeyDestroyEd25519 => CapLaw::Destroy {
+                target: ResourceId::Key(KeyAlg::Ed25519),
+            },
+            BedrockId::KeyDestroyAes256Gcm => CapLaw::Destroy {
+                target: ResourceId::Key(KeyAlg::Aes256Gcm),
+            },
+            BedrockId::KeyDestroyHmacSha256 => CapLaw::Destroy {
+                target: ResourceId::Key(KeyAlg::HmacSha256),
             },
             BedrockId::FsOpen => CapLaw::MintDerived {
                 parent: ResourceId::FsRoot,
@@ -732,6 +932,22 @@ impl BedrockId {
             BedrockId::NetScopedConnect => CapLaw::MintDerived {
                 parent: ResourceId::NetScoped,
                 child: ResourceId::Conn,
+            },
+            BedrockId::KeygenMlDsa87 => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: ResourceId::Key(KeyAlg::MlDsa87),
+            },
+            BedrockId::KeygenEd25519 => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: ResourceId::Key(KeyAlg::Ed25519),
+            },
+            BedrockId::KeygenAes256Gcm => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: ResourceId::Key(KeyAlg::Aes256Gcm),
+            },
+            BedrockId::KeygenHmacSha256 => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: ResourceId::Key(KeyAlg::HmacSha256),
             },
         }
     }
@@ -791,6 +1007,48 @@ impl BedrockId {
                 Type::I64,
                 Type::I64,
             ],
+            BedrockId::RandomBytes => vec![Type::Cap(ResourceId::PublicRng), Type::I64],
+            BedrockId::Sha256 => vec![Type::Bytes],
+            BedrockId::KeygenMlDsa87
+            | BedrockId::KeygenEd25519
+            | BedrockId::KeygenAes256Gcm
+            | BedrockId::KeygenHmacSha256 => vec![Type::Cap(ResourceId::KeyRng)],
+            BedrockId::SignMlDsa87 => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::MlDsa87)), Type::Bytes]
+            }
+            BedrockId::VerifyMlDsa87 | BedrockId::VerifyEd25519 => {
+                vec![Type::Bytes, Type::Bytes, Type::Bytes]
+            }
+            BedrockId::KeyDestroyMlDsa87 => vec![Type::Cap(ResourceId::Key(KeyAlg::MlDsa87))],
+            BedrockId::SignEd25519 => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::Ed25519)), Type::Bytes]
+            }
+            BedrockId::KeyDestroyEd25519 => vec![Type::Cap(ResourceId::Key(KeyAlg::Ed25519))],
+            BedrockId::AeadSealAes256Gcm => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::Aes256Gcm)),
+                Type::Cap(ResourceId::NonceCounter),
+                Type::Bytes,
+                Type::Bytes,
+            ],
+            BedrockId::AeadOpenAes256Gcm => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::Aes256Gcm)),
+                Type::Bytes,
+                Type::Bytes,
+            ],
+            BedrockId::KeyDestroyAes256Gcm => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::Aes256Gcm))]
+            }
+            BedrockId::HmacSha256Sign => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha256)), Type::Bytes]
+            }
+            BedrockId::HmacSha256Verify => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::HmacSha256)),
+                Type::Bytes,
+                Type::Bytes,
+            ],
+            BedrockId::KeyDestroyHmacSha256 => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha256))]
+            }
         }
     }
 
@@ -800,6 +1058,9 @@ impl BedrockId {
         };
         let open_sum = |r| {
             Type::Sum(vec![vec![Type::Cap(r)], vec![Type::I64]])
+        };
+        let open_pk_sum = |r| {
+            Type::Sum(vec![vec![Type::Cap(r), Type::Bytes], vec![Type::I64]])
         };
         match self {
             BedrockId::StdoutWrite => vec![Type::Cap(ResourceId::Stdout)],
@@ -878,6 +1139,69 @@ impl BedrockId {
                 Type::I64,
                 Type::I64,
             ],
+            BedrockId::RandomBytes => {
+                vec![Type::Cap(ResourceId::PublicRng), Type::Bool, Type::Bytes, Type::I64]
+            }
+            BedrockId::Sha256 => vec![Type::Bytes],
+            BedrockId::KeygenMlDsa87 => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_pk_sum(ResourceId::Key(KeyAlg::MlDsa87)),
+            ],
+            BedrockId::SignMlDsa87 => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::MlDsa87)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::VerifyMlDsa87 | BedrockId::VerifyEd25519 => vec![Type::Bool],
+            BedrockId::KeyDestroyMlDsa87 => vec![close_sum(ResourceId::Key(KeyAlg::MlDsa87))],
+            BedrockId::KeygenEd25519 => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_pk_sum(ResourceId::Key(KeyAlg::Ed25519)),
+            ],
+            BedrockId::SignEd25519 => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::Ed25519)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::KeyDestroyEd25519 => vec![close_sum(ResourceId::Key(KeyAlg::Ed25519))],
+            BedrockId::KeygenAes256Gcm => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_sum(ResourceId::Key(KeyAlg::Aes256Gcm)),
+            ],
+            BedrockId::AeadSealAes256Gcm => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::Aes256Gcm)),
+                Type::Cap(ResourceId::NonceCounter),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::AeadOpenAes256Gcm => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::Aes256Gcm)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::KeyDestroyAes256Gcm => {
+                vec![close_sum(ResourceId::Key(KeyAlg::Aes256Gcm))]
+            }
+            BedrockId::KeygenHmacSha256 => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_sum(ResourceId::Key(KeyAlg::HmacSha256)),
+            ],
+            BedrockId::HmacSha256Sign => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::HmacSha256)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::HmacSha256Verify => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha256)), Type::Bool]
+            }
+            BedrockId::KeyDestroyHmacSha256 => {
+                vec![close_sum(ResourceId::Key(KeyAlg::HmacSha256))]
+            }
         }
     }
 
@@ -920,6 +1244,24 @@ impl BedrockId {
             | BedrockId::ListenerClose
             | BedrockId::UdpSend
             | BedrockId::UdpRecv => EffectMask::NET,
+            BedrockId::RandomBytes
+            | BedrockId::Sha256
+            | BedrockId::KeygenMlDsa87
+            | BedrockId::SignMlDsa87
+            | BedrockId::VerifyMlDsa87
+            | BedrockId::KeyDestroyMlDsa87
+            | BedrockId::KeygenEd25519
+            | BedrockId::SignEd25519
+            | BedrockId::VerifyEd25519
+            | BedrockId::KeyDestroyEd25519
+            | BedrockId::KeygenAes256Gcm
+            | BedrockId::AeadSealAes256Gcm
+            | BedrockId::AeadOpenAes256Gcm
+            | BedrockId::KeyDestroyAes256Gcm
+            | BedrockId::KeygenHmacSha256
+            | BedrockId::HmacSha256Sign
+            | BedrockId::HmacSha256Verify
+            | BedrockId::KeyDestroyHmacSha256 => EffectMask::CRYPTO,
         }
     }
 

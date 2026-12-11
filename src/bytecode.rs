@@ -6,8 +6,8 @@ use crate::interp::{
     HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
-    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
-    SrcPort, SubgraphHash, Type,
+    BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId,
+    ResourceId, SrcPort, SubgraphHash, Type,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -44,6 +44,24 @@ pub enum BedrockExtOp {
     ListenerClose = 26,
     UdpSend = 27,
     UdpRecv = 28,
+    RandomBytes = 29,
+    Sha256 = 30,
+    KeygenMlDsa87 = 31,
+    SignMlDsa87 = 32,
+    VerifyMlDsa87 = 33,
+    KeyDestroyMlDsa87 = 34,
+    KeygenEd25519 = 35,
+    SignEd25519 = 36,
+    VerifyEd25519 = 37,
+    KeyDestroyEd25519 = 38,
+    KeygenAes256Gcm = 39,
+    AeadSealAes256Gcm = 40,
+    AeadOpenAes256Gcm = 41,
+    KeyDestroyAes256Gcm = 42,
+    KeygenHmacSha256 = 43,
+    HmacSha256Sign = 44,
+    HmacSha256Verify = 45,
+    KeyDestroyHmacSha256 = 46,
 }
 
 impl BedrockExtOp {
@@ -78,6 +96,24 @@ impl BedrockExtOp {
             26 => Some(Self::ListenerClose),
             27 => Some(Self::UdpSend),
             28 => Some(Self::UdpRecv),
+            29 => Some(Self::RandomBytes),
+            30 => Some(Self::Sha256),
+            31 => Some(Self::KeygenMlDsa87),
+            32 => Some(Self::SignMlDsa87),
+            33 => Some(Self::VerifyMlDsa87),
+            34 => Some(Self::KeyDestroyMlDsa87),
+            35 => Some(Self::KeygenEd25519),
+            36 => Some(Self::SignEd25519),
+            37 => Some(Self::VerifyEd25519),
+            38 => Some(Self::KeyDestroyEd25519),
+            39 => Some(Self::KeygenAes256Gcm),
+            40 => Some(Self::AeadSealAes256Gcm),
+            41 => Some(Self::AeadOpenAes256Gcm),
+            42 => Some(Self::KeyDestroyAes256Gcm),
+            43 => Some(Self::KeygenHmacSha256),
+            44 => Some(Self::HmacSha256Sign),
+            45 => Some(Self::HmacSha256Verify),
+            46 => Some(Self::KeyDestroyHmacSha256),
             _ => None,
         }
     }
@@ -113,6 +149,24 @@ impl BedrockExtOp {
             BedrockId::ListenerClose => Some(Self::ListenerClose),
             BedrockId::UdpSend => Some(Self::UdpSend),
             BedrockId::UdpRecv => Some(Self::UdpRecv),
+            BedrockId::RandomBytes => Some(Self::RandomBytes),
+            BedrockId::Sha256 => Some(Self::Sha256),
+            BedrockId::KeygenMlDsa87 => Some(Self::KeygenMlDsa87),
+            BedrockId::SignMlDsa87 => Some(Self::SignMlDsa87),
+            BedrockId::VerifyMlDsa87 => Some(Self::VerifyMlDsa87),
+            BedrockId::KeyDestroyMlDsa87 => Some(Self::KeyDestroyMlDsa87),
+            BedrockId::KeygenEd25519 => Some(Self::KeygenEd25519),
+            BedrockId::SignEd25519 => Some(Self::SignEd25519),
+            BedrockId::VerifyEd25519 => Some(Self::VerifyEd25519),
+            BedrockId::KeyDestroyEd25519 => Some(Self::KeyDestroyEd25519),
+            BedrockId::KeygenAes256Gcm => Some(Self::KeygenAes256Gcm),
+            BedrockId::AeadSealAes256Gcm => Some(Self::AeadSealAes256Gcm),
+            BedrockId::AeadOpenAes256Gcm => Some(Self::AeadOpenAes256Gcm),
+            BedrockId::KeyDestroyAes256Gcm => Some(Self::KeyDestroyAes256Gcm),
+            BedrockId::KeygenHmacSha256 => Some(Self::KeygenHmacSha256),
+            BedrockId::HmacSha256Sign => Some(Self::HmacSha256Sign),
+            BedrockId::HmacSha256Verify => Some(Self::HmacSha256Verify),
+            BedrockId::KeyDestroyHmacSha256 => Some(Self::KeyDestroyHmacSha256),
             _ => None,
         }
     }
@@ -148,6 +202,24 @@ impl BedrockExtOp {
             Self::ListenerClose => BedrockId::ListenerClose,
             Self::UdpSend => BedrockId::UdpSend,
             Self::UdpRecv => BedrockId::UdpRecv,
+            Self::RandomBytes => BedrockId::RandomBytes,
+            Self::Sha256 => BedrockId::Sha256,
+            Self::KeygenMlDsa87 => BedrockId::KeygenMlDsa87,
+            Self::SignMlDsa87 => BedrockId::SignMlDsa87,
+            Self::VerifyMlDsa87 => BedrockId::VerifyMlDsa87,
+            Self::KeyDestroyMlDsa87 => BedrockId::KeyDestroyMlDsa87,
+            Self::KeygenEd25519 => BedrockId::KeygenEd25519,
+            Self::SignEd25519 => BedrockId::SignEd25519,
+            Self::VerifyEd25519 => BedrockId::VerifyEd25519,
+            Self::KeyDestroyEd25519 => BedrockId::KeyDestroyEd25519,
+            Self::KeygenAes256Gcm => BedrockId::KeygenAes256Gcm,
+            Self::AeadSealAes256Gcm => BedrockId::AeadSealAes256Gcm,
+            Self::AeadOpenAes256Gcm => BedrockId::AeadOpenAes256Gcm,
+            Self::KeyDestroyAes256Gcm => BedrockId::KeyDestroyAes256Gcm,
+            Self::KeygenHmacSha256 => BedrockId::KeygenHmacSha256,
+            Self::HmacSha256Sign => BedrockId::HmacSha256Sign,
+            Self::HmacSha256Verify => BedrockId::HmacSha256Verify,
+            Self::KeyDestroyHmacSha256 => BedrockId::KeyDestroyHmacSha256,
         }
     }
 }
@@ -1079,6 +1151,17 @@ const BIRC_VERSION: u8 = 1;
 const FLAG_SOURCE_MAP: u8 = 1;
 const FLAG_BYTES_POOL: u8 = 1 << 1;
 const FLAG_SUM_TYPES: u8 = 1 << 2;
+const FLAG_PARAM_CAPS: u8 = 1 << 3;
+
+fn type_uses_param_caps(ty: &Type) -> bool {
+    match ty {
+        Type::Cap(res) => matches!(res.wire_repr(), CapWire::Parameterized { .. }),
+        Type::Sum(variants) => variants
+            .iter()
+            .any(|fields| fields.iter().any(type_uses_param_caps)),
+        _ => false,
+    }
+}
 
 fn encode_type(out: &mut Vec<u8>, ty: &Type, sum_index: &HashMap<&[Vec<Type>], u16>) {
     match ty {
@@ -1086,10 +1169,17 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type, sum_index: &HashMap<&[Vec<Type>], u
         Type::Bool => out.push(1),
         Type::Str => out.push(2),
         Type::Bytes => out.push(4),
-        Type::Cap(res) => {
-            out.push(3);
-            out.push(res.wire_code());
-        }
+        Type::Cap(res) => match res.wire_repr() {
+            CapWire::Simple(code) => {
+                out.push(3);
+                out.push(code);
+            }
+            CapWire::Parameterized { family, param } => {
+                out.push(6);
+                out.push(family);
+                out.extend_from_slice(&param.to_le_bytes());
+            }
+        },
         Type::Sum(variants) => {
             out.push(5);
             let idx = *sum_index
@@ -1482,6 +1572,19 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
     if !image.sum_defs.is_empty() {
         flags |= FLAG_SUM_TYPES;
     }
+    let uses_param_caps = image.arg_types.iter().any(type_uses_param_caps)
+        || image.result_types.iter().any(type_uses_param_caps)
+        || image
+            .sum_defs
+            .iter()
+            .any(|vs| vs.iter().any(|fs| fs.iter().any(type_uses_param_caps)))
+        || image.call_targets.iter().any(|ct| {
+            ct.arg_types.iter().any(type_uses_param_caps)
+                || ct.result_types.iter().any(type_uses_param_caps)
+        });
+    if uses_param_caps {
+        flags |= FLAG_PARAM_CAPS;
+    }
     out.push(flags);
     out.extend_from_slice(&image.core_hash.0);
     out.extend_from_slice(&image.declared_effects.bits().to_le_bytes());
@@ -1629,7 +1732,11 @@ impl<'a> Reader<'a> {
         Ok(SubgraphHash(b))
     }
 
-    fn read_type(&mut self, sum_defs: &[Vec<Vec<Type>>]) -> Result<Type, BytecodeError> {
+    fn read_type(
+        &mut self,
+        sum_defs: &[Vec<Vec<Type>>],
+        allow_param_caps: bool,
+    ) -> Result<Type, BytecodeError> {
         match self.read_u8("type tag")? {
             0 => Ok(Type::I64),
             1 => Ok(Type::Bool),
@@ -1637,11 +1744,24 @@ impl<'a> Reader<'a> {
             4 => Ok(Type::Bytes),
             3 => {
                 let code = self.read_u8("resource id")?;
-                let res = ResourceId::ALL
-                    .iter()
-                    .copied()
-                    .find(|r| r.wire_code() == code)
-                    .ok_or_else(|| BytecodeError::Malformed(format!("unknown resource id {code}")))?;
+                let res = ResourceId::from_simple_wire(code).ok_or_else(|| {
+                    BytecodeError::Malformed(format!("unknown resource id {code}"))
+                })?;
+                Ok(Type::Cap(res))
+            }
+            6 => {
+                if !allow_param_caps {
+                    return Err(BytecodeError::Malformed(
+                        "parameterized cap tag 6 without FLAG_PARAM_CAPS".into(),
+                    ));
+                }
+                let family = self.read_u8("resource family")?;
+                let param = self.read_u16("resource param")?;
+                let res = ResourceId::from_param_wire(family, param).ok_or_else(|| {
+                    BytecodeError::Malformed(format!(
+                        "unknown parameterized resource ({family}, {param})"
+                    ))
+                })?;
                 Ok(Type::Cap(res))
             }
             5 => {
@@ -1662,11 +1782,12 @@ impl<'a> Reader<'a> {
         &mut self,
         what: &str,
         sum_defs: &[Vec<Vec<Type>>],
+        allow_param_caps: bool,
     ) -> Result<Vec<Type>, BytecodeError> {
         let len = self.read_u16(what)? as usize;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
-            out.push(self.read_type(sum_defs)?);
+            out.push(self.read_type(sum_defs, allow_param_caps)?);
         }
         Ok(out)
     }
@@ -2000,11 +2121,12 @@ impl BytecodeImage {
         }
 
         let flags = r.read_u8("flags")?;
-        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL | FLAG_SUM_TYPES) != 0 {
+        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL | FLAG_SUM_TYPES | FLAG_PARAM_CAPS) != 0 {
             return Err(BytecodeError::Malformed(format!(
                 "unsupported BIRC flags 0x{flags:02x}"
             )));
         }
+        let allow_param_caps = (flags & FLAG_PARAM_CAPS) != 0;
 
         let core_hash = r.read_hash("core_hash")?;
         let declared_effects = EffectMask(r.read_u64("declared_effects")?);
@@ -2022,7 +2144,7 @@ impl BytecodeImage {
                 }
                 let mut variants = Vec::with_capacity(vcount);
                 for _ in 0..vcount {
-                    variants.push(r.read_type_list("sum variant fields", &defs)?);
+                    variants.push(r.read_type_list("sum variant fields", &defs, allow_param_caps)?);
                 }
                 defs.push(variants);
             }
@@ -2031,8 +2153,8 @@ impl BytecodeImage {
             Vec::new()
         };
 
-        let arg_types = r.read_type_list("arg_types", &sum_defs)?;
-        let result_types = r.read_type_list("result_types", &sum_defs)?;
+        let arg_types = r.read_type_list("arg_types", &sum_defs, allow_param_caps)?;
+        let result_types = r.read_type_list("result_types", &sum_defs, allow_param_caps)?;
 
         if arg_types.len() > num_regs as usize {
             return Err(BytecodeError::Malformed(format!(
@@ -2068,8 +2190,8 @@ impl BytecodeImage {
         let mut call_targets = Vec::with_capacity(call_count);
         for _ in 0..call_count {
             let target = r.read_hash("CallSiteMeta.target")?;
-            let ct_args = r.read_type_list("CallSiteMeta.arg_types", &sum_defs)?;
-            let ct_results = r.read_type_list("CallSiteMeta.result_types", &sum_defs)?;
+            let ct_args = r.read_type_list("CallSiteMeta.arg_types", &sum_defs, allow_param_caps)?;
+            let ct_results = r.read_type_list("CallSiteMeta.result_types", &sum_defs, allow_param_caps)?;
             let effects = EffectMask(r.read_u64("CallSiteMeta.effects")?);
             call_targets.push(CallSiteMeta {
                 target,
@@ -2508,6 +2630,35 @@ fn vm_make_mint_sum(
     }
 }
 
+fn vm_make_mint_pk_sum(
+    variants: Vec<Vec<Type>>,
+    child_res: ResourceId,
+    ok: bool,
+    child_tok: u64,
+    pk: Vec<u8>,
+    err: i64,
+) -> Value {
+    if ok {
+        Value::Sum {
+            variants,
+            tag: 0,
+            fields: vec![
+                Value::Cap {
+                    resource: child_res,
+                    token_id: child_tok,
+                },
+                Value::Bytes(pk),
+            ],
+        }
+    } else {
+        Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![Value::I64(err)],
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_vm_bedrock_ext(
     op: BedrockExtOp,
@@ -2566,7 +2717,11 @@ fn exec_vm_bedrock_ext(
         | BedrockId::FsClose
         | BedrockId::NetScopedClose
         | BedrockId::ConnClose
-        | BedrockId::ListenerClose => {
+        | BedrockId::ListenerClose
+        | BedrockId::KeyDestroyMlDsa87
+        | BedrockId::KeyDestroyEd25519
+        | BedrockId::KeyDestroyAes256Gcm
+        | BedrockId::KeyDestroyHmacSha256 => {
             let crate::ir::CapLaw::Destroy { target } = bid.cap_law() else {
                 unreachable!()
             };
@@ -3051,6 +3206,331 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[3], Value::Bytes(ph), image, pc)?;
             write_reg(regs, outputs[4], Value::I64(pp), image, pc)?;
             write_reg(regs, outputs[5], Value::I64(err), image, pc)?;
+        }
+        BedrockId::RandomBytes => {
+            let rtok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::PublicRng,
+                image,
+                pc,
+                "RandomBytes",
+            )?;
+            check_live(tracker, ResourceId::PublicRng, rtok)?;
+            let len = read_i64(regs, inputs[1], image, pc, "RandomBytes len")?;
+            let (ok, data, err) = host.crypto_random_bytes(rtok, len);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::PublicRng,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::Sha256 => {
+            let data = read_bytes(regs, inputs[0], image, pc, "Sha256 data")?;
+            let digest = host.crypto_sha256(&data);
+            write_reg(regs, outputs[0], Value::Bytes(digest), image, pc)?;
+        }
+        BedrockId::KeygenMlDsa87 => {
+            let rtok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::KeyRng,
+                image,
+                pc,
+                "KeygenMlDsa87",
+            )?;
+            check_live(tracker, ResourceId::KeyRng, rtok)?;
+            let variants = get_sum_variants()?;
+            let ktok = tracker.alloc_id();
+            let (ok, pk, err) = host.crypto_keygen_mldsa87(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::MlDsa87);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_pk_sum(variants, child_res, ok, ktok, pk, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::SignMlDsa87 => {
+            let key_res = ResourceId::Key(KeyAlg::MlDsa87);
+            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "SignMlDsa87")?;
+            check_live(tracker, key_res, ktok)?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "SignMlDsa87 msg")?;
+            let (ok, sig, err) = host.crypto_sign_mldsa87(ktok, &msg);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(sig), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::VerifyMlDsa87 => {
+            let pk = read_bytes(regs, inputs[0], image, pc, "VerifyMlDsa87 pk")?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "VerifyMlDsa87 msg")?;
+            let sig = read_bytes(regs, inputs[2], image, pc, "VerifyMlDsa87 sig")?;
+            let valid = host.crypto_verify_mldsa87(&pk, &msg, &sig);
+            write_reg(regs, outputs[0], Value::Bool(valid), image, pc)?;
+        }
+        BedrockId::KeygenEd25519 => {
+            let rtok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::KeyRng,
+                image,
+                pc,
+                "KeygenEd25519",
+            )?;
+            check_live(tracker, ResourceId::KeyRng, rtok)?;
+            let variants = get_sum_variants()?;
+            let ktok = tracker.alloc_id();
+            let (ok, pk, err) = host.crypto_keygen_ed25519(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::Ed25519);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_pk_sum(variants, child_res, ok, ktok, pk, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::SignEd25519 => {
+            let key_res = ResourceId::Key(KeyAlg::Ed25519);
+            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "SignEd25519")?;
+            check_live(tracker, key_res, ktok)?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "SignEd25519 msg")?;
+            let (ok, sig, err) = host.crypto_sign_ed25519(ktok, &msg);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(sig), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::VerifyEd25519 => {
+            let pk = read_bytes(regs, inputs[0], image, pc, "VerifyEd25519 pk")?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "VerifyEd25519 msg")?;
+            let sig = read_bytes(regs, inputs[2], image, pc, "VerifyEd25519 sig")?;
+            let valid = host.crypto_verify_ed25519(&pk, &msg, &sig);
+            write_reg(regs, outputs[0], Value::Bool(valid), image, pc)?;
+        }
+        BedrockId::KeygenAes256Gcm => {
+            let rtok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::KeyRng,
+                image,
+                pc,
+                "KeygenAes256Gcm",
+            )?;
+            check_live(tracker, ResourceId::KeyRng, rtok)?;
+            let variants = get_sum_variants()?;
+            let ktok = tracker.alloc_id();
+            let (ok, err) = host.crypto_keygen_aes256gcm(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, child_res, ok, ktok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::AeadSealAes256Gcm => {
+            let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "AeadSealAes256Gcm key")?;
+            check_live(tracker, key_res, ktok)?;
+            let ntok = read_cap(
+                regs,
+                inputs[1],
+                ResourceId::NonceCounter,
+                image,
+                pc,
+                "AeadSealAes256Gcm nonce",
+            )?;
+            check_live(tracker, ResourceId::NonceCounter, ntok)?;
+            let aad = read_bytes(regs, inputs[2], image, pc, "AeadSealAes256Gcm aad")?;
+            let pt = read_bytes(regs, inputs[3], image, pc, "AeadSealAes256Gcm pt")?;
+            let (ok, sealed, err) = host.crypto_aead_seal(ktok, ntok, &aad, &pt);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                Value::Cap {
+                    resource: ResourceId::NonceCounter,
+                    token_id: ntok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[2], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[3], Value::Bytes(sealed), image, pc)?;
+            write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
+        }
+        BedrockId::AeadOpenAes256Gcm => {
+            let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "AeadOpenAes256Gcm key")?;
+            check_live(tracker, key_res, ktok)?;
+            let aad = read_bytes(regs, inputs[1], image, pc, "AeadOpenAes256Gcm aad")?;
+            let sealed = read_bytes(regs, inputs[2], image, pc, "AeadOpenAes256Gcm sealed")?;
+            let (ok, pt, err) = host.crypto_aead_open(ktok, &aad, &sealed);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(pt), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::KeygenHmacSha256 => {
+            let rtok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::KeyRng,
+                image,
+                pc,
+                "KeygenHmacSha256",
+            )?;
+            check_live(tracker, ResourceId::KeyRng, rtok)?;
+            let variants = get_sum_variants()?;
+            let ktok = tracker.alloc_id();
+            let (ok, err) = host.crypto_keygen_hmac_sha256(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::HmacSha256);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, child_res, ok, ktok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::HmacSha256Sign => {
+            let key_res = ResourceId::Key(KeyAlg::HmacSha256);
+            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "HmacSha256Sign")?;
+            check_live(tracker, key_res, ktok)?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "HmacSha256Sign msg")?;
+            let (ok, tag, err) = host.crypto_hmac_sha256_sign(ktok, &msg);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(tag), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::HmacSha256Verify => {
+            let key_res = ResourceId::Key(KeyAlg::HmacSha256);
+            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "HmacSha256Verify")?;
+            check_live(tracker, key_res, ktok)?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "HmacSha256Verify msg")?;
+            let tag = read_bytes(regs, inputs[2], image, pc, "HmacSha256Verify tag")?;
+            let valid = host.crypto_hmac_sha256_verify(ktok, &msg, &tag);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(valid), image, pc)?;
         }
         _ => unreachable!("non-ext BedrockId"),
     }

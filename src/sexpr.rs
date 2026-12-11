@@ -79,6 +79,9 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::NET) {
         flags.push("net");
     }
+    if effects.contains(EffectMask::CRYPTO) {
+        flags.push("crypto");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -1016,6 +1019,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Atom(ref flag) if flag == "net" => {
                     mask = mask.union(EffectMask::NET);
                 }
+                TokenKind::Atom(ref flag) if flag == "crypto" => {
+                    mask = mask.union(EffectMask::CRYPTO);
+                }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(
                         tok.line,
@@ -1054,17 +1060,13 @@ impl<'a> Parser<'a> {
                 match kw.as_str() {
                     "cap" => {
                         let (res, line, col) = self.expect_atom("capability resource")?;
-                        let resource = ResourceId::ALL
-                            .iter()
-                            .copied()
-                            .find(|r| r.name() == res.as_str())
-                            .ok_or_else(|| {
-                                ParseError::at(
-                                    line,
-                                    col,
-                                    format!("unknown capability resource '{res}'"),
-                                )
-                            })?;
+                        let resource = ResourceId::from_name(&res).ok_or_else(|| {
+                            ParseError::at(
+                                line,
+                                col,
+                                format!("unknown capability resource '{res}'"),
+                            )
+                        })?;
                         self.expect_rparen()?;
                         Ok(Type::Cap(resource))
                     }

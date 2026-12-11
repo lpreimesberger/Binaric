@@ -1,7 +1,7 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
-    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, Region, RegionId,
-    ResourceId, SrcPort, SubgraphHash, Type,
+    BedrockId, CapWire, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, Region,
+    RegionId, ResourceId, SrcPort, SubgraphHash, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -33,6 +33,8 @@ pub enum DecodeError {
     UnknownTypeTag(u8),
     #[error("unknown resource wire code {0}")]
     UnknownResourceCode(u8),
+    #[error("unknown parameterized resource (family={family}, param={param})")]
+    UnknownParamResource { family: u8, param: u16 },
     #[error("unknown node kind tag {0}")]
     UnknownNodeKind(u8),
     #[error("unknown literal tag {0}")]
@@ -550,10 +552,17 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type) {
         Type::Bool => out.push(1u8),
         Type::Str => out.push(2u8),
         Type::Bytes => out.push(4u8),
-        Type::Cap(res) => {
-            out.push(3u8);
-            out.push(res.wire_code());
-        }
+        Type::Cap(res) => match res.wire_repr() {
+            CapWire::Simple(code) => {
+                out.push(3u8);
+                out.push(code);
+            }
+            CapWire::Parameterized { family, param } => {
+                out.push(6u8);
+                out.push(family);
+                out.extend_from_slice(&param.to_le_bytes());
+            }
+        },
         Type::Sum(variants) => {
             out.push(5u8);
             out.extend_from_slice(&(variants.len() as u32).to_le_bytes());
@@ -764,9 +773,16 @@ fn decode_type(cursor: &mut ByteCursor<'_>, depth: usize) -> Result<Type, Decode
         2 => Ok(Type::Str),
         3 => {
             let code = cursor.read_u8()?;
-            ResourceId::from_wire_code(code)
+            ResourceId::from_simple_wire(code)
                 .map(Type::Cap)
                 .ok_or(DecodeError::UnknownResourceCode(code))
+        }
+        6 => {
+            let family = cursor.read_u8()?;
+            let param = cursor.read_u16()?;
+            ResourceId::from_param_wire(family, param)
+                .map(Type::Cap)
+                .ok_or(DecodeError::UnknownParamResource { family, param })
         }
         4 => Ok(Type::Bytes),
         5 => {

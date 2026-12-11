@@ -1,8 +1,9 @@
 use crate::hash::CommittedProgram;
 use crate::ir::{
-    BedrockId, Lit, NodeId, NodeKind, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash, Type,
-    FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
+    BedrockId, KeyAlg, Lit, NodeId, NodeKind, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash,
+    Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
+use binaric_crypto_rt::{mldsa87_verify, ed25519_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,7 +384,83 @@ pub trait HostEnv {
     ) -> (bool, Vec<u8>, Vec<u8>, i64, i64) {
         (false, Vec::new(), Vec::new(), 0, 38)
     }
+    fn crypto_random_bytes(&mut self, _rng_tok: u64, _len: i64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_sha256(&mut self, data: &[u8]) -> Vec<u8> {
+        sha256_digest(data).to_vec()
+    }
+    fn crypto_keygen_mldsa87(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_sign_mldsa87(&mut self, _key_tok: u64, _msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_verify_mldsa87(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        mldsa87_verify(pk, msg, sig, RUNTIME_CRYPTO_CTX)
+    }
+    fn crypto_keygen_ed25519(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_sign_ed25519(&mut self, _key_tok: u64, _msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_verify_ed25519(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        ed25519_verify(pk, msg, sig)
+    }
+    fn crypto_keygen_aes256gcm(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn crypto_aead_seal(
+        &mut self,
+        _key_tok: u64,
+        _nonce_tok: u64,
+        _aad: &[u8],
+        _pt: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_aead_open(
+        &mut self,
+        _key_tok: u64,
+        _aad: &[u8],
+        _sealed: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_keygen_hmac_sha256(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn crypto_hmac_sha256_sign(&mut self, _key_tok: u64, _msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_hmac_sha256_verify(&mut self, _key_tok: u64, _msg: &[u8], _tag: &[u8]) -> bool {
+        false
+    }
 }
+
+#[derive(Default)]
+pub struct CryptoVaultBox(pub KeyVault);
+
+impl std::fmt::Debug for CryptoVaultBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CryptoVaultBox(<redacted>)")
+    }
+}
+
+impl Clone for CryptoVaultBox {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CryptoVaultBox {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CryptoVaultBox {}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VirtualOpenFile {
@@ -432,6 +509,7 @@ pub struct RecordingHost {
     pub vnet_conns: BTreeMap<u64, VirtualConnEnd>,
     pub vnet_policies: BTreeMap<u64, NetPolicy>,
     pub vnet_next_ephemeral: u16,
+    pub crypto_vault: CryptoVaultBox,
 }
 
 impl RecordingHost {
@@ -614,6 +692,11 @@ impl HostEnv for RecordingHost {
                 if let Some(addr) = self.vnet_listeners.remove(&token_id) {
                     self.vnet_ports.remove(&addr);
                     self.vnet_pending.remove(&token_id);
+                }
+            }
+            ResourceId::Key(alg) => {
+                if let Err(err) = self.crypto_vault.0.destroy_key(token_id, alg.wire_param()) {
+                    return (false, err);
                 }
             }
             _ => {}
@@ -1029,6 +1112,103 @@ impl HostEnv for RecordingHost {
             data.truncate(max_len as usize);
         }
         (true, data, peer_h.into_bytes(), peer_p, 0)
+    }
+
+    fn crypto_random_bytes(&mut self, _rng_tok: u64, len: i64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.random_bytes(len) {
+            Ok(b) => (true, b, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sha256(&mut self, data: &[u8]) -> Vec<u8> {
+        self.crypto_vault.0.sha256(data)
+    }
+
+    fn crypto_keygen_mldsa87(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.keygen_mldsa87(new_tok) {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_mldsa87(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.sign_mldsa87(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_verify_mldsa87(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        self.crypto_vault.0.verify_mldsa87(pk, msg, sig)
+    }
+
+    fn crypto_keygen_ed25519(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.keygen_ed25519(new_tok) {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_ed25519(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.sign_ed25519(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_verify_ed25519(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        self.crypto_vault.0.verify_ed25519(pk, msg, sig)
+    }
+
+    fn crypto_keygen_aes256gcm(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        match self.crypto_vault.0.keygen_aes256gcm(new_tok) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, e),
+        }
+    }
+
+    fn crypto_aead_seal(
+        &mut self,
+        key_tok: u64,
+        nonce_tok: u64,
+        aad: &[u8],
+        pt: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.aead_seal(key_tok, nonce_tok, aad, pt) {
+            Ok(ct) => (true, ct, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_aead_open(
+        &mut self,
+        key_tok: u64,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.aead_open(key_tok, aad, sealed) {
+            Ok(pt) => (true, pt, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_keygen_hmac_sha256(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        match self.crypto_vault.0.keygen_hmac_sha256(new_tok) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, e),
+        }
+    }
+
+    fn crypto_hmac_sha256_sign(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.hmac_sha256_sign(key_tok, msg) {
+            Ok(tag) => (true, tag, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_hmac_sha256_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        self.crypto_vault.0.hmac_sha256_verify(key_tok, msg, tag)
     }
 }
 
@@ -1711,6 +1891,35 @@ fn make_mint_sum(
             variants,
             tag: 0,
             fields,
+        }
+    } else {
+        Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![Value::I64(err)],
+        }
+    }
+}
+
+fn make_mint_pk_sum(
+    child_res: ResourceId,
+    ok: bool,
+    child_tok: u64,
+    pk: Vec<u8>,
+    err: i64,
+) -> Value {
+    let variants = vec![vec![Type::Cap(child_res), Type::Bytes], vec![Type::I64]];
+    if ok {
+        Value::Sum {
+            variants,
+            tag: 0,
+            fields: vec![
+                Value::Cap {
+                    resource: child_res,
+                    token_id: child_tok,
+                },
+                Value::Bytes(pk),
+            ],
         }
     } else {
         Value::Sum {
@@ -2431,6 +2640,277 @@ fn eval_bedrock_call(
                 Value::I64(err),
             ])
         }
+        BedrockId::RandomBytes => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("RandomBytes expected 2 inputs".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::PublicRng, "RandomBytes")?;
+            tracker.require_live(ResourceId::PublicRng, rtok)?;
+            let len = extract_i64(&inputs[1], "RandomBytes", 1)?;
+            let (ok, bytes, err) = host.crypto_random_bytes(rtok, len);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::PublicRng,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(bytes),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::Sha256 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("Sha256 expected 1 input".into()));
+            }
+            let data = extract_bytes(&inputs[0], "Sha256", 0)?;
+            Ok(vec![Value::Bytes(host.crypto_sha256(data))])
+        }
+        BedrockId::KeygenMlDsa87 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("KeygenMlDsa87 expected 1 input".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenMlDsa87")?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ktok = tracker.alloc_id();
+            let (ok, pk, err) = host.crypto_keygen_mldsa87(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::MlDsa87);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                make_mint_pk_sum(child_res, ok, ktok, pk, err),
+            ])
+        }
+        BedrockId::SignMlDsa87 => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("SignMlDsa87 expected 2 inputs".into()));
+            }
+            let child_res = ResourceId::Key(KeyAlg::MlDsa87);
+            let ktok = extract_cap(&inputs[0], child_res, "SignMlDsa87")?;
+            tracker.require_live(child_res, ktok)?;
+            let msg = extract_bytes(&inputs[1], "SignMlDsa87", 1)?;
+            let (ok, sig, err) = host.crypto_sign_mldsa87(ktok, msg);
+            Ok(vec![
+                Value::Cap {
+                    resource: child_res,
+                    token_id: ktok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(sig),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::VerifyMlDsa87 => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("VerifyMlDsa87 expected 3 inputs".into()));
+            }
+            let pk = extract_bytes(&inputs[0], "VerifyMlDsa87", 0)?;
+            let msg = extract_bytes(&inputs[1], "VerifyMlDsa87", 1)?;
+            let sig = extract_bytes(&inputs[2], "VerifyMlDsa87", 2)?;
+            Ok(vec![Value::Bool(host.crypto_verify_mldsa87(pk, msg, sig))])
+        }
+        BedrockId::KeyDestroyMlDsa87 => eval_destroy_bedrock(
+            ResourceId::Key(KeyAlg::MlDsa87),
+            "KeyDestroyMlDsa87",
+            inputs,
+            host,
+            tracker,
+        ),
+        BedrockId::KeygenEd25519 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("KeygenEd25519 expected 1 input".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenEd25519")?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ktok = tracker.alloc_id();
+            let (ok, pk, err) = host.crypto_keygen_ed25519(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::Ed25519);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                make_mint_pk_sum(child_res, ok, ktok, pk, err),
+            ])
+        }
+        BedrockId::SignEd25519 => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("SignEd25519 expected 2 inputs".into()));
+            }
+            let child_res = ResourceId::Key(KeyAlg::Ed25519);
+            let ktok = extract_cap(&inputs[0], child_res, "SignEd25519")?;
+            tracker.require_live(child_res, ktok)?;
+            let msg = extract_bytes(&inputs[1], "SignEd25519", 1)?;
+            let (ok, sig, err) = host.crypto_sign_ed25519(ktok, msg);
+            Ok(vec![
+                Value::Cap {
+                    resource: child_res,
+                    token_id: ktok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(sig),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::VerifyEd25519 => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("VerifyEd25519 expected 3 inputs".into()));
+            }
+            let pk = extract_bytes(&inputs[0], "VerifyEd25519", 0)?;
+            let msg = extract_bytes(&inputs[1], "VerifyEd25519", 1)?;
+            let sig = extract_bytes(&inputs[2], "VerifyEd25519", 2)?;
+            Ok(vec![Value::Bool(host.crypto_verify_ed25519(pk, msg, sig))])
+        }
+        BedrockId::KeyDestroyEd25519 => eval_destroy_bedrock(
+            ResourceId::Key(KeyAlg::Ed25519),
+            "KeyDestroyEd25519",
+            inputs,
+            host,
+            tracker,
+        ),
+        BedrockId::KeygenAes256Gcm => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("KeygenAes256Gcm expected 1 input".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenAes256Gcm")?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ktok = tracker.alloc_id();
+            let (ok, err) = host.crypto_keygen_aes256gcm(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                make_mint_sum(child_res, ok, ktok, None, err),
+            ])
+        }
+        BedrockId::AeadSealAes256Gcm => {
+            if inputs.len() != 4 {
+                return Err(InterpError::RuntimeError("AeadSealAes256Gcm expected 4 inputs".into()));
+            }
+            let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            let ktok = extract_cap(&inputs[0], key_res, "AeadSealAes256Gcm")?;
+            tracker.require_live(key_res, ktok)?;
+            let ntok = extract_cap(&inputs[1], ResourceId::NonceCounter, "AeadSealAes256Gcm")?;
+            tracker.require_live(ResourceId::NonceCounter, ntok)?;
+            let aad = extract_bytes(&inputs[2], "AeadSealAes256Gcm", 2)?;
+            let pt = extract_bytes(&inputs[3], "AeadSealAes256Gcm", 3)?;
+            let (ok, ct, err) = host.crypto_aead_seal(ktok, ntok, aad, pt);
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                Value::Cap {
+                    resource: ResourceId::NonceCounter,
+                    token_id: ntok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(ct),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::AeadOpenAes256Gcm => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("AeadOpenAes256Gcm expected 3 inputs".into()));
+            }
+            let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            let ktok = extract_cap(&inputs[0], key_res, "AeadOpenAes256Gcm")?;
+            tracker.require_live(key_res, ktok)?;
+            let aad = extract_bytes(&inputs[1], "AeadOpenAes256Gcm", 1)?;
+            let sealed = extract_bytes(&inputs[2], "AeadOpenAes256Gcm", 2)?;
+            let (ok, pt, err) = host.crypto_aead_open(ktok, aad, sealed);
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(pt),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::KeyDestroyAes256Gcm => eval_destroy_bedrock(
+            ResourceId::Key(KeyAlg::Aes256Gcm),
+            "KeyDestroyAes256Gcm",
+            inputs,
+            host,
+            tracker,
+        ),
+        BedrockId::KeygenHmacSha256 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("KeygenHmacSha256 expected 1 input".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenHmacSha256")?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ktok = tracker.alloc_id();
+            let (ok, err) = host.crypto_keygen_hmac_sha256(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::HmacSha256);
+            if ok {
+                tracker.mint_live(child_res, ktok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                make_mint_sum(child_res, ok, ktok, None, err),
+            ])
+        }
+        BedrockId::HmacSha256Sign => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("HmacSha256Sign expected 2 inputs".into()));
+            }
+            let key_res = ResourceId::Key(KeyAlg::HmacSha256);
+            let ktok = extract_cap(&inputs[0], key_res, "HmacSha256Sign")?;
+            tracker.require_live(key_res, ktok)?;
+            let msg = extract_bytes(&inputs[1], "HmacSha256Sign", 1)?;
+            let (ok, tag, err) = host.crypto_hmac_sha256_sign(ktok, msg);
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(tag),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::HmacSha256Verify => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError("HmacSha256Verify expected 3 inputs".into()));
+            }
+            let key_res = ResourceId::Key(KeyAlg::HmacSha256);
+            let ktok = extract_cap(&inputs[0], key_res, "HmacSha256Verify")?;
+            tracker.require_live(key_res, ktok)?;
+            let msg = extract_bytes(&inputs[1], "HmacSha256Verify", 1)?;
+            let tag = extract_bytes(&inputs[2], "HmacSha256Verify", 2)?;
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                Value::Bool(host.crypto_hmac_sha256_verify(ktok, msg, tag)),
+            ])
+        }
+        BedrockId::KeyDestroyHmacSha256 => eval_destroy_bedrock(
+            ResourceId::Key(KeyAlg::HmacSha256),
+            "KeyDestroyHmacSha256",
+            inputs,
+            host,
+            tracker,
+        ),
     }
 }
 

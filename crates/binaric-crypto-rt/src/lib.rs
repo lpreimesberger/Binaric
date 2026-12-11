@@ -1,0 +1,689 @@
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use ed25519_dalek::{Signature as EdSig, Signer as _, SigningKey as EdSk, VerifyingKey as EdPk};
+use fips204::ml_dsa_87;
+use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
+use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ptr;
+use std::slice;
+use std::sync::{Mutex, OnceLock};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub const ALG_ED25519: u16 = 1;
+pub const ALG_ML_DSA_87: u16 = 2;
+
+pub const KEY_ALG_ML_DSA_87: u16 = 0;
+pub const KEY_ALG_ED25519: u16 = 1;
+pub const KEY_ALG_AES_256_GCM: u16 = 2;
+pub const KEY_ALG_HMAC_SHA256: u16 = 3;
+
+pub const BUNDLE_SIG_CTX: &[u8] = b"binaric-bundle-v1";
+pub const RUNTIME_CRYPTO_CTX: &[u8] = b"binaric-crypto-v1";
+
+pub fn alg_name(alg: u16) -> Option<&'static str> {
+    match alg {
+        ALG_ED25519 => Some("ed25519"),
+        ALG_ML_DSA_87 => Some("ml-dsa-87"),
+        _ => None,
+    }
+}
+
+pub fn mldsa87_keygen() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), String> {
+    let (pk, sk) = ml_dsa_87::try_keygen().map_err(|e| e.to_string())?;
+    let pk_bytes = pk.into_bytes().to_vec();
+    let sk_bytes = Zeroizing::new(sk.into_bytes().to_vec());
+    Ok((pk_bytes, sk_bytes))
+}
+
+pub fn mldsa87_keygen_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+    let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(seed);
+    let pk_bytes = pk.into_bytes().to_vec();
+    let sk_bytes = Zeroizing::new(sk.into_bytes().to_vec());
+    (pk_bytes, sk_bytes)
+}
+
+pub fn mldsa87_sign(sk_bytes: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, String> {
+    let mut arr = Zeroizing::new([0u8; ml_dsa_87::SK_LEN]);
+    if sk_bytes.len() != ml_dsa_87::SK_LEN {
+        return Err(format!(
+            "invalid ML-DSA-87 secret key length {} (expected {})",
+            sk_bytes.len(),
+            ml_dsa_87::SK_LEN
+        ));
+    }
+    arr.copy_from_slice(sk_bytes);
+    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*arr).map_err(|e| e.to_string())?;
+    let sig = sk.try_sign(msg, ctx).map_err(|e| e.to_string())?;
+    Ok(sig.to_vec())
+}
+
+pub fn mldsa87_verify(pk_bytes: &[u8], msg: &[u8], sig_bytes: &[u8], ctx: &[u8]) -> bool {
+    let Ok(pk_arr) = <[u8; ml_dsa_87::PK_LEN]>::try_from(pk_bytes) else {
+        return false;
+    };
+    let Ok(sig_arr) = <[u8; ml_dsa_87::SIG_LEN]>::try_from(sig_bytes) else {
+        return false;
+    };
+    let Ok(pk) = ml_dsa_87::PublicKey::try_from_bytes(pk_arr) else {
+        return false;
+    };
+    pk.verify(msg, &sig_arr, ctx)
+}
+
+pub fn ed25519_keygen() -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    ed25519_keygen_from_seed(&seed)
+}
+
+pub fn ed25519_keygen_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+    let sk = EdSk::from_bytes(seed);
+    let pk = sk.verifying_key();
+    (pk.to_bytes().to_vec(), Zeroizing::new(sk.to_bytes().to_vec()))
+}
+
+pub fn ed25519_sign(sk_bytes: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+    let mut arr = Zeroizing::new([0u8; 32]);
+    if sk_bytes.len() != 32 {
+        return Err(format!(
+            "invalid Ed25519 secret key length {} (expected 32)",
+            sk_bytes.len()
+        ));
+    }
+    arr.copy_from_slice(sk_bytes);
+    let sk = EdSk::from_bytes(&arr);
+    let sig: EdSig = sk.sign(msg);
+    Ok(sig.to_bytes().to_vec())
+}
+
+pub fn ed25519_verify(pk_bytes: &[u8], msg: &[u8], sig_bytes: &[u8]) -> bool {
+    let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes) else {
+        return false;
+    };
+    let Ok(sig_arr) = <[u8; 64]>::try_from(sig_bytes) else {
+        return false;
+    };
+    let Ok(pk) = EdPk::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let sig = EdSig::from_bytes(&sig_arr);
+    pk.verify_strict(msg, &sig).is_ok()
+}
+
+fn ed25519_bundle_domain_msg(bundle_id: &[u8; 32]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(BUNDLE_SIG_CTX.len() + 1 + 32);
+    msg.extend_from_slice(BUNDLE_SIG_CTX);
+    msg.push(0);
+    msg.extend_from_slice(bundle_id);
+    msg
+}
+
+pub fn sign_bundle_id(alg: u16, sk_bytes: &[u8], bundle_id: &[u8; 32]) -> Result<Vec<u8>, String> {
+    match alg {
+        ALG_ML_DSA_87 => mldsa87_sign(sk_bytes, bundle_id, BUNDLE_SIG_CTX),
+        ALG_ED25519 => {
+            let msg = ed25519_bundle_domain_msg(bundle_id);
+            ed25519_sign(sk_bytes, &msg)
+        }
+        other => Err(format!("unsupported signing algorithm id 0x{other:04x}")),
+    }
+}
+
+/// Returns `Some(true)` for valid signatures, `Some(false)` for invalid signatures using a
+/// known algorithm, or `None` for unrecognized future algorithm IDs.
+pub fn verify_bundle_id(
+    alg: u16,
+    pk_bytes: &[u8],
+    bundle_id: &[u8; 32],
+    sig_bytes: &[u8],
+) -> Option<bool> {
+    match alg {
+        ALG_ML_DSA_87 => Some(mldsa87_verify(pk_bytes, bundle_id, sig_bytes, BUNDLE_SIG_CTX)),
+        ALG_ED25519 => {
+            let msg = ed25519_bundle_domain_msg(bundle_id);
+            Some(ed25519_verify(pk_bytes, &msg, sig_bytes))
+        }
+        _ => None,
+    }
+}
+
+pub fn sha256_digest(msg: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(msg);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+enum VaultKey {
+    MlDsa87(Zeroizing<Vec<u8>>),
+    Ed25519(Zeroizing<[u8; 32]>),
+    Aes256Gcm(Zeroizing<[u8; 32]>),
+    HmacSha256(Zeroizing<[u8; 32]>),
+}
+
+impl VaultKey {
+    fn alg_code(&self) -> u16 {
+        match self {
+            VaultKey::MlDsa87(_) => KEY_ALG_ML_DSA_87,
+            VaultKey::Ed25519(_) => KEY_ALG_ED25519,
+            VaultKey::Aes256Gcm(_) => KEY_ALG_AES_256_GCM,
+            VaultKey::HmacSha256(_) => KEY_ALG_HMAC_SHA256,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct KeyVault {
+    keys: BTreeMap<u64, VaultKey>,
+    nonces: BTreeMap<u64, ([u8; 4], u64)>,
+}
+
+impl Drop for KeyVault {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl KeyVault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        for (_, state) in self.nonces.iter_mut() {
+            state.0.zeroize();
+            state.1 = 0;
+        }
+        self.nonces.clear();
+    }
+
+    pub fn random_bytes(&mut self, len: i64) -> Result<Vec<u8>, i64> {
+        if !(0..=65536).contains(&len) {
+            return Err(22);
+        }
+        let mut out = vec![0u8; len as usize];
+        OsRng.try_fill_bytes(&mut out).map_err(|_| 5i64)?;
+        Ok(out)
+    }
+
+    pub fn sha256(&self, data: &[u8]) -> Vec<u8> {
+        sha256_digest(data).to_vec()
+    }
+
+    pub fn keygen_mldsa87(&mut self, tok: u64) -> Result<Vec<u8>, i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let (pk, sk) = mldsa87_keygen().map_err(|_| 5i64)?;
+        self.keys.insert(tok, VaultKey::MlDsa87(sk));
+        Ok(pk)
+    }
+
+    pub fn sign_mldsa87(&self, tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        let Some(VaultKey::MlDsa87(sk)) = self.keys.get(&tok) else {
+            return Err(9);
+        };
+        mldsa87_sign(sk, msg, RUNTIME_CRYPTO_CTX).map_err(|_| 5i64)
+    }
+
+    pub fn verify_mldsa87(&self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        mldsa87_verify(pk, msg, sig, RUNTIME_CRYPTO_CTX)
+    }
+
+    pub fn keygen_ed25519(&mut self, tok: u64) -> Result<Vec<u8>, i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        OsRng.try_fill_bytes(&mut *seed).map_err(|_| 5i64)?;
+        let sk = EdSk::from_bytes(&seed);
+        let pk = sk.verifying_key().to_bytes().to_vec();
+        self.keys.insert(tok, VaultKey::Ed25519(seed));
+        Ok(pk)
+    }
+
+    pub fn sign_ed25519(&self, tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        let Some(VaultKey::Ed25519(seed)) = self.keys.get(&tok) else {
+            return Err(9);
+        };
+        ed25519_sign(&**seed, msg).map_err(|_| 5i64)
+    }
+
+    pub fn verify_ed25519(&self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        ed25519_verify(pk, msg, sig)
+    }
+
+    pub fn keygen_aes256gcm(&mut self, tok: u64) -> Result<(), i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let mut raw = Zeroizing::new([0u8; 32]);
+        OsRng.try_fill_bytes(&mut *raw).map_err(|_| 5i64)?;
+        self.keys.insert(tok, VaultKey::Aes256Gcm(raw));
+        Ok(())
+    }
+
+    pub fn aead_seal(
+        &mut self,
+        key_tok: u64,
+        nonce_tok: u64,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, i64> {
+        let Some(VaultKey::Aes256Gcm(key_bytes)) = self.keys.get(&key_tok) else {
+            return Err(9);
+        };
+        let state = match self.nonces.get_mut(&nonce_tok) {
+            Some(entry) => entry,
+            None => {
+                let mut prefix = [0u8; 4];
+                OsRng.try_fill_bytes(&mut prefix).map_err(|_| 5i64)?;
+                self.nonces.entry(nonce_tok).or_insert((prefix, 0u64))
+            }
+        };
+        if state.1 == u64::MAX {
+            return Err(34);
+        }
+        let ctr = state.1;
+        state.1 = ctr + 1;
+
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[..4].copy_from_slice(&state.0);
+        nonce_bytes[4..].copy_from_slice(&ctr.to_le_bytes());
+
+        let cipher = Aes256Gcm::new_from_slice(&**key_bytes).map_err(|_| 22i64)?;
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|_| 5i64)?;
+
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn aead_open(
+        &self,
+        key_tok: u64,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, i64> {
+        let Some(VaultKey::Aes256Gcm(key_bytes)) = self.keys.get(&key_tok) else {
+            return Err(9);
+        };
+        if sealed.len() < 12 + 16 {
+            return Err(22);
+        }
+        let (nonce_bytes, ct) = sealed.split_at(12);
+        let cipher = Aes256Gcm::new_from_slice(&**key_bytes).map_err(|_| 22i64)?;
+        cipher
+            .decrypt(Nonce::from_slice(nonce_bytes), Payload { msg: ct, aad })
+            .map_err(|_| 74i64)
+    }
+
+    pub fn keygen_hmac_sha256(&mut self, tok: u64) -> Result<(), i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let mut raw = Zeroizing::new([0u8; 32]);
+        OsRng.try_fill_bytes(&mut *raw).map_err(|_| 5i64)?;
+        self.keys.insert(tok, VaultKey::HmacSha256(raw));
+        Ok(())
+    }
+
+    pub fn hmac_sha256_sign(&self, key_tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        let Some(VaultKey::HmacSha256(key_bytes)) = self.keys.get(&key_tok) else {
+            return Err(9);
+        };
+        let mut mac =
+            <Hmac<Sha256> as Mac>::new_from_slice(&**key_bytes).map_err(|_| 22i64)?;
+        mac.update(msg);
+        Ok(mac.finalize().into_bytes().to_vec())
+    }
+
+    pub fn hmac_sha256_verify(&self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        let Some(VaultKey::HmacSha256(key_bytes)) = self.keys.get(&key_tok) else {
+            return false;
+        };
+        let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(&**key_bytes) else {
+            return false;
+        };
+        mac.update(msg);
+        mac.verify_slice(tag).is_ok()
+    }
+
+    pub fn destroy_key(&mut self, key_tok: u64, expected_alg: u16) -> Result<(), i64> {
+        match self.keys.get(&key_tok) {
+            Some(k) if k.alg_code() == expected_alg => {
+                self.keys.remove(&key_tok);
+                Ok(())
+            }
+            Some(_) => Err(22),
+            None => Err(9),
+        }
+    }
+}
+
+fn global_vault() -> &'static Mutex<KeyVault> {
+    static GLOBAL: OnceLock<Mutex<KeyVault>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Mutex::new(KeyVault::new()))
+}
+
+unsafe fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(ptr, len) }
+    }
+}
+
+unsafe fn write_out_buf(
+    data: &[u8],
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return 22;
+    }
+    if data.is_empty() {
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
+        }
+        return 0;
+    }
+    let mut boxed = data.to_vec().into_boxed_slice();
+    let ptr = boxed.as_mut_ptr();
+    let len = boxed.len();
+    std::mem::forget(boxed);
+    unsafe {
+        *out_ptr = ptr;
+        *out_len = len;
+    }
+    0
+}
+
+/// # Safety
+/// `ptr` must have been allocated by this crate with length `len` or be null/`len == 0`.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let mut slice = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)) };
+        slice.zeroize();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn binaric_rt_vault_cleanup() {
+    if let Ok(mut guard) = global_vault().lock() {
+        guard.clear();
+    }
+}
+
+/// # Safety
+/// `out_ptr` and `out_len` must be valid, writable non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_random_bytes(
+    len: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.random_bytes(len) {
+        Ok(buf) => unsafe { write_out_buf(&buf, out_ptr, out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `in_ptr` must be valid for `in_len` bytes when `in_len > 0`; `out_ptr` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_sha256(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let data = unsafe { bytes_from_raw(in_ptr, in_len) };
+    let digest = sha256_digest(data);
+    unsafe { write_out_buf(&digest, out_ptr, out_len) }
+}
+
+/// # Safety
+/// `pk_out_ptr` and `pk_out_len` must be valid, writable non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_keygen_mldsa87(
+    tok: u64,
+    pk_out_ptr: *mut *mut u8,
+    pk_out_len: *mut usize,
+) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_mldsa87(tok) {
+        Ok(pk) => unsafe { write_out_buf(&pk, pk_out_ptr, pk_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` must be valid for `msg_len` bytes when `msg_len > 0`; `sig_out_ptr` and `sig_out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_sign_mldsa87(
+    tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig_out_ptr: *mut *mut u8,
+    sig_out_len: *mut usize,
+) -> i32 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.sign_mldsa87(tok, msg) {
+        Ok(sig) => unsafe { write_out_buf(&sig, sig_out_ptr, sig_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `pk_ptr`, `msg_ptr`, and `sig_ptr` must be valid for their respective lengths when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_verify_mldsa87(
+    pk_ptr: *const u8,
+    pk_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig_ptr: *const u8,
+    sig_len: usize,
+) -> i64 {
+    let pk = unsafe { bytes_from_raw(pk_ptr, pk_len) };
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let sig = unsafe { bytes_from_raw(sig_ptr, sig_len) };
+    i64::from(mldsa87_verify(pk, msg, sig, RUNTIME_CRYPTO_CTX))
+}
+
+/// # Safety
+/// `pk_out_ptr` and `pk_out_len` must be valid, writable non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_keygen_ed25519(
+    tok: u64,
+    pk_out_ptr: *mut *mut u8,
+    pk_out_len: *mut usize,
+) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_ed25519(tok) {
+        Ok(pk) => unsafe { write_out_buf(&pk, pk_out_ptr, pk_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` must be valid for `msg_len` bytes when `msg_len > 0`; `sig_out_ptr` and `sig_out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_sign_ed25519(
+    tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig_out_ptr: *mut *mut u8,
+    sig_out_len: *mut usize,
+) -> i32 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.sign_ed25519(tok, msg) {
+        Ok(sig) => unsafe { write_out_buf(&sig, sig_out_ptr, sig_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `pk_ptr`, `msg_ptr`, and `sig_ptr` must be valid for their respective lengths when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_verify_ed25519(
+    pk_ptr: *const u8,
+    pk_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig_ptr: *const u8,
+    sig_len: usize,
+) -> i64 {
+    let pk = unsafe { bytes_from_raw(pk_ptr, pk_len) };
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let sig = unsafe { bytes_from_raw(sig_ptr, sig_len) };
+    i64::from(ed25519_verify(pk, msg, sig))
+}
+
+#[no_mangle]
+pub extern "C" fn binaric_rt_keygen_aes256gcm(tok: u64) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_aes256gcm(tok) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `aad_ptr` and `pt_ptr` must be valid for their respective lengths when non-zero; `out_ptr` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_aead_seal(
+    key_tok: u64,
+    nonce_tok: u64,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    pt_ptr: *const u8,
+    pt_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let aad = unsafe { bytes_from_raw(aad_ptr, aad_len) };
+    let pt = unsafe { bytes_from_raw(pt_ptr, pt_len) };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.aead_seal(key_tok, nonce_tok, aad, pt) {
+        Ok(sealed) => unsafe { write_out_buf(&sealed, out_ptr, out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `aad_ptr` and `sealed_ptr` must be valid for their respective lengths when non-zero; `out_ptr` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_aead_open(
+    key_tok: u64,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    sealed_ptr: *const u8,
+    sealed_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let aad = unsafe { bytes_from_raw(aad_ptr, aad_len) };
+    let sealed = unsafe { bytes_from_raw(sealed_ptr, sealed_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.aead_open(key_tok, aad, sealed) {
+        Ok(pt) => unsafe { write_out_buf(&pt, out_ptr, out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn binaric_rt_keygen_hmac_sha256(tok: u64) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_hmac_sha256(tok) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` must be valid for `msg_len` bytes when `msg_len > 0`; `out_ptr` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_hmac_sha256_sign(
+    key_tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.hmac_sha256_sign(key_tok, msg) {
+        Ok(tag) => unsafe { write_out_buf(&tag, out_ptr, out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` and `tag_ptr` must be valid for their respective lengths when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_hmac_sha256_verify(
+    key_tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    tag_ptr: *const u8,
+    tag_len: usize,
+) -> i64 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let tag = unsafe { bytes_from_raw(tag_ptr, tag_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 0;
+    };
+    i64::from(guard.hmac_sha256_verify(key_tok, msg, tag))
+}
+
+#[no_mangle]
+pub extern "C" fn binaric_rt_key_destroy(key_tok: u64, expected_alg: u16) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.destroy_key(key_tok, expected_alg) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}

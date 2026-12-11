@@ -5,12 +5,14 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace]
-members = [".", "crates/binaric-embed"]
+members = [".", "crates/binaric-embed", "crates/binaric-crypto-rt"]
 exclude = ["firmware/rv32-qemu"]
 
 [dependencies]
+binaric-crypto-rt = { path = "crates/binaric-crypto-rt" }
 binaric-embed = { path = "crates/binaric-embed" }
 blake3 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+zeroize = "1"

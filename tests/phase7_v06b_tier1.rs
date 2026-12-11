@@ -90,6 +90,15 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::NetScoped => EmbedResourceId::NetScoped,
         ResourceId::Conn => EmbedResourceId::Conn,
         ResourceId::Listener => EmbedResourceId::Listener,
+        ResourceId::PublicRng => EmbedResourceId::PublicRng,
+        ResourceId::KeyRng => EmbedResourceId::KeyRng,
+        ResourceId::NonceCounter => EmbedResourceId::NonceCounter,
+        ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
+            binaric::ir::KeyAlg::MlDsa87 => binaric_embed::KeyAlg::MlDsa87,
+            binaric::ir::KeyAlg::Ed25519 => binaric_embed::KeyAlg::Ed25519,
+            binaric::ir::KeyAlg::Aes256Gcm => binaric_embed::KeyAlg::Aes256Gcm,
+            binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
+        }),
     }
 }
 
@@ -111,6 +120,15 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::NetScoped => ResourceId::NetScoped,
         EmbedResourceId::Conn => ResourceId::Conn,
         EmbedResourceId::Listener => ResourceId::Listener,
+        EmbedResourceId::PublicRng => ResourceId::PublicRng,
+        EmbedResourceId::KeyRng => ResourceId::KeyRng,
+        EmbedResourceId::NonceCounter => ResourceId::NonceCounter,
+        EmbedResourceId::Key(alg) => ResourceId::Key(match alg {
+            binaric_embed::KeyAlg::MlDsa87 => binaric::ir::KeyAlg::MlDsa87,
+            binaric_embed::KeyAlg::Ed25519 => binaric::ir::KeyAlg::Ed25519,
+            binaric_embed::KeyAlg::Aes256Gcm => binaric::ir::KeyAlg::Aes256Gcm,
+            binaric_embed::KeyAlg::HmacSha256 => binaric::ir::KeyAlg::HmacSha256,
+        }),
     }
 }
 

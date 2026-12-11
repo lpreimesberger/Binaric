@@ -11,6 +11,7 @@ pub const BIRC_VERSION: u8 = 1;
 pub const FLAG_SOURCE_MAP: u8 = 1;
 pub const FLAG_BYTES_POOL: u8 = 1 << 1;
 pub const FLAG_SUM_TYPES: u8 = 1 << 2;
+pub const FLAG_PARAM_CAPS: u8 = 1 << 3;
 
 pub const EFFECT_PURE: u64 = 0;
 pub const EFFECT_IO: u64 = 1 << 0;
@@ -20,39 +21,88 @@ pub const EFFECT_CLOCK: u64 = 1 << 3;
 pub const EFFECT_HTTP: u64 = 1 << 4;
 pub const EFFECT_FS: u64 = 1 << 5;
 pub const EFFECT_NET: u64 = 1 << 6;
+pub const EFFECT_CRYPTO: u64 = 1 << 7;
 
-pub const MAX_INSTRS: usize = 256;
+pub const MAX_INSTRS: usize = 512;
 pub const MAX_STRS: usize = 32;
-pub const MAX_BYTES: usize = 16;
+pub const MAX_BYTES: usize = 32;
 pub const MAX_CALLS: usize = 8;
 pub const MAX_ARGS: usize = 16;
 pub const MAX_CALL_ARGS: usize = 8;
 pub const MAX_CALL_DEPTH: usize = 8;
-pub const MAX_SUMS: usize = 8;
+pub const MAX_SUMS: usize = 16;
 pub const MAX_SUM_VARIANTS: usize = 4;
 pub const MAX_SUM_FIELDS: usize = 4;
 pub const MAX_SUM_POOL: usize = 64;
 pub const MAX_OUTPUT_SUM_POOL: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
+pub enum KeyAlg {
+    MlDsa87,
+    Ed25519,
+    Aes256Gcm,
+    HmacSha256,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceId {
-    Stdout = 0,
-    Kv = 1,
-    Secret = 2,
-    Clock = 3,
-    Http = 4,
-    Mono = 5,
-    Stdin = 6,
-    Stderr = 7,
-    Log = 8,
-    FsRoot = 9,
-    File = 10,
-    Dns = 11,
-    Net = 12,
-    NetScoped = 13,
-    Conn = 14,
-    Listener = 15,
+    Stdout,
+    Kv,
+    Secret,
+    Clock,
+    Http,
+    Mono,
+    Stdin,
+    Stderr,
+    Log,
+    FsRoot,
+    File,
+    Dns,
+    Net,
+    NetScoped,
+    Conn,
+    Listener,
+    PublicRng,
+    KeyRng,
+    NonceCounter,
+    Key(KeyAlg),
+}
+
+impl ResourceId {
+    pub const fn from_simple_wire(code: u8) -> Result<Self, EmbedError> {
+        match code {
+            0 => Ok(Self::Stdout),
+            1 => Ok(Self::Kv),
+            2 => Ok(Self::Secret),
+            3 => Ok(Self::Clock),
+            4 => Ok(Self::Http),
+            5 => Ok(Self::Mono),
+            6 => Ok(Self::Stdin),
+            7 => Ok(Self::Stderr),
+            8 => Ok(Self::Log),
+            9 => Ok(Self::FsRoot),
+            10 => Ok(Self::File),
+            11 => Ok(Self::Dns),
+            12 => Ok(Self::Net),
+            13 => Ok(Self::NetScoped),
+            14 => Ok(Self::Conn),
+            15 => Ok(Self::Listener),
+            16 => Ok(Self::PublicRng),
+            17 => Ok(Self::KeyRng),
+            18 => Ok(Self::NonceCounter),
+            r => Err(EmbedError::BadResourceId(r)),
+        }
+    }
+
+    pub const fn from_param_wire(family: u8, param: u16) -> Result<Self, EmbedError> {
+        match (family, param) {
+            (1, 0) => Ok(Self::Key(KeyAlg::MlDsa87)),
+            (1, 1) => Ok(Self::Key(KeyAlg::Ed25519)),
+            (1, 2) => Ok(Self::Key(KeyAlg::Aes256Gcm)),
+            (1, 3) => Ok(Self::Key(KeyAlg::HmacSha256)),
+            _ => Err(EmbedError::BadParamResource(family, param)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +188,7 @@ pub enum EmbedError {
     Truncated,
     BadTypeTag(u8),
     BadResourceId(u8),
+    BadParamResource(u8, u16),
     BadBool(u8),
     BadOpcode(u8),
     BadPrimOp(u8),
@@ -340,30 +391,12 @@ impl<'a> Reader<'a> {
         Ok(h)
     }
 
-    fn read_type(&mut self, max_sum_idx: usize) -> Result<ValType, EmbedError> {
+    fn read_type(&mut self, max_sum_idx: usize, allow_param_caps: bool) -> Result<ValType, EmbedError> {
         match self.read_u8()? {
             0 => Ok(ValType::I64),
             1 => Ok(ValType::Bool),
             2 => Ok(ValType::Str),
-            3 => match self.read_u8()? {
-                0 => Ok(ValType::Cap(ResourceId::Stdout)),
-                1 => Ok(ValType::Cap(ResourceId::Kv)),
-                2 => Ok(ValType::Cap(ResourceId::Secret)),
-                3 => Ok(ValType::Cap(ResourceId::Clock)),
-                4 => Ok(ValType::Cap(ResourceId::Http)),
-                5 => Ok(ValType::Cap(ResourceId::Mono)),
-                6 => Ok(ValType::Cap(ResourceId::Stdin)),
-                7 => Ok(ValType::Cap(ResourceId::Stderr)),
-                8 => Ok(ValType::Cap(ResourceId::Log)),
-                9 => Ok(ValType::Cap(ResourceId::FsRoot)),
-                10 => Ok(ValType::Cap(ResourceId::File)),
-                11 => Ok(ValType::Cap(ResourceId::Dns)),
-                12 => Ok(ValType::Cap(ResourceId::Net)),
-                13 => Ok(ValType::Cap(ResourceId::NetScoped)),
-                14 => Ok(ValType::Cap(ResourceId::Conn)),
-                15 => Ok(ValType::Cap(ResourceId::Listener)),
-                r => Err(EmbedError::BadResourceId(r)),
-            },
+            3 => ResourceId::from_simple_wire(self.read_u8()?).map(ValType::Cap),
             4 => Ok(ValType::Bytes),
             5 => {
                 let sidx = self.read_u16()?;
@@ -371,6 +404,14 @@ impl<'a> Reader<'a> {
                     return Err(EmbedError::SumIdxOutOfBounds);
                 }
                 Ok(ValType::Sum(sidx as u8))
+            }
+            6 => {
+                if !allow_param_caps {
+                    return Err(EmbedError::BadTypeTag(6));
+                }
+                let family = self.read_u8()?;
+                let param = self.read_u16()?;
+                Ok(ValType::Cap(ResourceId::from_param_wire(family, param)?))
             }
             t => Err(EmbedError::BadTypeTag(t)),
         }
@@ -381,13 +422,14 @@ impl<'a> Reader<'a> {
         dst: &mut [ValType; N],
         cap_name: &'static str,
         max_sum_idx: usize,
+        allow_param_caps: bool,
     ) -> Result<u8, EmbedError> {
         let len = self.read_u16()? as usize;
         if len > N {
             return Err(EmbedError::CapacityExceeded(cap_name));
         }
         for slot in dst.iter_mut().take(len) {
-            *slot = self.read_type(max_sum_idx)?;
+            *slot = self.read_type(max_sum_idx, allow_param_caps)?;
         }
         Ok(len as u8)
     }
@@ -429,6 +471,7 @@ fn decode_sum_def_at(
     bytes: &[u8],
     off: u16,
     max_sum_idx: usize,
+    allow_param_caps: bool,
 ) -> Result<SumDefMeta, EmbedError> {
     let mut r = Reader {
         bytes,
@@ -444,7 +487,12 @@ fn decode_sum_def_at(
     let mut def = SumDefMeta::EMPTY;
     def.variant_len = vcount as u8;
     for v in def.variants.iter_mut().take(vcount) {
-        v.len = r.read_type_list_into(&mut v.fields, "sum_variant_fields", max_sum_idx)?;
+        v.len = r.read_type_list_into(
+            &mut v.fields,
+            "sum_variant_fields",
+            max_sum_idx,
+            allow_param_caps,
+        )?;
     }
     Ok(def)
 }
@@ -455,6 +503,7 @@ pub struct XipImage<'a> {
     pub core_hash: [u8; 32],
     pub declared_effects: u64,
     pub num_regs: u16,
+    allow_param_caps: bool,
     sum_def_offsets: [u16; MAX_SUMS],
     sum_len: u8,
     pub arg_types: [ValType; MAX_ARGS],
@@ -476,7 +525,12 @@ impl<'a> XipImage<'a> {
         if (idx as usize) >= (self.sum_len as usize) {
             return Err(EmbedError::SumIdxOutOfBounds);
         }
-        decode_sum_def_at(self.bytes, self.sum_def_offsets[idx as usize], idx as usize)
+        decode_sum_def_at(
+            self.bytes,
+            self.sum_def_offsets[idx as usize],
+            idx as usize,
+            self.allow_param_caps,
+        )
     }
 
     pub fn arg_slice(&self) -> &[ValType] {
@@ -539,9 +593,10 @@ impl<'a> XipImage<'a> {
         }
 
         let flags = r.read_u8()?;
-        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL | FLAG_SUM_TYPES) != 0 {
+        if flags & !(FLAG_SOURCE_MAP | FLAG_BYTES_POOL | FLAG_SUM_TYPES | FLAG_PARAM_CAPS) != 0 {
             return Err(EmbedError::UnsupportedFlags(flags));
         }
+        let allow_param_caps = (flags & FLAG_PARAM_CAPS) != 0;
 
         let core_hash = r.read_hash()?;
         let declared_effects = r.read_u64()?;
@@ -578,7 +633,7 @@ impl<'a> XipImage<'a> {
                         return Err(EmbedError::CapacityExceeded("sum_variant_fields"));
                     }
                     for _ in 0..flen {
-                        let _ = r.read_type(sidx)?;
+                        let _ = r.read_type(sidx, allow_param_caps)?;
                     }
                 }
             }
@@ -588,10 +643,16 @@ impl<'a> XipImage<'a> {
         };
 
         let mut arg_types = [ValType::I64; MAX_ARGS];
-        let arg_len = r.read_type_list_into(&mut arg_types, "arg_types", sum_count)?;
+        let arg_len =
+            r.read_type_list_into(&mut arg_types, "arg_types", sum_count, allow_param_caps)?;
 
         let mut result_types = [ValType::I64; MAX_ARGS];
-        let result_len = r.read_type_list_into(&mut result_types, "result_types", sum_count)?;
+        let result_len = r.read_type_list_into(
+            &mut result_types,
+            "result_types",
+            sum_count,
+            allow_param_caps,
+        )?;
 
         if (arg_len as usize) > (num_regs as usize) {
             return Err(EmbedError::RegOutOfBounds);
@@ -635,10 +696,19 @@ impl<'a> XipImage<'a> {
         for slot in call_targets.iter_mut().take(call_count) {
             let target = r.read_hash()?;
             let mut ct_args = [ValType::I64; MAX_CALL_ARGS];
-            let ct_arg_len = r.read_type_list_into(&mut ct_args, "call_arg_types", sum_count)?;
+            let ct_arg_len = r.read_type_list_into(
+                &mut ct_args,
+                "call_arg_types",
+                sum_count,
+                allow_param_caps,
+            )?;
             let mut ct_results = [ValType::I64; MAX_CALL_ARGS];
-            let ct_result_len =
-                r.read_type_list_into(&mut ct_results, "call_result_types", sum_count)?;
+            let ct_result_len = r.read_type_list_into(
+                &mut ct_results,
+                "call_result_types",
+                sum_count,
+                allow_param_caps,
+            )?;
             let effects = r.read_u64()?;
             if (effects & !allowed_effects) != 0 {
                 return Err(EmbedError::EffectPolicyDenied {
@@ -796,7 +866,12 @@ impl<'a> XipImage<'a> {
                         return Err(EmbedError::SumIdxOutOfBounds);
                     }
                     let tag = r.read_u16()? as usize;
-                    let sdef = decode_sum_def_at(bytes, sum_def_offsets[sidx], sidx)?;
+                    let sdef = decode_sum_def_at(
+                        bytes,
+                        sum_def_offsets[sidx],
+                        sidx,
+                        allow_param_caps,
+                    )?;
                     if tag >= sdef.variant_len as usize {
                         return Err(EmbedError::BadSumTag);
                     }
@@ -835,6 +910,7 @@ impl<'a> XipImage<'a> {
                         &sum_def_offsets[..sum_count],
                         num_regs,
                         declared_effects,
+                        allow_param_caps,
                     )?;
                 }
                 other => return Err(EmbedError::BadOpcode(other)),
@@ -870,6 +946,7 @@ impl<'a> XipImage<'a> {
             core_hash,
             declared_effects,
             num_regs,
+            allow_param_caps,
             sum_def_offsets,
             sum_len: sum_count as u8,
             arg_types,
@@ -1330,6 +1407,86 @@ pub trait EmbedHost {
         _peer_out: &mut [u8],
     ) -> (bool, usize, usize, i64, i64) {
         (false, 0, 0, 0, 38)
+    }
+    fn crypto_random_bytes(&mut self, _rng_tok: u64, _len: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_sha256(&mut self, _data: &[u8], _out: &mut [u8]) -> (bool, usize) {
+        (false, 0)
+    }
+    fn crypto_keygen_mldsa87(
+        &mut self,
+        _rng_tok: u64,
+        _new_tok: u64,
+        _pk_out: &mut [u8],
+    ) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_sign_mldsa87(
+        &mut self,
+        _key_tok: u64,
+        _msg: &[u8],
+        _sig_out: &mut [u8],
+    ) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_verify_mldsa87(&mut self, _pk: &[u8], _msg: &[u8], _sig: &[u8]) -> bool {
+        false
+    }
+    fn crypto_keygen_ed25519(
+        &mut self,
+        _rng_tok: u64,
+        _new_tok: u64,
+        _pk_out: &mut [u8],
+    ) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_sign_ed25519(
+        &mut self,
+        _key_tok: u64,
+        _msg: &[u8],
+        _sig_out: &mut [u8],
+    ) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_verify_ed25519(&mut self, _pk: &[u8], _msg: &[u8], _sig: &[u8]) -> bool {
+        false
+    }
+    fn crypto_keygen_aes256gcm(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn crypto_aead_seal(
+        &mut self,
+        _key_tok: u64,
+        _nonce_tok: u64,
+        _aad: &[u8],
+        _pt: &[u8],
+        _out: &mut [u8],
+    ) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_aead_open(
+        &mut self,
+        _key_tok: u64,
+        _aad: &[u8],
+        _sealed: &[u8],
+        _out: &mut [u8],
+    ) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_keygen_hmac_sha256(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn crypto_hmac_sha256_sign(
+        &mut self,
+        _key_tok: u64,
+        _msg: &[u8],
+        _out: &mut [u8],
+    ) -> (bool, usize, i64) {
+        (false, 0, 38)
+    }
+    fn crypto_hmac_sha256_verify(&mut self, _key_tok: u64, _msg: &[u8], _tag: &[u8]) -> bool {
+        false
     }
 }
 
@@ -2752,6 +2909,7 @@ enum ExtSumSpec {
     None,
     Close(ResourceId),
     Open(ResourceId),
+    OpenWithBytes(ResourceId),
     Listen,
 }
 
@@ -2938,6 +3096,114 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_NET,
             sum: ExtSumSpec::None,
         },
+        29 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        30 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_PURE,
+            sum: ExtSumSpec::None,
+        },
+        31 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::OpenWithBytes(ResourceId::Key(KeyAlg::MlDsa87)),
+        },
+        32 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        33 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 1,
+            effect: EFFECT_PURE,
+            sum: ExtSumSpec::None,
+        },
+        34 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Close(ResourceId::Key(KeyAlg::MlDsa87)),
+        },
+        35 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::OpenWithBytes(ResourceId::Key(KeyAlg::Ed25519)),
+        },
+        36 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        37 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 1,
+            effect: EFFECT_PURE,
+            sum: ExtSumSpec::None,
+        },
+        38 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Close(ResourceId::Key(KeyAlg::Ed25519)),
+        },
+        39 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(ResourceId::Key(KeyAlg::Aes256Gcm)),
+        },
+        40 => BedrockExtSpec {
+            in_len: 4,
+            out_len: 5,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        41 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        42 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Close(ResourceId::Key(KeyAlg::Aes256Gcm)),
+        },
+        43 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(ResourceId::Key(KeyAlg::HmacSha256)),
+        },
+        44 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        45 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        46 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Close(ResourceId::Key(KeyAlg::HmacSha256)),
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -2950,6 +3216,7 @@ fn validate_bedrock_ext(
     sum_def_offsets: &[u16],
     num_regs: u16,
     declared_effects: u64,
+    allow_param_caps: bool,
 ) -> Result<(), EmbedError> {
     let op_byte = r.read_u8()?;
     let spec = bedrock_ext_spec(op_byte)?;
@@ -2970,7 +3237,7 @@ fn validate_bedrock_ext(
     if !matches!(spec.sum, ExtSumSpec::None) {
         let sidx = meta_a as usize;
         let off = *sum_def_offsets.get(sidx).ok_or(EmbedError::SumIdxOutOfBounds)?;
-        let sdef = decode_sum_def_at(bytes, off, sidx)?;
+        let sdef = decode_sum_def_at(bytes, off, sidx, allow_param_caps)?;
         let vs = sdef.variant_slice();
         if vs.len() != 2 {
             return Err(EmbedError::SignatureMismatch);
@@ -2983,6 +3250,10 @@ fn validate_bedrock_ext(
             }
             ExtSumSpec::Open(res) => {
                 vs[0].fields_slice() == [ValType::Cap(res)]
+                    && vs[1].fields_slice() == [ValType::I64]
+            }
+            ExtSumSpec::OpenWithBytes(res) => {
+                vs[0].fields_slice() == [ValType::Cap(res), ValType::Bytes]
                     && vs[1].fields_slice() == [ValType::I64]
             }
             ExtSumSpec::Listen => {
@@ -3079,6 +3350,43 @@ fn make_ext_mint_sum<const REGS: usize, const STR_BUF: usize>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_ext_mint_pk_sum<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    sum_idx: u16,
+    child_res: ResourceId,
+    ok: bool,
+    child_tok: u64,
+    pk_slot: SlotVal,
+    err: i64,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    if ok {
+        let fields = [
+            SlotVal::Cap {
+                resource: child_res,
+                token_id: child_tok,
+            },
+            pk_slot,
+        ];
+        let field_off = scratch.alloc_sum_fields(&fields, pc)?;
+        Ok(SlotVal::Sum {
+            sum_idx,
+            tag: 0,
+            field_off,
+            field_len: 2,
+        })
+    } else {
+        let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc)?;
+        Ok(SlotVal::Sum {
+            sum_idx,
+            tag: 1,
+            field_off,
+            field_len: 1,
+        })
+    }
+}
+
 #[inline(never)]
 fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
     r: &mut Reader<'_>,
@@ -3125,7 +3433,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 },
             )?;
         }
-        1 | 2 | 3 | 6 | 10 | 22 | 25 | 26 => {
+        1 | 2 | 3 | 6 | 10 | 22 | 25 | 26 | 34 | 38 | 42 | 46 => {
             let ExtSumSpec::Close(target) = spec.sum else {
                 return Err(EmbedError::BadOpcode(op_byte));
             };
@@ -3776,6 +4084,352 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[3], peer_slot)?;
             write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(peer_port))?;
             write_slot(scratch, reg_base, nregs, out_regs[5], SlotVal::I64(err))?;
+        }
+        29 => {
+            // RandomBytes
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::PublicRng,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::PublicRng, rtok)?;
+            let len = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = host.crypto_random_bytes(rtok, len, &mut scratch.str_arena[off..]);
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::PublicRng,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        30 => {
+            // Sha256
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = STR_BUF.saturating_sub(off);
+            let (ok, written) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let data = resolve_bytes_split(data_slot, image, used, pc_u32)?;
+                host.crypto_sha256(data, free)
+            };
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            if !ok {
+                return Err(EmbedError::BadOpcode(op_byte));
+            }
+            let digest_slot = finish_arena_bytes(scratch, off, true, written);
+            write_slot(scratch, reg_base, nregs, out_regs[0], digest_slot)?;
+        }
+        31 | 35 => {
+            // KeygenMlDsa87 / KeygenEd25519
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::KeyRng,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::KeyRng, rtok)?;
+            let child_res = if op_byte == 31 {
+                ResourceId::Key(KeyAlg::MlDsa87)
+            } else {
+                ResourceId::Key(KeyAlg::Ed25519)
+            };
+            let ktok = ledger.alloc_id();
+            let off = scratch.str_used;
+            let free_len = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = if op_byte == 31 {
+                host.crypto_keygen_mldsa87(rtok, ktok, &mut scratch.str_arena[off..])
+            } else {
+                host.crypto_keygen_ed25519(rtok, ktok, &mut scratch.str_arena[off..])
+            };
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let pk_slot = finish_arena_bytes(scratch, off, ok, written);
+            if ok {
+                ledger.mint_live(child_res, ktok)?;
+            }
+            let sum_slot = make_ext_mint_pk_sum(
+                scratch,
+                meta_a as u16,
+                child_res,
+                ok,
+                ktok,
+                pk_slot,
+                err,
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        32 | 36 => {
+            // SignMlDsa87 / SignEd25519
+            let key_res = if op_byte == 32 {
+                ResourceId::Key(KeyAlg::MlDsa87)
+            } else {
+                ResourceId::Key(KeyAlg::Ed25519)
+            };
+            let ktok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], key_res, pc_u32)?;
+            ledger.require_live(key_res, ktok)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let msg = resolve_bytes_split(msg_slot, image, used, pc_u32)?;
+                if op_byte == 32 {
+                    host.crypto_sign_mldsa87(ktok, msg, free)
+                } else {
+                    host.crypto_sign_ed25519(ktok, msg, free)
+                }
+            };
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let sig_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], sig_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        33 | 37 => {
+            // VerifyMlDsa87 / VerifyEd25519
+            let pk_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let sig_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let pk = resolve_bytes_ref(pk_slot, image, scratch, pc_u32)?;
+            let msg = resolve_bytes_ref(msg_slot, image, scratch, pc_u32)?;
+            let sig = resolve_bytes_ref(sig_slot, image, scratch, pc_u32)?;
+            let valid = if op_byte == 33 {
+                host.crypto_verify_mldsa87(pk, msg, sig)
+            } else {
+                host.crypto_verify_ed25519(pk, msg, sig)
+            };
+            write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(valid))?;
+        }
+        39 | 43 => {
+            // KeygenAes256Gcm / KeygenHmacSha256
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::KeyRng,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::KeyRng, rtok)?;
+            let child_res = if op_byte == 39 {
+                ResourceId::Key(KeyAlg::Aes256Gcm)
+            } else {
+                ResourceId::Key(KeyAlg::HmacSha256)
+            };
+            let ktok = ledger.alloc_id();
+            let (ok, err) = if op_byte == 39 {
+                host.crypto_keygen_aes256gcm(rtok, ktok)
+            } else {
+                host.crypto_keygen_hmac_sha256(rtok, ktok)
+            };
+            if ok {
+                ledger.mint_live(child_res, ktok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res,
+                    ok,
+                    child_tok: ktok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        40 => {
+            // AeadSealAes256Gcm
+            let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            let ktok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], key_res, pc_u32)?;
+            ledger.require_live(key_res, ktok)?;
+            let ntok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[1],
+                ResourceId::NonceCounter,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::NonceCounter, ntok)?;
+            let aad_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let pt_slot = read_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let aad = resolve_bytes_split(aad_slot, image, used, pc_u32)?;
+                let pt = resolve_bytes_split(pt_slot, image, used, pc_u32)?;
+                host.crypto_aead_seal(ktok, ntok, aad, pt, free)
+            };
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let sealed_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[1],
+                SlotVal::Cap {
+                    resource: ResourceId::NonceCounter,
+                    token_id: ntok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], sealed_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(err))?;
+        }
+        41 => {
+            // AeadOpenAes256Gcm
+            let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
+            let ktok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], key_res, pc_u32)?;
+            ledger.require_live(key_res, ktok)?;
+            let aad_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let sealed_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let aad = resolve_bytes_split(aad_slot, image, used, pc_u32)?;
+                let sealed = resolve_bytes_split(sealed_slot, image, used, pc_u32)?;
+                host.crypto_aead_open(ktok, aad, sealed, free)
+            };
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let pt_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], pt_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        44 => {
+            // HmacSha256Sign
+            let key_res = ResourceId::Key(KeyAlg::HmacSha256);
+            let ktok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], key_res, pc_u32)?;
+            ledger.require_live(key_res, ktok)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = STR_BUF.saturating_sub(off);
+            let (ok, written, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let msg = resolve_bytes_split(msg_slot, image, used, pc_u32)?;
+                host.crypto_hmac_sha256_sign(ktok, msg, free)
+            };
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let tag_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], tag_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        45 => {
+            // HmacSha256Verify
+            let key_res = ResourceId::Key(KeyAlg::HmacSha256);
+            let ktok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], key_res, pc_u32)?;
+            ledger.require_live(key_res, ktok)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let tag_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let msg = resolve_bytes_ref(msg_slot, image, scratch, pc_u32)?;
+            let tag = resolve_bytes_ref(tag_slot, image, scratch, pc_u32)?;
+            let valid = host.crypto_hmac_sha256_verify(ktok, msg, tag);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(valid))?;
         }
         other => return Err(EmbedError::BadOpcode(other)),
     }

@@ -154,6 +154,9 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::NET) {
         out.push("net".to_string());
     }
+    if mask.contains(EffectMask::CRYPTO) {
+        out.push("crypto".to_string());
+    }
     out
 }
 

@@ -148,6 +148,15 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
             ResourceId::NetScoped => EmbedResourceId::NetScoped,
             ResourceId::Conn => EmbedResourceId::Conn,
             ResourceId::Listener => EmbedResourceId::Listener,
+            ResourceId::PublicRng => EmbedResourceId::PublicRng,
+            ResourceId::KeyRng => EmbedResourceId::KeyRng,
+            ResourceId::NonceCounter => EmbedResourceId::NonceCounter,
+            ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
+                binaric::ir::KeyAlg::MlDsa87 => binaric_embed::KeyAlg::MlDsa87,
+                binaric::ir::KeyAlg::Ed25519 => binaric_embed::KeyAlg::Ed25519,
+                binaric::ir::KeyAlg::Aes256Gcm => binaric_embed::KeyAlg::Aes256Gcm,
+                binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
+            }),
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),
     }

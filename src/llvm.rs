@@ -2,8 +2,8 @@ use crate::fastpath::{lookup_fastpath, matches_fastpath_sig, FastPathEntry, Fast
 use crate::hash::CommittedProgram;
 use crate::interp::{InterpError, SubgraphResolver};
 use crate::ir::{
-    BedrockId, Lit, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId, SrcPort,
-    SubgraphHash, Type,
+    BedrockId, EffectMask, KeyAlg, Lit, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
+    SrcPort, SubgraphHash, Type,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -28,6 +28,7 @@ pub struct LlvmModule {
     pub root_hash: SubgraphHash,
     pub ir_text: String,
     pub functions: Vec<SubgraphHash>,
+    pub uses_crypto: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -754,7 +755,11 @@ fn lower_region(
                 | BedrockId::FsClose
                 | BedrockId::NetScopedClose
                 | BedrockId::ConnClose
-                | BedrockId::ListenerClose => {
+                | BedrockId::ListenerClose
+                | BedrockId::KeyDestroyMlDsa87
+                | BedrockId::KeyDestroyEd25519
+                | BedrockId::KeyDestroyAes256Gcm
+                | BedrockId::KeyDestroyHmacSha256 => {
                     if inputs.len() != 1 {
                         return Err(InterpError::RuntimeError(format!(
                             "{} expected 1 input, got {}",
@@ -1204,6 +1209,296 @@ fn lower_region(
                     let _ = writeln!(out, "  {port_reg} = load i64, ptr %bx{id}_port");
                     let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
                     vec![cap_reg, ok_reg, data_reg, peer_reg, port_reg, err_reg]
+                }
+                BedrockId::RandomBytes => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "RandomBytes expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_random_bytes(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, err_reg]
+                }
+                BedrockId::Sha256 => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "Sha256 expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {reg} = call ptr @binaric_crypto_sha256(ptr {})",
+                        inputs[0]
+                    );
+                    vec![reg]
+                }
+                BedrockId::KeygenMlDsa87 => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "KeygenMlDsa87 expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_keygen_mldsa87(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::SignMlDsa87 => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "SignMlDsa87 expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let sig_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_sign_mldsa87(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {sig_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, sig_reg, err_reg]
+                }
+                BedrockId::VerifyMlDsa87 => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "VerifyMlDsa87 expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let raw_reg = format!("%bx{id}_vraw");
+                    let bool_reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {raw_reg} = call i64 @binaric_crypto_verify_mldsa87(ptr {}, ptr {}, ptr {})",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {bool_reg} = icmp ne i64 {raw_reg}, 0");
+                    vec![bool_reg]
+                }
+                BedrockId::KeygenEd25519 => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "KeygenEd25519 expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_keygen_ed25519(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::SignEd25519 => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "SignEd25519 expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let sig_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_sign_ed25519(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {sig_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, sig_reg, err_reg]
+                }
+                BedrockId::VerifyEd25519 => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "VerifyEd25519 expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let raw_reg = format!("%bx{id}_vraw");
+                    let bool_reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {raw_reg} = call i64 @binaric_crypto_verify_ed25519(ptr {}, ptr {}, ptr {})",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {bool_reg} = icmp ne i64 {raw_reg}, 0");
+                    vec![bool_reg]
+                }
+                BedrockId::KeygenAes256Gcm => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "KeygenAes256Gcm expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_keygen_aes256gcm(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::AeadSealAes256Gcm => {
+                    if inputs.len() != 4 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "AeadSealAes256Gcm expected 4 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let kcap_reg = format!("%n{id}_0");
+                    let ncap_reg = format!("%n{id}_1");
+                    let ok_reg = format!("%n{id}_2");
+                    let ct_reg = format!("%n{id}_3");
+                    let err_reg = format!("%n{id}_4");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {kcap_reg} = call i64 @binaric_crypto_aead_seal(i64 {}, i64 {}, ptr {}, ptr {}, ptr %bx{id}_ntok, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1], inputs[2], inputs[3]
+                    );
+                    let _ = writeln!(out, "  {ncap_reg} = load i64, ptr %bx{id}_ntok");
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {ct_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![kcap_reg, ncap_reg, ok_reg, ct_reg, err_reg]
+                }
+                BedrockId::AeadOpenAes256Gcm => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "AeadOpenAes256Gcm expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let pt_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_aead_open(i64 {}, ptr {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {pt_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, pt_reg, err_reg]
+                }
+                BedrockId::KeygenHmacSha256 => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "KeygenHmacSha256 expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_keygen_hmac_sha256(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::HmacSha256Sign => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "HmacSha256Sign expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let tag_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_hmac_sha256_sign(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {tag_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, tag_reg, err_reg]
+                }
+                BedrockId::HmacSha256Verify => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "HmacSha256Verify expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_hmac_sha256_verify(i64 {}, ptr {}, ptr {}, ptr %bx{id}_ok)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    vec![cap_reg, ok_reg]
                 }
             },
             NodeKind::Call {
@@ -1660,16 +1955,37 @@ fn lower_function(
                 | BedrockId::NetListen
                 | BedrockId::NetAccept
                 | BedrockId::NetRestrict
-                | BedrockId::NetScopedConnect,
+                | BedrockId::NetScopedConnect
+                | BedrockId::KeygenMlDsa87
+                | BedrockId::KeygenEd25519
+                | BedrockId::KeygenAes256Gcm
+                | BedrockId::KeygenHmacSha256,
             ) => {
                 let _ = writeln!(out, "  %bx{id}_sum = alloca ptr");
             }
             NodeKind::BedrockCall(
-                BedrockId::FsRead | BedrockId::FsList | BedrockId::NetResolve | BedrockId::ConnRead,
+                BedrockId::FsRead
+                | BedrockId::FsList
+                | BedrockId::NetResolve
+                | BedrockId::ConnRead
+                | BedrockId::RandomBytes
+                | BedrockId::SignMlDsa87
+                | BedrockId::SignEd25519
+                | BedrockId::AeadOpenAes256Gcm
+                | BedrockId::HmacSha256Sign,
             ) => {
                 let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_data = alloca ptr");
                 let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::AeadSealAes256Gcm) => {
+                let _ = writeln!(out, "  %bx{id}_ntok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_data = alloca ptr");
+                let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::HmacSha256Verify) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
             }
             NodeKind::BedrockCall(
                 BedrockId::FsWrite
@@ -1859,6 +2175,38 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
     Ok(out)
 }
 
+fn is_crypto_bedrock(b: BedrockId) -> bool {
+    matches!(
+        b,
+        BedrockId::RandomBytes
+            | BedrockId::Sha256
+            | BedrockId::KeygenMlDsa87
+            | BedrockId::SignMlDsa87
+            | BedrockId::VerifyMlDsa87
+            | BedrockId::KeyDestroyMlDsa87
+            | BedrockId::KeygenEd25519
+            | BedrockId::SignEd25519
+            | BedrockId::VerifyEd25519
+            | BedrockId::KeyDestroyEd25519
+            | BedrockId::KeygenAes256Gcm
+            | BedrockId::AeadSealAes256Gcm
+            | BedrockId::AeadOpenAes256Gcm
+            | BedrockId::KeyDestroyAes256Gcm
+            | BedrockId::KeygenHmacSha256
+            | BedrockId::HmacSha256Sign
+            | BedrockId::HmacSha256Verify
+            | BedrockId::KeyDestroyHmacSha256
+    )
+}
+
+fn prog_uses_crypto(prog: &Program) -> bool {
+    prog.declared_effects.contains(EffectMask::CRYPTO)
+        || prog
+            .nodes
+            .values()
+            .any(|node| matches!(node.kind, NodeKind::BedrockCall(b) if is_crypto_bedrock(b)))
+}
+
 fn matched_fastpath(
     hash: SubgraphHash,
     prog: &Program,
@@ -1999,12 +2347,16 @@ pub fn emit_llvm_module_with_options(
     let mut pools = LiteralPools::default();
     let mut fn_ir_blocks = Vec::with_capacity(functions.len());
     let mut used_fastpath_blake3 = false;
+    let mut uses_crypto = false;
     for &fn_hash in &functions {
         let prog = if fn_hash == root_hash {
             &root.program
         } else {
             &callees[&fn_hash].program
         };
+        if prog_uses_crypto(prog) {
+            uses_crypto = true;
+        }
         if let Some(fp) = matched_fastpath(fn_hash, prog, opts) {
             match fp.kind {
                 FastPathKind::Blake3Hash => {
@@ -2077,6 +2429,22 @@ pub fn emit_llvm_module_with_options(
     if used_fastpath_blake3 {
         let _ = writeln!(ir_text, "declare ptr @binaric_fastpath_blake3_hash(ptr)");
     }
+    if uses_crypto {
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_random_bytes(i64, i64, ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare ptr @binaric_crypto_sha256(ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_mldsa87(i64, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_sign_mldsa87(i64, ptr, ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_verify_mldsa87(ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_ed25519(i64, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_sign_ed25519(i64, ptr, ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_verify_ed25519(ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_aes256gcm(i64, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_aead_seal(i64, i64, ptr, ptr, ptr, ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_aead_open(i64, ptr, ptr, ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_keygen_hmac_sha256(i64, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_hmac_sha256_sign(i64, ptr, ptr, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_hmac_sha256_verify(i64, ptr, ptr, ptr)");
+    }
 
     if !pools.strs.entries.is_empty() {
         ir_text.push('\n');
@@ -2125,6 +2493,7 @@ pub fn emit_llvm_module_with_options(
         root_hash,
         ir_text,
         functions,
+        uses_crypto,
     })
 }
 
@@ -2146,28 +2515,18 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::NetScoped => 13,
         ResourceId::Conn => 14,
         ResourceId::Listener => 15,
+        ResourceId::PublicRng => 16,
+        ResourceId::KeyRng => 17,
+        ResourceId::NonceCounter => 18,
+        ResourceId::Key(KeyAlg::MlDsa87) => 19,
+        ResourceId::Key(KeyAlg::Ed25519) => 20,
+        ResourceId::Key(KeyAlg::Aes256Gcm) => 21,
+        ResourceId::Key(KeyAlg::HmacSha256) => 22,
     }
 }
 
 fn res_name(r: ResourceId) -> &'static str {
-    match r {
-        ResourceId::Stdout => "stdout",
-        ResourceId::Kv => "kv",
-        ResourceId::Secret => "secret",
-        ResourceId::Clock => "clock",
-        ResourceId::Http => "http",
-        ResourceId::Mono => "mono",
-        ResourceId::Stdin => "stdin",
-        ResourceId::Stderr => "stderr",
-        ResourceId::Log => "log",
-        ResourceId::FsRoot => "fs_root",
-        ResourceId::File => "file",
-        ResourceId::Dns => "dns",
-        ResourceId::Net => "net",
-        ResourceId::NetScoped => "net_scoped",
-        ResourceId::Conn => "conn",
-        ResourceId::Listener => "listener",
-    }
+    r.name()
 }
 
 fn collect_c_minted_caps(ty: &Type, next_tok: &mut i64, out: &mut Vec<(ResourceId, i64)>) {
@@ -2344,6 +2703,10 @@ fn emit_c_print_sum(
 }
 
 pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
+    emit_c_runtime_shim_with_crypto(root, false)
+}
+
+pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt: bool) -> String {
     let body = &root.program.regions[&root.program.body];
     let num_args = body.args.len();
     let num_res = body.results.len();
@@ -2362,6 +2725,9 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     let has_linear_results = body.results.iter().any(Type::is_linear);
 
     let mut c = String::new();
+    if enable_crypto_rt {
+        c.push_str("#define BINARIC_ENABLE_CRYPTO_RT 1\n");
+    }
     c.push_str(include_str!("llvm_shim.c"));
     let _ = writeln!(c, "int main(int argc, char **argv) {{");
     let _ = writeln!(c, "    (void)argc;");
@@ -2555,6 +2921,68 @@ pub fn emit_c_runtime_shim(root: &CommittedProgram) -> String {
     c
 }
 
+fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
+    if let Some(env_path) = std::env::var_os("BINARIC_CRYPTO_RT_LIB") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("libbinaric_crypto_rt.a"),
+                dir.join("../libbinaric_crypto_rt.a"),
+                dir.join("deps/libbinaric_crypto_rt.a"),
+            ] {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("target"));
+    let profiles: [&str; 2] = if cfg!(debug_assertions) {
+        ["debug", "release"]
+    } else {
+        ["release", "debug"]
+    };
+    for prof in profiles {
+        let candidate = target_dir.join(prof).join("libbinaric_crypto_rt.a");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(manifest_dir)
+        .arg("build")
+        .arg("-p")
+        .arg("binaric-crypto-rt");
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(LlvmError::CompilerFailed(format!(
+            "failed to build binaric-crypto-rt staticlib: {}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        )));
+    }
+    let built = target_dir.join(profiles[0]).join("libbinaric_crypto_rt.a");
+    if built.is_file() {
+        return Ok(built);
+    }
+    Err(LlvmError::CompilerFailed(format!(
+        "could not locate libbinaric_crypto_rt.a at {}",
+        built.display()
+    )))
+}
+
 pub fn compile_to_native(
     root: &CommittedProgram,
     resolver: &dyn SubgraphResolver,
@@ -2570,7 +2998,12 @@ pub fn compile_to_native_with_options(
     opts: LlvmEmitOptions,
 ) -> Result<NativeBuildReport, LlvmError> {
     let module = emit_llvm_module_with_options(root, resolver, opts)?;
-    let c_shim = emit_c_runtime_shim(root);
+    let c_shim = emit_c_runtime_shim_with_crypto(root, module.uses_crypto);
+    let crypto_lib = if module.uses_crypto {
+        Some(locate_crypto_rt_staticlib()?)
+    } else {
+        None
+    };
 
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -2594,14 +3027,21 @@ pub fn compile_to_native_with_options(
         }
     }
 
-    let output = Command::new("clang")
+    let mut clang = Command::new("clang");
+    clang
         .arg("-O2")
         .arg("-Wno-override-module")
         .arg(&ll_path)
-        .arg(&c_path)
-        .arg("-o")
-        .arg(out_path)
-        .output();
+        .arg(&c_path);
+    if let Some(ref lib_path) = crypto_lib {
+        clang
+            .arg(lib_path)
+            .arg("-lpthread")
+            .arg("-ldl")
+            .arg("-lm");
+    }
+    clang.arg("-o").arg(out_path);
+    let output = clang.output();
 
     let _ = std::fs::remove_file(&ll_path);
     let _ = std::fs::remove_file(&c_path);

@@ -2,8 +2,13 @@ use crate::hash::{decode_and_verify_canonical, CommittedProgram, DecodeError, HA
 use crate::interp::SubgraphResolver;
 use crate::ir::{EffectMask, NodeKind, SubgraphHash, Type};
 use crate::store::{Manifest, Store, StoreError};
+use binaric_crypto_rt::{
+    alg_name, ed25519_keygen, mldsa87_keygen, sha256_digest, sign_bundle_id, verify_bundle_id,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+use zeroize::Zeroizing;
 
 pub const BUNDLE_MAGIC: [u8; 8] = *b"BINARIC\0";
 pub const BUNDLE_VERSION: u16 = 1;
@@ -81,6 +86,81 @@ pub struct BundleSignature {
     pub sig: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureVerdict {
+    Valid,
+    Invalid,
+    UnknownAlg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedSignature {
+    pub alg: u16,
+    pub alg_name: String,
+    pub pubkey: Vec<u8>,
+    pub pubkey_sha256: String,
+    pub verdict: SignatureVerdict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedPubKey {
+    pub alg: u16,
+    pub pubkey: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleKeyFile {
+    pub format: String,
+    pub alg: String,
+    pub alg_id: u16,
+    pub pubkey_hex: String,
+    pub pubkey_sha256: String,
+    pub seckey_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundlePubKeyFile {
+    pub format: String,
+    pub alg: String,
+    pub alg_id: u16,
+    pub pubkey_hex: String,
+    pub pubkey_sha256: String,
+}
+
+impl BundlePubKeyFile {
+    pub fn to_trusted(&self) -> Result<TrustedPubKey, BundleError> {
+        if self.format != "binaric-pubkey-v1" {
+            return Err(BundleError::InvalidArgument(format!(
+                "unexpected public key format '{}'",
+                self.format
+            )));
+        }
+        let pubkey = decode_hex_bytes(&self.pubkey_hex).map_err(BundleError::InvalidArgument)?;
+        Ok(TrustedPubKey {
+            alg: self.alg_id,
+            pubkey,
+        })
+    }
+}
+
+impl BundleKeyFile {
+    #[allow(clippy::type_complexity)]
+    pub fn decoded_keys(&self) -> Result<(u16, Vec<u8>, Zeroizing<Vec<u8>>), BundleError> {
+        if self.format != "binaric-key-v1" {
+            return Err(BundleError::InvalidArgument(format!(
+                "unexpected secret key format '{}'",
+                self.format
+            )));
+        }
+        let pubkey = decode_hex_bytes(&self.pubkey_hex).map_err(BundleError::InvalidArgument)?;
+        let seckey = Zeroizing::new(
+            decode_hex_bytes(&self.seckey_hex).map_err(BundleError::InvalidArgument)?,
+        );
+        Ok((self.alg_id, pubkey, seckey))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
     pub objects_imported: usize,
@@ -149,6 +229,8 @@ pub enum BundleError {
     UnreachableObject(String),
     #[error("IMPORTS section mismatch against recomputed closure imports")]
     ImportsMismatch,
+    #[error("untrusted or invalid bundle signature: {0}")]
+    UntrustedSignature(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 }
@@ -408,6 +490,133 @@ fn parse_name_hash_section(
     Ok(out)
 }
 
+pub fn encode_hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return Err(format!("hex string has odd length {}", trimmed.len()));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for (i, pair) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(pair).map_err(|e| format!("invalid hex UTF-8: {e}"))?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| format!("invalid hex byte '{s}' at offset {i}"))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+pub fn parse_sig_alg_name(name: &str) -> Result<u16, BundleError> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ml-dsa-87" | "mldsa87" | "ml_dsa_87" => Ok(SIG_ALG_ML_DSA_87),
+        "ed25519" => Ok(SIG_ALG_ED25519),
+        other => Err(BundleError::InvalidArgument(format!(
+            "unknown signature algorithm '{other}' (expected 'ml-dsa-87' or 'ed25519')"
+        ))),
+    }
+}
+
+pub fn write_keypair_files(
+    prefix: &Path,
+    alg: u16,
+) -> Result<(BundleKeyFile, BundlePubKeyFile), BundleError> {
+    let alg_str = alg_name(alg).ok_or_else(|| {
+        BundleError::InvalidArgument(format!("unsupported keygen alg id 0x{alg:04x}"))
+    })?;
+    let (pubkey, seckey) = match alg {
+        SIG_ALG_ML_DSA_87 => mldsa87_keygen().map_err(BundleError::InvalidArgument)?,
+        SIG_ALG_ED25519 => ed25519_keygen(),
+        _ => unreachable!(),
+    };
+    let pubkey_hex = encode_hex_bytes(&pubkey);
+    let pubkey_sha256 = encode_hex_bytes(&sha256_digest(&pubkey));
+    let seckey_hex = Zeroizing::new(encode_hex_bytes(&seckey));
+
+    let sk_file = BundleKeyFile {
+        format: "binaric-key-v1".to_string(),
+        alg: alg_str.to_string(),
+        alg_id: alg,
+        pubkey_hex: pubkey_hex.clone(),
+        pubkey_sha256: pubkey_sha256.clone(),
+        seckey_hex: (*seckey_hex).clone(),
+    };
+    let pk_file = BundlePubKeyFile {
+        format: "binaric-pubkey-v1".to_string(),
+        alg: alg_str.to_string(),
+        alg_id: alg,
+        pubkey_hex,
+        pubkey_sha256,
+    };
+
+    let base_str = prefix.display().to_string();
+    let sk_path = Path::new(&format!("{base_str}.bkey.json")).to_path_buf();
+    let pk_path = Path::new(&format!("{base_str}.bpub.json")).to_path_buf();
+    if let Some(parent) = sk_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let sk_json = Zeroizing::new(
+        serde_json::to_string_pretty(&sk_file)
+            .map_err(|e| BundleError::InvalidArgument(e.to_string()))?,
+    );
+    let pk_json = serde_json::to_string_pretty(&pk_file)
+        .map_err(|e| BundleError::InvalidArgument(e.to_string()))?;
+
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&sk_path)?;
+        f.write_all(sk_json.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&sk_path, sk_json.as_bytes())?;
+    }
+    std::fs::write(&pk_path, pk_json)?;
+    Ok((sk_file, pk_file))
+}
+
+pub fn load_key_file(path: &Path) -> Result<BundleKeyFile, BundleError> {
+    let raw = std::fs::read_to_string(path)?;
+    serde_json::from_str(&raw)
+        .map_err(|e| BundleError::InvalidArgument(format!("invalid key file '{}': {e}", path.display())))
+}
+
+pub fn load_pubkey_file(path: &Path) -> Result<BundlePubKeyFile, BundleError> {
+    let raw = std::fs::read_to_string(path)?;
+    serde_json::from_str(&raw)
+        .map_err(|e| BundleError::InvalidArgument(format!("invalid public key file '{}': {e}", path.display())))
+}
+
+pub fn encode_signatures_section(sigs: &[BundleSignature]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(sigs.len() as u32).to_le_bytes());
+    for sig in sigs {
+        out.extend_from_slice(&sig.alg.to_le_bytes());
+        out.extend_from_slice(&(sig.pubkey.len() as u32).to_le_bytes());
+        out.extend_from_slice(&sig.pubkey);
+        out.extend_from_slice(&(sig.sig.len() as u32).to_le_bytes());
+        out.extend_from_slice(&sig.sig);
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct Bundle {
     pub bundle_version: u16,
@@ -419,6 +628,7 @@ pub struct Bundle {
     pub imports: Vec<(String, RootImports)>,
     pub names: Vec<BundleNameEntry>,
     pub signatures: Vec<BundleSignature>,
+    pub signature_verifications: Vec<VerifiedSignature>,
     pub meta: Option<String>,
     pub sidecars_present: Vec<String>,
     pub raw_bytes_len: usize,
@@ -429,16 +639,146 @@ impl Bundle {
         self.bundle_id.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    pub fn signature_status(&self) -> &'static str {
+    pub fn has_invalid_signature(&self) -> bool {
+        self.signature_verifications
+            .iter()
+            .any(|v| v.verdict == SignatureVerdict::Invalid)
+    }
+
+    pub fn verified_signers(&self) -> Vec<&VerifiedSignature> {
+        self.signature_verifications
+            .iter()
+            .filter(|v| v.verdict == SignatureVerdict::Valid)
+            .collect()
+    }
+
+    pub fn signature_status(&self) -> String {
         if self.signatures.is_empty() {
-            "unsigned"
-        } else {
-            "signature present, not verified (treated as unsigned)"
+            return "unsigned".to_string();
         }
+        if self.has_invalid_signature() {
+            return "invalid signature (treated as unsigned)".to_string();
+        }
+        let algs: BTreeSet<&str> = self
+            .verified_signers()
+            .into_iter()
+            .map(|v| v.alg_name.as_str())
+            .collect();
+        if !algs.is_empty() {
+            let joined: Vec<&str> = algs.into_iter().collect();
+            return format!("verified ({})", joined.join(", "));
+        }
+        "signature present, not verified (treated as unsigned)".to_string()
     }
 
     pub fn is_verified_signed(&self) -> bool {
-        false
+        !self.has_invalid_signature()
+            && self
+                .signature_verifications
+                .iter()
+                .any(|v| v.verdict == SignatureVerdict::Valid)
+    }
+
+    pub fn verify_against_trusted(
+        &self,
+        trusted: &[TrustedPubKey],
+    ) -> Result<Vec<VerifiedSignature>, BundleError> {
+        if self.has_invalid_signature() {
+            return Err(BundleError::UntrustedSignature(
+                "bundle contains an invalid signature".to_string(),
+            ));
+        }
+        let valid = self.verified_signers();
+        if valid.is_empty() {
+            return Err(BundleError::UntrustedSignature(
+                "bundle has no verified signature".to_string(),
+            ));
+        }
+        if trusted.is_empty() {
+            return Ok(valid.into_iter().cloned().collect());
+        }
+        let matched: Vec<VerifiedSignature> = valid
+            .into_iter()
+            .filter(|v| {
+                trusted
+                    .iter()
+                    .any(|t| t.alg == v.alg && t.pubkey == v.pubkey)
+            })
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return Err(BundleError::UntrustedSignature(
+                "bundle signature did not match any trusted public key".to_string(),
+            ));
+        }
+        Ok(matched)
+    }
+
+    pub fn sign_bundle_bytes(
+        raw: &[u8],
+        alg: u16,
+        pubkey: &[u8],
+        seckey: &[u8],
+    ) -> Result<(Vec<u8>, Self), BundleError> {
+        let existing = Self::from_bytes(raw)?;
+        if existing.has_invalid_signature() {
+            return Err(BundleError::UntrustedSignature(
+                "refusing to add signature to bundle with existing invalid signature".to_string(),
+            ));
+        }
+        let sig = sign_bundle_id(alg, seckey, &existing.bundle_id)
+            .map_err(BundleError::InvalidArgument)?;
+        if verify_bundle_id(alg, pubkey, &existing.bundle_id, &sig) != Some(true) {
+            return Err(BundleError::InvalidArgument(
+                "secret key does not match provided public key".to_string(),
+            ));
+        }
+
+        let mut sigs: Vec<BundleSignature> = existing
+            .signatures
+            .iter()
+            .filter(|s| !(s.alg == alg && s.pubkey == pubkey))
+            .cloned()
+            .collect();
+        sigs.push(BundleSignature {
+            alg,
+            pubkey: pubkey.to_vec(),
+            sig,
+        });
+
+        let mut extra = extract_preserved_ancillary(raw)?;
+        extra.push((SEC_SIGNATURES, encode_signatures_section(&sigs)));
+
+        let roots: Vec<(String, SubgraphHash)> = existing
+            .roots
+            .iter()
+            .map(|r| (r.name.clone(), r.hash))
+            .collect();
+        let names: Option<Vec<(String, SubgraphHash)>> = if existing.names.is_empty() {
+            None
+        } else {
+            Some(
+                existing
+                    .names
+                    .iter()
+                    .map(|n| (n.name.clone(), n.hash))
+                    .collect(),
+            )
+        };
+        let signed_bytes = Self::serialize_with_sections(
+            &roots,
+            &existing.objects,
+            names.as_deref(),
+            existing.meta.as_deref(),
+            &extra,
+        )?;
+        let parsed = Self::from_bytes(&signed_bytes)?;
+        if !parsed.is_verified_signed() {
+            return Err(BundleError::UntrustedSignature(
+                "newly signed bundle failed self-verification".to_string(),
+            ));
+        }
+        Ok((signed_bytes, parsed))
     }
 
     pub fn serialize(
@@ -855,6 +1195,26 @@ impl Bundle {
             Vec::new()
         };
 
+        let signature_verifications: Vec<VerifiedSignature> = signatures
+            .iter()
+            .map(|sig| {
+                let verdict = match verify_bundle_id(sig.alg, &sig.pubkey, &bundle_id, &sig.sig) {
+                    Some(true) => SignatureVerdict::Valid,
+                    Some(false) => SignatureVerdict::Invalid,
+                    None => SignatureVerdict::UnknownAlg,
+                };
+                VerifiedSignature {
+                    alg: sig.alg,
+                    alg_name: alg_name(sig.alg)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("0x{:04x}", sig.alg)),
+                    pubkey: sig.pubkey.clone(),
+                    pubkey_sha256: encode_hex_bytes(&sha256_digest(&sig.pubkey)),
+                    verdict,
+                }
+            })
+            .collect();
+
         let meta = if let Some((s, e)) = seen_kinds.get(&SEC_META).copied() {
             let s = std::str::from_utf8(&bytes[s..e])
                 .map_err(|_| BundleError::Hygiene("META section is not valid UTF-8".to_string()))?;
@@ -990,6 +1350,7 @@ impl Bundle {
             imports,
             names,
             signatures,
+            signature_verifications,
             meta,
             sidecars_present,
             raw_bytes_len: bytes.len(),
@@ -1299,7 +1660,7 @@ fn parse_signatures_section(bytes: &[u8]) -> Result<Vec<BundleSignature>, Bundle
             "SIGNATURES count {count} exceeds section length"
         )));
     }
-    let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let alg = cur.read_u16()?;
         let pk_len = cur.read_u32()? as usize;
@@ -1323,6 +1684,26 @@ fn parse_signatures_section(bytes: &[u8]) -> Result<Vec<BundleSignature>, Bundle
             "trailing {} byte(s) in SIGNATURES",
             cur.remaining()
         )));
+    }
+    Ok(out)
+}
+
+fn extract_preserved_ancillary(raw: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, BundleError> {
+    if raw.len() < 16 {
+        return Err(BundleError::InvalidMagic);
+    }
+    let section_count = u16::from_le_bytes([raw[14], raw[15]]) as usize;
+    let mut out = Vec::new();
+    for idx in 0..section_count {
+        let base = 16 + idx * 18;
+        let kind = u16::from_le_bytes([raw[base], raw[base + 1]]);
+        let offset = u64::from_le_bytes(raw[base + 2..base + 10].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(raw[base + 10..base + 18].try_into().unwrap()) as usize;
+        if !is_critical_section(kind)
+            && !matches!(kind, SEC_NAMES | SEC_SIGNATURES | SEC_META)
+        {
+            out.push((kind, raw[offset..offset + len].to_vec()));
+        }
     }
     Ok(out)
 }

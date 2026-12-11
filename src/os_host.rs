@@ -1,5 +1,6 @@
 use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, TraceRecord};
 use crate::ir::{ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
+use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -142,6 +143,7 @@ pub struct OsHost {
     udp_socks: BTreeMap<u64, UdpSocket>,
     scoped_policies: BTreeMap<u64, NetPolicy>,
     root_open_err: Option<i64>,
+    pub crypto_vault: KeyVault,
 }
 
 impl Default for OsHost {
@@ -172,6 +174,7 @@ impl OsHost {
             udp_socks: BTreeMap::new(),
             scoped_policies: BTreeMap::new(),
             root_open_err: None,
+            crypto_vault: KeyVault::new(),
         }
     }
 
@@ -200,6 +203,7 @@ impl Drop for OsHost {
         self.conns.clear();
         self.udp_socks.clear();
         self.scoped_policies.clear();
+        self.crypto_vault.clear();
     }
 }
 
@@ -357,6 +361,11 @@ impl HostEnv for OsHost {
             }
             ResourceId::Listener => {
                 self.listeners.remove(&token_id);
+            }
+            ResourceId::Key(alg) => {
+                if let Err(err) = self.crypto_vault.destroy_key(token_id, alg.wire_param()) {
+                    return (false, err);
+                }
             }
             _ => {}
         }
@@ -876,5 +885,102 @@ impl HostEnv for OsHost {
             }
             Err(e) => (false, Vec::new(), Vec::new(), 0, io_errno(&e)),
         }
+    }
+
+    fn crypto_random_bytes(&mut self, _rng_tok: u64, len: i64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.random_bytes(len) {
+            Ok(b) => (true, b, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sha256(&mut self, data: &[u8]) -> Vec<u8> {
+        self.crypto_vault.sha256(data)
+    }
+
+    fn crypto_keygen_mldsa87(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.keygen_mldsa87(new_tok) {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_mldsa87(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.sign_mldsa87(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_verify_mldsa87(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        self.crypto_vault.verify_mldsa87(pk, msg, sig)
+    }
+
+    fn crypto_keygen_ed25519(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.keygen_ed25519(new_tok) {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_ed25519(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.sign_ed25519(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_verify_ed25519(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        self.crypto_vault.verify_ed25519(pk, msg, sig)
+    }
+
+    fn crypto_keygen_aes256gcm(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        match self.crypto_vault.keygen_aes256gcm(new_tok) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, e),
+        }
+    }
+
+    fn crypto_aead_seal(
+        &mut self,
+        key_tok: u64,
+        nonce_tok: u64,
+        aad: &[u8],
+        pt: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.aead_seal(key_tok, nonce_tok, aad, pt) {
+            Ok(ct) => (true, ct, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_aead_open(
+        &mut self,
+        key_tok: u64,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.aead_open(key_tok, aad, sealed) {
+            Ok(pt) => (true, pt, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_keygen_hmac_sha256(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        match self.crypto_vault.keygen_hmac_sha256(new_tok) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, e),
+        }
+    }
+
+    fn crypto_hmac_sha256_sign(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.hmac_sha256_sign(key_tok, msg) {
+            Ok(tag) => (true, tag, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_hmac_sha256_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        self.crypto_vault.hmac_sha256_verify(key_tok, msg, tag)
     }
 }

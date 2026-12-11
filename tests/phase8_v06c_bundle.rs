@@ -657,8 +657,9 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
     let parsed_extra = Bundle::from_bytes(&extra_anc).unwrap();
     assert_eq!(
         parsed_extra.signature_status(),
-        "signature present, not verified (treated as unsigned)"
+        "invalid signature (treated as unsigned)"
     );
+    assert!(parsed_extra.has_invalid_signature());
     assert!(!parsed_extra.is_verified_signed());
     assert_eq!(parsed_extra.meta.as_deref(), Some("license=MIT"));
     assert!(parsed_extra

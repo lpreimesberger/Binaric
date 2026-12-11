@@ -62,6 +62,47 @@ jobs:
         run: cargo build --release -p binaric -p binaric-runtime
 
   # ---------------------------------------------------------------------------
+  # Committed BIRC images must match the current compiler. Rebuild the release
+  # binary, regenerate every checked-in .birc image deterministically, and fail
+  # if the working tree changed (stale images, or images created anew).
+  # ---------------------------------------------------------------------------
+  birc-images:
+    name: birc-images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p binaric
+
+      - name: Regenerate committed BIRC images and verify
+        run: |
+          set -euo pipefail
+
+          # ESP32-S3 apps: each .birc is compiled from its same-named .sexpr.
+          # A .sexpr with no matching .birc is not an image; skip it.
+          for src in firmware/esp32s3/apps/*.sexpr; do
+            img="${src%.sexpr}.birc"
+            [ -f "$img" ] || continue
+            target/release/binaric bytecode "$src" --emit "$img" > /dev/null
+          done
+
+          # RV32 QEMU fixtures: all written by one embed export.
+          target/release/binaric embed export firmware/rv32-qemu/fixtures
+
+          dirty="$(git status --porcelain -- firmware/esp32s3/apps firmware/rv32-qemu/fixtures)"
+          if [ -n "$dirty" ]; then
+            echo "$dirty"
+            git diff -- firmware/esp32s3/apps firmware/rv32-qemu/fixtures
+            echo "committed BIRC images are stale: rebuild binaric and regenerate them (see the birc-images job)"
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------------------
   # Cross-platform compile smoke test.
   #
   # The full `binaric` crate (and `binaric-runtime`) is portable now that

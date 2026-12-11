@@ -1852,6 +1852,8 @@ fn lower_region(
                     "cannot lower uncommitted Hole node {nid:?}"
                 )));
             }
+            // SSA aliases; nodes are emitted in topological order, which is the ordering.
+            NodeKind::Seq { .. } => inputs.clone(),
             NodeKind::PeriphCall { op, param } => {
                 return Err(LlvmError::Unsupported(format!(
                     "hardware contract {}({param}) has no native host target; use BIRC/embed",

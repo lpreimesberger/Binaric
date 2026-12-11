@@ -1109,6 +1109,14 @@ impl<'a> Compiler<'a> {
             NodeKind::Hole(_) => {
                 panic!("cannot compile uncommitted Hole node {nid:?}");
             }
+            // Free at run time: registers are single-assignment and code is emitted in
+            // topological order, so aliasing each output to its input register already puts
+            // every consumer of a `seq` output after every producer of a `seq` input.
+            NodeKind::Seq { .. } => {
+                for (i, &r) in in_regs.iter().enumerate() {
+                    self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), r);
+                }
+            }
         }
     }
 }
@@ -4686,6 +4694,7 @@ fn summarize_node(node: &Node) -> String {
         NodeKind::Inject { tag, .. } => format!("Inject({tag})"),
         NodeKind::Match { arms, .. } => format!("Match(arms={})", arms.len()),
         NodeKind::Hole(ty) => format!("Hole({ty:?})"),
+        NodeKind::Seq { types } => format!("Seq({})", types.len()),
     }
 }
 

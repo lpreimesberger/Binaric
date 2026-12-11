@@ -1928,6 +1928,8 @@ fn eval_region(
                     "cannot execute uncommitted Hole node {nid:?}"
                 )));
             }
+            // Nodes run in topological order, so this already happens after its inputs exist.
+            NodeKind::Seq { .. } => inputs.clone(),
         };
 
         node_outputs.insert(nid, outs);

@@ -41,9 +41,10 @@ Boot sequence (serial log):
 2. `install breathe_tick (wants pwm:0): REJECTED HwDenied { family: 3, instance: 0 }`.
 3. `install piano_tick (touch + audio + led): OK`: a subset of the grants is fine.
 4. `ota rogue_pin (wants pin 6): REJECTED PinDenied(6)`.
-5. `install keys_tick v1: OK (1495 B)`. Tick 0 clears the panel and draws five dim keys
+5. `install keys_tick v1: OK (1327 B)`. Tick 0 clears the panel and draws five dim keys
    (C D E G A, 62 px bands with 2 px gaps; high notes at the USB end). Each tick runs
-   touch -> draw -> LED -> 40 ms of the note. The pressed key is state: the app returns it
+   touch -> draw -> LED -> 40 ms of the note, with a `seq` at each hand-off between devices
+   (`apps/gen_keys.py` generates both versions). The pressed key is state: the app returns it
    (7 = none) and the host passes it back, so the app redraws only when it changes (the old
    key dim, the new one bright). Verified on the board: colours right, and the lit key is the
    one under the finger (MADCTL 0x08 lines the panel up with the touch controller).

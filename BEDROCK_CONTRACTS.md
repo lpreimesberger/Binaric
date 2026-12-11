@@ -215,10 +215,23 @@ Each cap is its own linear chain, so effects on **one** device are totally order
 **different** devices are not ordered at all: the graph says nothing about whether the LED write
 or the tone comes first, and the engines are free to pick (the BIRC scheduler ran a whole LED
 chain before the audio chain). When real-time order matters across devices, say it as data
-flow: feed one contract's output into the next one's input. The disco apps thread each step's
-`err` through `err & 0` into the next step's argument, which forces LED on, then the note, then
-LED off, then the rest, on every engine. That is honest but idiomatic. A first-class sequencing
-form (e.g. a `seq` node joining caps) is the cleaner fix and is on the list.
+flow, with **`seq`**: `((%l2 %a0) (seq %l1 %a))` is the identity on its inputs, but none of
+its outputs exists until all of its inputs do. Pass the next device's cap through a `seq` with
+the previous step's result, and the next call runs after the previous one, on every engine:
+
+```
+((%l1 %lok %le) (periph led_write 0 %l %rgb))
+((%l2 %a0) (seq %l1 %a))                 ; the audio cap, only once the LED is latched
+((%a1 %aok %ae) (periph tone_play 0 %a0 %freq %len %vol))
+```
+
+`seq` is a node (`NodeKind::Seq { types }`, canonical tag 10), so the order is part of the
+program's hash and shows in its graph. It is pure, keeps linear values linear (one in, one out
+each), and is free at run time: BIRC aliases registers (no opcode, so the `no_std` VM is
+unchanged) and LLVM aliases SSA values. Within one device, the cap chain already orders calls;
+`seq` is only needed at hand-offs between devices. (The disco and piano apps predate it and
+thread `err & 0` into the next step's argument instead; `keys_tick` uses `seq`: 1,327 B against
+1,495 B.)
 
 #### Device policy and OTA
 

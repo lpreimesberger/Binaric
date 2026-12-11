@@ -326,6 +326,14 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 let _ = write!(out, "({lhs} (bedrock {} {}))", id.name(), args.join(" "));
             }
         }
+        NodeKind::Seq { .. } => {
+            let args: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&src| format_src(prog, src))
+                .collect();
+            let _ = write!(out, "({lhs} (seq {}))", args.join(" "));
+        }
         NodeKind::PeriphCall { op, param } => {
             let args: Vec<String> = node
                 .inputs
@@ -1628,6 +1636,24 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_rparen()?;
                 (NodeKind::BedrockCall(id), inputs)
+            }
+            "seq" => {
+                let mut inputs = Vec::new();
+                let mut types = Vec::new();
+                while let Some(tok) = self.peek() {
+                    if tok.kind == TokenKind::RParen {
+                        break;
+                    }
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, ty) = self.resolve_val(scope, &v, l, c)?;
+                    inputs.push(src);
+                    types.push(ty);
+                }
+                if inputs.is_empty() {
+                    return Err(ParseError::at(hline, hcol, "seq needs at least one value".to_string()));
+                }
+                self.expect_rparen()?;
+                (NodeKind::Seq { types }, inputs)
             }
             "periph" => {
                 let (op_str, oline, ocol) = self.expect_atom("periph op")?;

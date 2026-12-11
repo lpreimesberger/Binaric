@@ -169,6 +169,15 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                     id.verify_cap_law();
                 }
                 NodeKind::PeriphCall { .. } => {}
+                NodeKind::Seq { types } => {
+                    if types.is_empty() || types.len() > u16::MAX as usize {
+                        return Err(CheckError::Structural(format!(
+                            "seq node {:?} must order 1..=65535 values, has {}",
+                            nid,
+                            types.len()
+                        )));
+                    }
+                }
                 NodeKind::Call {
                     target: _,
                     arg_types,
@@ -352,7 +361,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
 
             let enforce_flat_cap_conservation = match &node.kind {
                 NodeKind::BedrockCall(id) => !matches!(id.cap_law(), CapLaw::Destroy { .. }),
-                NodeKind::PeriphCall { .. } => true,
+                NodeKind::PeriphCall { .. } | NodeKind::Seq { .. } => true,
                 NodeKind::PrimOp(_) | NodeKind::Const(_) | NodeKind::Theta { .. } => true,
                 NodeKind::Call {
                     arg_types,

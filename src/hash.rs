@@ -148,6 +148,7 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
             NodeKind::Inject { variants, .. } => {
                 variants.iter().any(|fields| fields.iter().any(Type::is_linear))
             }
+            NodeKind::Seq { types } => types.iter().any(Type::is_linear),
             NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => false,
         };
         if intrinsically_live && live.insert(nid) {
@@ -455,6 +456,10 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             payload.extend_from_slice(cid);
             payload.extend_from_slice(&param.to_le_bytes());
             (9u8, payload)
+        }
+        NodeKind::Seq { types } => {
+            encode_type_slice(&mut payload, types);
+            (10u8, payload)
         }
         NodeKind::Gamma {
             forwarded_types,
@@ -1026,6 +1031,9 @@ fn decode_region(
                 let param = cursor.read_u16()?;
                 NodeKind::PeriphCall { op, param }
             }
+            10 => NodeKind::Seq {
+                types: decode_type_slice(cursor, 0)?,
+            },
             other => return Err(DecodeError::UnknownNodeKind(other)),
         };
 

@@ -1548,6 +1548,13 @@ pub enum NodeKind {
         output_types: Vec<Type>,
     },
     Hole(Type),
+    /// Ordering barrier: `(T0, .., Tn) -> (T0, .., Tn)`, the identity on every input, but no
+    /// output exists until every input does. Engines schedule by data flow, so anything that
+    /// consumes a `seq` output runs after everything that produced its inputs: this is how a
+    /// program orders effects on independent capabilities (`((%l2 %a2) (seq %l1 %a1))` hands
+    /// back the LED cap only once the audio step has run). Pure, free at run time, and linear
+    /// values pass through unchanged (one in, one out).
+    Seq { types: Vec<Type> },
 }
 
 /// v0.7b hardware contracts. Generic over the instance: the node carries `param` (pin,
@@ -1820,6 +1827,7 @@ impl Node {
             NodeKind::PrimOp(op) => op.input_types().to_vec(),
             NodeKind::BedrockCall(id) => id.input_types(),
             NodeKind::PeriphCall { op, param } => op.input_types(*param),
+            NodeKind::Seq { types } => types.clone(),
             NodeKind::Call { arg_types, .. } => arg_types.clone(),
             NodeKind::Gamma { forwarded_types, .. } => {
                 let mut v = Vec::with_capacity(1 + forwarded_types.len());
@@ -1850,6 +1858,7 @@ impl Node {
             NodeKind::PrimOp(op) => op.output_types().to_vec(),
             NodeKind::BedrockCall(id) => id.output_types(),
             NodeKind::PeriphCall { op, param } => op.output_types(*param),
+            NodeKind::Seq { types } => types.clone(),
             NodeKind::Call { result_types, .. } => result_types.clone(),
             NodeKind::Gamma { output_types, .. } => output_types.clone(),
             NodeKind::Theta { loop_types, .. } => loop_types.clone(),
@@ -2076,6 +2085,7 @@ impl Program {
             NodeKind::Const(_)
             | NodeKind::PrimOp(_)
             | NodeKind::Hole(_)
+            | NodeKind::Seq { .. }
             | NodeKind::Inject { .. } => EffectMask::PURE,
             NodeKind::BedrockCall(id) => id.effect(),
             NodeKind::PeriphCall { op, .. } => op.effect(),

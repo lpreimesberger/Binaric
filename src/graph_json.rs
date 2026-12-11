@@ -391,6 +391,10 @@ fn build_node_json(
             out.label = format!("match ({} arms)", variants.len());
             out.sum_type = Some(format_type(&Type::Sum(variants.clone())));
         }
+        NodeKind::Seq { types } => {
+            out.kind = "seq".to_string();
+            out.label = format!("seq ({})", types.len());
+        }
         NodeKind::Hole(ty) => {
             let ts = format_type(ty);
             out.kind = "hole".to_string();

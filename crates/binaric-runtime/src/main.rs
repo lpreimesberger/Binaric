@@ -80,6 +80,9 @@ fn help() -> String {
         "        --allow-http              Grant outbound HTTP",
         "        --allow-crypto            Grant crypto capability families",
         "        --allow-pin <n>           Grant a GPIO pin (repeatable)",
+        "        --allow-env <NAME>        Grant Cap<Env> over this variable (repeatable)",
+        "        --allow-exec <abs-path>   Grant Cap<Proc> for this program (repeatable)",
+        "        --exec-cwd <dir>          Working directory for spawned programs",
         "        --policy <device.json>    Enforce a device policy",
         "        --ota-stage <out.bnr>     Stage an accepted OTA update",
         "        --trust <key.bpub.json>   Trust a bundle signing public key (repeatable)",
@@ -136,6 +139,8 @@ fn grant_hint(cap: &str) -> &'static str {
         "http" => "--allow-http",
         "public_rng" | "key_rng" | "nonce_counter" => "--allow-crypto",
         c if c.starts_with("pin:") => "--allow-pin <n>",
+        "env" => "--allow-env <NAME>",
+        "proc" => "--allow-exec <abs-path>",
         _ => "(no grant flag supported in this runtime)",
     }
 }
@@ -317,6 +322,9 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let mut grant_http = false;
     let mut grant_crypto = false;
     let mut granted_pins: Vec<u16> = Vec::new();
+    let mut allow_env: Vec<String> = Vec::new();
+    let mut allow_exec: Vec<PathBuf> = Vec::new();
+    let mut exec_cwd: Option<PathBuf> = None;
     let mut policy_path: Option<PathBuf> = None;
     let mut ota_stage: Option<PathBuf> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
@@ -372,6 +380,24 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("invalid --allow-pin '{raw_pin}': {e}"))?;
                 granted_pins.push(pin);
             }
+            "--allow-env" => {
+                let name = take_value(args, &mut i, "--allow-env")?;
+                if name.is_empty() || name.contains('=') || name.contains('\0') {
+                    return Err(format!("invalid --allow-env name '{name}'"));
+                }
+                allow_env.push(name);
+            }
+            "--allow-exec" => {
+                let p = PathBuf::from(take_value(args, &mut i, "--allow-exec")?);
+                if !p.is_absolute() {
+                    return Err(format!(
+                        "--allow-exec '{}' must be an absolute path",
+                        p.display()
+                    ));
+                }
+                allow_exec.push(p);
+            }
+            "--exec-cwd" => exec_cwd = Some(PathBuf::from(take_value(args, &mut i, "--exec-cwd")?)),
             "--trust" => trust_paths.push(PathBuf::from(take_value(args, &mut i, "--trust")?)),
             "--require-signed" => {
                 require_signed = true;
@@ -463,6 +489,13 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
         granted.insert("key_rng".to_string());
         granted.insert("nonce_counter".to_string());
     }
+    // v0.10: `Cap<Env>` / `Cap<Proc>` are granted only with a non-empty allowlist.
+    if !allow_env.is_empty() {
+        granted.insert("env".to_string());
+    }
+    if !allow_exec.is_empty() {
+        granted.insert("proc".to_string());
+    }
 
     let mut missing: Vec<String> = Vec::new();
     let mut seen_missing = BTreeSet::new();
@@ -512,6 +545,12 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     host.trace_out_path = trace_out;
     host.ota_policy = policy;
     host.ota_stage_path = ota_stage;
+    host = host
+        .with_env_allow(&allow_env)
+        .with_exec_allow(allow_exec)?;
+    if let Some(dir) = exec_cwd {
+        host = host.with_exec_cwd(dir);
+    }
     if let Some(ref kv_path) = kv_spec {
         if kv_path != ":memory:" && Path::new(kv_path).exists() {
             let kv_raw = fs::read(kv_path)

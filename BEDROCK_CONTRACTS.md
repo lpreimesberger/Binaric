@@ -406,10 +406,54 @@ RVSDG already leaves independent nodes unordered, so pure data parallelism needs
 - **Engines.** Both std engines share one scheduler (`interp::run_par`). interp: one scoped thread per branch (8 MiB stack). BIRC: each branch compiles to its own frame after the root `Return`, with its own register file; `Par` (opcode 33: `u16` count, then per branch `u32 entry_pc`, `u16 nregs`, `u16`-counted arg and dst register lists) runs the frames the same way. `no_std` VM: validates and runs the frames in index order as sub-frames on its register window (one level of `MAX_CALL_DEPTH` each; no allocation; about 1.8 KB of flash), sharing one fuel counter, which charges the same as the rule above. It stops at the first failing branch (there is no child host to rejoin), so later branches' effects do not happen; results, effects and fuel on success match BIRC. LLVM: refuses `par` for now.
 - **Not in v0.9a.** No channels and no detached tasks: `par` is fork-join, so a server cannot yet hand each accepted connection to a task that outlives the accept loop (content-addressed calls cannot recurse, so a recursive `par` is not available either).
 
-### Next: channels and tasks (v0.9b, design pending)
+### Channels and tasks (v0.9b)
 
-- **Channels.** `chan_new` mints a linear `Tx`/`Rx` pair; `send`/`recv` carry copy values (`Bytes` first). With `par`, this gives pipelines between branches. A `recv` blocks, so on a sequential schedule it can deadlock; the plan is runtime detection (`EDEADLK`) when every branch is blocked.
-- **Tasks.** A detached `spawn` of a subgraph that takes caps (for example a `Cap<Conn>`) and returns none, joined by the host at exit: the per-connection server. Needs a `Cap<Sched>` root cap so policy can bound it.
+> **Status: design, v0.9b.**
+
+`par` is fork-join: it cannot hand each accepted connection to a handler that outlives the accept loop, and its branches cannot talk to each other except through the world. v0.9b adds both, behind one new root capability.
+
+**`Cap<Sched>`** (simple cap code 21, effect bit `SCHED` = `1 << 10`, granted at entry like `Cap<Net>`; `cloud audit --deny sched`) is the authority to create channels and spawn tasks. Host policy bounds both: a host may refuse with `EAGAIN` (11).
+
+#### Channels
+
+A channel is a FIFO of `Bytes` (copy values; caps do not travel in v0.9b). Its ends are derived caps: `Cap<Tx>` (code 22) and `Cap<Rx>` (code 23). Many senders, one receiver.
+
+| Contract | Signature | Law | Effect |
+| :--- | :--- | :--- | :--- |
+| `chan_new` | `(Cap<Sched>) -> (Cap<Sched>, Sum[(Cap<Tx>, Cap<Rx>), (I64 err)])` | `MintDerived{Sched -> Tx, Rx}` (two children) | `SCHED` |
+| `tx_dup` | `(Cap<Tx>) -> (Cap<Tx>, Sum[(Cap<Tx>), (I64 err)])` | `MintDerived{Tx -> Tx}` | `SCHED` |
+| `chan_send` | `(Cap<Tx>, Bytes) -> (Cap<Tx>, Bool ok, I64 err)` | `Preserve` | `SCHED` |
+| `chan_recv` | `(Cap<Rx>) -> (Cap<Rx>, Bool ok, Bytes, I64 err)` | `Preserve` | `SCHED` |
+| `tx_close` | `(Cap<Tx>) -> Sum[(), (Cap<Tx>, I64 err)]` | `Destroy{Tx}` | `SCHED` |
+| `rx_close` | `(Cap<Rx>) -> Sum[(), (Cap<Rx>, I64 err)]` | `Destroy{Rx}` | `SCHED` |
+
+- **`chan_send` never blocks.** The queue is unbounded up to a host limit (`OsHost`: 4096 messages or 64 MiB queued); past it, `ENOBUFS` (105). After `rx_close`, `EPIPE` (32).
+- **`chan_recv` blocks** until a message arrives (`ok`, the message, `err` 0). Once every `Tx` of the channel is closed and the queue is drained it returns `ok = false`, `err = EPIPE`: end of stream. Messages from one `Tx` arrive in send order; messages from different `Tx`s interleave in arrival order.
+- **Deadlock is an error, not a hang** (`EDEADLK`, 35). The host counts the program's **runnable** threads: the root, every concurrent `par` branch and every task holding a host. A thread blocked in `chan_recv` is not runnable; a parent waiting at a `par` join is not runnable until its last forked branch finishes, which hands its count straight back to the parent (no instant where both are zero). A thread blocked in any other host call (`conn_read`, `sleep_ms`) stays runnable: the world can wake it. When the runnable count reaches zero while a receiver is blocked, nothing can ever send, so every blocked `chan_recv` returns `ok = false`, `err = EDEADLK`. A single-threaded host (sequential schedule) has one runnable thread, so `chan_recv` on an empty queue whose channel still has a live `Tx` returns `EDEADLK` at once. Engines report the thread lifecycle to the host with two `HostEnv` hooks (default no-ops): `sched_wait(forked)` when a thread starts waiting on `forked` concurrent branches at a `par`, and `sched_done()` when a branch, task or the root's graph code finishes.
+- **Forking.** `Tx`/`Rx` tokens move to child hosts like any cap; the queue itself is shared between all hosts that hold an end of it (`Arc`), so a `par` branch can feed another. This is the only host state that children share, and it is a queue whose ends are linear.
+
+#### Tasks
+
+`NodeKind::Spawn { target: SubgraphHash, arg_types: Vec<Type>, effects: EffectMask }` (hash node tag 12) starts a **detached task** running the subgraph `target` on its arguments:
+
+```
+((%s1 %r) (spawn @handle %s %conn %tx))
+;; inputs:  Cap<Sched>, then arg_types
+;; outputs: Cap<Sched>, Sum[(), (arg_types..., I64 err)]
+```
+
+- **The task returns nothing.** `target` must take `arg_types` and return `()`, so by exact linearity every cap moved into a task is consumed there: a task closes its `Conn`, its `Tx` and so on. Root caps that cannot be destroyed (`Stdout`, `Sched`) therefore cannot be given to a task. A task reports through a channel; the root holds `Stdout` and prints.
+- **Spawn never loses authority.** If the host refuses (`EAGAIN` at its task limit, `ENOSYS` with no scheduler) the failure arm hands every argument back with the errno, as `MintDerived` contracts return their parent.
+- **Lifetime is the program's.** A task runs until its graph returns; the run (`exec`) returns only after the root and every task have finished. Each task's child host is joined back into the root host after the root finishes, in spawn order. A task's error does not change the program's results: it is reported through `HostEnv::task_failed(seq, message)` (default no-op; `OsHost` prints it to stderr and records it), where `seq` is the task's spawn number.
+- **Fuel.** A task starts with the spawner's remaining fuel at the spawn and is not charged back (it is detached); `spawn` itself costs 1.
+- **Schedules.** A host that forks runs each task on its own thread. A host that cannot fork runs the task to completion inside `spawn`, before `spawn` returns (the sequential schedule: a per-connection server still works, one connection at a time). The `no_std` VM always does the latter; its default host answers the channel contracts with `ENOSYS`. LLVM refuses `spawn` and the channel caps.
+- **Recursion stays impossible** (content addressing), and a task cannot spawn: it would need `Cap<Sched>`, which it cannot return. Nested scheduling waits for a derived scheduler cap.
+
+**Wire.** BIRC bedrock ops 53-58 (`chan_new`, `tx_dup`, `chan_send`, `chan_recv`, `tx_close`, `rx_close`); BIRC opcode 34 `Spawn`.
+
+### Next
+
+- **Caps over channels** (move semantics), typed messages beyond `Bytes`, `select` over several `Rx`.
 - **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
 - **Atomics:** avoid; channels first.
 
@@ -479,7 +523,8 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.8a: Buf** | Linear mutable byte buffer: 8 primops, in place in the `no_std` arena, consumer tie-break in canonicalization; LLVM refuses it for now |
 | **v0.8b: TLS** | Sealed `tls_connect`/`tls_accept`/`tls_read`/`tls_write`/`tls_close` over `Cap<Conn>` (rustls, hybrid PQ key exchange); host-configured trust and identity |
 | **v0.9a: par** | Structured fork-join `par` node; cap partitioning is the race checker; concurrent on interp/BIRC via host `par_fork`/`par_join`, sequential elsewhere |
-| **later** | channels and detached tasks (v0.9b), async/`Pending`, `proc_spawn`, `env_get`, GPU |
+| **v0.9b: channels, tasks** | `Cap<Sched>`; `Bytes` channels with linear `Tx`/`Rx` ends; detached `spawn` of a subgraph that consumes its caps; deadlock is `EDEADLK`, not a hang |
+| **later** | caps over channels, `select`, async/`Pending`, `proc_spawn`, `env_get`, GPU |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 

@@ -442,12 +442,12 @@ A channel is a FIFO of `Bytes` (copy values; caps do not travel in v0.9b). Its e
 ;; outputs: Cap<Sched>, Sum[(), (arg_types..., I64 err)]
 ```
 
-- **The task returns nothing.** `target` must take `arg_types` and return `()`, so by exact linearity every cap moved into a task is consumed there: a task closes its `Conn`, its `Tx` and so on. Root caps that cannot be destroyed (`Stdout`, `Sched`) therefore cannot be given to a task. A task reports through a channel; the root holds `Stdout` and prints.
+- **A task's results go to the host**, as the root's do. `target` takes `arg_types` and may return anything; nobody receives the values. When the task finishes the host **reclaims** every cap among its results (`HostEnv::reclaim(caps)`, default no-op; `OsHost` drops the state, closing sockets and channel ends, so a reclaimed `Tx` counts as closed) and discards the rest. This is what makes tasks writable at all: a fallible close (`conn_close`, `tx_close`) hands its cap back on failure, and exact linearity needs somewhere to put it. A task reports through a channel; whoever holds `Stdout` prints.
 - **Spawn never loses authority.** If the host refuses (`EAGAIN` at its task limit, `ENOSYS` with no scheduler) the failure arm hands every argument back with the errno, as `MintDerived` contracts return their parent.
 - **Lifetime is the program's.** A task runs until its graph returns; the run (`exec`) returns only after the root and every task have finished. Each task's child host is joined back into the root host after the root finishes, in spawn order. A task's error does not change the program's results: it is reported through `HostEnv::task_failed(seq, message)` (default no-op; `OsHost` prints it to stderr and records it), where `seq` is the task's spawn number.
 - **Fuel.** A task starts with the spawner's remaining fuel at the spawn and is not charged back (it is detached); `spawn` itself costs 1.
 - **Schedules.** A host that forks runs each task on its own thread. A host that cannot fork runs the task to completion inside `spawn`, before `spawn` returns (the sequential schedule: a per-connection server still works, one connection at a time). The `no_std` VM always does the latter; its default host answers the channel contracts with `ENOSYS`. LLVM refuses `spawn` and the channel caps.
-- **Recursion stays impossible** (content addressing), and a task cannot spawn: it would need `Cap<Sched>`, which it cannot return. Nested scheduling waits for a derived scheduler cap.
+- **Recursion stays impossible** (content addressing), but a task handed `Cap<Sched>` can spawn and make channels; authority moves with the linear cap, so the spawner gives it up.
 
 **Wire.** BIRC bedrock ops 53-58 (`chan_new`, `tx_dup`, `chan_send`, `chan_recv`, `tx_close`, `rx_close`); BIRC opcode 34 `Spawn`.
 

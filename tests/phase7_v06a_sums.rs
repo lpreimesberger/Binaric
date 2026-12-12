@@ -154,6 +154,9 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
             ResourceId::Sched => EmbedResourceId::Sched,
             ResourceId::Tx => EmbedResourceId::Tx,
             ResourceId::Rx => EmbedResourceId::Rx,
+            ResourceId::Env => EmbedResourceId::Env,
+            ResourceId::Proc => EmbedResourceId::Proc,
+            ResourceId::Child => EmbedResourceId::Child,
             ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
                 binaric::ir::KeyAlg::MlDsa87 => binaric_embed::KeyAlg::MlDsa87,
                 binaric::ir::KeyAlg::Ed25519 => binaric_embed::KeyAlg::Ed25519,

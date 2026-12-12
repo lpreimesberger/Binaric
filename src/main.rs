@@ -112,7 +112,7 @@ fn usage() -> String {
         "  binaric run <file.sexpr> <n>",
         "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -279,6 +279,8 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "kv" => "--kv <path|:memory:>",
         "http" => "--allow-http",
         "public_rng" | "key_rng" | "nonce_counter" => "--allow-crypto",
+        "env" => "--allow-env <NAME>",
+        "proc" => "--allow-exec <abs-path>",
         c if c.starts_with("pin:") => "--allow-pin <n>",
         c if c.starts_with("pwm:")
             || c.starts_with("i2c:")
@@ -339,6 +341,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut fixed_clock_ms: Option<i64> = None;
     let mut trace_out: Option<PathBuf> = None;
     let mut no_fastpath = false;
+    let mut allow_env: Vec<String> = Vec::new();
+    let mut allow_exec: Vec<PathBuf> = Vec::new();
+    let mut exec_cwd: Option<PathBuf> = None;
     let mut pos_args: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -456,6 +461,37 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 granted_pins.push(pin);
                 i += 2;
             }
+            "--allow-env" => {
+                let name = args.get(i + 1).ok_or_else(|| {
+                    "--allow-env requires an environment variable name".to_string()
+                })?;
+                if name.is_empty() || name.contains('=') || name.contains('\0') {
+                    return Err(format!("invalid --allow-env name '{name}'"));
+                }
+                allow_env.push(name.clone());
+                i += 2;
+            }
+            "--allow-exec" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--allow-exec requires an absolute program path".to_string())?;
+                let p = PathBuf::from(p);
+                if !p.is_absolute() {
+                    return Err(format!(
+                        "--allow-exec '{}' must be an absolute path",
+                        p.display()
+                    ));
+                }
+                allow_exec.push(p);
+                i += 2;
+            }
+            "--exec-cwd" => {
+                let d = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--exec-cwd requires a directory path".to_string())?;
+                exec_cwd = Some(PathBuf::from(d));
+                i += 2;
+            }
             "--trust" => {
                 let p = args
                     .get(i + 1)
@@ -564,6 +600,13 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
         granted.insert("key_rng".to_string());
         granted.insert("nonce_counter".to_string());
     }
+    // v0.10: `Cap<Env>` / `Cap<Proc>` are granted only with a non-empty allowlist.
+    if !allow_env.is_empty() {
+        granted.insert("env".to_string());
+    }
+    if !allow_exec.is_empty() {
+        granted.insert("proc".to_string());
+    }
 
     let mut missing: Vec<String> = Vec::new();
     let mut seen_missing = BTreeSet::new();
@@ -613,6 +656,12 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     host.trace_out_path = trace_out;
     host.ota_policy = policy;
     host.ota_stage_path = ota_stage;
+    host = host
+        .with_env_allow(&allow_env)
+        .with_exec_allow(allow_exec)?;
+    if let Some(dir) = exec_cwd {
+        host = host.with_exec_cwd(dir);
+    }
     for ca in &tls_cas {
         host = host.with_tls_ca_pem(ca)?;
     }

@@ -120,6 +120,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Sched => EmbedResourceId::Sched,
         ResourceId::Tx => EmbedResourceId::Tx,
         ResourceId::Rx => EmbedResourceId::Rx,
+        ResourceId::Env => EmbedResourceId::Env,
+        ResourceId::Proc => EmbedResourceId::Proc,
+        ResourceId::Child => EmbedResourceId::Child,
         ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
             KeyAlg::MlDsa87 => EmbedKeyAlg::MlDsa87,
             KeyAlg::Ed25519 => EmbedKeyAlg::Ed25519,

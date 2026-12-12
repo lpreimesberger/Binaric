@@ -284,6 +284,170 @@ impl Sched {
     }
 }
 
+// ---- v0.10 environment and processes -------------------------------------------------
+//
+// `env_get` reads a start-time snapshot of allowlisted names only. `proc_spawn` runs an
+// allowlisted absolute path (no shell, no `PATH`) with a cleared environment, piped stdin
+// and stdout and inherited stderr. Each child's stdout is drained by a background thread
+// into a bounded buffer (`CHILD_STDOUT_MAX`), so a child that prints a lot before reading
+// its input never deadlocks the natural write-close-read program.
+
+const EACCES: i64 = 13;
+
+/// v0.10: most stdout bytes buffered per child before the drain thread stops reading (the
+/// child then blocks on a full pipe until `child_read` frees space).
+pub const CHILD_STDOUT_MAX: usize = 64 << 20;
+/// Bytes the drain thread reads from a child's stdout per `read`.
+const CHILD_DRAIN_CHUNK: usize = 64 * 1024;
+/// Most bytes one `child_read` returns (as `conn_read`).
+const CHILD_READ_MAX: usize = 16 * 1024 * 1024;
+
+/// One `--allow-exec` entry: the path as given and, if it existed when the host was
+/// built, its canonical form. Only canonical forms authorize a spawn; the literal form
+/// only turns a missing allowlisted program into `ENOENT` instead of `EACCES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecAllow {
+    literal: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct DrainState {
+    buf: VecDeque<u8>,
+    /// The child's stdout reached end of file (or failed; see `err`).
+    eof: bool,
+    /// A read error on the pipe, reported by `child_read` once the buffer is empty.
+    err: Option<i64>,
+    /// The host gave up on this child (waited, reclaimed or dropped): stop reading.
+    abandoned: bool,
+    /// `child_wait` is waiting: keep reading but throw the bytes away, so a child still
+    /// printing can finish (neither blocked on a full buffer nor killed by `SIGPIPE`).
+    discard: bool,
+}
+
+/// The buffer a child's stdout is drained into, shared by the drain thread and the host.
+#[derive(Default)]
+struct Drain {
+    st: Mutex<DrainState>,
+    cv: Condvar,
+}
+
+impl Drain {
+    fn discard(&self) {
+        let mut st = lock(&self.st);
+        st.discard = true;
+        st.buf = VecDeque::new();
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    fn abandon(&self) {
+        lock(&self.st).abandoned = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Body of a child's stdout drain thread.
+fn drain_stdout(mut out: std::process::ChildStdout, drain: Arc<Drain>) {
+    let mut chunk = vec![0u8; CHILD_DRAIN_CHUNK];
+    loop {
+        match out.read(&mut chunk) {
+            Ok(0) => {
+                lock(&drain.st).eof = true;
+                drain.cv.notify_all();
+                return;
+            }
+            Ok(n) => {
+                let mut st = lock(&drain.st);
+                if st.discard {
+                    continue;
+                }
+                while !st.abandoned && !st.discard && st.buf.len() + n > CHILD_STDOUT_MAX {
+                    st = drain.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.abandoned {
+                    // Dropping the read end lets a still-writing child see EPIPE.
+                    return;
+                }
+                if st.discard {
+                    continue;
+                }
+                st.buf.extend(&chunk[..n]);
+                drop(st);
+                drain.cv.notify_all();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                let mut st = lock(&drain.st);
+                st.err = Some(errno_of(&e));
+                st.eof = true;
+                drop(st);
+                drain.cv.notify_all();
+                return;
+            }
+        }
+    }
+}
+
+/// One running child behind a `Cap<Child>` token.
+struct ChildProc {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    drain: Arc<Drain>,
+}
+
+impl ChildProc {
+    /// Kill (if still running) and reap; the drain thread is told to stop. Used for
+    /// children nobody waited for (reclaimed caps, a dropped host): no zombie outlives the
+    /// host. The drain thread is detached, not joined: a grandchild may still hold the
+    /// stdout pipe open, and the host must not block on it.
+    fn kill_and_reap(mut self) {
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.drain.abandon();
+    }
+}
+
+/// `status` for `child_wait`: the exit code, or `128 + signal` if a signal ended the child.
+fn exit_status_code(st: std::process::ExitStatus) -> i64 {
+    if let Some(c) = st.code() {
+        return i64::from(c);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = st.signal() {
+            return 128 + i64::from(sig);
+        }
+    }
+    -1
+}
+
+#[cfg(unix)]
+fn os_from_bytes(raw: &[u8]) -> Result<std::ffi::OsString, i64> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::OsStr::from_bytes(raw).to_os_string())
+}
+
+#[cfg(not(unix))]
+fn os_from_bytes(raw: &[u8]) -> Result<std::ffi::OsString, i64> {
+    std::str::from_utf8(raw)
+        .map(std::ffi::OsString::from)
+        .map_err(|_| EINVAL)
+}
+
+#[cfg(unix)]
+fn os_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    s.to_string_lossy().into_owned().into_bytes()
+}
+
 /// Where this host sits in the scheduler registry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum SchedRole {
@@ -366,6 +530,15 @@ pub struct OsHost {
     /// `spawn_allowed` admitted a task (and reserved a `live_tasks` slot): the next
     /// `par_fork` on this host forks that task.
     next_fork_is_task: bool,
+    /// v0.10: the environment snapshot `env_get` reads (allowlisted names that were set
+    /// when `with_env_allow` ran). Read-only config, shared with `par` children.
+    env_snapshot: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// v0.10: the exec allowlist (`with_exec_allow`). Read-only config, shared.
+    exec_allow: Arc<Vec<ExecAllow>>,
+    /// v0.10: children's working directory (`with_exec_cwd`); `None` is the host's cwd.
+    exec_cwd: Option<PathBuf>,
+    /// v0.10: running children by `Cap<Child>` token.
+    children: BTreeMap<u64, ChildProc>,
 }
 
 /// Host state that is one object behind every cap of its family, so it cannot be split per
@@ -458,6 +631,106 @@ impl OsHost {
             sched_counted: true,
             open_group: None,
             next_fork_is_task: false,
+            env_snapshot: Arc::new(BTreeMap::new()),
+            exec_allow: Arc::new(Vec::new()),
+            exec_cwd: None,
+            children: BTreeMap::new(),
+        }
+    }
+
+    /// v0.10: let `env_get` see `names`. Each listed name is read from this process's
+    /// environment now, once; later changes are not seen. A listed name that is unset
+    /// reads as not found, like an unlisted one. Repeated calls add names. No wildcard.
+    pub fn with_env_allow<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let snap = Arc::make_mut(&mut self.env_snapshot);
+        for name in names {
+            let name = name.as_ref();
+            if let Some(v) = std::env::var_os(name) {
+                snap.insert(os_to_bytes(name), os_to_bytes(&v));
+            }
+        }
+        self
+    }
+
+    /// v0.10: let `proc_spawn` start the programs at `paths` (absolute; a relative entry
+    /// is an error). Each is canonicalized now: a symlink on the list authorizes its
+    /// target, never itself, and a program reached through any path that canonicalizes
+    /// to a listed target is allowed. An entry that does not exist yet authorizes nothing;
+    /// spawning it by its literal path is `ENOENT` rather than `EACCES`. Repeated calls add.
+    pub fn with_exec_allow<I, P>(mut self, paths: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        let list = Arc::make_mut(&mut self.exec_allow);
+        for p in paths {
+            let literal: PathBuf = p.into();
+            if !literal.is_absolute() {
+                return Err(format!(
+                    "exec allowlist entry '{}' must be an absolute path",
+                    literal.display()
+                ));
+            }
+            let canonical = std::fs::canonicalize(&literal).ok();
+            list.push(ExecAllow { literal, canonical });
+        }
+        Ok(self)
+    }
+
+    /// v0.10: the working directory every child starts in (default: the host's cwd).
+    pub fn with_exec_cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.exec_cwd = Some(dir.into());
+        self
+    }
+
+    /// v0.10 diagnostics: process ids of the children this host still holds (spawned,
+    /// not yet waited or reclaimed), in token order.
+    pub fn child_pids(&self) -> Vec<u32> {
+        self.children.values().map(|c| c.child.id()).collect()
+    }
+
+    /// v0.10: where `exe` may be started from, or the errno refusing it. `exe` must be
+    /// absolute (`EINVAL`); its canonical form must equal a listed entry's canonical form
+    /// (`EACCES`). If `exe` cannot be canonicalized, it is `ENOENT` (or the OS errno) only
+    /// when `exe` itself is literally on the list; otherwise `EACCES`, so a program cannot
+    /// probe the filesystem outside its allowlist.
+    fn exec_resolve(&self, exe: &[u8]) -> Result<PathBuf, i64> {
+        if exe.contains(&0) {
+            return Err(EINVAL);
+        }
+        let path = PathBuf::from(os_from_bytes(exe)?);
+        if !path.is_absolute() {
+            return Err(EINVAL);
+        }
+        match std::fs::canonicalize(&path) {
+            Ok(canon) => {
+                if self
+                    .exec_allow
+                    .iter()
+                    .any(|a| a.canonical.as_deref() == Some(canon.as_path()))
+                {
+                    Ok(canon)
+                } else {
+                    Err(EACCES)
+                }
+            }
+            Err(e) => {
+                if self.exec_allow.iter().any(|a| a.literal == path) {
+                    Err(errno_of(&e))
+                } else {
+                    Err(EACCES)
+                }
+            }
+        }
+    }
+
+    fn kill_children(&mut self) {
+        for (_, c) in std::mem::take(&mut self.children) {
+            c.kill_and_reap();
         }
     }
 
@@ -631,6 +904,7 @@ impl Drop for OsHost {
         self.udp_socks.clear();
         self.scoped_policies.clear();
         self.crypto_vault.clear();
+        self.kill_children();
     }
 }
 
@@ -946,6 +1220,11 @@ impl HostEnv for OsHost {
             }
             ResourceId::Listener => {
                 self.listeners.remove(&token_id);
+            }
+            ResourceId::Child => {
+                if let Some(c) = self.children.remove(&token_id) {
+                    c.kill_and_reap();
+                }
             }
             ResourceId::Key(alg) => {
                 if let Err(err) = self.crypto_vault.destroy_key(token_id, alg.wire_param()) {
@@ -1759,6 +2038,155 @@ impl HostEnv for OsHost {
         self.collect_task_failures();
     }
 
+    // v0.10 environment and processes.
+
+    /// Root cap: like `net_connect`, the `Env` token is not checked; authority is the
+    /// allowlist the host was built with.
+    fn env_get(&mut self, _env_tok: u64, name: &[u8]) -> Option<Vec<u8>> {
+        self.env_snapshot.get(name).cloned()
+    }
+
+    fn proc_spawn(
+        &mut self,
+        _proc_tok: u64,
+        child_tok: u64,
+        exe: &[u8],
+        argv: &[u8],
+        env: &[u8],
+    ) -> Result<(), i64> {
+        let (argv, env) = crate::interp::parse_spawn_args(argv, env)?;
+        let exe_path = self.exec_resolve(exe)?;
+        let mut cmd = std::process::Command::new(&exe_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // argv[0] is `exe` as the program wrote it, not its canonical form.
+            cmd.arg0(os_from_bytes(exe)?);
+        }
+        for a in &argv {
+            cmd.arg(os_from_bytes(a)?);
+        }
+        cmd.env_clear();
+        for e in &env {
+            let eq = e.iter().position(|&b| b == b'=').ok_or(EINVAL)?;
+            cmd.env(os_from_bytes(&e[..eq])?, os_from_bytes(&e[eq + 1..])?);
+        }
+        if let Some(dir) = &self.exec_cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit());
+        let mut child = cmd.spawn().map_err(|e| errno_of(&e))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let drain = Arc::new(Drain::default());
+        let d2 = Arc::clone(&drain);
+        let spawned = std::thread::Builder::new()
+            .name("binaric-child-stdout".to_string())
+            .spawn(move || drain_stdout(stdout, d2));
+        if let Err(e) = spawned {
+            let err = errno_of(&e);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if err == EINVAL { EAGAIN } else { err });
+        }
+        self.children.insert(
+            child_tok,
+            ChildProc {
+                child,
+                stdin,
+                drain,
+            },
+        );
+        Ok(())
+    }
+
+    fn child_write(&mut self, child_tok: u64, data: &[u8]) -> Result<i64, i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(EBADF)?;
+        let Some(stdin) = c.stdin.as_mut() else {
+            return Err(EPIPE);
+        };
+        if data.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match stdin.write(data) {
+                Ok(n) => return Ok(n as i64),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(errno_of(&e)),
+            }
+        }
+    }
+
+    /// Closing an already-closed stdin is a no-op success.
+    fn child_close_stdin(&mut self, child_tok: u64) -> Result<(), i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(EBADF)?;
+        c.stdin = None;
+        Ok(())
+    }
+
+    /// As `conn_read`: `max < 0` is `EINVAL`, `max == 0` returns empty at once, and at
+    /// most 16 MiB come back per call.
+    fn child_read(&mut self, child_tok: u64, max_len: i64) -> Result<Vec<u8>, i64> {
+        let c = self.children.get(&child_tok).ok_or(EBADF)?;
+        if max_len < 0 {
+            return Err(EINVAL);
+        }
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        let max = (max_len as usize).min(CHILD_READ_MAX);
+        let drain = Arc::clone(&c.drain);
+        let mut st = lock(&drain.st);
+        while st.buf.is_empty() && !st.eof {
+            st = drain.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.buf.is_empty() {
+            return match st.err {
+                Some(e) => Err(e),
+                None => Ok(Vec::new()),
+            };
+        }
+        let n = st.buf.len().min(max);
+        let out: Vec<u8> = st.buf.drain(..n).collect();
+        drop(st);
+        // The drain thread may be waiting for room.
+        drain.cv.notify_all();
+        Ok(out)
+    }
+
+    /// `SIGKILL`; a child that already exited (not yet waited) is `Ok`.
+    fn child_kill(&mut self, child_tok: u64) -> Result<(), i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(EBADF)?;
+        match c.child.kill() {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+            Err(e) => Err(errno_of(&e)),
+        }
+    }
+
+    /// Closes stdin (a child waiting on input would never exit otherwise), waits, and
+    /// drops the token. Unread stdout is discarded, and output the child still prints
+    /// while being waited for is drained and dropped, so it cannot block on a full pipe.
+    /// The drain thread is detached, since a grandchild may keep the pipe open past the
+    /// child's exit.
+    fn child_wait(&mut self, child_tok: u64) -> Result<i64, i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(EBADF)?;
+        c.stdin = None;
+        c.drain.discard();
+        let status = loop {
+            match c.child.wait() {
+                Ok(st) => break st,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(errno_of(&e)),
+            }
+        };
+        let c = self.children.remove(&child_tok).expect("present above");
+        c.drain.abandon();
+        Ok(exit_status_code(status))
+    }
+
     /// Drops the state behind a finished task's returned caps: sessions are closed, sockets
     /// shut down, files and keys dropped, channel ends closed (a `Tx` counts toward end of
     /// stream). Singleton families (`kv`, stdin, peripherals) stay with the host.
@@ -1811,6 +2239,11 @@ impl HostEnv for OsHost {
                 ResourceId::Rx => {
                     if let Some(c) = self.rxs.remove(&tok) {
                         c.close_rx();
+                    }
+                }
+                ResourceId::Child => {
+                    if let Some(c) = self.children.remove(&tok) {
+                        c.kill_and_reap();
                     }
                 }
                 _ => {}
@@ -1891,6 +2324,9 @@ impl HostEnv for OsHost {
         c.root_net_policy = self.root_net_policy.clone();
         c.tls_cfg = Arc::clone(&self.tls_cfg);
         c.root_open_err = self.root_open_err;
+        c.env_snapshot = Arc::clone(&self.env_snapshot);
+        c.exec_allow = Arc::clone(&self.exec_allow);
+        c.exec_cwd = self.exec_cwd.clone();
 
         // Sessions first, so a Conn handed over with its own session is already in place.
         for &(res, tok) in caps {
@@ -1958,6 +2394,11 @@ impl HostEnv for OsHost {
                         c.rxs.insert(tok, ch);
                     }
                 }
+                ResourceId::Child => {
+                    if let Some(ch) = self.children.remove(&tok) {
+                        c.children.insert(tok, ch);
+                    }
+                }
                 ResourceId::Pin(pin) => {
                     if let Some(level) = self.gpio_levels.remove(&pin) {
                         c.gpio_levels.insert(pin, level);
@@ -2002,6 +2443,7 @@ impl HostEnv for OsHost {
         c.sched_finish();
         self.txs.append(&mut c.txs);
         self.rxs.append(&mut c.rxs);
+        self.children.append(&mut c.children);
         self.collect_task_failures();
         self.lines.append(&mut c.lines);
         self.traces.append(&mut c.traces);

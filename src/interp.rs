@@ -726,10 +726,13 @@ pub fn parse_env_list(raw: &[u8]) -> Result<Vec<Vec<u8>>, i64> {
     Ok(list)
 }
 
+/// Unframed `proc_spawn` arguments: `(argv entries, env entries)`.
+pub type SpawnArgs = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
 /// v0.10 `proc_spawn` argument checks shared by hosts: `E2BIG` (7) past
 /// [`PROC_SPAWN_MAX_ARG_BYTES`] of `argv` + `env`, then the framing of each. Returns
 /// `(argv entries, env entries)`.
-pub fn parse_spawn_args(argv: &[u8], env: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), i64> {
+pub fn parse_spawn_args(argv: &[u8], env: &[u8]) -> Result<SpawnArgs, i64> {
     if argv.len().saturating_add(env.len()) > PROC_SPAWN_MAX_ARG_BYTES {
         return Err(7);
     }

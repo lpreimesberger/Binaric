@@ -147,6 +147,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Sched => EmbedResourceId::Sched,
         ResourceId::Tx => EmbedResourceId::Tx,
         ResourceId::Rx => EmbedResourceId::Rx,
+        ResourceId::Env => EmbedResourceId::Env,
+        ResourceId::Proc => EmbedResourceId::Proc,
+        ResourceId::Child => EmbedResourceId::Child,
         ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
             binaric::ir::KeyAlg::MlDsa87 => binaric_embed::KeyAlg::MlDsa87,
             binaric::ir::KeyAlg::Ed25519 => binaric_embed::KeyAlg::Ed25519,
@@ -207,6 +210,9 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::Sched => ResourceId::Sched,
         EmbedResourceId::Tx => ResourceId::Tx,
         EmbedResourceId::Rx => ResourceId::Rx,
+        EmbedResourceId::Env => ResourceId::Env,
+        EmbedResourceId::Proc => ResourceId::Proc,
+        EmbedResourceId::Child => ResourceId::Child,
         EmbedResourceId::Key(alg) => ResourceId::Key(match alg {
             binaric_embed::KeyAlg::MlDsa87 => binaric::ir::KeyAlg::MlDsa87,
             binaric_embed::KeyAlg::Ed25519 => binaric::ir::KeyAlg::Ed25519,

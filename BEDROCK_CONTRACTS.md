@@ -597,10 +597,44 @@ A receiver blocks by `runnable -= 1`, `blocked[chan].count += 1`, `waiting += 1`
 
 **Wire.** `rx_dup` is BIRC op 103 and `rx_dup_F` is ops 104-109, kind-major in `Carry::ALL` order. They are new `BedrockId` variants — `RxDup` and `RxDupOf(Carry)` — appended to `BedrockId::ALL`, *not* a seventh `ChanCarryOp`: a seventh op would change the carrying stride from 6 to 7 and renumber the pinned ops 67-102. No cap-family change (`rx_dup_F` reuses `Rx:F`, family 12) and no hash-format bump: every addition is a new name or op.
 
+#### Typed messages `Tx<T>` (v0.13, design)
+
+> **Status: design, not shipped.** The next Open item in `CHECKPOINT.md`. Generalises a channel's message from "one `Bytes`" (v0.9b) and "one cap of a fixed kind" (v0.11) to "one value of any `Type`", so a single channel can fan in a connection *and* a stop/timer/control message. This is the deferred half of decision 10: it makes `ResourceId` recursive.
+
+v0.11 carrying channels are closed over a six-kind `Carry` enum, so an `Rx:conn` receives only `Cap<Conn>` and nothing else — its shutdown is end-of-stream, not a "stop" message. A typed channel `Tx<T>` lifts that: with `T = Sum[(Cap<Conn>), (I64 stop)]` one receiver gets "a conn" *or* "stop", a timer aims a `chan_send_after`-style stop into the same queue, and the worker pool needs no separate control channel.
+
+**Representation.** `ResourceId` gains two recursive variants, `TxT(Box<Type>)` and `RxT(Box<Type>)`, the sending and receiving ends of a channel whose message type is `Type`. The box breaks the `ResourceId ↔ Type` cycle (only one edge of the cycle needs indirection; `Type::Cap` already holds a `ResourceId` inline). The old `TxOf(Carry)`/`RxOf(Carry)` stay as they are — v0.11/v0.12 are shipped, wire-pinned and hash-pinned — so the new ends sit *beside* them, not instead of them: `Tx<Cap<Conn>>` and `Tx:conn` are distinct types with distinct wire families, the same way `binaric.chan.send_conn/1` and a future `chan_send_t` coexist under decision 8. A later flag day may fold the carrying family into the typed family; nothing in this design forces it.
+
+Two consequences of recursion, both accepted:
+
+- **`ResourceId` is no longer `Copy`.** `Type` is `Clone` but not `Copy`, so the enum (and `CapLaw`, which embeds `ResourceId`) drops its `Copy` derive and the copy sites become `.clone()`. They are mechanical and few: the type-encoding paths in `hash.rs`, `bytecode.rs`, and `binaric-embed`, `Program::linear_multiset`'s map insert, and the couple of `match` arms that move a `ResourceId` out of a shared reference. `ResourceId::ALL` does not enumerate `TxT`/`RxT` — like `Pin(n)`/`Pwm(n)`, the typed family is open-ended and stays out of the fixed list.
+- **`wire_repr` is no longer `const`.** A `Type` payload cannot be a `const`-folded `CapWire`; the typed ends use a length-prefixed `Type`, so `ResourceId::wire_repr` becomes a normal `fn`.
+
+**Contracts** (7, parametric in `T`; all effect `SCHED`). The ops are a new node kind — `NodeKind::ChanTyped { op: ChanTypedOp, msg_ty: Type }` — *not* `BedrockId` variants, because a closed `BedrockId` cannot enumerate every `T`. `ChanTypedOp` is the closed seven-op set mirroring v0.9b/v0.11/v0.12. The success/failure shape is chosen by `msg_ty.is_linear()`, exactly where v0.9b (`Bytes`) and v0.11 (`Cap<F>`) already disagree:
+
+| Contract | Signature | Cap law |
+| :--- | :--- | :--- |
+| `chan_new_t<T>` | `(Cap<Sched>) -> (Cap<Sched>, Sum[(Cap<Tx<T>>, Cap<Rx<T>>), (I64 err)])` | `MintDerived2{Sched -> (Tx<T>, Rx<T>)}` |
+| `tx_dup_t<T>` | `(Cap<Tx<T>>) -> (Cap<Tx<T>>, Sum[(Cap<Tx<T>>), (I64 err)])` | `MintDerived{Tx<T> -> Tx<T>}` |
+| `rx_dup_t<T>` | `(Cap<Rx<T>>) -> (Cap<Rx<T>>, Sum[(Cap<Rx<T>>), (I64 err)])` | `MintDerived{Rx<T> -> Rx<T>}` |
+| `chan_send_t<T>` (T copy) | `(Cap<Tx<T>>, T) -> (Cap<Tx<T>>, Bool ok, I64 err)` | `Preserve` |
+| `chan_send_t<T>` (T linear) | `(Cap<Tx<T>>, T) -> (Cap<Tx<T>>, Sum[(), (T, I64 err)])` | `Hand{keep Tx<T>, give T}` |
+| `chan_recv_t<T>` (T copy) | `(Cap<Rx<T>>) -> (Cap<Rx<T>>, Bool ok, T, I64 err)` | `Preserve` |
+| `chan_recv_t<T>` (T linear) | `(Cap<Rx<T>>) -> (Cap<Rx<T>>, Sum[(T), (I64 err)])` | `MintDerived{Rx<T> -> T}` |
+| `tx_close_t<T>` | `(Cap<Tx<T>>) -> Sum[(), (Cap<Tx<T>>, I64 err)]` | `Destroy{Tx<T>}` |
+| `rx_close_t<T>` | `(Cap<Rx<T>>) -> Sum[(), (Cap<Rx<T>>, I64 err)]` | `Destroy{Rx<T>}` |
+
+A typed message is a value of type `T`; if `T` is a `Sum` the message *is* the tagged value — no separate `Bytes` tag as in v0.11, where every carry message had to be `(Bytes, Cap<F>)`. Sending a `Sum[(Cap<Conn>), (I64 stop)]` sends either arm.
+
+**Cap-law widening.** The two linear laws must now name a *linear `Type`*, not a single cap, because a linear message can be a `Sum` (the motivating case). `CapLaw::Hand.give` and `CapLaw::MintDerived.child` widen from `ResourceId` to `Type`, and `Program::linear_multiset` becomes recursive: a `Type::Sum` contributes the multiset union of its linear variants. `verify_cap_law` keeps the same invariants, computed over the recursive multiset instead of top-level `Cap`s — a `MintDerived` success arm must equal `{child}` exactly, and a `Hand` failure arm must hand the whole `give` type back. This is the one non-mechanical piece of the change, and it makes the checker *more* sound than today (today's `linear_multiset` does not descend into sums at all).
+
+**Engines.** The interp and BIRC implement the seven ops over the same `Arc<Chan>` machinery, keyed by the new `TxT`/`RxT` token families; the queue already stores `(Bytes, Option<cap>)`, and a typed message reuses it with `T` carried as data (`Bytes` for copy arms, a cap token for linear arms — a `Sum` message is exactly one arm, so one slot still suffices). `HostEnv` gains the seven `*_t` methods defaulting to `ENOSYS`; `RecordingHost` fakes them with the same refcounts; `OsHost` implements them. The `no_std` VM validates the new ops, cap families and (bounded) message types and answers `ENOSYS`; LLVM refuses them for now.
+
+**Wire and identity.** New cap families `CAP_FAMILY_TX_T` and `CAP_FAMILY_RX_T` whose payload is a length-prefixed `Type` (the existing tag encoding), not a `u16 param`. The seven ops take new BIRC opcodes (a contiguous run after 109). Contract identity is the op name plus the content hash of `T`, the same way a `Call`'s identity pins its argument types — so `chan_send_t` over two different `T`s are two different contracts, and a `Sum` message reuses the existing `Sum` hash encoding. **This is a hash-format bump** (the cap wire and the type encoding both change); it rides the next flag day, and programs using the new ends carry the bumped domain tag.
+
 ### Next
 
-- **Typed messages** (`Tx<T>` for any `T`, needs a recursive `ResourceId`; see decision 10), `tls` and key caps over channels.
-- **`rx_dup`**: designed above; implementation is the next Open item.
+- **Typed messages `Tx<T>`** (designed above): implementation is the next Open item. **Async I/O** (`Pending<T>`) is now the same recursive-`ResourceId` shape, so it can be designed on top of the `TxT`/`RxT` change rather than re-litigating decision 10.
 - **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
 - **Atomics:** avoid; channels first.
 

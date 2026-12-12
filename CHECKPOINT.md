@@ -38,7 +38,7 @@ Gates at this checkpoint: `cargo fmt`, `cargo clippy --workspace --all-targets -
 
 ## Open, smallest first
 
-1. **Typed messages `Tx<T>`.** Any `T`, including a `Sum` of "a conn" or "stop". Needs a recursive `ResourceId` (decision 10). Lifts the limit that a carrying channel can't also take a timer or control message.
+1. **Typed messages `Tx<T>`.** Any `T`, including a `Sum` of "a conn" or "stop". Needs a recursive `ResourceId` (decision 10). Lifts the limit that a carrying channel can't also take a timer or control message. *Design landed in `BEDROCK_CONTRACTS.md` §6 (v0.13): `ResourceId::{TxT,RxT}(Box<Type>)` (drops `Copy`), `NodeKind::ChanTyped { op, msg_ty }`, `CapLaw::{Hand.give, MintDerived.child}` widen to `Type` with a recursive `linear_multiset`, new cap families `TX_T`/`RX_T` and a hash-format bump. Implementation next.*
 2. **Async I/O (`Pending`) for the ESP32.** Single-threaded hosts; should share one design with fan-in waiting.
 
 ## Plans under review (untracked)

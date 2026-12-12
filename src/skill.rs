@@ -178,7 +178,7 @@ pub fn parse_effect_filter(spec: &str) -> Result<EffectMask, String> {
         return Ok(EffectMask::PURE);
     }
     let mut mask = EffectMask::PURE;
-    for name in spec.split(|c: char| c == ',' || c == ' ') {
+    for name in spec.split([',', ' ']) {
         let name = name.trim();
         if name.is_empty() {
             continue;
@@ -336,8 +336,8 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         out.push_str(&format!(
             "| `{}` | {} | {} |\n",
             op.name(),
-            tys(&op.input_types()),
-            tys(&op.output_types())
+            tys(op.input_types()),
+            tys(op.output_types())
         ));
     }
     out.push('\n');

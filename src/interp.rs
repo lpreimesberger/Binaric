@@ -580,6 +580,72 @@ pub trait HostEnv {
     fn par_join(&mut self, child: Box<dyn ParHost>) {
         let _ = child;
     }
+
+    // ---- v0.9b channels and tasks -------------------------------------------------
+    //
+    // Token ids are allocated by the engine's `TokenTracker` (as for `tls_connect`): the
+    // host binds its state to the ids it is handed and the engine marks them live only on
+    // `Ok`. Errors are errnos: `ENOSYS` 38 (no scheduler), `EAGAIN` 11 (host limit),
+    // `ENOBUFS` 105 (queue full), `EPIPE` 32 (other end closed / end of stream),
+    // `EDEADLK` 35 (no runnable thread can ever send).
+
+    /// `chan_new`: create a channel whose sending end is `tx_tok` and receiving end is
+    /// `rx_tok`, under the scheduler cap `sched_tok`. `Err(EAGAIN)` past a host limit.
+    /// Default: no scheduler (`ENOSYS`).
+    fn chan_new(&mut self, _sched_tok: u64, _tx_tok: u64, _rx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `tx_dup`: a second sending end `new_tok` for the channel behind `tx_tok`.
+    /// Default: `ENOSYS`.
+    fn tx_dup(&mut self, _tx_tok: u64, _new_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `chan_send`: enqueue `msg`; never blocks. `Err(ENOBUFS)` past the host's queue
+    /// limit, `Err(EPIPE)` once the receiver is closed. Default: `ENOSYS`.
+    fn chan_send(&mut self, _tx_tok: u64, _msg: &[u8]) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `chan_recv`: block until a message arrives. `Err(EPIPE)` once every `Tx` is closed
+    /// and the queue is drained (end of stream); `Err(EDEADLK)` when no runnable thread
+    /// remains that could send. Default: `ENOSYS`.
+    fn chan_recv(&mut self, _rx_tok: u64) -> Result<Vec<u8>, i64> {
+        Err(38)
+    }
+    /// `tx_close`: destroy the sending end `tx_tok` (used instead of `cap_close` for
+    /// `Cap<Tx>`). On `Err` the program gets the cap back. Default: `ENOSYS`.
+    fn tx_close(&mut self, _tx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `rx_close`: destroy the receiving end `rx_tok` (used instead of `cap_close` for
+    /// `Cap<Rx>`); later sends fail with `EPIPE`. Default: `ENOSYS`.
+    fn rx_close(&mut self, _rx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `spawn` admission: `Err(EAGAIN)` (or another errno) refuses the task, and the
+    /// failure arm hands every argument back. Default: allowed.
+    fn spawn_allowed(&mut self) -> Result<(), i64> {
+        Ok(())
+    }
+    /// Thread lifecycle for deadlock detection: the calling thread is about to wait at a
+    /// `par` join on `forked` concurrently running branches (it is not runnable until the
+    /// last of them finishes). Default: no-op.
+    fn sched_wait(&mut self, forked: usize) {
+        let _ = forked;
+    }
+    /// Thread lifecycle: a `par` branch, a task, or the root's graph code has finished on
+    /// this host. Default: no-op.
+    fn sched_done(&mut self) {}
+    /// A detached task failed. `seq` is its spawn number (0-based, in spawn order) and
+    /// `message` the engine's error. The program's results are unaffected. Default: no-op.
+    fn task_failed(&mut self, seq: u64, message: &str) {
+        let _ = (seq, message);
+    }
+    /// v0.9b: a finished task returned these caps (nobody receives a task's results). The
+    /// host drops whatever state is behind them: open sockets close, a reclaimed `Tx`
+    /// counts as closed for its channel's end-of-stream. Default: no-op.
+    fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
+        let _ = caps;
+    }
 }
 
 /// A host forked for one `par` branch. It runs on its own thread, so it is `Send`; hosts in
@@ -630,6 +696,9 @@ type ParThreadOutcome<E> = (ParBranchOutcome<E>, Option<Box<dyn ParHost>>);
 ///   a `NullHost`. Branches then run concurrently on scoped threads, and every child is
 ///   `par_join`ed back in branch order, failed branches included. If any fork returns `None`,
 ///   the children forked so far are joined and every branch runs in index order on `host`.
+/// - **Scheduler hooks (v0.9b).** Concurrent schedule only: `host.sched_wait(n)` before
+///   waiting on the `n` forked branches, and `child.sched_done()` on each child host as its
+///   branch returns (before its thread ends). The sequential fallback calls neither.
 /// - **Fuel.** Each branch starts with `*fuel`; afterwards the sum used is charged, and
 ///   `out_of_fuel()` is returned if it exceeds `*fuel`. Same on both schedules.
 /// - **Errors.** Every branch runs to completion; the error of the lowest-index failing branch
@@ -686,6 +755,13 @@ where
 
     let start_fuel = *fuel;
     let outcomes: Vec<ParBranchOutcome<E>> = if concurrent {
+        // v0.9b deadlock accounting: this thread waits on the forked branches (each reports
+        // `sched_done` on its child host when it finishes). Capless branches hold no host and
+        // can never block on a channel, so they are not counted.
+        let forked = children.iter().filter(|c| c.is_some()).count();
+        if forked > 0 {
+            host.sched_wait(forked);
+        }
         let run_branch = &run_branch;
         let joined: Vec<ParThreadOutcome<E>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(branch_args.len());
@@ -699,7 +775,11 @@ where
                     let mut f = start_fuel;
                     let mut child = child;
                     let res = match child.as_deref_mut() {
-                        Some(h) => run_branch(i, &args, h, &mut t, &mut f),
+                        Some(h) => {
+                            let res = run_branch(i, &args, h, &mut t, &mut f);
+                            h.sched_done();
+                            res
+                        }
                         None => run_branch(i, &args, &mut NullHost, &mut t, &mut f),
                     };
                     ((res, t, start_fuel - f), child)
@@ -768,6 +848,247 @@ where
     }
     *fuel -= used;
     Ok(results)
+}
+
+/// Run-level state for v0.9b detached tasks: the spawn counter (a task's `seq`, shared by
+/// every task of the run, tasks spawned by tasks included) and the child hosts of finished
+/// concurrent tasks, joined back into the root host when the run ends.
+#[derive(Default)]
+pub(crate) struct TaskState {
+    seq: AtomicU64,
+    finished: std::sync::Mutex<Vec<(u64, Box<dyn ParHost>)>>,
+}
+
+impl TaskState {
+    /// After the run's task scope has closed (every task finished): joins each concurrent
+    /// task's child host back into the root host, in spawn order.
+    pub(crate) fn join_into(self, host: &mut dyn HostEnv) {
+        let mut finished = self
+            .finished
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        finished.sort_by_key(|(seq, _)| *seq);
+        for (_, child) in finished {
+            host.par_join(child);
+        }
+    }
+}
+
+/// What every frame of one run shares (v0.9b): the subgraph resolver and the run's task
+/// scope. The top-level entry points (`exec_with_resolver`, `bytecode::vm_exec_with_fastpath`)
+/// run the root graph inside `std::thread::scope`; a concurrent task is a thread of that
+/// scope, so it may outlive the frame that spawned it but not the run. `Copy` and `Send`, so
+/// `par` branches and tasks carry it to their threads (a task holding `Cap<Sched>` spawns).
+#[derive(Clone, Copy)]
+pub(crate) struct RunCx<'s, 'e> {
+    pub(crate) resolver: &'e dyn SubgraphResolver,
+    scope: &'s std::thread::Scope<'s, 'e>,
+    tasks: &'s TaskState,
+}
+
+impl<'s, 'e> RunCx<'s, 'e> {
+    pub(crate) fn new(
+        resolver: &'e dyn SubgraphResolver,
+        scope: &'s std::thread::Scope<'s, 'e>,
+        tasks: &'s TaskState,
+    ) -> Self {
+        Self {
+            resolver,
+            scope,
+            tasks,
+        }
+    }
+}
+
+/// Resolves and checks a `spawn` target (as `Call` does, except that the target may return
+/// anything: a task's results go to the host).
+pub(crate) fn resolve_task_target(
+    resolver: &dyn SubgraphResolver,
+    target: SubgraphHash,
+    arg_types: &[Type],
+    effects: crate::ir::EffectMask,
+) -> Result<CommittedProgram, String> {
+    let callee = resolver.resolve(target).map_err(|e| e.to_string())?;
+    if callee.hash != target.0 {
+        return Err(format!(
+            "spawn target hash mismatch: expected #{}, got #{}",
+            target.to_hex(),
+            callee.hash_hex()
+        ));
+    }
+    if callee.program.declared_effects != effects {
+        return Err(format!(
+            "spawn target effects mismatch: expected {:?}, got {:?}",
+            effects, callee.program.declared_effects
+        ));
+    }
+    let body = callee
+        .program
+        .regions
+        .get(&callee.program.body)
+        .ok_or_else(|| "spawn target missing root region".to_string())?;
+    if body.args != arg_types {
+        return Err(format!(
+            "spawn target arg types mismatch: expected {arg_types:?}, got {:?}",
+            body.args
+        ));
+    }
+    Ok(callee)
+}
+
+/// A finished task's outcome goes to the host it ran on: the caps among its results are
+/// reclaimed, an error is reported as `task_failed(seq, ..)`.
+fn finish_task(host: &mut dyn HostEnv, seq: u64, res: Result<Vec<Value>, String>) {
+    match res {
+        Ok(vals) => {
+            let mut caps = Vec::new();
+            vals.iter().for_each(|v| collect_caps(v, &mut caps));
+            host.reclaim(&caps);
+        }
+        Err(msg) => host.task_failed(seq, &msg),
+    }
+}
+
+/// Runs a `spawn` node (v0.9b); shared by the interpreter and the BIRC VM.
+///
+/// `inputs` are the `Cap<Sched>` then the task's arguments (`arg_types`). Returns the node's
+/// outputs: the `Cap<Sched>` and `Sum[(), (arg_types..., I64 err)]`. `body(cx, host, tracker,
+/// fuel, args)` resolves the target and runs it to completion. Protocol:
+///
+/// - Costs 1 fuel. The sched cap and every cap among the arguments must be live.
+/// - `host.spawn_allowed()`; on `Err(e)` the failure arm hands every argument back with `e`.
+/// - Otherwise the argument caps leave `tracker`'s live set and form the task's own live set
+///   (ids from the run's shared counter); the task's `seq` is taken; and, immediately after
+///   `spawn_allowed`, `host.par_fork(caps)`:
+///   - `Some(child)`: the task runs on a new thread of the run's scope with the spawner's
+///     remaining fuel (not charged back). When it finishes, `child.reclaim(caps in its
+///     results)` or `child.task_failed(seq, message)`, then `child.sched_done()`; the child
+///     is joined into the root host after the root finishes (`TaskState::join_into`).
+///   - `None`: the task runs to completion now on `host` (sequential schedule), with the same
+///     reclaim / `task_failed` handling and no scheduler hooks.
+/// - A task's error never becomes the spawner's.
+pub(crate) fn run_spawn<'s, 'e, F>(
+    cx: RunCx<'s, 'e>,
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+    fuel: &mut u64,
+    mut inputs: Vec<Value>,
+    arg_types: &[Type],
+    body: F,
+) -> Result<Vec<Value>, InterpError>
+where
+    F: FnOnce(
+            RunCx<'s, 'e>,
+            &mut dyn HostEnv,
+            &mut TokenTracker,
+            &mut u64,
+            &[Value],
+        ) -> Result<Vec<Value>, String>
+        + Send
+        + 's,
+{
+    if *fuel == 0 {
+        return Err(InterpError::OutOfFuel);
+    }
+    *fuel -= 1;
+    if inputs.len() != 1 + arg_types.len() {
+        return Err(InterpError::RuntimeError(format!(
+            "spawn expected the sched cap and {} argument(s), got {} input(s)",
+            arg_types.len(),
+            inputs.len()
+        )));
+    }
+    let sched = inputs.remove(0);
+    match &sched {
+        Value::Cap {
+            resource: ResourceId::Sched,
+            token_id,
+        } => tracker.require_live(ResourceId::Sched, *token_id)?,
+        other => {
+            return Err(InterpError::RuntimeError(format!(
+                "spawn expected Cap<Sched>, got {:?}",
+                other.ty()
+            )));
+        }
+    }
+    for (idx, (val, ty)) in inputs.iter().zip(arg_types).enumerate() {
+        if val.ty() != *ty {
+            return Err(InterpError::RuntimeError(format!(
+                "spawn arg {idx}: expected {ty:?}, got {:?}",
+                val.ty()
+            )));
+        }
+    }
+    let mut caps = Vec::new();
+    inputs.iter().for_each(|v| collect_caps(v, &mut caps));
+    for &(resource, token_id) in &caps {
+        tracker.require_live(resource, token_id)?;
+    }
+    let Type::Sum(variants) = crate::ir::spawn_result_sum(arg_types) else {
+        unreachable!("spawn_result_sum is a sum")
+    };
+
+    if let Err(errno) = host.spawn_allowed() {
+        inputs.push(Value::I64(errno));
+        return Ok(vec![
+            sched,
+            Value::Sum {
+                variants,
+                tag: 1,
+                fields: inputs,
+            },
+        ]);
+    }
+
+    for c in &caps {
+        tracker.live.remove(c);
+    }
+    // From here on the spawner may mint concurrently with the task: both draw from one counter.
+    let next = tracker.next_token_id;
+    let shared = Arc::clone(
+        tracker
+            .shared_next
+            .get_or_insert_with(|| Arc::new(AtomicU64::new(next))),
+    );
+    let mut task_tracker = TokenTracker {
+        next_token_id: 0,
+        live: caps.iter().copied().collect(),
+        shared_next: Some(shared),
+    };
+    let seq = cx.tasks.seq.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut task_fuel = *fuel;
+
+    match host.par_fork(&caps) {
+        Some(mut child) => {
+            let work = move || {
+                let res = body(cx, &mut *child, &mut task_tracker, &mut task_fuel, &inputs);
+                finish_task(&mut *child, seq, res);
+                child.sched_done();
+                cx.tasks
+                    .finished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((seq, child));
+            };
+            std::thread::Builder::new()
+                .name(format!("binaric-task-{seq}"))
+                .stack_size(PAR_BRANCH_STACK)
+                .spawn_scoped(cx.scope, work)
+                .expect("spawn: failed to start a task thread");
+        }
+        None => {
+            let res = body(cx, host, &mut task_tracker, &mut task_fuel, &inputs);
+            finish_task(host, seq, res);
+        }
+    }
+    Ok(vec![
+        sched,
+        Value::Sum {
+            variants,
+            tag: 0,
+            fields: Vec::new(),
+        },
+    ])
 }
 
 #[derive(Default)]
@@ -853,6 +1174,47 @@ pub struct RecordingHost {
     pub ota_staged: Vec<Vec<u8>>,
     /// The policy report for every `ota_apply` call, accepted or not.
     pub ota_reports: Vec<crate::device::PolicyReport>,
+    /// v0.9b channels, by creation order (single-threaded: no sharing, no blocking).
+    pub chans: Vec<RecordingChan>,
+    /// v0.9b: `Tx` token -> index into `chans`.
+    pub chan_tx: BTreeMap<u64, usize>,
+    /// v0.9b: `Rx` token -> index into `chans`.
+    pub chan_rx: BTreeMap<u64, usize>,
+    /// v0.9b: every `task_failed` `(seq, message)`.
+    pub task_failures: Vec<(u64, String)>,
+    /// v0.9b: every cap handed to `reclaim`, in order.
+    pub reclaimed: Vec<(ResourceId, u64)>,
+}
+
+/// One `RecordingHost` channel.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecordingChan {
+    pub queue: VecDeque<Vec<u8>>,
+    pub bytes: usize,
+    pub live_tx: usize,
+    pub rx_open: bool,
+}
+
+/// `RecordingHost` channel limits (as `OsHost`'s defaults).
+const RECORDING_CHAN_MAX_MSGS: usize = 4096;
+const RECORDING_CHAN_MAX_BYTES: usize = 64 << 20;
+
+impl RecordingHost {
+    fn rec_close_tx(&mut self, tx_tok: u64) -> Result<(), i64> {
+        let i = self.chan_tx.remove(&tx_tok).ok_or(9i64)?;
+        let c = &mut self.chans[i];
+        c.live_tx = c.live_tx.saturating_sub(1);
+        Ok(())
+    }
+
+    fn rec_close_rx(&mut self, rx_tok: u64) -> Result<(), i64> {
+        let i = self.chan_rx.remove(&rx_tok).ok_or(9i64)?;
+        let c = &mut self.chans[i];
+        c.rx_open = false;
+        c.queue.clear();
+        c.bytes = 0;
+        Ok(())
+    }
 }
 
 impl RecordingHost {
@@ -1651,6 +2013,105 @@ impl HostEnv for RecordingHost {
     fn crypto_hmac_sha256_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
         self.crypto_vault.0.hmac_sha256_verify(key_tok, msg, tag)
     }
+
+    // v0.9b channels, sequential: this host never forks, so the calling thread is the only
+    // runnable one and a receive that would block can never be woken (`EDEADLK`).
+
+    fn chan_new(&mut self, _sched_tok: u64, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {
+        let i = self.chans.len();
+        self.chans.push(RecordingChan {
+            live_tx: 1,
+            rx_open: true,
+            ..RecordingChan::default()
+        });
+        self.chan_tx.insert(tx_tok, i);
+        self.chan_rx.insert(rx_tok, i);
+        Ok(())
+    }
+
+    fn tx_dup(&mut self, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let i = *self.chan_tx.get(&tx_tok).ok_or(9i64)?;
+        self.chans[i].live_tx += 1;
+        self.chan_tx.insert(new_tok, i);
+        Ok(())
+    }
+
+    fn chan_send(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
+        let i = *self.chan_tx.get(&tx_tok).ok_or(9i64)?;
+        let c = &mut self.chans[i];
+        if !c.rx_open {
+            return Err(32); // EPIPE
+        }
+        if c.queue.len() >= RECORDING_CHAN_MAX_MSGS
+            || c.bytes.saturating_add(msg.len()) > RECORDING_CHAN_MAX_BYTES
+        {
+            return Err(105); // ENOBUFS
+        }
+        c.queue.push_back(msg.to_vec());
+        c.bytes += msg.len();
+        Ok(())
+    }
+
+    fn chan_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
+        let i = *self.chan_rx.get(&rx_tok).ok_or(9i64)?;
+        let c = &mut self.chans[i];
+        if let Some(m) = c.queue.pop_front() {
+            c.bytes -= m.len();
+            Ok(m)
+        } else if c.live_tx == 0 {
+            Err(32) // EPIPE: end of stream
+        } else {
+            Err(35) // EDEADLK
+        }
+    }
+
+    fn tx_close(&mut self, tx_tok: u64) -> Result<(), i64> {
+        self.rec_close_tx(tx_tok)
+    }
+
+    fn rx_close(&mut self, rx_tok: u64) -> Result<(), i64> {
+        self.rec_close_rx(rx_tok)
+    }
+
+    fn task_failed(&mut self, seq: u64, message: &str) {
+        self.task_failures.push((seq, message.to_string()));
+    }
+
+    fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
+        for &(res, tok) in caps {
+            match res {
+                ResourceId::Tx => {
+                    let _ = self.rec_close_tx(tok);
+                }
+                ResourceId::Rx => {
+                    let _ = self.rec_close_rx(tok);
+                }
+                ResourceId::FsRoot => {
+                    self.vfs_roots.remove(&tok);
+                }
+                ResourceId::File => {
+                    self.vfs_open_files.remove(&tok);
+                }
+                ResourceId::NetScoped => {
+                    self.vnet_policies.remove(&tok);
+                }
+                ResourceId::Conn => {
+                    self.vnet_conns.remove(&tok);
+                }
+                ResourceId::Listener => {
+                    if let Some(addr) = self.vnet_listeners.remove(&tok) {
+                        self.vnet_ports.remove(&addr);
+                        self.vnet_pending.remove(&tok);
+                    }
+                }
+                ResourceId::Key(alg) => {
+                    let _ = self.crypto_vault.0.destroy_key(tok, alg.wire_param());
+                }
+                _ => {}
+            }
+            self.reclaimed.push((res, tok));
+        }
+    }
 }
 
 /// Executes a committed RVSDG program directly over its regions without CFG reconstruction.
@@ -1807,16 +2268,25 @@ pub fn exec_with_resolver(
         init_values.push(mint_host_arg(arg, expected_ty, idx, &mut tracker, host)?);
     }
 
-    let results = eval_region(
-        ir,
-        SubgraphHash(prog.hash),
-        ir.body,
-        &init_values,
-        host,
-        resolver,
-        &mut tracker,
-        &mut fuel,
-    )?;
+    // v0.9b: detached tasks are threads of this scope; it closes once every task (including
+    // tasks spawned by tasks) has finished, after which their hosts join the root's.
+    let tasks = TaskState::default();
+    let results = std::thread::scope(|scope| {
+        let res = eval_region(
+            ir,
+            SubgraphHash(prog.hash),
+            ir.body,
+            &init_values,
+            host,
+            RunCx::new(resolver, scope, &tasks),
+            &mut tracker,
+            &mut fuel,
+        );
+        host.sched_done();
+        res
+    });
+    tasks.join_into(host);
+    let results = results?;
 
     if results.len() != body.results.len() {
         return Err(InterpError::RuntimeError(format!(
@@ -1946,16 +2416,17 @@ fn resolve_src(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_region(
+fn eval_region<'s, 'e>(
     prog: &crate::ir::Program,
     subgraph_hash: SubgraphHash,
     region_id: RegionId,
     args: &[Value],
     host: &mut dyn HostEnv,
-    resolver: &dyn SubgraphResolver,
+    cx: RunCx<'s, 'e>,
     tracker: &mut TokenTracker,
     fuel: &mut u64,
 ) -> Result<Vec<Value>, InterpError> {
+    let resolver = cx.resolver;
     let region = prog
         .regions
         .get(&region_id)
@@ -1995,6 +2466,37 @@ fn eval_region(
             }
             NodeKind::PeriphCall { op, param } => {
                 eval_periph_call(*op, *param, &inputs, host, tracker)?
+            }
+            // v0.9b: task execution lands with the scheduler; the front end is complete.
+            NodeKind::Spawn {
+                target,
+                arg_types,
+                effects,
+            } => {
+                let (target, task_arg_types, effects) = (*target, arg_types.clone(), *effects);
+                run_spawn(
+                    cx,
+                    host,
+                    tracker,
+                    fuel,
+                    inputs,
+                    arg_types,
+                    move |cx, host, tracker, fuel, args| {
+                        let callee =
+                            resolve_task_target(cx.resolver, target, &task_arg_types, effects)?;
+                        eval_region(
+                            &callee.program,
+                            target,
+                            callee.program.body,
+                            args,
+                            host,
+                            cx,
+                            tracker,
+                            fuel,
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                )?
             }
             NodeKind::Call {
                 target,
@@ -2066,7 +2568,7 @@ fn eval_region(
                     callee.program.body,
                     &inputs,
                     host,
-                    resolver,
+                    cx,
                     tracker,
                     fuel,
                 )?;
@@ -2106,7 +2608,7 @@ fn eval_region(
                     branch_region,
                     &inputs[1..],
                     host,
-                    resolver,
+                    cx,
                     tracker,
                     fuel,
                 )?;
@@ -2134,16 +2636,8 @@ fn eval_region(
                     }
                     *fuel -= 1;
 
-                    let body_results = eval_region(
-                        prog,
-                        subgraph_hash,
-                        *body,
-                        &state,
-                        host,
-                        resolver,
-                        tracker,
-                        fuel,
-                    )?;
+                    let body_results =
+                        eval_region(prog, subgraph_hash, *body, &state, host, cx, tracker, fuel)?;
                     if body_results.len() != 1 + loop_types.len() {
                         return Err(InterpError::RuntimeError(format!(
                             "Theta {nid:?} body returned {} results, expected {}",
@@ -2242,7 +2736,7 @@ fn eval_region(
                     arm_rid,
                     &arm_args,
                     host,
-                    resolver,
+                    cx,
                     tracker,
                     fuel,
                 )?;
@@ -2290,7 +2784,7 @@ fn eval_region(
                             branches[i],
                             args,
                             host,
-                            resolver,
+                            cx,
                             tracker,
                             fuel,
                         )?;
@@ -2811,6 +3305,44 @@ fn make_mint_pk_sum(
     }
 }
 
+/// `Result<(), errno>` from a v0.9b host method as the engines' `(ok, err)` pair.
+pub fn host_unit(r: Result<(), i64>) -> (bool, i64) {
+    match r {
+        Ok(()) => (true, 0),
+        Err(e) => (false, e),
+    }
+}
+
+/// The `chan_new` result sum: `Sum[(Cap<Tx>, Cap<Rx>), (I64)]`.
+pub fn make_chan_sum(ok: bool, tx_tok: u64, rx_tok: u64, err: i64) -> Value {
+    let variants = vec![
+        vec![Type::Cap(ResourceId::Tx), Type::Cap(ResourceId::Rx)],
+        vec![Type::I64],
+    ];
+    if ok {
+        Value::Sum {
+            variants,
+            tag: 0,
+            fields: vec![
+                Value::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: tx_tok,
+                },
+                Value::Cap {
+                    resource: ResourceId::Rx,
+                    token_id: rx_tok,
+                },
+            ],
+        }
+    } else {
+        Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![Value::I64(err)],
+        }
+    }
+}
+
 fn eval_destroy_bedrock(
     target_res: ResourceId,
     op_name: &str,
@@ -2826,7 +3358,12 @@ fn eval_destroy_bedrock(
     }
     let tok = extract_cap(&inputs[0], target_res, op_name)?;
     tracker.require_live(target_res, tok)?;
-    let (ok, err) = host.cap_close(target_res, tok);
+    // v0.9b channel ends close through their own host methods.
+    let (ok, err) = match target_res {
+        ResourceId::Tx => host_unit(host.tx_close(tok)),
+        ResourceId::Rx => host_unit(host.rx_close(tok)),
+        _ => host.cap_close(target_res, tok),
+    };
     let variants = vec![vec![], vec![Type::Cap(target_res), Type::I64]];
     let res = if ok {
         tracker.destroy_live(target_res, tok)?;
@@ -3146,6 +3683,93 @@ fn eval_bedrock_call(
         }
         BedrockId::TlsClose => {
             eval_destroy_bedrock(ResourceId::Tls, "TlsClose", inputs, host, tracker)
+        }
+        BedrockId::TxClose => {
+            eval_destroy_bedrock(ResourceId::Tx, "TxClose", inputs, host, tracker)
+        }
+        BedrockId::RxClose => {
+            eval_destroy_bedrock(ResourceId::Rx, "RxClose", inputs, host, tracker)
+        }
+        BedrockId::ChanNew => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("ChanNew expected 1 input".into()));
+            }
+            let stok = extract_cap(&inputs[0], ResourceId::Sched, "ChanNew")?;
+            tracker.require_live(ResourceId::Sched, stok)?;
+            let tx_tok = tracker.alloc_id();
+            let rx_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.chan_new(stok, tx_tok, rx_tok));
+            if ok {
+                tracker.mint_live(ResourceId::Tx, tx_tok);
+                tracker.mint_live(ResourceId::Rx, rx_tok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Sched,
+                    token_id: stok,
+                },
+                make_chan_sum(ok, tx_tok, rx_tok, err),
+            ])
+        }
+        BedrockId::TxDup => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("TxDup expected 1 input".into()));
+            }
+            let ttok = extract_cap(&inputs[0], ResourceId::Tx, "TxDup")?;
+            tracker.require_live(ResourceId::Tx, ttok)?;
+            let new_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.tx_dup(ttok, new_tok));
+            if ok {
+                tracker.mint_live(ResourceId::Tx, new_tok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: ttok,
+                },
+                make_mint_sum(ResourceId::Tx, ok, new_tok, None, err),
+            ])
+        }
+        BedrockId::ChanSend => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "ChanSend expected 2 inputs".into(),
+                ));
+            }
+            let ttok = extract_cap(&inputs[0], ResourceId::Tx, "ChanSend")?;
+            tracker.require_live(ResourceId::Tx, ttok)?;
+            let msg = extract_bytes(&inputs[1], "ChanSend", 1)?;
+            let (ok, err) = host_unit(host.chan_send(ttok, msg));
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: ttok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::ChanRecv => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(
+                    "ChanRecv expected 1 input".into(),
+                ));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::Rx, "ChanRecv")?;
+            tracker.require_live(ResourceId::Rx, rtok)?;
+            let (ok, data, err) = match host.chan_recv(rtok) {
+                Ok(d) => (true, d, 0),
+                Err(e) => (false, Vec::new(), e),
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Rx,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
         }
         BedrockId::TlsConnect | BedrockId::TlsAccept => {
             let name = id.name();

@@ -26,11 +26,16 @@ pub const EFFECT_CRYPTO: u64 = 1 << 7;
 pub const EFFECT_HW: u64 = 1 << 8;
 /// Raw hardware (MMIO, port I/O, DMA). Reserved; device policies should deny it.
 pub const EFFECT_RAW: u64 = 1 << 9;
+/// Channels and tasks (v0.9b).
+pub const EFFECT_SCHED: u64 = 1 << 10;
 
 /// BIRC opcode for v0.7b hardware contracts: `op u8, param u16, in-regs, out-regs`.
 pub const OP_PERIPH: u8 = 32;
 /// BIRC opcode for v0.9a `par` (structured fork-join); encoding at `validate_par`.
 pub const OP_PAR: u8 = 33;
+/// BIRC opcode for v0.9b `spawn` (detached task). This VM runs the task inline, to
+/// completion, before `spawn` returns (the sequential schedule); see `exec_spawn`.
+pub const OP_SPAWN: u8 = 34;
 /// Most branches one `par` may have.
 pub const PAR_MAX_BRANCHES: usize = 64;
 pub const PERIPH_GPIO_SET: u8 = 0;
@@ -181,6 +186,12 @@ pub enum ResourceId {
     Ota,
     /// A TLS session layered over a `Conn` (v0.8b; simple wire code 20).
     Tls,
+    /// Authority to create channels and spawn tasks (v0.9b; simple wire code 21).
+    Sched,
+    /// Sending end of a channel (v0.9b; simple wire code 22).
+    Tx,
+    /// Receiving end of a channel (v0.9b; simple wire code 23).
+    Rx,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -228,6 +239,9 @@ impl ResourceId {
             18 => Ok(Self::NonceCounter),
             19 => Ok(Self::Ota),
             20 => Ok(Self::Tls),
+            21 => Ok(Self::Sched),
+            22 => Ok(Self::Tx),
+            23 => Ok(Self::Rx),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -1237,6 +1251,31 @@ impl<'a> XipImage<'a> {
                 OP_PAR => {
                     validate_par(&mut r, num_regs, code_count)?;
                 }
+                OP_SPAWN => {
+                    let tidx = r.read_u16()? as usize;
+                    if tidx >= call_count {
+                        return Err(EmbedError::CallIdxOutOfBounds);
+                    }
+                    let sidx = r.read_u16()? as usize;
+                    if sidx >= sum_count {
+                        return Err(EmbedError::SumIdxOutOfBounds);
+                    }
+                    // The target's results are not checked: a task may return anything.
+                    let argc = call_targets[tidx].arg_len as usize;
+                    let sdef =
+                        decode_sum_def_at(bytes, sum_def_offsets[sidx], sidx, allow_param_caps)?;
+                    if sdef.variant_len != 2
+                        || sdef.variants[0].len != 0
+                        || sdef.variants[1].len as usize != argc + 1
+                        || r.read_u16()? as usize != argc + 1
+                    {
+                        return Err(EmbedError::ArgMismatch);
+                    }
+                    // The sched cap and the args, then sched_dst and sum_dst.
+                    for _ in 0..argc + 3 {
+                        let _ = r.read_reg(num_regs)?;
+                    }
+                }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
         }
@@ -1439,6 +1478,8 @@ pub struct VmScratch<const REGS: usize = 128, const STR_BUF: usize = 1024> {
     pub peak_str_used: usize,
     pub instrs_executed: u64,
     pub calls_executed: u64,
+    /// v0.9b: tasks spawned in the current run (the next task's `seq`).
+    tasks_spawned: u32,
 }
 
 impl<const REGS: usize, const STR_BUF: usize> Default for VmScratch<REGS, STR_BUF> {
@@ -1459,12 +1500,14 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
             peak_str_used: 0,
             instrs_executed: 0,
             calls_executed: 0,
+            tasks_spawned: 0,
         }
     }
 
     pub fn reset_frame(&mut self) {
         self.str_used = 0;
         self.sum_used = 0;
+        self.tasks_spawned = 0;
     }
 
     pub fn reset_stats(&mut self) {
@@ -1842,6 +1885,38 @@ pub trait EmbedHost {
     fn tls_write(&mut self, _tls_tok: u64, _data: &[u8]) -> (bool, i64) {
         (false, 38)
     }
+    /// v0.9b `chan_new`: bind a new channel to the engine-minted `tx_tok`/`rx_tok`.
+    /// Default: no scheduler (`ENOSYS`).
+    fn chan_new(&mut self, _sched_tok: u64, _tx_tok: u64, _rx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.9b `tx_dup`. Default: `ENOSYS`.
+    fn tx_dup(&mut self, _tx_tok: u64, _new_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.9b `chan_send` (never blocks). Default: `ENOSYS`.
+    fn chan_send(&mut self, _tx_tok: u64, _msg: &[u8]) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.9b `chan_recv`: copy one message into `out`, returning its length. A message
+    /// longer than `out` is an error the host reports (e.g. `ENOBUFS`). Default: `ENOSYS`.
+    fn chan_recv(&mut self, _rx_tok: u64, _out: &mut [u8]) -> Result<usize, i64> {
+        Err(38)
+    }
+    /// v0.9b `tx_close` (instead of `cap_close` for `Tx`). Default: `ENOSYS`.
+    fn tx_close(&mut self, _tx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.9b `rx_close` (instead of `cap_close` for `Rx`). Default: `ENOSYS`.
+    fn rx_close(&mut self, _rx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.9b: a finished task held this cap (among its results, or still live when it
+    /// failed); nobody receives it, so the host drops its state. Default: no-op.
+    fn reclaim(&mut self, _resource: ResourceId, _token_id: u64) {}
+    /// v0.9b: task `seq` (spawn number, 0-based per run) failed with `err`. The program's
+    /// results are unaffected. Default: no-op.
+    fn task_failed(&mut self, _seq: u32, _err: EmbedError) {}
     fn udp_send(&mut self, _net_tok: u64, _host: &[u8], _port: i64, _data: &[u8]) -> (bool, i64) {
         (false, 38)
     }
@@ -3603,6 +3678,24 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 )?;
                 pc += 1;
             }
+            OP_SPAWN => {
+                exec_spawn(
+                    &mut r,
+                    image,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                    cfg.depth,
+                    host,
+                    resolver,
+                    scratch,
+                    fuel,
+                    ledger,
+                )?;
+                pc += 1;
+            }
             other => return Err(EmbedError::BadOpcode(other)),
         }
     }
@@ -3666,6 +3759,8 @@ enum ExtSumSpec {
     Open(ResourceId),
     OpenWithBytes(ResourceId),
     Listen,
+    /// v0.9b `chan_new`: `Sum[(Cap<Tx>, Cap<Rx>), (I64)]`.
+    Chan,
 }
 
 struct BedrockExtSpec {
@@ -3995,6 +4090,42 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_NET | EFFECT_CRYPTO,
             sum: ExtSumSpec::Close(ResourceId::Tls),
         },
+        53 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::Chan,
+        },
+        54 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::Open(ResourceId::Tx),
+        },
+        55 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::None,
+        },
+        56 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 4,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::None,
+        },
+        57 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::Close(ResourceId::Tx),
+        },
+        58 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::Close(ResourceId::Rx),
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -4143,6 +4274,169 @@ fn exec_par<const REGS: usize, const STR_BUF: usize>(
         }
     }
     Ok(())
+}
+
+/// Runs a v0.9b `Spawn` on the sequential schedule: the task runs to completion now, inside
+/// `spawn`, like a `Call` whose results nobody receives. There is no scheduler admission
+/// (spawn is always allowed here, so the failure arm never occurs) and no thread.
+///
+/// - Costs 1 fuel; the task starts with the fuel left and is not charged back.
+/// - The target is resolved and checked like a `Call` callee, except its results.
+/// - Afterwards, success or failure, every cap the task holds goes to `host.reclaim` and
+///   leaves the ledger: the argument caps still live, and every cap minted during the task.
+///   (std reclaims only a successful task's results; a failed task's caps are lost there, but
+///   here the ledger must stay exact for the root's conservation check.)
+/// - The task's arena and sum-pool use is released (nothing it made outlives it), so a
+///   per-connection server does not grow the arena per task.
+/// - A task error goes to `host.task_failed(seq, err)` and does not stop the spawner.
+// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_spawn<const REGS: usize, const STR_BUF: usize>(
+    r: &mut Reader<'_>,
+    image: &XipImage<'_>,
+    parent: FrameWindow,
+    depth: usize,
+    host: &mut dyn EmbedHost,
+    resolver: &dyn EmbedResolver,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    let pc = parent.pc_u32;
+    if *fuel == 0 {
+        return Err(EmbedError::OutOfFuel { pc });
+    }
+    *fuel -= 1;
+    let meta = image
+        .call_targets
+        .get(r.read_u16()? as usize)
+        .ok_or(EmbedError::CallIdxOutOfBounds)?;
+    let sum_idx = r.read_u16()?;
+    let argc = meta.arg_len as usize;
+    // Slot 0 is the sched cap, then the task's arguments.
+    let mut raw = [SlotVal::Empty; MAX_CALL_ARGS + 1];
+    if r.read_u16()? as usize != argc + 1 {
+        return Err(EmbedError::ArgMismatch);
+    }
+    for (i, slot) in raw.iter_mut().take(argc + 1).enumerate() {
+        let val = read_slot(scratch, parent.reg_base, parent.nregs, r.read_u16()?, pc)?;
+        let want = if i == 0 {
+            ValType::Cap(ResourceId::Sched)
+        } else {
+            meta.arg_types[i - 1]
+        };
+        if val.ty() != Some(want) {
+            return Err(EmbedError::TypeMismatch { pc });
+        }
+        *slot = val;
+    }
+    let sched_dst = r.read_u16()?;
+    let sum_dst = r.read_u16()?;
+    if let SlotVal::Cap { resource, token_id } = raw[0] {
+        ledger.require_live(resource, token_id)?;
+    }
+    let (sched, raw) = (raw[0], &raw[1..]);
+
+    let seq = scratch.tasks_spawned;
+    scratch.tasks_spawned = seq.wrapping_add(1);
+    let (str_mark, sum_mark) = (scratch.str_used, scratch.sum_used);
+    let first_task_tok = *ledger.next_token_id;
+    let mut task_fuel = *fuel;
+    let res = (|| {
+        let callee = resolver
+            .resolve(&meta.target)
+            .ok_or(EmbedError::CalleeNotFound)?;
+        if callee.core_hash != meta.target {
+            return Err(EmbedError::HashMismatch);
+        }
+        if callee.declared_effects != meta.effects
+            || !val_slices_equal(callee, callee.arg_slice(), image, meta.arg_slice())
+        {
+            return Err(EmbedError::SignatureMismatch);
+        }
+        let mut args = [SlotVal::Empty; MAX_CALL_ARGS];
+        for i in 0..argc {
+            args[i] = promote_for_parent(raw[i], image, Some(callee), scratch, pc)?;
+        }
+        run_frame(
+            callee,
+            &args[..argc],
+            FrameCfg {
+                reg_base: parent.reg_base + parent.nregs as usize,
+                depth: depth + 1,
+                // Nobody receives the results: no promotion.
+                keep_const_str_index_on_return: true,
+                entry_pc: 0,
+                nregs: callee.num_regs,
+                preloaded: 0,
+            },
+            host,
+            resolver,
+            scratch,
+            &mut task_fuel,
+            ledger,
+        )
+    })();
+
+    for &val in raw.iter().take(argc) {
+        reclaim_slot(val, scratch, ledger, host);
+    }
+    for e in ledger.entries[..*ledger.count].iter_mut() {
+        if e.1 >= first_task_tok {
+            host.reclaim(e.0, e.1);
+            e.1 = 0;
+        }
+    }
+    scratch.str_used = str_mark;
+    scratch.sum_used = sum_mark;
+    if let Err(err) = res {
+        host.task_failed(seq, err);
+    }
+
+    write_slot(scratch, parent.reg_base, parent.nregs, sched_dst, sched)?;
+    write_slot(
+        scratch,
+        parent.reg_base,
+        parent.nregs,
+        sum_dst,
+        SlotVal::Sum {
+            sum_idx,
+            tag: 0,
+            field_off: 0,
+            field_len: 0,
+        },
+    )
+}
+
+/// `exec_spawn`: hands every still-live cap inside a task argument to `host.reclaim`.
+fn reclaim_slot<const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    scratch: &VmScratch<REGS, STR_BUF>,
+    ledger: &mut TokenLedger<'_>,
+    host: &mut dyn EmbedHost,
+) {
+    match slot {
+        SlotVal::Cap { resource, token_id } => {
+            for e in ledger.entries[..*ledger.count].iter_mut() {
+                if e.1 == token_id && e.0 == resource {
+                    host.reclaim(resource, token_id);
+                    e.1 = 0;
+                }
+            }
+        }
+        SlotVal::Sum {
+            field_off,
+            field_len,
+            ..
+        } => {
+            let start = field_off as usize;
+            for i in start..start + field_len as usize {
+                reclaim_slot(scratch.sum_fields[i], scratch, ledger, host);
+            }
+        }
+        _ => {}
+    }
 }
 
 // Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
@@ -4447,6 +4741,10 @@ fn validate_bedrock_ext(
                 vs[0].fields_slice() == [ValType::Cap(ResourceId::Listener), ValType::I64]
                     && vs[1].fields_slice() == [ValType::I64]
             }
+            ExtSumSpec::Chan => {
+                vs[0].fields_slice() == [ValType::Cap(ResourceId::Tx), ValType::Cap(ResourceId::Rx)]
+                    && vs[1].fields_slice() == [ValType::I64]
+            }
         };
         if !shape_ok {
             return Err(EmbedError::SignatureMismatch);
@@ -4627,14 +4925,24 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 },
             )?;
         }
-        1 | 2 | 3 | 6 | 10 | 22 | 25 | 26 | 34 | 38 | 42 | 46 | 52 => {
+        1 | 2 | 3 | 6 | 10 | 22 | 25 | 26 | 34 | 38 | 42 | 46 | 52 | 57 | 58 => {
             let ExtSumSpec::Close(target) = spec.sum else {
                 return Err(EmbedError::BadOpcode(op_byte));
             };
             let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], target, pc_u32)?;
             ledger.require_live(target, tok)?;
             let sum_idx = meta_a as u16;
-            let (ok, err) = host.cap_close(target, tok);
+            // v0.9b channel ends close through their own host methods.
+            let closed = match target {
+                ResourceId::Tx => Some(host.tx_close(tok)),
+                ResourceId::Rx => Some(host.rx_close(tok)),
+                _ => None,
+            };
+            let (ok, err) = match closed {
+                Some(Ok(())) => (true, 0),
+                Some(Err(e)) => (false, e),
+                None => host.cap_close(target, tok),
+            };
             let sum_slot = if ok {
                 ledger.destroy_live(target, tok)?;
                 SlotVal::Sum {
@@ -5907,6 +6215,152 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 out_regs[2],
                 SlotVal::I64(n_or_err),
             )?;
+        }
+        53 => {
+            // ChanNew: mints two children (Tx, Rx) from the Sched cap.
+            let stok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Sched,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Sched, stok)?;
+            let tx_tok = ledger.alloc_id();
+            let rx_tok = ledger.alloc_id();
+            let sum_idx = meta_a as u16;
+            let sum_slot = match host.chan_new(stok, tx_tok, rx_tok) {
+                Ok(()) => {
+                    ledger.mint_live(ResourceId::Tx, tx_tok)?;
+                    ledger.mint_live(ResourceId::Rx, rx_tok)?;
+                    let field_off = scratch.alloc_sum_fields(
+                        &[
+                            SlotVal::Cap {
+                                resource: ResourceId::Tx,
+                                token_id: tx_tok,
+                            },
+                            SlotVal::Cap {
+                                resource: ResourceId::Rx,
+                                token_id: rx_tok,
+                            },
+                        ],
+                        pc_u32,
+                    )?;
+                    SlotVal::Sum {
+                        sum_idx,
+                        tag: 0,
+                        field_off,
+                        field_len: 2,
+                    }
+                }
+                Err(err) => {
+                    let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
+                    SlotVal::Sum {
+                        sum_idx,
+                        tag: 1,
+                        field_off,
+                        field_len: 1,
+                    }
+                }
+            };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Sched,
+                    token_id: stok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        54 => {
+            // TxDup
+            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Tx, pc_u32)?;
+            ledger.require_live(ResourceId::Tx, ttok)?;
+            let new_tok = ledger.alloc_id();
+            let (ok, err) = match host.tx_dup(ttok, new_tok) {
+                Ok(()) => (true, 0),
+                Err(e) => (false, e),
+            };
+            if ok {
+                ledger.mint_live(ResourceId::Tx, new_tok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Tx,
+                    ok,
+                    child_tok: new_tok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: ttok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        55 => {
+            // ChanSend
+            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Tx, pc_u32)?;
+            ledger.require_live(ResourceId::Tx, ttok)?;
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let (ok, err) = match host.chan_send(ttok, data) {
+                Ok(()) => (true, 0),
+                Err(e) => (false, e),
+            };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: ttok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        56 => {
+            // ChanRecv
+            let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Rx, pc_u32)?;
+            ledger.require_live(ResourceId::Rx, rtok)?;
+            let off = scratch.str_used;
+            let (ok, written, err) = match host.chan_recv(rtok, &mut scratch.str_arena[off..]) {
+                Ok(n) => (true, n, 0),
+                Err(e) => (false, 0, e),
+            };
+            if written > STR_BUF.saturating_sub(off) {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Rx,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
         }
         other => return Err(EmbedError::BadOpcode(other)),
     }

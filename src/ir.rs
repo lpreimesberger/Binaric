@@ -148,6 +148,13 @@ pub enum ResourceId {
     /// `Cap<Tls>`: a TLS session riding on a `Cap<Conn>` (v0.8b, sealed). Minted by
     /// `tls_connect`/`tls_accept`; while it lives its `Conn` is busy.
     Tls,
+    /// `Cap<Sched>`: authority to create channels and spawn tasks (v0.9b). A root cap,
+    /// granted at entry like `Cap<Net>`; it cannot be destroyed.
+    Sched,
+    /// `Cap<Tx>`: the sending end of a channel (v0.9b). Minted by `chan_new`/`tx_dup`.
+    Tx,
+    /// `Cap<Rx>`: the receiving end of a channel (v0.9b). Minted by `chan_new`.
+    Rx,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -192,6 +199,9 @@ impl ResourceId {
         ResourceId::NonceCounter,
         ResourceId::Ota,
         ResourceId::Tls,
+        ResourceId::Sched,
+        ResourceId::Tx,
+        ResourceId::Rx,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -221,6 +231,9 @@ impl ResourceId {
             ResourceId::NonceCounter => CapWire::Simple(18),
             ResourceId::Ota => CapWire::Simple(19),
             ResourceId::Tls => CapWire::Simple(20),
+            ResourceId::Sched => CapWire::Simple(21),
+            ResourceId::Tx => CapWire::Simple(22),
+            ResourceId::Rx => CapWire::Simple(23),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -287,6 +300,9 @@ impl ResourceId {
             18 => Some(ResourceId::NonceCounter),
             19 => Some(ResourceId::Ota),
             20 => Some(ResourceId::Tls),
+            21 => Some(ResourceId::Sched),
+            22 => Some(ResourceId::Tx),
+            23 => Some(ResourceId::Rx),
             _ => None,
         }
     }
@@ -375,6 +391,9 @@ impl ResourceId {
             ResourceId::NonceCounter => "nonce_counter",
             ResourceId::Ota => "ota",
             ResourceId::Tls => "tls",
+            ResourceId::Sched => "sched",
+            ResourceId::Tx => "tx",
+            ResourceId::Rx => "rx",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -405,6 +424,9 @@ impl ResourceId {
             "nonce_counter" | "noncecounter" => Some(ResourceId::NonceCounter),
             "ota" => Some(ResourceId::Ota),
             "tls" => Some(ResourceId::Tls),
+            "sched" => Some(ResourceId::Sched),
+            "tx" => Some(ResourceId::Tx),
+            "rx" => Some(ResourceId::Rx),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -479,6 +501,8 @@ impl EffectMask {
     /// Raw hardware (MMIO, port I/O, DMA): can break the capability model. Reserved; no
     /// contract emits it yet, and policies should deny it by default.
     pub const RAW: Self = Self(1 << 9);
+    /// Channels and tasks (v0.9b): `Cap<Sched>`, `Cap<Tx>`, `Cap<Rx>` and `spawn`.
+    pub const SCHED: Self = Self(1 << 10);
     pub const ALL_KNOWN_BITS: u64 = Self::IO.0
         | Self::KV.0
         | Self::SECRET.0
@@ -488,7 +512,8 @@ impl EffectMask {
         | Self::NET.0
         | Self::CRYPTO.0
         | Self::HW.0
-        | Self::RAW.0;
+        | Self::RAW.0
+        | Self::SCHED.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -771,6 +796,12 @@ pub enum CapLaw {
         parent: ResourceId,
         child: ResourceId,
     },
+    /// Like `MintDerived`, but the success arm carries two children, in order (v0.9b
+    /// `chan_new`: `Sched -> (Tx, Rx)`).
+    MintDerived2 {
+        parent: ResourceId,
+        children: [ResourceId; 2],
+    },
     Destroy {
         target: ResourceId,
     },
@@ -844,6 +875,12 @@ pub enum BedrockId {
     TlsRead,
     TlsWrite,
     TlsClose,
+    ChanNew,
+    TxDup,
+    ChanSend,
+    ChanRecv,
+    TxClose,
+    RxClose,
 }
 
 impl BedrockId {
@@ -914,6 +951,12 @@ impl BedrockId {
         BedrockId::TlsRead,
         BedrockId::TlsWrite,
         BedrockId::TlsClose,
+        BedrockId::ChanNew,
+        BedrockId::TxDup,
+        BedrockId::ChanSend,
+        BedrockId::ChanRecv,
+        BedrockId::TxClose,
+        BedrockId::RxClose,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -984,6 +1027,12 @@ impl BedrockId {
             BedrockId::TlsRead => "tls_read",
             BedrockId::TlsWrite => "tls_write",
             BedrockId::TlsClose => "tls_close",
+            BedrockId::ChanNew => "chan_new",
+            BedrockId::TxDup => "tx_dup",
+            BedrockId::ChanSend => "chan_send",
+            BedrockId::ChanRecv => "chan_recv",
+            BedrockId::TxClose => "tx_close",
+            BedrockId::RxClose => "rx_close",
         }
     }
 
@@ -1066,6 +1115,12 @@ impl BedrockId {
             BedrockId::TlsRead => "binaric.tls.read/1",
             BedrockId::TlsWrite => "binaric.tls.write/1",
             BedrockId::TlsClose => "binaric.tls.close/1",
+            BedrockId::ChanNew => "binaric.chan.new/1",
+            BedrockId::TxDup => "binaric.chan.tx_dup/1",
+            BedrockId::ChanSend => "binaric.chan.send/1",
+            BedrockId::ChanRecv => "binaric.chan.recv/1",
+            BedrockId::TxClose => "binaric.chan.tx_close/1",
+            BedrockId::RxClose => "binaric.chan.rx_close/1",
         }
     }
 
@@ -1114,7 +1169,23 @@ impl BedrockId {
             | BedrockId::HmacSha256Verify
             | BedrockId::OtaApply
             | BedrockId::TlsRead
-            | BedrockId::TlsWrite => CapLaw::Preserve,
+            | BedrockId::TlsWrite
+            | BedrockId::ChanSend
+            | BedrockId::ChanRecv => CapLaw::Preserve,
+            BedrockId::ChanNew => CapLaw::MintDerived2 {
+                parent: ResourceId::Sched,
+                children: [ResourceId::Tx, ResourceId::Rx],
+            },
+            BedrockId::TxDup => CapLaw::MintDerived {
+                parent: ResourceId::Tx,
+                child: ResourceId::Tx,
+            },
+            BedrockId::TxClose => CapLaw::Destroy {
+                target: ResourceId::Tx,
+            },
+            BedrockId::RxClose => CapLaw::Destroy {
+                target: ResourceId::Rx,
+            },
             BedrockId::TlsConnect | BedrockId::TlsAccept => CapLaw::MintDerived {
                 parent: ResourceId::Conn,
                 child: ResourceId::Tls,
@@ -1313,6 +1384,10 @@ impl BedrockId {
             BedrockId::TlsRead => vec![Type::Cap(ResourceId::Tls), Type::I64],
             BedrockId::TlsWrite => vec![Type::Cap(ResourceId::Tls), Type::Bytes],
             BedrockId::TlsClose => vec![Type::Cap(ResourceId::Tls)],
+            BedrockId::ChanNew => vec![Type::Cap(ResourceId::Sched)],
+            BedrockId::TxDup | BedrockId::TxClose => vec![Type::Cap(ResourceId::Tx)],
+            BedrockId::ChanSend => vec![Type::Cap(ResourceId::Tx), Type::Bytes],
+            BedrockId::ChanRecv | BedrockId::RxClose => vec![Type::Cap(ResourceId::Rx)],
         }
     }
 
@@ -1505,6 +1580,23 @@ impl BedrockId {
             ],
             BedrockId::TlsWrite => vec![Type::Cap(ResourceId::Tls), Type::Bool, Type::I64],
             BedrockId::TlsClose => vec![close_sum(ResourceId::Tls)],
+            BedrockId::ChanNew => vec![
+                Type::Cap(ResourceId::Sched),
+                Type::Sum(vec![
+                    vec![Type::Cap(ResourceId::Tx), Type::Cap(ResourceId::Rx)],
+                    vec![Type::I64],
+                ]),
+            ],
+            BedrockId::TxDup => vec![Type::Cap(ResourceId::Tx), open_sum(ResourceId::Tx)],
+            BedrockId::ChanSend => vec![Type::Cap(ResourceId::Tx), Type::Bool, Type::I64],
+            BedrockId::ChanRecv => vec![
+                Type::Cap(ResourceId::Rx),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::TxClose => vec![close_sum(ResourceId::Tx)],
+            BedrockId::RxClose => vec![close_sum(ResourceId::Rx)],
         }
     }
 
@@ -1572,6 +1664,13 @@ impl BedrockId {
             | BedrockId::TlsRead
             | BedrockId::TlsWrite
             | BedrockId::TlsClose => EffectMask(EffectMask::NET.0 | EffectMask::CRYPTO.0),
+            // v0.9b channels.
+            BedrockId::ChanNew
+            | BedrockId::TxDup
+            | BedrockId::ChanSend
+            | BedrockId::ChanRecv
+            | BedrockId::TxClose
+            | BedrockId::RxClose => EffectMask::SCHED,
         }
     }
 
@@ -1651,6 +1750,50 @@ impl BedrockId {
                     "MintDerived BedrockId::{self:?} failure arm must not return any cap"
                 );
             }
+            CapLaw::MintDerived2 { parent, children } => {
+                assert!(
+                    inputs.contains(&Type::Cap(parent)),
+                    "MintDerived2 BedrockId::{self:?} missing parent {parent:?} in inputs"
+                );
+                assert!(
+                    !inputs
+                        .iter()
+                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                    "MintDerived2 BedrockId::{self:?} cannot accept linear sum inputs"
+                );
+                assert_eq!(
+                    Program::linear_multiset(&inputs),
+                    Program::linear_multiset(&outputs),
+                    "MintDerived2 BedrockId::{self:?} must fork and return parent cap"
+                );
+                let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
+                    .iter()
+                    .filter_map(|t| match t {
+                        Type::Sum(v) if t.is_linear() => Some(v),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    linear_sums.len(),
+                    1,
+                    "MintDerived2 BedrockId::{self:?} must return exactly one linear Sum"
+                );
+                let variants = linear_sums[0];
+                assert_eq!(
+                    variants.len(),
+                    2,
+                    "MintDerived2 BedrockId::{self:?} sum must have 2 variants"
+                );
+                assert_eq!(
+                    variants[0],
+                    vec![Type::Cap(children[0]), Type::Cap(children[1])],
+                    "MintDerived2 BedrockId::{self:?} success arm must be exactly {children:?}"
+                );
+                assert!(
+                    variants[1].iter().all(|t| !t.is_linear()),
+                    "MintDerived2 BedrockId::{self:?} failure arm must not return any cap"
+                );
+            }
             CapLaw::Destroy { target } => {
                 assert_eq!(
                     inputs,
@@ -1727,6 +1870,17 @@ pub enum NodeKind {
         branch_inputs: Vec<Vec<Type>>,
         branch_outputs: Vec<Vec<Type>>,
     },
+    /// v0.9b detached task: starts the subgraph `target` on `arg_types`. Inputs are
+    /// `Cap<Sched>` then `arg_types`; outputs are `Cap<Sched>` and
+    /// `Sum[(), (arg_types..., I64 err)]` (the failure arm hands every argument back).
+    /// `target` must take `arg_types` and may return anything: the host reclaims the caps
+    /// among a finished task's results and discards the rest. `effects` is the target's effect
+    /// mask; the node's effect is `effects ∪ SCHED`. See [`spawn_input_types`].
+    Spawn {
+        target: SubgraphHash,
+        arg_types: Vec<Type>,
+        effects: EffectMask,
+    },
     Hole(Type),
     /// Ordering barrier: `(T0, .., Tn) -> (T0, .., Tn)`, the identity on every input, but no
     /// output exists until every input does. Engines schedule by data flow, so anything that
@@ -1737,6 +1891,36 @@ pub enum NodeKind {
     Seq {
         types: Vec<Type>,
     },
+}
+
+impl NodeKind {
+    /// The subgraph a `Call` or `Spawn` names, if any.
+    pub fn subgraph_target(&self) -> Option<SubgraphHash> {
+        match self {
+            NodeKind::Call { target, .. } | NodeKind::Spawn { target, .. } => Some(*target),
+            _ => None,
+        }
+    }
+}
+
+/// Inputs of a v0.9b `spawn` with argument types `arg_types`: `Cap<Sched>`, then the args.
+pub fn spawn_input_types(arg_types: &[Type]) -> Vec<Type> {
+    let mut v = Vec::with_capacity(1 + arg_types.len());
+    v.push(Type::Cap(ResourceId::Sched));
+    v.extend(arg_types.iter().cloned());
+    v
+}
+
+/// The result sum of a v0.9b `spawn`: `Sum[(), (arg_types..., I64 err)]`.
+pub fn spawn_result_sum(arg_types: &[Type]) -> Type {
+    let mut fail = arg_types.to_vec();
+    fail.push(Type::I64);
+    Type::Sum(vec![vec![], fail])
+}
+
+/// Outputs of a v0.9b `spawn`: `Cap<Sched>`, then [`spawn_result_sum`].
+pub fn spawn_output_types(arg_types: &[Type]) -> Vec<Type> {
+    vec![Type::Cap(ResourceId::Sched), spawn_result_sum(arg_types)]
 }
 
 /// v0.7b hardware contracts. Generic over the instance: the node carries `param` (pin,
@@ -1991,6 +2175,11 @@ pub enum NodeBlueprint {
         branch_inputs: Vec<Vec<Type>>,
         branch_outputs: Vec<Vec<Type>>,
     },
+    Spawn {
+        target: SubgraphHash,
+        arg_types: Vec<Type>,
+        effects: EffectMask,
+    },
 }
 
 impl NodeBlueprint {
@@ -2024,6 +2213,7 @@ impl NodeBlueprint {
                 v
             }
             NodeBlueprint::Par { branch_inputs, .. } => branch_inputs.concat(),
+            NodeBlueprint::Spawn { arg_types, .. } => spawn_input_types(arg_types),
         }
     }
 
@@ -2039,6 +2229,7 @@ impl NodeBlueprint {
             NodeBlueprint::Inject { variants, .. } => vec![Type::Sum(variants.clone())],
             NodeBlueprint::Match { output_types, .. } => output_types.clone(),
             NodeBlueprint::Par { branch_outputs, .. } => branch_outputs.concat(),
+            NodeBlueprint::Spawn { arg_types, .. } => spawn_output_types(arg_types),
         }
     }
 
@@ -2048,6 +2239,7 @@ impl NodeBlueprint {
             NodeBlueprint::BedrockCall(id) => id.effect(),
             NodeBlueprint::PeriphCall { op, .. } => op.effect(),
             NodeBlueprint::Call { effects, .. } => *effects,
+            NodeBlueprint::Spawn { effects, .. } => effects.union(EffectMask::SCHED),
             _ => EffectMask::PURE,
         }
     }
@@ -2093,6 +2285,7 @@ impl Node {
                 v
             }
             NodeKind::Par { branch_inputs, .. } => branch_inputs.concat(),
+            NodeKind::Spawn { arg_types, .. } => spawn_input_types(arg_types),
         }
     }
 
@@ -2109,6 +2302,7 @@ impl Node {
             NodeKind::Inject { variants, .. } => vec![Type::Sum(variants.clone())],
             NodeKind::Match { output_types, .. } => output_types.clone(),
             NodeKind::Par { branch_outputs, .. } => branch_outputs.concat(),
+            NodeKind::Spawn { arg_types, .. } => spawn_output_types(arg_types),
             NodeKind::Hole(ty) => vec![ty.clone()],
         }
     }
@@ -2344,6 +2538,7 @@ impl Program {
             NodeKind::BedrockCall(id) => id.effect(),
             NodeKind::PeriphCall { op, .. } => op.effect(),
             NodeKind::Call { effects, .. } => *effects,
+            NodeKind::Spawn { effects, .. } => effects.union(EffectMask::SCHED),
             NodeKind::Gamma { branches, .. } => self
                 .region_effect(branches[0])
                 .union(self.region_effect(branches[1])),
@@ -2446,12 +2641,13 @@ impl Program {
         false
     }
 
-    /// Returns all unique `SubgraphHash` targets referenced by `NodeKind::Call` nodes.
+    /// Returns all unique `SubgraphHash` targets referenced by `NodeKind::Call` and
+    /// `NodeKind::Spawn` nodes (a spawned task's graph is a dependency like a callee).
     pub fn call_targets(&self) -> BTreeSet<SubgraphHash> {
         let mut out = BTreeSet::new();
         for node in self.nodes.values() {
-            if let NodeKind::Call { target, .. } = &node.kind {
-                out.insert(*target);
+            if let Some(target) = node.kind.subgraph_target() {
+                out.insert(target);
             }
         }
         out

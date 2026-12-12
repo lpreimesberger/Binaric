@@ -501,6 +501,17 @@ fn lower_region(
                         bedrock.name()
                     )));
                 }
+                BedrockId::ChanNew
+                | BedrockId::TxDup
+                | BedrockId::ChanSend
+                | BedrockId::ChanRecv
+                | BedrockId::TxClose
+                | BedrockId::RxClose => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "{} (channels) has no native lowering; use the interpreter or BIRC",
+                        bedrock.name()
+                    )));
+                }
                 BedrockId::OtaApply => {
                     return Err(LlvmError::Unsupported(
                         "ota_apply has no native host target; use BIRC/embed".to_string(),
@@ -1862,6 +1873,11 @@ fn lower_region(
                     "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
                 )));
             }
+            NodeKind::Spawn { .. } => {
+                return Err(LlvmError::Unsupported(format!(
+                    "spawn {nid:?} (detached task) has no native lowering; use the interpreter or BIRC"
+                )));
+            }
             // SSA aliases; nodes are emitted in topological order, which is the ordering.
             NodeKind::Seq { .. } => inputs.clone(),
             NodeKind::PeriphCall { op, param } => {
@@ -2306,6 +2322,27 @@ pub fn emit_llvm_module_with_options(
                 "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
             )));
         }
+        if let Some(nid) = curr_prog
+            .nodes
+            .values()
+            .find_map(|n| matches!(n.kind, NodeKind::Spawn { .. }).then_some(n.id))
+        {
+            return Err(LlvmError::Unsupported(format!(
+                "spawn {nid:?} (detached task) has no native lowering; use the interpreter or BIRC"
+            )));
+        }
+        // v0.9b: `Cap<Sched>`/`Cap<Tx>`/`Cap<Rx>` anywhere in the graph (a pass-through
+        // included) has no native runtime.
+        if let Some(res) = curr_prog
+            .regions
+            .values()
+            .find_map(|r| r.args.iter().chain(r.results.iter()).find_map(sched_cap_in))
+        {
+            return Err(LlvmError::Unsupported(format!(
+                "Cap<{}> (channels and tasks) has no native lowering; use the interpreter or BIRC",
+                res.name()
+            )));
+        }
         if let Some(op) = curr_prog.nodes.values().find_map(|n| match &n.kind {
             NodeKind::PrimOp(op) if op.name().starts_with("buf_") => Some(*op),
             _ => None,
@@ -2693,6 +2730,18 @@ fn res_code(r: ResourceId) -> i32 {
         | ResourceId::Dir(n) => 1000 + i32::from(n),
         ResourceId::Ota => 23,
         ResourceId::Tls => 24,
+        // Unreachable in practice: emission rejects channel and scheduler caps up front.
+        ResourceId::Sched => 25,
+        ResourceId::Tx => 26,
+        ResourceId::Rx => 27,
+    }
+}
+
+fn sched_cap_in(ty: &Type) -> Option<ResourceId> {
+    match ty {
+        Type::Cap(r @ (ResourceId::Sched | ResourceId::Tx | ResourceId::Rx)) => Some(*r),
+        Type::Sum(vs) => vs.iter().flatten().find_map(sched_cap_in),
+        _ => None,
     }
 }
 

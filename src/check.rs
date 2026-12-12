@@ -199,6 +199,14 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                         )));
                     }
                 }
+                NodeKind::Spawn { arg_types, .. } => {
+                    if arg_types.len() >= u16::MAX as usize {
+                        return Err(CheckError::Structural(format!(
+                            "spawn node {:?} exceeds u16 port index limit",
+                            nid
+                        )));
+                    }
+                }
                 NodeKind::Gamma {
                     branches,
                     forwarded_types,
@@ -433,9 +441,12 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                     !arg_types.iter().any(has_linear_sum)
                         && !result_types.iter().any(has_linear_sum)
                 }
+                // Spawn moves its argument caps into the task (or back out through the
+                // failure arm of its result sum), so it is not flat-conserving.
                 NodeKind::Inject { .. }
                 | NodeKind::Match { .. }
                 | NodeKind::Par { .. }
+                | NodeKind::Spawn { .. }
                 | NodeKind::Gamma { .. }
                 | NodeKind::Hole(_) => false,
             };

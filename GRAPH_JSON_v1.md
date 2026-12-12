@@ -87,14 +87,15 @@ binaric check program.sexpr [--store .binaric] --graph-json
   - `is_linear == true` holds for both `Cap<R>` tokens and any `Type::Sum` containing a linear field.
   - `cap_resource` is non-null for direct `(cap <res>)` ports (`"stdout"`, `"fs_root"`, `"file"`, `"net"`, `"conn"`, etc.).
 - **`NodeGraphJson`**:
-  - Core fields: `id: u32`, `kind` (`"const" | "prim" | "bedrock" | "call" | "gamma" | "theta" | "inject" | "match" | "par" | "seq" | "hole"`), `label`, `child_regions: u32[]`, `inputs: PortJson[]`, `outputs: PortJson[]`, `is_linear_touching: bool`, `provenance`.
+  - Core fields: `id: u32`, `kind` (`"const" | "prim" | "bedrock" | "call" | "gamma" | "theta" | "inject" | "match" | "par" | "spawn" | "seq" | "hole"`), `label`, `child_regions: u32[]`, `inputs: PortJson[]`, `outputs: PortJson[]`, `is_linear_touching: bool`, `provenance`.
   - Kind-specific optional fields (`omitted` when absent):
     - `const`: `lit_kind` (`"i64"|"bool"|"str"|"bytes"`), `lit_value` (`#x"..."` for bytes).
     - `prim`: `prim` (canonical operator name, e.g. `"bytes_slice"`).
-    - `bedrock`: `bedrock`, `contract_id` (e.g. `"binaric.fs.open/1"`), `cap_law` (`"preserve"` \| `"mint_derived(parent->child)"` \| `"destroy(target)"`), `effect`. Hardware contracts (v0.7b `PeriphCall`) also use `kind: "bedrock"`: `contract_id` is `binaric.hw.*`, `effect` is `hw` (or later `raw`), and the instance is in the label and the cap type (e.g. `"bedrock gpio_set pin:5"`, cap `"pin:5"`). Viewers that want a hardware badge can key off the `binaric.hw.` prefix or the `hw`/`raw` effect.
+    - `bedrock`: `bedrock`, `contract_id` (e.g. `"binaric.fs.open/1"`), `cap_law` (`"preserve"` \| `"mint_derived(parent->child)"` \| `"mint_derived(parent->child1,child2)"` (v0.9b `chan_new`) \| `"destroy(target)"`), `effect`. Hardware contracts (v0.7b `PeriphCall`) also use `kind: "bedrock"`: `contract_id` is `binaric.hw.*`, `effect` is `hw` (or later `raw`), and the instance is in the label and the cap type (e.g. `"bedrock gpio_set pin:5"`, cap `"pin:5"`). Viewers that want a hardware badge can key off the `binaric.hw.` prefix or the `hw`/`raw` effect.
     - `call`: `call_target` (64-hex hash), `call_target_name` (if resolved), `effect`.
     - `inject`: `inject_tag`, `sum_type`.
     - `match`: `sum_type`.
+    - `spawn` (v0.9b detached task): `call_target`, `call_target_name` (if resolved), `effect` (the target's effects plus `sched`); `label` is `"spawn @<name>"` or `"spawn #<12 hex>"`. `inputs` are the `Cap<Sched>` then the task's arguments; `outputs` are the `Cap<Sched>` and `Sum[(), (args..., i64)]`.
     - `par` (v0.9a structured fork-join): no extra fields; `label` is `"par (<n> branches)"`, `child_regions` lists the branch regions in branch order, `inputs`/`outputs` are the concatenation of the branches' inputs/outputs (branch 0 first).
     - `hole`: `hole_type`.
 - **`EdgeGraphJson`**: `{ from: EndpointJson, to: EndpointJson, type: string, is_linear: bool, cap_resource: string | null }`

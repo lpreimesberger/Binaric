@@ -291,6 +291,9 @@ fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
         binaric_embed::ResourceId::NonceCounter => ResourceId::NonceCounter,
         binaric_embed::ResourceId::Ota => ResourceId::Ota,
         binaric_embed::ResourceId::Tls => ResourceId::Tls,
+        binaric_embed::ResourceId::Sched => ResourceId::Sched,
+        binaric_embed::ResourceId::Tx => ResourceId::Tx,
+        binaric_embed::ResourceId::Rx => ResourceId::Rx,
         binaric_embed::ResourceId::Key(alg) => ResourceId::Key(match alg {
             binaric_embed::KeyAlg::MlDsa87 => crate::ir::KeyAlg::MlDsa87,
             binaric_embed::KeyAlg::Ed25519 => crate::ir::KeyAlg::Ed25519,

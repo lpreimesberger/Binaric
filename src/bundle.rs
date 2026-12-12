@@ -284,6 +284,13 @@ pub fn derive_root_imports(
                         queue.push_back(*target);
                     }
                 }
+                // v0.9b: the task's graph is a dependency like a callee; spawning is SCHED.
+                NodeKind::Spawn { target, .. } => {
+                    effects = effects.union(EffectMask::SCHED);
+                    if visited.insert(*target) {
+                        queue.push_back(*target);
+                    }
+                }
                 _ => {}
             }
         }
@@ -328,6 +335,13 @@ pub fn derive_root_imports_from_map(
                     effects = effects.union(op.effect());
                 }
                 NodeKind::Call { target, .. } => {
+                    if visited.insert(*target) {
+                        queue.push_back(*target);
+                    }
+                }
+                // v0.9b: the task's graph is a dependency like a callee; spawning is SCHED.
+                NodeKind::Spawn { target, .. } => {
+                    effects = effects.union(EffectMask::SCHED);
                     if visited.insert(*target) {
                         queue.push_back(*target);
                     }
@@ -1258,13 +1272,22 @@ impl Bundle {
         // Step 7: Cross-subgraph link check & call-graph DAG acyclicity.
         for (&caller_hash, caller) in &objects {
             for node in caller.program.nodes.values() {
-                if let NodeKind::Call {
-                    target,
-                    arg_types,
-                    result_types,
-                    effects,
-                } = &node.kind
-                {
+                // A `spawn` links like a call, except that a task may return anything (v0.9b).
+                let link = match &node.kind {
+                    NodeKind::Call {
+                        target,
+                        arg_types,
+                        result_types,
+                        effects,
+                    } => Some((target, arg_types, Some(result_types), effects)),
+                    NodeKind::Spawn {
+                        target,
+                        arg_types,
+                        effects,
+                    } => Some((target, arg_types, None, effects)),
+                    _ => None,
+                };
+                if let Some((target, arg_types, result_types, effects)) = link {
                     let callee = objects
                         .get(target)
                         .ok_or_else(|| BundleError::MissingCallee {
@@ -1290,13 +1313,14 @@ impl Bundle {
                             ),
                         });
                     }
-                    if callee_body.results != *result_types {
+                    if result_types.is_some_and(|r| callee_body.results != *r) {
                         return Err(BundleError::LinkMismatch {
                             caller: caller_hash.to_hex(),
                             target: target.to_hex(),
                             reason: format!(
                                 "result_types mismatch: expected {:?}, got {:?}",
-                                result_types, callee_body.results
+                                result_types.map(Vec::as_slice).unwrap_or(&[]),
+                                callee_body.results
                             ),
                         });
                     }

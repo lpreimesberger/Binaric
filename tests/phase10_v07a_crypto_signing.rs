@@ -117,6 +117,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::NonceCounter => EmbedResourceId::NonceCounter,
         ResourceId::Ota => EmbedResourceId::Ota,
         ResourceId::Tls => EmbedResourceId::Tls,
+        ResourceId::Sched => EmbedResourceId::Sched,
+        ResourceId::Tx => EmbedResourceId::Tx,
+        ResourceId::Rx => EmbedResourceId::Rx,
         ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
             KeyAlg::MlDsa87 => EmbedKeyAlg::MlDsa87,
             KeyAlg::Ed25519 => EmbedKeyAlg::Ed25519,

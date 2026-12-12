@@ -2,12 +2,12 @@ use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRec
 use crate::ir::{ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Synthesized sandbox error codes. These are Binaric policy codes (treated as
@@ -123,6 +123,179 @@ fn canonical_root(path: &Path) -> Result<PathBuf, i64> {
     }
 }
 
+// ---- v0.9b channels and the scheduler registry ---------------------------------------
+//
+// Lock ordering: a channel's `Chan::state` lock may be held while taking the registry
+// (`Sched::state`) lock, never the reverse, and no thread ever holds two channel locks.
+// Code that must wake receivers on other channels after a deadlock (`SchedState::declare`)
+// collects them under the registry lock, releases every lock, then locks each channel in
+// turn to notify it.
+
+const EBADF: i64 = 9;
+const EAGAIN: i64 = 11;
+const EPIPE: i64 = 32;
+const EDEADLK: i64 = 35;
+const ENOBUFS: i64 = 105;
+
+/// Default `OsHost` channel limits (BEDROCK_CONTRACTS §6): queued messages and bytes.
+pub const CHAN_MAX_MSGS: usize = 4096;
+pub const CHAN_MAX_BYTES: usize = 64 << 20;
+/// Default `OsHost` limit on live tasks.
+pub const TASK_LIMIT: usize = 1024;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One channel: the queue every host holding an end of it shares.
+struct Chan {
+    /// Unique within its registry: the key of `SchedState::blocked`.
+    id: u64,
+    max_msgs: usize,
+    max_bytes: usize,
+    state: Mutex<ChanState>,
+    /// The (single) receiver waits here.
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct ChanState {
+    queue: VecDeque<Vec<u8>>,
+    bytes: usize,
+    live_tx: usize,
+    rx_open: bool,
+    /// The receiver is blocked in `chan_recv` and registered in `SchedState::blocked`.
+    /// Whoever clears it while the registry entry is still present hands the receiver its
+    /// runnable count back (in the same registry critical section that removes the entry).
+    waiting: bool,
+}
+
+impl Chan {
+    /// Unblocks a waiting receiver (a message arrived or the last `Tx` closed). Called with
+    /// `st` (this channel's lock) held; takes the registry lock (channel -> registry order).
+    fn wake_receiver(&self, st: &mut ChanState, sched: &Sched) {
+        if st.waiting {
+            st.waiting = false;
+            let mut s = lock(&sched.state);
+            // Absent: a deadlock declaration already released it and counted it runnable.
+            if s.blocked.remove(&self.id).is_some() {
+                s.runnable += 1;
+            }
+            drop(s);
+            self.cv.notify_all();
+        }
+    }
+
+    fn close_tx(&self, sched: &Sched) {
+        let mut st = lock(&self.state);
+        st.live_tx = st.live_tx.saturating_sub(1);
+        if st.live_tx == 0 {
+            self.wake_receiver(&mut st, sched);
+        }
+    }
+
+    fn close_rx(&self) {
+        let mut st = lock(&self.state);
+        st.rx_open = false;
+        st.queue.clear();
+        st.bytes = 0;
+    }
+}
+
+/// The program's scheduler registry, shared by the root `OsHost` and every child forked
+/// from it (`par` branches and tasks). It counts runnable threads for deadlock detection.
+struct Sched {
+    state: Mutex<SchedState>,
+}
+
+#[derive(Default)]
+struct SchedState {
+    /// Threads that can make progress: the root, every forked child that has not finished,
+    /// minus receivers blocked in `chan_recv` and parents waiting at a `par` join.
+    runnable: usize,
+    /// Receivers blocked in `chan_recv`, by channel id (one receiver per channel).
+    blocked: BTreeMap<u64, Arc<Chan>>,
+    /// `par` join groups by id: a parent's concurrently forked branches.
+    groups: BTreeMap<u64, JoinGroup>,
+    next_id: u64,
+    /// Forked task children (and admitted spawns not yet forked) that have not finished.
+    live_tasks: usize,
+    /// Every `task_failed`, from any host; the root drains it into `OsHost::task_failures`.
+    task_failures: Vec<(u64, String)>,
+    /// Deadlocks declared so far (diagnostics).
+    deadlocks: u64,
+    /// Receivers released by a deadlock declaration that have not yet returned `EDEADLK`.
+    /// A released receiver returns `EDEADLK` even if a message arrives before it wakes
+    /// (another released thread may send first), so the outcome never depends on timing.
+    released: BTreeSet<u64>,
+}
+
+#[derive(Default)]
+struct JoinGroup {
+    /// Children forked into the group that have not finished.
+    members: usize,
+    /// The parent called `sched_wait` and is not runnable until `members` reaches zero.
+    waiting: bool,
+}
+
+impl SchedState {
+    fn fresh_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// If no thread is runnable while receivers are blocked, nothing can ever send: every
+    /// blocked receiver is released (counted runnable again, as it will return `EDEADLK`).
+    /// The caller notifies the returned channels after dropping every lock.
+    #[must_use]
+    fn declare(&mut self) -> Vec<Arc<Chan>> {
+        if self.runnable != 0 || self.blocked.is_empty() {
+            return Vec::new();
+        }
+        let woken = std::mem::take(&mut self.blocked);
+        self.runnable += woken.len();
+        self.released.extend(woken.keys().copied());
+        self.deadlocks += 1;
+        woken.into_values().collect()
+    }
+}
+
+/// Wakes receivers released by `SchedState::declare`. Must be called with no lock held
+/// (except that `skip`'s own lock may be held by the caller, which is why it is skipped).
+fn notify_released(chans: Vec<Arc<Chan>>, skip: Option<u64>) {
+    for c in chans {
+        if Some(c.id) == skip {
+            continue;
+        }
+        // Taking the lock orders this after the receiver's registration-to-wait window.
+        let _g = lock(&c.state);
+        c.cv.notify_all();
+    }
+}
+
+impl Sched {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SchedState {
+                runnable: 1, // the root
+                ..SchedState::default()
+            }),
+        })
+    }
+}
+
+/// Where this host sits in the scheduler registry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SchedRole {
+    /// The root host (or any host not forked from another).
+    #[default]
+    Root,
+    /// A concurrent `par` branch in join group `.0`.
+    Branch(u64),
+    /// A detached task.
+    Task,
+}
+
 pub struct OsHost {
     /// Simulated GPIO levels. A desktop has no pins: `gpio_set` logs to stderr instead.
     pub gpio_levels: BTreeMap<u16, bool>,
@@ -168,6 +341,31 @@ pub struct OsHost {
     par_lent: ParFamilies,
     /// `par`: singleton families this (child) host owns and returns at the join.
     par_owned: ParFamilies,
+    /// v0.9b: queued-message limit for channels created on this host (`ENOBUFS` past it).
+    pub chan_max_msgs: usize,
+    /// v0.9b: queued-byte limit for channels created on this host (`ENOBUFS` past it).
+    pub chan_max_bytes: usize,
+    /// v0.9b: live-task limit (`spawn_allowed` answers `EAGAIN` past it).
+    pub task_limit: usize,
+    /// v0.9b: every `task_failed` `(seq, message)` seen so far. Filled on the root host (the
+    /// one not forked from another): children forward through the shared registry and the
+    /// root collects at `task_failed` and `par_join`.
+    pub task_failures: Vec<(u64, String)>,
+    /// v0.9b: sending ends by token; the channel is shared with whoever holds other ends.
+    txs: BTreeMap<u64, Arc<Chan>>,
+    /// v0.9b: receiving ends by token.
+    rxs: BTreeMap<u64, Arc<Chan>>,
+    /// v0.9b: the scheduler registry, shared with every host forked from this one.
+    sched: Arc<Sched>,
+    sched_role: SchedRole,
+    /// This host's thread is currently counted in `SchedState::runnable` (or, while it
+    /// waits at a `par` join, is owed its count back by its group).
+    sched_counted: bool,
+    /// The join group `par_fork` is filling; `sched_wait` closes it.
+    open_group: Option<u64>,
+    /// `spawn_allowed` admitted a task (and reserved a `live_tasks` slot): the next
+    /// `par_fork` on this host forks that task.
+    next_fork_is_task: bool,
 }
 
 /// Host state that is one object behind every cap of its family, so it cannot be split per
@@ -249,6 +447,85 @@ impl OsHost {
             par_session_conns: BTreeSet::new(),
             par_lent: ParFamilies::default(),
             par_owned: ParFamilies::default(),
+            chan_max_msgs: CHAN_MAX_MSGS,
+            chan_max_bytes: CHAN_MAX_BYTES,
+            task_limit: TASK_LIMIT,
+            task_failures: Vec::new(),
+            txs: BTreeMap::new(),
+            rxs: BTreeMap::new(),
+            sched: Sched::new(),
+            sched_role: SchedRole::Root,
+            sched_counted: true,
+            open_group: None,
+            next_fork_is_task: false,
+        }
+    }
+
+    /// v0.9b diagnostics: the registry's runnable-thread count.
+    pub fn sched_runnable(&self) -> usize {
+        lock(&self.sched.state).runnable
+    }
+
+    /// v0.9b diagnostics: deadlocks declared so far in this program's registry.
+    pub fn sched_deadlocks(&self) -> u64 {
+        lock(&self.sched.state).deadlocks
+    }
+
+    /// A host whose thread was reported finished (`sched_done`) is running again (the root
+    /// reused for another run): count it as runnable once more, as a root.
+    fn sched_resume(&mut self) {
+        if !self.sched_counted {
+            lock(&self.sched.state).runnable += 1;
+            self.sched_counted = true;
+            self.sched_role = SchedRole::Root;
+        }
+    }
+
+    /// This host's thread finished: it stops being runnable. A `par` branch hands the
+    /// count to its waiting parent if it was the group's last (one critical section, so
+    /// the count never passes through zero); a task frees its `live_tasks` slot.
+    fn sched_finish(&mut self) {
+        if !self.sched_counted {
+            return;
+        }
+        self.sched_counted = false;
+        let mut s = lock(&self.sched.state);
+        s.runnable = s.runnable.saturating_sub(1);
+        match self.sched_role {
+            SchedRole::Root => {}
+            SchedRole::Task => s.live_tasks = s.live_tasks.saturating_sub(1),
+            SchedRole::Branch(gid) => {
+                if let Some(g) = s.groups.get_mut(&gid) {
+                    g.members = g.members.saturating_sub(1);
+                    if g.members == 0 {
+                        let waiting = g.waiting;
+                        s.groups.remove(&gid);
+                        if waiting {
+                            s.runnable += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let woken = s.declare();
+        drop(s);
+        notify_released(woken, None);
+    }
+
+    /// The root drains failures reported on any host of the program.
+    fn collect_task_failures(&mut self) {
+        if self.sched_role == SchedRole::Root {
+            let mut s = lock(&self.sched.state);
+            self.task_failures.append(&mut s.task_failures);
+        }
+    }
+
+    fn close_chan_ends(&mut self) {
+        for (_, c) in std::mem::take(&mut self.txs) {
+            c.close_tx(&self.sched);
+        }
+        for (_, c) in std::mem::take(&mut self.rxs) {
+            c.close_rx();
         }
     }
 
@@ -342,6 +619,10 @@ impl OsHost {
 
 impl Drop for OsHost {
     fn drop(&mut self) {
+        // Ends nobody joined back count as closed, and a thread that never reported its
+        // finish stops counting as runnable.
+        self.close_chan_ends();
+        self.sched_finish();
         self.open_files.clear();
         self.fs_roots.clear();
         self.listeners.clear();
@@ -1327,6 +1608,219 @@ impl HostEnv for OsHost {
         self.crypto_vault.hmac_sha256_verify(key_tok, msg, tag)
     }
 
+    // ---- v0.9b channels and tasks ---------------------------------------------------
+
+    fn chan_new(&mut self, _sched_tok: u64, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {
+        let id = lock(&self.sched.state).fresh_id();
+        let chan = Arc::new(Chan {
+            id,
+            max_msgs: self.chan_max_msgs,
+            max_bytes: self.chan_max_bytes,
+            state: Mutex::new(ChanState {
+                live_tx: 1,
+                rx_open: true,
+                ..ChanState::default()
+            }),
+            cv: Condvar::new(),
+        });
+        self.txs.insert(tx_tok, Arc::clone(&chan));
+        self.rxs.insert(rx_tok, chan);
+        Ok(())
+    }
+
+    fn tx_dup(&mut self, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let chan = self.txs.get(&tx_tok).cloned().ok_or(EBADF)?;
+        lock(&chan.state).live_tx += 1;
+        self.txs.insert(new_tok, chan);
+        Ok(())
+    }
+
+    fn chan_send(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
+        let chan = self.txs.get(&tx_tok).ok_or(EBADF)?;
+        let mut st = lock(&chan.state);
+        if !st.rx_open {
+            return Err(EPIPE);
+        }
+        if st.queue.len() >= chan.max_msgs || st.bytes.saturating_add(msg.len()) > chan.max_bytes {
+            return Err(ENOBUFS);
+        }
+        st.queue.push_back(msg.to_vec());
+        st.bytes += msg.len();
+        chan.wake_receiver(&mut st, &self.sched);
+        Ok(())
+    }
+
+    /// Blocks until a message, end of stream (`EPIPE`) or deadlock (`EDEADLK`). While it
+    /// waits this thread is not runnable; whoever wakes it (a sender, the last `tx_close`,
+    /// or a deadlock declaration) counts it runnable again in the same critical section.
+    fn chan_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
+        let chan = self.rxs.get(&rx_tok).cloned().ok_or(EBADF)?;
+        self.sched_resume();
+        let mut st = lock(&chan.state);
+        loop {
+            if let Some(m) = st.queue.pop_front() {
+                st.bytes -= m.len();
+                return Ok(m);
+            }
+            if st.live_tx == 0 {
+                return Err(EPIPE);
+            }
+            // About to block: stop being runnable (channel -> registry lock order).
+            let mut s = lock(&self.sched.state);
+            s.runnable = s.runnable.saturating_sub(1);
+            s.blocked.insert(chan.id, Arc::clone(&chan));
+            let woken = s.declare();
+            if !woken.is_empty() {
+                s.released.remove(&chan.id);
+            }
+            drop(s);
+            if !woken.is_empty() {
+                // Released with everyone else (and counted runnable by `declare`).
+                drop(st);
+                notify_released(woken, Some(chan.id));
+                return Err(EDEADLK);
+            }
+            st.waiting = true;
+            loop {
+                st = chan.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                // Released by a deadlock declaration: EDEADLK, whatever arrived since.
+                if lock(&self.sched.state).released.remove(&chan.id) {
+                    st.waiting = false;
+                    return Err(EDEADLK);
+                }
+                if !st.waiting {
+                    break; // handed back by a sender or the last close: re-check
+                }
+            }
+        }
+    }
+
+    fn tx_close(&mut self, tx_tok: u64) -> Result<(), i64> {
+        let chan = self.txs.remove(&tx_tok).ok_or(EBADF)?;
+        chan.close_tx(&self.sched);
+        Ok(())
+    }
+
+    fn rx_close(&mut self, rx_tok: u64) -> Result<(), i64> {
+        let chan = self.rxs.remove(&rx_tok).ok_or(EBADF)?;
+        chan.close_rx();
+        Ok(())
+    }
+
+    /// Admits a task under `task_limit` and reserves its slot. The engine calls this
+    /// immediately before the task's `par_fork` on the same host, which consumes the
+    /// admission and marks the child a task. A `par_fork` that refuses (`None`) releases
+    /// the slot; admitting again before the fork reuses the same reservation.
+    fn spawn_allowed(&mut self) -> Result<(), i64> {
+        if self.next_fork_is_task {
+            return Ok(());
+        }
+        let mut s = lock(&self.sched.state);
+        if s.live_tasks >= self.task_limit {
+            return Err(EAGAIN);
+        }
+        s.live_tasks += 1;
+        self.next_fork_is_task = true;
+        Ok(())
+    }
+
+    /// Closes the join group `par_fork` has been filling. If any of its branches is still
+    /// running this thread stops being runnable until the last one's `sched_done`.
+    fn sched_wait(&mut self, forked: usize) {
+        self.sched_resume();
+        let Some(gid) = self.open_group.take() else {
+            return;
+        };
+        let mut s = lock(&self.sched.state);
+        match s.groups.get_mut(&gid) {
+            Some(g) if forked > 0 && g.members > 0 => {
+                g.waiting = true;
+                s.runnable = s.runnable.saturating_sub(1);
+            }
+            _ => {
+                s.groups.remove(&gid);
+                return;
+            }
+        }
+        let woken = s.declare();
+        drop(s);
+        notify_released(woken, None);
+    }
+
+    fn sched_done(&mut self) {
+        self.sched_finish();
+    }
+
+    fn task_failed(&mut self, seq: u64, message: &str) {
+        eprintln!("binaric: task {seq} failed: {message}");
+        lock(&self.sched.state)
+            .task_failures
+            .push((seq, message.to_string()));
+        self.collect_task_failures();
+    }
+
+    /// Drops the state behind a finished task's returned caps: sessions are closed, sockets
+    /// shut down, files and keys dropped, channel ends closed (a `Tx` counts toward end of
+    /// stream). Singleton families (`kv`, stdin, peripherals) stay with the host.
+    fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
+        for &(res, tok) in caps {
+            if res == ResourceId::Tls {
+                if let Some((conn_tok, mut sess)) = self.tls_sessions.remove(&tok) {
+                    if let Some(stream) = self.conns.get_mut(&conn_tok) {
+                        sess.close(stream);
+                    }
+                    self.tls_busy.remove(&conn_tok);
+                }
+            }
+        }
+        let mut key_toks = Vec::new();
+        let mut nonce_toks = Vec::new();
+        for &(res, tok) in caps {
+            match res {
+                ResourceId::Conn => {
+                    if self.conn_busy(tok) {
+                        // Its session lives on (here or elsewhere); it closes with it.
+                        continue;
+                    }
+                    if let Some(s) = self.conns.remove(&tok) {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+                ResourceId::Listener => {
+                    self.listeners.remove(&tok);
+                }
+                ResourceId::File => {
+                    self.open_files.remove(&tok);
+                }
+                ResourceId::FsRoot => {
+                    self.fs_roots.remove(&tok);
+                }
+                ResourceId::Net => {
+                    self.udp_socks.remove(&tok);
+                }
+                ResourceId::NetScoped => {
+                    self.scoped_policies.remove(&tok);
+                }
+                ResourceId::Key(_) => key_toks.push(tok),
+                ResourceId::NonceCounter => nonce_toks.push(tok),
+                ResourceId::Tx => {
+                    if let Some(c) = self.txs.remove(&tok) {
+                        c.close_tx(&self.sched);
+                    }
+                }
+                ResourceId::Rx => {
+                    if let Some(c) = self.rxs.remove(&tok) {
+                        c.close_rx();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !key_toks.is_empty() || !nonce_toks.is_empty() {
+            drop(self.crypto_vault.split_off(&key_toks, &nonce_toks));
+        }
+    }
+
     /// `par` fork (v0.9a). The child is an `OsHost` that owns exactly what `caps` reach:
     ///
     /// - Per-token tables (`fs_roots`, `open_files`, `listeners`, `conns`, `udp_socks` (keyed
@@ -1346,14 +1840,48 @@ impl HostEnv for OsHost {
     /// - Read-only config is shared or cloned: `tls_cfg` (an `Arc`), policies, paths, fixed
     ///   clock, `fail_close_resources`; `secrets` only when a `Secret` cap is handed over.
     ///
+    /// - v0.9b: `Tx`/`Rx` ends move like other per-token state; the channel behind them is an
+    ///   `Arc` shared with whoever holds its other ends. The scheduler registry is shared
+    ///   with the child, which starts counted as runnable. After `spawn_allowed` the child
+    ///   is a task; otherwise it joins this host's open join group, which `sched_wait`
+    ///   closes. Limits (`chan_max_*`, `task_limit`) are inherited.
+    ///
     /// Token ids come from the engine's shared counter; this host never allocates one, so
     /// tables from different children merge without collisions.
     fn par_fork(&mut self, caps: &[(ResourceId, u64)]) -> Option<Box<dyn ParHost>> {
+        let is_task = std::mem::take(&mut self.next_fork_is_task);
         let fams = ParFamilies::of(caps);
         if fams.overlaps(self.par_lent) {
+            if is_task {
+                let mut s = lock(&self.sched.state);
+                s.live_tasks = s.live_tasks.saturating_sub(1);
+            }
             return None;
         }
+        self.sched_resume();
         let mut c = OsHost::new();
+        c.sched = Arc::clone(&self.sched);
+        c.chan_max_msgs = self.chan_max_msgs;
+        c.chan_max_bytes = self.chan_max_bytes;
+        c.task_limit = self.task_limit;
+        {
+            let mut s = lock(&self.sched.state);
+            s.runnable += 1;
+            c.sched_role = if is_task {
+                SchedRole::Task
+            } else {
+                let gid = match self.open_group {
+                    Some(g) => g,
+                    None => {
+                        let g = s.fresh_id();
+                        self.open_group = Some(g);
+                        g
+                    }
+                };
+                s.groups.entry(gid).or_default().members += 1;
+                SchedRole::Branch(gid)
+            };
+        }
         c.ota_policy = self.ota_policy.clone();
         c.ota_stage_path = self.ota_stage_path.clone();
         c.fs_root_path = self.fs_root_path.clone();
@@ -1420,6 +1948,16 @@ impl HostEnv for OsHost {
                 }
                 ResourceId::Key(_) => key_toks.push(tok),
                 ResourceId::NonceCounter => nonce_toks.push(tok),
+                ResourceId::Tx => {
+                    if let Some(ch) = self.txs.remove(&tok) {
+                        c.txs.insert(tok, ch);
+                    }
+                }
+                ResourceId::Rx => {
+                    if let Some(ch) = self.rxs.remove(&tok) {
+                        c.rxs.insert(tok, ch);
+                    }
+                }
                 ResourceId::Pin(pin) => {
                     if let Some(level) = self.gpio_levels.remove(&pin) {
                         c.gpio_levels.insert(pin, level);
@@ -1459,6 +1997,12 @@ impl HostEnv for OsHost {
             debug_assert!(false, "OsHost::par_join: foreign child host");
             return;
         };
+        // A child joined without reporting its finish (the engine fell back to sequential
+        // before running it) stops counting now.
+        c.sched_finish();
+        self.txs.append(&mut c.txs);
+        self.rxs.append(&mut c.rxs);
+        self.collect_task_failures();
         self.lines.append(&mut c.lines);
         self.traces.append(&mut c.traces);
         if c.http_response.is_some() {

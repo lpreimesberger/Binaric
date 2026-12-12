@@ -137,13 +137,22 @@ impl Store {
     pub fn put(&self, committed: &CommittedProgram) -> Result<SubgraphHash, StoreError> {
         let mut loaded_callees: BTreeMap<SubgraphHash, CommittedProgram> = BTreeMap::new();
         for node in committed.program.nodes.values() {
-            if let NodeKind::Call {
-                target,
-                arg_types,
-                result_types,
-                effects,
-            } = &node.kind
-            {
+            // A `spawn` links like a call, except that a task may return anything (v0.9b).
+            let link = match &node.kind {
+                NodeKind::Call {
+                    target,
+                    arg_types,
+                    result_types,
+                    effects,
+                } => Some((target, arg_types, Some(result_types), effects)),
+                NodeKind::Spawn {
+                    target,
+                    arg_types,
+                    effects,
+                } => Some((target, arg_types, None, effects)),
+                _ => None,
+            };
+            if let Some((target, arg_types, result_types, effects)) = link {
                 let callee = if let Some(c) = loaded_callees.get(target) {
                     c
                 } else {
@@ -167,12 +176,13 @@ impl Store {
                         ),
                     });
                 }
-                if callee_body.results != *result_types {
+                if result_types.is_some_and(|r| callee_body.results != *r) {
                     return Err(StoreError::LinkMismatch {
                         target: target.to_hex(),
                         reason: format!(
                             "result_types mismatch: caller expects {:?}, callee has {:?}",
-                            result_types, callee_body.results
+                            result_types.map(Vec::as_slice).unwrap_or(&[]),
+                            callee_body.results
                         ),
                     });
                 }
@@ -494,7 +504,9 @@ impl Store {
         let mut new_hashes: BTreeSet<SubgraphHash> = BTreeSet::new();
         for (old_hash, mut prog) in order {
             for node in prog.nodes.values_mut() {
-                if let NodeKind::Call { target, .. } = &mut node.kind {
+                if let NodeKind::Call { target, .. } | NodeKind::Spawn { target, .. } =
+                    &mut node.kind
+                {
                     if let Some(&new_target) = mapping.get(target) {
                         *target = new_target;
                     }
@@ -570,6 +582,30 @@ impl Store {
         let mut matched = 0usize;
 
         for node in updated_prog.nodes.values_mut() {
+            if let NodeKind::Spawn {
+                target,
+                arg_types,
+                effects,
+            } = &mut node.kind
+            {
+                if *target == old_target {
+                    // A task's results go to the host, so only the arguments must match.
+                    if arg_types != &new_body.args {
+                        return Err(StoreError::PropagationRejected(format!(
+                            "signature mismatch replacing spawn target {} with {} in caller '{}': expected ({:?}), got ({:?})",
+                            old_target.to_hex(),
+                            new_target.to_hex(),
+                            caller_name,
+                            arg_types,
+                            new_body.args
+                        )));
+                    }
+                    *target = new_target;
+                    *effects = new_callee.program.declared_effects;
+                    matched += 1;
+                }
+                continue;
+            }
             if let NodeKind::Call {
                 target,
                 arg_types,

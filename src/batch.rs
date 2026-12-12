@@ -786,6 +786,7 @@ fn parse_effect_list(tokens: &[Tok], pos: &mut usize) -> Result<EffectMask, Stri
                     "crypto" => mask = mask.union(EffectMask::CRYPTO),
                     "hw" => mask = mask.union(EffectMask::HW),
                     "raw" => mask = mask.union(EffectMask::RAW),
+                    "sched" => mask = mask.union(EffectMask::SCHED),
                     other => return Err(format!("unknown effect '{other}'")),
                 }
             }
@@ -914,6 +915,21 @@ fn parse_blueprint(tokens: &[Tok], pos: &mut usize) -> Result<NodeBlueprint, Str
                 target,
                 arg_types,
                 result_types,
+                effects,
+            })
+        }
+        // v0.9b: `spawn #<64_hex> [effects] (arg types...)`; the target returns `()`.
+        "spawn" => {
+            let hash_word = expect_word(tokens, pos, "spawn target #<64_hex>")?;
+            let hex = hash_word
+                .strip_prefix('#')
+                .ok_or_else(|| format!("expected '#<64_hex>', got '{hash_word}'"))?;
+            let target = SubgraphHash::from_hex(hex)?;
+            let effects = parse_effect_list(tokens, pos)?;
+            let arg_types = parse_type_list(tokens, pos)?;
+            Ok(NodeBlueprint::Spawn {
+                target,
+                arg_types,
                 effects,
             })
         }

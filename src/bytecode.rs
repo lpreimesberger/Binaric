@@ -1,8 +1,8 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    run_par, HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker,
-    TraceRecord, Value,
+    host_unit, make_chan_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv,
+    HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
     BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
@@ -67,6 +67,12 @@ pub enum BedrockExtOp {
     TlsRead = 50,
     TlsWrite = 51,
     TlsClose = 52,
+    ChanNew = 53,
+    TxDup = 54,
+    ChanSend = 55,
+    ChanRecv = 56,
+    TxClose = 57,
+    RxClose = 58,
 }
 
 impl BedrockExtOp {
@@ -125,6 +131,12 @@ impl BedrockExtOp {
             50 => Some(Self::TlsRead),
             51 => Some(Self::TlsWrite),
             52 => Some(Self::TlsClose),
+            53 => Some(Self::ChanNew),
+            54 => Some(Self::TxDup),
+            55 => Some(Self::ChanSend),
+            56 => Some(Self::ChanRecv),
+            57 => Some(Self::TxClose),
+            58 => Some(Self::RxClose),
             _ => None,
         }
     }
@@ -184,6 +196,12 @@ impl BedrockExtOp {
             BedrockId::TlsRead => Some(Self::TlsRead),
             BedrockId::TlsWrite => Some(Self::TlsWrite),
             BedrockId::TlsClose => Some(Self::TlsClose),
+            BedrockId::ChanNew => Some(Self::ChanNew),
+            BedrockId::TxDup => Some(Self::TxDup),
+            BedrockId::ChanSend => Some(Self::ChanSend),
+            BedrockId::ChanRecv => Some(Self::ChanRecv),
+            BedrockId::TxClose => Some(Self::TxClose),
+            BedrockId::RxClose => Some(Self::RxClose),
             _ => None,
         }
     }
@@ -243,6 +261,12 @@ impl BedrockExtOp {
             Self::TlsRead => BedrockId::TlsRead,
             Self::TlsWrite => BedrockId::TlsWrite,
             Self::TlsClose => BedrockId::TlsClose,
+            Self::ChanNew => BedrockId::ChanNew,
+            Self::TxDup => BedrockId::TxDup,
+            Self::ChanSend => BedrockId::ChanSend,
+            Self::ChanRecv => BedrockId::ChanRecv,
+            Self::TxClose => BedrockId::TxClose,
+            Self::RxClose => BedrockId::RxClose,
         }
     }
 }
@@ -481,6 +505,33 @@ pub enum Instr {
     Par {
         branches: Vec<ParBranch>,
     },
+    /// v0.9b detached task (`NodeKind::Spawn`). Opcode 34.
+    ///
+    /// Starts the subgraph `call_targets[target_idx]` (whose `arg_types` are the task's
+    /// arguments; its `result_types` are left empty, as a task may return anything) on the
+    /// values of `args[1..]`; `args[0]`
+    /// is the `Cap<Sched>`. Writes the `Cap<Sched>` back to `sched_dst` and
+    /// `Sum[(), (arg_types..., I64 err)]` (`sum_defs[sum_idx]`) to `sum_dst`: tag 0 once the
+    /// task is started, tag 1 with every argument handed back if the host refuses.
+    ///
+    /// Encoding (all integers little-endian):
+    ///
+    /// ```text
+    /// u8   opcode = 34
+    /// u16  target_idx                   < call_targets len (result_types empty: unchecked)
+    /// u16  sum_idx                      < sum_defs len; == Sum[(), (arg_types..., I64)]
+    /// u16  args_len, then args_len x u16   registers: the sched cap, then the task args
+    ///                                   (args_len == 1 + arg_types len)
+    /// u16  sched_dst
+    /// u16  sum_dst
+    /// ```
+    Spawn {
+        target_idx: u16,
+        sum_idx: u16,
+        args: Vec<u16>,
+        sched_dst: u16,
+        sum_dst: u16,
+    },
 }
 
 /// One branch of `Instr::Par`; see its encoding.
@@ -494,6 +545,8 @@ pub struct ParBranch {
 
 /// Opcode of `Instr::Par` (v0.9a).
 pub const OP_PAR: u8 = 33;
+/// Opcode of `Instr::Spawn` (v0.9b).
+pub const OP_SPAWN: u8 = 34;
 /// Most branches a `par` may have (`NodeKind::Par`, checked by the front end too).
 pub const PAR_MAX_BRANCHES: usize = 64;
 
@@ -1152,6 +1205,39 @@ impl<'a> Compiler<'a> {
                     self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), dst);
                 }
             }
+            NodeKind::Spawn {
+                target,
+                arg_types,
+                effects,
+            } => {
+                let target_idx = self.intern_call(CallSiteMeta {
+                    target: *target,
+                    arg_types: arg_types.clone(),
+                    result_types: Vec::new(),
+                    effects: *effects,
+                });
+                let sum_ty = crate::ir::spawn_result_sum(arg_types);
+                self.intern_type(&sum_ty);
+                let Type::Sum(variants) = &sum_ty else {
+                    unreachable!("spawn_result_sum is a sum")
+                };
+                let sum_idx = self.intern_sum(variants);
+                let sched_dst = self.alloc_reg();
+                let sum_dst = self.alloc_reg();
+                self.emit(
+                    Instr::Spawn {
+                        target_idx,
+                        sum_idx,
+                        args: in_regs,
+                        sched_dst,
+                        sum_dst,
+                    },
+                    region_id,
+                    Some(nid),
+                );
+                self.port_regs.insert(SrcPort::NodeOut(nid, 0), sched_dst);
+                self.port_regs.insert(SrcPort::NodeOut(nid, 1), sum_dst);
+            }
             NodeKind::Gamma {
                 branches,
                 output_types,
@@ -1680,6 +1766,16 @@ fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
             f(scrutinee, false);
             dsts.iter_mut().for_each(|r| f(r, true));
         }
+        Instr::Spawn {
+            args,
+            sched_dst,
+            sum_dst,
+            ..
+        } => {
+            args.iter_mut().for_each(|r| f(r, false));
+            f(sched_dst, true);
+            f(sum_dst, true);
+        }
         // Only the parent's registers; each branch frame has its own register file.
         Instr::Par { branches } => {
             for b in branches.iter_mut() {
@@ -2196,6 +2292,20 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
             out.extend_from_slice(&param.to_le_bytes());
             encode_u16_list(out, inputs);
             encode_u16_list(out, outputs);
+        }
+        Instr::Spawn {
+            target_idx,
+            sum_idx,
+            args,
+            sched_dst,
+            sum_dst,
+        } => {
+            out.push(OP_SPAWN);
+            out.extend_from_slice(&target_idx.to_le_bytes());
+            out.extend_from_slice(&sum_idx.to_le_bytes());
+            encode_u16_list(out, args);
+            out.extend_from_slice(&sched_dst.to_le_bytes());
+            out.extend_from_slice(&sum_dst.to_le_bytes());
         }
         Instr::Par { branches } => {
             out.push(OP_PAR);
@@ -2759,6 +2869,36 @@ impl<'a> Reader<'a> {
                     outputs,
                 })
             }
+            OP_SPAWN => {
+                let target_idx = self.read_u16("Spawn.target_idx")?;
+                if (target_idx as usize) >= num_calls {
+                    return Err(BytecodeError::Malformed(format!(
+                        "Spawn.target_idx {target_idx} out of bounds (len={num_calls})"
+                    )));
+                }
+                let sum_idx = self.read_u16("Spawn.sum_idx")?;
+                if (sum_idx as usize) >= sum_defs.len() {
+                    return Err(BytecodeError::Malformed(format!(
+                        "Spawn.sum_idx {sum_idx} out of bounds (len={})",
+                        sum_defs.len()
+                    )));
+                }
+                let args = self.read_reg_list(num_regs, "Spawn.args")?;
+                if args.is_empty() {
+                    return Err(BytecodeError::Malformed(
+                        "Spawn.args must start with the sched cap".into(),
+                    ));
+                }
+                let sched_dst = self.read_reg(num_regs, "Spawn.sched_dst")?;
+                let sum_dst = self.read_reg(num_regs, "Spawn.sum_dst")?;
+                Ok(Instr::Spawn {
+                    target_idx,
+                    sum_idx,
+                    args,
+                    sched_dst,
+                    sum_dst,
+                })
+            }
             OP_PAR => {
                 let n = self.read_u16("Par.branch_count")? as usize;
                 if n == 0 || n > PAR_MAX_BRANCHES {
@@ -2947,6 +3087,31 @@ impl BytecodeImage {
                                 code.len()
                             )));
                         }
+                    }
+                }
+                Instr::Spawn {
+                    target_idx,
+                    sum_idx,
+                    args,
+                    ..
+                } => {
+                    // `meta.result_types` is not checked: a task may return anything (v0.9b).
+                    let meta: &CallSiteMeta = &call_targets[*target_idx as usize];
+                    if args.len() != 1 + meta.arg_types.len() {
+                        return Err(BytecodeError::Malformed(format!(
+                            "spawn at pc {pc} has {} arg registers, expected 1 + {}",
+                            args.len(),
+                            meta.arg_types.len()
+                        )));
+                    }
+                    let want = crate::ir::spawn_result_sum(&meta.arg_types);
+                    let Type::Sum(want) = want else {
+                        unreachable!("spawn_result_sum is a sum")
+                    };
+                    if sum_defs[*sum_idx as usize] != want {
+                        return Err(BytecodeError::Malformed(format!(
+                            "spawn at pc {pc} sum_idx {sum_idx} shape mismatch"
+                        )));
                     }
                 }
                 Instr::Par { branches } => {
@@ -3481,6 +3646,8 @@ fn exec_vm_bedrock_ext(
         | BedrockId::NetScopedClose
         | BedrockId::ConnClose
         | BedrockId::TlsClose
+        | BedrockId::TxClose
+        | BedrockId::RxClose
         | BedrockId::ListenerClose
         | BedrockId::KeyDestroyMlDsa87
         | BedrockId::KeyDestroyEd25519
@@ -3492,7 +3659,12 @@ fn exec_vm_bedrock_ext(
             let tok = read_cap(regs, inputs[0], target, image, pc, bid.name())?;
             check_live(tracker, target, tok)?;
             let variants = get_sum_variants()?;
-            let (ok, err) = host.cap_close(target, tok);
+            // v0.9b channel ends close through their own host methods.
+            let (ok, err) = match target {
+                ResourceId::Tx => host_unit(host.tx_close(tok)),
+                ResourceId::Rx => host_unit(host.rx_close(tok)),
+                _ => host.cap_close(target, tok),
+            };
             let sum_val = if ok {
                 tracker
                     .destroy_live(target, tok)
@@ -4001,6 +4173,100 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
         }
+        BedrockId::ChanNew => {
+            let stok = read_cap(regs, inputs[0], ResourceId::Sched, image, pc, "ChanNew")?;
+            check_live(tracker, ResourceId::Sched, stok)?;
+            let tx_tok = tracker.alloc_id();
+            let rx_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.chan_new(stok, tx_tok, rx_tok));
+            if ok {
+                tracker.mint_live(ResourceId::Tx, tx_tok);
+                tracker.mint_live(ResourceId::Rx, rx_tok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Sched,
+                    token_id: stok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                make_chan_sum(ok, tx_tok, rx_tok, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::TxDup => {
+            let ttok = read_cap(regs, inputs[0], ResourceId::Tx, image, pc, "TxDup")?;
+            check_live(tracker, ResourceId::Tx, ttok)?;
+            let variants = get_sum_variants()?;
+            let new_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.tx_dup(ttok, new_tok));
+            if ok {
+                tracker.mint_live(ResourceId::Tx, new_tok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: ttok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Tx, ok, new_tok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::ChanSend => {
+            let ttok = read_cap(regs, inputs[0], ResourceId::Tx, image, pc, "ChanSend")?;
+            check_live(tracker, ResourceId::Tx, ttok)?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "ChanSend msg")?;
+            let (ok, err) = host_unit(host.chan_send(ttok, &msg));
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: ttok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ChanRecv => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::Rx, image, pc, "ChanRecv")?;
+            check_live(tracker, ResourceId::Rx, rtok)?;
+            let (ok, data, err) = match host.chan_recv(rtok) {
+                Ok(d) => (true, d, 0),
+                Err(e) => (false, Vec::new(), e),
+            };
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Rx,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
         BedrockId::TlsRead => {
             let ttok = read_cap(regs, inputs[0], ResourceId::Tls, image, pc, "TlsRead")?;
             check_live(tracker, ResourceId::Tls, ttok)?;
@@ -4434,11 +4700,11 @@ fn try_eval_fastpath(
     }
 }
 
-fn vm_run_frame(
+fn vm_run_frame<'s, 'e>(
     image: &BytecodeImage,
     args: &[Value],
     host: &mut dyn HostEnv,
-    resolver: &dyn SubgraphResolver,
+    cx: RunCx<'s, 'e>,
     tracker: &mut TokenTracker,
     fuel: &mut u64,
     enable_fastpath: bool,
@@ -4460,7 +4726,7 @@ fn vm_run_frame(
         image.num_regs,
         args,
         host,
-        resolver,
+        cx,
         tracker,
         fuel,
         enable_fastpath,
@@ -4471,17 +4737,18 @@ fn vm_run_frame(
 /// registers `0..args.len()`, until its `Return`. The root frame starts at pc 0; a `par`
 /// branch frame starts at its `ParBranch::entry_pc`.
 #[allow(clippy::too_many_arguments)]
-fn vm_run_code(
+fn vm_run_code<'s, 'e>(
     image: &BytecodeImage,
     entry_pc: usize,
     nregs: u16,
     args: &[Value],
     host: &mut dyn HostEnv,
-    resolver: &dyn SubgraphResolver,
+    cx: RunCx<'s, 'e>,
     tracker: &mut TokenTracker,
     fuel: &mut u64,
     enable_fastpath: bool,
 ) -> Result<Vec<Value>, VmError> {
+    let resolver = cx.resolver;
     let mut regs: Vec<Option<Value>> = vec![None; nregs as usize];
     if args.len() > regs.len() {
         return Err(vm_err(
@@ -5044,7 +5311,7 @@ fn vm_run_code(
                     &callee_image,
                     &call_args,
                     host,
-                    resolver,
+                    cx,
                     tracker,
                     fuel,
                     enable_fastpath,
@@ -5220,6 +5487,58 @@ fn vm_run_code(
                 }
                 pc += 1;
             }
+            Instr::Spawn {
+                target_idx,
+                sum_idx: _,
+                args,
+                sched_dst,
+                sum_dst,
+            } => {
+                let meta = image
+                    .call_targets
+                    .get(*target_idx as usize)
+                    .ok_or_else(|| {
+                        vm_err(
+                            image,
+                            pc,
+                            format!("call_targets[{target_idx}] out of bounds"),
+                        )
+                    })?;
+                let mut inputs = Vec::with_capacity(args.len());
+                for &r in args {
+                    inputs.push(read_reg(&regs, r, image, pc)?);
+                }
+                let (target, task_arg_types, effects) =
+                    (meta.target, meta.arg_types.clone(), meta.effects);
+                // The task runs a fresh image of the resolved target (as `Call` compiles its
+                // callee), owned by the task so it can move to the task's thread.
+                let outs = run_spawn(
+                    cx,
+                    host,
+                    tracker,
+                    fuel,
+                    inputs,
+                    &meta.arg_types,
+                    move |cx, host, tracker, fuel, args| {
+                        let callee =
+                            resolve_task_target(cx.resolver, target, &task_arg_types, effects)?;
+                        let task_image = compile_to_bytecode(&callee);
+                        vm_run_frame(&task_image, args, host, cx, tracker, fuel, enable_fastpath)
+                            .map_err(|e| e.to_string())
+                    },
+                )
+                .map_err(|e| match e {
+                    InterpError::OutOfFuel => VmError::OutOfFuel(prov_at(image, pc)),
+                    other => vm_err_from_interp(image, pc, other),
+                })?;
+                let mut outs = outs.into_iter();
+                let (Some(sched), Some(sum)) = (outs.next(), outs.next()) else {
+                    unreachable!("run_spawn returns the sched cap and the sum")
+                };
+                write_reg(&mut regs, *sched_dst, sched, image, pc)?;
+                write_reg(&mut regs, *sum_dst, sum, image, pc)?;
+                pc += 1;
+            }
             Instr::Par { branches } => {
                 let mut branch_args = Vec::with_capacity(branches.len());
                 for b in branches {
@@ -5243,7 +5562,7 @@ fn vm_run_code(
                             b.nregs,
                             args,
                             host,
-                            resolver,
+                            cx,
                             tracker,
                             fuel,
                             enable_fastpath,
@@ -5576,15 +5895,23 @@ pub fn vm_exec_with_fastpath(
         init_values.push(mint_vm_host_arg(arg, expected_ty, idx, &mut tracker, host)?);
     }
 
-    let results = vm_run_frame(
-        image,
-        &init_values,
-        host,
-        resolver,
-        &mut tracker,
-        &mut fuel,
-        enable_fastpath,
-    )?;
+    // v0.9b: the run's task scope (see `interp::RunCx`); tasks' hosts join the root's at the end.
+    let tasks = TaskState::default();
+    let results = std::thread::scope(|scope| {
+        let res = vm_run_frame(
+            image,
+            &init_values,
+            host,
+            RunCx::new(resolver, scope, &tasks),
+            &mut tracker,
+            &mut fuel,
+            enable_fastpath,
+        );
+        host.sched_done();
+        res
+    });
+    tasks.join_into(host);
+    let results = results?;
 
     if results.len() != image.result_types.len() {
         return Err(VmError::RuntimeError {
@@ -5635,6 +5962,7 @@ fn summarize_node(node: &Node) -> String {
         NodeKind::Inject { tag, .. } => format!("Inject({tag})"),
         NodeKind::Match { arms, .. } => format!("Match(arms={})", arms.len()),
         NodeKind::Par { branches, .. } => format!("Par(branches={})", branches.len()),
+        NodeKind::Spawn { target, .. } => format!("Spawn(#{})", &target.to_hex()[..12]),
         NodeKind::Hole(ty) => format!("Hole({ty:?})"),
         NodeKind::Seq { types } => format!("Seq({})", types.len()),
     }

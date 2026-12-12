@@ -139,7 +139,8 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
             NodeKind::BedrockCall(_)
             | NodeKind::PeriphCall { .. }
             | NodeKind::Theta { .. }
-            | NodeKind::Call { .. } => true,
+            | NodeKind::Call { .. }
+            | NodeKind::Spawn { .. } => true,
             NodeKind::Gamma { .. } | NodeKind::Match { .. } | NodeKind::Par { .. } => {
                 !work.direct_node_effect(nid).is_pure()
                     || node.input_types().iter().any(Type::is_linear)
@@ -610,6 +611,18 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
                 encode_type_slice(&mut payload, outs);
             }
             (11u8, payload)
+        }
+        // v0.9b: target hash, argument types, then the target's effect mask (as `Call`,
+        // without result types: a task returns `()`).
+        NodeKind::Spawn {
+            target,
+            arg_types,
+            effects,
+        } => {
+            payload.extend_from_slice(&target.0);
+            encode_type_slice(&mut payload, arg_types);
+            payload.extend_from_slice(&effects.bits().to_le_bytes());
+            (12u8, payload)
         }
     }
 }
@@ -1085,6 +1098,19 @@ fn decode_region(
                     target,
                     arg_types,
                     result_types,
+                    effects: EffectMask(effects_bits),
+                }
+            }
+            12 => {
+                let target = SubgraphHash(cursor.read_bytes_32()?);
+                let arg_types = decode_type_slice(cursor, 0)?;
+                let effects_bits = cursor.read_u64()?;
+                if (effects_bits & !EffectMask::ALL_KNOWN_BITS) != 0 {
+                    return Err(DecodeError::InvalidEffectBits(effects_bits));
+                }
+                NodeKind::Spawn {
+                    target,
+                    arg_types,
                     effects: EffectMask(effects_bits),
                 }
             }

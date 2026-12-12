@@ -88,6 +88,9 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::RAW) {
         flags.push("raw");
     }
+    if effects.contains(EffectMask::SCHED) {
+        flags.push("sched");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -349,6 +352,25 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                     vals.join(" ")
                 );
             }
+        }
+        NodeKind::Spawn {
+            target,
+            arg_types,
+            effects,
+        } => {
+            let eff_str = format_effects(*effects);
+            let arg_tys_str = format_type_list(arg_types);
+            let vals: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&src| format_src(prog, src))
+                .collect();
+            let _ = write!(
+                out,
+                "({lhs} (spawn #{} {eff_str} ({arg_tys_str}) {}))",
+                target.to_hex(),
+                vals.join(" ")
+            );
         }
         NodeKind::Gamma {
             branches,
@@ -1089,6 +1111,9 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Atom(ref flag) if flag == "raw" => {
                     mask = mask.union(EffectMask::RAW);
+                }
+                TokenKind::Atom(ref flag) if flag == "sched" => {
+                    mask = mask.union(EffectMask::SCHED);
                 }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(
@@ -1845,6 +1870,120 @@ impl<'a> Parser<'a> {
                         target,
                         arg_types,
                         result_types,
+                        effects,
+                    },
+                    inputs,
+                )
+            }
+            // v0.9b: `(spawn @name %sched %args...)` (resolved like `call`), or the canonical
+            // printed form `(spawn #<64_hex> [effects] (arg types...) %sched %args...)`.
+            "spawn" => {
+                let (target_atom, tline, tcol) =
+                    self.expect_atom("spawn target (#<hash_or_prefix> or @name)")?;
+                let (prefix_ch, spec) = if let Some(rest) = target_atom.strip_prefix('#') {
+                    ('#', rest)
+                } else if let Some(rest) = target_atom.strip_prefix('@') {
+                    ('@', rest)
+                } else {
+                    return Err(ParseError::at(
+                        tline,
+                        tcol,
+                        format!("spawn target must start with '#' or '@', found '{target_atom}'"),
+                    ));
+                };
+                let is_canonical = prefix_ch == '#'
+                    && spec.len() == 64
+                    && spec.chars().all(|c| c.is_ascii_hexdigit())
+                    && matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket));
+                let (target, effects, arg_types) = if is_canonical {
+                    let target = SubgraphHash::from_hex(spec).map_err(|e| {
+                        ParseError::at(
+                            tline,
+                            tcol,
+                            format!("invalid spawn target '{target_atom}': {e}"),
+                        )
+                    })?;
+                    let effects = self.parse_effects()?;
+                    let arg_types = self.parse_type_list()?;
+                    (target, effects, arg_types)
+                } else {
+                    let resolver = self.call_resolver.ok_or_else(|| {
+                        ParseError::at(
+                            tline,
+                            tcol,
+                            format!(
+                                "spawn target '{target_atom}' requires a store resolver (--store <dir>)"
+                            ),
+                        )
+                    })?;
+                    let resolved = resolver.resolve_call_target(spec).map_err(|e| {
+                        ParseError::at(
+                            tline,
+                            tcol,
+                            format!("failed to resolve spawn target '{target_atom}': {e}"),
+                        )
+                    })?;
+                    // A task may return anything: its results go to the host, which reclaims
+                    // the caps among them (v0.9b).
+                    if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+                        let effects = self.parse_effects()?;
+                        let arg_types = self.parse_type_list()?;
+                        (resolved.hash, effects, arg_types)
+                    } else {
+                        (resolved.hash, resolved.effects, resolved.arg_types)
+                    }
+                };
+
+                let expected = crate::ir::spawn_input_types(&arg_types);
+                let mut inputs = Vec::with_capacity(expected.len());
+                while let Some(tok) = self.peek() {
+                    if tok.kind == TokenKind::RParen {
+                        break;
+                    }
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let idx = inputs.len();
+                    let expected_ty = expected.get(idx).ok_or_else(|| {
+                        ParseError::at(
+                            l,
+                            c,
+                            format!(
+                                "spawn arity mismatch: expected the sched cap and {} argument(s), got at least {}",
+                                arg_types.len(),
+                                idx
+                            ),
+                        )
+                    })?;
+                    if actual_ty != *expected_ty {
+                        let what = if idx == 0 {
+                            "spawn's first value (the sched cap)".to_string()
+                        } else {
+                            format!("spawn arg {}", idx - 1)
+                        };
+                        return Err(ParseError::at(
+                            l,
+                            c,
+                            format!("{what} expects {expected_ty:?}, got {actual_ty:?}"),
+                        ));
+                    }
+                    inputs.push(src);
+                }
+                if inputs.len() != expected.len() {
+                    return Err(ParseError::at(
+                        open.line,
+                        open.col,
+                        format!(
+                            "spawn arity mismatch: expected the sched cap and {} argument(s), got {} value(s)",
+                            arg_types.len(),
+                            inputs.len()
+                        ),
+                    ));
+                }
+                self.expect_rparen()?;
+                (
+                    NodeKind::Spawn {
+                        target,
+                        arg_types,
                         effects,
                     },
                     inputs,

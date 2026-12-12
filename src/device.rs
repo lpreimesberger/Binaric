@@ -224,6 +224,7 @@ fn parse_effect(name: &str) -> Option<EffectMask> {
         "crypto" => EffectMask::CRYPTO,
         "hw" => EffectMask::HW,
         "raw" => EffectMask::RAW,
+        "sched" => EffectMask::SCHED,
         _ => return None,
     })
 }

@@ -101,6 +101,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::NonceCounter => EmbedResourceId::NonceCounter,
         ResourceId::Ota => EmbedResourceId::Ota,
         ResourceId::Tls => EmbedResourceId::Tls,
+        ResourceId::Sched => EmbedResourceId::Sched,
+        ResourceId::Tx => EmbedResourceId::Tx,
+        ResourceId::Rx => EmbedResourceId::Rx,
         ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
             binaric::ir::KeyAlg::MlDsa87 => binaric_embed::KeyAlg::MlDsa87,
             binaric::ir::KeyAlg::Ed25519 => binaric_embed::KeyAlg::Ed25519,
@@ -158,6 +161,9 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::NonceCounter => ResourceId::NonceCounter,
         EmbedResourceId::Ota => ResourceId::Ota,
         EmbedResourceId::Tls => ResourceId::Tls,
+        EmbedResourceId::Sched => ResourceId::Sched,
+        EmbedResourceId::Tx => ResourceId::Tx,
+        EmbedResourceId::Rx => ResourceId::Rx,
         EmbedResourceId::Key(alg) => ResourceId::Key(match alg {
             binaric_embed::KeyAlg::MlDsa87 => binaric::ir::KeyAlg::MlDsa87,
             binaric_embed::KeyAlg::Ed25519 => binaric::ir::KeyAlg::Ed25519,

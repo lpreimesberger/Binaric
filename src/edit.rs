@@ -1156,6 +1156,15 @@ fn instantiate_blueprint(
             result_types,
             effects,
         },
+        NodeBlueprint::Spawn {
+            target,
+            arg_types,
+            effects,
+        } => NodeKind::Spawn {
+            target,
+            arg_types,
+            effects,
+        },
         NodeBlueprint::Gamma {
             forwarded_types,
             output_types,

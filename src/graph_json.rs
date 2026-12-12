@@ -226,6 +226,12 @@ fn format_cap_law(law: CapLaw) -> String {
         CapLaw::MintDerived { parent, child } => {
             format!("mint_derived({}->{})", parent.name(), child.name())
         }
+        CapLaw::MintDerived2 { parent, children } => format!(
+            "mint_derived({}->{},{})",
+            parent.name(),
+            children[0].name(),
+            children[1].name()
+        ),
         CapLaw::Destroy { target } => format!("destroy({})", target.name()),
     }
 }
@@ -370,6 +376,21 @@ fn build_node_json(
             out.call_target = Some(target_hex);
             out.call_target_name = target_name;
             out.effect = effect_label_single(*effects);
+        }
+        NodeKind::Spawn {
+            target, effects, ..
+        } => {
+            let target_hex = target.to_hex();
+            let target_name = known_names.get(target).cloned();
+            let display = target_name
+                .as_deref()
+                .map(|n| format!("spawn @{n}"))
+                .unwrap_or_else(|| format!("spawn #{}", &target_hex[..12]));
+            out.kind = "spawn".to_string();
+            out.label = display;
+            out.call_target = Some(target_hex);
+            out.call_target_name = target_name;
+            out.effect = effect_label_single(effects.union(EffectMask::SCHED));
         }
         NodeKind::Gamma { .. } => {
             out.kind = "gamma".to_string();

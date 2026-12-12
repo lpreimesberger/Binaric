@@ -851,9 +851,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "crypto" => mask = mask.union(EffectMask::CRYPTO),
             "hw" => mask = mask.union(EffectMask::HW),
             "raw" => mask = mask.union(EffectMask::RAW),
+            "sched" => mask = mask.union(EffectMask::SCHED),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched)"
                 ))
             }
         }
@@ -1015,6 +1016,9 @@ fn format_effects_compact(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::RAW) {
         flags.push("raw");
+    }
+    if effects.contains(EffectMask::SCHED) {
+        flags.push("sched");
     }
     format!("[{}]", flags.join(" "))
 }

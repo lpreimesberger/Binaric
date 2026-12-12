@@ -165,6 +165,9 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::RAW) {
         out.push("raw".to_string());
     }
+    if mask.contains(EffectMask::SCHED) {
+        out.push("sched".to_string());
+    }
     out
 }
 
@@ -216,6 +219,12 @@ impl MemoryResolver {
                         result_types,
                         effects,
                     } => Some((*target, arg_types.clone(), result_types.clone(), *effects)),
+                    // A spawned task links like a call returning `()` (v0.9b).
+                    NodeKind::Spawn {
+                        target,
+                        arg_types,
+                        effects,
+                    } => Some((*target, arg_types.clone(), Vec::new(), *effects)),
                     _ => None,
                 })
                 .collect();
@@ -318,7 +327,7 @@ pub fn audit_cloud_function(
                     local_bedrock.insert(b.clone());
                     all_bedrock.insert(b);
                 }
-                NodeKind::Call { target, .. } => {
+                NodeKind::Call { target, .. } | NodeKind::Spawn { target, .. } => {
                     local_deps.insert(*target);
                     if visited.insert(*target) {
                         queue.push_back(*target);

@@ -1,4 +1,4 @@
-use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, TraceRecord};
+use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord};
 use crate::ir::{ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Synthesized sandbox error codes. These are Binaric policy codes (treated as
@@ -147,7 +148,8 @@ pub struct OsHost {
     open_files: BTreeMap<u64, File>,
     listeners: BTreeMap<u64, TcpListener>,
     conns: BTreeMap<u64, TcpStream>,
-    tls_cfg: TlsConfig,
+    /// Read-only TLS policy, shared with `par` children.
+    tls_cfg: Arc<TlsConfig>,
     /// tls tok -> (underlying conn tok, session)
     tls_sessions: BTreeMap<u64, (u64, TlsSession)>,
     /// Conns owned by a live TLS session (plaintext access is EBUSY).
@@ -156,6 +158,55 @@ pub struct OsHost {
     scoped_policies: BTreeMap<u64, NetPolicy>,
     root_open_err: Option<i64>,
     pub crypto_vault: KeyVault,
+    /// `par`: conns whose stream rides with a TLS session held by another host (a `par`
+    /// child, or the parent while this child runs). They answer `EBUSY`, as a busy conn does.
+    busy_elsewhere: BTreeSet<u64>,
+    /// `par` (child): conns that came from the parent with their TLS session. The parent
+    /// marked them `busy_elsewhere` and clears that at the join.
+    par_session_conns: BTreeSet<u64>,
+    /// `par`: singleton families currently lent to a live child.
+    par_lent: ParFamilies,
+    /// `par`: singleton families this (child) host owns and returns at the join.
+    par_owned: ParFamilies,
+}
+
+/// Host state that is one object behind every cap of its family, so it cannot be split per
+/// token: it moves whole to the one child handed a cap of the family.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ParFamilies {
+    /// `kv` behind `Cap<Kv>`.
+    kv: bool,
+    /// `stdin_buf`/`stdin_pos` behind `Cap<Stdin>`.
+    stdin: bool,
+    /// `periph` (PWM, I2C, SPI, audio, LEDs, touch, displays, dirs): one simulator with a
+    /// shared framebuffer and logs.
+    periph: bool,
+}
+
+impl ParFamilies {
+    fn of(caps: &[(ResourceId, u64)]) -> Self {
+        let mut f = Self::default();
+        for (res, _) in caps {
+            match res {
+                ResourceId::Kv => f.kv = true,
+                ResourceId::Stdin => f.stdin = true,
+                ResourceId::Pwm(_)
+                | ResourceId::I2c(_)
+                | ResourceId::Spi(_)
+                | ResourceId::Audio(_)
+                | ResourceId::Led(_)
+                | ResourceId::Touch(_)
+                | ResourceId::Display(_)
+                | ResourceId::Dir(_) => f.periph = true,
+                _ => {}
+            }
+        }
+        f
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        (self.kv && other.kv) || (self.stdin && other.stdin) || (self.periph && other.periph)
+    }
 }
 
 impl Default for OsHost {
@@ -187,13 +238,17 @@ impl OsHost {
             open_files: BTreeMap::new(),
             listeners: BTreeMap::new(),
             conns: BTreeMap::new(),
-            tls_cfg: TlsConfig::new(),
+            tls_cfg: Arc::new(TlsConfig::new()),
             tls_sessions: BTreeMap::new(),
             tls_busy: BTreeSet::new(),
             udp_socks: BTreeMap::new(),
             scoped_policies: BTreeMap::new(),
             root_open_err: None,
             crypto_vault: KeyVault::new(),
+            busy_elsewhere: BTreeSet::new(),
+            par_session_conns: BTreeSet::new(),
+            par_lent: ParFamilies::default(),
+            par_owned: ParFamilies::default(),
         }
     }
 
@@ -205,17 +260,17 @@ impl OsHost {
 
     /// Trust an extra CA (PEM file) for `tls_connect`, on top of the Mozilla roots.
     pub fn with_tls_ca_pem(mut self, path: &str) -> Result<Self, String> {
-        self.tls_cfg.add_ca_pem_file(path)?;
+        Arc::make_mut(&mut self.tls_cfg).add_ca_pem_file(path)?;
         Ok(self)
     }
 
     pub fn with_tls_ca_pem_bytes(mut self, pem: &[u8]) -> Result<Self, String> {
-        self.tls_cfg.add_ca_pem(pem)?;
+        Arc::make_mut(&mut self.tls_cfg).add_ca_pem(pem)?;
         Ok(self)
     }
 
     pub fn with_tls_ca_der(mut self, der: Vec<u8>) -> Self {
-        self.tls_cfg.add_ca_der(der);
+        Arc::make_mut(&mut self.tls_cfg).add_ca_der(der);
         self
     }
 
@@ -225,17 +280,17 @@ impl OsHost {
         cert_path: &str,
         key_path: &str,
     ) -> Result<Self, String> {
-        self.tls_cfg.set_identity_pem_files(cert_path, key_path)?;
+        Arc::make_mut(&mut self.tls_cfg).set_identity_pem_files(cert_path, key_path)?;
         Ok(self)
     }
 
     pub fn with_tls_identity_pem_bytes(mut self, cert: &[u8], key: &[u8]) -> Result<Self, String> {
-        self.tls_cfg.set_identity_pem(cert, key)?;
+        Arc::make_mut(&mut self.tls_cfg).set_identity_pem(cert, key)?;
         Ok(self)
     }
 
     pub fn with_tls_identity_der(mut self, chain: Vec<Vec<u8>>, key_pkcs8: Vec<u8>) -> Self {
-        self.tls_cfg.set_identity_der(chain, key_pkcs8);
+        Arc::make_mut(&mut self.tls_cfg).set_identity_der(chain, key_pkcs8);
         self
     }
 
@@ -248,7 +303,7 @@ impl OsHost {
         if !self.conns.contains_key(&conn_tok) {
             return (false, 9);
         }
-        if self.tls_busy.contains(&conn_tok) {
+        if self.conn_busy(conn_tok) {
             return (false, 16);
         }
         let mut sess = match make(&self.tls_cfg) {
@@ -267,6 +322,11 @@ impl OsHost {
                 (false, e)
             }
         }
+    }
+
+    /// The conn is owned by a live TLS session, here or on another host (`par`).
+    fn conn_busy(&self, conn_tok: u64) -> bool {
+        self.tls_busy.contains(&conn_tok) || self.busy_elsewhere.contains(&conn_tok)
     }
 
     fn root_path(&self, tok: u64) -> Result<&Path, i64> {
@@ -558,15 +618,17 @@ impl HostEnv for OsHost {
                 .append(true)
                 .open(path)
             {
-                let _ = writeln!(
-                    f,
-                    "{{\"subgraph\":\"{}\",\"region\":{},\"node\":{},\"level\":{},\"msg_hex\":\"{}\"}}",
+                // One `write_all` per record, so concurrent `par` children appending to the
+                // same file interleave whole lines.
+                let line = format!(
+                    "{{\"subgraph\":\"{}\",\"region\":{},\"node\":{},\"level\":{},\"msg_hex\":\"{}\"}}\n",
                     rec.subgraph.to_hex(),
                     rec.region,
                     rec.node,
                     rec.level,
                     hex_encode_bytes(&rec.msg)
                 );
+                let _ = f.write_all(line.as_bytes());
             }
         }
         self.traces.push(rec);
@@ -596,7 +658,7 @@ impl HostEnv for OsHost {
                 self.tls_busy.remove(&conn_tok);
             }
             ResourceId::Conn => {
-                if self.tls_busy.contains(&token_id) {
+                if self.conn_busy(token_id) {
                     return (false, 16);
                 }
                 self.conns.remove(&token_id);
@@ -995,7 +1057,7 @@ impl HostEnv for OsHost {
         if max_len < 0 {
             return (false, Vec::new(), 22);
         }
-        if self.tls_busy.contains(&conn_tok) {
+        if self.conn_busy(conn_tok) {
             return (false, Vec::new(), 16);
         }
         let Some(stream) = self.conns.get_mut(&conn_tok) else {
@@ -1013,7 +1075,7 @@ impl HostEnv for OsHost {
     }
 
     fn conn_write(&mut self, conn_tok: u64, data: &[u8]) -> (bool, i64) {
-        if self.tls_busy.contains(&conn_tok) {
+        if self.conn_busy(conn_tok) {
             return (false, 16);
         }
         let Some(stream) = self.conns.get_mut(&conn_tok) else {
@@ -1263,5 +1325,182 @@ impl HostEnv for OsHost {
 
     fn crypto_hmac_sha256_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
         self.crypto_vault.hmac_sha256_verify(key_tok, msg, tag)
+    }
+
+    /// `par` fork (v0.9a). The child is an `OsHost` that owns exactly what `caps` reach:
+    ///
+    /// - Per-token tables (`fs_roots`, `open_files`, `listeners`, `conns`, `udp_socks` (keyed
+    ///   by the `Net` token), `scoped_policies`, the vault's keys and nonce counters,
+    ///   `gpio_levels` by pin): the entries move to the child.
+    /// - A `Tls` session moves together with its underlying conn stream and busy mark. A
+    ///   `Conn` whose session is elsewhere (here or another child) goes to its child as a
+    ///   busy placeholder: `conn_*` and `cap_close` answer `EBUSY` there, as they would here.
+    ///   The parent keeps the same placeholder until the stream comes back at a join.
+    /// - Append-only output (`lines` behind `Stdout`, `traces`, `http_response`): the child
+    ///   starts empty; the join appends in join (branch) order. `stream_write`/`stderr_write`
+    ///   and the trace file go to the real process/file live, as without `par`.
+    /// - `kv`, `stdin_buf`/`stdin_pos` and `periph` are one object per family (see
+    ///   `ParFamilies`) and move whole. If a second child asks for a family already lent
+    ///   (aliased root caps, e.g. two `Cap<Kv>` arguments), this returns `None` without
+    ///   moving anything, and the engine falls back to sequential.
+    /// - Read-only config is shared or cloned: `tls_cfg` (an `Arc`), policies, paths, fixed
+    ///   clock, `fail_close_resources`; `secrets` only when a `Secret` cap is handed over.
+    ///
+    /// Token ids come from the engine's shared counter; this host never allocates one, so
+    /// tables from different children merge without collisions.
+    fn par_fork(&mut self, caps: &[(ResourceId, u64)]) -> Option<Box<dyn ParHost>> {
+        let fams = ParFamilies::of(caps);
+        if fams.overlaps(self.par_lent) {
+            return None;
+        }
+        let mut c = OsHost::new();
+        c.ota_policy = self.ota_policy.clone();
+        c.ota_stage_path = self.ota_stage_path.clone();
+        c.fs_root_path = self.fs_root_path.clone();
+        c.trace_out_path = self.trace_out_path.clone();
+        c.fail_close_resources = self.fail_close_resources.clone();
+        c.fixed_clock_ms = self.fixed_clock_ms;
+        c.root_net_policy = self.root_net_policy.clone();
+        c.tls_cfg = Arc::clone(&self.tls_cfg);
+        c.root_open_err = self.root_open_err;
+
+        // Sessions first, so a Conn handed over with its own session is already in place.
+        for &(res, tok) in caps {
+            if res == ResourceId::Tls {
+                if let Some((conn_tok, sess)) = self.tls_sessions.remove(&tok) {
+                    if let Some(stream) = self.conns.remove(&conn_tok) {
+                        c.conns.insert(conn_tok, stream);
+                    }
+                    self.tls_busy.remove(&conn_tok);
+                    self.busy_elsewhere.insert(conn_tok);
+                    c.tls_busy.insert(conn_tok);
+                    c.par_session_conns.insert(conn_tok);
+                    c.tls_sessions.insert(tok, (conn_tok, sess));
+                }
+            }
+        }
+        let mut key_toks = Vec::new();
+        let mut nonce_toks = Vec::new();
+        for &(res, tok) in caps {
+            match res {
+                ResourceId::FsRoot => {
+                    if let Some(p) = self.fs_roots.remove(&tok) {
+                        c.fs_roots.insert(tok, p);
+                    }
+                }
+                ResourceId::File => {
+                    if let Some(f) = self.open_files.remove(&tok) {
+                        c.open_files.insert(tok, f);
+                    }
+                }
+                ResourceId::Listener => {
+                    if let Some(l) = self.listeners.remove(&tok) {
+                        c.listeners.insert(tok, l);
+                    }
+                }
+                ResourceId::Conn => {
+                    // Already in place if it came along with its session above.
+                    if let std::collections::btree_map::Entry::Vacant(slot) = c.conns.entry(tok) {
+                        if self.conn_busy(tok) {
+                            c.busy_elsewhere.insert(tok);
+                        } else if let Some(s) = self.conns.remove(&tok) {
+                            slot.insert(s);
+                        }
+                    }
+                }
+                ResourceId::Net => {
+                    if let Some(u) = self.udp_socks.remove(&tok) {
+                        c.udp_socks.insert(tok, u);
+                    }
+                }
+                ResourceId::NetScoped => {
+                    if let Some(p) = self.scoped_policies.remove(&tok) {
+                        c.scoped_policies.insert(tok, p);
+                    }
+                }
+                ResourceId::Key(_) => key_toks.push(tok),
+                ResourceId::NonceCounter => nonce_toks.push(tok),
+                ResourceId::Pin(pin) => {
+                    if let Some(level) = self.gpio_levels.remove(&pin) {
+                        c.gpio_levels.insert(pin, level);
+                    }
+                }
+                ResourceId::Secret => {
+                    if c.secrets.is_empty() {
+                        c.secrets = self.secrets.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        c.crypto_vault = self.crypto_vault.split_off(&key_toks, &nonce_toks);
+        if fams.kv {
+            c.kv = std::mem::take(&mut self.kv);
+        }
+        if fams.stdin {
+            c.stdin_buf = std::mem::take(&mut self.stdin_buf);
+            c.stdin_pos = std::mem::take(&mut self.stdin_pos);
+        }
+        if fams.periph {
+            c.periph = std::mem::take(&mut self.periph);
+        }
+        self.par_lent.kv |= fams.kv;
+        self.par_lent.stdin |= fams.stdin;
+        self.par_lent.periph |= fams.periph;
+        c.par_owned = fams;
+        Some(Box::new(c))
+    }
+
+    /// `par` join: everything the child holds comes back (surviving and minted caps'
+    /// state, owned families), and its buffered output is appended. A child that is not an
+    /// `OsHost` was not forked here and is dropped.
+    fn par_join(&mut self, child: Box<dyn ParHost>) {
+        let Ok(mut c) = child.into_any().downcast::<OsHost>() else {
+            debug_assert!(false, "OsHost::par_join: foreign child host");
+            return;
+        };
+        self.lines.append(&mut c.lines);
+        self.traces.append(&mut c.traces);
+        if c.http_response.is_some() {
+            self.http_response = c.http_response.take();
+        }
+        if c.par_owned.kv {
+            self.kv = std::mem::take(&mut c.kv);
+            self.par_lent.kv = false;
+        }
+        if c.par_owned.stdin {
+            self.stdin_buf = std::mem::take(&mut c.stdin_buf);
+            self.stdin_pos = c.stdin_pos;
+            self.par_lent.stdin = false;
+        }
+        if c.par_owned.periph {
+            self.periph = std::mem::take(&mut c.periph);
+            self.par_lent.periph = false;
+        }
+        self.gpio_levels.append(&mut c.gpio_levels);
+        self.fs_roots.append(&mut c.fs_roots);
+        self.open_files.append(&mut c.open_files);
+        self.listeners.append(&mut c.listeners);
+        self.conns.append(&mut c.conns);
+        self.tls_sessions.append(&mut c.tls_sessions);
+        self.tls_busy.append(&mut c.tls_busy);
+        self.udp_socks.append(&mut c.udp_socks);
+        self.scoped_policies.append(&mut c.scoped_policies);
+        self.crypto_vault
+            .absorb(std::mem::take(&mut c.crypto_vault));
+        // A placeholder resolves once its stream is back here (with its session, open or
+        // closed); until then it stays busy.
+        for t in &c.par_session_conns {
+            self.busy_elsewhere.remove(t);
+        }
+        self.busy_elsewhere.append(&mut c.busy_elsewhere);
+        let conns = &self.conns;
+        self.busy_elsewhere.retain(|t| !conns.contains_key(t));
+    }
+}
+
+impl ParHost for OsHost {
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
     }
 }

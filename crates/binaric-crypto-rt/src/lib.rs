@@ -212,6 +212,30 @@ impl KeyVault {
         self.nonces.clear();
     }
 
+    /// Moves the keys behind `key_toks` and the nonce counters behind `nonce_toks` into a new
+    /// vault (`par` fork). Tokens this vault does not hold are skipped.
+    pub fn split_off(&mut self, key_toks: &[u64], nonce_toks: &[u64]) -> KeyVault {
+        let mut out = KeyVault::new();
+        for t in key_toks {
+            if let Some(k) = self.keys.remove(t) {
+                out.keys.insert(*t, k);
+            }
+        }
+        for t in nonce_toks {
+            if let Some(n) = self.nonces.remove(t) {
+                out.nonces.insert(*t, n);
+            }
+        }
+        out
+    }
+
+    /// Moves every key and nonce counter of `other` into this vault (`par` join). Token ids
+    /// are engine-allocated and unique, so nothing is overwritten in a well-formed program.
+    pub fn absorb(&mut self, mut other: KeyVault) {
+        self.keys.append(&mut other.keys);
+        self.nonces.append(&mut other.nonces);
+    }
+
     pub fn random_bytes(&mut self, len: i64) -> Result<Vec<u8>, i64> {
         if !(0..=65536).contains(&len) {
             return Err(22);

@@ -1,7 +1,8 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker, TraceRecord, Value,
+    run_par, HostArg, HostEnv, HostResult, InterpError, SubgraphResolver, TokenTracker,
+    TraceRecord, Value,
 };
 use crate::ir::{
     BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
@@ -445,7 +446,56 @@ pub enum Instr {
         inputs: Vec<u16>,
         outputs: Vec<u16>,
     },
+    /// v0.9a structured fork-join (`NodeKind::Par`). Opcode 33.
+    ///
+    /// Each branch is its own **frame**: a code range in this image that starts at
+    /// `entry_pc` and runs, with a fresh register file of `nregs` registers, until a `Return`
+    /// (whose `srcs` are the branch results). Frames sit after the root frame's code (the
+    /// compiler appends them after the root `Return`); ordinary control flow never enters
+    /// one, only `Par` does. Inside a frame, jump targets are absolute pcs.
+    ///
+    /// Semantics: branch *i* gets the values of the *parent* registers `args` in its frame
+    /// registers `0..args.len()`; when every branch has returned, branch *i*'s results go to
+    /// the parent registers `dsts` (same count as its `Return`). Branches are unordered: an
+    /// engine may run them concurrently or one after another in index order (the `no_std`
+    /// VM runs them in index order). Fuel: each branch starts with the fuel left at the
+    /// `Par`, then the sum used is charged (`OutOfFuel` if it exceeds what was left). Every
+    /// branch runs to completion; the error of the lowest-index failing branch wins.
+    ///
+    /// Encoding (all integers little-endian):
+    ///
+    /// ```text
+    /// u8   opcode = 33
+    /// u16  branch_count                 1..=64
+    /// branch_count times:
+    ///   u32  entry_pc                   < code len; the frame's first instruction
+    ///   u16  nregs                      frame register count; <= image num_regs,
+    ///                                   >= args_len
+    ///   u16  args_len, then args_len  x u16   parent registers (each < image num_regs)
+    ///   u16  dsts_len, then dsts_len  x u16   parent registers (each < image num_regs)
+    /// ```
+    ///
+    /// Every register named inside a frame is below that frame's `nregs` (writes outside it
+    /// are a runtime error in the std VM). `nregs` lets a small VM size the frame window
+    /// exactly; the image-wide `num_regs` is the max over the root frame and all branch frames.
+    Par {
+        branches: Vec<ParBranch>,
+    },
 }
+
+/// One branch of `Instr::Par`; see its encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParBranch {
+    pub entry_pc: u32,
+    pub nregs: u16,
+    pub args: Vec<u16>,
+    pub dsts: Vec<u16>,
+}
+
+/// Opcode of `Instr::Par` (v0.9a).
+pub const OP_PAR: u8 = 33;
+/// Most branches a `par` may have (`NodeKind::Par`, checked by the front end too).
+pub const PAR_MAX_BRANCHES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BytecodeImage {
@@ -505,6 +555,17 @@ struct Compiler<'a> {
     code: Vec<Instr>,
     source_map: Vec<SourceMapEntry>,
     port_regs: HashMap<SrcPort, u16>,
+    /// `par` branch frames compiled so far, each with frame-local pcs and registers. A
+    /// `Par`'s `entry_pc` holds an index into this list until `compile_to_bytecode` lays the
+    /// frames out after the root code.
+    frames: Vec<CompiledFrame>,
+}
+
+/// A `par` branch frame before layout: its own code, source map and register count.
+struct CompiledFrame {
+    code: Vec<Instr>,
+    source_map: Vec<SourceMapEntry>,
+    nregs: u16,
 }
 
 impl<'a> Compiler<'a> {
@@ -523,7 +584,34 @@ impl<'a> Compiler<'a> {
             code: Vec::new(),
             source_map: Vec::new(),
             port_regs: HashMap::new(),
+            frames: Vec::new(),
         }
+    }
+
+    /// Compiles `region` as a standalone frame (a `par` branch): arguments in registers
+    /// `0..nargs`, ends in `Return`, registers allocated on their own. Returns its index.
+    fn compile_frame(&mut self, region: RegionId, nargs: usize) -> usize {
+        let saved_code = std::mem::take(&mut self.code);
+        let saved_map = std::mem::take(&mut self.source_map);
+        let saved_next = std::mem::replace(&mut self.next_reg, 0);
+
+        let arg_regs = self.alloc_regs(nargs);
+        for (i, r) in arg_regs.into_iter().enumerate() {
+            self.port_regs
+                .insert(SrcPort::RegionArg(region, i as u16), r);
+        }
+        let res = self.lower_region(region);
+        self.emit(Instr::Return { srcs: res }, region, None);
+        let nregs = allocate_registers(&mut self.code, nargs, self.next_reg);
+
+        let frame = CompiledFrame {
+            code: std::mem::replace(&mut self.code, saved_code),
+            source_map: std::mem::replace(&mut self.source_map, saved_map),
+            nregs,
+        };
+        self.next_reg = saved_next;
+        self.frames.push(frame);
+        self.frames.len() - 1
     }
 
     fn intern_type(&mut self, ty: &Type) {
@@ -1261,6 +1349,42 @@ impl<'a> Compiler<'a> {
             NodeKind::Hole(_) => {
                 panic!("cannot compile uncommitted Hole node {nid:?}");
             }
+            NodeKind::Par {
+                branches,
+                branch_inputs,
+                branch_outputs,
+            } => {
+                let mut par_branches = Vec::with_capacity(branches.len());
+                let mut off = 0;
+                for (i, &rid) in branches.iter().enumerate() {
+                    let n = branch_inputs[i].len();
+                    let args = in_regs[off..off + n].to_vec();
+                    off += n;
+                    let frame = self.compile_frame(rid, n);
+                    let dsts = self.alloc_regs(branch_outputs[i].len());
+                    par_branches.push(ParBranch {
+                        // Frame index until layout (`compile_to_bytecode`).
+                        entry_pc: u32::try_from(frame).expect("frame count exceeded u32::MAX"),
+                        nregs: 0,
+                        args,
+                        dsts,
+                    });
+                }
+                let out_regs: Vec<u16> = par_branches
+                    .iter()
+                    .flat_map(|b| b.dsts.iter().copied())
+                    .collect();
+                self.emit(
+                    Instr::Par {
+                        branches: par_branches,
+                    },
+                    region_id,
+                    Some(nid),
+                );
+                for (i, dst) in out_regs.into_iter().enumerate() {
+                    self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), dst);
+                }
+            }
             // Free at run time: lowering gives each value its own register and emits code in
             // topological order, so aliasing each output to its input register already puts
             // every consumer of a `seq` output after every producer of a `seq` input.
@@ -1310,7 +1434,8 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
 
     let root_res = compiler.lower_region(body_id);
     compiler.emit(Instr::Return { srcs: root_res }, body_id, None);
-    let num_regs = allocate_registers(&mut compiler.code, body.args.len(), compiler.next_reg);
+    let mut num_regs = allocate_registers(&mut compiler.code, body.args.len(), compiler.next_reg);
+    layout_par_frames(&mut compiler, &mut num_regs);
 
     let mut image = BytecodeImage {
         core_hash: SubgraphHash(prog.hash),
@@ -1332,6 +1457,47 @@ pub fn compile_to_bytecode(prog: &CommittedProgram) -> BytecodeImage {
     }
 
     image
+}
+
+/// Appends the `par` branch frames after the root code: relocates their jumps and source map
+/// to absolute pcs, then turns every `Par`'s frame index into the frame's entry pc and
+/// register count. `num_regs` becomes the max over all frames.
+fn layout_par_frames(compiler: &mut Compiler<'_>, num_regs: &mut u16) {
+    let frames = std::mem::take(&mut compiler.frames);
+    let mut starts = Vec::with_capacity(frames.len());
+    let mut pos = compiler.code.len();
+    for f in &frames {
+        starts.push(u32::try_from(pos).expect("code len exceeded u32::MAX"));
+        pos += f.code.len();
+    }
+    for (f, &start) in frames.iter().zip(&starts) {
+        *num_regs = (*num_regs).max(f.nregs);
+        for instr in &f.code {
+            let mut instr = instr.clone();
+            match &mut instr {
+                Instr::Jump { target_pc }
+                | Instr::JumpIfFalse { target_pc, .. }
+                | Instr::JumpIfTrue { target_pc, .. } => *target_pc += start,
+                Instr::SwitchTag { targets, .. } => targets.iter_mut().for_each(|t| *t += start),
+                _ => {}
+            }
+            compiler.code.push(instr);
+        }
+        for entry in &f.source_map {
+            let mut entry = entry.clone();
+            entry.pc += start;
+            compiler.source_map.push(entry);
+        }
+    }
+    for instr in &mut compiler.code {
+        if let Instr::Par { branches } = instr {
+            for b in branches {
+                let idx = b.entry_pc as usize;
+                b.entry_pc = starts[idx];
+                b.nregs = frames[idx].nregs;
+            }
+        }
+    }
 }
 
 /// Visits every register operand of `instr`; the flag is true for registers it writes.
@@ -1513,6 +1679,15 @@ fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
         } => {
             f(scrutinee, false);
             dsts.iter_mut().for_each(|r| f(r, true));
+        }
+        // Only the parent's registers; each branch frame has its own register file.
+        Instr::Par { branches } => {
+            for b in branches.iter_mut() {
+                b.args.iter_mut().for_each(|r| f(r, false));
+            }
+            for b in branches.iter_mut() {
+                b.dsts.iter_mut().for_each(|r| f(r, true));
+            }
         }
     }
 }
@@ -2021,6 +2196,17 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
             out.extend_from_slice(&param.to_le_bytes());
             encode_u16_list(out, inputs);
             encode_u16_list(out, outputs);
+        }
+        Instr::Par { branches } => {
+            out.push(OP_PAR);
+            let n = u16::try_from(branches.len()).expect("Par branches exceeded u16::MAX");
+            out.extend_from_slice(&n.to_le_bytes());
+            for b in branches {
+                out.extend_from_slice(&b.entry_pc.to_le_bytes());
+                out.extend_from_slice(&b.nregs.to_le_bytes());
+                encode_u16_list(out, &b.args);
+                encode_u16_list(out, &b.dsts);
+            }
         }
     }
 }
@@ -2573,6 +2759,39 @@ impl<'a> Reader<'a> {
                     outputs,
                 })
             }
+            OP_PAR => {
+                let n = self.read_u16("Par.branch_count")? as usize;
+                if n == 0 || n > PAR_MAX_BRANCHES {
+                    return Err(BytecodeError::Malformed(format!(
+                        "Par branch count {n} outside 1..={PAR_MAX_BRANCHES}"
+                    )));
+                }
+                let mut branches = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let entry_pc = self.read_u32("Par.entry_pc")?;
+                    let nregs = self.read_u16("Par.nregs")?;
+                    if nregs > num_regs {
+                        return Err(BytecodeError::Malformed(format!(
+                            "Par frame nregs {nregs} exceeds num_regs {num_regs}"
+                        )));
+                    }
+                    let args = self.read_reg_list(num_regs, "Par.args")?;
+                    if args.len() > nregs as usize {
+                        return Err(BytecodeError::Malformed(format!(
+                            "Par frame takes {} args but has {nregs} registers",
+                            args.len()
+                        )));
+                    }
+                    let dsts = self.read_reg_list(num_regs, "Par.dsts")?;
+                    branches.push(ParBranch {
+                        entry_pc,
+                        nregs,
+                        args,
+                        dsts,
+                    });
+                }
+                Ok(Instr::Par { branches })
+            }
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
         }
     }
@@ -2725,6 +2944,17 @@ impl BytecodeImage {
                         if (t as usize) >= code.len() {
                             return Err(BytecodeError::Malformed(format!(
                                 "switch_tag at pc {pc} targets out-of-bounds pc {t} (code len={})",
+                                code.len()
+                            )));
+                        }
+                    }
+                }
+                Instr::Par { branches } => {
+                    for b in branches {
+                        if (b.entry_pc as usize) >= code.len() {
+                            return Err(BytecodeError::Malformed(format!(
+                                "par at pc {pc} enters out-of-bounds pc {} (code len={})",
+                                b.entry_pc,
                                 code.len()
                             )));
                         }
@@ -4224,7 +4454,35 @@ fn vm_run_frame(
             return Ok(out);
         }
     }
-    let mut regs: Vec<Option<Value>> = vec![None; image.num_regs as usize];
+    vm_run_code(
+        image,
+        0,
+        image.num_regs,
+        args,
+        host,
+        resolver,
+        tracker,
+        fuel,
+        enable_fastpath,
+    )
+}
+
+/// Runs one frame of `image` from `entry_pc` with a fresh `nregs`-register file, arguments in
+/// registers `0..args.len()`, until its `Return`. The root frame starts at pc 0; a `par`
+/// branch frame starts at its `ParBranch::entry_pc`.
+#[allow(clippy::too_many_arguments)]
+fn vm_run_code(
+    image: &BytecodeImage,
+    entry_pc: usize,
+    nregs: u16,
+    args: &[Value],
+    host: &mut dyn HostEnv,
+    resolver: &dyn SubgraphResolver,
+    tracker: &mut TokenTracker,
+    fuel: &mut u64,
+    enable_fastpath: bool,
+) -> Result<Vec<Value>, VmError> {
+    let mut regs: Vec<Option<Value>> = vec![None; nregs as usize];
     if args.len() > regs.len() {
         return Err(vm_err(
             image,
@@ -4240,7 +4498,7 @@ fn vm_run_frame(
         regs[i] = Some(val.clone());
     }
 
-    let mut pc: usize = 0;
+    let mut pc: usize = entry_pc;
     loop {
         let Some(instr) = image.code.get(pc) else {
             return Err(vm_err(
@@ -4962,6 +5220,54 @@ fn vm_run_frame(
                 }
                 pc += 1;
             }
+            Instr::Par { branches } => {
+                let mut branch_args = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let mut args = Vec::with_capacity(b.args.len());
+                    for &r in &b.args {
+                        args.push(read_reg(&regs, r, image, pc)?);
+                    }
+                    branch_args.push(args);
+                }
+                let outs = run_par(
+                    host,
+                    tracker,
+                    fuel,
+                    branch_args,
+                    || VmError::OutOfFuel(prov_at(image, pc)),
+                    |i, args, host, tracker, fuel| {
+                        let b = &branches[i];
+                        let outs = vm_run_code(
+                            image,
+                            b.entry_pc as usize,
+                            b.nregs,
+                            args,
+                            host,
+                            resolver,
+                            tracker,
+                            fuel,
+                            enable_fastpath,
+                        )?;
+                        if outs.len() != b.dsts.len() {
+                            return Err(vm_err(
+                                image,
+                                pc,
+                                format!(
+                                    "Par branch {i} returned {} value(s), expected {}",
+                                    outs.len(),
+                                    b.dsts.len()
+                                ),
+                            ));
+                        }
+                        Ok(outs)
+                    },
+                )?;
+                let dsts = branches.iter().flat_map(|b| b.dsts.iter().copied());
+                for (dst, val) in dsts.zip(outs) {
+                    write_reg(&mut regs, dst, val, image, pc)?;
+                }
+                pc += 1;
+            }
             Instr::BedrockExt {
                 op,
                 inputs,
@@ -5328,6 +5634,7 @@ fn summarize_node(node: &Node) -> String {
         NodeKind::Theta { body, .. } => format!("Theta({body:?})"),
         NodeKind::Inject { tag, .. } => format!("Inject({tag})"),
         NodeKind::Match { arms, .. } => format!("Match(arms={})", arms.len()),
+        NodeKind::Par { branches, .. } => format!("Par(branches={})", branches.len()),
         NodeKind::Hole(ty) => format!("Hole({ty:?})"),
         NodeKind::Seq { types } => format!("Seq({})", types.len()),
     }

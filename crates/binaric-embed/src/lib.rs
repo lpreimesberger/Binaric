@@ -29,6 +29,10 @@ pub const EFFECT_RAW: u64 = 1 << 9;
 
 /// BIRC opcode for v0.7b hardware contracts: `op u8, param u16, in-regs, out-regs`.
 pub const OP_PERIPH: u8 = 32;
+/// BIRC opcode for v0.9a `par` (structured fork-join); encoding at `validate_par`.
+pub const OP_PAR: u8 = 33;
+/// Most branches one `par` may have.
+pub const PAR_MAX_BRANCHES: usize = 64;
 pub const PERIPH_GPIO_SET: u8 = 0;
 pub const PERIPH_GPIO_GET: u8 = 1;
 pub const PERIPH_PWM_SET: u8 = 2;
@@ -1229,6 +1233,9 @@ impl<'a> XipImage<'a> {
                 }
                 OP_PERIPH => {
                     validate_periph(&mut r, num_regs, declared_effects)?;
+                }
+                OP_PAR => {
+                    validate_par(&mut r, num_regs, code_count)?;
                 }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
@@ -2751,6 +2758,12 @@ struct FrameCfg {
     reg_base: usize,
     depth: usize,
     keep_const_str_index_on_return: bool,
+    /// First instruction: 0 for an image's root frame, the branch's for a `Par` frame.
+    entry_pc: u32,
+    /// Register window size: the image's `num_regs`, or a `Par` branch's `nregs`.
+    nregs: u16,
+    /// Leading registers the caller already filled (`Par` args); the rest start empty.
+    preloaded: u16,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2768,26 +2781,26 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
     if cfg.depth > MAX_CALL_DEPTH {
         return Err(EmbedError::CallDepthExceeded { pc: 0 });
     }
-    let needed_end = reg_base + image.num_regs as usize;
+    let nregs = cfg.nregs;
+    let needed_end = reg_base + nregs as usize;
     if needed_end > REGS {
         return Err(EmbedError::CapacityExceeded("VmScratch register file"));
     }
     if needed_end > scratch.peak_regs_used {
         scratch.peak_regs_used = needed_end;
     }
-    if args.len() > image.num_regs as usize {
+    if args.len() > nregs as usize || cfg.preloaded > nregs {
         return Err(EmbedError::ArgMismatch);
     }
 
-    for r in &mut scratch.regs[reg_base..needed_end] {
+    for r in &mut scratch.regs[reg_base + cfg.preloaded as usize..needed_end] {
         *r = SlotVal::Empty;
     }
     for (i, &val) in args.iter().enumerate() {
         scratch.regs[reg_base + i] = val;
     }
 
-    let nregs = image.num_regs;
-    let mut pc: usize = 0;
+    let mut pc = cfg.entry_pc as usize;
 
     loop {
         if pc >= image.code_len as usize {
@@ -2989,6 +3002,9 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                         reg_base: needed_end,
                         depth: cfg.depth + 1,
                         keep_const_str_index_on_return: false,
+                        entry_pc: 0,
+                        nregs: callee.num_regs,
+                        preloaded: 0,
                     },
                     host,
                     resolver,
@@ -3569,6 +3585,24 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 )?;
                 pc += 1;
             }
+            OP_PAR => {
+                exec_par(
+                    &mut r,
+                    image,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                    cfg.depth,
+                    host,
+                    resolver,
+                    scratch,
+                    fuel,
+                    ledger,
+                )?;
+                pc += 1;
+            }
             other => return Err(EmbedError::BadOpcode(other)),
         }
     }
@@ -3984,6 +4018,131 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
         PERIPH_DRAW_TEXT => Ok((7, 3)),
         other => Err(EmbedError::BadOpcode(other)),
     }
+}
+
+/// Validates a v0.9a `Par` (the bytes after the opcode):
+///
+/// ```text
+/// u16 branch_count                      1..=PAR_MAX_BRANCHES
+/// per branch:
+///   u32 entry_pc                        < code len
+///   u16 nregs                           <= num_regs
+///   u16 argc  (<= nregs),   argc x u16  parent registers -> frame registers 0..argc
+///   u16 dstc  (<= MAX_ARGS), dstc x u16 parent registers <- the frame's `Return`
+/// ```
+///
+/// A branch is a frame of this image: it starts at `entry_pc` and runs on `nregs` registers
+/// until a `Return`. As for any frame, registers inside it are checked against `nregs`, and
+/// the `Return` arity against `dstc`, when it runs.
+///
+/// Not checked: a dst that is also an arg of a later branch of the same `Par`. The std VM
+/// reads every arg before any branch runs; this VM writes each branch's dsts as soon as it
+/// returns, so such an image would see the new value. The compiler never emits one (its
+/// register allocator makes an instruction's dsts interfere with all of its args), it is
+/// memory-safe either way, and the check would cost ~0.5 KiB of flash.
+fn validate_par(r: &mut Reader<'_>, num_regs: u16, code_count: usize) -> Result<(), EmbedError> {
+    let n = r.read_u16()? as usize;
+    if n == 0 || n > PAR_MAX_BRANCHES {
+        return Err(EmbedError::CapacityExceeded("Par branches"));
+    }
+    for _ in 0..n {
+        if r.read_u32()? as usize >= code_count {
+            return Err(EmbedError::JumpOutOfBounds);
+        }
+        let nregs = r.read_u16()?;
+        if nregs > num_regs {
+            return Err(EmbedError::RegOutOfBounds);
+        }
+        let argc = r.read_u16()?;
+        if argc > nregs {
+            return Err(EmbedError::ArgMismatch);
+        }
+        for _ in 0..argc {
+            r.read_reg(num_regs)?;
+        }
+        let dstc = r.read_u16()?;
+        if dstc as usize > MAX_ARGS {
+            return Err(EmbedError::CapacityExceeded("Par results"));
+        }
+        for _ in 0..dstc {
+            r.read_reg(num_regs)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs a v0.9a `Par` on a sequential schedule: the branches run one after another in index
+/// order (no threads, no host forking; the design allows either schedule because no two
+/// branches share a capability). A branch is entered like a `Call`, but into a frame of this
+/// same image: its register window starts just past the parent's, frame registers
+/// `0..argc` are copied straight from the parent's arg registers (no temporary), it runs
+/// from `entry_pc` through `run_frame`, and its `Return` values land in the parent's dsts.
+/// Same image and same scratch, so strings, bytes, `Buf`s and sums need no promotion or
+/// remap; caps move as plain slots, and the one token ledger is shared, which on a sequential
+/// schedule is exactly the std VM's split-then-rejoin of the live set. A branch is one level
+/// of `MAX_CALL_DEPTH`.
+///
+/// Fuel: the branches share the parent's counter. The std VM gives each branch the fuel left
+/// at the `Par` and then charges the sum, failing if it exceeds what was left. Branch usage
+/// does not depend on the fuel available until it runs out, so both succeed exactly when the
+/// sum fits, and leave the same fuel. Errors: the first failing branch stops the `Par` and
+/// its error is returned; that is the lowest-index failure, which std also returns. Std runs
+/// the later branches first (their host effects happen) and, when the fuel sum is exceeded,
+/// prefers a later branch's own error to `OutOfFuel`; here a device gets the tighter bound:
+/// a failing `par` never does more work than the fuel given.
+// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_par<const REGS: usize, const STR_BUF: usize>(
+    r: &mut Reader<'_>,
+    image: &XipImage<'_>,
+    parent: FrameWindow,
+    depth: usize,
+    host: &mut dyn EmbedHost,
+    resolver: &dyn EmbedResolver,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    let child_base = parent.reg_base + parent.nregs as usize;
+    for _ in 0..r.read_u16()? {
+        let entry_pc = r.read_u32()?;
+        let nregs = r.read_u16()?;
+        let argc = r.read_u16()?;
+        if argc > nregs || child_base + nregs as usize > REGS {
+            return Err(EmbedError::CapacityExceeded("VmScratch register file"));
+        }
+        for i in 0..argc as usize {
+            let src = r.read_u16()?;
+            scratch.regs[child_base + i] =
+                read_slot(scratch, parent.reg_base, parent.nregs, src, parent.pc_u32)?;
+        }
+        let out = run_frame(
+            image,
+            &[],
+            FrameCfg {
+                reg_base: child_base,
+                depth: depth + 1,
+                keep_const_str_index_on_return: true,
+                entry_pc,
+                nregs,
+                preloaded: argc,
+            },
+            host,
+            resolver,
+            scratch,
+            fuel,
+            ledger,
+        )?;
+        if r.read_u16()? as usize != out.len {
+            return Err(EmbedError::ArgMismatch);
+        }
+        for &val in out.vals.iter().take(out.len) {
+            let dst = r.read_u16()?;
+            write_slot(scratch, parent.reg_base, parent.nregs, dst, val)?;
+        }
+    }
+    Ok(())
 }
 
 // Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
@@ -5979,6 +6138,9 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
                 reg_base: 0,
                 depth: 0,
                 keep_const_str_index_on_return: true,
+                entry_pc: 0,
+                nregs: image.num_regs,
+                preloaded: 0,
             },
             host,
             resolver,

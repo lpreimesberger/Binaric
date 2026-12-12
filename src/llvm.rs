@@ -1857,6 +1857,11 @@ fn lower_region(
                     "cannot lower uncommitted Hole node {nid:?}"
                 )));
             }
+            NodeKind::Par { .. } => {
+                return Err(LlvmError::Unsupported(format!(
+                    "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
+                )));
+            }
             // SSA aliases; nodes are emitted in topological order, which is the ordering.
             NodeKind::Seq { .. } => inputs.clone(),
             NodeKind::PeriphCall { op, param } => {
@@ -2291,6 +2296,15 @@ pub fn emit_llvm_module_with_options(
         };
         if matched_fastpath(curr_hash, curr_prog, opts).is_some() {
             continue;
+        }
+        if let Some(nid) = curr_prog
+            .nodes
+            .values()
+            .find_map(|n| matches!(n.kind, NodeKind::Par { .. }).then_some(n.id))
+        {
+            return Err(LlvmError::Unsupported(format!(
+                "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
+            )));
         }
         if let Some(op) = curr_prog.nodes.values().find_map(|n| match &n.kind {
             NodeKind::PrimOp(op) if op.name().starts_with("buf_") => Some(*op),

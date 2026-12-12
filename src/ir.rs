@@ -98,6 +98,9 @@ pub enum CapWire {
     Parameterized { family: u8, param: u16 },
 }
 
+/// Upper bound on `NodeKind::Par` branches (v0.9a). A `par` has 1..=64 branches.
+pub const MAX_PAR_BRANCHES: usize = 64;
+
 pub const CAP_FAMILY_KEY: u8 = 1;
 /// v0.7b hardware tier: one GPIO pin per cap; `param` = GPIO number.
 pub const CAP_FAMILY_PIN: u8 = 2;
@@ -1714,6 +1717,16 @@ pub enum NodeKind {
         forwarded_types: Vec<Type>,
         output_types: Vec<Type>,
     },
+    /// v0.9a structured fork-join. Branch `i` is a region with `branch_inputs[i]` as arguments
+    /// and `branch_outputs[i]` as results; the node's inputs are the concatenation of
+    /// `branch_inputs` (branch 0 first) and its outputs the concatenation of `branch_outputs`.
+    /// Branches are unordered and may run at the same time; every input port belongs to exactly
+    /// one branch, so linearity alone partitions capabilities between branches.
+    Par {
+        branches: Vec<RegionId>,
+        branch_inputs: Vec<Vec<Type>>,
+        branch_outputs: Vec<Vec<Type>>,
+    },
     Hole(Type),
     /// Ordering barrier: `(T0, .., Tn) -> (T0, .., Tn)`, the identity on every input, but no
     /// output exists until every input does. Engines schedule by data flow, so anything that
@@ -1974,6 +1987,10 @@ pub enum NodeBlueprint {
         forwarded_types: Vec<Type>,
         output_types: Vec<Type>,
     },
+    Par {
+        branch_inputs: Vec<Vec<Type>>,
+        branch_outputs: Vec<Vec<Type>>,
+    },
 }
 
 impl NodeBlueprint {
@@ -2006,6 +2023,7 @@ impl NodeBlueprint {
                 v.extend(forwarded_types.iter().cloned());
                 v
             }
+            NodeBlueprint::Par { branch_inputs, .. } => branch_inputs.concat(),
         }
     }
 
@@ -2020,6 +2038,7 @@ impl NodeBlueprint {
             NodeBlueprint::Theta { loop_types } => loop_types.clone(),
             NodeBlueprint::Inject { variants, .. } => vec![Type::Sum(variants.clone())],
             NodeBlueprint::Match { output_types, .. } => output_types.clone(),
+            NodeBlueprint::Par { branch_outputs, .. } => branch_outputs.concat(),
         }
     }
 
@@ -2073,6 +2092,7 @@ impl Node {
                 v.extend(forwarded_types.iter().cloned());
                 v
             }
+            NodeKind::Par { branch_inputs, .. } => branch_inputs.concat(),
         }
     }
 
@@ -2088,6 +2108,7 @@ impl Node {
             NodeKind::Theta { loop_types, .. } => loop_types.clone(),
             NodeKind::Inject { variants, .. } => vec![Type::Sum(variants.clone())],
             NodeKind::Match { output_types, .. } => output_types.clone(),
+            NodeKind::Par { branch_outputs, .. } => branch_outputs.concat(),
             NodeKind::Hole(ty) => vec![ty.clone()],
         }
     }
@@ -2105,6 +2126,7 @@ impl Node {
             NodeKind::Gamma { branches, .. } => vec![branches[0], branches[1]],
             NodeKind::Theta { body, .. } => vec![*body],
             NodeKind::Match { arms, .. } => arms.clone(),
+            NodeKind::Par { branches, .. } => branches.clone(),
             _ => Vec::new(),
         }
     }
@@ -2329,6 +2351,11 @@ impl Program {
             NodeKind::Match { arms, .. } => arms.iter().fold(EffectMask::PURE, |acc, &rid| {
                 acc.union(self.region_effect(rid))
             }),
+            NodeKind::Par { branches, .. } => {
+                branches.iter().fold(EffectMask::PURE, |acc, &rid| {
+                    acc.union(self.region_effect(rid))
+                })
+            }
         }
     }
 

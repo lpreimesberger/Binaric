@@ -58,6 +58,7 @@ Every `DstPort` has in-degree `== 1` by representation (`Node.inputs` and `Regio
 | `BedrockCall(StdoutWrite)` | `(Cap<Stdout>, Str) -> (Cap<Stdout>)` | `IO` | Host primitive writing a line to stdout while moving `Cap<Stdout>`. |
 | `Gamma { branches: [RegionId; 2] }` | `(Bool, T_1..T_m) -> (U_1..U_k)` | `eff(branches[0]) \| eff(branches[1])` | `in[0]` selects branch (`0` = `false`, `1` = `true`). Both branches have `args = [T_1..T_m]` and `results = [U_1..U_k]`. |
 | `Theta { body: RegionId }` | `(T_0..T_{m-1}) -> (T_0..T_{m-1})` | `eff(body)` | Post-tested loop. `body.args = [T_0..T_{m-1}]`; `body.results = [Bool, T_0..T_{m-1}]` (`result[0]` = continue bit). |
+| `Par { branches: Vec<RegionId>, branch_inputs, branch_outputs }` (v0.9a) | `(concat branch_inputs) -> (concat branch_outputs)` | `⋃ eff(branches[i])` | Structured fork-join: 1..=64 branches, unordered, may run at the same time. Branch `i` has `args = branch_inputs[i]`, `results = branch_outputs[i]`; every input port belongs to exactly one branch, so a linear value reaches one branch (linearity is the race checker, no extra rule). See `BEDROCK_CONTRACTS.md` § `par`. |
 | `Hole(Type)` | `() -> (Type)` | `PURE` | **Edit-state only.** Represents an unfinished typed wire; forbidden at commit. |
 
 ---
@@ -92,6 +93,7 @@ Programs are constructed and edited through seven sequential operations (each ac
 4. `CaptureOuter(outer_src, target_region)` — threads an outer `SrcPort` down the region ancestry chain into `target_region`:
    * Rejects if `outer_src` is linear with `uses(outer_src) > 0`, or if `outer_src` fails acyclicity against the ancestor structural node living in `region(outer_src)`.
    * Crossing a `Gamma` with a `Copy` type adds a forwarded input + branch arg; crossing a `Gamma` with a linear `Cap<R>` **also** appends a new `Gamma` output + result `Hole`s in **both** branches (making the new `Gamma` output an open obligation in the outer region).
+   * Crossing a `Par` (v0.9a) adds an input to the **entered branch only** (inserted at the end of that branch's slice of the node inputs); a linear `Cap<R>` also appends a branch output + result `Hole` in that branch (later outputs of the `Par` are renumbered).
    * Crossing a `Theta` with a `Copy` type auto-wires the new loop-carried result directly back to the new loop arg (invariant pass-through); crossing a `Theta` with a linear `Cap<R>` leaves the new loop-carried result as a `Hole`.
 5. `DeleteNode(node_id)` — removes `node_id` (and any owned child regions), rewires all consumers of its outputs to fresh typed `Hole`s, and cleans up orphaned `Hole`s previously feeding its inputs.
 6. `Rollback(steps)` — reverts the last `steps` operations via the undo trail, restoring prior session IDs (`%`, `?`).
@@ -112,7 +114,8 @@ Canonical hashing runs exclusively on committed (`⊢_commit`) graphs via a dete
 1. **Intra-Region Dead Code Elimination (DCE):** Repeatedly eliminate pure nodes within each region whose outputs do not reach any `RegionResult` (or any retained effectful/structural node). Because linear capabilities are conserved to the root, every `IO` node remains live.
 2. **Intra-Region Fixed-Point CSE:** Within each region independently (never across `Gamma`/`Theta` boundaries), merge identical pure `Const` / `PrimOp` nodes with equal payloads and identical port-ordered inputs until fixed point.
 3. **Bottom-Up Region Canonicalization & Port-Ordered Kahn's Sort:**
-   * Recursively canonicalize child regions (`Gamma` branches `0, 1`; `Theta` body) first so child digests are known.
+   * Recursively canonicalize child regions (`Gamma` branches `0, 1`; `Theta` body; `Match` arms and `Par` branches in index order) first so child digests are known.
+   * Node kind tags: `Const 0`, `PrimOp 1`, `BedrockCall 2`, `Gamma 3`, `Theta 4`, `Hole 5`, `Call 6`, `Inject 7`, `Match 8`, `PeriphCall 9`, `Seq 10`, `Par 11`. The `Par` payload is the branch count (`u32` LE) then, per branch, its input type list and output type list; the branch regions follow **in branch order** (never sorted: branch order fixes output order).
    * Within each region, run Kahn's topological sort breaking ties among ready nodes solely by the structural key:
      `(kind_tag, canonical_payload_bytes, port_ordered_input_keys, child_region_hashes)`
      where each input key is `(0u8, arg_idx, 0u16)` for `RegionArg` or `(1u8, src_rank, src_port)` for `NodeOut`.

@@ -676,6 +676,7 @@ impl Editor {
         let mut created_holes = Vec::new();
         let mut current_src = outer_src;
 
+        let mut par_output_shift: Option<(NodeId, usize)> = None;
         for (parent_nid, entered_child) in path {
             let parent_node = candidate.nodes.get_mut(&parent_nid).ok_or_else(|| {
                 simple_rejection(format!("missing ancestor structural node {parent_nid:?}"))
@@ -789,11 +790,63 @@ impl Editor {
                     current_src =
                         SrcPort::RegionArg(entered_child, (payload_len + old_fwd_len) as u16);
                 }
+                NodeKind::Par {
+                    branches,
+                    branch_inputs,
+                    branch_outputs,
+                } => {
+                    // Only the entered branch gains the input (and, for a linear value, a
+                    // hole-fed result threading it back out, as Gamma/Match do).
+                    let entered_idx = branches
+                        .iter()
+                        .position(|&r| r == entered_child)
+                        .ok_or_else(|| {
+                            simple_rejection(format!(
+                                "entered region {entered_child:?} is not a branch of par {parent_nid:?}"
+                            ))
+                        })?;
+                    let in_pos: usize = branch_inputs[..=entered_idx].iter().map(Vec::len).sum();
+                    let new_arg_idx = branch_inputs[entered_idx].len() as u16;
+                    branch_inputs[entered_idx].push(ty.clone());
+                    // The pushed input belongs at the end of the entered branch's slice.
+                    let pushed = parent_node.inputs.pop().expect("input was just pushed");
+                    parent_node.inputs.insert(in_pos, pushed);
+                    if ty.is_linear() {
+                        let out_pos: usize =
+                            branch_outputs[..=entered_idx].iter().map(Vec::len).sum();
+                        branch_outputs[entered_idx].push(ty.clone());
+                        par_output_shift = Some((parent_nid, out_pos));
+                    }
+
+                    let branch_reg = candidate
+                        .regions
+                        .get_mut(&entered_child)
+                        .expect("par branch region must exist");
+                    branch_reg.args.push(ty.clone());
+                    if ty.is_linear() {
+                        let hid = alloc_hole(&mut candidate, entered_child, ty.clone());
+                        created_holes.push(hid);
+                        let branch_reg = candidate
+                            .regions
+                            .get_mut(&entered_child)
+                            .expect("par branch region must exist");
+                        branch_reg.results.push(ty.clone());
+                        branch_reg.result_srcs.push(SrcPort::NodeOut(hid, 0));
+                    }
+
+                    current_src = SrcPort::RegionArg(entered_child, new_arg_idx);
+                }
                 _ => {
                     return Err(simple_rejection(format!(
-                        "ancestor node {parent_nid:?} is not a Gamma, Theta, or Match"
+                        "ancestor node {parent_nid:?} is not a Gamma, Theta, Match, or Par"
                     )));
                 }
+            }
+
+            // A linear capture into a non-last Par branch inserts a node output in the middle:
+            // renumber the existing consumers of the outputs after it.
+            if let Some((par_nid, out_pos)) = par_output_shift.take() {
+                shift_node_outputs(&mut candidate, par_nid, out_pos);
             }
         }
 
@@ -1169,6 +1222,29 @@ fn instantiate_blueprint(
                 output_types,
             }
         }
+        NodeBlueprint::Par {
+            branch_inputs,
+            branch_outputs,
+        } => {
+            let branches = branch_inputs
+                .iter()
+                .zip(branch_outputs.iter())
+                .map(|(ins, outs)| {
+                    create_child_region_with_holes(
+                        prog,
+                        new_nid,
+                        ins.clone(),
+                        outs.clone(),
+                        &mut created_holes,
+                    )
+                })
+                .collect();
+            NodeKind::Par {
+                branches,
+                branch_inputs,
+                branch_outputs,
+            }
+        }
     };
 
     prog.nodes.insert(
@@ -1195,6 +1271,30 @@ fn instantiate_blueprint(
     }
 
     (new_nid, created_holes)
+}
+
+/// Renumbers every use of `NodeOut(nid, k)` with `k >= from` to `NodeOut(nid, k + 1)`, making
+/// room for a new output port at index `from`.
+fn shift_node_outputs(prog: &mut Program, nid: NodeId, from: usize) {
+    let Some(region_id) = prog.nodes.get(&nid).map(|n| n.region) else {
+        return;
+    };
+    let bump = |src: &mut SrcPort| {
+        if let SrcPort::NodeOut(src_nid, port) = src {
+            if *src_nid == nid && (*port as usize) >= from {
+                *port += 1;
+            }
+        }
+    };
+    let node_ids = prog.regions[&region_id].nodes.clone();
+    for user in node_ids {
+        if let Some(node) = prog.nodes.get_mut(&user) {
+            node.inputs.iter_mut().for_each(bump);
+        }
+    }
+    if let Some(reg) = prog.regions.get_mut(&region_id) {
+        reg.result_srcs.iter_mut().for_each(bump);
+    }
 }
 
 fn create_child_region_with_holes(

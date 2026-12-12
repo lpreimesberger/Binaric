@@ -1,6 +1,6 @@
 use crate::ir::{
     BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region,
-    RegionId, ResourceId, SrcPort, SubgraphHash, Type,
+    RegionId, ResourceId, SrcPort, SubgraphHash, Type, MAX_PAR_BRANCHES,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -470,6 +470,46 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             }
             out.push_str("))");
         }
+        NodeKind::Par {
+            branches,
+            branch_inputs,
+            branch_outputs,
+        } => {
+            // Printed in the explicit form so that print -> parse is exact: every branch
+            // argument (used or not, in its original order) is bound to its outer source.
+            let _ = writeln!(out, "({lhs}");
+            push_indent(out, indent + 2);
+            out.push_str("(par");
+            let mut offset = 0usize;
+            for (idx, &branch_reg) in branches.iter().enumerate() {
+                let ins = &branch_inputs[idx];
+                let binds = ins
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| {
+                        let src = node
+                            .inputs
+                            .get(offset + i)
+                            .map(|&s| format_src(prog, s))
+                            .unwrap_or_else(|| "%missing".to_string());
+                        format!("(%r{}_a{} {} {src})", branch_reg.0, i, format_type(ty))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                offset += ins.len();
+                out.push('\n');
+                push_indent(out, indent + 4);
+                let _ = writeln!(
+                    out,
+                    "(branch ({binds}) -> ({}) ; r{}",
+                    format_type_list(&branch_outputs[idx]),
+                    branch_reg.0
+                );
+                print_region_body(prog, branch_reg, indent + 6, out);
+                out.push(')');
+            }
+            out.push_str("))");
+        }
         NodeKind::Hole(_) => unreachable!(),
     }
 }
@@ -755,6 +795,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
 type Scope = HashMap<String, (SrcPort, Type)>;
 type CapBind = (String, Type, SrcPort, usize, usize);
 type ParsedRegion = (Vec<NodeId>, Vec<SrcPort>, Vec<Type>);
+/// A parsed `par` branch: its region, input types, output types, and the outer sources wired
+/// to its inputs.
+type ParsedParBranch = (RegionId, Vec<Type>, Vec<Type>, Vec<SrcPort>);
 
 struct IfCaptureFrame {
     outer_scope: Scope,
@@ -2253,6 +2296,46 @@ impl<'a> Parser<'a> {
                     )
                 }
             }
+            "par" => {
+                let mut branches = Vec::new();
+                let mut branch_inputs = Vec::new();
+                let mut branch_outputs = Vec::new();
+                let mut inputs = Vec::new();
+                loop {
+                    match self.peek().map(|t| &t.kind) {
+                        Some(TokenKind::RParen) => {
+                            self.pos += 1;
+                            break;
+                        }
+                        Some(_) => {
+                            let (rid, in_tys, out_tys, srcs) = self.parse_par_branch(nid, scope)?;
+                            branches.push(rid);
+                            branch_inputs.push(in_tys);
+                            branch_outputs.push(out_tys);
+                            inputs.extend(srcs);
+                        }
+                        None => return Err(self.eof_err("'(branch ...)' or ')'")),
+                    }
+                }
+                if branches.is_empty() || branches.len() > MAX_PAR_BRANCHES {
+                    return Err(ParseError::at(
+                        open.line,
+                        open.col,
+                        format!(
+                            "par requires 1..={MAX_PAR_BRANCHES} branches, got {}",
+                            branches.len()
+                        ),
+                    ));
+                }
+                (
+                    NodeKind::Par {
+                        branches,
+                        branch_inputs,
+                        branch_outputs,
+                    },
+                    inputs,
+                )
+            }
             other => {
                 return Err(ParseError::at(
                     hline,
@@ -2275,6 +2358,112 @@ impl<'a> Parser<'a> {
             },
         );
         Ok(nid)
+    }
+
+    /// Index of the token that closes the parenthesis opened at `open_pos`.
+    fn matching_rparen(&self, open_pos: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (i, tok) in self.tokens.iter().enumerate().skip(open_pos) {
+            match tok.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Parses one `par` branch. Two forms:
+    /// - sugar: `(branch <stmt>* (results ...))`, no parameters; every outer value the body
+    ///   mentions is auto-captured (as `if`/`match` arms do) and becomes one input of this
+    ///   branch, in order of first mention;
+    /// - explicit (what the printer emits): `(branch ((%v T %src) ...) -> (T ...) <stmt>*
+    ///   (results ...))`, a closed region whose arguments are bound to outer sources.
+    ///
+    /// Returns the branch region, its input and output types, and the outer sources wired to
+    /// its inputs.
+    fn parse_par_branch(
+        &mut self,
+        par_nid: NodeId,
+        scope: &Scope,
+    ) -> Result<ParsedParBranch, ParseError> {
+        self.expect_lparen()?;
+        self.expect_keyword("branch")?;
+
+        let is_explicit = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
+            && self
+                .matching_rparen(self.pos)
+                .and_then(|close| self.tokens.get(close + 1))
+                .is_some_and(|t| t.kind == TokenKind::Arrow);
+
+        let reg_id = self.alloc_region_id();
+        let (in_tys, out_tys, srcs, nodes, result_srcs) = if is_explicit {
+            let cap_binds = self.parse_cap_binds(scope)?;
+            let mut seen = HashSet::new();
+            let mut in_tys = Vec::with_capacity(cap_binds.len());
+            let mut srcs = Vec::with_capacity(cap_binds.len());
+            let mut bindings = Vec::with_capacity(cap_binds.len());
+            for (var, ty, src, vline, vcol) in cap_binds {
+                if !seen.insert(var.clone()) {
+                    return Err(ParseError::at(
+                        vline,
+                        vcol,
+                        format!("duplicate binding '{var}' in par branch"),
+                    ));
+                }
+                in_tys.push(ty.clone());
+                srcs.push(src);
+                bindings.push((var, ty, vline, vcol));
+            }
+            self.expect_arrow()?;
+            let out_tys = self.parse_type_list()?;
+            self.if_captures.push(None);
+            let res = self.parse_region_contents(reg_id, &bindings, Some(&out_tys));
+            self.if_captures.pop();
+            let (nodes, result_srcs, _) = res?;
+            (in_tys, out_tys, srcs, nodes, result_srcs)
+        } else {
+            self.if_captures.push(Some(IfCaptureFrame {
+                outer_scope: scope.clone(),
+                captured: Vec::new(),
+                captured_idx: HashMap::new(),
+                active_branch: reg_id,
+                active_payload_offset: 0,
+            }));
+            let res = self.parse_region_contents(reg_id, &[], None);
+            let frame = self
+                .if_captures
+                .pop()
+                .flatten()
+                .expect("par capture frame must exist");
+            let (nodes, result_srcs, out_tys) = res?;
+            let mut in_tys = Vec::with_capacity(frame.captured.len());
+            let mut srcs = Vec::with_capacity(frame.captured.len());
+            for (_, src, ty) in frame.captured {
+                in_tys.push(ty);
+                srcs.push(src);
+            }
+            (in_tys, out_tys, srcs, nodes, result_srcs)
+        };
+        self.expect_rparen()?;
+
+        self.regions.insert(
+            reg_id,
+            Region {
+                id: reg_id,
+                parent: Some(par_nid),
+                args: in_tys.clone(),
+                results: out_tys.clone(),
+                nodes,
+                result_srcs,
+            },
+        );
+        Ok((reg_id, in_tys, out_tys, srcs))
     }
 
     fn parse_branch(

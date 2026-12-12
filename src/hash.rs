@@ -1,7 +1,7 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
     BedrockId, CapWire, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region,
-    RegionId, ResourceId, SrcPort, SubgraphHash, Type,
+    RegionId, ResourceId, SrcPort, SubgraphHash, Type, MAX_PAR_BRANCHES,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -140,7 +140,7 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
             | NodeKind::PeriphCall { .. }
             | NodeKind::Theta { .. }
             | NodeKind::Call { .. } => true,
-            NodeKind::Gamma { .. } | NodeKind::Match { .. } => {
+            NodeKind::Gamma { .. } | NodeKind::Match { .. } | NodeKind::Par { .. } => {
                 !work.direct_node_effect(nid).is_pure()
                     || node.input_types().iter().any(Type::is_linear)
                     || node.output_types().iter().any(Type::is_linear)
@@ -595,6 +595,21 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             encode_type_slice(&mut payload, forwarded_types);
             encode_type_slice(&mut payload, output_types);
             (8u8, payload)
+        }
+        // v0.9a: branch count, then each branch's input and output type lists. The branch
+        // regions follow in `child_regions()` order, i.e. branch index order (not sorted):
+        // branch order fixes output order.
+        NodeKind::Par {
+            branch_inputs,
+            branch_outputs,
+            ..
+        } => {
+            payload.extend_from_slice(&(branch_inputs.len() as u32).to_le_bytes());
+            for (ins, outs) in branch_inputs.iter().zip(branch_outputs.iter()) {
+                encode_type_slice(&mut payload, ins);
+                encode_type_slice(&mut payload, outs);
+            }
+            (11u8, payload)
         }
     }
 }
@@ -1119,6 +1134,29 @@ fn decode_region(
             10 => NodeKind::Seq {
                 types: decode_type_slice(cursor, 0)?,
             },
+            11 => {
+                let count = cursor.read_u32()? as usize;
+                if count == 0 || count > MAX_PAR_BRANCHES {
+                    return Err(DecodeError::NonCanonical(format!(
+                        "par branch count {count} outside 1..={MAX_PAR_BRANCHES}"
+                    )));
+                }
+                let mut branch_inputs = Vec::with_capacity(count);
+                let mut branch_outputs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    branch_inputs.push(decode_type_slice(cursor, 0)?);
+                    branch_outputs.push(decode_type_slice(cursor, 0)?);
+                }
+                let mut branches = Vec::with_capacity(count);
+                for _ in 0..count {
+                    branches.push(decode_region(cursor, prog, Some(nid), depth + 1)?);
+                }
+                NodeKind::Par {
+                    branches,
+                    branch_inputs,
+                    branch_outputs,
+                }
+            }
             other => return Err(DecodeError::UnknownNodeKind(other)),
         };
 

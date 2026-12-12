@@ -258,6 +258,11 @@ fn region_role_map(prog: &Program) -> BTreeMap<RegionId, (&'static str, Option<u
                     map.insert(arm_rid, ("match_arm", Some(arm_idx)));
                 }
             }
+            NodeKind::Par { branches, .. } => {
+                for (branch_idx, &branch_rid) in branches.iter().enumerate() {
+                    map.insert(branch_rid, ("par_branch", Some(branch_idx)));
+                }
+            }
             _ => {}
         }
     }
@@ -384,6 +389,10 @@ fn build_node_json(
             out.kind = "match".to_string();
             out.label = format!("match ({} arms)", variants.len());
             out.sum_type = Some(format_type(&Type::Sum(variants.clone())));
+        }
+        NodeKind::Par { branches, .. } => {
+            out.kind = "par".to_string();
+            out.label = format!("par ({} branches)", branches.len());
         }
         NodeKind::Seq { types } => {
             out.kind = "seq".to_string();

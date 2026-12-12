@@ -7,6 +7,8 @@ use binaric_crypto_rt::{
     ed25519_verify, mldsa87_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -94,7 +96,8 @@ pub enum InterpError {
     RuntimeError(String),
 }
 
-pub trait SubgraphResolver {
+/// `Sync` so `par` branches on scoped threads can share one resolver (v0.9a).
+pub trait SubgraphResolver: Sync {
     fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError>;
 }
 
@@ -209,6 +212,10 @@ pub fn encode_framed_entries(entries: &[Vec<u8>]) -> Vec<u8> {
 pub struct TokenTracker {
     pub next_token_id: u64,
     pub live: BTreeSet<(ResourceId, u64)>,
+    /// Inside a `par` branch (v0.9a): the counter shared by every branch of the outermost
+    /// running `par`, so ids minted on different threads never collide. `next_token_id` is
+    /// unused while this is set.
+    pub shared_next: Option<Arc<AtomicU64>>,
 }
 
 impl TokenTracker {
@@ -216,10 +223,14 @@ impl TokenTracker {
         Self {
             next_token_id: 1,
             live: BTreeSet::new(),
+            shared_next: None,
         }
     }
 
     pub fn alloc_id(&mut self) -> u64 {
+        if let Some(next) = &self.shared_next {
+            return next.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         let id = self.next_token_id;
         self.next_token_id += 1;
         id
@@ -555,6 +566,208 @@ pub trait HostEnv {
     fn crypto_hmac_sha256_verify(&mut self, _key_tok: u64, _msg: &[u8], _tag: &[u8]) -> bool {
         false
     }
+    /// `par` fork (v0.9a): a child host owning the host-side state behind exactly `caps`,
+    /// moved out of `self`, for a branch that may run on another thread. `None` means this
+    /// host cannot fork (now); the engine then runs the branches sequentially on `self`.
+    /// A host that returns `Some` for some branches and `None` for a later one leaves the
+    /// engine to `par_join` the children it already has before falling back.
+    fn par_fork(&mut self, caps: &[(ResourceId, u64)]) -> Option<Box<dyn ParHost>> {
+        let _ = caps;
+        None
+    }
+    /// `par` join: merges a child from `par_fork` back (its surviving caps' state, caps it
+    /// minted, buffered output). The engine joins children in branch order.
+    fn par_join(&mut self, child: Box<dyn ParHost>) {
+        let _ = child;
+    }
+}
+
+/// A host forked for one `par` branch. It runs on its own thread, so it is `Send`; hosts in
+/// general are not. `into_any` lets the parent downcast its own children at `par_join`.
+pub trait ParHost: HostEnv + Send {
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
+}
+
+/// Stack size for `par` branch threads. Both engines recurse on the Rust stack (nested regions,
+/// calls), so a branch gets what a process main thread usually has, not the 2 MiB default.
+const PAR_BRANCH_STACK: usize = 8 << 20;
+
+/// Host for a `par` branch that holds no caps. Every host contract takes a cap, so the branch
+/// cannot reach one; the capless defaults (`crypto_sha256`, `crypto_verify_*`) are pure.
+struct NullHost;
+
+impl HostEnv for NullHost {
+    fn stdout_write(&mut self, _msg: &str) {
+        unreachable!("par: a branch without capabilities made a host call");
+    }
+}
+
+/// Every capability inside `val` (directly or nested in `Sum` payloads). `Buf` is linear data,
+/// not a cap, and needs no host state.
+fn collect_caps(val: &Value, out: &mut Vec<(ResourceId, u64)>) {
+    match val {
+        Value::Cap { resource, token_id } => out.push((*resource, *token_id)),
+        Value::Sum { fields, .. } => fields.iter().for_each(|f| collect_caps(f, out)),
+        Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) | Value::Buf(_) => {}
+    }
+}
+
+/// One finished `par` branch: its result, its token view, and the fuel it used.
+type ParBranchOutcome<E> = (Result<Vec<Value>, E>, TokenTracker, u64);
+/// A branch thread's outcome plus the child host it ran on, to join back.
+type ParThreadOutcome<E> = (ParBranchOutcome<E>, Option<Box<dyn ParHost>>);
+
+/// Runs a `par` node's branches (v0.9a); shared by the interpreter and the BIRC VM.
+///
+/// `branch_args[i]` are branch *i*'s inputs. `run_branch(i, args, host, tracker, fuel)` runs
+/// branch *i* to completion. Scheduling:
+///
+/// - **Tokens.** Each branch gets its own `TokenTracker` whose live set is exactly the caps
+///   among its arguments (moved out of `tracker`'s live set) and which allocates from one
+///   counter shared by every branch (`TokenTracker::shared_next`, reused by nested `par`s).
+///   Afterwards `tracker`'s live set gains every branch's live set (survivors and mints).
+/// - **Hosts.** Each branch holding caps gets `host.par_fork(its caps)`; capless branches get
+///   a `NullHost`. Branches then run concurrently on scoped threads, and every child is
+///   `par_join`ed back in branch order, failed branches included. If any fork returns `None`,
+///   the children forked so far are joined and every branch runs in index order on `host`.
+/// - **Fuel.** Each branch starts with `*fuel`; afterwards the sum used is charged, and
+///   `out_of_fuel()` is returned if it exceeds `*fuel`. Same on both schedules.
+/// - **Errors.** Every branch runs to completion; the error of the lowest-index failing branch
+///   is returned. Results are the branch results concatenated in branch order.
+pub(crate) fn run_par<E, F>(
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+    fuel: &mut u64,
+    branch_args: Vec<Vec<Value>>,
+    out_of_fuel: impl Fn() -> E,
+    run_branch: F,
+) -> Result<Vec<Value>, E>
+where
+    E: Send,
+    F: Fn(usize, &[Value], &mut dyn HostEnv, &mut TokenTracker, &mut u64) -> Result<Vec<Value>, E>
+        + Sync,
+{
+    let shared = match &tracker.shared_next {
+        Some(next) => Arc::clone(next),
+        None => Arc::new(AtomicU64::new(tracker.next_token_id)),
+    };
+    let mut branch_caps = Vec::with_capacity(branch_args.len());
+    let mut trackers = Vec::with_capacity(branch_args.len());
+    for args in &branch_args {
+        let mut caps = Vec::new();
+        args.iter().for_each(|v| collect_caps(v, &mut caps));
+        // A cap that is not live here stays out of the branch's view, so the branch's own
+        // liveness check rejects it, as it would without `par`.
+        caps.retain(|c| tracker.live.remove(c));
+        trackers.push(TokenTracker {
+            next_token_id: 0,
+            live: caps.iter().copied().collect(),
+            shared_next: Some(Arc::clone(&shared)),
+        });
+        branch_caps.push(caps);
+    }
+
+    // Fork every branch that holds caps; on the first refusal, undo and go sequential.
+    let mut children: Vec<Option<Box<dyn ParHost>>> = Vec::with_capacity(branch_args.len());
+    let mut concurrent = true;
+    for caps in &branch_caps {
+        if caps.is_empty() {
+            children.push(None);
+            continue;
+        }
+        match host.par_fork(caps) {
+            Some(child) => children.push(Some(child)),
+            None => {
+                concurrent = false;
+                break;
+            }
+        }
+    }
+
+    let start_fuel = *fuel;
+    let outcomes: Vec<ParBranchOutcome<E>> = if concurrent {
+        let run_branch = &run_branch;
+        let joined: Vec<ParThreadOutcome<E>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(branch_args.len());
+            for (i, ((args, mut t), child)) in branch_args
+                .into_iter()
+                .zip(trackers)
+                .zip(children)
+                .enumerate()
+            {
+                let work = move || {
+                    let mut f = start_fuel;
+                    let mut child = child;
+                    let res = match child.as_deref_mut() {
+                        Some(h) => run_branch(i, &args, h, &mut t, &mut f),
+                        None => run_branch(i, &args, &mut NullHost, &mut t, &mut f),
+                    };
+                    ((res, t, start_fuel - f), child)
+                };
+                let handle = std::thread::Builder::new()
+                    .name(format!("binaric-par-{i}"))
+                    .stack_size(PAR_BRANCH_STACK)
+                    .spawn_scoped(scope, work)
+                    .expect("par: failed to spawn a branch thread");
+                handles.push(handle);
+            }
+            // Join every thread before acting on any panic, so no branch is left running.
+            let results: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+            results
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        });
+        let mut outcomes = Vec::with_capacity(joined.len());
+        for (outcome, child) in joined {
+            if let Some(child) = child {
+                host.par_join(child);
+            }
+            outcomes.push(outcome);
+        }
+        outcomes
+    } else {
+        for child in children.into_iter().flatten() {
+            host.par_join(child);
+        }
+        branch_args
+            .iter()
+            .zip(trackers)
+            .enumerate()
+            .map(|(i, (args, mut t))| {
+                let mut f = start_fuel;
+                let res = run_branch(i, args, host, &mut t, &mut f);
+                (res, t, start_fuel - f)
+            })
+            .collect()
+    };
+
+    if tracker.shared_next.is_none() {
+        tracker.next_token_id = shared.load(AtomicOrdering::Relaxed);
+    }
+    let mut used: u64 = 0;
+    let mut results = Vec::new();
+    let mut first_err = None;
+    for (res, t, u) in outcomes {
+        tracker.live.extend(t.live);
+        used = used.saturating_add(u);
+        match res {
+            Ok(vals) => results.extend(vals),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if used > *fuel {
+        return Err(out_of_fuel());
+    }
+    *fuel -= used;
+    Ok(results)
 }
 
 #[derive(Default)]
@@ -2046,6 +2259,51 @@ fn eval_region(
                 return Err(InterpError::RuntimeError(format!(
                     "cannot execute uncommitted Hole node {nid:?}"
                 )));
+            }
+            NodeKind::Par {
+                branches,
+                branch_inputs,
+                branch_outputs,
+            } => {
+                let expected: usize = branch_inputs.iter().map(Vec::len).sum();
+                if inputs.len() != expected || branches.len() != branch_inputs.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Par {nid:?} expected {expected} inputs, got {}",
+                        inputs.len()
+                    )));
+                }
+                let mut rest = inputs.into_iter();
+                let branch_args: Vec<Vec<Value>> = branch_inputs
+                    .iter()
+                    .map(|tys| rest.by_ref().take(tys.len()).collect())
+                    .collect();
+                run_par(
+                    host,
+                    tracker,
+                    fuel,
+                    branch_args,
+                    || InterpError::OutOfFuel,
+                    |i, args, host, tracker, fuel| {
+                        let outs = eval_region(
+                            prog,
+                            subgraph_hash,
+                            branches[i],
+                            args,
+                            host,
+                            resolver,
+                            tracker,
+                            fuel,
+                        )?;
+                        if outs.len() != branch_outputs[i].len() {
+                            return Err(InterpError::RuntimeError(format!(
+                                "Par {nid:?} branch {i} returned {} outputs, expected {}",
+                                outs.len(),
+                                branch_outputs[i].len()
+                            )));
+                        }
+                        Ok(outs)
+                    },
+                )?
             }
             // Nodes run in topological order, so this already happens after its inputs exist.
             NodeKind::Seq { .. } => inputs.clone(),

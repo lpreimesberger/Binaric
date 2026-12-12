@@ -1,4 +1,7 @@
-use crate::ir::{CapLaw, DstPort, EffectMask, NodeId, NodeKind, Program, RegionId, SrcPort, Type};
+use crate::ir::{
+    CapLaw, DstPort, EffectMask, NodeId, NodeKind, Program, RegionId, SrcPort, Type,
+    MAX_PAR_BRANCHES,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -359,6 +362,62 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                         region_queue.push_back(arm_id);
                     }
                 }
+                NodeKind::Par {
+                    branches,
+                    branch_inputs,
+                    branch_outputs,
+                } => {
+                    if branches.is_empty() || branches.len() > MAX_PAR_BRANCHES {
+                        return Err(CheckError::Structural(format!(
+                            "par {:?} must have 1..={} branches, has {}",
+                            nid,
+                            MAX_PAR_BRANCHES,
+                            branches.len()
+                        )));
+                    }
+                    if branch_inputs.len() != branches.len()
+                        || branch_outputs.len() != branches.len()
+                    {
+                        return Err(CheckError::Structural(format!(
+                            "par {:?} has {} branches but {} branch_inputs and {} branch_outputs",
+                            nid,
+                            branches.len(),
+                            branch_inputs.len(),
+                            branch_outputs.len()
+                        )));
+                    }
+                    for (idx, &branch_id) in branches.iter().enumerate() {
+                        let branch_reg = prog
+                            .regions
+                            .get(&branch_id)
+                            .ok_or(CheckError::MissingRegion(branch_id))?;
+                        if branch_reg.parent != Some(nid) {
+                            return Err(CheckError::Structural(format!(
+                                "par {:?} branch {} region {:?} has parent {:?}, expected Some({:?})",
+                                nid, idx, branch_id, branch_reg.parent, nid
+                            )));
+                        }
+                        if branch_reg.args != branch_inputs[idx] {
+                            return Err(CheckError::Structural(format!(
+                                "par {:?} branch {} args {:?} != branch_inputs {:?}",
+                                nid, idx, branch_reg.args, branch_inputs[idx]
+                            )));
+                        }
+                        if branch_reg.results != branch_outputs[idx] {
+                            return Err(CheckError::Structural(format!(
+                                "par {:?} branch {} results {:?} != branch_outputs {:?}",
+                                nid, idx, branch_reg.results, branch_outputs[idx]
+                            )));
+                        }
+                        if !visited_regions.insert(branch_id) {
+                            return Err(CheckError::Structural(format!(
+                                "duplicate or shared region {:?} referenced by par {:?}",
+                                branch_id, nid
+                            )));
+                        }
+                        region_queue.push_back(branch_id);
+                    }
+                }
                 NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => {}
             }
 
@@ -376,6 +435,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 }
                 NodeKind::Inject { .. }
                 | NodeKind::Match { .. }
+                | NodeKind::Par { .. }
                 | NodeKind::Gamma { .. }
                 | NodeKind::Hole(_) => false,
             };

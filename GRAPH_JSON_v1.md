@@ -73,9 +73,9 @@ binaric check program.sexpr [--store .binaric] --graph-json
 | Field | Type | Notes |
 | :--- | :--- | :--- |
 | `id` | `u32` | `RegionId`. |
-| `parent_node` | `u32 \| null` | Enclosing `gamma`/`theta`/`match` node ID (`null` for `body`). |
-| `role` | `string` | `"body"` \| `"gamma_false"` \| `"gamma_true"` \| `"theta_body"` \| `"match_arm"`. |
-| `arm_index` | `usize` | Optional, present only when `role == "match_arm"`. |
+| `parent_node` | `u32 \| null` | Enclosing `gamma`/`theta`/`match`/`par` node ID (`null` for `body`). |
+| `role` | `string` | `"body"` \| `"gamma_false"` \| `"gamma_true"` \| `"theta_body"` \| `"match_arm"` \| `"par_branch"` (v0.9a). |
+| `arm_index` | `usize` | Optional, present only when `role == "match_arm"` (the variant tag) or `role == "par_branch"` (the branch index). |
 | `args` | `PortJson[]` | Region input boundary ports (`RegionArg`). |
 | `results` | `PortJson[]` | Region output boundary ports (`RegionResult`). |
 | `nodes` | `NodeGraphJson[]` | Nodes in topological region order (canonical Kahn order when committed). |
@@ -87,7 +87,7 @@ binaric check program.sexpr [--store .binaric] --graph-json
   - `is_linear == true` holds for both `Cap<R>` tokens and any `Type::Sum` containing a linear field.
   - `cap_resource` is non-null for direct `(cap <res>)` ports (`"stdout"`, `"fs_root"`, `"file"`, `"net"`, `"conn"`, etc.).
 - **`NodeGraphJson`**:
-  - Core fields: `id: u32`, `kind` (`"const" | "prim" | "bedrock" | "call" | "gamma" | "theta" | "inject" | "match" | "hole"`), `label`, `child_regions: u32[]`, `inputs: PortJson[]`, `outputs: PortJson[]`, `is_linear_touching: bool`, `provenance`.
+  - Core fields: `id: u32`, `kind` (`"const" | "prim" | "bedrock" | "call" | "gamma" | "theta" | "inject" | "match" | "par" | "seq" | "hole"`), `label`, `child_regions: u32[]`, `inputs: PortJson[]`, `outputs: PortJson[]`, `is_linear_touching: bool`, `provenance`.
   - Kind-specific optional fields (`omitted` when absent):
     - `const`: `lit_kind` (`"i64"|"bool"|"str"|"bytes"`), `lit_value` (`#x"..."` for bytes).
     - `prim`: `prim` (canonical operator name, e.g. `"bytes_slice"`).
@@ -95,6 +95,7 @@ binaric check program.sexpr [--store .binaric] --graph-json
     - `call`: `call_target` (64-hex hash), `call_target_name` (if resolved), `effect`.
     - `inject`: `inject_tag`, `sum_type`.
     - `match`: `sum_type`.
+    - `par` (v0.9a structured fork-join): no extra fields; `label` is `"par (<n> branches)"`, `child_regions` lists the branch regions in branch order, `inputs`/`outputs` are the concatenation of the branches' inputs/outputs (branch 0 first).
     - `hole`: `hole_type`.
 - **`EdgeGraphJson`**: `{ from: EndpointJson, to: EndpointJson, type: string, is_linear: bool, cap_resource: string | null }`
   - `EndpointJson` is tagged by `kind`:

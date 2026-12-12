@@ -531,6 +531,18 @@ fn parse_reg_ref(
                     ))
                 }
             }
+            (NodeKind::Par { branches, .. }, rest) if rest.starts_with("branch") => {
+                let idx = rest["branch".len()..]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid par branch index '.{sub}': {e}"))?;
+                branches.get(idx).copied().ok_or_else(|| {
+                    format!(
+                        "par {:?} branch index {idx} out of bounds (len={})",
+                        nid,
+                        branches.len()
+                    )
+                })
+            }
             _ => Err(format!(
                 "invalid region suffix '.{sub}' on {:?} in '{tok}'",
                 nid

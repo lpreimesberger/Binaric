@@ -123,6 +123,8 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Env => EmbedResourceId::Env,
         ResourceId::Proc => EmbedResourceId::Proc,
         ResourceId::Child => EmbedResourceId::Child,
+        ResourceId::TxOf(c) => EmbedResourceId::TxOf(binaric_embed::Carry::ALL[c.index()]),
+        ResourceId::RxOf(c) => EmbedResourceId::RxOf(binaric_embed::Carry::ALL[c.index()]),
         ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
             KeyAlg::MlDsa87 => EmbedKeyAlg::MlDsa87,
             KeyAlg::Ed25519 => EmbedKeyAlg::Ed25519,

@@ -1,7 +1,8 @@
 use crate::hash::CommittedProgram;
 use crate::ir::{
-    BedrockId, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp, RegionId, ResourceId, SrcPort,
-    SubgraphHash, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
+    BedrockId, Carry, ChanCarryOp, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp, RegionId,
+    ResourceId, SrcPort, SubgraphHash, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC,
+    FS_O_WRITE,
 };
 use binaric_crypto_rt::{
     ed25519_verify, mldsa87_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX,
@@ -699,6 +700,74 @@ pub trait HostEnv {
     fn child_wait(&mut self, _child_tok: u64) -> Result<i64, i64> {
         Err(38)
     }
+
+    // ---- v0.11 carrying channels and timers -------------------------------------------
+    //
+    // A carrying channel of kind `carry` moves one cap per message. The engine allocates the
+    // ids of minted ends and received caps from its `TokenTracker`, marks them live only on
+    // `Ok`, and drops a given cap from its live set only on `Ok`. On send the host removes the
+    // state behind `cap_tok` (the same per-token move as `par_fork`) and queues it with the
+    // bytes; on receive it installs it under `new_tok`. Errors follow the `Bytes` channel, plus
+    // `EBUSY` 16 (a `Conn` under a live TLS session) and `EBADF` 9 (a token the host doesn't
+    // hold).
+
+    /// `chan_new_F`: a carrying channel with ends `tx_tok` (`Cap<Tx:F>`) and `rx_tok`
+    /// (`Cap<Rx:F>`). Default: no scheduler (`ENOSYS`).
+    fn chan_new_carry(
+        &mut self,
+        _carry: Carry,
+        _sched_tok: u64,
+        _tx_tok: u64,
+        _rx_tok: u64,
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `tx_dup_F`: a second sending end `new_tok`. Default: `ENOSYS`.
+    fn tx_dup_carry(&mut self, _carry: Carry, _tx_tok: u64, _new_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `chan_send_F`: queue `msg` with the cap behind `cap_tok`, which leaves this host on
+    /// `Ok`. On `Err` the program gets the cap back. Default: `ENOSYS`.
+    fn chan_send_carry(
+        &mut self,
+        _carry: Carry,
+        _tx_tok: u64,
+        _msg: &[u8],
+        _cap_tok: u64,
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `chan_recv_F`: block for a message, install its cap under `new_tok` and return its
+    /// bytes. `EPIPE` at end of stream, `EDEADLK` by the deadlock rule. Default: `ENOSYS`.
+    fn chan_recv_carry(
+        &mut self,
+        _carry: Carry,
+        _rx_tok: u64,
+        _new_tok: u64,
+    ) -> Result<Vec<u8>, i64> {
+        Err(38)
+    }
+    /// `tx_close_F`: destroy the sending end `tx_tok`. Default: `ENOSYS`.
+    fn tx_close_carry(&mut self, _carry: Carry, _tx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `rx_close_F`: destroy the receiving end `rx_tok`; caps still queued are dropped as if
+    /// reclaimed. Default: `ENOSYS`.
+    fn rx_close_carry(&mut self, _carry: Carry, _rx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `chan_send_after`: take the `Bytes`-channel end `tx_tok`; after `ms` milliseconds send
+    /// `msg` on it, then close it. `EINVAL` for negative `ms`. A pending timer is a live
+    /// sender and counts as runnable. Default: `ENOSYS`.
+    fn chan_send_after(
+        &mut self,
+        _mono_tok: u64,
+        _ms: i64,
+        _msg: &[u8],
+        _tx_tok: u64,
+    ) -> Result<(), i64> {
+        Err(38)
+    }
 }
 
 /// v0.10 limit on the combined `argv` + `env` bytes of one `proc_spawn` (1 MiB).
@@ -1284,7 +1353,58 @@ pub struct RecordingHost {
     /// v0.10: live children by `Child` token.
     pub children: BTreeMap<u64, RecordingChild>,
     /// v0.10: children reaped by `child_wait` (or reclaimed), in order, with what they saw.
+    /// A child dropped while queued on a carrying channel (v0.11) has no token: 0.
     pub reaped_children: Vec<(u64, RecordingChild)>,
+    /// v0.11 carrying channels, by creation order.
+    pub carry_chans: Vec<RecordingCarryChan>,
+    /// v0.11: `Tx:F` token -> index into `carry_chans`.
+    pub carry_tx: BTreeMap<u64, usize>,
+    /// v0.11: `Rx:F` token -> index into `carry_chans`.
+    pub carry_rx: BTreeMap<u64, usize>,
+    /// v0.11 `chan_send_after` timers, in the order they were set. Nothing sleeps: a receive
+    /// that would wait for one delivers it at once and advances `mono_ns` to its due time.
+    pub timers: Vec<RecordingTimer>,
+}
+
+/// One `RecordingHost` carrying channel (v0.11). Each queued message holds the fake state of
+/// the cap it carries, removed from the sender's token and installed under the receiver's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingCarryChan {
+    pub carry: Carry,
+    pub queue: VecDeque<(Vec<u8>, RecordingCarried)>,
+    pub bytes: usize,
+    pub live_tx: usize,
+    pub rx_open: bool,
+}
+
+/// The fake host state behind a cap in flight on a carrying channel (v0.11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingCarried {
+    Conn(VirtualConnEnd),
+    /// The socket stays bound while in flight: its port and backlog stay keyed by the
+    /// sender's token `tok` until a receiver takes it.
+    Listener {
+        tok: u64,
+        addr: (String, u16),
+    },
+    File(VirtualOpenFile),
+    Child(RecordingChild),
+    /// A `Bytes`-channel end, by index into `chans`. A queued `Tx` is still a live sender.
+    Tx(usize),
+    Rx(usize),
+}
+
+/// One `RecordingHost` `chan_send_after` timer (v0.11).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecordingTimer {
+    /// The `Bytes` channel (index into `chans`) whose `Tx` the timer holds.
+    pub chan: usize,
+    pub ms: i64,
+    pub msg: Vec<u8>,
+    /// `mono_ns` when it is due.
+    pub due_ns: i64,
+    /// Sent (and its `Tx` closed).
+    pub fired: bool,
 }
 
 /// One scripted `RecordingHost` child process (v0.10).
@@ -1328,10 +1448,115 @@ impl RecordingHost {
 
     fn rec_close_rx(&mut self, rx_tok: u64) -> Result<(), i64> {
         let i = self.chan_rx.remove(&rx_tok).ok_or(9i64)?;
+        self.rec_drop_rx_chan(i);
+        Ok(())
+    }
+
+    fn rec_drop_rx_chan(&mut self, i: usize) {
         let c = &mut self.chans[i];
         c.rx_open = false;
         c.queue.clear();
         c.bytes = 0;
+    }
+
+    /// The carrying channel behind `tok` in `ends`, if it carries `carry` (else `EBADF`).
+    fn rec_carry_chan(
+        &self,
+        ends: &BTreeMap<u64, usize>,
+        carry: Carry,
+        tok: u64,
+    ) -> Result<usize, i64> {
+        match ends.get(&tok) {
+            Some(&i) if self.carry_chans[i].carry == carry => Ok(i),
+            _ => Err(9),
+        }
+    }
+
+    /// Removes the fake state behind `tok` so it can travel (`EBADF` if this host holds none).
+    fn rec_take_carried(&mut self, carry: Carry, tok: u64) -> Result<RecordingCarried, i64> {
+        let taken = match carry {
+            Carry::Conn => self.vnet_conns.remove(&tok).map(RecordingCarried::Conn),
+            Carry::Listener => self
+                .vnet_listeners
+                .remove(&tok)
+                .map(|addr| RecordingCarried::Listener { tok, addr }),
+            Carry::File => self.vfs_open_files.remove(&tok).map(RecordingCarried::File),
+            Carry::Child => self.children.remove(&tok).map(RecordingCarried::Child),
+            Carry::Tx => self.chan_tx.remove(&tok).map(RecordingCarried::Tx),
+            Carry::Rx => self.chan_rx.remove(&tok).map(RecordingCarried::Rx),
+        };
+        taken.ok_or(9)
+    }
+
+    fn rec_install_carried(&mut self, new_tok: u64, carried: RecordingCarried) {
+        match carried {
+            RecordingCarried::Conn(end) => {
+                self.vnet_conns.insert(new_tok, end);
+            }
+            RecordingCarried::Listener { tok, addr } => {
+                if let Some(q) = self.vnet_pending.remove(&tok) {
+                    self.vnet_pending.insert(new_tok, q);
+                }
+                self.vnet_ports.insert(addr.clone(), new_tok);
+                self.vnet_listeners.insert(new_tok, addr);
+            }
+            RecordingCarried::File(f) => {
+                self.vfs_open_files.insert(new_tok, f);
+            }
+            RecordingCarried::Child(c) => {
+                self.children.insert(new_tok, c);
+            }
+            RecordingCarried::Tx(i) => {
+                self.chan_tx.insert(new_tok, i);
+            }
+            RecordingCarried::Rx(i) => {
+                self.chan_rx.insert(new_tok, i);
+            }
+        }
+    }
+
+    /// A cap dropped with its queue is reclaimed: sockets close, a child is killed and reaped,
+    /// a `Tx` counts as closed.
+    fn rec_drop_carried(&mut self, carried: RecordingCarried) {
+        match carried {
+            RecordingCarried::Conn(_) | RecordingCarried::File(_) => {}
+            RecordingCarried::Listener { tok, addr } => {
+                self.vnet_ports.remove(&addr);
+                self.vnet_pending.remove(&tok);
+            }
+            RecordingCarried::Child(mut c) => {
+                if !c.killed {
+                    c.killed = true;
+                    c.status = 128 + 9;
+                }
+                self.reaped_children.push((0, c));
+            }
+            RecordingCarried::Tx(i) => {
+                let c = &mut self.chans[i];
+                c.live_tx = c.live_tx.saturating_sub(1);
+            }
+            RecordingCarried::Rx(i) => self.rec_drop_rx_chan(i),
+        }
+    }
+
+    fn rec_close_carry_tx(&mut self, carry: Carry, tx_tok: u64) -> Result<(), i64> {
+        let i = self.rec_carry_chan(&self.carry_tx, carry, tx_tok)?;
+        self.carry_tx.remove(&tx_tok);
+        let c = &mut self.carry_chans[i];
+        c.live_tx = c.live_tx.saturating_sub(1);
+        Ok(())
+    }
+
+    fn rec_close_carry_rx(&mut self, carry: Carry, rx_tok: u64) -> Result<(), i64> {
+        let i = self.rec_carry_chan(&self.carry_rx, carry, rx_tok)?;
+        self.carry_rx.remove(&rx_tok);
+        let c = &mut self.carry_chans[i];
+        c.rx_open = false;
+        c.bytes = 0;
+        let queue = std::mem::take(&mut c.queue);
+        for (_, carried) in queue {
+            self.rec_drop_carried(carried);
+        }
         Ok(())
     }
 }
@@ -2176,12 +2401,27 @@ impl HostEnv for RecordingHost {
         let c = &mut self.chans[i];
         if let Some(m) = c.queue.pop_front() {
             c.bytes -= m.len();
-            Ok(m)
-        } else if c.live_tx == 0 {
-            Err(32) // EPIPE: end of stream
-        } else {
-            Err(35) // EDEADLK
+            return Ok(m);
         }
+        if c.live_tx == 0 {
+            return Err(32); // EPIPE: end of stream
+        }
+        // A pending timer is a sender the clock will wake: "sleep" until the earliest one on
+        // this channel is due, deliver it, and close its `Tx`.
+        let due = self
+            .timers
+            .iter_mut()
+            .filter(|t| t.chan == i && !t.fired)
+            .min_by_key(|t| t.due_ns);
+        let Some(t) = due else {
+            return Err(35); // EDEADLK
+        };
+        t.fired = true;
+        let (msg, due_ns) = (t.msg.clone(), t.due_ns);
+        self.mono_ns = self.mono_ns.max(due_ns);
+        let c = &mut self.chans[i];
+        c.live_tx = c.live_tx.saturating_sub(1);
+        Ok(msg)
     }
 
     fn tx_close(&mut self, tx_tok: u64) -> Result<(), i64> {
@@ -2270,9 +2510,109 @@ impl HostEnv for RecordingHost {
         Ok(status)
     }
 
+    // v0.11 carrying channels and timers, sequential like the `Bytes` channels above.
+
+    fn chan_new_carry(
+        &mut self,
+        carry: Carry,
+        _sched_tok: u64,
+        tx_tok: u64,
+        rx_tok: u64,
+    ) -> Result<(), i64> {
+        let i = self.carry_chans.len();
+        self.carry_chans.push(RecordingCarryChan {
+            carry,
+            queue: VecDeque::new(),
+            bytes: 0,
+            live_tx: 1,
+            rx_open: true,
+        });
+        self.carry_tx.insert(tx_tok, i);
+        self.carry_rx.insert(rx_tok, i);
+        Ok(())
+    }
+
+    fn tx_dup_carry(&mut self, carry: Carry, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let i = self.rec_carry_chan(&self.carry_tx, carry, tx_tok)?;
+        self.carry_chans[i].live_tx += 1;
+        self.carry_tx.insert(new_tok, i);
+        Ok(())
+    }
+
+    fn chan_send_carry(
+        &mut self,
+        carry: Carry,
+        tx_tok: u64,
+        msg: &[u8],
+        cap_tok: u64,
+    ) -> Result<(), i64> {
+        let i = self.rec_carry_chan(&self.carry_tx, carry, tx_tok)?;
+        let c = &self.carry_chans[i];
+        if !c.rx_open {
+            return Err(32); // EPIPE
+        }
+        if c.queue.len() >= RECORDING_CHAN_MAX_MSGS
+            || c.bytes.saturating_add(msg.len()) > RECORDING_CHAN_MAX_BYTES
+        {
+            return Err(105); // ENOBUFS
+        }
+        let carried = self.rec_take_carried(carry, cap_tok)?;
+        let c = &mut self.carry_chans[i];
+        c.queue.push_back((msg.to_vec(), carried));
+        c.bytes += msg.len();
+        Ok(())
+    }
+
+    fn chan_recv_carry(&mut self, carry: Carry, rx_tok: u64, new_tok: u64) -> Result<Vec<u8>, i64> {
+        let i = self.rec_carry_chan(&self.carry_rx, carry, rx_tok)?;
+        let c = &mut self.carry_chans[i];
+        let Some((msg, carried)) = c.queue.pop_front() else {
+            return Err(if c.live_tx == 0 { 32 } else { 35 }); // EPIPE / EDEADLK
+        };
+        c.bytes -= msg.len();
+        self.rec_install_carried(new_tok, carried);
+        Ok(msg)
+    }
+
+    fn tx_close_carry(&mut self, carry: Carry, tx_tok: u64) -> Result<(), i64> {
+        self.rec_close_carry_tx(carry, tx_tok)
+    }
+
+    fn rx_close_carry(&mut self, carry: Carry, rx_tok: u64) -> Result<(), i64> {
+        self.rec_close_carry_rx(carry, rx_tok)
+    }
+
+    fn chan_send_after(
+        &mut self,
+        _mono_tok: u64,
+        ms: i64,
+        msg: &[u8],
+        tx_tok: u64,
+    ) -> Result<(), i64> {
+        if ms < 0 {
+            return Err(22); // EINVAL
+        }
+        // The timer holds the `Tx` (still a live sender) until it fires.
+        let chan = self.chan_tx.remove(&tx_tok).ok_or(9i64)?;
+        self.timers.push(RecordingTimer {
+            chan,
+            ms,
+            msg: msg.to_vec(),
+            due_ns: self.mono_ns.saturating_add(ms.saturating_mul(1_000_000)),
+            fired: false,
+        });
+        Ok(())
+    }
+
     fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
         for &(res, tok) in caps {
             match res {
+                ResourceId::TxOf(c) => {
+                    let _ = self.rec_close_carry_tx(c, tok);
+                }
+                ResourceId::RxOf(c) => {
+                    let _ = self.rec_close_carry_rx(c, tok);
+                }
                 ResourceId::Child => {
                     if let Some(c) = self.children.remove(&tok) {
                         self.reaped_children.push((tok, c));
@@ -3567,6 +3907,163 @@ pub fn make_chan_sum(ok: bool, tx_tok: u64, rx_tok: u64, err: i64) -> Value {
     }
 }
 
+/// The result of a v0.11 hand-off (`Hand` law) or carrying close (`Destroy`): on `Ok` the
+/// cap leaves the live set and tag 0 is empty; on `Err` tag 1 hands it back with the errno.
+fn give_up_sum(
+    tracker: &mut TokenTracker,
+    res: ResourceId,
+    tok: u64,
+    r: Result<(), i64>,
+) -> Result<Value, InterpError> {
+    let variants = vec![vec![], vec![Type::Cap(res), Type::I64]];
+    Ok(match r {
+        Ok(()) => {
+            tracker.destroy_live(res, tok)?;
+            Value::Sum {
+                variants,
+                tag: 0,
+                fields: Vec::new(),
+            }
+        }
+        Err(e) => Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![
+                Value::Cap {
+                    resource: res,
+                    token_id: tok,
+                },
+                Value::I64(e),
+            ],
+        },
+    })
+}
+
+/// v0.11 carrying channels and `chan_send_after`, shared by interp and BIRC (which hands over
+/// the values in its input registers), so both engines have one semantics.
+pub fn eval_carry_bedrock(
+    id: BedrockId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let name = id.name();
+    let want = id.input_types().len();
+    if inputs.len() != want {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected {want} inputs, got {}",
+            inputs.len()
+        )));
+    }
+    let cap = |resource, token_id| Value::Cap { resource, token_id };
+    let take = |tracker: &TokenTracker, idx: usize, res: ResourceId| {
+        let tok = extract_cap(&inputs[idx], res, name)?;
+        tracker.require_live(res, tok)?;
+        Ok::<u64, InterpError>(tok)
+    };
+    let (op, c) = match id {
+        BedrockId::ChanSendAfter => {
+            let mtok = take(tracker, 0, ResourceId::Mono)?;
+            let ms = extract_i64(&inputs[1], name, 1)?;
+            let msg = extract_bytes(&inputs[2], name, 2)?;
+            let ttok = take(tracker, 3, ResourceId::Tx)?;
+            let r = host.chan_send_after(mtok, ms, msg, ttok);
+            return Ok(vec![
+                cap(ResourceId::Mono, mtok),
+                give_up_sum(tracker, ResourceId::Tx, ttok, r)?,
+            ]);
+        }
+        BedrockId::ChanCarry(op, c) => (op, c),
+        other => {
+            return Err(InterpError::RuntimeError(format!(
+                "{} is not a carrying-channel contract",
+                other.name()
+            )))
+        }
+    };
+    let (tx_res, rx_res, f_res) = (ResourceId::TxOf(c), ResourceId::RxOf(c), c.resource());
+    match op {
+        ChanCarryOp::New => {
+            let stok = take(tracker, 0, ResourceId::Sched)?;
+            let tx_tok = tracker.alloc_id();
+            let rx_tok = tracker.alloc_id();
+            let variants = vec![vec![Type::Cap(tx_res), Type::Cap(rx_res)], vec![Type::I64]];
+            let sum = match host.chan_new_carry(c, stok, tx_tok, rx_tok) {
+                Ok(()) => {
+                    tracker.mint_live(tx_res, tx_tok);
+                    tracker.mint_live(rx_res, rx_tok);
+                    Value::Sum {
+                        variants,
+                        tag: 0,
+                        fields: vec![cap(tx_res, tx_tok), cap(rx_res, rx_tok)],
+                    }
+                }
+                Err(e) => Value::Sum {
+                    variants,
+                    tag: 1,
+                    fields: vec![Value::I64(e)],
+                },
+            };
+            Ok(vec![cap(ResourceId::Sched, stok), sum])
+        }
+        ChanCarryOp::TxDup => {
+            let ttok = take(tracker, 0, tx_res)?;
+            let new_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.tx_dup_carry(c, ttok, new_tok));
+            if ok {
+                tracker.mint_live(tx_res, new_tok);
+            }
+            Ok(vec![
+                cap(tx_res, ttok),
+                make_mint_sum(tx_res, ok, new_tok, None, err),
+            ])
+        }
+        ChanCarryOp::Send => {
+            let ttok = take(tracker, 0, tx_res)?;
+            let msg = extract_bytes(&inputs[1], name, 1)?;
+            let gtok = take(tracker, 2, f_res)?;
+            let r = host.chan_send_carry(c, ttok, msg, gtok);
+            Ok(vec![
+                cap(tx_res, ttok),
+                give_up_sum(tracker, f_res, gtok, r)?,
+            ])
+        }
+        ChanCarryOp::Recv => {
+            let rtok = take(tracker, 0, rx_res)?;
+            let new_tok = tracker.alloc_id();
+            let Type::Sum(variants) = crate::ir::carry_recv_sum(c) else {
+                unreachable!("carry_recv_sum is a sum")
+            };
+            let sum = match host.chan_recv_carry(c, rtok, new_tok) {
+                Ok(msg) => {
+                    tracker.mint_live(f_res, new_tok);
+                    Value::Sum {
+                        variants,
+                        tag: 0,
+                        fields: vec![Value::Bytes(msg), cap(f_res, new_tok)],
+                    }
+                }
+                Err(e) => Value::Sum {
+                    variants,
+                    tag: 1,
+                    fields: vec![Value::I64(e)],
+                },
+            };
+            Ok(vec![cap(rx_res, rtok), sum])
+        }
+        ChanCarryOp::TxClose => {
+            let ttok = take(tracker, 0, tx_res)?;
+            let r = host.tx_close_carry(c, ttok);
+            Ok(vec![give_up_sum(tracker, tx_res, ttok, r)?])
+        }
+        ChanCarryOp::RxClose => {
+            let rtok = take(tracker, 0, rx_res)?;
+            let r = host.rx_close_carry(c, rtok);
+            Ok(vec![give_up_sum(tracker, rx_res, rtok, r)?])
+        }
+    }
+}
+
 fn eval_destroy_bedrock(
     target_res: ResourceId,
     op_name: &str,
@@ -4021,6 +4518,9 @@ fn eval_bedrock_call(
                 tracker.destroy_live(ResourceId::Child, ctok)?;
             }
             Ok(vec![make_child_wait_sum(r, ctok)])
+        }
+        BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) => {
+            eval_carry_bedrock(id, inputs, host, tracker)
         }
         BedrockId::ChanNew => {
             if inputs.len() != 1 {

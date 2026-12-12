@@ -430,7 +430,11 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
             }
 
             let enforce_flat_cap_conservation = match &node.kind {
-                NodeKind::BedrockCall(id) => !matches!(id.cap_law(), CapLaw::Destroy { .. }),
+                // `Destroy` and `Hand` move a cap out of the caller (or back through the
+                // failure arm of their result sum), so they are not flat-conserving.
+                NodeKind::BedrockCall(id) => {
+                    !matches!(id.cap_law(), CapLaw::Destroy { .. } | CapLaw::Hand { .. })
+                }
                 NodeKind::PeriphCall { .. } | NodeKind::Seq { .. } => true,
                 NodeKind::PrimOp(_) | NodeKind::Const(_) | NodeKind::Theta { .. } => true,
                 NodeKind::Call {

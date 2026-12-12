@@ -559,7 +559,7 @@ The limitation: one receiver reads one channel, so a carrying channel (`Rx:conn`
   - `chan_send_after(mono_tok, ms, msg, tx_tok) -> Result<(), i64>`
 
   Each defaults to `ENOSYS`. `RecordingHost` fakes them all with moving fake state.
-- **Other engines.** The `no_std` VM decodes the new ops and cap family and answers `ENOSYS` through its default host. LLVM refuses them.
+- **Other engines.** The `no_std` VM validates the new ops and cap families and answers `ENOSYS` itself, without new `EmbedHost` methods: about 1.5 KB of flash, and a device host that wants channels later adds them then. LLVM refuses them.
 - **Wire.** `chan_send_after` is BIRC bedrock op 66. The carrying contracts are ops 67-102, kind-major in the carry-kind order above (`conn`'s six first), and within a kind in the table's order. The carrying ends are a new parameterized cap family. No hash-format bump: every addition is a new name or family code.
 
 ### Next

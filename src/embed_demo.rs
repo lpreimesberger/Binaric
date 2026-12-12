@@ -312,6 +312,19 @@ fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
         binaric_embed::ResourceId::Dir(n) => ResourceId::Dir(u16::from(n)),
         binaric_embed::ResourceId::I2c(n) => ResourceId::I2c(u16::from(n)),
         binaric_embed::ResourceId::Spi(n) => ResourceId::Spi(u16::from(n)),
+        binaric_embed::ResourceId::TxOf(c) => ResourceId::TxOf(embed_carry_to_std(c)),
+        binaric_embed::ResourceId::RxOf(c) => ResourceId::RxOf(embed_carry_to_std(c)),
+    }
+}
+
+fn embed_carry_to_std(c: binaric_embed::Carry) -> crate::ir::Carry {
+    match c {
+        binaric_embed::Carry::Conn => crate::ir::Carry::Conn,
+        binaric_embed::Carry::Listener => crate::ir::Carry::Listener,
+        binaric_embed::Carry::File => crate::ir::Carry::File,
+        binaric_embed::Carry::Child => crate::ir::Carry::Child,
+        binaric_embed::Carry::Tx => crate::ir::Carry::Tx,
+        binaric_embed::Carry::Rx => crate::ir::Carry::Rx,
     }
 }
 

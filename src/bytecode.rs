@@ -1,13 +1,14 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn,
-    HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker,
-    TraceRecord, Value,
+    eval_carry_bedrock, host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target,
+    run_par, run_spawn, HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver,
+    TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
-    BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
-    RegionId, ResourceId, SrcPort, SubgraphHash, Type,
+    BedrockId, CapWire, Carry, ChanCarryOp, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind,
+    PeriphOp, PrimOp, Program, RegionId, ResourceId, SrcPort, SubgraphHash, Type,
+    BIRC_OP_CHAN_CARRY_BASE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -81,7 +82,86 @@ pub enum BedrockExtOp {
     ChildRead = 63,
     ChildKill = 64,
     ChildWait = 65,
+    /// v0.11 timer.
+    ChanSendAfter = 66,
+    // v0.11 carrying contracts, `67 + 6 * kind + op` (see `BIRC_OP_CHAN_CARRY_BASE`).
+    ChanNewConn = 67,
+    TxDupConn = 68,
+    ChanSendConn = 69,
+    ChanRecvConn = 70,
+    TxCloseConn = 71,
+    RxCloseConn = 72,
+    ChanNewListener = 73,
+    TxDupListener = 74,
+    ChanSendListener = 75,
+    ChanRecvListener = 76,
+    TxCloseListener = 77,
+    RxCloseListener = 78,
+    ChanNewFile = 79,
+    TxDupFile = 80,
+    ChanSendFile = 81,
+    ChanRecvFile = 82,
+    TxCloseFile = 83,
+    RxCloseFile = 84,
+    ChanNewChild = 85,
+    TxDupChild = 86,
+    ChanSendChild = 87,
+    ChanRecvChild = 88,
+    TxCloseChild = 89,
+    RxCloseChild = 90,
+    ChanNewTx = 91,
+    TxDupTx = 92,
+    ChanSendTx = 93,
+    ChanRecvTx = 94,
+    TxCloseTx = 95,
+    RxCloseTx = 96,
+    ChanNewRx = 97,
+    TxDupRx = 98,
+    ChanSendRx = 99,
+    ChanRecvRx = 100,
+    TxCloseRx = 101,
+    RxCloseRx = 102,
 }
+
+/// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
+const CARRY_EXT_OPS: [BedrockExtOp; 36] = [
+    BedrockExtOp::ChanNewConn,
+    BedrockExtOp::TxDupConn,
+    BedrockExtOp::ChanSendConn,
+    BedrockExtOp::ChanRecvConn,
+    BedrockExtOp::TxCloseConn,
+    BedrockExtOp::RxCloseConn,
+    BedrockExtOp::ChanNewListener,
+    BedrockExtOp::TxDupListener,
+    BedrockExtOp::ChanSendListener,
+    BedrockExtOp::ChanRecvListener,
+    BedrockExtOp::TxCloseListener,
+    BedrockExtOp::RxCloseListener,
+    BedrockExtOp::ChanNewFile,
+    BedrockExtOp::TxDupFile,
+    BedrockExtOp::ChanSendFile,
+    BedrockExtOp::ChanRecvFile,
+    BedrockExtOp::TxCloseFile,
+    BedrockExtOp::RxCloseFile,
+    BedrockExtOp::ChanNewChild,
+    BedrockExtOp::TxDupChild,
+    BedrockExtOp::ChanSendChild,
+    BedrockExtOp::ChanRecvChild,
+    BedrockExtOp::TxCloseChild,
+    BedrockExtOp::RxCloseChild,
+    BedrockExtOp::ChanNewTx,
+    BedrockExtOp::TxDupTx,
+    BedrockExtOp::ChanSendTx,
+    BedrockExtOp::ChanRecvTx,
+    BedrockExtOp::TxCloseTx,
+    BedrockExtOp::RxCloseTx,
+    BedrockExtOp::ChanNewRx,
+    BedrockExtOp::TxDupRx,
+    BedrockExtOp::ChanSendRx,
+    BedrockExtOp::ChanRecvRx,
+    BedrockExtOp::TxCloseRx,
+    BedrockExtOp::RxCloseRx,
+];
 
 impl BedrockExtOp {
     pub fn from_u8(b: u8) -> Option<Self> {
@@ -152,6 +232,8 @@ impl BedrockExtOp {
             63 => Some(Self::ChildRead),
             64 => Some(Self::ChildKill),
             65 => Some(Self::ChildWait),
+            66 => Some(Self::ChanSendAfter),
+            67..=102 => Some(CARRY_EXT_OPS[(b - BIRC_OP_CHAN_CARRY_BASE) as usize]),
             _ => None,
         }
     }
@@ -224,6 +306,8 @@ impl BedrockExtOp {
             BedrockId::ChildRead => Some(Self::ChildRead),
             BedrockId::ChildKill => Some(Self::ChildKill),
             BedrockId::ChildWait => Some(Self::ChildWait),
+            BedrockId::ChanSendAfter => Some(Self::ChanSendAfter),
+            BedrockId::ChanCarry(op, c) => Some(CARRY_EXT_OPS[c.index() * 6 + op.index()]),
             _ => None,
         }
     }
@@ -296,6 +380,11 @@ impl BedrockExtOp {
             Self::ChildRead => BedrockId::ChildRead,
             Self::ChildKill => BedrockId::ChildKill,
             Self::ChildWait => BedrockId::ChildWait,
+            Self::ChanSendAfter => BedrockId::ChanSendAfter,
+            carry => {
+                let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
+                BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
+            }
         }
     }
 }
@@ -4201,6 +4290,17 @@ fn exec_vm_bedrock_ext(
                 image,
                 pc,
             )?;
+        }
+        BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_carry_bedrock(bid, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
         }
         BedrockId::ChanNew => {
             let stok = read_cap(regs, inputs[0], ResourceId::Sched, image, pc, "ChanNew")?;

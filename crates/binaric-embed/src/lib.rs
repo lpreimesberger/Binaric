@@ -165,6 +165,61 @@ pub enum KeyAlg {
     HmacSha256,
 }
 
+/// v0.11: the kind of cap a carrying channel moves; the discriminant is its index in wire
+/// order (BIRC ops 67-102 are `67 + 6 * kind + op`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carry {
+    Conn,
+    Listener,
+    File,
+    Child,
+    Tx,
+    Rx,
+}
+
+impl Carry {
+    pub const ALL: [Carry; 6] = [
+        Carry::Conn,
+        Carry::Listener,
+        Carry::File,
+        Carry::Child,
+        Carry::Tx,
+        Carry::Rx,
+    ];
+
+    /// From the carried cap's simple wire code (the family 11/12 `param`).
+    pub const fn from_wire_code(code: u16) -> Option<Self> {
+        match code {
+            14 => Some(Carry::Conn),
+            15 => Some(Carry::Listener),
+            10 => Some(Carry::File),
+            26 => Some(Carry::Child),
+            22 => Some(Carry::Tx),
+            23 => Some(Carry::Rx),
+            _ => None,
+        }
+    }
+
+    /// The carried cap.
+    pub const fn resource(self) -> ResourceId {
+        match self {
+            Carry::Conn => ResourceId::Conn,
+            Carry::Listener => ResourceId::Listener,
+            Carry::File => ResourceId::File,
+            Carry::Child => ResourceId::Child,
+            Carry::Tx => ResourceId::Tx,
+            Carry::Rx => ResourceId::Rx,
+        }
+    }
+}
+
+/// BIRC bedrock op of v0.11 `chan_send_after`.
+pub const OP_CHAN_SEND_AFTER: u8 = 66;
+/// First v0.11 carrying op: `67 + 6 * kind + op`, ops `chan_new`, `tx_dup`, `chan_send`,
+/// `chan_recv`, `tx_close`, `rx_close`. This VM validates them; they answer `ENOSYS`.
+pub const OP_CHAN_CARRY_BASE: u8 = 67;
+const ERRNO_ENOSYS: i64 = 38;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceId {
     Stdout,
@@ -223,6 +278,10 @@ pub enum ResourceId {
     Display(u8),
     /// One directory of host storage (e.g. a folder on an SD card), files by 8.3 name.
     Dir(u8),
+    /// Sending end of a carrying channel (v0.11; family 11, `param` = carried simple code).
+    TxOf(Carry),
+    /// Receiving end of a carrying channel (v0.11; family 12).
+    RxOf(Carry),
 }
 
 impl ResourceId {
@@ -274,6 +333,11 @@ impl ResourceId {
             (8, n) if n <= u8::MAX as u16 => Ok(Self::Touch(n as u8)),
             (9, n) if n <= u8::MAX as u16 => Ok(Self::Display(n as u8)),
             (10, n) if n <= u8::MAX as u16 => Ok(Self::Dir(n as u8)),
+            (11 | 12, n) => match Carry::from_wire_code(n) {
+                Some(c) if family == 11 => Ok(Self::TxOf(c)),
+                Some(c) => Ok(Self::RxOf(c)),
+                None => Err(EmbedError::BadParamResource(family, param)),
+            },
             _ => Err(EmbedError::BadParamResource(family, param)),
         }
     }
@@ -3814,6 +3878,10 @@ enum ExtSumSpec {
     Chan,
     /// v0.10 `child_wait`: `Sum[(I64), (Cap<Child>, I64)]`.
     Wait,
+    /// v0.11 `chan_new_F`: `Sum[(Cap<Tx:F>, Cap<Rx:F>), (I64)]`.
+    ChanOf(Carry),
+    /// v0.11 `chan_recv_F`: `Sum[(Bytes, Cap<F>), (I64)]`.
+    Recv(ResourceId),
 }
 
 struct BedrockExtSpec {
@@ -4210,9 +4278,40 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_PROC,
             sum: ExtSumSpec::Wait,
         },
+        // v0.11 `chan_send_after` is `Hand`: its sum has the shape of a close.
+        OP_CHAN_SEND_AFTER => BedrockExtSpec {
+            in_len: 4,
+            out_len: 2,
+            effect: EFFECT_SCHED | EFFECT_CLOCK,
+            sum: ExtSumSpec::Close(ResourceId::Tx),
+        },
+        OP_CHAN_CARRY_BASE..=102 => {
+            let (c, op) = carry_op(op_byte);
+            let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
+            let (in_len, out_len, sum) = match op {
+                0 => (1, 2, ExtSumSpec::ChanOf(c)),
+                1 => (1, 2, ExtSumSpec::Open(tx)),
+                2 => (3, 2, ExtSumSpec::Close(c.resource())),
+                3 => (1, 2, ExtSumSpec::Recv(c.resource())),
+                4 => (1, 1, ExtSumSpec::Close(tx)),
+                _ => (1, 1, ExtSumSpec::Close(rx)),
+            };
+            BedrockExtSpec {
+                in_len,
+                out_len,
+                effect: EFFECT_SCHED,
+                sum,
+            }
+        }
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
+}
+
+/// `(kind, op index)` of a v0.11 carrying op byte (67..=102).
+const fn carry_op(op_byte: u8) -> (Carry, u8) {
+    let i = op_byte - OP_CHAN_CARRY_BASE;
+    (Carry::ALL[(i / 6) as usize], i % 6)
 }
 
 #[inline(never)]
@@ -4833,6 +4932,18 @@ fn validate_bedrock_ext(
                 vs[0].fields_slice() == [ValType::I64]
                     && vs[1].fields_slice() == [ValType::Cap(ResourceId::Child), ValType::I64]
             }
+            ExtSumSpec::ChanOf(c) => {
+                vs[0].fields_slice()
+                    == [
+                        ValType::Cap(ResourceId::TxOf(c)),
+                        ValType::Cap(ResourceId::RxOf(c)),
+                    ]
+                    && vs[1].fields_slice() == [ValType::I64]
+            }
+            ExtSumSpec::Recv(res) => {
+                vs[0].fields_slice() == [ValType::Bytes, ValType::Cap(res)]
+                    && vs[1].fields_slice() == [ValType::I64]
+            }
         };
         if !shape_ok {
             return Err(EmbedError::SignatureMismatch);
@@ -4960,6 +5071,89 @@ fn make_ext_mint_pk_sum<const REGS: usize, const STR_BUF: usize>(
     }
 }
 
+/// v0.11 carrying channels and timers. This VM has no scheduler, so each op answers `ENOSYS`
+/// the way its contract fails: the first cap comes back, a minting op's sum is the errno, and
+/// a hand-off or close hands its cap back with the errno.
+#[inline(never)]
+fn exec_carry_enosys<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fw: FrameWindow,
+    ledger: &mut TokenLedger<'_>,
+    op_byte: u8,
+    in_regs: &[u16],
+    out_regs: &[u16],
+    meta_a: u32,
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let sum_idx = meta_a as u16;
+    // (first input cap, the cap a failure hands back, if any; `None` = mint failure arm).
+    let (first, give, closes) = if op_byte == OP_CHAN_SEND_AFTER {
+        (ResourceId::Mono, Some((3, ResourceId::Tx)), false)
+    } else {
+        let (c, op) = carry_op(op_byte);
+        let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
+        match op {
+            0 => (ResourceId::Sched, None, false),
+            1 => (tx, None, false),
+            2 => (tx, Some((2, c.resource())), false),
+            3 => (rx, None, false),
+            4 => (tx, Some((0, tx)), true),
+            _ => (rx, Some((0, rx)), true),
+        }
+    };
+    let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], first, pc_u32)?;
+    ledger.require_live(first, tok)?;
+    let sum_slot = match give {
+        Some((idx, res)) => {
+            let gtok = read_cap_slot(scratch, reg_base, nregs, in_regs[idx], res, pc_u32)?;
+            ledger.require_live(res, gtok)?;
+            let field_off = scratch.alloc_sum_fields(
+                &[
+                    SlotVal::Cap {
+                        resource: res,
+                        token_id: gtok,
+                    },
+                    SlotVal::I64(ERRNO_ENOSYS),
+                ],
+                pc_u32,
+            )?;
+            SlotVal::Sum {
+                sum_idx,
+                tag: 1,
+                field_off,
+                field_len: 2,
+            }
+        }
+        None => {
+            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(ERRNO_ENOSYS)], pc_u32)?;
+            SlotVal::Sum {
+                sum_idx,
+                tag: 1,
+                field_off,
+                field_len: 1,
+            }
+        }
+    };
+    if closes {
+        return write_slot(scratch, reg_base, nregs, out_regs[0], sum_slot);
+    }
+    write_slot(
+        scratch,
+        reg_base,
+        nregs,
+        out_regs[0],
+        SlotVal::Cap {
+            resource: first,
+            token_id: tok,
+        },
+    )?;
+    write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
+}
+
 #[inline(never)]
 fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
     r: &mut Reader<'_>,
@@ -4987,6 +5181,9 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
     }
 
     match op_byte {
+        OP_CHAN_SEND_AFTER..=102 => {
+            return exec_carry_enosys(scratch, fw, ledger, op_byte, &in_regs, &out_regs, meta_a);
+        }
         0 => {
             // TraceEmit
             let tok = read_cap_slot(

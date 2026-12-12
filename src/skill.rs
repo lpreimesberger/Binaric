@@ -443,6 +443,7 @@ fn format_cap_law(law: CapLaw) -> String {
             children[1].name()
         ),
         CapLaw::Destroy { target } => format!("`destroy {}`", target.name()),
+        CapLaw::Hand { keep, give } => format!("`hand keep {} give {}`", keep.name(), give.name()),
     }
 }
 
@@ -548,7 +549,9 @@ fn cover_resources(r: ResourceId) {
         | ResourceId::Led(_)
         | ResourceId::Touch(_)
         | ResourceId::Display(_)
-        | ResourceId::Dir(_) => {}
+        | ResourceId::Dir(_)
+        | ResourceId::TxOf(_)
+        | ResourceId::RxOf(_) => {}
     }
 }
 

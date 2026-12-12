@@ -512,6 +512,12 @@ fn lower_region(
                         bedrock.name()
                     )));
                 }
+                BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "{} (carrying channels and timers) has no native lowering; use the interpreter or BIRC",
+                        bedrock.name()
+                    )));
+                }
                 BedrockId::EnvGet
                 | BedrockId::ProcSpawn
                 | BedrockId::ChildWrite
@@ -2760,12 +2766,21 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Env => 28,
         ResourceId::Proc => 29,
         ResourceId::Child => 30,
+        // Unreachable in practice: emission rejects carrying-channel caps up front.
+        ResourceId::TxOf(c) => 2000 + c.index() as i32,
+        ResourceId::RxOf(c) => 2100 + c.index() as i32,
     }
 }
 
 fn sched_cap_in(ty: &Type) -> Option<ResourceId> {
     match ty {
-        Type::Cap(r @ (ResourceId::Sched | ResourceId::Tx | ResourceId::Rx)) => Some(*r),
+        Type::Cap(
+            r @ (ResourceId::Sched
+            | ResourceId::Tx
+            | ResourceId::Rx
+            | ResourceId::TxOf(_)
+            | ResourceId::RxOf(_)),
+        ) => Some(*r),
         Type::Sum(vs) => vs.iter().flatten().find_map(sched_cap_in),
         _ => None,
     }

@@ -120,6 +120,99 @@ pub const CAP_FAMILY_TOUCH: u8 = 8;
 pub const CAP_FAMILY_DISPLAY: u8 = 9;
 /// `param` = storage directory (which folder, on which medium, is the host's).
 pub const CAP_FAMILY_DIR: u8 = 10;
+/// v0.11 carrying channel, sending end `Cap<Tx:F>`; `param` = the carried cap's simple code.
+pub const CAP_FAMILY_TX_OF: u8 = 11;
+/// v0.11 carrying channel, receiving end `Cap<Rx:F>`; `param` = the carried cap's simple code.
+pub const CAP_FAMILY_RX_OF: u8 = 12;
+
+/// v0.11: the kind of cap a carrying channel moves, fixed when the channel is made. Only caps
+/// whose host state is per token (and already moves at `par_fork`) can travel; carrying ends
+/// themselves cannot (no nesting, so no cycles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Carry {
+    Conn,
+    Listener,
+    File,
+    Child,
+    /// A `Bytes`-channel sending end, so a request can carry its reply `Tx`.
+    Tx,
+    /// A `Bytes`-channel receiving end.
+    Rx,
+}
+
+impl Carry {
+    /// Wire order: BIRC ops 67-102 are kind-major in this order.
+    pub const ALL: [Carry; 6] = [
+        Carry::Conn,
+        Carry::Listener,
+        Carry::File,
+        Carry::Child,
+        Carry::Tx,
+        Carry::Rx,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Carry::Conn => 0,
+            Carry::Listener => 1,
+            Carry::File => 2,
+            Carry::Child => 3,
+            Carry::Tx => 4,
+            Carry::Rx => 5,
+        }
+    }
+
+    /// The carried cap.
+    pub const fn resource(self) -> ResourceId {
+        match self {
+            Carry::Conn => ResourceId::Conn,
+            Carry::Listener => ResourceId::Listener,
+            Carry::File => ResourceId::File,
+            Carry::Child => ResourceId::Child,
+            Carry::Tx => ResourceId::Tx,
+            Carry::Rx => ResourceId::Rx,
+        }
+    }
+
+    /// The carried cap's simple wire code: the `param` of `Tx:F` / `Rx:F`.
+    pub const fn wire_code(self) -> u8 {
+        match self {
+            Carry::Conn => 14,
+            Carry::Listener => 15,
+            Carry::File => 10,
+            Carry::Child => 26,
+            Carry::Tx => 22,
+            Carry::Rx => 23,
+        }
+    }
+
+    pub const fn from_wire_code(param: u16) -> Option<Self> {
+        match param {
+            14 => Some(Carry::Conn),
+            15 => Some(Carry::Listener),
+            10 => Some(Carry::File),
+            26 => Some(Carry::Child),
+            22 => Some(Carry::Tx),
+            23 => Some(Carry::Rx),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Carry::Conn => "conn",
+            Carry::Listener => "listener",
+            Carry::File => "file",
+            Carry::Child => "child",
+            Carry::Tx => "tx",
+            Carry::Rx => "rx",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
@@ -183,6 +276,11 @@ pub enum ResourceId {
     Display(u16),
     /// `Cap<Dir(n)>`: one directory of host storage, files by 8.3 name (HW tier).
     Dir(u16),
+    /// `Cap<Tx:F>`: the sending end of a carrying channel (v0.11). Each message is
+    /// `(Bytes, Cap<F>)`. Minted by `chan_new_F`/`tx_dup_F`.
+    TxOf(Carry),
+    /// `Cap<Rx:F>`: the receiving end of a carrying channel (v0.11). Minted by `chan_new_F`.
+    RxOf(Carry),
 }
 
 impl ResourceId {
@@ -218,6 +316,18 @@ impl ResourceId {
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
         ResourceId::Key(KeyAlg::HmacSha256),
+        ResourceId::TxOf(Carry::Conn),
+        ResourceId::TxOf(Carry::Listener),
+        ResourceId::TxOf(Carry::File),
+        ResourceId::TxOf(Carry::Child),
+        ResourceId::TxOf(Carry::Tx),
+        ResourceId::TxOf(Carry::Rx),
+        ResourceId::RxOf(Carry::Conn),
+        ResourceId::RxOf(Carry::Listener),
+        ResourceId::RxOf(Carry::File),
+        ResourceId::RxOf(Carry::Child),
+        ResourceId::RxOf(Carry::Tx),
+        ResourceId::RxOf(Carry::Rx),
     ];
 
     pub const fn wire_repr(&self) -> CapWire {
@@ -289,6 +399,14 @@ impl ResourceId {
                 family: CAP_FAMILY_DIR,
                 param: *n,
             },
+            ResourceId::TxOf(c) => CapWire::Parameterized {
+                family: CAP_FAMILY_TX_OF,
+                param: c.wire_code() as u16,
+            },
+            ResourceId::RxOf(c) => CapWire::Parameterized {
+                family: CAP_FAMILY_RX_OF,
+                param: c.wire_code() as u16,
+            },
         }
     }
 
@@ -340,6 +458,14 @@ impl ResourceId {
             CAP_FAMILY_TOUCH => Some(ResourceId::Touch(param)),
             CAP_FAMILY_DISPLAY => Some(ResourceId::Display(param)),
             CAP_FAMILY_DIR => Some(ResourceId::Dir(param)),
+            CAP_FAMILY_TX_OF => match Carry::from_wire_code(param) {
+                Some(c) => Some(ResourceId::TxOf(c)),
+                None => None,
+            },
+            CAP_FAMILY_RX_OF => match Carry::from_wire_code(param) {
+                Some(c) => Some(ResourceId::RxOf(c)),
+                None => None,
+            },
             _ => None,
         }
     }
@@ -419,6 +545,18 @@ impl ResourceId {
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
             ResourceId::Key(KeyAlg::HmacSha256) => "key:hmac_sha256",
+            ResourceId::TxOf(Carry::Conn) => "tx:conn",
+            ResourceId::TxOf(Carry::Listener) => "tx:listener",
+            ResourceId::TxOf(Carry::File) => "tx:file",
+            ResourceId::TxOf(Carry::Child) => "tx:child",
+            ResourceId::TxOf(Carry::Tx) => "tx:tx",
+            ResourceId::TxOf(Carry::Rx) => "tx:rx",
+            ResourceId::RxOf(Carry::Conn) => "rx:conn",
+            ResourceId::RxOf(Carry::Listener) => "rx:listener",
+            ResourceId::RxOf(Carry::File) => "rx:file",
+            ResourceId::RxOf(Carry::Child) => "rx:child",
+            ResourceId::RxOf(Carry::Tx) => "rx:tx",
+            ResourceId::RxOf(Carry::Rx) => "rx:rx",
         }
     }
 
@@ -463,6 +601,11 @@ impl ResourceId {
             }
             other => {
                 let (fam, n) = other.split_once(':')?;
+                match fam {
+                    "tx" => return Carry::from_name(n).map(ResourceId::TxOf),
+                    "rx" => return Carry::from_name(n).map(ResourceId::RxOf),
+                    _ => {}
+                }
                 let n = n.parse::<u16>().ok()?;
                 match fam {
                     "pin" => Some(ResourceId::Pin(n)),
@@ -873,7 +1016,71 @@ pub enum CapLaw {
     Destroy {
         target: ResourceId,
     },
+    /// v0.11: `(Cap<K>, copies..., Cap<G>) -> (Cap<K>, Sum[(), (Cap<G>, I64 err)])`. The first
+    /// cap is kept; the last is given away. On success it is gone and the arm is empty; on
+    /// failure the arm hands it back with the errno, so a failed hand-off never loses authority.
+    Hand {
+        keep: ResourceId,
+        give: ResourceId,
+    },
 }
+
+/// v0.11: the six channel operations each carry kind gets (`chan_new_F` ... `rx_close_F`), in
+/// wire order within a kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ChanCarryOp {
+    New,
+    TxDup,
+    Send,
+    Recv,
+    TxClose,
+    RxClose,
+}
+
+impl ChanCarryOp {
+    pub const ALL: [ChanCarryOp; 6] = [
+        ChanCarryOp::New,
+        ChanCarryOp::TxDup,
+        ChanCarryOp::Send,
+        ChanCarryOp::Recv,
+        ChanCarryOp::TxClose,
+        ChanCarryOp::RxClose,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            ChanCarryOp::New => 0,
+            ChanCarryOp::TxDup => 1,
+            ChanCarryOp::Send => 2,
+            ChanCarryOp::Recv => 3,
+            ChanCarryOp::TxClose => 4,
+            ChanCarryOp::RxClose => 5,
+        }
+    }
+}
+
+/// BIRC bedrock op of v0.11 `chan_send_after`.
+pub const BIRC_OP_CHAN_SEND_AFTER: u8 = 66;
+/// First BIRC bedrock op of the v0.11 carrying contracts: `67 + 6 * kind + op`, kind-major in
+/// [`Carry::ALL`] order, ops in [`ChanCarryOp::ALL`] order (67-102).
+pub const BIRC_OP_CHAN_CARRY_BASE: u8 = 67;
+
+/// `(surface name, contract id)` of every carrying contract, `[kind][op]`, from one template.
+macro_rules! chan_carry_names {
+    ($($kind:literal),*) => {
+        [$([
+            (concat!("chan_new_", $kind), concat!("binaric.chan.new_", $kind, "/1")),
+            (concat!("tx_dup_", $kind), concat!("binaric.chan.tx_dup_", $kind, "/1")),
+            (concat!("chan_send_", $kind), concat!("binaric.chan.send_", $kind, "/1")),
+            (concat!("chan_recv_", $kind), concat!("binaric.chan.recv_", $kind, "/1")),
+            (concat!("tx_close_", $kind), concat!("binaric.chan.tx_close_", $kind, "/1")),
+            (concat!("rx_close_", $kind), concat!("binaric.chan.rx_close_", $kind, "/1")),
+        ]),*]
+    };
+}
+
+const CHAN_CARRY_NAMES: [[(&str, &str); 6]; 6] =
+    chan_carry_names!("conn", "listener", "file", "child", "tx", "rx");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BedrockId {
@@ -956,90 +1163,123 @@ pub enum BedrockId {
     ChildRead,
     ChildKill,
     ChildWait,
+    /// v0.11 timer: after `ms` the host sends the bytes on the given `Tx`, then closes it.
+    ChanSendAfter,
+    /// v0.11 carrying channels: one of six operations on carry kind `F` (36 contracts).
+    ChanCarry(ChanCarryOp, Carry),
 }
 
+/// Every unparameterized contract, in declaration order; [`BedrockId::ALL`] appends the
+/// carrying family.
+const BEDROCK_BASE: &[BedrockId] = &[
+    BedrockId::StdoutWrite,
+    BedrockId::KvGet,
+    BedrockId::KvPut,
+    BedrockId::SecretGet,
+    BedrockId::ClockNowMs,
+    BedrockId::HttpRespond,
+    BedrockId::KvLookup,
+    BedrockId::SecretEq,
+    BedrockId::MonoNowNs,
+    BedrockId::SleepMs,
+    BedrockId::StreamWrite,
+    BedrockId::StderrWrite,
+    BedrockId::StreamRead,
+    BedrockId::TraceEmit,
+    BedrockId::StreamClose,
+    BedrockId::StdinClose,
+    BedrockId::StderrClose,
+    BedrockId::FsOpen,
+    BedrockId::FsSubdir,
+    BedrockId::FsRootClose,
+    BedrockId::FsRead,
+    BedrockId::FsWrite,
+    BedrockId::FsSync,
+    BedrockId::FsClose,
+    BedrockId::FsStat,
+    BedrockId::FsList,
+    BedrockId::FsRemove,
+    BedrockId::FsRename,
+    BedrockId::FsMkdir,
+    BedrockId::NetResolve,
+    BedrockId::NetConnect,
+    BedrockId::NetListen,
+    BedrockId::NetAccept,
+    BedrockId::NetRestrict,
+    BedrockId::NetScopedConnect,
+    BedrockId::NetScopedClose,
+    BedrockId::ConnRead,
+    BedrockId::ConnWrite,
+    BedrockId::ConnClose,
+    BedrockId::ListenerClose,
+    BedrockId::UdpSend,
+    BedrockId::UdpRecv,
+    BedrockId::RandomBytes,
+    BedrockId::Sha256,
+    BedrockId::KeygenMlDsa87,
+    BedrockId::SignMlDsa87,
+    BedrockId::VerifyMlDsa87,
+    BedrockId::KeyDestroyMlDsa87,
+    BedrockId::KeygenEd25519,
+    BedrockId::SignEd25519,
+    BedrockId::VerifyEd25519,
+    BedrockId::KeyDestroyEd25519,
+    BedrockId::KeygenAes256Gcm,
+    BedrockId::AeadSealAes256Gcm,
+    BedrockId::AeadOpenAes256Gcm,
+    BedrockId::KeyDestroyAes256Gcm,
+    BedrockId::KeygenHmacSha256,
+    BedrockId::HmacSha256Sign,
+    BedrockId::HmacSha256Verify,
+    BedrockId::KeyDestroyHmacSha256,
+    BedrockId::OtaApply,
+    BedrockId::TlsConnect,
+    BedrockId::TlsAccept,
+    BedrockId::TlsRead,
+    BedrockId::TlsWrite,
+    BedrockId::TlsClose,
+    BedrockId::ChanNew,
+    BedrockId::TxDup,
+    BedrockId::ChanSend,
+    BedrockId::ChanRecv,
+    BedrockId::TxClose,
+    BedrockId::RxClose,
+    BedrockId::EnvGet,
+    BedrockId::ProcSpawn,
+    BedrockId::ChildWrite,
+    BedrockId::ChildCloseStdin,
+    BedrockId::ChildRead,
+    BedrockId::ChildKill,
+    BedrockId::ChildWait,
+    BedrockId::ChanSendAfter,
+];
+
+const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36;
+
+const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
+    let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
+    let mut i = 0;
+    while i < BEDROCK_BASE.len() {
+        out[i] = BEDROCK_BASE[i];
+        i += 1;
+    }
+    let mut k = 0;
+    while k < 6 {
+        let mut o = 0;
+        while o < 6 {
+            out[i] = BedrockId::ChanCarry(ChanCarryOp::ALL[o], Carry::ALL[k]);
+            i += 1;
+            o += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+const BEDROCK_ALL: [BedrockId; BEDROCK_ALL_LEN] = bedrock_all();
+
 impl BedrockId {
-    pub const ALL: &'static [BedrockId] = &[
-        BedrockId::StdoutWrite,
-        BedrockId::KvGet,
-        BedrockId::KvPut,
-        BedrockId::SecretGet,
-        BedrockId::ClockNowMs,
-        BedrockId::HttpRespond,
-        BedrockId::KvLookup,
-        BedrockId::SecretEq,
-        BedrockId::MonoNowNs,
-        BedrockId::SleepMs,
-        BedrockId::StreamWrite,
-        BedrockId::StderrWrite,
-        BedrockId::StreamRead,
-        BedrockId::TraceEmit,
-        BedrockId::StreamClose,
-        BedrockId::StdinClose,
-        BedrockId::StderrClose,
-        BedrockId::FsOpen,
-        BedrockId::FsSubdir,
-        BedrockId::FsRootClose,
-        BedrockId::FsRead,
-        BedrockId::FsWrite,
-        BedrockId::FsSync,
-        BedrockId::FsClose,
-        BedrockId::FsStat,
-        BedrockId::FsList,
-        BedrockId::FsRemove,
-        BedrockId::FsRename,
-        BedrockId::FsMkdir,
-        BedrockId::NetResolve,
-        BedrockId::NetConnect,
-        BedrockId::NetListen,
-        BedrockId::NetAccept,
-        BedrockId::NetRestrict,
-        BedrockId::NetScopedConnect,
-        BedrockId::NetScopedClose,
-        BedrockId::ConnRead,
-        BedrockId::ConnWrite,
-        BedrockId::ConnClose,
-        BedrockId::ListenerClose,
-        BedrockId::UdpSend,
-        BedrockId::UdpRecv,
-        BedrockId::RandomBytes,
-        BedrockId::Sha256,
-        BedrockId::KeygenMlDsa87,
-        BedrockId::SignMlDsa87,
-        BedrockId::VerifyMlDsa87,
-        BedrockId::KeyDestroyMlDsa87,
-        BedrockId::KeygenEd25519,
-        BedrockId::SignEd25519,
-        BedrockId::VerifyEd25519,
-        BedrockId::KeyDestroyEd25519,
-        BedrockId::KeygenAes256Gcm,
-        BedrockId::AeadSealAes256Gcm,
-        BedrockId::AeadOpenAes256Gcm,
-        BedrockId::KeyDestroyAes256Gcm,
-        BedrockId::KeygenHmacSha256,
-        BedrockId::HmacSha256Sign,
-        BedrockId::HmacSha256Verify,
-        BedrockId::KeyDestroyHmacSha256,
-        BedrockId::OtaApply,
-        BedrockId::TlsConnect,
-        BedrockId::TlsAccept,
-        BedrockId::TlsRead,
-        BedrockId::TlsWrite,
-        BedrockId::TlsClose,
-        BedrockId::ChanNew,
-        BedrockId::TxDup,
-        BedrockId::ChanSend,
-        BedrockId::ChanRecv,
-        BedrockId::TxClose,
-        BedrockId::RxClose,
-        BedrockId::EnvGet,
-        BedrockId::ProcSpawn,
-        BedrockId::ChildWrite,
-        BedrockId::ChildCloseStdin,
-        BedrockId::ChildRead,
-        BedrockId::ChildKill,
-        BedrockId::ChildWait,
-    ];
+    pub const ALL: &'static [BedrockId] = &BEDROCK_ALL;
 
     pub const fn name(&self) -> &'static str {
         match self {
@@ -1122,6 +1362,8 @@ impl BedrockId {
             BedrockId::ChildRead => "child_read",
             BedrockId::ChildKill => "child_kill",
             BedrockId::ChildWait => "child_wait",
+            BedrockId::ChanSendAfter => "chan_send_after",
+            BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].0,
         }
     }
 
@@ -1217,6 +1459,8 @@ impl BedrockId {
             BedrockId::ChildRead => "binaric.child.read/1",
             BedrockId::ChildKill => "binaric.child.kill/1",
             BedrockId::ChildWait => "binaric.child.wait/1",
+            BedrockId::ChanSendAfter => "binaric.chan.send_after/1",
+            BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].1,
         }
     }
 
@@ -1277,6 +1521,34 @@ impl BedrockId {
                 parent: ResourceId::Proc,
                 child: ResourceId::Child,
             },
+            BedrockId::ChanSendAfter => CapLaw::Hand {
+                keep: ResourceId::Mono,
+                give: ResourceId::Tx,
+            },
+            &BedrockId::ChanCarry(op, c) => {
+                let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
+                match op {
+                    ChanCarryOp::New => CapLaw::MintDerived2 {
+                        parent: ResourceId::Sched,
+                        children: [tx, rx],
+                    },
+                    ChanCarryOp::TxDup => CapLaw::MintDerived {
+                        parent: tx,
+                        child: tx,
+                    },
+                    ChanCarryOp::Send => CapLaw::Hand {
+                        keep: tx,
+                        give: c.resource(),
+                    },
+                    // The success arm is `(Bytes, Cap<F>)`: copies before the child.
+                    ChanCarryOp::Recv => CapLaw::MintDerived {
+                        parent: rx,
+                        child: c.resource(),
+                    },
+                    ChanCarryOp::TxClose => CapLaw::Destroy { target: tx },
+                    ChanCarryOp::RxClose => CapLaw::Destroy { target: rx },
+                }
+            }
             // The success arm carries the exit status (a copy value), not `()`.
             BedrockId::ChildWait => CapLaw::Destroy {
                 target: ResourceId::Child,
@@ -1509,6 +1781,22 @@ impl BedrockId {
             BedrockId::ChildCloseStdin | BedrockId::ChildKill | BedrockId::ChildWait => {
                 vec![Type::Cap(ResourceId::Child)]
             }
+            BedrockId::ChanSendAfter => vec![
+                Type::Cap(ResourceId::Mono),
+                Type::I64,
+                Type::Bytes,
+                Type::Cap(ResourceId::Tx),
+            ],
+            &BedrockId::ChanCarry(op, c) => match op {
+                ChanCarryOp::New => vec![Type::Cap(ResourceId::Sched)],
+                ChanCarryOp::TxDup | ChanCarryOp::TxClose => vec![Type::Cap(ResourceId::TxOf(c))],
+                ChanCarryOp::Send => vec![
+                    Type::Cap(ResourceId::TxOf(c)),
+                    Type::Bytes,
+                    Type::Cap(c.resource()),
+                ],
+                ChanCarryOp::Recv | ChanCarryOp::RxClose => vec![Type::Cap(ResourceId::RxOf(c))],
+            },
         }
     }
 
@@ -1730,6 +2018,21 @@ impl BedrockId {
                 Type::I64,
             ],
             BedrockId::ChildWait => vec![child_wait_sum()],
+            BedrockId::ChanSendAfter => vec![Type::Cap(ResourceId::Mono), hand_sum(ResourceId::Tx)],
+            &BedrockId::ChanCarry(op, c) => {
+                let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
+                match op {
+                    ChanCarryOp::New => vec![
+                        Type::Cap(ResourceId::Sched),
+                        Type::Sum(vec![vec![Type::Cap(tx), Type::Cap(rx)], vec![Type::I64]]),
+                    ],
+                    ChanCarryOp::TxDup => vec![Type::Cap(tx), open_sum(tx)],
+                    ChanCarryOp::Send => vec![Type::Cap(tx), hand_sum(c.resource())],
+                    ChanCarryOp::Recv => vec![Type::Cap(rx), carry_recv_sum(c)],
+                    ChanCarryOp::TxClose => vec![close_sum(tx)],
+                    ChanCarryOp::RxClose => vec![close_sum(rx)],
+                }
+            }
         }
     }
 
@@ -1812,6 +2115,9 @@ impl BedrockId {
             | BedrockId::ChildRead
             | BedrockId::ChildKill
             | BedrockId::ChildWait => EffectMask::PROC,
+            // v0.11: a timer observes time, as `sleep_ms` does.
+            BedrockId::ChanSendAfter => EffectMask(EffectMask::SCHED.0 | EffectMask::CLOCK.0),
+            BedrockId::ChanCarry(..) => EffectMask::SCHED,
         }
     }
 
@@ -1873,12 +2179,19 @@ impl BedrockId {
                     2,
                     "MintDerived BedrockId::{self:?} sum must have 2 variants"
                 );
+                // The success arm is the child plus copy values on either side (`keygen`'s
+                // public key after it, v0.11 `chan_recv_F`'s message bytes before it).
                 let mut want_child = BTreeMap::new();
                 want_child.insert(child, 1usize);
                 assert_eq!(
                     Program::linear_multiset(&variants[0]),
                     want_child,
                     "MintDerived BedrockId::{self:?} success arm must contain {child:?}"
+                );
+                assert_eq!(
+                    variants[0].iter().filter(|t| t.is_linear()).count(),
+                    1,
+                    "MintDerived BedrockId::{self:?} success arm may hold only copies besides {child:?}"
                 );
                 assert!(
                     !variants[0]
@@ -1959,6 +2272,21 @@ impl BedrockId {
                     variants[1],
                     vec![Type::Cap(target), Type::I64],
                     "Destroy BedrockId::{self:?} failure arm must be (Cap({target:?}), I64)"
+                );
+            }
+            CapLaw::Hand { keep, give } => {
+                let n = inputs.len();
+                assert!(
+                    n >= 2
+                        && inputs[0] == Type::Cap(keep)
+                        && inputs[n - 1] == Type::Cap(give)
+                        && inputs[1..n - 1].iter().all(|t| !t.is_linear()),
+                    "Hand BedrockId::{self:?} inputs must be (Cap({keep:?}), copies..., Cap({give:?}))"
+                );
+                assert_eq!(
+                    outputs,
+                    vec![Type::Cap(keep), hand_sum(give)],
+                    "Hand BedrockId::{self:?} outputs must be (Cap({keep:?}), Sum[(), (Cap({give:?}), I64)])"
                 );
             }
         }
@@ -2063,6 +2391,19 @@ pub fn child_wait_sum() -> Type {
     Type::Sum(vec![
         vec![Type::I64],
         vec![Type::Cap(ResourceId::Child), Type::I64],
+    ])
+}
+
+/// The v0.11 `Hand` result: `Sum[(), (Cap<give>, I64 err)]` (the shape of a close).
+pub fn hand_sum(give: ResourceId) -> Type {
+    Type::Sum(vec![vec![], vec![Type::Cap(give), Type::I64]])
+}
+
+/// The v0.11 `chan_recv_F` result: `Sum[(Bytes, Cap<F>), (I64 err)]`.
+pub fn carry_recv_sum(c: Carry) -> Type {
+    Type::Sum(vec![
+        vec![Type::Bytes, Type::Cap(c.resource())],
+        vec![Type::I64],
     ])
 }
 

@@ -8,7 +8,7 @@ The program is a graph of nodes. An edit is accepted or rejected.
 4. The effect list on `program` covers the body, including every callee.
 5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once, and result 0 is the bool that continues the loop.
 6. `call` names a callee with `@name` or `#` plus 64 hex digits. Caps go in and come back. The callee body stays in the store. `store propagate` rewrites callers from an old hash to a new one; `--only-compatible` skips an effect mismatch. `@prev` is the previous hash of the name being edited.
-7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. An arm that captures a linear value consumes it. A failure arm builds a missing success with `(inject <sum> 0)`.
+7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. An arm that captures a linear value consumes it. A failure arm builds a missing success with `(inject <sum> 0)`. A hand-off (`chan_send_<kind>`, `chan_send_after`) returns the same shape: tag 0 means the given cap is gone, tag 1 hands it back.
 8. `par` branches take disjoint inputs. A linear value is in one branch. Independent caps stay unordered until a data dependency or a `seq` node orders them. `seq` returns the values it receives.
 9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
 10. Errors are `bool`, `i64`, or a `sum`.
@@ -32,12 +32,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 2
 hash_domain: binaric-rvsdg-v0.6
-inventory_stamp: 744a032636760cb6a21442518e6ed50172a0d1cfeba68f990f6519e0c4caebc0
+inventory_stamp: a8027e1639c15266cf281ae73bdc1eb8a34c79c6f30bf43dcc9e0e52f6346e5e
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-34 primops, 79 bedrock contracts, 12 peripheral ops.
+34 primops, 116 bedrock contracts, 12 peripheral ops.
 
 ## Types
 
@@ -106,6 +106,18 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `(cap key:ed25519)` |
 | `(cap key:aes_256_gcm)` |
 | `(cap key:hmac_sha256)` |
+| `(cap tx:conn)` |
+| `(cap tx:listener)` |
+| `(cap tx:file)` |
+| `(cap tx:child)` |
+| `(cap tx:tx)` |
+| `(cap tx:rx)` |
+| `(cap rx:conn)` |
+| `(cap rx:listener)` |
+| `(cap rx:file)` |
+| `(cap rx:child)` |
+| `(cap rx:tx)` |
+| `(cap rx:rx)` |
 | `(cap pin:<n>)` |
 | `(cap pwm:<n>)` |
 | `(cap i2c:<n>)` |
@@ -238,6 +250,43 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.child.read/1` | `child_read` | `(cap child) i64` | `(cap child) bool bytes i64` | `proc` | `preserve` |
 | `binaric.child.kill/1` | `child_kill` | `(cap child)` | `(cap child) bool i64` | `proc` | `preserve` |
 | `binaric.child.wait/1` | `child_wait` | `(cap child)` | `(sum (i64) ((cap child) i64))` | `proc` | `destroy child` |
+| `binaric.chan.send_after/1` | `chan_send_after` | `(cap mono) i64 bytes (cap tx)` | `(cap mono) (sum () ((cap tx) i64))` | `clock sched` | `hand keep mono give tx` |
+| `binaric.chan.new_conn/1` | `chan_new_conn` | `(cap sched)` | `(cap sched) (sum ((cap tx:conn) (cap rx:conn)) (i64))` | `sched` | `mint sched -> tx:conn, rx:conn` |
+| `binaric.chan.tx_dup_conn/1` | `tx_dup_conn` | `(cap tx:conn)` | `(cap tx:conn) (sum ((cap tx:conn)) (i64))` | `sched` | `mint tx:conn -> tx:conn` |
+| `binaric.chan.send_conn/1` | `chan_send_conn` | `(cap tx:conn) bytes (cap conn)` | `(cap tx:conn) (sum () ((cap conn) i64))` | `sched` | `hand keep tx:conn give conn` |
+| `binaric.chan.recv_conn/1` | `chan_recv_conn` | `(cap rx:conn)` | `(cap rx:conn) (sum (bytes (cap conn)) (i64))` | `sched` | `mint rx:conn -> conn` |
+| `binaric.chan.tx_close_conn/1` | `tx_close_conn` | `(cap tx:conn)` | `(sum () ((cap tx:conn) i64))` | `sched` | `destroy tx:conn` |
+| `binaric.chan.rx_close_conn/1` | `rx_close_conn` | `(cap rx:conn)` | `(sum () ((cap rx:conn) i64))` | `sched` | `destroy rx:conn` |
+| `binaric.chan.new_listener/1` | `chan_new_listener` | `(cap sched)` | `(cap sched) (sum ((cap tx:listener) (cap rx:listener)) (i64))` | `sched` | `mint sched -> tx:listener, rx:listener` |
+| `binaric.chan.tx_dup_listener/1` | `tx_dup_listener` | `(cap tx:listener)` | `(cap tx:listener) (sum ((cap tx:listener)) (i64))` | `sched` | `mint tx:listener -> tx:listener` |
+| `binaric.chan.send_listener/1` | `chan_send_listener` | `(cap tx:listener) bytes (cap listener)` | `(cap tx:listener) (sum () ((cap listener) i64))` | `sched` | `hand keep tx:listener give listener` |
+| `binaric.chan.recv_listener/1` | `chan_recv_listener` | `(cap rx:listener)` | `(cap rx:listener) (sum (bytes (cap listener)) (i64))` | `sched` | `mint rx:listener -> listener` |
+| `binaric.chan.tx_close_listener/1` | `tx_close_listener` | `(cap tx:listener)` | `(sum () ((cap tx:listener) i64))` | `sched` | `destroy tx:listener` |
+| `binaric.chan.rx_close_listener/1` | `rx_close_listener` | `(cap rx:listener)` | `(sum () ((cap rx:listener) i64))` | `sched` | `destroy rx:listener` |
+| `binaric.chan.new_file/1` | `chan_new_file` | `(cap sched)` | `(cap sched) (sum ((cap tx:file) (cap rx:file)) (i64))` | `sched` | `mint sched -> tx:file, rx:file` |
+| `binaric.chan.tx_dup_file/1` | `tx_dup_file` | `(cap tx:file)` | `(cap tx:file) (sum ((cap tx:file)) (i64))` | `sched` | `mint tx:file -> tx:file` |
+| `binaric.chan.send_file/1` | `chan_send_file` | `(cap tx:file) bytes (cap file)` | `(cap tx:file) (sum () ((cap file) i64))` | `sched` | `hand keep tx:file give file` |
+| `binaric.chan.recv_file/1` | `chan_recv_file` | `(cap rx:file)` | `(cap rx:file) (sum (bytes (cap file)) (i64))` | `sched` | `mint rx:file -> file` |
+| `binaric.chan.tx_close_file/1` | `tx_close_file` | `(cap tx:file)` | `(sum () ((cap tx:file) i64))` | `sched` | `destroy tx:file` |
+| `binaric.chan.rx_close_file/1` | `rx_close_file` | `(cap rx:file)` | `(sum () ((cap rx:file) i64))` | `sched` | `destroy rx:file` |
+| `binaric.chan.new_child/1` | `chan_new_child` | `(cap sched)` | `(cap sched) (sum ((cap tx:child) (cap rx:child)) (i64))` | `sched` | `mint sched -> tx:child, rx:child` |
+| `binaric.chan.tx_dup_child/1` | `tx_dup_child` | `(cap tx:child)` | `(cap tx:child) (sum ((cap tx:child)) (i64))` | `sched` | `mint tx:child -> tx:child` |
+| `binaric.chan.send_child/1` | `chan_send_child` | `(cap tx:child) bytes (cap child)` | `(cap tx:child) (sum () ((cap child) i64))` | `sched` | `hand keep tx:child give child` |
+| `binaric.chan.recv_child/1` | `chan_recv_child` | `(cap rx:child)` | `(cap rx:child) (sum (bytes (cap child)) (i64))` | `sched` | `mint rx:child -> child` |
+| `binaric.chan.tx_close_child/1` | `tx_close_child` | `(cap tx:child)` | `(sum () ((cap tx:child) i64))` | `sched` | `destroy tx:child` |
+| `binaric.chan.rx_close_child/1` | `rx_close_child` | `(cap rx:child)` | `(sum () ((cap rx:child) i64))` | `sched` | `destroy rx:child` |
+| `binaric.chan.new_tx/1` | `chan_new_tx` | `(cap sched)` | `(cap sched) (sum ((cap tx:tx) (cap rx:tx)) (i64))` | `sched` | `mint sched -> tx:tx, rx:tx` |
+| `binaric.chan.tx_dup_tx/1` | `tx_dup_tx` | `(cap tx:tx)` | `(cap tx:tx) (sum ((cap tx:tx)) (i64))` | `sched` | `mint tx:tx -> tx:tx` |
+| `binaric.chan.send_tx/1` | `chan_send_tx` | `(cap tx:tx) bytes (cap tx)` | `(cap tx:tx) (sum () ((cap tx) i64))` | `sched` | `hand keep tx:tx give tx` |
+| `binaric.chan.recv_tx/1` | `chan_recv_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum (bytes (cap tx)) (i64))` | `sched` | `mint rx:tx -> tx` |
+| `binaric.chan.tx_close_tx/1` | `tx_close_tx` | `(cap tx:tx)` | `(sum () ((cap tx:tx) i64))` | `sched` | `destroy tx:tx` |
+| `binaric.chan.rx_close_tx/1` | `rx_close_tx` | `(cap rx:tx)` | `(sum () ((cap rx:tx) i64))` | `sched` | `destroy rx:tx` |
+| `binaric.chan.new_rx/1` | `chan_new_rx` | `(cap sched)` | `(cap sched) (sum ((cap tx:rx) (cap rx:rx)) (i64))` | `sched` | `mint sched -> tx:rx, rx:rx` |
+| `binaric.chan.tx_dup_rx/1` | `tx_dup_rx` | `(cap tx:rx)` | `(cap tx:rx) (sum ((cap tx:rx)) (i64))` | `sched` | `mint tx:rx -> tx:rx` |
+| `binaric.chan.send_rx/1` | `chan_send_rx` | `(cap tx:rx) bytes (cap rx)` | `(cap tx:rx) (sum () ((cap rx) i64))` | `sched` | `hand keep tx:rx give rx` |
+| `binaric.chan.recv_rx/1` | `chan_recv_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum (bytes (cap rx)) (i64))` | `sched` | `mint rx:rx -> rx` |
+| `binaric.chan.tx_close_rx/1` | `tx_close_rx` | `(cap tx:rx)` | `(sum () ((cap tx:rx) i64))` | `sched` | `destroy tx:rx` |
+| `binaric.chan.rx_close_rx/1` | `rx_close_rx` | `(cap rx:rx)` | `(sum () ((cap rx:rx) i64))` | `sched` | `destroy rx:rx` |
 
 ## Peripheral
 

@@ -489,9 +489,82 @@ A channel is a FIFO of `Bytes` (copy values; caps do not travel in v0.9b). Its e
 
 **Wire.** BIRC bedrock ops 53-58 (`chan_new`, `tx_dup`, `chan_send`, `chan_recv`, `tx_close`, `rx_close`); BIRC opcode 34 `Spawn`.
 
+### Caps over channels, timers, and select (v0.11)
+
+> **Status: design.** No IR shape change: no new `NodeKind`, hash tag or BIRC opcode. Everything is new contracts and one new parameterized cap family, so existing hashes and images are unchanged.
+
+v0.9b channels carry only `Bytes`, so a task can be *given* a connection only when it is spawned. That rules out a pool of workers taking connections from one queue, and a request that carries its own reply channel. v0.11 lets a message carry one capability, which moves from sender to receiver.
+
+#### Carrying channels
+
+A **carrying channel** has a carry kind `F`, fixed when it is made. Each message is `(Bytes, Cap<F>)`: some bytes and exactly one cap of family `F`. Its ends are `Cap<Tx:F>` and `Cap<Rx:F>`, written `(cap tx:conn)`, `(cap rx:conn)`: parameterized cap families 11 (`Tx:F`) and 12 (`Rx:F`), with `param` the carried cap's simple wire code. The existing `Cap<Tx>`/`Cap<Rx>` stay the `Bytes` channel, unchanged.
+
+**Carry kinds**, chosen because their host state is per token and already moves at `par_fork`: `conn` (14), `listener` (15), `file` (10), `child` (26), `tx` (22), `rx` (23). `tx`/`rx` mean `Bytes`-channel ends, so a request can carry its reply `Tx`. Not carried, for now: `tls` (a session is tied to its `Conn`), keys and pins (already parameterized), root caps such as `Kv` and `Stdin` (their state is family-wide, not per token), and carrying ends (no nesting, so no cycles).
+
+Each kind gets the six channel contracts, named with the kind as a suffix the way key contracts carry the algorithm (`sign_ed25519`). Shown for `F`:
+
+| Contract | Signature | Law |
+| :--- | :--- | :--- |
+| `chan_new_F` | `(Cap<Sched>) -> (Cap<Sched>, Sum[(Cap<Tx:F>, Cap<Rx:F>), (I64 err)])` | `MintDerived2{Sched -> Tx:F, Rx:F}` |
+| `tx_dup_F` | `(Cap<Tx:F>) -> (Cap<Tx:F>, Sum[(Cap<Tx:F>), (I64 err)])` | `MintDerived{Tx:F -> Tx:F}` |
+| `chan_send_F` | `(Cap<Tx:F>, Bytes, Cap<F>) -> (Cap<Tx:F>, Sum[(), (Cap<F>, I64 err)])` | `Hand{keep: Tx:F, give: F}` (new) |
+| `chan_recv_F` | `(Cap<Rx:F>) -> (Cap<Rx:F>, Sum[(Bytes, Cap<F>), (I64 err)])` | `MintDerived{Rx:F -> F}` (success arm may hold copy values) |
+| `tx_close_F` | `(Cap<Tx:F>) -> Sum[(), (Cap<Tx:F>, I64 err)]` | `Destroy{Tx:F}` |
+| `rx_close_F` | `(Cap<Rx:F>) -> Sum[(), (Cap<Rx:F>, I64 err)]` | `Destroy{Rx:F}` |
+
+All are effect `SCHED`. Canonical names follow the pattern `binaric.chan.send_conn/1`. That is 36 contracts, generated from one table of 6 operations by 6 kinds. They are not written out by hand.
+
+- **The `Hand` law** is new: the first cap is kept, and the last input cap is given away. On success the given cap is gone and the arm is empty. On failure the arm hands it back with the errno, so a failed send never loses authority. Its general form: `(Cap<K>, copies..., Cap<G>) -> (Cap<K>, Sum[(), (Cap<G>, I64 err)])`.
+- **`chan_recv_F` mints.** The received cap is a fresh token in the receiver's host, allocated by the engine like any `MintDerived` child. The `MintDerived` law is widened the same way `Destroy` was in v0.10: the success arm may hold copy values (the `Bytes`) before the child.
+- **Moving state.** On send, the sender's host removes the state behind the cap's token, using the same per-token move as `par_fork`, and queues it with the bytes. On receive, the receiver's host installs it under the new token. The cap is in exactly one place at a time: the sender's host, the queue, or the receiver's host.
+- **Errors.** These follow the `Bytes` channel: `ENOBUFS` at the host limit (a queued cap counts as one message), `EPIPE` after `rx_close` on send and at end of stream on receive, `EDEADLK` from the deadlock rule, and `ENOSYS` on a host without channels. Two are new:
+  - `chan_send_conn` on a `Conn` that a live TLS session is using returns `EBUSY` (16), and the `Conn` comes back.
+  - A cap whose token the host doesn't hold (already lost on a trap) returns `EBADF` (9).
+- **Dropped queues.** When a channel's queue is dropped (`rx_close`, a reclaimed `Rx`, or the end of the run), every cap still in it is dropped as if reclaimed: sockets close, a `Child` is killed and reaped, and a queued `Tx` counts as closed. A `Tx` sitting in a queue nobody will receive still counts as a live sender, so a receiver waiting on that channel gets `EDEADLK` from the runnable-count rule rather than hanging.
+
+#### Timers: `chan_send_after`
+
+| Contract | Signature | Law | Effect |
+| :--- | :--- | :--- | :--- |
+| `chan_send_after` | `(Cap<Mono>, I64 ms, Bytes, Cap<Tx>) -> (Cap<Mono>, Sum[(), (Cap<Tx>, I64 err)])` | `Hand{keep: Mono, give: Tx}` | `SCHED` and `CLOCK` |
+
+It gives the host a `Bytes`-channel `Tx`. After `ms` milliseconds the host sends `Bytes` on it, then closes it. This is Go's `time.After`, with the program choosing the channel. Behaviour:
+- Negative `ms` returns `EINVAL`.
+- A pending timer is a live sender for end-of-stream.
+- For the deadlock rule, a pending timer counts as runnable, because the clock will wake it.
+- On a host that doesn't fork, a `chan_recv` on an empty queue with a timer pending on that channel sleeps until the timer is due, then delivers.
+- A pending timer doesn't keep the run alive. Timers still pending when the root and every task have finished are dropped.
+
+`Cap<Mono>` is required because a timeout observes time, the same as `sleep_ms`.
+
+#### Select is fan-in
+
+There is no `select` node or contract. A channel already has many senders and one receiver, so "wait on any of these" is written as: every source sends into one channel, and the receiver reads that one channel. The message bytes say which source it came from.
+- **A timeout** is a timer aimed at the same channel: `tx_dup` the channel's `Tx`, give the copy to `chan_send_after`, then `chan_recv`.
+- **Waiting on a socket or a child** as well as a channel means spawning a small task per source that reads it and forwards into the shared channel.
+- **Cancelling** is closing: a worker sees `EPIPE` when every `Tx` is gone.
+
+A real `select` would need a node whose arity and arm types depend on several `Rx` types. That's a new IR shape across every engine, to say what fan-in already says.
+
+The limitation: one receiver reads one channel, so a carrying channel (`Rx:conn`) can't also receive a timer or a `Bytes` control message. Its shutdown signal is end of stream: close every `Tx:conn`. General typed messages (`Tx<T>` for any `T`, including a `Sum` of "a conn" or "stop") would remove this. They need a recursive `ResourceId`, which decision 10 deferred, and they stay in **Next**.
+
+#### Engines and wire
+
+- **Engines.** The interp and BIRC dispatch the new contracts through `BedrockCall` like any other. `HostEnv` gains:
+  - `chan_new_carry(carry, sched_tok, tx_tok, rx_tok)`
+  - `tx_dup_carry(carry, tx_tok, new_tok)`
+  - `chan_send_carry(carry, tx_tok, msg, cap_tok) -> Result<(), i64>`
+  - `chan_recv_carry(carry, rx_tok, new_tok) -> Result<Vec<u8>, i64>`
+  - `tx_close_carry(carry, tx_tok)` and `rx_close_carry(carry, rx_tok)`
+  - `chan_send_after(mono_tok, ms, msg, tx_tok) -> Result<(), i64>`
+
+  Each defaults to `ENOSYS`. `RecordingHost` fakes them all with moving fake state.
+- **Other engines.** The `no_std` VM decodes the new ops and cap family and answers `ENOSYS` through its default host. LLVM refuses them.
+- **Wire.** `chan_send_after` is BIRC bedrock op 66. The carrying contracts are ops 67-102, kind-major in the carry-kind order above (`conn`'s six first), and within a kind in the table's order. The carrying ends are a new parameterized cap family. No hash-format bump: every addition is a new name or family code.
+
 ### Next
 
-- **Caps over channels** (move semantics), typed messages beyond `Bytes`, `select` over several `Rx`.
+- **Typed messages** (`Tx<T>` for any `T`, needs a recursive `ResourceId`; see decision 10), `tls` and key caps over channels.
 - **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
 - **Atomics:** avoid; channels first.
 
@@ -563,7 +636,8 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.9a: par** | Structured fork-join `par` node; cap partitioning is the race checker; concurrent on interp/BIRC via host `par_fork`/`par_join`, sequential elsewhere |
 | **v0.9b: channels, tasks** | `Cap<Sched>`; `Bytes` channels with linear `Tx`/`Rx` ends; detached `spawn` of a subgraph that consumes its caps; deadlock is `EDEADLK`, not a hang |
 | **v0.10: env, processes** | `Cap<Env>` + `env_get` (allowlisted, snapshot); `Cap<Proc>`/`Cap<Child>` + `proc_spawn` (allowlisted absolute exe, no shell, explicit environment, stdin/stdout pipes, `child_wait` destroys) |
-| **later** | caps over channels, `select`, async/`Pending`, GPU |
+| **v0.11: caps over channels, timers** | Carrying channels `Tx:F`/`Rx:F` move one cap per message (`conn listener file child tx rx`) under the new `Hand` law; `chan_send_after` timers; `select` is fan-in, not a primitive |
+| **later** | typed messages `Tx<T>`, async/`Pending`, GPU |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 

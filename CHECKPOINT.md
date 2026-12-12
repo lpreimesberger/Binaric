@@ -15,8 +15,10 @@ Fixes made along the way:
 - `OsHost` had inherited the trait's no-op clock: `sleep_ms` did nothing and `mono_now_ns` read 0 under `binaric run`. Both are real now (`0dfc753`).
 - `skill.rs` clippy lints (`f14b25c`).
 - `binaric-runtime run` takes `--allow-env`, `--allow-exec` and `--exec-cwd`, the same as `binaric run`.
+- Both `binaric run` and `binaric-runtime run` take `--allow-sched`; before it, a bundle using `spawn` or channels could not be granted `Cap<Sched>`.
+- `host_api_edges_reclaim_and_par_moves` (phase21b) was flaky: it killed `cat` after end of stdout but before the process had exited, getting 137 instead of 0 about one run in six. It now waits for the exit. One unexplained failure in 40 runs was seen right after the fix; 160 runs since were clean.
 
-Gates at this checkpoint: `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace` (362 passed, 0 failed), the `binaric-embed` no_std build, and the ESP32-S3 firmware clippy and release build all pass.
+Gates at this checkpoint: `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace` (363 passed, 0 failed), the `binaric-embed` no_std build, and the ESP32-S3 firmware clippy and release build all pass.
 
 ## Engine support
 
@@ -29,12 +31,11 @@ Gates at this checkpoint: `cargo fmt`, `cargo clippy --workspace --all-targets -
 
 ## Open, smallest first
 
-1. **No `--allow-sched` flag.** Neither `binaric run <bundle>` nor `binaric-runtime run` can grant `Cap<Sched>`: it isn't in the default grant set and no flag adds it, so a bundled program that uses `par` with channels, or `spawn`, is refused at the permission check. The tests run programs directly, which is why nothing failed. Fix: add a grant flag (or default-grant it, as `mono` is), plus a `grant_hint` entry.
-2. **The ESP32 VM's `par` error semantics.** It stops at the first failing branch; the std engines run every branch and return the lowest-index error. Make them match, or document the difference as permanent.
-3. **`rx_dup`.** Several receivers on one queue, for a worker pool without a dispatcher. Needs a deadlock rule for competing receivers. Today a pool is a dispatcher plus one `Tx:conn` per worker.
-4. **Typed messages `Tx<T>`.** Any `T`, including a `Sum` of "a conn" or "stop". Needs a recursive `ResourceId` (decision 10). Lifts the limit that a carrying channel can't also take a timer or control message.
-5. **Async I/O (`Pending`) for the ESP32.** Single-threaded hosts; should share one design with fan-in waiting.
-6. **Skill → runner.** Have `benchmarks/setup_lambda_llm_sandboxes.py` write `binaric skill` output as `BINARIC_GUIDE.md` (see the comments in `SKILL-PLAN.md`). Check first whether the Python bench side is still DeepSeek's.
+1. **The ESP32 VM's `par` error semantics.** It stops at the first failing branch; the std engines run every branch and return the lowest-index error. Make them match, or document the difference as permanent.
+2. **`rx_dup`.** Several receivers on one queue, for a worker pool without a dispatcher. Needs a deadlock rule for competing receivers. Today a pool is a dispatcher plus one `Tx:conn` per worker.
+3. **Typed messages `Tx<T>`.** Any `T`, including a `Sum` of "a conn" or "stop". Needs a recursive `ResourceId` (decision 10). Lifts the limit that a carrying channel can't also take a timer or control message.
+4. **Async I/O (`Pending`) for the ESP32.** Single-threaded hosts; should share one design with fan-in waiting.
+5. **Skill → runner.** Have `benchmarks/setup_lambda_llm_sandboxes.py` write `binaric skill` output as `BINARIC_GUIDE.md` (see the comments in `SKILL-PLAN.md`). Check first whether the Python bench side is still DeepSeek's.
 
 ## Plans under review (untracked)
 

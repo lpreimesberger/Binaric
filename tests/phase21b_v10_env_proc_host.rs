@@ -204,6 +204,28 @@ fn gone_soon(pid: u32) -> bool {
     false
 }
 
+/// Wait up to two seconds for `pid` to have exited (a zombie awaiting `wait`, or gone).
+/// End of stdout comes before the process has finished exiting.
+fn exited_soon(pid: u32) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(2) {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => return true,
+            Ok(stat) => {
+                let state = stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|r| r.split_whitespace().next());
+                if state == Some("Z") {
+                    return true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
 // ---- environment ---------------------------------------------------------------------
 
 #[test]
@@ -580,6 +602,9 @@ fn host_api_edges_reclaim_and_par_moves() {
     assert_eq!(host.child_read(10, 2), Ok(Vec::new()));
     assert_eq!(host.child_read(10, 2), Ok(Vec::new()));
     // Killing an exited (unwaited) child is fine.
+    let pids = host.child_pids();
+    assert_eq!(pids.len(), 1);
+    assert!(exited_soon(pids[0]), "cat did not exit after stdin closed");
     assert_eq!(host.child_kill(10), Ok(()));
     assert_eq!(host.child_wait(10), Ok(0));
     assert_eq!(host.child_wait(10), Err(9), "the token is gone");
@@ -812,5 +837,56 @@ fn cli_run_grants_env_and_proc_only_with_allowlists() {
     let usage = String::from_utf8_lossy(&help.stderr);
     for flag in ["--allow-env", "--allow-exec", "--exec-cwd"] {
         assert!(usage.contains(flag), "{usage}");
+    }
+}
+
+/// A bundled program that needs `Cap<Sched>` is refused without `--allow-sched` and runs
+/// with it (there was no grant flag for it before).
+#[test]
+fn cli_run_grants_sched_only_with_flag() {
+    const SCHED_SRC: &str = r#"(program [sched] ((%s (cap sched))) -> ((cap sched) (sum () ((cap tx) i64)) (sum () ((cap rx) i64)))
+  ((%s1 %ch) (bedrock chan_new %s))
+  ((%tc %rc)
+    (match %ch
+      (arm 0 (%tx %rx)
+        (%tc0 (bedrock tx_close %tx))
+        (%rc0 (bedrock rx_close %rx))
+        (results %tc0 %rc0))
+      (arm 1 (%e)
+        (%nt (inject (sum () ((cap tx) i64)) 0))
+        (%nr (inject (sum () ((cap rx) i64)) 0))
+        (results %nt %nr))))
+  (results %s1 %tc %rc))"#;
+    let bin = env!("CARGO_BIN_EXE_binaric");
+    let tmp = TempDir::new("cli_sched");
+    let bnr = export_bundle(bin, &tmp.0, "sched_app", SCHED_SRC);
+
+    let denied = Command::new(bin)
+        .args(["run", bnr.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let msg = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        msg.contains("permission denied") && msg.contains("--allow-sched"),
+        "{msg}"
+    );
+
+    for engine in ["birc", "interp"] {
+        let ok = Command::new(bin)
+            .args([
+                "run",
+                bnr.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow-sched",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{engine}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
     }
 }

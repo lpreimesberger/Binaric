@@ -75,6 +75,7 @@ fn help() -> String {
         "        --fs-root <dir>           Grant rooted FS capability",
         "        --allow-net <policy|any>  Grant attenuated TCP/UDP networking",
         "        --allow-dns               Grant DNS resolution",
+        "        --allow-sched             Grant Cap<Sched>: channels, spawn, timers",
         "        --secret KEY=VALUE        Grant a secret (repeatable)",
         "        --kv <path|:memory:>      Grant a KV store",
         "        --allow-http              Grant outbound HTTP",
@@ -134,6 +135,7 @@ fn grant_hint(cap: &str) -> &'static str {
         "fs_root" => "--fs-root <dir>",
         "net" => "--allow-net <policy|any>",
         "dns" => "--allow-dns",
+        "sched" => "--allow-sched",
         "secret" => "--secret KEY=VALUE",
         "kv" => "--kv <path|:memory:>",
         "http" => "--allow-http",
@@ -316,6 +318,7 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let mut grant_net = false;
     let mut root_net_policy: Option<NetPolicy> = None;
     let mut grant_dns = false;
+    let mut grant_sched = false;
     let mut grant_secret = false;
     let mut secrets: BTreeMap<String, String> = BTreeMap::new();
     let mut kv_spec: Option<String> = None;
@@ -353,6 +356,10 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
             }
             "--allow-dns" => {
                 grant_dns = true;
+                i += 1;
+            }
+            "--allow-sched" => {
+                grant_sched = true;
                 i += 1;
             }
             "--secret" => {
@@ -471,6 +478,9 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     }
     if grant_net {
         granted.insert("net".to_string());
+    }
+    if grant_sched {
+        granted.insert("sched".to_string());
     }
     if grant_dns {
         granted.insert("dns".to_string());

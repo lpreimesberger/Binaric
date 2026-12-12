@@ -112,7 +112,7 @@ fn usage() -> String {
         "  binaric run <file.sexpr> <n>",
         "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -275,6 +275,7 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "fs_root" => "--fs-root <dir>",
         "net" => "--allow-net <policy|any>",
         "dns" => "--allow-dns",
+        "sched" => "--allow-sched",
         "secret" => "--secret KEY=VALUE",
         "kv" => "--kv <path|:memory:>",
         "http" => "--allow-http",
@@ -324,6 +325,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut grant_net = false;
     let mut root_net_policy: Option<NetPolicy> = None;
     let mut grant_dns = false;
+    let mut grant_sched = false;
     let mut grant_secret = false;
     let mut secrets: BTreeMap<String, String> = BTreeMap::new();
     let mut kv_spec: Option<String> = None;
@@ -389,6 +391,10 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
             }
             "--allow-dns" => {
                 grant_dns = true;
+                i += 1;
+            }
+            "--allow-sched" => {
+                grant_sched = true;
                 i += 1;
             }
             "--secret" => {
@@ -582,6 +588,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     }
     if grant_net {
         granted.insert("net".to_string());
+    }
+    if grant_sched {
+        granted.insert("sched".to_string());
     }
     if grant_dns {
         granted.insert("dns".to_string());

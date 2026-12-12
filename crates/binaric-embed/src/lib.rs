@@ -218,6 +218,12 @@ pub const OP_CHAN_SEND_AFTER: u8 = 66;
 /// First v0.11 carrying op: `67 + 6 * kind + op`, ops `chan_new`, `tx_dup`, `chan_send`,
 /// `chan_recv`, `tx_close`, `rx_close`. This VM validates them; they answer `ENOSYS`.
 pub const OP_CHAN_CARRY_BASE: u8 = 67;
+/// v0.12 `rx_dup`: the receiver-side mirror of `tx_dup`, minting a second receiver on a queue.
+pub const OP_RX_DUP: u8 = 103;
+/// v0.12 carrying `rx_dup_F` ops: `104 + kind` in `Carry::ALL` order.
+pub const OP_RX_DUP_CARRY_BASE: u8 = 104;
+/// Last v0.12 carrying `rx_dup_F` op (inclusive).
+pub const OP_RX_DUP_CARRY_LAST: u8 = 109;
 const ERRNO_ENOSYS: i64 = 38;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4303,6 +4309,22 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
                 sum,
             }
         }
+        // v0.12 `rx_dup`: mint a second receiver. Minting op, so its sum is `Open(Rx)`.
+        OP_RX_DUP => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::Open(ResourceId::Rx),
+        },
+        OP_RX_DUP_CARRY_BASE..=OP_RX_DUP_CARRY_LAST => {
+            let c = Carry::ALL[(op_byte - OP_RX_DUP_CARRY_BASE) as usize];
+            BedrockExtSpec {
+                in_len: 1,
+                out_len: 2,
+                effect: EFFECT_SCHED,
+                sum: ExtSumSpec::Open(ResourceId::RxOf(c)),
+            }
+        }
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -5093,6 +5115,11 @@ fn exec_carry_enosys<const REGS: usize, const STR_BUF: usize>(
     // (first input cap, the cap a failure hands back, if any; `None` = mint failure arm).
     let (first, give, closes) = if op_byte == OP_CHAN_SEND_AFTER {
         (ResourceId::Mono, Some((3, ResourceId::Tx)), false)
+    } else if op_byte == OP_RX_DUP {
+        (ResourceId::Rx, None, false)
+    } else if op_byte >= OP_RX_DUP_CARRY_BASE {
+        let c = Carry::ALL[(op_byte - OP_RX_DUP_CARRY_BASE) as usize];
+        (ResourceId::RxOf(c), None, false)
     } else {
         let (c, op) = carry_op(op_byte);
         let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
@@ -5181,7 +5208,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
     }
 
     match op_byte {
-        OP_CHAN_SEND_AFTER..=102 => {
+        OP_CHAN_SEND_AFTER..=OP_RX_DUP_CARRY_LAST => {
             return exec_carry_enosys(scratch, fw, ledger, op_byte, &in_regs, &out_regs, meta_a);
         }
         0 => {

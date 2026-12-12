@@ -503,6 +503,7 @@ fn lower_region(
                 }
                 BedrockId::ChanNew
                 | BedrockId::TxDup
+                | BedrockId::RxDup
                 | BedrockId::ChanSend
                 | BedrockId::ChanRecv
                 | BedrockId::TxClose
@@ -512,7 +513,7 @@ fn lower_region(
                         bedrock.name()
                     )));
                 }
-                BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) => {
+                BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
                     return Err(LlvmError::Unsupported(format!(
                         "{} (carrying channels and timers) has no native lowering; use the interpreter or BIRC",
                         bedrock.name()

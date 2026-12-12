@@ -32,12 +32,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 2
 hash_domain: binaric-rvsdg-v0.6
-inventory_stamp: a8027e1639c15266cf281ae73bdc1eb8a34c79c6f30bf43dcc9e0e52f6346e5e
+inventory_stamp: c72f7fa489a36cde1039e11f6329a4d1e03aa8fdd0f1ed73f1f0970d99c32119
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-34 primops, 116 bedrock contracts, 12 peripheral ops.
+34 primops, 123 bedrock contracts, 12 peripheral ops.
 
 ## Types
 
@@ -243,6 +243,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.chan.recv/1` | `chan_recv` | `(cap rx)` | `(cap rx) bool bytes i64` | `sched` | `preserve` |
 | `binaric.chan.tx_close/1` | `tx_close` | `(cap tx)` | `(sum () ((cap tx) i64))` | `sched` | `destroy tx` |
 | `binaric.chan.rx_close/1` | `rx_close` | `(cap rx)` | `(sum () ((cap rx) i64))` | `sched` | `destroy rx` |
+| `binaric.chan.rx_dup/1` | `rx_dup` | `(cap rx)` | `(cap rx) (sum ((cap rx)) (i64))` | `sched` | `mint rx -> rx` |
 | `binaric.env.get/1` | `env_get` | `(cap env) bytes` | `(cap env) bool bytes` | `env` | `preserve` |
 | `binaric.proc.spawn/1` | `proc_spawn` | `(cap proc) bytes bytes bytes` | `(cap proc) (sum ((cap child)) (i64))` | `proc` | `mint proc -> child` |
 | `binaric.child.write/1` | `child_write` | `(cap child) bytes` | `(cap child) bool i64` | `proc` | `preserve` |
@@ -287,6 +288,12 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.chan.recv_rx/1` | `chan_recv_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum (bytes (cap rx)) (i64))` | `sched` | `mint rx:rx -> rx` |
 | `binaric.chan.tx_close_rx/1` | `tx_close_rx` | `(cap tx:rx)` | `(sum () ((cap tx:rx) i64))` | `sched` | `destroy tx:rx` |
 | `binaric.chan.rx_close_rx/1` | `rx_close_rx` | `(cap rx:rx)` | `(sum () ((cap rx:rx) i64))` | `sched` | `destroy rx:rx` |
+| `binaric.chan.rx_dup_conn/1` | `rx_dup_conn` | `(cap rx:conn)` | `(cap rx:conn) (sum ((cap rx:conn)) (i64))` | `sched` | `mint rx:conn -> rx:conn` |
+| `binaric.chan.rx_dup_listener/1` | `rx_dup_listener` | `(cap rx:listener)` | `(cap rx:listener) (sum ((cap rx:listener)) (i64))` | `sched` | `mint rx:listener -> rx:listener` |
+| `binaric.chan.rx_dup_file/1` | `rx_dup_file` | `(cap rx:file)` | `(cap rx:file) (sum ((cap rx:file)) (i64))` | `sched` | `mint rx:file -> rx:file` |
+| `binaric.chan.rx_dup_child/1` | `rx_dup_child` | `(cap rx:child)` | `(cap rx:child) (sum ((cap rx:child)) (i64))` | `sched` | `mint rx:child -> rx:child` |
+| `binaric.chan.rx_dup_tx/1` | `rx_dup_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum ((cap rx:tx)) (i64))` | `sched` | `mint rx:tx -> rx:tx` |
+| `binaric.chan.rx_dup_rx/1` | `rx_dup_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum ((cap rx:rx)) (i64))` | `sched` | `mint rx:rx -> rx:rx` |
 
 ## Peripheral
 

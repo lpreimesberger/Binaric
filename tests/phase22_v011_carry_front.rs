@@ -320,9 +320,75 @@ fn v11_contract_names_codes_laws_and_effects() {
         }
     }
     assert_eq!(n, 36);
-    assert_eq!(BedrockExtOp::from_u8(103), None);
-    // 80 earlier contracts, the timer and the 36 carrying ones; every one checks its law.
-    assert_eq!(BedrockId::ALL.len(), 79 + 1 + 36);
+
+    // v0.12 rx_dup: one Bytes-channel contract (BIRC op 103) and six carrying ones
+    // (ops 104-109, kind-major), each minting a second receiver of the same channel.
+    let rx_dup = BedrockId::RxDup;
+    assert_eq!(rx_dup.name(), "rx_dup");
+    assert_eq!(rx_dup.contract_id(), "binaric.chan.rx_dup/1");
+    assert_eq!(rx_dup.effect(), EffectMask::SCHED);
+    assert_eq!(
+        rx_dup.cap_law(),
+        CapLaw::MintDerived {
+            parent: ResourceId::Rx,
+            child: ResourceId::Rx,
+        }
+    );
+    assert_eq!(rx_dup.input_types(), vec![Type::Cap(ResourceId::Rx)]);
+    assert_eq!(
+        rx_dup.output_types(),
+        vec![
+            Type::Cap(ResourceId::Rx),
+            Type::Sum(vec![vec![Type::Cap(ResourceId::Rx)], vec![Type::I64]])
+        ]
+    );
+    assert_eq!(
+        BedrockExtOp::from_bedrock_id(rx_dup).map(|op| op as u8),
+        Some(103)
+    );
+    assert_eq!(
+        BedrockExtOp::from_u8(103).map(|e| e.to_bedrock_id()),
+        Some(rx_dup)
+    );
+    assert!(BedrockId::ALL.contains(&rx_dup));
+
+    for (k, (kind, c)) in KINDS.iter().enumerate() {
+        let id = BedrockId::RxDupOf(*c);
+        let rx = ResourceId::RxOf(*c);
+        let want_name = format!("rx_dup_{kind}");
+        let want_cid = format!("binaric.chan.rx_dup_{kind}/1");
+        assert_eq!(id.name(), want_name);
+        assert_eq!(id.contract_id(), want_cid);
+        assert_eq!(BedrockId::from_name(&want_name), Some(id));
+        assert_eq!(BedrockId::from_contract_id(&want_cid), Some(id));
+        assert_eq!(id.effect(), EffectMask::SCHED);
+        assert_eq!(
+            id.cap_law(),
+            CapLaw::MintDerived {
+                parent: rx,
+                child: rx
+            }
+        );
+        assert_eq!(id.input_types(), vec![Type::Cap(rx)]);
+        assert_eq!(
+            id.output_types(),
+            vec![
+                Type::Cap(rx),
+                Type::Sum(vec![vec![Type::Cap(rx)], vec![Type::I64]])
+            ]
+        );
+        id.verify_cap_law();
+        let code = 104 + k;
+        let ext = BedrockExtOp::from_bedrock_id(id).expect("wire op");
+        assert_eq!(ext as u8 as usize, code, "{want_name}");
+        assert_eq!(BedrockExtOp::from_u8(code as u8), Some(ext));
+        assert_eq!(ext.to_bedrock_id(), id);
+        assert!(BedrockId::ALL.contains(&id));
+    }
+
+    // 79 earlier contracts, the timer, the 36 carrying ones and the 7 rx_dup ones; every
+    // one checks its law.
+    assert_eq!(BedrockId::ALL.len(), 79 + 1 + 36 + 7);
     for &id in BedrockId::ALL {
         id.verify_cap_law();
     }

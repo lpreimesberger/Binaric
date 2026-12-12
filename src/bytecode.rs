@@ -8,7 +8,7 @@ use crate::interp::{
 use crate::ir::{
     BedrockId, CapWire, Carry, ChanCarryOp, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind,
     PeriphOp, PrimOp, Program, RegionId, ResourceId, SrcPort, SubgraphHash, Type,
-    BIRC_OP_CHAN_CARRY_BASE,
+    BIRC_OP_CHAN_CARRY_BASE, BIRC_OP_RX_DUP_CARRY_BASE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -121,6 +121,14 @@ pub enum BedrockExtOp {
     ChanRecvRx = 100,
     TxCloseRx = 101,
     RxCloseRx = 102,
+    // v0.12 shared receive queues: `rx_dup` and the six `rx_dup_F` carrying ops (103-109).
+    RxDup = 103,
+    RxDupConn = 104,
+    RxDupListener = 105,
+    RxDupFile = 106,
+    RxDupChild = 107,
+    RxDupTx = 108,
+    RxDupRx = 109,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -161,6 +169,16 @@ const CARRY_EXT_OPS: [BedrockExtOp; 36] = [
     BedrockExtOp::ChanRecvRx,
     BedrockExtOp::TxCloseRx,
     BedrockExtOp::RxCloseRx,
+];
+
+/// The `rx_dup_F` carrying ops in [`Carry::ALL`] order, so op `104 + i` is `RX_DUP_EXT_OPS[i]`.
+const RX_DUP_EXT_OPS: [BedrockExtOp; 6] = [
+    BedrockExtOp::RxDupConn,
+    BedrockExtOp::RxDupListener,
+    BedrockExtOp::RxDupFile,
+    BedrockExtOp::RxDupChild,
+    BedrockExtOp::RxDupTx,
+    BedrockExtOp::RxDupRx,
 ];
 
 impl BedrockExtOp {
@@ -234,6 +252,8 @@ impl BedrockExtOp {
             65 => Some(Self::ChildWait),
             66 => Some(Self::ChanSendAfter),
             67..=102 => Some(CARRY_EXT_OPS[(b - BIRC_OP_CHAN_CARRY_BASE) as usize]),
+            103 => Some(Self::RxDup),
+            104..=109 => Some(RX_DUP_EXT_OPS[(b - BIRC_OP_RX_DUP_CARRY_BASE) as usize]),
             _ => None,
         }
     }
@@ -308,6 +328,8 @@ impl BedrockExtOp {
             BedrockId::ChildWait => Some(Self::ChildWait),
             BedrockId::ChanSendAfter => Some(Self::ChanSendAfter),
             BedrockId::ChanCarry(op, c) => Some(CARRY_EXT_OPS[c.index() * 6 + op.index()]),
+            BedrockId::RxDup => Some(Self::RxDup),
+            BedrockId::RxDupOf(c) => Some(RX_DUP_EXT_OPS[c.index()]),
             _ => None,
         }
     }
@@ -381,6 +403,13 @@ impl BedrockExtOp {
             Self::ChildKill => BedrockId::ChildKill,
             Self::ChildWait => BedrockId::ChildWait,
             Self::ChanSendAfter => BedrockId::ChanSendAfter,
+            Self::RxDup => BedrockId::RxDup,
+            Self::RxDupConn => BedrockId::RxDupOf(Carry::Conn),
+            Self::RxDupListener => BedrockId::RxDupOf(Carry::Listener),
+            Self::RxDupFile => BedrockId::RxDupOf(Carry::File),
+            Self::RxDupChild => BedrockId::RxDupOf(Carry::Child),
+            Self::RxDupTx => BedrockId::RxDupOf(Carry::Tx),
+            Self::RxDupRx => BedrockId::RxDupOf(Carry::Rx),
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4291,7 +4320,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
         }
-        BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) => {
+        BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
             let args = inputs
                 .iter()
                 .map(|&r| read_reg(regs, r, image, pc))
@@ -4353,6 +4382,33 @@ fn exec_vm_bedrock_ext(
                 regs,
                 outputs[1],
                 vm_make_mint_sum(variants, ResourceId::Tx, ok, new_tok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::RxDup => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::Rx, image, pc, "RxDup")?;
+            check_live(tracker, ResourceId::Rx, rtok)?;
+            let variants = get_sum_variants()?;
+            let new_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.rx_dup(rtok, new_tok));
+            if ok {
+                tracker.mint_live(ResourceId::Rx, new_tok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Rx,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Rx, ok, new_tok, None, err),
                 image,
                 pc,
             )?;

@@ -681,6 +681,154 @@ fn timers_pending_at_the_end_of_the_run_are_dropped() {
     });
 }
 
+// ---- rx_dup: shared receive queues (v0.12) ------------------------------------------------
+
+/// `rx_dup` mints a second receiver on one queue: both ends pull from the same FIFO, and
+/// end of stream is shared. Single thread, so which receiver gets which message is
+/// deterministic.
+#[test]
+fn rx_dup_second_receiver_shares_the_fifo_queue() {
+    let mut h = OsHost::new();
+    h.chan_new(SCHED, 10, 11).unwrap();
+    h.rx_dup(11, 12).unwrap();
+    h.chan_send(10, b"a").unwrap();
+    h.chan_send(10, b"b").unwrap();
+    h.chan_send(10, b"c").unwrap();
+    h.tx_close(10).unwrap();
+    // One queue, two receivers: each recv pops the next message in send order.
+    assert_eq!(h.chan_recv(11).unwrap(), b"a");
+    assert_eq!(h.chan_recv(12).unwrap(), b"b");
+    assert_eq!(h.chan_recv(11).unwrap(), b"c");
+    // End of stream is shared: both ends observe it.
+    assert_eq!(h.chan_recv(12), Err(EPIPE));
+    assert_eq!(h.chan_recv(11), Err(EPIPE));
+    // `rx_dup`/`rx_close` on a token that is not an `Rx` end is EBADF.
+    assert_eq!(h.rx_dup(10, 99), Err(EBADF));
+    assert_eq!(h.rx_dup(99, 13), Err(EBADF));
+    assert_eq!(h.rx_close(99), Err(EBADF));
+}
+
+/// A single message wakes exactly one of several asleep receivers; closing the `Tx` then
+/// wakes the rest, each with `EPIPE`.
+#[test]
+fn rx_dup_one_message_wakes_one_receiver() {
+    within(20, || {
+        let mut h = OsHost::new();
+        h.chan_new(SCHED, 10, 11).unwrap();
+        h.rx_dup(11, 12).unwrap();
+        let mut a = h.par_fork(&[(ResourceId::Rx, 11)]).unwrap();
+        let mut b = h.par_fork(&[(ResourceId::Rx, 12)]).unwrap();
+        let ta = thread::spawn(move || {
+            let r = a.chan_recv(11);
+            a.sched_done();
+            (a, r)
+        });
+        let tb = thread::spawn(move || {
+            let r = b.chan_recv(12);
+            b.sched_done();
+            (b, r)
+        });
+        ms(50);
+        h.chan_send(10, b"one").unwrap();
+        ms(50);
+        h.tx_close(10).unwrap();
+        let (a, ra) = ta.join().unwrap();
+        let (b, rb) = tb.join().unwrap();
+        h.par_join(a);
+        h.par_join(b);
+        let mut got = [ra, rb];
+        got.sort();
+        assert_eq!(got, [Ok(b"one".to_vec()), Err(EPIPE)]);
+        assert_eq!(h.sched_deadlocks(), 0);
+    });
+}
+
+/// End of stream wakes every receiver blocked on the queue, not just one.
+#[test]
+fn rx_dup_end_of_stream_wakes_every_receiver() {
+    within(20, || {
+        let mut h = OsHost::new();
+        h.chan_new(SCHED, 10, 11).unwrap();
+        h.rx_dup(11, 12).unwrap();
+        let mut a = h.par_fork(&[(ResourceId::Rx, 11)]).unwrap();
+        let mut b = h.par_fork(&[(ResourceId::Rx, 12)]).unwrap();
+        let ta = thread::spawn(move || {
+            let r = a.chan_recv(11);
+            a.sched_done();
+            (a, r)
+        });
+        let tb = thread::spawn(move || {
+            let r = b.chan_recv(12);
+            b.sched_done();
+            (b, r)
+        });
+        // Give both a moment to block, then end the stream.
+        ms(50);
+        h.tx_close(10).unwrap();
+        let (a, ra) = ta.join().unwrap();
+        let (b, rb) = tb.join().unwrap();
+        h.par_join(a);
+        h.par_join(b);
+        assert_eq!(ra, Err(EPIPE));
+        assert_eq!(rb, Err(EPIPE));
+        assert_eq!(h.sched_deadlocks(), 0);
+    });
+}
+
+/// Several receivers blocked on one queue are all released by a single deadlock
+/// declaration: each returns `EDEADLK`, but the registry counts one deadlock.
+#[test]
+fn rx_dup_deadlock_releases_every_receiver_on_the_channel() {
+    within(20, || {
+        let mut h = OsHost::new();
+        h.chan_new(SCHED, 10, 11).unwrap();
+        h.rx_dup(11, 12).unwrap();
+        // The root keeps the `Tx` but stops being runnable while it joins the receivers.
+        let mut a = h.par_fork(&[(ResourceId::Rx, 11)]).unwrap();
+        let mut b = h.par_fork(&[(ResourceId::Rx, 12)]).unwrap();
+        let ta = thread::spawn(move || {
+            let r = a.chan_recv(11);
+            a.sched_done();
+            (a, r)
+        });
+        let tb = thread::spawn(move || {
+            let r = b.chan_recv(12);
+            b.sched_done();
+            (b, r)
+        });
+        ms(50);
+        // Nothing runnable, nothing pending, two receivers blocked: one declaration.
+        h.sched_wait(2);
+        let (a, ra) = ta.join().unwrap();
+        let (b, rb) = tb.join().unwrap();
+        h.par_join(a);
+        h.par_join(b);
+        assert_eq!(ra, Err(EDEADLK));
+        assert_eq!(rb, Err(EDEADLK));
+        assert_eq!(h.sched_deadlocks(), 1);
+    });
+}
+
+/// `rx_dup_F` mirrors `rx_dup` on a carrying channel: a second receiver on one queue, the
+/// wrong carried kind is `EBADF`, and only the last receiver close reclaims the queue.
+#[test]
+fn rx_dup_carry_two_receivers_one_carrying_queue() {
+    let mut h = OsHost::new();
+    h.chan_new_carry(Carry::Conn, SCHED, 20, 21).unwrap();
+    h.rx_dup_carry(Carry::Conn, 21, 22).unwrap();
+    assert_eq!(h.rx_dup_carry(Carry::Listener, 21, 23), Err(EBADF));
+    assert_eq!(h.rx_dup_carry(Carry::Conn, 20, 23), Err(EBADF));
+    assert_eq!(h.rx_dup_carry(Carry::Conn, 99, 23), Err(EBADF));
+    // End of stream is shared by both receivers.
+    h.tx_close_carry(Carry::Conn, 20).unwrap();
+    assert_eq!(h.chan_recv_carry(Carry::Conn, 21, 30), Err(EPIPE));
+    assert_eq!(h.chan_recv_carry(Carry::Conn, 22, 31), Err(EPIPE));
+    // Both receivers are still open until the last closes.
+    h.rx_close_carry(Carry::Conn, 21).unwrap();
+    h.rx_close_carry(Carry::Conn, 22).unwrap();
+    assert_eq!(h.rx_close_carry(Carry::Conn, 22), Err(EBADF));
+}
+
 // ---- through the engines ------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]

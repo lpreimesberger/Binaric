@@ -1064,6 +1064,11 @@ pub const BIRC_OP_CHAN_SEND_AFTER: u8 = 66;
 /// First BIRC bedrock op of the v0.11 carrying contracts: `67 + 6 * kind + op`, kind-major in
 /// [`Carry::ALL`] order, ops in [`ChanCarryOp::ALL`] order (67-102).
 pub const BIRC_OP_CHAN_CARRY_BASE: u8 = 67;
+/// BIRC bedrock op of v0.12 `rx_dup` (receiver-side mirror of `tx_dup`).
+pub const BIRC_OP_RX_DUP: u8 = 103;
+/// First BIRC bedrock op of the v0.12 `rx_dup_F` carrying contracts: `104 + kind`, kind-major
+/// in [`Carry::ALL`] order (104-109).
+pub const BIRC_OP_RX_DUP_CARRY_BASE: u8 = 104;
 
 /// `(surface name, contract id)` of every carrying contract, `[kind][op]`, from one template.
 macro_rules! chan_carry_names {
@@ -1081,6 +1086,18 @@ macro_rules! chan_carry_names {
 
 const CHAN_CARRY_NAMES: [[(&str, &str); 6]; 6] =
     chan_carry_names!("conn", "listener", "file", "child", "tx", "rx");
+
+/// `(surface name, contract id)` of each `rx_dup_F` carrying contract, in [`Carry::ALL`] order.
+macro_rules! rx_dup_carry_names {
+    ($($kind:literal),*) => {
+        [$(
+            (concat!("rx_dup_", $kind), concat!("binaric.chan.rx_dup_", $kind, "/1")),
+        )*]
+    };
+}
+
+const RX_DUP_CARRY_NAMES: [(&str, &str); 6] =
+    rx_dup_carry_names!("conn", "listener", "file", "child", "tx", "rx");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BedrockId {
@@ -1156,6 +1173,9 @@ pub enum BedrockId {
     ChanRecv,
     TxClose,
     RxClose,
+    /// v0.12: receiver-side mirror of [`BedrockId::TxDup`] — several `Rx` ends over one
+    /// queue, so a worker pool needs no dispatcher.
+    RxDup,
     EnvGet,
     ProcSpawn,
     ChildWrite,
@@ -1167,6 +1187,8 @@ pub enum BedrockId {
     ChanSendAfter,
     /// v0.11 carrying channels: one of six operations on carry kind `F` (36 contracts).
     ChanCarry(ChanCarryOp, Carry),
+    /// v0.12: [`BedrockId::RxDup`] for carrying channels, `rx_dup_F` (six contracts).
+    RxDupOf(Carry),
 }
 
 /// Every unparameterized contract, in declaration order; [`BedrockId::ALL`] appends the
@@ -1244,6 +1266,7 @@ const BEDROCK_BASE: &[BedrockId] = &[
     BedrockId::ChanRecv,
     BedrockId::TxClose,
     BedrockId::RxClose,
+    BedrockId::RxDup,
     BedrockId::EnvGet,
     BedrockId::ProcSpawn,
     BedrockId::ChildWrite,
@@ -1254,7 +1277,7 @@ const BEDROCK_BASE: &[BedrockId] = &[
     BedrockId::ChanSendAfter,
 ];
 
-const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36;
+const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36 + 6;
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -1271,6 +1294,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
             i += 1;
             o += 1;
         }
+        k += 1;
+    }
+    let mut k = 0;
+    while k < 6 {
+        out[i] = BedrockId::RxDupOf(Carry::ALL[k]);
+        i += 1;
         k += 1;
     }
     out
@@ -1355,6 +1384,7 @@ impl BedrockId {
             BedrockId::ChanRecv => "chan_recv",
             BedrockId::TxClose => "tx_close",
             BedrockId::RxClose => "rx_close",
+            BedrockId::RxDup => "rx_dup",
             BedrockId::EnvGet => "env_get",
             BedrockId::ProcSpawn => "proc_spawn",
             BedrockId::ChildWrite => "child_write",
@@ -1364,6 +1394,7 @@ impl BedrockId {
             BedrockId::ChildWait => "child_wait",
             BedrockId::ChanSendAfter => "chan_send_after",
             BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].0,
+            BedrockId::RxDupOf(c) => RX_DUP_CARRY_NAMES[c.index()].0,
         }
     }
 
@@ -1452,6 +1483,7 @@ impl BedrockId {
             BedrockId::ChanRecv => "binaric.chan.recv/1",
             BedrockId::TxClose => "binaric.chan.tx_close/1",
             BedrockId::RxClose => "binaric.chan.rx_close/1",
+            BedrockId::RxDup => "binaric.chan.rx_dup/1",
             BedrockId::EnvGet => "binaric.env.get/1",
             BedrockId::ProcSpawn => "binaric.proc.spawn/1",
             BedrockId::ChildWrite => "binaric.child.write/1",
@@ -1461,6 +1493,7 @@ impl BedrockId {
             BedrockId::ChildWait => "binaric.child.wait/1",
             BedrockId::ChanSendAfter => "binaric.chan.send_after/1",
             BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].1,
+            BedrockId::RxDupOf(c) => RX_DUP_CARRY_NAMES[c.index()].1,
         }
     }
 
@@ -1549,6 +1582,10 @@ impl BedrockId {
                     ChanCarryOp::RxClose => CapLaw::Destroy { target: rx },
                 }
             }
+            BedrockId::RxDupOf(c) => CapLaw::MintDerived {
+                parent: ResourceId::RxOf(*c),
+                child: ResourceId::RxOf(*c),
+            },
             // The success arm carries the exit status (a copy value), not `()`.
             BedrockId::ChildWait => CapLaw::Destroy {
                 target: ResourceId::Child,
@@ -1560,6 +1597,10 @@ impl BedrockId {
             BedrockId::TxDup => CapLaw::MintDerived {
                 parent: ResourceId::Tx,
                 child: ResourceId::Tx,
+            },
+            BedrockId::RxDup => CapLaw::MintDerived {
+                parent: ResourceId::Rx,
+                child: ResourceId::Rx,
             },
             BedrockId::TxClose => CapLaw::Destroy {
                 target: ResourceId::Tx,
@@ -1768,7 +1809,9 @@ impl BedrockId {
             BedrockId::ChanNew => vec![Type::Cap(ResourceId::Sched)],
             BedrockId::TxDup | BedrockId::TxClose => vec![Type::Cap(ResourceId::Tx)],
             BedrockId::ChanSend => vec![Type::Cap(ResourceId::Tx), Type::Bytes],
-            BedrockId::ChanRecv | BedrockId::RxClose => vec![Type::Cap(ResourceId::Rx)],
+            BedrockId::ChanRecv | BedrockId::RxClose | BedrockId::RxDup => {
+                vec![Type::Cap(ResourceId::Rx)]
+            }
             BedrockId::EnvGet => vec![Type::Cap(ResourceId::Env), Type::Bytes],
             BedrockId::ProcSpawn => vec![
                 Type::Cap(ResourceId::Proc),
@@ -1797,6 +1840,7 @@ impl BedrockId {
                 ],
                 ChanCarryOp::Recv | ChanCarryOp::RxClose => vec![Type::Cap(ResourceId::RxOf(c))],
             },
+            BedrockId::RxDupOf(c) => vec![Type::Cap(ResourceId::RxOf(*c))],
         }
     }
 
@@ -2006,6 +2050,7 @@ impl BedrockId {
             ],
             BedrockId::TxClose => vec![close_sum(ResourceId::Tx)],
             BedrockId::RxClose => vec![close_sum(ResourceId::Rx)],
+            BedrockId::RxDup => vec![Type::Cap(ResourceId::Rx), open_sum(ResourceId::Rx)],
             BedrockId::EnvGet => vec![Type::Cap(ResourceId::Env), Type::Bool, Type::Bytes],
             BedrockId::ProcSpawn => vec![Type::Cap(ResourceId::Proc), open_sum(ResourceId::Child)],
             BedrockId::ChildWrite | BedrockId::ChildCloseStdin | BedrockId::ChildKill => {
@@ -2033,6 +2078,10 @@ impl BedrockId {
                     ChanCarryOp::RxClose => vec![close_sum(rx)],
                 }
             }
+            BedrockId::RxDupOf(c) => vec![
+                Type::Cap(ResourceId::RxOf(*c)),
+                open_sum(ResourceId::RxOf(*c)),
+            ],
         }
     }
 
@@ -2106,7 +2155,8 @@ impl BedrockId {
             | BedrockId::ChanSend
             | BedrockId::ChanRecv
             | BedrockId::TxClose
-            | BedrockId::RxClose => EffectMask::SCHED,
+            | BedrockId::RxClose
+            | BedrockId::RxDup => EffectMask::SCHED,
             // v0.10 environment and processes.
             BedrockId::EnvGet => EffectMask::ENV,
             BedrockId::ProcSpawn
@@ -2117,7 +2167,7 @@ impl BedrockId {
             | BedrockId::ChildWait => EffectMask::PROC,
             // v0.11: a timer observes time, as `sleep_ms` does.
             BedrockId::ChanSendAfter => EffectMask(EffectMask::SCHED.0 | EffectMask::CLOCK.0),
-            BedrockId::ChanCarry(..) => EffectMask::SCHED,
+            BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => EffectMask::SCHED,
         }
     }
 

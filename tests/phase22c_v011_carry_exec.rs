@@ -421,7 +421,7 @@ fn a_dropped_queue_closes_the_tx_in_it() {
     assert_eq!(r[3], HostResult::Bool(false));
     assert_eq!(r[4], HostResult::I64(EPIPE));
     assert_eq!(h.chans[0].live_tx, 0);
-    assert!(h.carry_chans[0].queue.is_empty() && !h.carry_chans[0].rx_open);
+    assert!(h.carry_chans[0].queue.is_empty() && h.carry_chans[0].live_rx == 0);
 }
 
 // ---- timeout by fan-in -----------------------------------------------------------------------
@@ -725,4 +725,51 @@ fn recording_host_moves_listener_and_file_state() {
     assert_eq!(h.chan_send_after(1, 5, b"x", 10), Ok(()));
     assert_eq!(h.chan_recv(11), Ok(b"x".to_vec()));
     assert_eq!(h.chan_recv(11), Err(EPIPE));
+}
+
+// ---- rx_dup on the recording host -----------------------------------------------------------
+
+/// `rx_dup` and `rx_dup_F` count receivers: the queue survives until the last receiver is
+/// closed, then it is reclaimed. Two receivers share one FIFO-unicast queue.
+#[test]
+fn rx_dup_counts_receivers_and_clears_only_on_the_last_close() {
+    let mut h = RecordingHost::default();
+    h.chan_new(1, 10, 11).unwrap();
+    h.rx_dup(11, 12).unwrap();
+    assert_eq!(h.chans[0].live_rx, 2);
+    // One queue, two receivers.
+    h.chan_send(10, b"a").unwrap();
+    h.chan_send(10, b"b").unwrap();
+    assert_eq!(h.chan_recv(11).unwrap(), b"a");
+    assert_eq!(h.chan_recv(12).unwrap(), b"b");
+    // The queue survives one receiver closing.
+    h.chan_send(10, b"c").unwrap();
+    h.rx_close(11).unwrap();
+    assert_eq!(h.chans[0].live_rx, 1);
+    assert!(
+        !h.chans[0].queue.is_empty(),
+        "queue survives while a receiver remains"
+    );
+    assert_eq!(h.chan_recv(12).unwrap(), b"c");
+    // The last close drains the queue.
+    h.chan_send(10, b"d").unwrap();
+    h.rx_close(12).unwrap();
+    assert_eq!(h.chans[0].live_rx, 0);
+    assert!(
+        h.chans[0].queue.is_empty(),
+        "the last receiver close drains the queue"
+    );
+    assert_eq!(h.rx_dup(10, 99), Err(EBADF));
+    assert_eq!(h.rx_dup(99, 13), Err(EBADF));
+
+    // Carrying channels count receivers the same way.
+    h.chan_new_carry(Carry::Conn, 2, 20, 21).unwrap();
+    h.rx_dup_carry(Carry::Conn, 21, 22).unwrap();
+    assert_eq!(h.carry_chans[0].live_rx, 2);
+    assert_eq!(h.rx_dup_carry(Carry::Listener, 21, 23), Err(EBADF));
+    h.rx_close_carry(Carry::Conn, 21).unwrap();
+    assert_eq!(h.carry_chans[0].live_rx, 1);
+    h.rx_close_carry(Carry::Conn, 22).unwrap();
+    assert_eq!(h.carry_chans[0].live_rx, 0);
+    assert!(h.carry_chans[0].queue.is_empty());
 }

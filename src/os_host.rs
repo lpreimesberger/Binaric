@@ -204,27 +204,54 @@ struct ChanState {
     queue: VecDeque<Msg>,
     bytes: usize,
     live_tx: usize,
-    rx_open: bool,
-    /// The receiver is blocked in `chan_recv` and registered in `SchedState::blocked`.
-    /// Whoever clears it while the registry entry is still present hands the receiver its
-    /// runnable count back (in the same registry critical section that removes the entry).
-    waiting: bool,
+    /// Receiving ends still open. A send is `EPIPE` once this reaches zero, and the queue
+    /// is reclaimed only when the last receiving end closes.
+    live_rx: usize,
+    /// Receivers asleep in `cv.wait`: blocked (non-runnable, in `SchedState::blocked`),
+    /// woken (runnable, in `SchedState::woken`), or released (in `SchedState::released`).
+    /// A sender holds the channel lock while it transfers a blocked receiver to runnable,
+    /// so a receiver it sees in `waiting` is genuinely asleep and the wake cannot be lost.
+    waiting: usize,
 }
 
 impl Chan {
-    /// Unblocks a waiting receiver (a message arrived or the last `Tx` closed). Called with
-    /// `st` (this channel's lock) held; takes the registry lock (channel -> registry order).
-    fn wake_receiver(&self, st: &mut ChanState, sched: &Sched) {
-        if st.waiting {
-            st.waiting = false;
-            let mut s = lock(&sched.state);
-            // Absent: a deadlock declaration already released it and counted it runnable.
-            if s.blocked.remove(&self.id).is_some() {
-                s.runnable += 1;
-            }
-            drop(s);
-            self.cv.notify_all();
+    /// Count one blocked receiver of this channel runnable and credit it, then wake it (a
+    /// single message arrived). Called with this channel's lock held: a receiver registers
+    /// in `SchedState::blocked` and sleeps without ever releasing that lock, so a receiver
+    /// the sender sees in `waiting` is genuinely asleep and the transfer cannot be lost.
+    /// The transfer happens at send time, before any sender can `sched_done`, so a queued
+    /// message is never mistaken for a deadlock.
+    fn wake_one(&self, sched: &Sched, waiting: usize) {
+        if waiting == 0 {
+            return;
         }
+        let mut s = lock(&sched.state);
+        if let Some(b) = s.blocked.get_mut(&self.id) {
+            b.count -= 1;
+            if b.count == 0 {
+                s.blocked.remove(&self.id);
+            }
+            s.runnable += 1;
+            *s.woken.entry(self.id).or_insert(0) += 1;
+        }
+        drop(s);
+        self.cv.notify_one();
+    }
+
+    /// Count every blocked receiver of this channel runnable and credit each, then wake
+    /// them all (the last `Tx` closed, so each must observe end-of-stream). Same locking
+    /// contract and send-time-transfer rationale as `wake_one`.
+    fn wake_all(&self, sched: &Sched, waiting: usize) {
+        if waiting == 0 {
+            return;
+        }
+        let mut s = lock(&sched.state);
+        if let Some(b) = s.blocked.remove(&self.id) {
+            s.runnable += b.count;
+            *s.woken.entry(self.id).or_insert(0) += b.count;
+        }
+        drop(s);
+        self.cv.notify_all();
     }
 
     /// Queues a message unless the receiver is gone (`EPIPE`) or a limit is reached
@@ -237,7 +264,7 @@ impl Chan {
         carried: impl FnOnce() -> Result<Option<Carried>, i64>,
     ) -> Result<(), i64> {
         let mut st = lock(&self.state);
-        if !st.rx_open {
+        if st.live_rx == 0 {
             return Err(EPIPE);
         }
         if st.queue.len() >= self.max_msgs || st.bytes.saturating_add(msg.len()) > self.max_bytes {
@@ -246,7 +273,7 @@ impl Chan {
         let carried = carried()?;
         st.queue.push_back((msg.to_vec(), carried));
         st.bytes += msg.len();
-        self.wake_receiver(&mut st, sched);
+        self.wake_one(sched, st.waiting);
         Ok(())
     }
 
@@ -254,16 +281,20 @@ impl Chan {
         let mut st = lock(&self.state);
         st.live_tx = st.live_tx.saturating_sub(1);
         if st.live_tx == 0 {
-            self.wake_receiver(&mut st, sched);
+            self.wake_all(sched, st.waiting);
         }
     }
 
-    /// The receiver is gone: later sends are `EPIPE`, and every cap still queued is
-    /// reclaimed. That happens after this lock is released, because reclaiming a `Bytes`
-    /// end locks its own channel (never two channel locks at once).
+    /// One receiving end is gone; only once the last one closes are later sends `EPIPE` and
+    /// every cap still queued reclaimed. Reclaiming happens after this lock is released,
+    /// because reclaiming a `Bytes` end locks its own channel (never two channel locks at
+    /// once).
     fn close_rx(&self, sched: &Sched) {
         let mut st = lock(&self.state);
-        st.rx_open = false;
+        st.live_rx = st.live_rx.saturating_sub(1);
+        if st.live_rx > 0 {
+            return;
+        }
         st.bytes = 0;
         let queue = std::mem::take(&mut st.queue);
         drop(st);
@@ -297,6 +328,14 @@ struct Sched {
     timers: Arc<Timers>,
 }
 
+/// Receivers of one channel blocked in `chan_recv` (one entry per channel, whatever the
+/// count). A receiver holds its channel lock while it registers here, so a sender cannot
+/// observe the channel between the receiver registering and actually sleeping.
+struct Blocked {
+    chan: Arc<Chan>,
+    count: usize,
+}
+
 #[derive(Default)]
 struct SchedState {
     /// Threads that can make progress: the root, every forked child that has not finished,
@@ -306,8 +345,13 @@ struct SchedState {
     /// the deadlock rule (the clock will wake it), but none is a thread: when no thread is
     /// runnable or blocked the run is over and they are dropped (`Sched::end_of_run`).
     timers_pending: usize,
-    /// Receivers blocked in `chan_recv`, by channel id (one receiver per channel).
-    blocked: BTreeMap<u64, Arc<Chan>>,
+    /// Receivers blocked in `chan_recv`, by channel id, each with how many receivers.
+    blocked: BTreeMap<u64, Blocked>,
+    /// Receivers a sender or the last `tx_close` already counted runnable but that have
+    /// not yet woken from `cv.wait`, by channel id. Each holds a "credit" a woken receiver
+    /// consumes to tell a real wake from a spurious one. Every woken receiver is runnable,
+    /// so `woken` is empty whenever `declare` can fire (it requires `runnable == 0`).
+    woken: BTreeMap<u64, usize>,
     /// `par` join groups by id: a parent's concurrently forked branches.
     groups: BTreeMap<u64, JoinGroup>,
     next_id: u64,
@@ -317,10 +361,11 @@ struct SchedState {
     task_failures: Vec<(u64, String)>,
     /// Deadlocks declared so far (diagnostics).
     deadlocks: u64,
-    /// Receivers released by a deadlock declaration that have not yet returned `EDEADLK`.
-    /// A released receiver returns `EDEADLK` even if a message arrives before it wakes
-    /// (another released thread may send first), so the outcome never depends on timing.
-    released: BTreeSet<u64>,
+    /// Receivers released by a deadlock declaration that have not yet returned `EDEADLK`,
+    /// by channel id, each with how many receivers to release. A released receiver returns
+    /// `EDEADLK` even if a message arrives before it wakes (another released thread may
+    /// send first), so the outcome never depends on timing.
+    released: BTreeMap<u64, usize>,
 }
 
 #[derive(Default)]
@@ -345,11 +390,31 @@ impl SchedState {
         if self.runnable != 0 || self.timers_pending != 0 || self.blocked.is_empty() {
             return Vec::new();
         }
-        let woken = std::mem::take(&mut self.blocked);
-        self.runnable += woken.len();
-        self.released.extend(woken.keys().copied());
+        let blocked = std::mem::take(&mut self.blocked);
+        let mut total = 0usize;
+        let mut woken = Vec::with_capacity(blocked.len());
+        for (id, b) in blocked {
+            total += b.count;
+            *self.released.entry(id).or_insert(0) += b.count;
+            woken.push(b.chan);
+        }
+        self.runnable += total;
         self.deadlocks += 1;
-        woken.into_values().collect()
+        woken
+    }
+
+    /// Consumes one release marker for `chan`, if any: this receiver returns `EDEADLK`, its
+    /// runnable count having already been transferred by `declare`.
+    fn consume_released(&mut self, chan: &u64) -> bool {
+        if let Some(n) = self.released.get_mut(chan) {
+            *n -= 1;
+            if *n == 0 {
+                self.released.remove(chan);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Every thread of the run has finished (none runnable, none blocked) while timers are
@@ -359,14 +424,10 @@ impl SchedState {
     }
 }
 
-/// Wakes receivers released by `SchedState::declare`. Must be called with no lock held
-/// (except that `skip`'s own lock may be held by the caller, which is why it is skipped).
-fn notify_released(chans: Vec<Arc<Chan>>, skip: Option<u64>) {
+/// Wakes receivers released by `SchedState::declare`. Must be called with no lock held;
+/// taking each channel's lock orders this after a receiver's registration-to-wait window.
+fn notify_released(chans: Vec<Arc<Chan>>) {
     for c in chans {
-        if Some(c.id) == skip {
-            continue;
-        }
-        // Taking the lock orders this after the receiver's registration-to-wait window.
         let _g = lock(&c.state);
         c.cv.notify_all();
     }
@@ -436,7 +497,7 @@ impl Sched {
         s.timers_pending = s.timers_pending.saturating_sub(n);
         let woken = s.declare();
         drop(s);
-        notify_released(woken, None);
+        notify_released(woken);
     }
 
     /// The root and every task have finished: timers still pending are dropped, their `Tx`s
@@ -1027,7 +1088,7 @@ impl OsHost {
         let woken = s.declare();
         let run_over = s.run_over_with_timers();
         drop(s);
-        notify_released(woken, None);
+        notify_released(woken);
         if run_over {
             self.sched.end_of_run();
         }
@@ -1060,7 +1121,7 @@ impl OsHost {
             max_bytes: self.chan_max_bytes,
             state: Mutex::new(ChanState {
                 live_tx: 1,
-                rx_open: true,
+                live_rx: 1,
                 ..ChanState::default()
             }),
             cv: Condvar::new(),
@@ -1119,10 +1180,13 @@ impl OsHost {
     }
 
     /// Blocks until a message, end of stream (`EPIPE`) or deadlock (`EDEADLK`). While it
-    /// waits this thread is not runnable; whoever wakes it (a sender, a firing timer, the
-    /// last `tx_close`, or a deadlock declaration) counts it runnable again in the same
-    /// critical section. With a timer pending no deadlock is declared, so a receiver whose
-    /// only sender is a timer (on a single thread, too) sleeps until it fires.
+    /// waits this thread is not runnable. A sender (or the last `tx_close`) counts this
+    /// receiver runnable before it can `sched_done`, so a queued message or a closed `Tx`
+    /// is never mistaken for a deadlock: on waking the receiver consumes a `woken` credit
+    /// (a real wake) or re-sleeps unchanged (a spurious wake), and a deadlock declaration
+    /// releases it with `EDEADLK` via a `released` marker instead. With a timer pending no
+    /// deadlock is declared, so a receiver whose only sender is a timer sleeps until it
+    /// fires.
     fn recv_msg(&mut self, chan: Arc<Chan>) -> Result<Msg, i64> {
         self.sched_resume();
         let mut st = lock(&chan.state);
@@ -1134,32 +1198,60 @@ impl OsHost {
             if st.live_tx == 0 {
                 return Err(EPIPE);
             }
-            // About to block: stop being runnable (channel -> registry lock order).
+            // About to block: stop being runnable and register (channel -> registry lock
+            // order). The channel lock stays held until `cv.wait`, so a sender cannot
+            // notify before this receiver is actually asleep.
             let mut s = lock(&self.sched.state);
             s.runnable = s.runnable.saturating_sub(1);
-            s.blocked.insert(chan.id, Arc::clone(&chan));
+            s.blocked
+                .entry(chan.id)
+                .or_insert_with(|| Blocked {
+                    chan: Arc::clone(&chan),
+                    count: 0,
+                })
+                .count += 1;
             let woken = s.declare();
             if !woken.is_empty() {
-                s.released.remove(&chan.id);
+                // We declared the deadlock and are among the released: consume our marker.
+                s.consume_released(&chan.id);
             }
             drop(s);
             if !woken.is_empty() {
                 // Released with everyone else (and counted runnable by `declare`).
                 drop(st);
-                notify_released(woken, Some(chan.id));
+                notify_released(woken);
                 return Err(EDEADLK);
             }
-            st.waiting = true;
+            // Sleep. On waking, a release marker means `EDEADLK` (already counted runnable
+            // by `declare`); a `woken` credit means a sender or the last close woke us and
+            // already counted us runnable (re-check queue/live_tx); neither means a
+            // spurious wake (still blocked: sleep again unchanged).
+            st.waiting += 1;
             loop {
                 st = chan.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                // Released by a deadlock declaration: EDEADLK, whatever arrived since.
-                if lock(&self.sched.state).released.remove(&chan.id) {
-                    st.waiting = false;
+                st.waiting -= 1;
+                let mut s = lock(&self.sched.state);
+                if s.consume_released(&chan.id) {
+                    drop(s);
                     return Err(EDEADLK);
                 }
-                if !st.waiting {
-                    break; // handed back by a sender or the last close: re-check
+                let credited = match s.woken.get_mut(&chan.id) {
+                    Some(n) => {
+                        *n -= 1;
+                        if *n == 0 {
+                            s.woken.remove(&chan.id);
+                        }
+                        true
+                    }
+                    None => false,
+                };
+                drop(s);
+                if credited {
+                    break; // re-check queue / live_tx (we are runnable again)
                 }
+                // Spurious wake: still blocked and non-runnable, so sleep again with no
+                // runnable/blocked change.
+                st.waiting += 1;
             }
         }
     }
@@ -2291,6 +2383,13 @@ impl HostEnv for OsHost {
         Ok(())
     }
 
+    fn rx_dup(&mut self, rx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let chan = Self::chan_end(&self.rxs, rx_tok, None)?;
+        lock(&chan.state).live_rx += 1;
+        self.rxs.insert(new_tok, chan);
+        Ok(())
+    }
+
     fn chan_send(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
         let chan = Self::chan_end(&self.txs, tx_tok, None)?;
         chan.send(&self.sched, msg, || Ok(None))
@@ -2352,7 +2451,7 @@ impl HostEnv for OsHost {
         }
         let woken = s.declare();
         drop(s);
-        notify_released(woken, None);
+        notify_released(woken);
     }
 
     fn sched_done(&mut self) {
@@ -2537,6 +2636,13 @@ impl HostEnv for OsHost {
         let chan = Self::chan_end(&self.txs, tx_tok, Some(carry))?;
         lock(&chan.state).live_tx += 1;
         self.txs.insert(new_tok, chan);
+        Ok(())
+    }
+
+    fn rx_dup_carry(&mut self, carry: Carry, rx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let chan = Self::chan_end(&self.rxs, rx_tok, Some(carry))?;
+        lock(&chan.state).live_rx += 1;
+        self.rxs.insert(new_tok, chan);
         Ok(())
     }
 

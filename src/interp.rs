@@ -622,6 +622,12 @@ pub trait HostEnv {
     fn rx_close(&mut self, _rx_tok: u64) -> Result<(), i64> {
         Err(38)
     }
+    /// `rx_dup` (v0.12): a second receiving end `new_tok` for the channel behind `rx_tok`,
+    /// the receiver-side mirror of `tx_dup`. The queue survives until the last receiver is
+    /// closed. Default: `ENOSYS`.
+    fn rx_dup(&mut self, _rx_tok: u64, _new_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
     /// `spawn` admission: `Err(EAGAIN)` (or another errno) refuses the task, and the
     /// failure arm hands every argument back. Default: allowed.
     fn spawn_allowed(&mut self) -> Result<(), i64> {
@@ -754,6 +760,11 @@ pub trait HostEnv {
     /// `rx_close_F`: destroy the receiving end `rx_tok`; caps still queued are dropped as if
     /// reclaimed. Default: `ENOSYS`.
     fn rx_close_carry(&mut self, _carry: Carry, _rx_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `rx_dup_F` (v0.12): a second receiving end `new_tok` for the carrying channel behind
+    /// `rx_tok`. The queue survives until the last receiver is closed. Default: `ENOSYS`.
+    fn rx_dup_carry(&mut self, _carry: Carry, _rx_tok: u64, _new_tok: u64) -> Result<(), i64> {
         Err(38)
     }
     /// `chan_send_after`: take the `Bytes`-channel end `tx_tok`; after `ms` milliseconds send
@@ -1374,7 +1385,7 @@ pub struct RecordingCarryChan {
     pub queue: VecDeque<(Vec<u8>, RecordingCarried)>,
     pub bytes: usize,
     pub live_tx: usize,
-    pub rx_open: bool,
+    pub live_rx: usize,
 }
 
 /// The fake host state behind a cap in flight on a carrying channel (v0.11).
@@ -1431,7 +1442,7 @@ pub struct RecordingChan {
     pub queue: VecDeque<Vec<u8>>,
     pub bytes: usize,
     pub live_tx: usize,
-    pub rx_open: bool,
+    pub live_rx: usize,
 }
 
 /// `RecordingHost` channel limits (as `OsHost`'s defaults).
@@ -1454,9 +1465,11 @@ impl RecordingHost {
 
     fn rec_drop_rx_chan(&mut self, i: usize) {
         let c = &mut self.chans[i];
-        c.rx_open = false;
-        c.queue.clear();
-        c.bytes = 0;
+        c.live_rx = c.live_rx.saturating_sub(1);
+        if c.live_rx == 0 {
+            c.queue.clear();
+            c.bytes = 0;
+        }
     }
 
     /// The carrying channel behind `tok` in `ends`, if it carries `carry` (else `EBADF`).
@@ -1551,7 +1564,10 @@ impl RecordingHost {
         let i = self.rec_carry_chan(&self.carry_rx, carry, rx_tok)?;
         self.carry_rx.remove(&rx_tok);
         let c = &mut self.carry_chans[i];
-        c.rx_open = false;
+        c.live_rx = c.live_rx.saturating_sub(1);
+        if c.live_rx > 0 {
+            return Ok(());
+        }
         c.bytes = 0;
         let queue = std::mem::take(&mut c.queue);
         for (_, carried) in queue {
@@ -2365,7 +2381,7 @@ impl HostEnv for RecordingHost {
         let i = self.chans.len();
         self.chans.push(RecordingChan {
             live_tx: 1,
-            rx_open: true,
+            live_rx: 1,
             ..RecordingChan::default()
         });
         self.chan_tx.insert(tx_tok, i);
@@ -2380,10 +2396,17 @@ impl HostEnv for RecordingHost {
         Ok(())
     }
 
+    fn rx_dup(&mut self, rx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let i = *self.chan_rx.get(&rx_tok).ok_or(9i64)?;
+        self.chans[i].live_rx += 1;
+        self.chan_rx.insert(new_tok, i);
+        Ok(())
+    }
+
     fn chan_send(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
         let i = *self.chan_tx.get(&tx_tok).ok_or(9i64)?;
         let c = &mut self.chans[i];
-        if !c.rx_open {
+        if c.live_rx == 0 {
             return Err(32); // EPIPE
         }
         if c.queue.len() >= RECORDING_CHAN_MAX_MSGS
@@ -2525,7 +2548,7 @@ impl HostEnv for RecordingHost {
             queue: VecDeque::new(),
             bytes: 0,
             live_tx: 1,
-            rx_open: true,
+            live_rx: 1,
         });
         self.carry_tx.insert(tx_tok, i);
         self.carry_rx.insert(rx_tok, i);
@@ -2539,6 +2562,13 @@ impl HostEnv for RecordingHost {
         Ok(())
     }
 
+    fn rx_dup_carry(&mut self, carry: Carry, rx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let i = self.rec_carry_chan(&self.carry_rx, carry, rx_tok)?;
+        self.carry_chans[i].live_rx += 1;
+        self.carry_rx.insert(new_tok, i);
+        Ok(())
+    }
+
     fn chan_send_carry(
         &mut self,
         carry: Carry,
@@ -2548,7 +2578,7 @@ impl HostEnv for RecordingHost {
     ) -> Result<(), i64> {
         let i = self.rec_carry_chan(&self.carry_tx, carry, tx_tok)?;
         let c = &self.carry_chans[i];
-        if !c.rx_open {
+        if c.live_rx == 0 {
             return Err(32); // EPIPE
         }
         if c.queue.len() >= RECORDING_CHAN_MAX_MSGS
@@ -3974,6 +4004,19 @@ pub fn eval_carry_bedrock(
             ]);
         }
         BedrockId::ChanCarry(op, c) => (op, c),
+        BedrockId::RxDupOf(c) => {
+            let rx_res = ResourceId::RxOf(c);
+            let rtok = take(tracker, 0, rx_res)?;
+            let new_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.rx_dup_carry(c, rtok, new_tok));
+            if ok {
+                tracker.mint_live(rx_res, new_tok);
+            }
+            return Ok(vec![
+                cap(rx_res, rtok),
+                make_mint_sum(rx_res, ok, new_tok, None, err),
+            ]);
+        }
         other => {
             return Err(InterpError::RuntimeError(format!(
                 "{} is not a carrying-channel contract",
@@ -4519,7 +4562,7 @@ fn eval_bedrock_call(
             }
             Ok(vec![make_child_wait_sum(r, ctok)])
         }
-        BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) => {
+        BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
             eval_carry_bedrock(id, inputs, host, tracker)
         }
         BedrockId::ChanNew => {
@@ -4560,6 +4603,25 @@ fn eval_bedrock_call(
                     token_id: ttok,
                 },
                 make_mint_sum(ResourceId::Tx, ok, new_tok, None, err),
+            ])
+        }
+        BedrockId::RxDup => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("RxDup expected 1 input".into()));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::Rx, "RxDup")?;
+            tracker.require_live(ResourceId::Rx, rtok)?;
+            let new_tok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.rx_dup(rtok, new_tok));
+            if ok {
+                tracker.mint_live(ResourceId::Rx, new_tok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Rx,
+                    token_id: rtok,
+                },
+                make_mint_sum(ResourceId::Rx, ok, new_tok, None, err),
             ])
         }
         BedrockId::ChanSend => {

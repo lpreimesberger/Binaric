@@ -379,10 +379,42 @@ TLS ships as **sealed contracts implemented in `binaric-crypto-rt`** (rustls, aw
 
 ---
 
-## 6. Concurrency and Accelerators (later)
+## 6. Concurrency and Accelerators
 
-- **Async I/O:** blocking calls are fine through v0.7. Later: `submit` -> linear `Cap<Pending<T>>` -> `await`. `Pending` is a **derived cap** (`MintDerived`), so v0.6's mint rule must not assume every cap is an entry argument *(G)*. "Forgot to await" becomes a commit-time error.
-- **Tasks/channels:** RVSDG already exposes data parallelism; explicit `spawn` is only for effectful concurrency, with `Send`-style rules (caps move, copies copy). **Atomics:** avoid; channels first.
+### `par`: structured fork-join (v0.9a)
+
+> **Status: design, v0.9a.**
+
+RVSDG already leaves independent nodes unordered, so pure data parallelism needs no new syntax. What it cannot say is "run these effect chains *at the same time*": an engine picks one topological order and a blocking `conn_read` holds up everything behind it. `par` is a structural node that says it.
+
+```
+((%r1 %r2 %r3)
+  (par
+    (branch ... (results %r1))          ; branch 0
+    (branch ... (results %r2 %r3))))    ; branch 1
+```
+
+- **IR.** `NodeKind::Par { branches: Vec<RegionId>, branch_inputs: Vec<Vec<Type>>, branch_outputs: Vec<Vec<Type>> }`. The node's inputs are the concatenation of `branch_inputs` (branch 0's first), its outputs the concatenation of `branch_outputs`. Branch *i*'s region has `branch_inputs[i]` as arguments and `branch_outputs[i]` as results. At least one branch, at most 64. Hashing: branch count, each branch's input and output type lists, then the branch region hashes **in order** (branch order fixes output order; it is not sorted).
+- **Linearity is the race checker.** Every input port belongs to exactly one branch. A copy value used by two branches is simply wired to two input ports (copies fan out); a linear value (`Cap`, `Buf`, a linear `Sum`) has one use, so it reaches **one** branch. Two branches can therefore never touch the same capability: there are no data races and no shared mutable state to lock, by construction, with no new typing rule. Each region is checked for exact linearity like any other.
+- **Surface.** `branch` bodies auto-capture, as `if`/`match` arms do: an outer value a branch mentions becomes one of its inputs. Mentioning the same linear value in two branches is the ordinary "used twice" error. A branch declares no parameters.
+- **Effects** of a `par` are the union of its branches'. Branches may nest `par`, `match`, `theta` and calls.
+- **Semantics: branches are unordered, and may run at the same time.** The result is the concatenation of the branch results; `par` returns once every branch has. An engine may run the branches concurrently or one after another in index order; both are valid schedules because no two branches share a capability. What differs is **progress**: a program whose branches talk to each other through the world (a server branch and a client branch on loopback) needs a concurrent engine, and on a sequential one the first branch to block on the other blocks forever. Concurrent: interp and BIRC on `OsHost`. Sequential: the `no_std` VM, and any host that does not fork (below).
+- **Errors.** Every branch runs to completion (a running thread is not cancelled); then the error of the lowest-index failing branch is returned. Caps held by a failed branch are lost exactly as on any trap.
+- **Fuel.** Each branch starts with the fuel remaining at the `par`; afterwards the sum of what the branches used is charged, and `OutOfFuel` if it exceeds what was left. The same program uses the same fuel on every schedule.
+- **Hosts fork.** Concurrent branches need host state they can use without a global lock. `HostEnv` gains `par_fork(&mut self, caps) -> Option<child>` and `par_join(&mut self, child)`: at the fork the engine hands each branch that holds caps a child host owning the host state behind exactly those caps (moved out of the parent: an open socket, a TLS session, the KV map behind `Cap<Kv>`, the line buffer behind `Cap<Stdout>`); at the join each child's state, including caps it minted, goes back in branch order. Because caps are partitioned, so is the host state; children never contend. The default returns `None`, and the engine then runs the branches **sequentially on the parent host**: every existing host (tests' mocks, the device hosts) keeps working unchanged. A branch with no caps is pure and needs no host.
+- **Tokens.** Cap token ids are opaque. Each branch's live set is the caps it was given; at the join the parent's live set gains each branch's surviving and minted caps. Ids are allocated from one shared counter, so their values may differ between runs; programs cannot observe them.
+- **Engines.** interp: branches on `std::thread::scope`, one thread per branch that holds caps or does work. BIRC: each branch compiles to its own frame; `Par` runs the frames on scoped threads. `no_std` VM: validates and runs the branches in index order. LLVM: refuses `par` for now.
+- **Not in v0.9a.** No channels and no detached tasks: `par` is fork-join, so a server cannot yet hand each accepted connection to a task that outlives the accept loop (content-addressed calls cannot recurse, so a recursive `par` is not available either).
+
+### Next: channels and tasks (v0.9b, design pending)
+
+- **Channels.** `chan_new` mints a linear `Tx`/`Rx` pair; `send`/`recv` carry copy values (`Bytes` first). With `par`, this gives pipelines between branches. A `recv` blocks, so on a sequential schedule it can deadlock; the plan is runtime detection (`EDEADLK`) when every branch is blocked.
+- **Tasks.** A detached `spawn` of a subgraph that takes caps (for example a `Cap<Conn>`) and returns none, joined by the host at exit: the per-connection server. Needs a `Cap<Sched>` root cap so policy can bound it.
+- **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
+- **Atomics:** avoid; channels first.
+
+### Accelerators
+
 - **GPU/SIMD/audio/graphics:** sealed library subgraphs with their own caps, not bedrock.
 
 ---
@@ -446,7 +478,8 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.7b: Hardware** | `HW`/`RAW` effect tiers, `PeriphCall`, `Cap<Pin(n)>` + GPIO first, then PWM/I2C/SPI, device policy + board file, `ota_apply`, then ESP32-S3 silicon; TLS sealed library |
 | **v0.8a: Buf** | Linear mutable byte buffer: 8 primops, in place in the `no_std` arena, consumer tie-break in canonicalization; LLVM refuses it for now |
 | **v0.8b: TLS** | Sealed `tls_connect`/`tls_accept`/`tls_read`/`tls_write`/`tls_close` over `Cap<Conn>` (rustls, hybrid PQ key exchange); host-configured trust and identity |
-| **later** | async/`Pending`, tasks/channels, `proc_spawn`, `env_get`, GPU/audio |
+| **v0.9a: par** | Structured fork-join `par` node; cap partitioning is the race checker; concurrent on interp/BIRC via host `par_fork`/`par_join`, sequential elsewhere |
+| **later** | channels and detached tasks (v0.9b), async/`Pending`, `proc_spawn`, `env_get`, GPU |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 

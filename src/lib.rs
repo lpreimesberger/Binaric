@@ -16,6 +16,7 @@ pub mod ir;
 pub mod llvm;
 pub mod os_host;
 pub mod sexpr;
+pub mod skill;
 pub mod store;
 
 use edit::{EditOp, EditOutcome, EditTrace, Editor};

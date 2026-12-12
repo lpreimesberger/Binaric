@@ -1,8 +1,9 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    host_unit, make_chan_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv,
-    HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
+    host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn,
+    HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker,
+    TraceRecord, Value,
 };
 use crate::ir::{
     BedrockId, CapWire, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
@@ -73,6 +74,13 @@ pub enum BedrockExtOp {
     ChanRecv = 56,
     TxClose = 57,
     RxClose = 58,
+    EnvGet = 59,
+    ProcSpawn = 60,
+    ChildWrite = 61,
+    ChildCloseStdin = 62,
+    ChildRead = 63,
+    ChildKill = 64,
+    ChildWait = 65,
 }
 
 impl BedrockExtOp {
@@ -137,6 +145,13 @@ impl BedrockExtOp {
             56 => Some(Self::ChanRecv),
             57 => Some(Self::TxClose),
             58 => Some(Self::RxClose),
+            59 => Some(Self::EnvGet),
+            60 => Some(Self::ProcSpawn),
+            61 => Some(Self::ChildWrite),
+            62 => Some(Self::ChildCloseStdin),
+            63 => Some(Self::ChildRead),
+            64 => Some(Self::ChildKill),
+            65 => Some(Self::ChildWait),
             _ => None,
         }
     }
@@ -202,6 +217,13 @@ impl BedrockExtOp {
             BedrockId::ChanRecv => Some(Self::ChanRecv),
             BedrockId::TxClose => Some(Self::TxClose),
             BedrockId::RxClose => Some(Self::RxClose),
+            BedrockId::EnvGet => Some(Self::EnvGet),
+            BedrockId::ProcSpawn => Some(Self::ProcSpawn),
+            BedrockId::ChildWrite => Some(Self::ChildWrite),
+            BedrockId::ChildCloseStdin => Some(Self::ChildCloseStdin),
+            BedrockId::ChildRead => Some(Self::ChildRead),
+            BedrockId::ChildKill => Some(Self::ChildKill),
+            BedrockId::ChildWait => Some(Self::ChildWait),
             _ => None,
         }
     }
@@ -267,6 +289,13 @@ impl BedrockExtOp {
             Self::ChanRecv => BedrockId::ChanRecv,
             Self::TxClose => BedrockId::TxClose,
             Self::RxClose => BedrockId::RxClose,
+            Self::EnvGet => BedrockId::EnvGet,
+            Self::ProcSpawn => BedrockId::ProcSpawn,
+            Self::ChildWrite => BedrockId::ChildWrite,
+            Self::ChildCloseStdin => BedrockId::ChildCloseStdin,
+            Self::ChildRead => BedrockId::ChildRead,
+            Self::ChildKill => BedrockId::ChildKill,
+            Self::ChildWait => BedrockId::ChildWait,
         }
     }
 }
@@ -4266,6 +4295,122 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
             write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::EnvGet => {
+            let etok = read_cap(regs, inputs[0], ResourceId::Env, image, pc, "EnvGet")?;
+            check_live(tracker, ResourceId::Env, etok)?;
+            let name = read_bytes(regs, inputs[1], image, pc, "EnvGet name")?;
+            let value = host.env_get(etok, &name);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Env,
+                    token_id: etok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(value.is_some()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(value.unwrap_or_default()),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::ProcSpawn => {
+            let ptok = read_cap(regs, inputs[0], ResourceId::Proc, image, pc, "ProcSpawn")?;
+            check_live(tracker, ResourceId::Proc, ptok)?;
+            let exe = read_bytes(regs, inputs[1], image, pc, "ProcSpawn exe")?;
+            let argv = read_bytes(regs, inputs[2], image, pc, "ProcSpawn argv")?;
+            let env = read_bytes(regs, inputs[3], image, pc, "ProcSpawn env")?;
+            let variants = get_sum_variants()?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.proc_spawn(ptok, ctok, &exe, &argv, &env));
+            if ok {
+                tracker.mint_live(ResourceId::Child, ctok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Proc,
+                    token_id: ptok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Child, ok, ctok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::ChildWrite | BedrockId::ChildCloseStdin | BedrockId::ChildKill => {
+            let name = bid.name();
+            let ctok = read_cap(regs, inputs[0], ResourceId::Child, image, pc, name)?;
+            check_live(tracker, ResourceId::Child, ctok)?;
+            let r = match bid {
+                BedrockId::ChildWrite => {
+                    let data = read_bytes(regs, inputs[1], image, pc, "ChildWrite data")?;
+                    host.child_write(ctok, &data)
+                }
+                BedrockId::ChildCloseStdin => host.child_close_stdin(ctok).map(|()| 0),
+                _ => host.child_kill(ctok).map(|()| 0),
+            };
+            let (ok, n_or_err) = match r {
+                Ok(n) => (true, n),
+                Err(e) => (false, e),
+            };
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Child,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(n_or_err), image, pc)?;
+        }
+        BedrockId::ChildRead => {
+            let ctok = read_cap(regs, inputs[0], ResourceId::Child, image, pc, "ChildRead")?;
+            check_live(tracker, ResourceId::Child, ctok)?;
+            let max_len = read_i64(regs, inputs[1], image, pc, "ChildRead max_len")?;
+            let (ok, data, err) = match host.child_read(ctok, max_len) {
+                Ok(d) => (true, d, 0),
+                Err(e) => (false, Vec::new(), e),
+            };
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Child,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ChildWait => {
+            let ctok = read_cap(regs, inputs[0], ResourceId::Child, image, pc, "ChildWait")?;
+            check_live(tracker, ResourceId::Child, ctok)?;
+            let r = host.child_wait(ctok);
+            if r.is_ok() {
+                tracker
+                    .destroy_live(ResourceId::Child, ctok)
+                    .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            }
+            write_reg(regs, outputs[0], make_child_wait_sum(r, ctok), image, pc)?;
         }
         BedrockId::TlsRead => {
             let ttok = read_cap(regs, inputs[0], ResourceId::Tls, image, pc, "TlsRead")?;

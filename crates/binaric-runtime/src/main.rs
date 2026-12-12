@@ -198,9 +198,11 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "hw" => mask = mask.union(EffectMask::HW),
             "raw" => mask = mask.union(EffectMask::RAW),
             "sched" => mask = mask.union(EffectMask::SCHED),
+            "proc" => mask = mask.union(EffectMask::PROC),
+            "env" => mask = mask.union(EffectMask::ENV),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env)"
                 ))
             }
         }

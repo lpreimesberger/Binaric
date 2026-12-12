@@ -38,62 +38,11 @@ def run_cmd(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subp
     return res
 
 
-# ==============================================================================
-# Concise, self-contained Binaric quick-reference guides
-# ==============================================================================
-
-GUIDE_SEXPR = f"""# Binaric S-Expression Reference
-
-Binary: `{BINARIC_BIN}`
-Commands:
-- `{BINARIC_BIN} check <file.sexpr>` — verify types, linearity, effects, BLAKE3 hash
-- `{BINARIC_BIN} compile <file.sexpr> -o <out_bin>` — compile native ELF (caps auto-minted; CLI takes non-cap args, prints stdout + non-cap results)
-
-Syntax:
-- Top-level: `(program [effs...] ((%arg ty)...) -> (res_ty...) body... (results %r...))`
-  Effects: `[]` (pure), `[io]`, `[kv]`, `[io kv]`. Types: `i64`, `bool`, `str`, `(cap stdout)`, `(cap kv)`.
-- Leaf ops: `(%x (const i64 0))`, `(%b (const bool true))`, `(%s (const str "hi"))`, `(%y (prim <add|sub|mul|bitand|eq|lt> %a %b))`, `(%o (bedrock stdout_write %cap %msg))`
-- Conditional (`gamma`): `false` branch first, `true` branch second; forwarded outer vars enter explicitly:
-  `(%out (gamma %cond ((%g_arg i64 %outer)) -> (i64) (branch false ((%f0 i64)) -> (i64) (results %f0)) (branch true ((%t0 i64)) -> (i64) (results %t0))))`
-- Post-tested loop (`theta`): runs >=1 time; `results[0]` MUST be `bool` continue condition (wrap in `gamma` if 0 iters possible):
-  `((%o0 %o1) (theta ((%l0 i64 %init0) (%l1 i64 %init1)) ... (%cont (prim lt %z %next0)) (results %cont %next0 %next1)))`
-"""
-
-
-GUIDE_SESSION = f"""# Binaric Graph-Edit Batch & Session Reference
-
-Binary: `{BINARIC_BIN}`
-Commands:
-- `{BINARIC_BIN} session show <file.json> --compact` — show compact `sexpr`, open holes (`?hID : ty @ dst`), and linear obligations
-- `{BINARIC_BIN} session apply-batch <file.json> - --compact <<'EOF' ... EOF` — apply multi-line DSL ops atomically (all-or-nothing; rolls back on error)
-- `{BINARIC_BIN} session run <file.json> [args...]` — run committed graph (`cap:stdout` passed literally)
-
-Symbolic DSL ops (comments: `;` or `# `):
-- `splice-hole <hole_or_dst> <blueprint> [out <u16>] [-> $name]` — replace hole or open dst (`r0.res0`, `$g.in0`, `$loop.body.res0`) and bind new node to `$name`
-- `splice-edge <dst> <blueprint> [in <u16>] [out <u16>] [-> $name]` — insert pass-through node on an already-wired wire (preserves linear `Cap<Stdout>`)
-- `add <reg> <blueprint> [-> $name]` | `wire <src> <dst>` | `capture <src> <reg>` | `commit`
-
-Refs & Blueprints:
-- Regions: `r0`, `r1`, `n<id>.false|true|body`, `$g.false|true`, `$loop.body`
-- Srcs: `<reg>.a<idx>` (`r0.a0`, `$loop.body.a1`), `$name` (port 0), `$name.<port>`, `n<id>.<port>`
-- Dsts: `<reg>.res<idx>` (`r0.res0`, `r1.res0`, `$loop.body.res0`), `$name.in<idx>`, `n<id>.in<idx>`
-- Blueprints: `const i64 0`, `const bool true`, `const str "empty"`, `prim <add|sub|mul|bitand|eq|lt>`, `bedrock <stdout_write|kv_get|kv_put>`, `gamma (<fwd_tys...>) -> (<out_tys...>)`, `theta (<loop_tys...>)` (post-tested: body `res0` is `bool` continue flag, `res1..` are next state vars; guard with outer `gamma` if 0 iters possible)
-"""
-
-
-GUIDE_STORE = f"""# Binaric Content-Addressed Store Reference
-
-Binary: `{BINARIC_BIN}`
-Commands (pass `--store .binaric`):
-- `store list --store .binaric --compact` — 1 line per entry: `<name>  <hash_12>  <[effs]>  deps=[...]`
-- `store show <name_or_hash_prefix> --store .binaric` — full canonical S-expr, effects, and deps
-- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store S-expr from stdin `-`
-- `store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] --store .binaric --compact` — atomically rewrite `Call` dependencies; with `--only-compatible`, upgrades valid callers and skips/reports `EffectViolation` on pure callers!
-- `store run <name> [args...] --store .binaric` — execute (`cap:stdout` passed literally)
-
-Call node syntax:
-`((%s %out1) (call #<64_hex_hash> [] (i64 (cap stdout)) -> (i64 (cap stdout)) %x %out))`
-"""
+def language_guide(effects: str) -> str:
+    """Stable page plus the inventory for `effects`, from `binaric skill`."""
+    res = run_cmd([str(BINARIC_BIN), "skill", "--guide", "--effects", effects])
+    text = res.stdout if res.stdout.endswith("\n") else res.stdout + "\n"
+    return f"Binary: `{BINARIC_BIN}`\n\n{text}"
 
 
 # ==============================================================================
@@ -184,7 +133,7 @@ print("PASS")
     # 3. trial_a/binaric_sexpr
     d = BENCH_ROOT / "trial_a" / "binaric_sexpr"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "BINARIC_GUIDE.md").write_text(GUIDE_SEXPR, encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide("pure"), encoding="utf-8")
     (d / "solution.sexpr").write_text(
         """;; TODO: implement sum_to_n(n: i64) -> i64 returning 0 if n <= 0 else 1 + ... + n
 (program [] ((%n i64)) -> (i64)
@@ -227,7 +176,7 @@ print("PASS")
     # 4. trial_a/binaric_session
     d = BENCH_ROOT / "trial_a" / "binaric_session"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "BINARIC_GUIDE.md").write_text(GUIDE_SESSION, encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide("pure"), encoding="utf-8")
     run_cmd([str(BINARIC_BIN), "session", "new", str(d / "sum.json"), "pure", "i64", "i64"])
     (d / "verify.py").write_text(
         f"""import json
@@ -390,7 +339,7 @@ print("PASS")
     # 3. trial_b/binaric_session
     d = BENCH_ROOT / "trial_b" / "binaric_session"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "BINARIC_GUIDE.md").write_text(GUIDE_SESSION, encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide("io"), encoding="utf-8")
     run_cmd([str(BINARIC_BIN), "session", "from-demo", str(d / "hello.json")])
     (d / "verify.py").write_text(
         f"""import json
@@ -593,7 +542,7 @@ print("PASS")
     # 3. trial_c/binaric_store
     d = BENCH_ROOT / "trial_c" / "binaric_store"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "BINARIC_GUIDE.md").write_text(GUIDE_STORE, encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide("io"), encoding="utf-8")
     store_dir = d / ".binaric"
     tmp_sexpr = d / "_init_sexpr"
     tmp_sexpr.mkdir(exist_ok=True)

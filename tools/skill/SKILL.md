@@ -1,0 +1,395 @@
+# Binaric
+
+The program is a graph of nodes. An edit is accepted or rejected.
+
+1. A rejection carries `reason`, `legal_ops`, and `legal_sources`. The next edit is one of those ops.
+2. A capability is linear: it enters a node and leaves it. The host mints root caps at entry. `CapLaw` is the only mint and the only destroy.
+3. A hole (`?h`) is an unfinished edit. `session show --graph-json` lists `open_holes` and `legal_sources`.
+4. The effect list on `program` covers the body, including every callee.
+5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once, and result 0 is the bool that continues the loop.
+6. `call` names a callee with `@name` or `#` plus 64 hex digits. Caps go in and come back. The callee body stays in the store. `store propagate` rewrites callers from an old hash to a new one; `--only-compatible` skips an effect mismatch. `@prev` is the previous hash of the name being edited.
+7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. An arm that captures a linear value consumes it. A failure arm builds a missing success with `(inject <sum> 0)`.
+8. `par` branches take disjoint inputs. A linear value is in one branch. Independent caps stay unordered until a data dependency or a `seq` node orders them. `seq` returns the values it receives.
+9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
+10. Errors are `bool`, `i64`, or a `sum`.
+
+Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`.
+
+Node heads: `const`, `prim`, `bedrock`, `periph`, `call`, `gamma`, `theta`, `match`, `inject`, `par`, `spawn`, `seq`, `if`.
+
+Commands, with `--store .binaric` when the graphs are in a store:
+
+- `binaric check <file.sexpr>`
+- `binaric session show <file.json> --graph-json`
+- `binaric session apply-batch` lines: `splice-hole <hole> <blueprint> -> $name`, `splice-edge <dst> <blueprint> in <u> out <u> -> $name`, `wire <src> <dst>`, `capture <src> <region>`, `commit`. Regions: `r0`, `$name.false`, `$name.true`, `$name.body`. Sources: `r0.a0`, `$name`. Destinations: `r0.res0`, `$name.in0`.
+- `binaric store put|list|show|run|propagate`
+- `binaric cloud audit|invoke|serve`
+
+On `cloud invoke` and `cloud serve`, the host supplies each capability from its type, wherever it sits in the argument list. Non-cap `str` arguments follow in order: path, query `key` (default `default`), api key, then the body.
+
+The marked regions below are generated from the compiler. `binaric skill --write` refreshes them. `binaric skill --check` fails when they drift. `hash_version` in the inventory is the canonical-byte format. The stamp is the BLAKE3 of the full unfiltered inventory.
+
+<!-- binaric:inventory -->
+hash_version: 2
+hash_domain: binaric-rvsdg-v0.6
+inventory_stamp: 744a032636760cb6a21442518e6ed50172a0d1cfeba68f990f6519e0c4caebc0
+filter: all
+
+`hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
+
+34 primops, 79 bedrock contracts, 12 peripheral ops.
+
+## Types
+
+`i64` `bool` `str` `bytes` `buf`
+
+A capability is `(cap <resource>)`. A sum is `(sum <variant>...)`, and each variant is `(<field>...)`.
+
+## Shapes
+
+Close of `(cap stdout)` (`stream_close`): `(sum () ((cap stdout) i64))`. Tag 0 is empty. Tag 1 is the cap and an errno.
+
+Open of `(cap file)` (`fs_open` result 1): `(sum ((cap file)) (i64))`. Tag 0 is the new cap. Tag 1 is an errno.
+
+Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
+
+## Effects
+
+| bit | name |
+| --- | --- |
+| 0 | io |
+| 1 | kv |
+| 2 | secret |
+| 3 | clock |
+| 4 | http |
+| 5 | fs |
+| 6 | net |
+| 7 | crypto |
+| 8 | hw |
+| 9 | raw |
+| 10 | sched |
+| 11 | proc |
+| 12 | env |
+
+## Resources
+
+| spelling |
+| --- |
+| `(cap stdout)` |
+| `(cap kv)` |
+| `(cap secret)` |
+| `(cap clock)` |
+| `(cap http)` |
+| `(cap mono)` |
+| `(cap stdin)` |
+| `(cap stderr)` |
+| `(cap log)` |
+| `(cap fs_root)` |
+| `(cap file)` |
+| `(cap dns)` |
+| `(cap net)` |
+| `(cap net_scoped)` |
+| `(cap conn)` |
+| `(cap listener)` |
+| `(cap public_rng)` |
+| `(cap key_rng)` |
+| `(cap nonce_counter)` |
+| `(cap ota)` |
+| `(cap tls)` |
+| `(cap sched)` |
+| `(cap tx)` |
+| `(cap rx)` |
+| `(cap env)` |
+| `(cap proc)` |
+| `(cap child)` |
+| `(cap key:ml_dsa_87)` |
+| `(cap key:ed25519)` |
+| `(cap key:aes_256_gcm)` |
+| `(cap key:hmac_sha256)` |
+| `(cap pin:<n>)` |
+| `(cap pwm:<n>)` |
+| `(cap i2c:<n>)` |
+| `(cap spi:<n>)` |
+| `(cap audio:<n>)` |
+| `(cap led:<n>)` |
+| `(cap touch:<n>)` |
+| `(cap display:<n>)` |
+| `(cap dir:<n>)` |
+
+## Primops
+
+| name | in | out |
+| --- | --- | --- |
+| `add` | `i64 i64` | `i64` |
+| `sub` | `i64 i64` | `i64` |
+| `mul` | `i64 i64` | `i64` |
+| `bitand` | `i64 i64` | `i64` |
+| `eq` | `i64 i64` | `bool` |
+| `lt` | `i64 i64` | `bool` |
+| `str_eq` | `str str` | `bool` |
+| `str_concat` | `str str` | `str` |
+| `i64_to_str` | `i64` | `str` |
+| `not` | `bool` | `bool` |
+| `and` | `bool bool` | `bool` |
+| `or` | `bool bool` | `bool` |
+| `bytes_len` | `bytes` | `i64` |
+| `bytes_eq` | `bytes bytes` | `bool` |
+| `bytes_concat` | `bytes bytes` | `bytes` |
+| `bytes_at` | `bytes i64` | `bool i64` |
+| `bytes_slice` | `bytes i64 i64` | `bool bytes` |
+| `bytes_of_u8` | `i64` | `bytes` |
+| `str_as_bytes` | `str` | `bytes` |
+| `str_from_bytes` | `bytes` | `bool str` |
+| `bitor` | `i64 i64` | `i64` |
+| `bitxor` | `i64 i64` | `i64` |
+| `bitnot` | `i64` | `i64` |
+| `shl` | `i64 i64` | `i64` |
+| `shr_u` | `i64 i64` | `i64` |
+| `shr_s` | `i64 i64` | `i64` |
+| `buf_new` | `i64 i64` | `bool buf` |
+| `buf_of_bytes` | `bytes` | `buf` |
+| `buf_len` | `buf` | `buf i64` |
+| `buf_get` | `buf i64` | `buf bool i64` |
+| `buf_set` | `buf i64 i64` | `buf bool` |
+| `buf_write` | `buf i64 bytes` | `buf bool` |
+| `buf_read` | `buf i64 i64` | `buf bool bytes` |
+| `buf_freeze` | `buf` | `bytes` |
+
+## Bedrock
+
+| contract | name | in | out | effects | cap law |
+| --- | --- | --- | --- | --- | --- |
+| `binaric.stdout.write/1` | `stdout_write` | `(cap stdout) str` | `(cap stdout)` | `io` | `preserve` |
+| `binaric.kv.get/1` | `kv_get` | `(cap kv) str` | `(cap kv) i64` | `kv` | `preserve` |
+| `binaric.kv.put/1` | `kv_put` | `(cap kv) str i64` | `(cap kv)` | `kv` | `preserve` |
+| `binaric.secret.get/1` | `secret_get` | `(cap secret) str` | `(cap secret) str` | `secret` | `preserve` |
+| `binaric.clock.now_ms/1` | `clock_now_ms` | `(cap clock)` | `(cap clock) i64` | `clock` | `preserve` |
+| `binaric.http.respond/1` | `http_respond` | `(cap http) i64 str` | `(cap http)` | `http` | `preserve` |
+| `binaric.kv.lookup/1` | `kv_lookup` | `(cap kv) str` | `(cap kv) bool i64` | `kv` | `preserve` |
+| `binaric.secret.eq/1` | `secret_eq` | `(cap secret) bytes bytes` | `(cap secret) bool` | `secret` | `preserve` |
+| `binaric.mono.now_ns/1` | `mono_now_ns` | `(cap mono)` | `(cap mono) i64` | `clock` | `preserve` |
+| `binaric.mono.sleep_ms/1` | `sleep_ms` | `(cap mono) i64` | `(cap mono)` | `clock` | `preserve` |
+| `binaric.stream.write/1` | `stream_write` | `(cap stdout) bytes` | `(cap stdout) bool i64` | `io` | `preserve` |
+| `binaric.stderr.write/1` | `stderr_write` | `(cap stderr) bytes` | `(cap stderr) bool i64` | `io` | `preserve` |
+| `binaric.stream.read/1` | `stream_read` | `(cap stdin) i64` | `(cap stdin) bool bytes i64` | `io` | `preserve` |
+| `binaric.trace.emit/1` | `trace_emit` | `(cap log) i64 bytes` | `(cap log)` | `io` | `preserve` |
+| `binaric.stream.close/1` | `stream_close` | `(cap stdout)` | `(sum () ((cap stdout) i64))` | `io` | `destroy stdout` |
+| `binaric.stdin.close/1` | `stdin_close` | `(cap stdin)` | `(sum () ((cap stdin) i64))` | `io` | `destroy stdin` |
+| `binaric.stderr.close/1` | `stderr_close` | `(cap stderr)` | `(sum () ((cap stderr) i64))` | `io` | `destroy stderr` |
+| `binaric.fs.open/1` | `fs_open` | `(cap fs_root) bytes i64` | `(cap fs_root) (sum ((cap file)) (i64))` | `fs` | `mint fs_root -> file` |
+| `binaric.fs.subdir/1` | `fs_subdir` | `(cap fs_root) bytes` | `(cap fs_root) (sum ((cap fs_root)) (i64))` | `fs` | `mint fs_root -> fs_root` |
+| `binaric.fs.root_close/1` | `fs_root_close` | `(cap fs_root)` | `(sum () ((cap fs_root) i64))` | `fs` | `destroy fs_root` |
+| `binaric.fs.read/1` | `fs_read` | `(cap file) i64` | `(cap file) bool bytes i64` | `fs` | `preserve` |
+| `binaric.fs.write/1` | `fs_write` | `(cap file) bytes` | `(cap file) bool i64` | `fs` | `preserve` |
+| `binaric.fs.sync/1` | `fs_sync` | `(cap file)` | `(cap file) bool i64` | `fs` | `preserve` |
+| `binaric.fs.close/1` | `fs_close` | `(cap file)` | `(sum () ((cap file) i64))` | `fs` | `destroy file` |
+| `binaric.fs.stat/1` | `fs_stat` | `(cap fs_root) bytes` | `(cap fs_root) bool i64 i64 i64` | `fs` | `preserve` |
+| `binaric.fs.list/1` | `fs_list` | `(cap fs_root) bytes` | `(cap fs_root) bool bytes i64` | `fs` | `preserve` |
+| `binaric.fs.remove/1` | `fs_remove` | `(cap fs_root) bytes` | `(cap fs_root) bool i64` | `fs` | `preserve` |
+| `binaric.fs.rename/1` | `fs_rename` | `(cap fs_root) bytes bytes` | `(cap fs_root) bool i64` | `fs` | `preserve` |
+| `binaric.fs.mkdir/1` | `fs_mkdir` | `(cap fs_root) bytes` | `(cap fs_root) bool i64` | `fs` | `preserve` |
+| `binaric.net.resolve/1` | `net_resolve` | `(cap dns) bytes` | `(cap dns) bool bytes i64` | `net` | `preserve` |
+| `binaric.net.connect/1` | `net_connect` | `(cap net) bytes i64` | `(cap net) (sum ((cap conn)) (i64))` | `net` | `mint net -> conn` |
+| `binaric.net.listen/1` | `net_listen` | `(cap net) bytes i64` | `(cap net) (sum ((cap listener) i64) (i64))` | `net` | `mint net -> listener` |
+| `binaric.net.accept/1` | `net_accept` | `(cap listener)` | `(cap listener) (sum ((cap conn)) (i64))` | `net` | `mint listener -> conn` |
+| `binaric.net.restrict/1` | `net_restrict` | `(cap net) bytes` | `(cap net) (sum ((cap net_scoped)) (i64))` | `net` | `mint net -> net_scoped` |
+| `binaric.net.scoped_connect/1` | `net_scoped_connect` | `(cap net_scoped) bytes i64` | `(cap net_scoped) (sum ((cap conn)) (i64))` | `net` | `mint net_scoped -> conn` |
+| `binaric.net.scoped_close/1` | `net_scoped_close` | `(cap net_scoped)` | `(sum () ((cap net_scoped) i64))` | `net` | `destroy net_scoped` |
+| `binaric.conn.read/1` | `conn_read` | `(cap conn) i64` | `(cap conn) bool bytes i64` | `net` | `preserve` |
+| `binaric.conn.write/1` | `conn_write` | `(cap conn) bytes` | `(cap conn) bool i64` | `net` | `preserve` |
+| `binaric.conn.close/1` | `conn_close` | `(cap conn)` | `(sum () ((cap conn) i64))` | `net` | `destroy conn` |
+| `binaric.listener.close/1` | `listener_close` | `(cap listener)` | `(sum () ((cap listener) i64))` | `net` | `destroy listener` |
+| `binaric.udp.send/1` | `udp_send` | `(cap net) bytes i64 bytes` | `(cap net) bool i64` | `net` | `preserve` |
+| `binaric.udp.recv/1` | `udp_recv` | `(cap net) bytes i64 i64 i64` | `(cap net) bool bytes bytes i64 i64` | `net` | `preserve` |
+| `binaric.crypto.random_bytes/1` | `random_bytes` | `(cap public_rng) i64` | `(cap public_rng) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.sha256/1` | `sha256` | `bytes` | `bytes` | `crypto` | `preserve` |
+| `binaric.crypto.keygen_mldsa87/1` | `keygen_mldsa87` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:ml_dsa_87) bytes) (i64))` | `crypto` | `mint key_rng -> key:ml_dsa_87` |
+| `binaric.crypto.sign_mldsa87/1` | `sign_mldsa87` | `(cap key:ml_dsa_87) bytes` | `(cap key:ml_dsa_87) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.verify_mldsa87/1` | `verify_mldsa87` | `bytes bytes bytes` | `bool` | `crypto` | `preserve` |
+| `binaric.crypto.key_destroy_mldsa87/1` | `key_destroy_mldsa87` | `(cap key:ml_dsa_87)` | `(sum () ((cap key:ml_dsa_87) i64))` | `crypto` | `destroy key:ml_dsa_87` |
+| `binaric.crypto.keygen_ed25519/1` | `keygen_ed25519` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:ed25519) bytes) (i64))` | `crypto` | `mint key_rng -> key:ed25519` |
+| `binaric.crypto.sign_ed25519/1` | `sign_ed25519` | `(cap key:ed25519) bytes` | `(cap key:ed25519) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.verify_ed25519/1` | `verify_ed25519` | `bytes bytes bytes` | `bool` | `crypto` | `preserve` |
+| `binaric.crypto.key_destroy_ed25519/1` | `key_destroy_ed25519` | `(cap key:ed25519)` | `(sum () ((cap key:ed25519) i64))` | `crypto` | `destroy key:ed25519` |
+| `binaric.crypto.keygen_aes256gcm/1` | `keygen_aes256gcm` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:aes_256_gcm)) (i64))` | `crypto` | `mint key_rng -> key:aes_256_gcm` |
+| `binaric.crypto.aead_seal_aes256gcm/1` | `aead_seal_aes256gcm` | `(cap key:aes_256_gcm) (cap nonce_counter) bytes bytes` | `(cap key:aes_256_gcm) (cap nonce_counter) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.aead_open_aes256gcm/1` | `aead_open_aes256gcm` | `(cap key:aes_256_gcm) bytes bytes` | `(cap key:aes_256_gcm) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.key_destroy_aes256gcm/1` | `key_destroy_aes256gcm` | `(cap key:aes_256_gcm)` | `(sum () ((cap key:aes_256_gcm) i64))` | `crypto` | `destroy key:aes_256_gcm` |
+| `binaric.crypto.keygen_hmac_sha256/1` | `keygen_hmac_sha256` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:hmac_sha256)) (i64))` | `crypto` | `mint key_rng -> key:hmac_sha256` |
+| `binaric.crypto.hmac_sha256_sign/1` | `hmac_sha256_sign` | `(cap key:hmac_sha256) bytes` | `(cap key:hmac_sha256) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.hmac_sha256_verify/1` | `hmac_sha256_verify` | `(cap key:hmac_sha256) bytes bytes` | `(cap key:hmac_sha256) bool` | `crypto` | `preserve` |
+| `binaric.crypto.key_destroy_hmac_sha256/1` | `key_destroy_hmac_sha256` | `(cap key:hmac_sha256)` | `(sum () ((cap key:hmac_sha256) i64))` | `crypto` | `destroy key:hmac_sha256` |
+| `binaric.ota.apply/1` | `ota_apply` | `(cap ota) bytes` | `(cap ota) bool i64` | `hw` | `preserve` |
+| `binaric.tls.connect/1` | `tls_connect` | `(cap conn) bytes` | `(cap conn) (sum ((cap tls)) (i64))` | `net crypto` | `mint conn -> tls` |
+| `binaric.tls.accept/1` | `tls_accept` | `(cap conn)` | `(cap conn) (sum ((cap tls)) (i64))` | `net crypto` | `mint conn -> tls` |
+| `binaric.tls.read/1` | `tls_read` | `(cap tls) i64` | `(cap tls) bool bytes i64` | `net crypto` | `preserve` |
+| `binaric.tls.write/1` | `tls_write` | `(cap tls) bytes` | `(cap tls) bool i64` | `net crypto` | `preserve` |
+| `binaric.tls.close/1` | `tls_close` | `(cap tls)` | `(sum () ((cap tls) i64))` | `net crypto` | `destroy tls` |
+| `binaric.chan.new/1` | `chan_new` | `(cap sched)` | `(cap sched) (sum ((cap tx) (cap rx)) (i64))` | `sched` | `mint sched -> tx, rx` |
+| `binaric.chan.tx_dup/1` | `tx_dup` | `(cap tx)` | `(cap tx) (sum ((cap tx)) (i64))` | `sched` | `mint tx -> tx` |
+| `binaric.chan.send/1` | `chan_send` | `(cap tx) bytes` | `(cap tx) bool i64` | `sched` | `preserve` |
+| `binaric.chan.recv/1` | `chan_recv` | `(cap rx)` | `(cap rx) bool bytes i64` | `sched` | `preserve` |
+| `binaric.chan.tx_close/1` | `tx_close` | `(cap tx)` | `(sum () ((cap tx) i64))` | `sched` | `destroy tx` |
+| `binaric.chan.rx_close/1` | `rx_close` | `(cap rx)` | `(sum () ((cap rx) i64))` | `sched` | `destroy rx` |
+| `binaric.env.get/1` | `env_get` | `(cap env) bytes` | `(cap env) bool bytes` | `env` | `preserve` |
+| `binaric.proc.spawn/1` | `proc_spawn` | `(cap proc) bytes bytes bytes` | `(cap proc) (sum ((cap child)) (i64))` | `proc` | `mint proc -> child` |
+| `binaric.child.write/1` | `child_write` | `(cap child) bytes` | `(cap child) bool i64` | `proc` | `preserve` |
+| `binaric.child.close_stdin/1` | `child_close_stdin` | `(cap child)` | `(cap child) bool i64` | `proc` | `preserve` |
+| `binaric.child.read/1` | `child_read` | `(cap child) i64` | `(cap child) bool bytes i64` | `proc` | `preserve` |
+| `binaric.child.kill/1` | `child_kill` | `(cap child)` | `(cap child) bool i64` | `proc` | `preserve` |
+| `binaric.child.wait/1` | `child_wait` | `(cap child)` | `(sum (i64) ((cap child) i64))` | `proc` | `destroy child` |
+
+## Peripheral
+
+| contract | name | cap | in | out | effects | cap law |
+| --- | --- | --- | --- | --- | --- | --- |
+| `binaric.hw.gpio_set/1` | `gpio_set` | `(cap pin:<n>)` | `(cap pin:<n>) bool` | `(cap pin:<n>)` | `hw` | `preserve` |
+| `binaric.hw.gpio_get/1` | `gpio_get` | `(cap pin:<n>)` | `(cap pin:<n>)` | `(cap pin:<n>) bool` | `hw` | `preserve` |
+| `binaric.hw.pwm_set/1` | `pwm_set` | `(cap pwm:<n>)` | `(cap pwm:<n>) i64 i64` | `(cap pwm:<n>) bool i64` | `hw` | `preserve` |
+| `binaric.hw.i2c_xfer/1` | `i2c_xfer` | `(cap i2c:<n>)` | `(cap i2c:<n>) i64 bytes i64` | `(cap i2c:<n>) bool bytes i64` | `hw` | `preserve` |
+| `binaric.hw.spi_xfer/1` | `spi_xfer` | `(cap spi:<n>)` | `(cap spi:<n>) bytes` | `(cap spi:<n>) bool bytes i64` | `hw` | `preserve` |
+| `binaric.hw.tone_play/1` | `tone_play` | `(cap audio:<n>)` | `(cap audio:<n>) i64 i64 i64` | `(cap audio:<n>) bool i64` | `hw` | `preserve` |
+| `binaric.hw.led_write/1` | `led_write` | `(cap led:<n>)` | `(cap led:<n>) bytes` | `(cap led:<n>) bool i64` | `hw` | `preserve` |
+| `binaric.hw.touch_read/1` | `touch_read` | `(cap touch:<n>)` | `(cap touch:<n>)` | `(cap touch:<n>) bool i64 i64 i64 i64` | `hw` | `preserve` |
+| `binaric.hw.fill_rect/1` | `fill_rect` | `(cap display:<n>)` | `(cap display:<n>) i64 i64 i64 i64 i64` | `(cap display:<n>) bool i64` | `hw` | `preserve` |
+| `binaric.hw.file_read/1` | `file_read` | `(cap dir:<n>)` | `(cap dir:<n>) str i64 i64` | `(cap dir:<n>) bool bytes i64` | `hw` | `preserve` |
+| `binaric.hw.file_write/1` | `file_write` | `(cap dir:<n>)` | `(cap dir:<n>) str bytes` | `(cap dir:<n>) bool i64` | `hw` | `preserve` |
+| `binaric.hw.draw_text/1` | `draw_text` | `(cap display:<n>)` | `(cap display:<n>) i64 i64 str i64 i64 i64` | `(cap display:<n>) bool i64` | `hw` | `preserve` |
+<!-- /binaric:inventory -->
+
+<!-- binaric:fixtures -->
+These programs are the source the checker runs. A line `; teaches:` is the caption.
+
+### hello_loop.sexpr
+
+```sexpr
+; teaches: theta and gamma thread a stdout cap. n=3 prints hello, world, hello. The false gamma branch runs first.
+(program [io] ((%0 i64) (%1 (cap stdout))) -> ((cap stdout))
+  (%zero (const i64 0))
+  (%has_iters (prim lt %zero %0))
+  (%out
+    (gamma %has_iters ((%g_n i64 %0) (%g_out (cap stdout) %1)) -> ((cap stdout))
+      (branch false ((%f0 i64) (%f1 (cap stdout))) -> ((cap stdout))
+        (results %f1))
+      (branch true ((%t_n i64) (%t_out (cap stdout))) -> ((cap stdout))
+        (%t_zero (const i64 0))
+        ((%f_n %f_i %f_end)
+          (theta ((%l_n i64 %t_n) (%l_i i64 %t_zero) (%l_out (cap stdout) %t_out))
+            (%k1 (const i64 1))
+            (%k0 (const i64 0))
+            (%lsb (prim bitand %l_i %k1))
+            (%is_even (prim eq %lsb %k0))
+            (%b_res
+              (gamma %is_even ((%b_in (cap stdout) %l_out)) -> ((cap stdout))
+                (branch false ((%w_in (cap stdout))) -> ((cap stdout))
+                  (%sw (const str "world"))
+                  (%w_out (bedrock stdout_write %w_in %sw))
+                  (results %w_out))
+                (branch true ((%h_in (cap stdout))) -> ((cap stdout))
+                  (%sh (const str "hello"))
+                  (%h_out (bedrock stdout_write %h_in %sh))
+                  (results %h_out))))
+            (%next_i (prim add %l_i %k1))
+            (%cont (prim lt %next_i %l_n))
+            (results %cont %l_n %next_i %b_res)))
+        (results %f_end))))
+  (results %out))
+```
+
+### if_flag.sexpr
+
+```sexpr
+; teaches: if is gamma with the else region first. Both arms thread the stdout cap. true prints hello, false prints world.
+(program [io] ((%flag bool) (%out (cap stdout))) -> ((cap stdout))
+  (%out2
+    (if %flag
+      (then
+        (%hi (const str "hello"))
+        (%w (bedrock stdout_write %out %hi))
+        (results %w))
+      (else
+        (%wo (const str "world"))
+        (%w (bedrock stdout_write %out %wo))
+        (results %w))))
+  (results %out2))
+```
+
+### par_pure.sexpr
+
+```sexpr
+; teaches: par branches take disjoint inputs. n=6 returns 7, 36, 5 in branch order.
+(program [] ((%n i64)) -> (i64 i64 i64)
+  (%one (const i64 1))
+  ((%a %b %c)
+    (par
+      (branch
+        (%s (prim add %n %one))
+        (results %s))
+      (branch
+        (%d (prim mul %n %n))
+        (%e (prim sub %n %one))
+        (results %d %e))))
+  (results %a %b %c))
+```
+
+### close_stdout.sexpr
+
+```sexpr
+; teaches: stream_close consumes the stdout cap and returns a linear sum. Tag 0 is empty success.
+(program [io] ((%out (cap stdout))) -> ((sum () ((cap stdout) i64)))
+  (%closed (bedrock stream_close %out))
+  (results %closed))
+```
+
+### write_hi.sexpr
+
+```sexpr
+; teaches: callee. Takes the stdout cap, writes hi, and returns the cap.
+(program [io] ((%out (cap stdout))) -> ((cap stdout))
+  (%msg (const str "hi"))
+  (%out2 (bedrock stdout_write %out %msg))
+  (results %out2))
+```
+
+### call_write_hi.sexpr
+
+```sexpr
+; teaches: caller passes the stdout cap into @write_hi and gets it back. The callee body stays in the store.
+(program [io] ((%out (cap stdout))) -> ((cap stdout))
+  (%out2 (call @write_hi %out))
+  (results %out2))
+```
+
+### pipeline.sexpr
+
+```sexpr
+; teaches: par, match, and inject. The producer sends 0x61 then 0x62 and closes Tx. The third recv is 32 (EPIPE). Both close sums are tag 0. The failure arm builds empty success with inject tag 0.
+(program [sched] ((%s (cap sched))) -> ((cap sched) bytes bytes i64 (sum () ((cap tx) i64)) (sum () ((cap rx) i64)))
+  ((%s1 %ch) (bedrock chan_new %s))
+  ((%d0 %d1 %e2 %tc %rc)
+    (match %ch
+      (arm 0 (%tx %rx)
+        ((%tc0 %a %b %e %rc0)
+          (par
+            (branch
+              (%ma (const bytes #x"61"))
+              ((%tx1 %ok1 %er1) (bedrock chan_send %tx %ma))
+              (%mb (const bytes #x"62"))
+              ((%tx2 %ok2 %er2) (bedrock chan_send %tx1 %mb))
+              (%c (bedrock tx_close %tx2))
+              (results %c))
+            (branch
+              ((%rx1 %k0 %g0 %x0) (bedrock chan_recv %rx))
+              ((%rx2 %k1 %g1 %x1) (bedrock chan_recv %rx1))
+              ((%rx3 %k2 %g2 %x2) (bedrock chan_recv %rx2))
+              (%r (bedrock rx_close %rx3))
+              (results %g0 %g1 %x2 %r))))
+        (results %a %b %e %tc0 %rc0))
+      (arm 1 (%err)
+        (%nb (const bytes #x""))
+        (%nt (inject (sum () ((cap tx) i64)) 0))
+        (%nr (inject (sum () ((cap rx) i64)) 0))
+        (results %nb %nb %err %nt %nr))))
+  (results %s1 %d0 %d1 %e2 %tc %rc))
+```
+<!-- /binaric:fixtures -->

@@ -1,0 +1,5 @@
+; teaches: callee. Takes the stdout cap, writes hi, and returns the cap.
+(program [io] ((%out (cap stdout))) -> ((cap stdout))
+  (%msg (const str "hi"))
+  (%out2 (bedrock stdout_write %out %msg))
+  (results %out2))

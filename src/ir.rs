@@ -155,6 +155,15 @@ pub enum ResourceId {
     Tx,
     /// `Cap<Rx>`: the receiving end of a channel (v0.9b). Minted by `chan_new`.
     Rx,
+    /// `Cap<Env>`: read-only access to the host's allowlisted environment snapshot (v0.10).
+    /// A root cap, granted at entry; it cannot be destroyed.
+    Env,
+    /// `Cap<Proc>`: authority to start allowlisted programs (v0.10). A root cap, granted at
+    /// entry; it cannot be destroyed.
+    Proc,
+    /// `Cap<Child>`: one running child process and its stdin/stdout pipes (v0.10). Minted by
+    /// `proc_spawn`; destroyed by `child_wait`.
+    Child,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -202,6 +211,9 @@ impl ResourceId {
         ResourceId::Sched,
         ResourceId::Tx,
         ResourceId::Rx,
+        ResourceId::Env,
+        ResourceId::Proc,
+        ResourceId::Child,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -234,6 +246,9 @@ impl ResourceId {
             ResourceId::Sched => CapWire::Simple(21),
             ResourceId::Tx => CapWire::Simple(22),
             ResourceId::Rx => CapWire::Simple(23),
+            ResourceId::Env => CapWire::Simple(24),
+            ResourceId::Proc => CapWire::Simple(25),
+            ResourceId::Child => CapWire::Simple(26),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -303,6 +318,9 @@ impl ResourceId {
             21 => Some(ResourceId::Sched),
             22 => Some(ResourceId::Tx),
             23 => Some(ResourceId::Rx),
+            24 => Some(ResourceId::Env),
+            25 => Some(ResourceId::Proc),
+            26 => Some(ResourceId::Child),
             _ => None,
         }
     }
@@ -394,6 +412,9 @@ impl ResourceId {
             ResourceId::Sched => "sched",
             ResourceId::Tx => "tx",
             ResourceId::Rx => "rx",
+            ResourceId::Env => "env",
+            ResourceId::Proc => "proc",
+            ResourceId::Child => "child",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -427,6 +448,9 @@ impl ResourceId {
             "sched" => Some(ResourceId::Sched),
             "tx" => Some(ResourceId::Tx),
             "rx" => Some(ResourceId::Rx),
+            "env" => Some(ResourceId::Env),
+            "proc" => Some(ResourceId::Proc),
+            "child" => Some(ResourceId::Child),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -503,6 +527,10 @@ impl EffectMask {
     pub const RAW: Self = Self(1 << 9);
     /// Channels and tasks (v0.9b): `Cap<Sched>`, `Cap<Tx>`, `Cap<Rx>` and `spawn`.
     pub const SCHED: Self = Self(1 << 10);
+    /// Processes (v0.10): `Cap<Proc>` and `Cap<Child>`; start allowlisted programs.
+    pub const PROC: Self = Self(1 << 11);
+    /// Environment (v0.10): `Cap<Env>`; read allowlisted environment variables.
+    pub const ENV: Self = Self(1 << 12);
     pub const ALL_KNOWN_BITS: u64 = Self::IO.0
         | Self::KV.0
         | Self::SECRET.0
@@ -513,7 +541,9 @@ impl EffectMask {
         | Self::CRYPTO.0
         | Self::HW.0
         | Self::RAW.0
-        | Self::SCHED.0;
+        | Self::SCHED.0
+        | Self::PROC.0
+        | Self::ENV.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -781,6 +811,44 @@ impl PrimOp {
             _ => None,
         }
     }
+
+    /// Wire-code order. `from_wire_code` is the same list; the skill inventory walks this.
+    pub const ALL: &'static [PrimOp] = &[
+        PrimOp::Add,
+        PrimOp::Sub,
+        PrimOp::Mul,
+        PrimOp::BitAnd,
+        PrimOp::Eq,
+        PrimOp::Lt,
+        PrimOp::StrEq,
+        PrimOp::StrConcat,
+        PrimOp::I64ToStr,
+        PrimOp::Not,
+        PrimOp::And,
+        PrimOp::Or,
+        PrimOp::BytesLen,
+        PrimOp::BytesEq,
+        PrimOp::BytesConcat,
+        PrimOp::BytesAt,
+        PrimOp::BytesSlice,
+        PrimOp::BytesOfU8,
+        PrimOp::StrAsBytes,
+        PrimOp::StrFromBytes,
+        PrimOp::BitOr,
+        PrimOp::BitXor,
+        PrimOp::BitNot,
+        PrimOp::Shl,
+        PrimOp::ShrU,
+        PrimOp::ShrS,
+        PrimOp::BufNew,
+        PrimOp::BufOfBytes,
+        PrimOp::BufLen,
+        PrimOp::BufGet,
+        PrimOp::BufSet,
+        PrimOp::BufWrite,
+        PrimOp::BufRead,
+        PrimOp::BufFreeze,
+    ];
 }
 
 pub const FS_O_READ: i64 = 1;
@@ -881,6 +949,13 @@ pub enum BedrockId {
     ChanRecv,
     TxClose,
     RxClose,
+    EnvGet,
+    ProcSpawn,
+    ChildWrite,
+    ChildCloseStdin,
+    ChildRead,
+    ChildKill,
+    ChildWait,
 }
 
 impl BedrockId {
@@ -957,6 +1032,13 @@ impl BedrockId {
         BedrockId::ChanRecv,
         BedrockId::TxClose,
         BedrockId::RxClose,
+        BedrockId::EnvGet,
+        BedrockId::ProcSpawn,
+        BedrockId::ChildWrite,
+        BedrockId::ChildCloseStdin,
+        BedrockId::ChildRead,
+        BedrockId::ChildKill,
+        BedrockId::ChildWait,
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1033,6 +1115,13 @@ impl BedrockId {
             BedrockId::ChanRecv => "chan_recv",
             BedrockId::TxClose => "tx_close",
             BedrockId::RxClose => "rx_close",
+            BedrockId::EnvGet => "env_get",
+            BedrockId::ProcSpawn => "proc_spawn",
+            BedrockId::ChildWrite => "child_write",
+            BedrockId::ChildCloseStdin => "child_close_stdin",
+            BedrockId::ChildRead => "child_read",
+            BedrockId::ChildKill => "child_kill",
+            BedrockId::ChildWait => "child_wait",
         }
     }
 
@@ -1121,6 +1210,13 @@ impl BedrockId {
             BedrockId::ChanRecv => "binaric.chan.recv/1",
             BedrockId::TxClose => "binaric.chan.tx_close/1",
             BedrockId::RxClose => "binaric.chan.rx_close/1",
+            BedrockId::EnvGet => "binaric.env.get/1",
+            BedrockId::ProcSpawn => "binaric.proc.spawn/1",
+            BedrockId::ChildWrite => "binaric.child.write/1",
+            BedrockId::ChildCloseStdin => "binaric.child.close_stdin/1",
+            BedrockId::ChildRead => "binaric.child.read/1",
+            BedrockId::ChildKill => "binaric.child.kill/1",
+            BedrockId::ChildWait => "binaric.child.wait/1",
         }
     }
 
@@ -1171,7 +1267,20 @@ impl BedrockId {
             | BedrockId::TlsRead
             | BedrockId::TlsWrite
             | BedrockId::ChanSend
-            | BedrockId::ChanRecv => CapLaw::Preserve,
+            | BedrockId::ChanRecv
+            | BedrockId::EnvGet
+            | BedrockId::ChildWrite
+            | BedrockId::ChildCloseStdin
+            | BedrockId::ChildRead
+            | BedrockId::ChildKill => CapLaw::Preserve,
+            BedrockId::ProcSpawn => CapLaw::MintDerived {
+                parent: ResourceId::Proc,
+                child: ResourceId::Child,
+            },
+            // The success arm carries the exit status (a copy value), not `()`.
+            BedrockId::ChildWait => CapLaw::Destroy {
+                target: ResourceId::Child,
+            },
             BedrockId::ChanNew => CapLaw::MintDerived2 {
                 parent: ResourceId::Sched,
                 children: [ResourceId::Tx, ResourceId::Rx],
@@ -1388,6 +1497,18 @@ impl BedrockId {
             BedrockId::TxDup | BedrockId::TxClose => vec![Type::Cap(ResourceId::Tx)],
             BedrockId::ChanSend => vec![Type::Cap(ResourceId::Tx), Type::Bytes],
             BedrockId::ChanRecv | BedrockId::RxClose => vec![Type::Cap(ResourceId::Rx)],
+            BedrockId::EnvGet => vec![Type::Cap(ResourceId::Env), Type::Bytes],
+            BedrockId::ProcSpawn => vec![
+                Type::Cap(ResourceId::Proc),
+                Type::Bytes,
+                Type::Bytes,
+                Type::Bytes,
+            ],
+            BedrockId::ChildWrite => vec![Type::Cap(ResourceId::Child), Type::Bytes],
+            BedrockId::ChildRead => vec![Type::Cap(ResourceId::Child), Type::I64],
+            BedrockId::ChildCloseStdin | BedrockId::ChildKill | BedrockId::ChildWait => {
+                vec![Type::Cap(ResourceId::Child)]
+            }
         }
     }
 
@@ -1597,6 +1718,18 @@ impl BedrockId {
             ],
             BedrockId::TxClose => vec![close_sum(ResourceId::Tx)],
             BedrockId::RxClose => vec![close_sum(ResourceId::Rx)],
+            BedrockId::EnvGet => vec![Type::Cap(ResourceId::Env), Type::Bool, Type::Bytes],
+            BedrockId::ProcSpawn => vec![Type::Cap(ResourceId::Proc), open_sum(ResourceId::Child)],
+            BedrockId::ChildWrite | BedrockId::ChildCloseStdin | BedrockId::ChildKill => {
+                vec![Type::Cap(ResourceId::Child), Type::Bool, Type::I64]
+            }
+            BedrockId::ChildRead => vec![
+                Type::Cap(ResourceId::Child),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::ChildWait => vec![child_wait_sum()],
         }
     }
 
@@ -1671,6 +1804,14 @@ impl BedrockId {
             | BedrockId::ChanRecv
             | BedrockId::TxClose
             | BedrockId::RxClose => EffectMask::SCHED,
+            // v0.10 environment and processes.
+            BedrockId::EnvGet => EffectMask::ENV,
+            BedrockId::ProcSpawn
+            | BedrockId::ChildWrite
+            | BedrockId::ChildCloseStdin
+            | BedrockId::ChildRead
+            | BedrockId::ChildKill
+            | BedrockId::ChildWait => EffectMask::PROC,
         }
     }
 
@@ -1800,10 +1941,24 @@ impl BedrockId {
                     vec![Type::Cap(target)],
                     "Destroy BedrockId::{self:?} inputs must be [Cap({target:?})]"
                 );
+                // The success arm may carry copy values (v0.10 `child_wait`: the exit
+                // status); the cap is gone either way, so it must hold nothing linear.
+                let [Type::Sum(variants)] = outputs.as_slice() else {
+                    panic!("Destroy BedrockId::{self:?} must return exactly one Sum");
+                };
                 assert_eq!(
-                    outputs,
-                    vec![Type::Sum(vec![vec![], vec![Type::Cap(target), Type::I64],])],
-                    "Destroy BedrockId::{self:?} outputs must be Sum<(), (Cap({target:?}), I64)>"
+                    variants.len(),
+                    2,
+                    "Destroy BedrockId::{self:?} sum must have 2 variants"
+                );
+                assert!(
+                    variants[0].iter().all(|t| !t.is_linear()),
+                    "Destroy BedrockId::{self:?} success arm must hold only copy values"
+                );
+                assert_eq!(
+                    variants[1],
+                    vec![Type::Cap(target), Type::I64],
+                    "Destroy BedrockId::{self:?} failure arm must be (Cap({target:?}), I64)"
                 );
             }
         }
@@ -1901,6 +2056,14 @@ impl NodeKind {
             _ => None,
         }
     }
+}
+
+/// The `child_wait` result (v0.10): `Sum[(I64 status), (Cap<Child>, I64 err)]`.
+pub fn child_wait_sum() -> Type {
+    Type::Sum(vec![
+        vec![Type::I64],
+        vec![Type::Cap(ResourceId::Child), Type::I64],
+    ])
 }
 
 /// Inputs of a v0.9b `spawn` with argument types `arg_types`: `Cap<Sched>`, then the args.

@@ -168,6 +168,12 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::SCHED) {
         out.push("sched".to_string());
     }
+    if mask.contains(EffectMask::PROC) {
+        out.push("proc".to_string());
+    }
+    if mask.contains(EffectMask::ENV) {
+        out.push("env".to_string());
+    }
     out
 }
 

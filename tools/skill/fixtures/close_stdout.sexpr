@@ -1,0 +1,4 @@
+; teaches: stream_close consumes the stdout cap and returns a linear sum. Tag 0 is empty success.
+(program [io] ((%out (cap stdout))) -> ((sum () ((cap stdout) i64)))
+  (%closed (bedrock stream_close %out))
+  (results %closed))

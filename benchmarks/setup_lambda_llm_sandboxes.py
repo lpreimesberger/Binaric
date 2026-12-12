@@ -51,69 +51,32 @@ def run_cmd(
     return res
 
 
-# ==============================================================================
-# Concise, honest Binaric guides (specific to Cloud Lambda S-expr & Store CLI)
-# ==============================================================================
+# Language reference comes from `binaric skill`. These notes are the trial harness only.
+LAMBDA_EFFECTS = "io,kv,secret,clock,http"
 
-GUIDE_LAMBDA_FEATURE = f"""# Binaric Cloud Lambda Reference (`v0.4`)
+LAMBDA_COMMANDS = """## Trial commands
 
-Binary: `{BINARIC_BIN}`
-Commands (pass `--store .binaric`):
-- `store list --store .binaric --compact` — list named subgraphs (`name  hash_12  effects  deps`)
-- `store show <name> --store .binaric` — print JSON with `hash`, `effects`, `deps`, and canonical `sexpr`
-- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store S-expr from stdin `-`
-- `store propagate (<caller>|--all) (<old_hash>|<name>@prev) <new_or_name> [--only-compatible] --store .binaric --compact` — rewrite `Call` refs without copying 64-hex hashes
-- `cloud audit <target> [--store .binaric] [--allow <effs>] [--deny <effs>]` — transitive CBOM audit & effect policy check
-- `cloud invoke <target> --store .binaric --path /hit --query key=home --api-key k1 --secret API_KEY=k1 --clock-ms 1700000000000`
-- `cloud serve <target> --store .binaric --host 127.0.0.1 --port 0 --max-requests 8 --secret API_KEY=k1 --clock-ms 1700000000000`
-
-S-Expr Rules (`v0.4`):
-- Exact effects allowed: `[]` (pure), `io`, `kv`, `secret`, `clock`, `http`.
-- Exact prims: `add`, `sub`, `mul`, `bitand`, `eq`, `lt`, `str_eq`, `str_concat`, `i64_to_str`, `not`, `and`, `or`.
-- Exact bedrocks: `stdout_write`, `kv_get`, `kv_put`, `secret_get`, `clock_now_ms`, `http_respond`.
-- Store calls omit full hash/signature when resolving against `.binaric`: `((%sec1 %ok) (call @auth_check %sec %provided))` or `(call #<12hex> %args...)`!
-- Auto-capturing conditional sugar: `(if %cond (then ... (results ...)) (else ... (results ...)))` automatically captures outer vars/caps (infers result types from `then`). Every branch must thread linear `(cap ...)` tokens cleanly once; flat bindings only (`(%x (prim ...))`).
+`store list|show|put|propagate` and `cloud audit|invoke|serve` take `--store .binaric`.
+`store propagate (<caller>|--all|--match <glob>) (<old_hash>|<name>@prev) <new> [--only-compatible]`
+`cloud invoke <target> --store .binaric --path /hit --query key=home --api-key k1 --secret API_KEY=k1 --clock-ms 1700000000000`
+`cloud serve <target> --store .binaric --host 127.0.0.1 --port 0 --max-requests 8 --secret API_KEY=k1 --clock-ms 1700000000000`
 """
 
-GUIDE_LAMBDA_FLEET = f"""# Binaric Cloud Fleet & Store Propagation Reference (`v0.4`)
+FLEET_NOTE = """## Fleet signatures
 
-Binary: `{BINARIC_BIN}`
-Commands (pass `--store .binaric`):
-- `store list --store .binaric --compact` — list all subgraphs, 12-char hashes, `[effects]`, and `deps=[...]`
-- `store show <name> --store .binaric` — inspect canonical S-expr, hash, and `deps`
-- `store put - --name <name> --store .binaric --compact <<'EOF' ... EOF` — verify & store updated callee S-expr from stdin `-`
-- `store propagate (<caller>|--all|--match <glob>) (<old_hash>|<name>@prev) <new_or_name> [--only-compatible] --store .binaric --compact`
-  - Upgrades matching callers automatically (`<name>@prev` refers to the previous version before `store put`); `--only-compatible` skips `EffectViolation` callers safely!
-- `cloud audit <target> --store .binaric [--allow <effs>] [--deny <effs>]` — check transitive capabilities
-- `cloud invoke <target> --store .binaric --path /hit --query key=home --api-key k1 --secret API_KEY=k1 --clock-ms 1700000000000`
-
-S-Expr & Signature Notes (`v0.4`):
-- Keep callee signatures identical so `store propagate` updates callers without editing any caller graph!
-- `bump_counter` signature: `((%out (cap stdout)) (%kv (cap kv)) (%key str)) -> ((cap stdout) (cap kv) i64)`.
-  - `[kv]` variant returns `%out` untouched (`public_01..06` have `[kv clock http]` and forbid `io`/`secret`).
-  - `[io kv]` variant calls `(bedrock stdout_write %out %msg)` (`private_01..06` allow `io`).
-- Use boolean prims **`not`**, **`and`**, **`or`** directly in `auth_check` (`(%ok (prim and %non_empty %any_match))`).
+Keep callee signatures identical so `store propagate` updates callers.
+`bump_counter` is `((%out (cap stdout)) (%kv (cap kv)) (%key str)) -> ((cap stdout) (cap kv) i64)`.
+The `[kv]` variant returns `%out` untouched. The `[io kv]` variant may call `stdout_write`.
 """
 
-GUIDE_LAMBDA_GREENFIELD = f"""# Binaric Greenfield HTTP Lambda Reference (`v0.4`)
 
-Binary: `{BINARIC_BIN}`
-Commands:
-- `{BINARIC_BIN} check webhook_gate.sexpr` — verify types, linear capabilities, effects, BLAKE3 hash
-- `{BINARIC_BIN} cloud audit webhook_gate.sexpr` — inspect CBOM
-- `{BINARIC_BIN} cloud invoke webhook_gate.sexpr --path /dispatch --query key=alpha --api-key tok99 --secret WEBHOOK_TOKEN=tok99 --clock-ms 1700000000000`
-- `{BINARIC_BIN} cloud serve webhook_gate.sexpr --host 127.0.0.1 --port 0 --max-requests 6 --secret WEBHOOK_TOKEN=tok99 --clock-ms 1700000000000`
-
-HTTP Arg Binding (`CloudRuntime`):
-- `Cap` parameters can appear in any order: `(cap stdout)`, `(cap kv)`, `(cap secret)`, `(cap clock)`, `(cap http)`.
-- `str` parameters map in positional order of `str` args to:
-  - 1st `str`: request `path` (e.g. `"/health"` or `"/dispatch"`)
-  - 2nd `str`: query parameter `key` (`?key=...`, defaults to `"default"`)
-  - 3rd `str`: `X-Api-Key` header (or `""` if absent)
-- Auto-capturing conditionals: `(if %cond (then ... (results ...)) (else ... (results ...)))` automatically captures outer vars & linear caps across arbitrary nesting and infers output types from `then` (no manual `gamma`/`cap_bind` boilerplate!). Both `then` and `else` must consume/return every linear `(cap ...)` identically; one flat op per binding (`(%v (prim ...))`).
-- Exact prims: `add`, `sub`, `mul`, `bitand`, `eq`, `lt`, `str_eq`, `str_concat`, `i64_to_str`, `not`, `and`, `or`.
-- Exact bedrocks: `(bedrock secret_get %sec %name)`, `(bedrock kv_get %kv %k)`, `(bedrock kv_put %kv %k %val)`, `(bedrock clock_now_ms %clk)`, `(bedrock stdout_write %out %msg)`, `(bedrock http_respond %http %status_i64 %body_str)`.
-"""
+def language_guide(effects: str, note: str = "") -> str:
+    res = run_cmd([str(BINARIC_BIN), "skill", "--guide", "--effects", effects])
+    text = res.stdout if res.stdout.endswith("\n") else res.stdout + "\n"
+    body = f"Binary: `{BINARIC_BIN}`\n\n{text}\n{LAMBDA_COMMANDS}"
+    if note:
+        body += "\n" + note.strip() + "\n"
+    return body
 
 
 # ==============================================================================
@@ -431,7 +394,7 @@ def setup_trial_d(tier_dir: Path) -> None:
     d = base / "binaric"
     d.mkdir(parents=True, exist_ok=True)
     (d / "TASK.md").write_text(TRIAL_D_TASK, encoding="utf-8")
-    (d / "BINARIC_GUIDE.md").write_text(GUIDE_LAMBDA_FEATURE, encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide(LAMBDA_EFFECTS), encoding="utf-8")
     run_cmd([str(BINARIC_BIN), "cloud", "init-demo", "--store", ".binaric"], cwd=d)
     (d / "verify.py").write_text(
         make_trial_d_verifier(
@@ -652,7 +615,9 @@ print(json.dumps({"status": out["status"], "body": out["body"], "stdout": lines}
     db = base / "binaric"
     db.mkdir(parents=True, exist_ok=True)
     (db / "TASK.md").write_text(TRIAL_E_TASK, encoding="utf-8")
-    (db / "BINARIC_GUIDE.md").write_text(GUIDE_LAMBDA_FLEET, encoding="utf-8")
+    (db / "BINARIC_GUIDE.md").write_text(
+        language_guide(LAMBDA_EFFECTS, FLEET_NOTE), encoding="utf-8"
+    )
 
     auth_src = r'''(program [secret] ((%sec (cap secret)) (%provided str)) -> ((cap secret) bool)
   (%key (const str "API_KEY"))
@@ -1053,7 +1018,7 @@ def setup_trial_f(tier_dir: Path) -> None:
     d = base / "binaric"
     d.mkdir(parents=True, exist_ok=True)
     (d / "TASK.md").write_text(make_trial_f_task("webhook_gate.sexpr", cli_note_binaric), encoding="utf-8")
-    (d / "BINARIC_GUIDE.md").write_text(GUIDE_LAMBDA_GREENFIELD, encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide(LAMBDA_EFFECTS), encoding="utf-8")
     (d / "webhook_gate.sexpr").write_text(
         "; TODO: implement webhook_gate committed S-expression\n", encoding="utf-8"
     )

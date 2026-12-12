@@ -787,6 +787,8 @@ fn parse_effect_list(tokens: &[Tok], pos: &mut usize) -> Result<EffectMask, Stri
                     "hw" => mask = mask.union(EffectMask::HW),
                     "raw" => mask = mask.union(EffectMask::RAW),
                     "sched" => mask = mask.union(EffectMask::SCHED),
+                    "proc" => mask = mask.union(EffectMask::PROC),
+                    "env" => mask = mask.union(EffectMask::ENV),
                     other => return Err(format!("unknown effect '{other}'")),
                 }
             }

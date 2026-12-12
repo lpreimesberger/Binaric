@@ -1,0 +1,896 @@
+//! Generated skill inventory. The stable page in `tools/skill/SKILL.md` is handwritten.
+//! Everything between the `binaric:inventory` and `binaric:fixtures` markers is rebuilt
+//! from the compiler enums and the fixture files. `binaric skill --write` refreshes the
+//! file; `binaric skill --check` fails when the marked regions drift.
+
+use crate::cloud::format_effect_names;
+use crate::hash::{HASH_DOMAIN_TAG, HASH_FORMAT_VERSION};
+use crate::ir::{
+    spawn_output_types, BedrockId, CapLaw, EffectMask, PeriphOp, PrimOp, ResourceId, Type,
+};
+use crate::sexpr::format_type;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const INV_BEGIN: &str = "<!-- binaric:inventory -->";
+pub const INV_END: &str = "<!-- /binaric:inventory -->";
+pub const FIX_BEGIN: &str = "<!-- binaric:fixtures -->";
+pub const FIX_END: &str = "<!-- /binaric:fixtures -->";
+
+/// Node heads the stable page must name. Parser atoms that are not heads stay off this list.
+pub const FORM_HEADS: &[&str] = &[
+    "const", "prim", "bedrock", "periph", "call", "gamma", "theta", "match", "inject", "par",
+    "spawn", "seq", "if",
+];
+
+const SKILL_TEMPLATE: &str = include_str!("../tools/skill/SKILL.md");
+
+const FIXTURES: &[(&str, &str)] = &[
+    (
+        "hello_loop.sexpr",
+        include_str!("../tools/skill/fixtures/hello_loop.sexpr"),
+    ),
+    (
+        "if_flag.sexpr",
+        include_str!("../tools/skill/fixtures/if_flag.sexpr"),
+    ),
+    (
+        "par_pure.sexpr",
+        include_str!("../tools/skill/fixtures/par_pure.sexpr"),
+    ),
+    (
+        "close_stdout.sexpr",
+        include_str!("../tools/skill/fixtures/close_stdout.sexpr"),
+    ),
+    (
+        "write_hi.sexpr",
+        include_str!("../tools/skill/fixtures/write_hi.sexpr"),
+    ),
+    (
+        "call_write_hi.sexpr",
+        include_str!("../tools/skill/fixtures/call_write_hi.sexpr"),
+    ),
+    (
+        "pipeline.sexpr",
+        include_str!("../tools/skill/fixtures/pipeline.sexpr"),
+    ),
+];
+
+/// Effect bits in canonical order. The OR of these masks is `EffectMask::ALL_KNOWN_BITS`.
+const EFFECTS: &[(EffectMask, &str)] = &[
+    (EffectMask::IO, "io"),
+    (EffectMask::KV, "kv"),
+    (EffectMask::SECRET, "secret"),
+    (EffectMask::CLOCK, "clock"),
+    (EffectMask::HTTP, "http"),
+    (EffectMask::FS, "fs"),
+    (EffectMask::NET, "net"),
+    (EffectMask::CRYPTO, "crypto"),
+    (EffectMask::HW, "hw"),
+    (EffectMask::RAW, "raw"),
+    (EffectMask::SCHED, "sched"),
+    (EffectMask::PROC, "proc"),
+    (EffectMask::ENV, "env"),
+];
+
+pub fn usage() -> String {
+    "usage: binaric skill [--guide] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]\n\
+     \n\
+     --guide       stable page, inventory, and fixtures (the default)\n\
+     --inventory   inventory only\n\
+     --stamp       BLAKE3 of the unfiltered inventory body\n\
+     --effects     comma-separated effect names, or `pure`. Filters bedrock and periph.\n\
+                   Primops stay. The stamp is still the full inventory.\n\
+     --write       refresh the marked regions of tools/skill/SKILL.md\n\
+     --check       fail when those regions differ, or a node head is missing from the stable page\n\
+     --file        skill path (default: tools/skill/SKILL.md walking up from the current directory)"
+        .to_string()
+}
+
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let mut effects: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut guide = false;
+    let mut inventory = false;
+    let mut stamp = false;
+    let mut write = false;
+    let mut check = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--guide" => guide = true,
+            "--inventory" => inventory = true,
+            "--stamp" => stamp = true,
+            "--write" => write = true,
+            "--check" => check = true,
+            "--help" | "-h" => return Err(usage()),
+            "--effects" => {
+                i += 1;
+                effects = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "usage: --effects <names>".to_string())?,
+                );
+            }
+            "--file" => {
+                i += 1;
+                file = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "usage: --file <path>".to_string())?,
+                );
+            }
+            other if other.starts_with("--effects=") => {
+                effects = Some(other["--effects=".len()..].to_string());
+            }
+            other => return Err(format!("unknown argument {other}\n{}", usage())),
+        }
+        i += 1;
+    }
+    if !guide && !inventory && !stamp && !write && !check {
+        guide = true;
+    }
+    let filter = match &effects {
+        Some(spec) => Some(parse_effect_filter(spec)?),
+        None => None,
+    };
+    if (write || check) && filter.is_some() {
+        return Err(
+            "--write and --check always use the full inventory; omit --effects".to_string(),
+        );
+    }
+    if stamp {
+        println!("{}", inventory_stamp());
+    }
+    if inventory {
+        print_text(&inventory_markdown(filter));
+    }
+    if guide {
+        print_text(&guide_markdown(filter)?);
+    }
+    if write {
+        let path = skill_path(file.as_deref())?;
+        let disk = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let rendered = guide_from(&disk, None)?;
+        fs::write(&path, &rendered).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("wrote {}", path.display());
+    }
+    if check {
+        let path = skill_path(file.as_deref())?;
+        let disk = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        check_document(&disk)?;
+        println!("ok {}", path.display());
+    }
+    Ok(())
+}
+
+fn print_text(text: &str) {
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+    }
+}
+
+/// `None` is the full inventory. `Some` keeps primops and contracts whose effects are a subset.
+pub fn parse_effect_filter(spec: &str) -> Result<EffectMask, String> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec == "pure" || spec == "[]" {
+        return Ok(EffectMask::PURE);
+    }
+    let mut mask = EffectMask::PURE;
+    for name in spec.split(|c: char| c == ',' || c == ' ') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let bit = EFFECTS
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(bit, _)| *bit)
+            .ok_or_else(|| {
+                let known: Vec<&str> = EFFECTS.iter().map(|(_, n)| *n).collect();
+                format!("unknown effect '{name}' (known: {})", known.join(", "))
+            })?;
+        mask = mask.union(bit);
+    }
+    Ok(mask)
+}
+
+pub fn inventory_stamp() -> String {
+    blake3::hash(inventory_body(None).as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+pub fn inventory_markdown(filter: Option<EffectMask>) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("hash_version: {HASH_FORMAT_VERSION}\n"));
+    let domain = String::from_utf8_lossy(HASH_DOMAIN_TAG);
+    out.push_str(&format!("hash_domain: {domain}\n"));
+    out.push_str(&format!("inventory_stamp: {}\n", inventory_stamp()));
+    out.push_str(&format!("filter: {}\n\n", filter_label(filter)));
+    out.push_str(
+        "`hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.\n\n",
+    );
+    out.push_str(&inventory_body(filter));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn guide_markdown(filter: Option<EffectMask>) -> Result<String, String> {
+    guide_from(SKILL_TEMPLATE, filter)
+}
+
+pub fn guide_from(template: &str, filter: Option<EffectMask>) -> Result<String, String> {
+    let mut doc = replace_region(template, INV_BEGIN, INV_END, &inventory_markdown(filter))?;
+    doc = replace_region(&doc, FIX_BEGIN, FIX_END, &fixtures_markdown())?;
+    Ok(doc)
+}
+
+pub fn check_document(doc: &str) -> Result<(), String> {
+    let rendered = guide_from(doc, None)?;
+    if doc != rendered {
+        return Err(
+            "skill inventory or fixtures differ from the generator; run `binaric skill --write`"
+                .to_string(),
+        );
+    }
+    check_keywords(&stable_region(doc)?)
+}
+
+pub fn check_keywords(stable: &str) -> Result<(), String> {
+    let mut missing = Vec::new();
+    for head in FORM_HEADS {
+        if !contains_word(stable, head) {
+            missing.push(*head);
+        }
+    }
+    for token in ["@name", "@prev"] {
+        if !stable.contains(token) {
+            missing.push(token);
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "stable page is missing node heads: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+pub fn stable_region(doc: &str) -> Result<String, String> {
+    let (pre, rest) = split_around(doc, INV_BEGIN, INV_END)?;
+    let (mid, post) = split_around(rest, FIX_BEGIN, FIX_END)?;
+    Ok(format!("{pre}{mid}{post}"))
+}
+
+fn inventory_body(filter: Option<EffectMask>) -> String {
+    cover_resources(ResourceId::Stdout);
+    let mut out = String::new();
+    let prims = PrimOp::ALL.len();
+    let bedrock_n = BedrockId::ALL
+        .iter()
+        .filter(|id| allowed(id.effect(), filter))
+        .count();
+    let periph_n = if allowed(EffectMask::HW, filter) {
+        PeriphOp::ALL.len()
+    } else {
+        0
+    };
+    out.push_str(&format!(
+        "{prims} primops, {bedrock_n} bedrock contracts, {periph_n} peripheral ops.\n\n"
+    ));
+
+    out.push_str("## Types\n\n");
+    out.push_str(&format!(
+        "`{}` `{}` `{}` `{}` `{}`\n\n",
+        format_type(&Type::I64),
+        format_type(&Type::Bool),
+        format_type(&Type::Str),
+        format_type(&Type::Bytes),
+        format_type(&Type::Buf),
+    ));
+    out.push_str("A capability is `(cap <resource>)`. A sum is `(sum <variant>...)`, and each variant is `(<field>...)`.\n\n");
+
+    out.push_str("## Shapes\n\n");
+    let close = BedrockId::StreamClose.output_types();
+    out.push_str(&format!(
+        "Close of `(cap stdout)` (`stream_close`): `{}`. Tag 0 is empty. Tag 1 is the cap and an errno.\n\n",
+        format_type(&close[0])
+    ));
+    let open = BedrockId::FsOpen.output_types();
+    out.push_str(&format!(
+        "Open of `(cap file)` (`fs_open` result 1): `{}`. Tag 0 is the new cap. Tag 1 is an errno.\n\n",
+        format_type(&open[1])
+    ));
+    let spawn = spawn_output_types(&[Type::I64]);
+    out.push_str(&format!("Spawn of one `i64` returns {}.\n\n", tys(&spawn)));
+
+    out.push_str("## Effects\n\n");
+    out.push_str("| bit | name |\n| --- | --- |\n");
+    for (mask, name) in EFFECTS {
+        if let Some(filter) = filter {
+            if !filter.contains(*mask) && *mask != EffectMask::PURE {
+                continue;
+            }
+        }
+        let bit = mask.0.trailing_zeros();
+        out.push_str(&format!("| {bit} | {name} |\n"));
+    }
+    out.push('\n');
+
+    out.push_str("## Resources\n\n");
+    out.push_str("| spelling |\n| --- |\n");
+    for res in resource_rows(filter) {
+        out.push_str(&format!("| `{res}` |\n"));
+    }
+    out.push('\n');
+
+    out.push_str("## Primops\n\n");
+    out.push_str("| name | in | out |\n| --- | --- | --- |\n");
+    for op in PrimOp::ALL {
+        out.push_str(&format!(
+            "| `{}` | {} | {} |\n",
+            op.name(),
+            tys(&op.input_types()),
+            tys(&op.output_types())
+        ));
+    }
+    out.push('\n');
+
+    out.push_str("## Bedrock\n\n");
+    out.push_str("| contract | name | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- |\n");
+    for id in BedrockId::ALL {
+        if !allowed(id.effect(), filter) {
+            continue;
+        }
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} | {} | {} | {} |\n",
+            id.contract_id(),
+            id.name(),
+            tys(&id.input_types()),
+            tys(&id.output_types()),
+            effects_cell(id.effect()),
+            format_cap_law(id.cap_law())
+        ));
+    }
+    out.push('\n');
+
+    if allowed(EffectMask::HW, filter) {
+        out.push_str("## Peripheral\n\n");
+        out.push_str("| contract | name | cap | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+        for op in PeriphOp::ALL {
+            let cap = pattern_cap(op.cap(0));
+            let inputs = pattern_types(&op.input_types(0));
+            let outputs = pattern_types(&op.output_types(0));
+            out.push_str(&format!(
+                "| `{}` | `{}` | `{cap}` | {inputs} | {outputs} | {} | {} |\n",
+                op.contract_id(),
+                op.name(),
+                effects_cell(op.effect()),
+                format_cap_law(op.cap_law())
+            ));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn fixtures_markdown() -> String {
+    let mut out = String::from(
+        "These programs are the source the checker runs. A line `; teaches:` is the caption.\n\n",
+    );
+    for (name, src) in FIXTURES {
+        out.push_str(&format!("### {name}\n\n```sexpr\n"));
+        out.push_str(src);
+        if !src.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```\n\n");
+    }
+    out
+}
+
+fn allowed(effect: EffectMask, filter: Option<EffectMask>) -> bool {
+    match filter {
+        None => true,
+        Some(filter) => filter.contains(effect),
+    }
+}
+
+fn filter_label(filter: Option<EffectMask>) -> String {
+    match filter {
+        None => "all".to_string(),
+        Some(mask) if mask == EffectMask::PURE => "pure".to_string(),
+        Some(mask) => format_effect_names(mask).join(" "),
+    }
+}
+
+fn effects_cell(mask: EffectMask) -> String {
+    let names = format_effect_names(mask);
+    if names.is_empty() {
+        "`[]`".to_string()
+    } else {
+        format!("`{}`", names.join(" "))
+    }
+}
+
+fn tys(types: &[Type]) -> String {
+    if types.is_empty() {
+        "`()`".to_string()
+    } else {
+        format!(
+            "`{}`",
+            types.iter().map(format_type).collect::<Vec<_>>().join(" ")
+        )
+    }
+}
+
+fn format_cap_law(law: CapLaw) -> String {
+    match law {
+        CapLaw::Preserve => "`preserve`".to_string(),
+        CapLaw::MintDerived { parent, child } => {
+            format!("`mint {} -> {}`", parent.name(), child.name())
+        }
+        CapLaw::MintDerived2 { parent, children } => format!(
+            "`mint {} -> {}, {}`",
+            parent.name(),
+            children[0].name(),
+            children[1].name()
+        ),
+        CapLaw::Destroy { target } => format!("`destroy {}`", target.name()),
+    }
+}
+
+fn resource_rows(filter: Option<EffectMask>) -> Vec<String> {
+    let mut rows: Vec<String> = ResourceId::ALL
+        .iter()
+        .filter(|res| resource_visible(res, filter))
+        .map(|res| format_type(&Type::Cap(*res)))
+        .collect();
+    if allowed(EffectMask::HW, filter) {
+        rows.extend(parameterized_rows());
+    }
+    rows
+}
+
+fn resource_visible(res: &ResourceId, filter: Option<EffectMask>) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    if filter == EffectMask::PURE {
+        return false;
+    }
+    BedrockId::ALL.iter().any(|id| {
+        allowed(id.effect(), Some(filter)) && type_mentions(&id.input_types(), res)
+            || allowed(id.effect(), Some(filter)) && type_mentions(&id.output_types(), res)
+    })
+}
+
+fn type_mentions(types: &[Type], res: &ResourceId) -> bool {
+    types.iter().any(|ty| type_has(ty, res))
+}
+
+fn type_has(ty: &Type, res: &ResourceId) -> bool {
+    match ty {
+        Type::Cap(r) => r == res,
+        Type::Sum(variants) => variants
+            .iter()
+            .any(|fields| fields.iter().any(|field| type_has(field, res))),
+        Type::I64 | Type::Bool | Type::Str | Type::Bytes | Type::Buf => false,
+    }
+}
+
+fn parameterized_rows() -> Vec<String> {
+    let samples = [
+        ResourceId::Pin(0),
+        ResourceId::Pwm(0),
+        ResourceId::I2c(0),
+        ResourceId::Spi(0),
+        ResourceId::Audio(0),
+        ResourceId::Led(0),
+        ResourceId::Touch(0),
+        ResourceId::Display(0),
+        ResourceId::Dir(0),
+    ];
+    samples.iter().map(|res| pattern_cap(*res)).collect()
+}
+
+fn pattern_cap(res: ResourceId) -> String {
+    format_type(&Type::Cap(res)).replacen(":0", ":<n>", 1)
+}
+
+fn pattern_types(types: &[Type]) -> String {
+    tys(types).replacen(":0", ":<n>", 1)
+}
+
+/// A new `ResourceId` variant fails here until it is named. Parameterized families also
+/// need a sample in `parameterized_rows`.
+fn cover_resources(r: ResourceId) {
+    match r {
+        ResourceId::Stdout
+        | ResourceId::Kv
+        | ResourceId::Secret
+        | ResourceId::Clock
+        | ResourceId::Http
+        | ResourceId::Mono
+        | ResourceId::Stdin
+        | ResourceId::Stderr
+        | ResourceId::Log
+        | ResourceId::FsRoot
+        | ResourceId::File
+        | ResourceId::Dns
+        | ResourceId::Net
+        | ResourceId::NetScoped
+        | ResourceId::Conn
+        | ResourceId::Listener
+        | ResourceId::PublicRng
+        | ResourceId::KeyRng
+        | ResourceId::NonceCounter
+        | ResourceId::Ota
+        | ResourceId::Tls
+        | ResourceId::Sched
+        | ResourceId::Tx
+        | ResourceId::Rx
+        | ResourceId::Env
+        | ResourceId::Proc
+        | ResourceId::Child
+        | ResourceId::Key(_)
+        | ResourceId::Pin(_)
+        | ResourceId::Pwm(_)
+        | ResourceId::I2c(_)
+        | ResourceId::Spi(_)
+        | ResourceId::Audio(_)
+        | ResourceId::Led(_)
+        | ResourceId::Touch(_)
+        | ResourceId::Display(_)
+        | ResourceId::Dir(_) => {}
+    }
+}
+
+fn contains_word(hay: &str, word: &str) -> bool {
+    hay.match_indices(word).any(|(i, _)| {
+        let before_ok = hay[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let after_ok = hay[i + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        before_ok && after_ok
+    })
+}
+
+fn replace_region(doc: &str, begin: &str, end: &str, body: &str) -> Result<String, String> {
+    let (pre, rest) = split_around(doc, begin, end)?;
+    let body = body.trim_end_matches('\n');
+    Ok(format!("{pre}{begin}\n{body}\n{end}{rest}"))
+}
+
+/// Returns `(before begin, after end)`.
+fn split_around<'a>(doc: &'a str, begin: &str, end: &str) -> Result<(&'a str, &'a str), String> {
+    let Some(at) = doc.find(begin) else {
+        return Err(format!("missing marker {begin}"));
+    };
+    let pre = &doc[..at];
+    let after_begin = &doc[at + begin.len()..];
+    let Some(end_at) = after_begin.find(end) else {
+        return Err(format!("missing marker {end}"));
+    };
+    Ok((pre, &after_begin[end_at + end.len()..]))
+}
+
+fn skill_path(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(PathBuf::from(path));
+    }
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        let path = Path::new(&manifest).join("tools/skill/SKILL.md");
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let mut dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    loop {
+        let path = dir.join("tools/skill/SKILL.md");
+        if path.is_file() {
+            return Ok(path);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    Err("tools/skill/SKILL.md not found; pass --file".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::canonicalize_and_hash;
+    use crate::interp::{
+        exec_with_resolver, EmptyResolver, HostArg, HostEnv, HostResult, InterpError,
+        RecordingHost, SubgraphResolver,
+    };
+    use crate::ir::{KeyAlg, SubgraphHash};
+    use crate::sexpr::{
+        parse_program, parse_program_with_resolver, CallTargetResolver, ResolvedCallTarget,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn effect_names_cover_every_known_bit() {
+        let mut bits = 0u64;
+        for (mask, name) in EFFECTS {
+            assert_eq!(mask.0.count_ones(), 1, "{name}");
+            bits |= mask.0;
+            assert_eq!(format_effect_names(*mask), vec![(*name).to_string()]);
+        }
+        assert_eq!(bits, EffectMask::ALL_KNOWN_BITS);
+    }
+
+    #[test]
+    fn primops_match_wire_codes() {
+        let mut seen = Vec::new();
+        for code in 0..=255 {
+            if let Some(op) = PrimOp::from_wire_code(code) {
+                assert_eq!(op.wire_code(), code);
+                seen.push(op);
+            }
+        }
+        assert_eq!(seen, PrimOp::ALL.to_vec());
+    }
+
+    #[test]
+    fn periph_matches_wire_codes() {
+        let mut seen = Vec::new();
+        for code in 0..=255 {
+            if let Some(op) = PeriphOp::from_wire_code(code) {
+                assert_eq!(op.wire_code(), code);
+                seen.push(op);
+            }
+        }
+        assert_eq!(seen, PeriphOp::ALL.to_vec());
+    }
+
+    #[test]
+    fn every_key_alg_is_a_resource() {
+        for alg in KeyAlg::ALL {
+            assert!(
+                ResourceId::ALL.contains(&ResourceId::Key(*alg)),
+                "{}",
+                alg.name()
+            );
+        }
+    }
+
+    #[test]
+    fn shapes_match_the_contracts() {
+        let close = Type::Sum(vec![vec![], vec![Type::Cap(ResourceId::Stdout), Type::I64]]);
+        assert_eq!(
+            format_type(&BedrockId::StreamClose.output_types()[0]),
+            format_type(&close)
+        );
+        let open = Type::Sum(vec![vec![Type::Cap(ResourceId::File)], vec![Type::I64]]);
+        assert_eq!(
+            format_type(&BedrockId::FsOpen.output_types()[1]),
+            format_type(&open)
+        );
+    }
+
+    #[test]
+    fn inventory_lists_every_contract_and_keeps_the_stamp_under_a_filter() {
+        let full = inventory_body(None);
+        for op in PrimOp::ALL {
+            assert!(full.contains(op.name()), "{}", op.name());
+        }
+        for id in BedrockId::ALL {
+            assert!(full.contains(id.name()), "{}", id.name());
+            assert!(full.contains(id.contract_id()), "{}", id.contract_id());
+        }
+        for op in PeriphOp::ALL {
+            assert!(full.contains(op.name()), "{}", op.name());
+        }
+        assert!(full.contains("proc"));
+        assert!(full.contains("env"));
+        let filtered = inventory_markdown(Some(EffectMask::IO));
+        assert!(filtered.contains(&inventory_stamp()));
+        assert!(filtered.contains("stdout_write"));
+        assert!(!filtered.contains("kv_get"));
+        assert!(!filtered.contains("gpio_set"));
+        assert!(filtered.contains("i64_to_str"));
+    }
+
+    #[test]
+    fn stable_page_names_every_node_head() {
+        check_keywords(&stable_region(SKILL_TEMPLATE).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn committed_skill_matches_the_generator() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/skill/SKILL.md");
+        let disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(disk, SKILL_TEMPLATE);
+        check_document(&disk).unwrap();
+    }
+
+    #[test]
+    fn fixture_directory_matches_the_embedded_list() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/skill/fixtures");
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|ent| ent.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".sexpr"))
+            .collect();
+        names.sort();
+        let mut expected: Vec<String> = FIXTURES
+            .iter()
+            .map(|(name, _)| (*name).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        for (name, src) in FIXTURES {
+            let disk = fs::read_to_string(dir.join(name)).unwrap();
+            assert_eq!(&disk, src, "{name}");
+        }
+    }
+
+    fn commit(src: &str) -> crate::hash::CommittedProgram {
+        canonicalize_and_hash(&parse_program(src).unwrap_or_else(|e| panic!("{e}\n{src}")))
+            .unwrap_or_else(|e| panic!("{e:?}\n{src}"))
+    }
+
+    fn run(src: &str, args: Vec<HostArg>, host: &mut dyn HostEnv) -> Vec<HostResult> {
+        let prog = commit(src);
+        exec_with_resolver(&prog, args, host, &EmptyResolver, 10_000)
+            .unwrap_or_else(|e| panic!("{e}\n{src}"))
+    }
+
+    struct OneCallee {
+        prog: crate::hash::CommittedProgram,
+    }
+
+    impl CallTargetResolver for OneCallee {
+        fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String> {
+            if spec != "write_hi" {
+                return Err(format!("unknown callee @{spec}"));
+            }
+            let body = self
+                .prog
+                .program
+                .regions
+                .get(&self.prog.program.body)
+                .ok_or("callee missing body")?;
+            Ok(ResolvedCallTarget {
+                hash: SubgraphHash(self.prog.hash),
+                effects: self.prog.program.declared_effects,
+                arg_types: body.args.clone(),
+                result_types: body.results.clone(),
+            })
+        }
+    }
+
+    impl SubgraphResolver for OneCallee {
+        fn resolve(
+            &self,
+            hash: SubgraphHash,
+        ) -> Result<crate::hash::CommittedProgram, InterpError> {
+            if hash.0 == self.prog.hash {
+                Ok(self.prog.clone())
+            } else {
+                Err(InterpError::RuntimeError(format!(
+                    "unresolved subgraph {}",
+                    hash.to_hex()
+                )))
+            }
+        }
+    }
+
+    fn fixture(name: &str) -> &'static str {
+        FIXTURES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, src)| *src)
+            .unwrap_or_else(|| panic!("missing fixture {name}"))
+    }
+
+    #[test]
+    fn fixtures_run() {
+        let mut host = RecordingHost::default();
+        let hello = run(
+            fixture("hello_loop.sexpr"),
+            vec![HostArg::I64(3), HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+        );
+        assert_eq!(hello, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert_eq!(host.lines, vec!["hello", "world", "hello"]);
+
+        let mut host = RecordingHost::default();
+        let yes = run(
+            fixture("if_flag.sexpr"),
+            vec![HostArg::Bool(true), HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+        );
+        assert_eq!(yes, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert_eq!(host.lines, vec!["hello"]);
+
+        let mut host = RecordingHost::default();
+        let no = run(
+            fixture("if_flag.sexpr"),
+            vec![HostArg::Bool(false), HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+        );
+        assert_eq!(no, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert_eq!(host.lines, vec!["world"]);
+
+        let mut host = RecordingHost::default();
+        let par = run(fixture("par_pure.sexpr"), vec![HostArg::I64(6)], &mut host);
+        assert_eq!(
+            par,
+            vec![HostResult::I64(7), HostResult::I64(36), HostResult::I64(5)]
+        );
+
+        let mut host = RecordingHost::default();
+        let closed = run(
+            fixture("close_stdout.sexpr"),
+            vec![HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+        );
+        match &closed[0] {
+            HostResult::Sum { tag, fields, .. } => {
+                assert_eq!(*tag, 0);
+                assert!(fields.is_empty());
+            }
+            other => panic!("close result {other:?}"),
+        }
+
+        let mut host = RecordingHost::default();
+        let hi = run(
+            fixture("write_hi.sexpr"),
+            vec![HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+        );
+        assert_eq!(hi, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert_eq!(host.lines, vec!["hi"]);
+
+        let callee = OneCallee {
+            prog: commit(fixture("write_hi.sexpr")),
+        };
+        let caller = canonicalize_and_hash(
+            &parse_program_with_resolver(fixture("call_write_hi.sexpr"), Some(&callee))
+                .unwrap_or_else(|e| panic!("{e}")),
+        )
+        .unwrap();
+        let mut host = RecordingHost::default();
+        let called = exec_with_resolver(
+            &caller,
+            vec![HostArg::Cap(ResourceId::Stdout)],
+            &mut host,
+            &callee,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(called, vec![HostResult::Cap(ResourceId::Stdout)]);
+        assert_eq!(host.lines, vec!["hi"]);
+
+        let mut host = RecordingHost::default();
+        let pipe = run(
+            fixture("pipeline.sexpr"),
+            vec![HostArg::Cap(ResourceId::Sched)],
+            &mut host,
+        );
+        assert_eq!(pipe[1], HostResult::Bytes(b"a".to_vec()));
+        assert_eq!(pipe[2], HostResult::Bytes(b"b".to_vec()));
+        assert_eq!(pipe[3], HostResult::I64(32));
+        for result in [&pipe[4], &pipe[5]] {
+            match result {
+                HostResult::Sum { tag, .. } => assert_eq!(*tag, 0),
+                other => panic!("close sum {other:?}"),
+            }
+        }
+    }
+}

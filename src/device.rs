@@ -225,6 +225,8 @@ fn parse_effect(name: &str) -> Option<EffectMask> {
         "hw" => EffectMask::HW,
         "raw" => EffectMask::RAW,
         "sched" => EffectMask::SCHED,
+        "proc" => EffectMask::PROC,
+        "env" => EffectMask::ENV,
         _ => return None,
     })
 }

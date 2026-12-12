@@ -512,6 +512,18 @@ fn lower_region(
                         bedrock.name()
                     )));
                 }
+                BedrockId::EnvGet
+                | BedrockId::ProcSpawn
+                | BedrockId::ChildWrite
+                | BedrockId::ChildCloseStdin
+                | BedrockId::ChildRead
+                | BedrockId::ChildKill
+                | BedrockId::ChildWait => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "{} (environment and processes) has no native lowering; use the interpreter or BIRC",
+                        bedrock.name()
+                    )));
+                }
                 BedrockId::OtaApply => {
                     return Err(LlvmError::Unsupported(
                         "ota_apply has no native host target; use BIRC/embed".to_string(),
@@ -2343,6 +2355,16 @@ pub fn emit_llvm_module_with_options(
                 res.name()
             )));
         }
+        if let Some(res) = curr_prog
+            .regions
+            .values()
+            .find_map(|r| r.args.iter().chain(r.results.iter()).find_map(proc_cap_in))
+        {
+            return Err(LlvmError::Unsupported(format!(
+                "Cap<{}> (environment and processes) has no native lowering; use the interpreter or BIRC",
+                res.name()
+            )));
+        }
         if let Some(op) = curr_prog.nodes.values().find_map(|n| match &n.kind {
             NodeKind::PrimOp(op) if op.name().starts_with("buf_") => Some(*op),
             _ => None,
@@ -2734,6 +2756,10 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Sched => 25,
         ResourceId::Tx => 26,
         ResourceId::Rx => 27,
+        // Unreachable in practice: emission rejects environment and process caps up front.
+        ResourceId::Env => 28,
+        ResourceId::Proc => 29,
+        ResourceId::Child => 30,
     }
 }
 
@@ -2741,6 +2767,14 @@ fn sched_cap_in(ty: &Type) -> Option<ResourceId> {
     match ty {
         Type::Cap(r @ (ResourceId::Sched | ResourceId::Tx | ResourceId::Rx)) => Some(*r),
         Type::Sum(vs) => vs.iter().flatten().find_map(sched_cap_in),
+        _ => None,
+    }
+}
+
+fn proc_cap_in(ty: &Type) -> Option<ResourceId> {
+    match ty {
+        Type::Cap(r @ (ResourceId::Env | ResourceId::Proc | ResourceId::Child)) => Some(*r),
+        Type::Sum(vs) => vs.iter().flatten().find_map(proc_cap_in),
         _ => None,
     }
 }

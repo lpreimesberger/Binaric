@@ -28,6 +28,10 @@ pub const EFFECT_HW: u64 = 1 << 8;
 pub const EFFECT_RAW: u64 = 1 << 9;
 /// Channels and tasks (v0.9b).
 pub const EFFECT_SCHED: u64 = 1 << 10;
+/// Processes (v0.10). This VM validates the ops; its default host returns `ENOSYS`.
+pub const EFFECT_PROC: u64 = 1 << 11;
+/// Environment (v0.10). This VM validates the op; its default host finds nothing.
+pub const EFFECT_ENV: u64 = 1 << 12;
 
 /// BIRC opcode for v0.7b hardware contracts: `op u8, param u16, in-regs, out-regs`.
 pub const OP_PERIPH: u8 = 32;
@@ -192,6 +196,12 @@ pub enum ResourceId {
     Tx,
     /// Receiving end of a channel (v0.9b; simple wire code 23).
     Rx,
+    /// Read-only environment snapshot (v0.10; simple wire code 24).
+    Env,
+    /// Authority to start processes (v0.10; simple wire code 25).
+    Proc,
+    /// One running child process (v0.10; simple wire code 26).
+    Child,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -242,6 +252,9 @@ impl ResourceId {
             21 => Ok(Self::Sched),
             22 => Ok(Self::Tx),
             23 => Ok(Self::Rx),
+            24 => Ok(Self::Env),
+            25 => Ok(Self::Proc),
+            26 => Ok(Self::Child),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -1917,6 +1930,44 @@ pub trait EmbedHost {
     /// v0.9b: task `seq` (spawn number, 0-based per run) failed with `err`. The program's
     /// results are unaffected. Default: no-op.
     fn task_failed(&mut self, _seq: u32, _err: EmbedError) {}
+    /// v0.10 `env_get`: copy the allowlisted variable `name` into `out` and return its
+    /// length; `None` when unset, not allowlisted or longer than `out`. Default: `None`.
+    fn env_get(&mut self, _env_tok: u64, _name: &[u8], _out: &mut [u8]) -> Option<usize> {
+        None
+    }
+    /// v0.10 `proc_spawn`: bind a child to the engine-minted `child_tok`. Default: `ENOSYS`.
+    fn proc_spawn(
+        &mut self,
+        _proc_tok: u64,
+        _child_tok: u64,
+        _exe: &[u8],
+        _argv: &[u8],
+        _env: &[u8],
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.10 `child_write`: `Ok(bytes_written)`. Default: `ENOSYS`.
+    fn child_write(&mut self, _child_tok: u64, _data: &[u8]) -> Result<i64, i64> {
+        Err(38)
+    }
+    /// v0.10 `child_close_stdin`. Default: `ENOSYS`.
+    fn child_close_stdin(&mut self, _child_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.10 `child_read`: up to `out.len()` bytes of stdout; `Ok(0)` at EOF.
+    /// Default: `ENOSYS`.
+    fn child_read(&mut self, _child_tok: u64, _out: &mut [u8]) -> Result<usize, i64> {
+        Err(38)
+    }
+    /// v0.10 `child_kill`. Default: `ENOSYS`.
+    fn child_kill(&mut self, _child_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.10 `child_wait`: `Ok(status)` reaps the child (the VM destroys the cap).
+    /// Default: `ENOSYS`.
+    fn child_wait(&mut self, _child_tok: u64) -> Result<i64, i64> {
+        Err(38)
+    }
     fn udp_send(&mut self, _net_tok: u64, _host: &[u8], _port: i64, _data: &[u8]) -> (bool, i64) {
         (false, 38)
     }
@@ -3761,6 +3812,8 @@ enum ExtSumSpec {
     Listen,
     /// v0.9b `chan_new`: `Sum[(Cap<Tx>, Cap<Rx>), (I64)]`.
     Chan,
+    /// v0.10 `child_wait`: `Sum[(I64), (Cap<Child>, I64)]`.
+    Wait,
 }
 
 struct BedrockExtSpec {
@@ -4125,6 +4178,37 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             out_len: 1,
             effect: EFFECT_SCHED,
             sum: ExtSumSpec::Close(ResourceId::Rx),
+        },
+        // v0.10 environment and processes.
+        59 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_ENV,
+            sum: ExtSumSpec::None,
+        },
+        60 => BedrockExtSpec {
+            in_len: 4,
+            out_len: 2,
+            effect: EFFECT_PROC,
+            sum: ExtSumSpec::Open(ResourceId::Child),
+        },
+        61 | 63 => BedrockExtSpec {
+            in_len: 2,
+            out_len: if op_byte == 61 { 3 } else { 4 },
+            effect: EFFECT_PROC,
+            sum: ExtSumSpec::None,
+        },
+        62 | 64 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 3,
+            effect: EFFECT_PROC,
+            sum: ExtSumSpec::None,
+        },
+        65 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_PROC,
+            sum: ExtSumSpec::Wait,
         },
         other => return Err(EmbedError::BadOpcode(other)),
     };
@@ -4744,6 +4828,10 @@ fn validate_bedrock_ext(
             ExtSumSpec::Chan => {
                 vs[0].fields_slice() == [ValType::Cap(ResourceId::Tx), ValType::Cap(ResourceId::Rx)]
                     && vs[1].fields_slice() == [ValType::I64]
+            }
+            ExtSumSpec::Wait => {
+                vs[0].fields_slice() == [ValType::I64]
+                    && vs[1].fields_slice() == [ValType::Cap(ResourceId::Child), ValType::I64]
             }
         };
         if !shape_ok {
@@ -6361,6 +6449,183 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
             write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        59 => {
+            // EnvGet
+            let etok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Env,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Env, etok)?;
+            let name_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let found = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let name = resolve_bytes_split(name_slot, image, used, pc_u32)?;
+                host.env_get(etok, name, free)
+            };
+            let written = found.unwrap_or(0);
+            if written > STR_BUF.saturating_sub(off) {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, found.is_some(), written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Env,
+                    token_id: etok,
+                },
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[1],
+                SlotVal::Bool(found.is_some()),
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+        }
+        60 => {
+            // ProcSpawn: mints a Child from the Proc cap.
+            let ptok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Proc,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Proc, ptok)?;
+            let ctok = ledger.alloc_id();
+            let r = {
+                let mut b: [&[u8]; 3] = [&[]; 3];
+                for (i, slot) in b.iter_mut().enumerate() {
+                    let v = read_slot(scratch, reg_base, nregs, in_regs[i + 1], pc_u32)?;
+                    *slot = resolve_bytes_ref(v, image, scratch, pc_u32)?;
+                }
+                host.proc_spawn(ptok, ctok, b[0], b[1], b[2])
+            };
+            let (ok, err) = match r {
+                Ok(()) => (true, 0),
+                Err(e) => (false, e),
+            };
+            if ok {
+                ledger.mint_live(ResourceId::Child, ctok)?;
+            }
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Child,
+                    ok,
+                    child_tok: ctok,
+                    extra_i64: None,
+                    err,
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Proc,
+                    token_id: ptok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+        }
+        61..=65 => {
+            // Child ops: write (61), close_stdin (62), read (63), kill (64), wait (65).
+            let ctok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Child,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Child, ctok)?;
+            let cap = SlotVal::Cap {
+                resource: ResourceId::Child,
+                token_id: ctok,
+            };
+            if op_byte == 65 {
+                let sum_idx = meta_a as u16;
+                let sum_slot = match host.child_wait(ctok) {
+                    Ok(status) => {
+                        ledger.destroy_live(ResourceId::Child, ctok)?;
+                        let field_off =
+                            scratch.alloc_sum_fields(&[SlotVal::I64(status)], pc_u32)?;
+                        SlotVal::Sum {
+                            sum_idx,
+                            tag: 0,
+                            field_off,
+                            field_len: 1,
+                        }
+                    }
+                    Err(e) => {
+                        let field_off =
+                            scratch.alloc_sum_fields(&[cap, SlotVal::I64(e)], pc_u32)?;
+                        SlotVal::Sum {
+                            sum_idx,
+                            tag: 1,
+                            field_off,
+                            field_len: 2,
+                        }
+                    }
+                };
+                write_slot(scratch, reg_base, nregs, out_regs[0], sum_slot)?;
+                return Ok(());
+            }
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            if op_byte == 63 {
+                let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                let off = scratch.str_used;
+                let max_avail = STR_BUF.saturating_sub(off);
+                let req_cap = usize::try_from(max_l).unwrap_or(0).min(max_avail);
+                let (ok, written, err) =
+                    match host.child_read(ctok, &mut scratch.str_arena[off..off + req_cap]) {
+                        Ok(n) => (true, n, 0),
+                        Err(e) => (false, 0, e),
+                    };
+                if written > req_cap {
+                    return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                }
+                let data_slot = finish_arena_bytes(scratch, off, ok, written);
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+                write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
+                write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+                return Ok(());
+            }
+            let r = match op_byte {
+                61 => {
+                    let v = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    host.child_write(ctok, resolve_bytes_ref(v, image, scratch, pc_u32)?)
+                }
+                62 => host.child_close_stdin(ctok).map(|()| 0),
+                _ => host.child_kill(ctok).map(|()| 0),
+            };
+            let (ok, n_or_err) = match r {
+                Ok(n) => (true, n),
+                Err(e) => (false, e),
+            };
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[2],
+                SlotVal::I64(n_or_err),
+            )?;
         }
         other => return Err(EmbedError::BadOpcode(other)),
     }

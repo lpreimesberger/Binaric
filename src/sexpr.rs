@@ -91,6 +91,12 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::SCHED) {
         flags.push("sched");
     }
+    if effects.contains(EffectMask::PROC) {
+        flags.push("proc");
+    }
+    if effects.contains(EffectMask::ENV) {
+        flags.push("env");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -1114,6 +1120,12 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Atom(ref flag) if flag == "sched" => {
                     mask = mask.union(EffectMask::SCHED);
+                }
+                TokenKind::Atom(ref flag) if flag == "proc" => {
+                    mask = mask.union(EffectMask::PROC);
+                }
+                TokenKind::Atom(ref flag) if flag == "env" => {
+                    mask = mask.union(EffectMask::ENV);
                 }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(

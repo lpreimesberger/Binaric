@@ -1,0 +1,13 @@
+; teaches: if is gamma with the else region first. Both arms thread the stdout cap. true prints hello, false prints world.
+(program [io] ((%flag bool) (%out (cap stdout))) -> ((cap stdout))
+  (%out2
+    (if %flag
+      (then
+        (%hi (const str "hello"))
+        (%w (bedrock stdout_write %out %hi))
+        (results %w))
+      (else
+        (%wo (const str "world"))
+        (%w (bedrock stdout_write %out %wo))
+        (results %w))))
+  (results %out2))

@@ -646,6 +646,94 @@ pub trait HostEnv {
     fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
         let _ = caps;
     }
+
+    // ---- v0.10 environment and processes ---------------------------------------------
+    //
+    // As for channels, the engine allocates `Child` token ids from its `TokenTracker` and
+    // marks them live only on `Ok`. Errors are errnos: `EACCES` 13 (not allowlisted),
+    // `EINVAL` 22 (relative exe, bad framing), `E2BIG` 7, `ENOENT` 2, `EBADF` 9 (unknown
+    // token), `ENOSYS` 38 (no process support), otherwise the OS errno.
+
+    /// `env_get`: the value of allowlisted variable `name` in the host's start-time
+    /// snapshot. A name outside the allowlist reads exactly like an unset one (`None`), so a
+    /// program cannot probe the policy. Default: no environment (`None`, `found = false`).
+    fn env_get(&mut self, _env_tok: u64, _name: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    /// `proc_spawn`: start the allowlisted absolute path `exe` with arguments `argv` and
+    /// the child's entire environment `env` (both NUL-terminated lists; see
+    /// [`parse_nul_list`] / [`parse_env_list`]), binding the child and its stdin/stdout pipes
+    /// to `child_tok`. Default: no process support (`ENOSYS`).
+    fn proc_spawn(
+        &mut self,
+        _proc_tok: u64,
+        _child_tok: u64,
+        _exe: &[u8],
+        _argv: &[u8],
+        _env: &[u8],
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `child_write`: write `data` to the child's stdin; `Ok(bytes_written)` (short writes
+    /// are legal). Default: `ENOSYS`.
+    fn child_write(&mut self, _child_tok: u64, _data: &[u8]) -> Result<i64, i64> {
+        Err(38)
+    }
+    /// `child_close_stdin`: close the child's stdin (EOF for the child). Default: `ENOSYS`.
+    fn child_close_stdin(&mut self, _child_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `child_read`: up to `max_len` bytes of the child's stdout; `Ok(empty)` at EOF (as
+    /// `stream_read`). Blocks only while nothing is buffered and stdout is still open.
+    /// Default: `ENOSYS`.
+    fn child_read(&mut self, _child_tok: u64, _max_len: i64) -> Result<Vec<u8>, i64> {
+        Err(38)
+    }
+    /// `child_kill`: send `SIGKILL`; the program must still `child_wait`. Default: `ENOSYS`.
+    fn child_kill(&mut self, _child_tok: u64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `child_wait`: block until the child exits, reap it and drop its state: `Ok(status)`,
+    /// the exit code or `128 + signal`. On `Ok` the engine destroys the `Child` token; on
+    /// `Err` the program gets the cap back. Default: `ENOSYS`.
+    fn child_wait(&mut self, _child_tok: u64) -> Result<i64, i64> {
+        Err(38)
+    }
+}
+
+/// v0.10 limit on the combined `argv` + `env` bytes of one `proc_spawn` (1 MiB).
+pub const PROC_SPAWN_MAX_ARG_BYTES: usize = 1 << 20;
+
+/// v0.10 framing: a list of entries, each followed by exactly one `0x00` byte. Empty input is
+/// the empty list; trailing bytes without a terminator are `EINVAL` (22).
+pub fn parse_nul_list(raw: &[u8]) -> Result<Vec<Vec<u8>>, i64> {
+    if raw.last().is_some_and(|&b| b != 0) {
+        return Err(22);
+    }
+    Ok(raw
+        .split_inclusive(|&b| b == 0)
+        .map(|e| e[..e.len() - 1].to_vec())
+        .collect())
+}
+
+/// v0.10 framing for a child's environment: [`parse_nul_list`] where every entry must contain
+/// `=` (`KEY=VALUE`), else `EINVAL` (22).
+pub fn parse_env_list(raw: &[u8]) -> Result<Vec<Vec<u8>>, i64> {
+    let list = parse_nul_list(raw)?;
+    if list.iter().any(|e| !e.contains(&b'=')) {
+        return Err(22);
+    }
+    Ok(list)
+}
+
+/// v0.10 `proc_spawn` argument checks shared by hosts: `E2BIG` (7) past
+/// [`PROC_SPAWN_MAX_ARG_BYTES`] of `argv` + `env`, then the framing of each. Returns
+/// `(argv entries, env entries)`.
+pub fn parse_spawn_args(argv: &[u8], env: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), i64> {
+    if argv.len().saturating_add(env.len()) > PROC_SPAWN_MAX_ARG_BYTES {
+        return Err(7);
+    }
+    Ok((parse_nul_list(argv)?, parse_env_list(env)?))
 }
 
 /// A host forked for one `par` branch. It runs on its own thread, so it is `Send`; hosts in
@@ -1184,6 +1272,34 @@ pub struct RecordingHost {
     pub task_failures: Vec<(u64, String)>,
     /// v0.9b: every cap handed to `reclaim`, in order.
     pub reclaimed: Vec<(ResourceId, u64)>,
+    /// v0.10 `env_get`: the allowlisted environment snapshot (name -> value). A name not in
+    /// the map reads as `found = false`.
+    pub env: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// v0.10 scripted processes: absolute exe path -> (canned stdout, exit status). Only
+    /// these exes may be spawned (`EACCES` otherwise); nothing really runs.
+    pub proc_script: BTreeMap<Vec<u8>, (Vec<u8>, i64)>,
+    /// v0.10: live children by `Child` token.
+    pub children: BTreeMap<u64, RecordingChild>,
+    /// v0.10: children reaped by `child_wait` (or reclaimed), in order, with what they saw.
+    pub reaped_children: Vec<(u64, RecordingChild)>,
+}
+
+/// One scripted `RecordingHost` child process (v0.10).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecordingChild {
+    pub exe: Vec<u8>,
+    /// Arguments after `argv[0]`, unframed.
+    pub argv: Vec<Vec<u8>>,
+    /// The child's whole environment, unframed `KEY=VALUE` entries.
+    pub env: Vec<Vec<u8>>,
+    /// Everything written to stdin, in order.
+    pub stdin: Vec<u8>,
+    pub stdin_closed: bool,
+    /// Canned stdout not yet read.
+    pub stdout: VecDeque<u8>,
+    /// Exit status `child_wait` returns (`128 + 9` once killed).
+    pub status: i64,
+    pub killed: bool,
 }
 
 /// One `RecordingHost` channel.
@@ -2077,9 +2193,88 @@ impl HostEnv for RecordingHost {
         self.task_failures.push((seq, message.to_string()));
     }
 
+    // v0.10: environment snapshot and scripted processes (nothing really runs).
+
+    fn env_get(&mut self, _env_tok: u64, name: &[u8]) -> Option<Vec<u8>> {
+        self.env.get(name).cloned()
+    }
+
+    fn proc_spawn(
+        &mut self,
+        _proc_tok: u64,
+        child_tok: u64,
+        exe: &[u8],
+        argv: &[u8],
+        env: &[u8],
+    ) -> Result<(), i64> {
+        let (argv, env) = parse_spawn_args(argv, env)?;
+        if !exe.starts_with(b"/") {
+            return Err(22); // EINVAL: no PATH search
+        }
+        let (stdout, status) = self.proc_script.get(exe).ok_or(13i64)?.clone();
+        self.children.insert(
+            child_tok,
+            RecordingChild {
+                exe: exe.to_vec(),
+                argv,
+                env,
+                stdout: stdout.into(),
+                status,
+                ..RecordingChild::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn child_write(&mut self, child_tok: u64, data: &[u8]) -> Result<i64, i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(9i64)?;
+        if c.stdin_closed {
+            return Err(32); // EPIPE
+        }
+        c.stdin.extend_from_slice(data);
+        Ok(data.len() as i64)
+    }
+
+    fn child_close_stdin(&mut self, child_tok: u64) -> Result<(), i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(9i64)?;
+        c.stdin_closed = true;
+        Ok(())
+    }
+
+    fn child_read(&mut self, child_tok: u64, max_len: i64) -> Result<Vec<u8>, i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(9i64)?;
+        if max_len < 0 {
+            return Err(22);
+        }
+        let n = c.stdout.len().min(max_len as usize);
+        Ok(c.stdout.drain(..n).collect())
+    }
+
+    fn child_kill(&mut self, child_tok: u64) -> Result<(), i64> {
+        let c = self.children.get_mut(&child_tok).ok_or(9i64)?;
+        if !c.killed {
+            c.killed = true;
+            c.status = 128 + 9;
+            c.stdout.clear();
+        }
+        Ok(())
+    }
+
+    fn child_wait(&mut self, child_tok: u64) -> Result<i64, i64> {
+        let c = self.children.remove(&child_tok).ok_or(9i64)?;
+        let status = c.status;
+        self.reaped_children.push((child_tok, c));
+        Ok(status)
+    }
+
     fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
         for &(res, tok) in caps {
             match res {
+                ResourceId::Child => {
+                    if let Some(c) = self.children.remove(&tok) {
+                        self.reaped_children.push((tok, c));
+                    }
+                }
                 ResourceId::Tx => {
                     let _ = self.rec_close_tx(tok);
                 }
@@ -3313,6 +3508,32 @@ pub fn host_unit(r: Result<(), i64>) -> (bool, i64) {
     }
 }
 
+/// The `child_wait` result (v0.10): tag 0 `(I64 status)` once reaped, else tag 1
+/// `(Cap<Child>, I64 err)` handing the cap back.
+pub fn make_child_wait_sum(r: Result<i64, i64>, child_tok: u64) -> Value {
+    let Type::Sum(variants) = crate::ir::child_wait_sum() else {
+        unreachable!("child_wait_sum is a sum")
+    };
+    match r {
+        Ok(status) => Value::Sum {
+            variants,
+            tag: 0,
+            fields: vec![Value::I64(status)],
+        },
+        Err(e) => Value::Sum {
+            variants,
+            tag: 1,
+            fields: vec![
+                Value::Cap {
+                    resource: ResourceId::Child,
+                    token_id: child_tok,
+                },
+                Value::I64(e),
+            ],
+        },
+    }
+}
+
 /// The `chan_new` result sum: `Sum[(Cap<Tx>, Cap<Rx>), (I64)]`.
 pub fn make_chan_sum(ok: bool, tx_tok: u64, rx_tok: u64, err: i64) -> Value {
     let variants = vec![
@@ -3689,6 +3910,114 @@ fn eval_bedrock_call(
         }
         BedrockId::RxClose => {
             eval_destroy_bedrock(ResourceId::Rx, "RxClose", inputs, host, tracker)
+        }
+        BedrockId::EnvGet => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("EnvGet expected 2 inputs".into()));
+            }
+            let etok = extract_cap(&inputs[0], ResourceId::Env, "EnvGet")?;
+            tracker.require_live(ResourceId::Env, etok)?;
+            let name = extract_bytes(&inputs[1], "EnvGet", 1)?;
+            let value = host.env_get(etok, name);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Env,
+                    token_id: etok,
+                },
+                Value::Bool(value.is_some()),
+                Value::Bytes(value.unwrap_or_default()),
+            ])
+        }
+        BedrockId::ProcSpawn => {
+            if inputs.len() != 4 {
+                return Err(InterpError::RuntimeError(
+                    "ProcSpawn expected 4 inputs".into(),
+                ));
+            }
+            let ptok = extract_cap(&inputs[0], ResourceId::Proc, "ProcSpawn")?;
+            tracker.require_live(ResourceId::Proc, ptok)?;
+            let exe = extract_bytes(&inputs[1], "ProcSpawn", 1)?;
+            let argv = extract_bytes(&inputs[2], "ProcSpawn", 2)?;
+            let env = extract_bytes(&inputs[3], "ProcSpawn", 3)?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host_unit(host.proc_spawn(ptok, ctok, exe, argv, env));
+            if ok {
+                tracker.mint_live(ResourceId::Child, ctok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Proc,
+                    token_id: ptok,
+                },
+                make_mint_sum(ResourceId::Child, ok, ctok, None, err),
+            ])
+        }
+        BedrockId::ChildWrite | BedrockId::ChildCloseStdin | BedrockId::ChildKill => {
+            let name = id.name();
+            let want = id.input_types().len();
+            if inputs.len() != want {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected {want} inputs"
+                )));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Child, name)?;
+            tracker.require_live(ResourceId::Child, ctok)?;
+            let r = match id {
+                BedrockId::ChildWrite => {
+                    host.child_write(ctok, extract_bytes(&inputs[1], name, 1)?)
+                }
+                BedrockId::ChildCloseStdin => host.child_close_stdin(ctok).map(|()| 0),
+                _ => host.child_kill(ctok).map(|()| 0),
+            };
+            let (ok, n_or_err) = match r {
+                Ok(n) => (true, n),
+                Err(e) => (false, e),
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Child,
+                    token_id: ctok,
+                },
+                Value::Bool(ok),
+                Value::I64(n_or_err),
+            ])
+        }
+        BedrockId::ChildRead => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "ChildRead expected 2 inputs".into(),
+                ));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Child, "ChildRead")?;
+            tracker.require_live(ResourceId::Child, ctok)?;
+            let max_len = extract_i64(&inputs[1], "ChildRead", 1)?;
+            let (ok, data, err) = match host.child_read(ctok, max_len) {
+                Ok(d) => (true, d, 0),
+                Err(e) => (false, Vec::new(), e),
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Child,
+                    token_id: ctok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(data),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::ChildWait => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(
+                    "ChildWait expected 1 input".into(),
+                ));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Child, "ChildWait")?;
+            tracker.require_live(ResourceId::Child, ctok)?;
+            let r = host.child_wait(ctok);
+            if r.is_ok() {
+                tracker.destroy_live(ResourceId::Child, ctok)?;
+            }
+            Ok(vec![make_child_wait_sum(r, ctok)])
         }
         BedrockId::ChanNew => {
             if inputs.len() != 1 {

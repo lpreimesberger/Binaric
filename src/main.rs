@@ -99,6 +99,7 @@ fn run_cli() -> Result<(), String> {
         Some("cloud") => cmd_cloud(&args[2..]),
         Some("embed") => run_embed_cli(&args[2..]),
         Some("fastpaths") => cmd_fastpaths(&args[2..]),
+        Some("skill") => binaric::skill::run_cli(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -124,6 +125,7 @@ fn usage() -> String {
         "  binaric cloud <demo|init-demo|audit|invoke|serve|help> ...",
         "  binaric embed <demo|export|help> ...",
         "  binaric fastpaths",
+        "  binaric skill [--guide] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
     ]
     .join("\n")
 }
@@ -852,9 +854,11 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "hw" => mask = mask.union(EffectMask::HW),
             "raw" => mask = mask.union(EffectMask::RAW),
             "sched" => mask = mask.union(EffectMask::SCHED),
+            "proc" => mask = mask.union(EffectMask::PROC),
+            "env" => mask = mask.union(EffectMask::ENV),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env)"
                 ))
             }
         }
@@ -1019,6 +1023,12 @@ fn format_effects_compact(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::SCHED) {
         flags.push("sched");
+    }
+    if effects.contains(EffectMask::PROC) {
+        flags.push("proc");
+    }
+    if effects.contains(EffectMask::ENV) {
+        flags.push("env");
     }
     format!("[{}]", flags.join(" "))
 }

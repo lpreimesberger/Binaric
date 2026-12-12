@@ -437,7 +437,7 @@ RVSDG already leaves independent nodes unordered, so pure data parallelism needs
 - **Surface.** `branch` bodies auto-capture, as `if`/`match` arms do: an outer value a branch mentions becomes one of its inputs. Mentioning the same linear value in two branches is the ordinary "used twice" error. A branch declares no parameters.
 - **Effects** of a `par` are the union of its branches'. Branches may nest `par`, `match`, `theta` and calls.
 - **Semantics: branches are unordered, and may run at the same time.** The result is the concatenation of the branch results; `par` returns once every branch has. An engine may run the branches concurrently or one after another in index order; both are valid schedules because no two branches share a capability. What differs is **progress**: a program whose branches talk to each other through the world (a server branch and a client branch on loopback) needs a concurrent engine, and on a sequential one the first branch to block on the other blocks forever. Concurrent: interp and BIRC on `OsHost`. Sequential: the `no_std` VM, and any host that does not fork (below).
-- **Errors.** Every branch runs to completion (a running thread is not cancelled) on both schedules, so side effects match; every child host is joined back, failed branches included (their sockets return to the parent host, though the caps naming them are lost exactly as on any trap); then the error of the lowest-index failing branch is returned. A Rust panic on a branch thread is re-raised after all threads have been joined.
+- **Errors.** On the std engines, every branch runs to completion (a running thread is not cancelled) on both schedules, so side effects match; every child host is joined back, failed branches included (their sockets return to the parent host, though the caps naming them are lost exactly as on any trap); then the error of the lowest-index failing branch is returned. A Rust panic on a branch thread is re-raised after all threads have been joined. The `no_std` VM is a permanent exception: it stops at the first failing branch, so later branches do not run and a failing `par` does no more work than the fuel given. The error it returns is still that lowest-index failure. Success results, effects, and fuel match BIRC.
 - **Fuel.** Each branch starts with the fuel remaining at the `par`; afterwards the sum of what the branches used is charged, and `OutOfFuel` if it exceeds what was left. The same program uses the same fuel on every schedule.
 - **Hosts fork.** Concurrent branches need host state they can use without a global lock. `HostEnv` gains `par_fork(&mut self, caps) -> Option<child>` and `par_join(&mut self, child)`: at the fork the engine hands each branch that holds caps a child host owning the host state behind exactly those caps (moved out of the parent: an open socket, a TLS session, the KV map behind `Cap<Kv>`, the line buffer behind `Cap<Stdout>`); at the join each child's state, including caps it minted, goes back in branch order. Because caps are partitioned, so is the host state; children never contend. Whole-family state that cannot be split per token (`kv`, stdin, the peripheral simulator) moves to the one branch holding a cap of that family; if a second branch asks for a family already lent, `par_fork` returns `None`. Append-only output (`lines`, traces) starts empty in each child and is appended in branch order at the join, so a `par` prints deterministically. The default returns `None`, and the engine then joins back any children already forked and runs the branches **sequentially on the parent host**: every existing host (tests' mocks, the device hosts) keeps working unchanged. A branch with no caps is pure and needs no host.
 - **Tokens.** Cap token ids are opaque. Each branch's live set is the caps it was given; at the join the parent's live set gains each branch's surviving and minted caps. Ids are allocated from one shared counter, so their values may differ between runs; programs cannot observe them.
@@ -495,7 +495,7 @@ A channel is a FIFO of `Bytes` (copy values; caps do not travel in v0.9b). Its e
 
 v0.9b channels carry only `Bytes`, so a task can be *given* a connection only when it is spawned. That rules out handing connections to long-lived workers, and a request that carries its own reply channel. v0.11 lets a message carry one capability, which moves from sender to receiver.
 
-A **worker pool** is a dispatcher plus one carrying channel per worker: the accept loop holds every worker's `Tx:conn` and picks one per connection (round robin, or by a `Bytes` "I'm free" channel back). Workers cannot share one queue, because `Rx:F` is linear and there is no `rx_dup`; one receiver per channel is what keeps the deadlock rule simple. A shared multi-receiver queue is in **Next**.
+A **worker pool** is a dispatcher plus one carrying channel per worker: the accept loop holds every worker's `Tx:conn` and picks one per connection (round robin, or by a `Bytes` "I'm free" channel back). Workers cannot share one queue, because `Rx:F` is linear and there is no `rx_dup`; one receiver per channel is what keeps the deadlock rule simple. A shared multi-receiver queue is `rx_dup`, designed in the next subsection.
 
 #### Carrying channels
 
@@ -566,10 +566,41 @@ The limitation: one receiver reads one channel, so a carrying channel (`Rx:conn`
 - **Other engines.** The `no_std` VM validates the new ops and cap families and answers `ENOSYS` itself, without new `EmbedHost` methods: about 1.5 KB of flash, and a device host that wants channels later adds them then. LLVM refuses them.
 - **Wire.** `chan_send_after` is BIRC bedrock op 66. The carrying contracts are ops 67-102, kind-major in the carry-kind order above (`conn`'s six first), and within a kind in the table's order. The carrying ends are a new parameterized cap family. No hash-format bump: every addition is a new name or family code.
 
+#### `rx_dup`: shared receive queues (v0.12, design)
+
+> **Status: design, not shipped.** The receiver-side mirror of `tx_dup`: several `Rx` ends over one queue, so a worker pool needs no dispatcher. This section replaces the v0.9b/v0.11 line "one receiver per channel is what keeps the deadlock rule simple" with a per-channel-count rule. It is the next Open item in `CHECKPOINT.md`.
+
+v0.9b and v0.11 give every channel one receiver: `Rx` and `Rx:F` are linear and there is no `rx_dup`, so a worker pool is a dispatcher plus one carrying channel per worker. `rx_dup` removes the dispatcher — every worker holds an `Rx:conn` over the same queue, and the queue hands each connection to exactly one worker.
+
+**Contracts** (7 new, all effect `SCHED`):
+
+| Contract | Signature | Law |
+| :--- | :--- | :--- |
+| `rx_dup` | `(Cap<Rx>) -> (Cap<Rx>, Sum[(Cap<Rx>), (I64 err)])` | `MintDerived{Rx -> Rx}` |
+| `rx_dup_F` | `(Cap<Rx:F>) -> (Cap<Rx:F>, Sum[(Cap<Rx:F>), (I64 err)])` | `MintDerived{Rx:F -> Rx:F}` |
+
+`rx_dup_F` runs over the same six carry kinds as the other `_F` contracts (`conn listener file child tx rx`). Canonical names: `binaric.chan.rx_dup/1` and `binaric.chan.rx_dup_conn/1` etc. Errors are the channel set: `EBADF` for an unknown or wrong-family end, `ENOSYS` on a host without channels. `rx_dup` never blocks, so it has no `EPIPE` or `EDEADLK` case.
+
+**Receiver refcount.** `rx_open: bool` becomes `live_rx: usize`, exactly symmetric with `live_tx`. `chan_new` sets `live_rx = 1`; `rx_dup` increments it; `rx_close` decrements it. When the last `Rx` is gone (`live_rx == 0`) the queue is dropped and later sends are `EPIPE`, as today's `rx_open = false` does. Closing one `Rx` while others remain leaves the queue and its queued caps untouched: a queued cap is reclaimed only when the last receiver goes. A queued `Rx` (a carrying channel whose kind is `rx`) dropped as if reclaimed is one `rx_close`, so it decrements `live_rx` by one rather than emptying the queue.
+
+**Delivery: FIFO-unicast.** The queue is one FIFO, so message order is send order. Each message goes to exactly one receiver. *Which* receiver is schedule-dependent — the same non-determinism class as sender interleaving on a many-senders channel, which v0.9b already accepts. A message arriving with a receiver blocked wakes one receiver; with none blocked it sits in the queue for the next `chan_recv`. End of stream (`live_tx == 0`) wakes every blocked receiver: they drain the queue in FIFO order, then each returns `EPIPE`.
+
+**Deadlock rule: per-channel counts.** The rule is unchanged in spirit — when nothing is runnable and no timer is pending while receivers are blocked, nothing can ever send, so every blocked receiver is released with `EDEADLK` — but `blocked` and `released` become per-channel counts instead of one-receiver-per-channel sets:
+
+- `SchedState::blocked` maps channel id to a `{ chan, count }` entry counting the receivers waiting there.
+- `SchedState::released` maps channel id to the number of receivers released by a declaration but not yet returned `EDEADLK`.
+- `ChanState::waiting` becomes `usize`: the receivers registered in `blocked`.
+
+A receiver blocks by `runnable -= 1`, `blocked[chan].count += 1`, `waiting += 1` in one channel → registry critical section, so the count never passes through zero unnoticed. A declaration takes all of `blocked`, adds each channel's count to `runnable` and `released`, and notifies each channel. A released receiver returns `EDEADLK` even if a message arrived after the declaration, so the outcome never depends on timing — the v0.9b invariant, now per receiver. A message or end-of-stream wakes a receiver by `blocked[chan].count -= 1`, `waiting -= 1`, `runnable += 1`, again in one critical section.
+
+**Engines.** The interp and BIRC dispatch through `BedrockCall` as usual. `HostEnv` gains `rx_dup(rx_tok, new_tok)` and `rx_dup_carry(carry, rx_tok, new_tok)`, each defaulting to `ENOSYS`. `RecordingHost` fakes both with the refcount; `OsHost` implements both over the shared `Arc<Chan>` (its `txs`/`rxs` maps already hold byte and carrying ends side by side, so no new maps). The `no_std` VM validates the new ops and cap families and answers `ENOSYS`; LLVM refuses them.
+
+**Wire.** `rx_dup` is BIRC op 103 and `rx_dup_F` is ops 104-109, kind-major in `Carry::ALL` order. They are new `BedrockId` variants — `RxDup` and `RxDupOf(Carry)` — appended to `BedrockId::ALL`, *not* a seventh `ChanCarryOp`: a seventh op would change the carrying stride from 6 to 7 and renumber the pinned ops 67-102. No cap-family change (`rx_dup_F` reuses `Rx:F`, family 12) and no hash-format bump: every addition is a new name or op.
+
 ### Next
 
 - **Typed messages** (`Tx<T>` for any `T`, needs a recursive `ResourceId`; see decision 10), `tls` and key caps over channels.
-- **`rx_dup`**: several receivers on one queue, for a worker pool without a dispatcher. Needs a deadlock rule for competing receivers.
+- **`rx_dup`**: designed above; implementation is the next Open item.
 - **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
 - **Atomics:** avoid; channels first.
 

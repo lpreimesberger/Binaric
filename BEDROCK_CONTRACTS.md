@@ -137,7 +137,7 @@ Notes:
 - `sleep_ms` is on the monotonic cap; wall-clock sleep is a footgun *(G)*.
 - `trace_emit` attaches `(subgraph_hash, region, node_id)` from `CrashProvenance`/LLVM provenance to every record at no extra cost *(Ge)*.
 - `random_bytes` is **non-secret** randomness only (request IDs, jitter, UUIDv4), and takes a cap distinct from the one `keygen` takes, so key entropy can never be read out *(Ge)*. `entropy_fill` into a buffer is removed because it would put secret bytes in a copyable value *(G)*. Non-crypto randomness otherwise is a white-box PRNG seeded with explicit `Bytes`.
-- `env_get`: optional and read-only, v-later, only if a real need appears. It is the classic ambient leak.
+- `env_get`: optional and read-only, behind `Cap<Env>` and a host allowlist; see **Environment and processes (v0.10)** below.
 
 ### Amendments to shipped contracts *(G, Ge)*
 
@@ -166,7 +166,44 @@ Notes:
 
 **Containment is part of the contract** *(G, Ge)*. A path on `Cap<FsRoot>` that uses `..`, is absolute, or reaches a symlink that leaves the root is an **error result**, never silently clamped; otherwise the root cap is documentary. Linux: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`; other OSes need canonical containment. Lexical `..` filtering alone is not enough: it races and loses to symlinks.
 
-**Removed:** `tls_wrap` (see §5, sealed library). **Later:** `proc_spawn` (its argument vector needs the length-prefix rule or a real array type); keep it behind its own cap.
+**Removed:** `tls_wrap` (see §5, sealed library). `proc_spawn` ships in v0.10, below, behind its own cap.
+
+### Environment and processes (v0.10)
+
+> **Status: design, v0.10.**
+
+Both are the classic ambient leaks (`getenv` reads whatever the parent set; `system()` runs a shell with the parent's full authority). Each gets its own root cap, its own effect bit, and a host allowlist that a graph cannot widen. Neither exists on the ESP32: the `no_std` VM validates the ops and its default host returns `ENOSYS`; LLVM refuses the caps.
+
+**Environment.** `Cap<Env>` (simple cap code 24, effect bit `ENV` = `1 << 12`).
+
+| Contract | Signature | Law | Effect |
+| :--- | :--- | :--- | :--- |
+| `env_get` | `(Cap<Env>, Bytes name) -> (Cap<Env>, Bool found, Bytes value)` | `Preserve` | `ENV` |
+
+- **Allowlisted names only.** The host is started with the names a program may see (`binaric run --allow-env HOME --allow-env LANG ...`). A name outside the list reads as `found = false`, exactly like an unset one, so a program cannot probe the policy. There is no wildcard: listing the environment is not a capability we hand out.
+- **Snapshot.** Values are captured when the host starts and never change during a run. There is no `env_set`; mutating the environment is out *(review r1)*.
+- Arguments are still entry values (`Bytes`), not an `Env` read.
+
+**Processes.** `Cap<Proc>` (simple cap code 25, effect bit `PROC` = `1 << 11`) is the authority to start programs; `Cap<Child>` (code 26) is one running child.
+
+| Contract | Signature | Law | Effect |
+| :--- | :--- | :--- | :--- |
+| `proc_spawn` | `(Cap<Proc>, Bytes exe, Bytes argv, Bytes env) -> (Cap<Proc>, Sum[(Cap<Child>), (I64 err)])` | `MintDerived{Proc -> Child}` | `PROC` |
+| `child_write` | `(Cap<Child>, Bytes) -> (Cap<Child>, Bool ok, I64 n_or_err)` | `Preserve` | `PROC` |
+| `child_close_stdin` | `(Cap<Child>) -> (Cap<Child>, Bool ok, I64 err)` | `Preserve` | `PROC` |
+| `child_read` | `(Cap<Child>, I64 max) -> (Cap<Child>, Bool ok, Bytes, I64 err)` | `Preserve` | `PROC` |
+| `child_kill` | `(Cap<Child>) -> (Cap<Child>, Bool ok, I64 err)` | `Preserve` | `PROC` |
+| `child_wait` | `(Cap<Child>) -> Sum[(I64 status), (Cap<Child>, I64 err)]` | `Destroy{Child}` | `PROC` |
+
+- **No shell, no `PATH`.** `exe` is an absolute path, and it must be on the host's exec allowlist (`binaric run --allow-exec /usr/bin/git ...`; compared after canonicalizing both, so a symlink cannot alias its way onto the list). Anything else is `EACCES` (13); a relative path is `EINVAL` (22).
+- **Framing.** `argv` is the arguments after `argv[0]`, each followed by one `0x00` byte (the host sets `argv[0]` to `exe`). `env` is the child's **entire** environment, `KEY=VALUE` entries framed the same way. The child inherits nothing from the host's environment, so an empty `env` is an empty environment. An entry containing `0x00` cannot be expressed (POSIX forbids it), which is why NUL termination is lossless here; it is built with `bytes_concat` and a `#x"00"` literal, no length arithmetic. More than 1 MiB of `argv` + `env` is `E2BIG` (7); an `env` entry without `=` is `EINVAL`.
+- **Pipes.** The child's stdin and stdout are pipes owned by the `Cap<Child>`: `child_write` feeds stdin, `child_close_stdin` sends EOF, `child_read` reads stdout (`ok` with empty bytes at EOF, as `stream_read`). The child's **stderr goes to the host's stderr** (diagnostics, never program data), so there is only one pipe to drain and no stdout/stderr interleaving deadlock. The host drains the child's stdout into its own buffer as the child produces it (up to 64 MiB, then the child blocks on a full pipe), so the natural program (write everything, `child_close_stdin`, then read until EOF) cannot deadlock however much the child prints before it has read its input. `child_read` takes from that buffer and blocks only while it is empty and the child's stdout is still open.
+- **Exit.** `child_wait` blocks until the child exits, reaps it and destroys the cap: `status` is the exit code, or `128 + signal` if it was killed (shell convention). `child_kill` sends `SIGKILL`; the program still waits. A `Cap<Child>` that is reclaimed (a task returned it) or left in a dropped host is killed and reaped by the host, so no zombie outlives a run.
+- **Working directory.** The host's choice (`binaric run --exec-cwd <dir>`, default the host's own cwd); a graph cannot set it.
+- **Forking.** `Child` tokens move to `par` branches and tasks like any per-token state.
+- **Errors:** `EACCES` 13, `EINVAL` 22, `E2BIG` 7, `ENOENT` 2 (allowlisted but missing), `EBADF` 9 (unknown token), `ENOSYS` 38 (no process support), otherwise the OS errno from `spawn`/`read`/`write`.
+
+**Wire.** BIRC bedrock ops 59 `env_get`, 60 `proc_spawn`, 61 `child_write`, 62 `child_close_stdin`, 63 `child_read`, 64 `child_kill`, 65 `child_wait`.
 
 ### Tier 3: hardware (v0.7b)
 
@@ -473,11 +510,11 @@ A channel is a FIFO of `Bytes` (copy values; caps do not travel in v0.9b). Its e
 | `malloc` / `free` / `realloc` | Not exposed. Values are values; `Buf` (v0.8a) is the only mutable memory. |
 | `qsort` / `bsearch` / `atoi` / `strtol` | White-box `Call`s (parsers return triples, unlike `atoi`) |
 | `errno` / `perror` | Triples now; `Sum` later |
-| `getenv` / `setenv` | Entry values; optional read-only `Cap<Env>`; mutation is out |
+| `getenv` / `setenv` | Entry values; read-only `Cap<Env>` over an allowlist (v0.10); mutation is out |
 | `fopen` / `FILE*` | `fs_open` + `Cap<File>` |
 | `signal` / `setjmp` / `longjmp` | Not supported; non-local exits are what `Gamma`/`Sum` are for |
 | `time` / `rand` / `srand` | `Cap<Clock>` / `Cap<Mono>` / `Cap<PublicRng>`; no hidden state. `rand()` never. |
-| `system` / `fork` / `exec` | Gone. `proc_spawn` behind its own cap if truly needed. |
+| `system` / `fork` / `exec` | Gone. `proc_spawn` behind `Cap<Proc>` and an exec allowlist (v0.10): no shell, no `PATH`, explicit environment. |
 | `exit` | Root `I64` result; the host exits |
 
 ---
@@ -524,7 +561,8 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.8b: TLS** | Sealed `tls_connect`/`tls_accept`/`tls_read`/`tls_write`/`tls_close` over `Cap<Conn>` (rustls, hybrid PQ key exchange); host-configured trust and identity |
 | **v0.9a: par** | Structured fork-join `par` node; cap partitioning is the race checker; concurrent on interp/BIRC via host `par_fork`/`par_join`, sequential elsewhere |
 | **v0.9b: channels, tasks** | `Cap<Sched>`; `Bytes` channels with linear `Tx`/`Rx` ends; detached `spawn` of a subgraph that consumes its caps; deadlock is `EDEADLK`, not a hang |
-| **later** | caps over channels, `select`, async/`Pending`, `proc_spawn`, `env_get`, GPU |
+| **v0.10: env, processes** | `Cap<Env>` + `env_get` (allowlisted, snapshot); `Cap<Proc>`/`Cap<Child>` + `proc_spawn` (allowlisted absolute exe, no shell, explicit environment, stdin/stdout pipes, `child_wait` destroys) |
+| **later** | caps over channels, `select`, async/`Pending`, GPU |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 

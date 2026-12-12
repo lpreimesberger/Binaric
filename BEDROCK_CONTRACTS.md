@@ -491,9 +491,11 @@ A channel is a FIFO of `Bytes` (copy values; caps do not travel in v0.9b). Its e
 
 ### Caps over channels, timers, and select (v0.11)
 
-> **Status: design.** No IR shape change: no new `NodeKind`, hash tag or BIRC opcode. Everything is new contracts and one new parameterized cap family, so existing hashes and images are unchanged.
+> **Status: shipped v0.11.** Front end, wire and hash stability (`tests/phase22_v011_carry_front.rs`), interp and BIRC on `RecordingHost` (`tests/phase22c_v011_carry_exec.rs`), and `OsHost` (`tests/phase22b_v011_carry_host.rs`: real sockets, a worker pool whose handlers overlap, request/reply, a `Child` moved and waited on, queued children reaped, timers and the deadlock rule). The `no_std` VM answers `ENOSYS`; LLVM refuses. No IR shape change: no new `NodeKind`, hash tag or BIRC opcode, so existing hashes and images are unchanged (pinned in the front-end test).
 
-v0.9b channels carry only `Bytes`, so a task can be *given* a connection only when it is spawned. That rules out a pool of workers taking connections from one queue, and a request that carries its own reply channel. v0.11 lets a message carry one capability, which moves from sender to receiver.
+v0.9b channels carry only `Bytes`, so a task can be *given* a connection only when it is spawned. That rules out handing connections to long-lived workers, and a request that carries its own reply channel. v0.11 lets a message carry one capability, which moves from sender to receiver.
+
+A **worker pool** is a dispatcher plus one carrying channel per worker: the accept loop holds every worker's `Tx:conn` and picks one per connection (round robin, or by a `Bytes` "I'm free" channel back). Workers cannot share one queue, because `Rx:F` is linear and there is no `rx_dup`; one receiver per channel is what keeps the deadlock rule simple. A shared multi-receiver queue is in **Next**.
 
 #### Carrying channels
 
@@ -534,6 +536,8 @@ It gives the host a `Bytes`-channel `Tx`. After `ms` milliseconds the host sends
 - For the deadlock rule, a pending timer counts as runnable, because the clock will wake it.
 - On a host that doesn't fork, a `chan_recv` on an empty queue with a timer pending on that channel sleeps until the timer is due, then delivers.
 - A pending timer doesn't keep the run alive. Timers still pending when the root and every task have finished are dropped.
+- A timer that fires into a closed or full channel drops its message silently; nobody is left to report it to.
+- `OsHost` serves every timer of a run from one timer thread ordered by due time. Timers use real time; `fixed_clock_ms` fixes only the wall clock.
 
 `Cap<Mono>` is required because a timeout observes time, the same as `sleep_ms`.
 
@@ -565,6 +569,7 @@ The limitation: one receiver reads one channel, so a carrying channel (`Rx:conn`
 ### Next
 
 - **Typed messages** (`Tx<T>` for any `T`, needs a recursive `ResourceId`; see decision 10), `tls` and key caps over channels.
+- **`rx_dup`**: several receivers on one queue, for a worker pool without a dispatcher. Needs a deadlock rule for competing receivers.
 - **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
 - **Atomics:** avoid; channels first.
 

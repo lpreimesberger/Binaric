@@ -1,5 +1,5 @@
 use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord};
-use crate::ir::{ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
+use crate::ir::{Carry, ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -7,8 +7,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Synthesized sandbox error codes. These are Binaric policy codes (treated as
 // POSIX errno values so Linux/macOS behavior stays identical), NOT the host OS's
@@ -129,10 +129,12 @@ fn canonical_root(path: &Path) -> Result<PathBuf, i64> {
 // (`Sched::state`) lock, never the reverse, and no thread ever holds two channel locks.
 // Code that must wake receivers on other channels after a deadlock (`SchedState::declare`)
 // collects them under the registry lock, releases every lock, then locks each channel in
-// turn to notify it.
+// turn to notify it. The v0.11 timer queue's lock (`Timers::st`) is a leaf: nothing else is
+// locked while it is held.
 
 const EBADF: i64 = 9;
 const EAGAIN: i64 = 11;
+const EBUSY: i64 = 16;
 const EPIPE: i64 = 32;
 const EDEADLK: i64 = 35;
 const ENOBUFS: i64 = 105;
@@ -142,15 +144,54 @@ pub const CHAN_MAX_MSGS: usize = 4096;
 pub const CHAN_MAX_BYTES: usize = 64 << 20;
 /// Default `OsHost` limit on live tasks.
 pub const TASK_LIMIT: usize = 1024;
+/// v0.11: `chan_send_after` delays are clamped to this (about ten years), so the due time
+/// never overflows `Instant`. Unobservable: no run lasts that long.
+const TIMER_MAX_MS: u64 = 10 * 365 * 24 * 3600 * 1000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// v0.11: the host state behind a cap in flight on a carrying channel. It was removed from
+/// the sender's tables exactly as `par_fork` moves it into a child, and is installed into
+/// the receiver's under the engine's new token, so the cap lives in exactly one place.
+enum Carried {
+    Conn(TcpStream),
+    Listener(TcpListener),
+    File(File),
+    /// The process with its stdin pipe and stdout drain thread.
+    Child(ChildProc),
+    /// A `Bytes`-channel end. A queued `Tx` still counts as a live sender of its channel.
+    Tx(Arc<Chan>),
+    Rx(Arc<Chan>),
+}
+
+impl Carried {
+    /// Dropped with its queue, as if reclaimed: sockets close, a child is killed and reaped,
+    /// a `Tx` counts as closed (so its channel can reach end of stream).
+    fn reclaim(self, sched: &Sched) {
+        match self {
+            Carried::Conn(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Carried::Listener(_) | Carried::File(_) => {}
+            Carried::Child(c) => c.kill_and_reap(),
+            Carried::Tx(c) => c.close_tx(sched),
+            Carried::Rx(c) => c.close_rx(sched),
+        }
+    }
+}
+
+/// One queued message: bytes, and on a carrying channel the cap's state.
+type Msg = (Vec<u8>, Option<Carried>);
+
 /// One channel: the queue every host holding an end of it shares.
 struct Chan {
     /// Unique within its registry: the key of `SchedState::blocked`.
     id: u64,
+    /// v0.11: `None` for a `Bytes` channel, else the kind of cap each message carries. An end
+    /// used with the wrong family's contract is `EBADF`.
+    carry: Option<Carry>,
     max_msgs: usize,
     max_bytes: usize,
     state: Mutex<ChanState>,
@@ -160,7 +201,7 @@ struct Chan {
 
 #[derive(Default)]
 struct ChanState {
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<Msg>,
     bytes: usize,
     live_tx: usize,
     rx_open: bool,
@@ -186,6 +227,29 @@ impl Chan {
         }
     }
 
+    /// Queues a message unless the receiver is gone (`EPIPE`) or a limit is reached
+    /// (`ENOBUFS`; a carried cap counts as one message). `carried` runs only once both
+    /// checks pass, under this channel's lock, so a failure leaves the cap with the sender.
+    fn send(
+        &self,
+        sched: &Sched,
+        msg: &[u8],
+        carried: impl FnOnce() -> Result<Option<Carried>, i64>,
+    ) -> Result<(), i64> {
+        let mut st = lock(&self.state);
+        if !st.rx_open {
+            return Err(EPIPE);
+        }
+        if st.queue.len() >= self.max_msgs || st.bytes.saturating_add(msg.len()) > self.max_bytes {
+            return Err(ENOBUFS);
+        }
+        let carried = carried()?;
+        st.queue.push_back((msg.to_vec(), carried));
+        st.bytes += msg.len();
+        self.wake_receiver(&mut st, sched);
+        Ok(())
+    }
+
     fn close_tx(&self, sched: &Sched) {
         let mut st = lock(&self.state);
         st.live_tx = st.live_tx.saturating_sub(1);
@@ -194,11 +258,34 @@ impl Chan {
         }
     }
 
-    fn close_rx(&self) {
+    /// The receiver is gone: later sends are `EPIPE`, and every cap still queued is
+    /// reclaimed. That happens after this lock is released, because reclaiming a `Bytes`
+    /// end locks its own channel (never two channel locks at once).
+    fn close_rx(&self, sched: &Sched) {
         let mut st = lock(&self.state);
         st.rx_open = false;
-        st.queue.clear();
         st.bytes = 0;
+        let queue = std::mem::take(&mut st.queue);
+        drop(st);
+        for (_, carried) in queue {
+            if let Some(c) = carried {
+                c.reclaim(sched);
+            }
+        }
+    }
+}
+
+impl Drop for Chan {
+    /// Safety net only: every path that drops a receiving end empties the queue first
+    /// (`close_rx`). Should a queue still hold caps, no child it holds outlives the host.
+    /// Sockets and files close on drop by themselves.
+    fn drop(&mut self) {
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (_, carried) in std::mem::take(&mut st.queue) {
+            if let Some(Carried::Child(c)) = carried {
+                c.kill_and_reap();
+            }
+        }
     }
 }
 
@@ -206,6 +293,8 @@ impl Chan {
 /// from it (`par` branches and tasks). It counts runnable threads for deadlock detection.
 struct Sched {
     state: Mutex<SchedState>,
+    /// v0.11 `chan_send_after` timers, served by one thread per registry.
+    timers: Arc<Timers>,
 }
 
 #[derive(Default)]
@@ -213,6 +302,10 @@ struct SchedState {
     /// Threads that can make progress: the root, every forked child that has not finished,
     /// minus receivers blocked in `chan_recv` and parents waiting at a `par` join.
     runnable: usize,
+    /// v0.11: `chan_send_after` timers not yet fired or dropped. Each counts as runnable for
+    /// the deadlock rule (the clock will wake it), but none is a thread: when no thread is
+    /// runnable or blocked the run is over and they are dropped (`Sched::end_of_run`).
+    timers_pending: usize,
     /// Receivers blocked in `chan_recv`, by channel id (one receiver per channel).
     blocked: BTreeMap<u64, Arc<Chan>>,
     /// `par` join groups by id: a parent's concurrently forked branches.
@@ -244,12 +337,12 @@ impl SchedState {
         self.next_id
     }
 
-    /// If no thread is runnable while receivers are blocked, nothing can ever send: every
-    /// blocked receiver is released (counted runnable again, as it will return `EDEADLK`).
-    /// The caller notifies the returned channels after dropping every lock.
+    /// If no thread is runnable and no timer is pending while receivers are blocked, nothing
+    /// can ever send: every blocked receiver is released (counted runnable again, as it will
+    /// return `EDEADLK`). The caller notifies the returned channels after dropping every lock.
     #[must_use]
     fn declare(&mut self) -> Vec<Arc<Chan>> {
-        if self.runnable != 0 || self.blocked.is_empty() {
+        if self.runnable != 0 || self.timers_pending != 0 || self.blocked.is_empty() {
             return Vec::new();
         }
         let woken = std::mem::take(&mut self.blocked);
@@ -257,6 +350,12 @@ impl SchedState {
         self.released.extend(woken.keys().copied());
         self.deadlocks += 1;
         woken.into_values().collect()
+    }
+
+    /// Every thread of the run has finished (none runnable, none blocked) while timers are
+    /// still pending: they will be dropped.
+    fn run_over_with_timers(&self) -> bool {
+        self.runnable == 0 && self.blocked.is_empty() && self.timers_pending != 0
     }
 }
 
@@ -280,7 +379,148 @@ impl Sched {
                 runnable: 1, // the root
                 ..SchedState::default()
             }),
+            timers: Arc::new(Timers::default()),
         })
+    }
+
+    /// Arms a timer: at `due`, send `msg` on `chan` (whose `Tx` the timer now holds), then
+    /// close that `Tx`. Counted pending first, so the deadlock rule never sees a gap.
+    fn add_timer(
+        self: &Arc<Self>,
+        due: Instant,
+        msg: Vec<u8>,
+        chan: Arc<Chan>,
+    ) -> Result<(), (i64, Arc<Chan>)> {
+        lock(&self.state).timers_pending += 1;
+        let mut t = lock(&self.timers.st);
+        t.seq += 1;
+        let key = (due, t.seq);
+        t.pending.insert(key, (msg, chan));
+        if t.running {
+            drop(t);
+            self.timers.cv.notify_all();
+            return Ok(());
+        }
+        let timers = Arc::clone(&self.timers);
+        let weak = Arc::downgrade(self);
+        let started = std::thread::Builder::new()
+            .name("binaric-timers".to_string())
+            .spawn(move || timer_thread(timers, weak));
+        match started {
+            Ok(_) => {
+                t.running = true;
+                Ok(())
+            }
+            Err(_) => {
+                let (_, chan) = t.pending.remove(&key).expect("inserted above");
+                drop(t);
+                self.timers_done(1);
+                Err((EAGAIN, chan))
+            }
+        }
+    }
+
+    /// A due timer fires: its message is sent if the channel takes it (a closed or full
+    /// channel drops it, as nobody is left to tell), then its `Tx` closes. The receiver it
+    /// wakes is counted runnable before the timer stops counting, so a deadlock is never
+    /// declared in between.
+    fn fire_timer(&self, msg: &[u8], chan: Arc<Chan>) {
+        let _ = chan.send(self, msg, || Ok(None));
+        chan.close_tx(self);
+        self.timers_done(1);
+    }
+
+    /// `n` timers stopped pending (fired or dropped): re-apply the deadlock rule.
+    fn timers_done(&self, n: usize) {
+        let mut s = lock(&self.state);
+        s.timers_pending = s.timers_pending.saturating_sub(n);
+        let woken = s.declare();
+        drop(s);
+        notify_released(woken, None);
+    }
+
+    /// The root and every task have finished: timers still pending are dropped, their `Tx`s
+    /// closed. (A timer the thread is firing right now is not in the queue and finishes.)
+    fn end_of_run(&self) {
+        let dropped = std::mem::take(&mut lock(&self.timers.st).pending);
+        self.timers.cv.notify_all();
+        let n = dropped.len();
+        for (_, (_, chan)) in dropped {
+            chan.close_tx(self);
+        }
+        if n > 0 {
+            self.timers_done(n);
+        }
+    }
+}
+
+impl Drop for Sched {
+    /// The last host of the program is gone: the timer thread stops and pending timers are
+    /// dropped (nobody holds a receiving end any more, so their channels need no closing).
+    fn drop(&mut self) {
+        let dropped = {
+            let mut t = lock(&self.timers.st);
+            t.shutdown = true;
+            std::mem::take(&mut t.pending)
+        };
+        self.timers.cv.notify_all();
+        drop(dropped);
+    }
+}
+
+/// v0.11: pending `chan_send_after` timers of one registry, in due order. One thread
+/// (`timer_thread`) serves them all; it starts with the first timer and exits when none is
+/// left, so an idle program holds no extra thread and none outlives its timers.
+#[derive(Default)]
+struct Timers {
+    st: Mutex<TimerState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct TimerState {
+    /// `(due, seq)` -> `(message, channel whose Tx the timer holds)`. `seq` breaks ties
+    /// in arming order.
+    pending: BTreeMap<(Instant, u64), (Vec<u8>, Arc<Chan>)>,
+    seq: u64,
+    /// A `timer_thread` is serving the queue.
+    running: bool,
+    /// The registry was dropped: stop.
+    shutdown: bool,
+}
+
+/// Fires due timers until the queue is empty or the registry is dropped. Holds the registry
+/// only weakly (and the timer lock never while firing), so it never keeps a finished
+/// program's state alive.
+fn timer_thread(timers: Arc<Timers>, sched: Weak<Sched>) {
+    let mut st = lock(&timers.st);
+    loop {
+        if st.shutdown {
+            st.running = false;
+            let dropped = std::mem::take(&mut st.pending);
+            drop(st);
+            drop(dropped);
+            return;
+        }
+        let Some(&(due, seq)) = st.pending.keys().next() else {
+            st.running = false;
+            return;
+        };
+        let now = Instant::now();
+        if due > now {
+            st = timers
+                .cv
+                .wait_timeout(st, due - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            continue;
+        }
+        let (msg, chan) = st.pending.remove(&(due, seq)).expect("first key");
+        drop(st);
+        if let Some(sched) = sched.upgrade() {
+            sched.fire_timer(&msg, chan);
+        }
+        st = lock(&timers.st);
     }
 }
 
@@ -480,6 +720,9 @@ pub struct OsHost {
     pub fail_close_resources: BTreeSet<ResourceId>,
     pub http_response: Option<(i64, String)>,
     pub fixed_clock_ms: Option<i64>,
+    /// Origin of `mono_now_ns`. Shared with `par`/`spawn` children so the clock stays
+    /// monotonic across threads of one run.
+    mono_base: std::time::Instant,
     pub root_net_policy: Option<NetPolicy>,
     fs_roots: BTreeMap<u64, PathBuf>,
     open_files: BTreeMap<u64, File>,
@@ -604,6 +847,7 @@ impl OsHost {
             fail_close_resources: BTreeSet::new(),
             http_response: None,
             fixed_clock_ms: None,
+            mono_base: std::time::Instant::now(),
             root_net_policy: None,
             fs_roots: BTreeMap::new(),
             open_files: BTreeMap::new(),
@@ -781,8 +1025,143 @@ impl OsHost {
             }
         }
         let woken = s.declare();
+        let run_over = s.run_over_with_timers();
         drop(s);
         notify_released(woken, None);
+        if run_over {
+            self.sched.end_of_run();
+        }
+    }
+
+    /// v0.11 diagnostics: `chan_send_after` timers armed and not yet fired or dropped.
+    pub fn pending_timers(&self) -> usize {
+        lock(&self.sched.state).timers_pending
+    }
+
+    /// The channel behind end `tok` in `ends`, if it is of kind `carry` (`None`: a `Bytes`
+    /// channel); otherwise `EBADF`, whether the token is unknown or of another family.
+    fn chan_end(
+        ends: &BTreeMap<u64, Arc<Chan>>,
+        tok: u64,
+        carry: Option<Carry>,
+    ) -> Result<Arc<Chan>, i64> {
+        match ends.get(&tok) {
+            Some(c) if c.carry == carry => Ok(Arc::clone(c)),
+            _ => Err(EBADF),
+        }
+    }
+
+    fn new_chan(&mut self, carry: Option<Carry>, tx_tok: u64, rx_tok: u64) {
+        let id = lock(&self.sched.state).fresh_id();
+        let chan = Arc::new(Chan {
+            id,
+            carry,
+            max_msgs: self.chan_max_msgs,
+            max_bytes: self.chan_max_bytes,
+            state: Mutex::new(ChanState {
+                live_tx: 1,
+                rx_open: true,
+                ..ChanState::default()
+            }),
+            cv: Condvar::new(),
+        });
+        self.txs.insert(tx_tok, Arc::clone(&chan));
+        self.rxs.insert(rx_tok, chan);
+    }
+
+    /// v0.11: removes the state behind `tok` so it can travel on a `carry` channel: the same
+    /// per-token move as `par_fork`. `EBADF` if this host holds no such cap; `EBUSY` for a
+    /// `Conn` a live TLS session is using (here, or a busy placeholder for one elsewhere).
+    /// On `Err` nothing moved.
+    fn take_carried(&mut self, carry: Carry, tok: u64) -> Result<Carried, i64> {
+        let bytes_end = |ends: &mut BTreeMap<u64, Arc<Chan>>| match ends.get(&tok) {
+            Some(c) if c.carry.is_none() => ends.remove(&tok),
+            _ => None,
+        };
+        let taken = match carry {
+            Carry::Conn => {
+                if self.conn_busy(tok) {
+                    return Err(EBUSY);
+                }
+                self.conns.remove(&tok).map(Carried::Conn)
+            }
+            Carry::Listener => self.listeners.remove(&tok).map(Carried::Listener),
+            Carry::File => self.open_files.remove(&tok).map(Carried::File),
+            Carry::Child => self.children.remove(&tok).map(Carried::Child),
+            Carry::Tx => bytes_end(&mut self.txs).map(Carried::Tx),
+            Carry::Rx => bytes_end(&mut self.rxs).map(Carried::Rx),
+        };
+        taken.ok_or(EBADF)
+    }
+
+    /// v0.11: a received cap's state, installed under the receiver's new token.
+    fn install_carried(&mut self, new_tok: u64, carried: Carried) {
+        match carried {
+            Carried::Conn(s) => {
+                self.conns.insert(new_tok, s);
+            }
+            Carried::Listener(l) => {
+                self.listeners.insert(new_tok, l);
+            }
+            Carried::File(f) => {
+                self.open_files.insert(new_tok, f);
+            }
+            Carried::Child(c) => {
+                self.children.insert(new_tok, c);
+            }
+            Carried::Tx(c) => {
+                self.txs.insert(new_tok, c);
+            }
+            Carried::Rx(c) => {
+                self.rxs.insert(new_tok, c);
+            }
+        }
+    }
+
+    /// Blocks until a message, end of stream (`EPIPE`) or deadlock (`EDEADLK`). While it
+    /// waits this thread is not runnable; whoever wakes it (a sender, a firing timer, the
+    /// last `tx_close`, or a deadlock declaration) counts it runnable again in the same
+    /// critical section. With a timer pending no deadlock is declared, so a receiver whose
+    /// only sender is a timer (on a single thread, too) sleeps until it fires.
+    fn recv_msg(&mut self, chan: Arc<Chan>) -> Result<Msg, i64> {
+        self.sched_resume();
+        let mut st = lock(&chan.state);
+        loop {
+            if let Some(m) = st.queue.pop_front() {
+                st.bytes -= m.0.len();
+                return Ok(m);
+            }
+            if st.live_tx == 0 {
+                return Err(EPIPE);
+            }
+            // About to block: stop being runnable (channel -> registry lock order).
+            let mut s = lock(&self.sched.state);
+            s.runnable = s.runnable.saturating_sub(1);
+            s.blocked.insert(chan.id, Arc::clone(&chan));
+            let woken = s.declare();
+            if !woken.is_empty() {
+                s.released.remove(&chan.id);
+            }
+            drop(s);
+            if !woken.is_empty() {
+                // Released with everyone else (and counted runnable by `declare`).
+                drop(st);
+                notify_released(woken, Some(chan.id));
+                return Err(EDEADLK);
+            }
+            st.waiting = true;
+            loop {
+                st = chan.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                // Released by a deadlock declaration: EDEADLK, whatever arrived since.
+                if lock(&self.sched.state).released.remove(&chan.id) {
+                    st.waiting = false;
+                    return Err(EDEADLK);
+                }
+                if !st.waiting {
+                    break; // handed back by a sender or the last close: re-check
+                }
+            }
+        }
     }
 
     /// The root drains failures reported on any host of the program.
@@ -798,7 +1177,7 @@ impl OsHost {
             c.close_tx(&self.sched);
         }
         for (_, c) in std::mem::take(&mut self.rxs) {
-            c.close_rx();
+            c.close_rx(&self.sched);
         }
     }
 
@@ -1086,6 +1465,17 @@ impl HostEnv for OsHost {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        }
+    }
+
+    fn mono_now_ns(&mut self) -> i64 {
+        i64::try_from(self.mono_base.elapsed().as_nanos()).unwrap_or(i64::MAX)
+    }
+
+    /// A sleeping thread stays runnable for the deadlock rule: the clock will wake it.
+    fn sleep_ms(&mut self, ms: i64) {
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
         }
     }
 
@@ -1890,99 +2280,38 @@ impl HostEnv for OsHost {
     // ---- v0.9b channels and tasks ---------------------------------------------------
 
     fn chan_new(&mut self, _sched_tok: u64, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {
-        let id = lock(&self.sched.state).fresh_id();
-        let chan = Arc::new(Chan {
-            id,
-            max_msgs: self.chan_max_msgs,
-            max_bytes: self.chan_max_bytes,
-            state: Mutex::new(ChanState {
-                live_tx: 1,
-                rx_open: true,
-                ..ChanState::default()
-            }),
-            cv: Condvar::new(),
-        });
-        self.txs.insert(tx_tok, Arc::clone(&chan));
-        self.rxs.insert(rx_tok, chan);
+        self.new_chan(None, tx_tok, rx_tok);
         Ok(())
     }
 
     fn tx_dup(&mut self, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
-        let chan = self.txs.get(&tx_tok).cloned().ok_or(EBADF)?;
+        let chan = Self::chan_end(&self.txs, tx_tok, None)?;
         lock(&chan.state).live_tx += 1;
         self.txs.insert(new_tok, chan);
         Ok(())
     }
 
     fn chan_send(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
-        let chan = self.txs.get(&tx_tok).ok_or(EBADF)?;
-        let mut st = lock(&chan.state);
-        if !st.rx_open {
-            return Err(EPIPE);
-        }
-        if st.queue.len() >= chan.max_msgs || st.bytes.saturating_add(msg.len()) > chan.max_bytes {
-            return Err(ENOBUFS);
-        }
-        st.queue.push_back(msg.to_vec());
-        st.bytes += msg.len();
-        chan.wake_receiver(&mut st, &self.sched);
-        Ok(())
+        let chan = Self::chan_end(&self.txs, tx_tok, None)?;
+        chan.send(&self.sched, msg, || Ok(None))
     }
 
-    /// Blocks until a message, end of stream (`EPIPE`) or deadlock (`EDEADLK`). While it
-    /// waits this thread is not runnable; whoever wakes it (a sender, the last `tx_close`,
-    /// or a deadlock declaration) counts it runnable again in the same critical section.
     fn chan_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
-        let chan = self.rxs.get(&rx_tok).cloned().ok_or(EBADF)?;
-        self.sched_resume();
-        let mut st = lock(&chan.state);
-        loop {
-            if let Some(m) = st.queue.pop_front() {
-                st.bytes -= m.len();
-                return Ok(m);
-            }
-            if st.live_tx == 0 {
-                return Err(EPIPE);
-            }
-            // About to block: stop being runnable (channel -> registry lock order).
-            let mut s = lock(&self.sched.state);
-            s.runnable = s.runnable.saturating_sub(1);
-            s.blocked.insert(chan.id, Arc::clone(&chan));
-            let woken = s.declare();
-            if !woken.is_empty() {
-                s.released.remove(&chan.id);
-            }
-            drop(s);
-            if !woken.is_empty() {
-                // Released with everyone else (and counted runnable by `declare`).
-                drop(st);
-                notify_released(woken, Some(chan.id));
-                return Err(EDEADLK);
-            }
-            st.waiting = true;
-            loop {
-                st = chan.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                // Released by a deadlock declaration: EDEADLK, whatever arrived since.
-                if lock(&self.sched.state).released.remove(&chan.id) {
-                    st.waiting = false;
-                    return Err(EDEADLK);
-                }
-                if !st.waiting {
-                    break; // handed back by a sender or the last close: re-check
-                }
-            }
-        }
+        let chan = Self::chan_end(&self.rxs, rx_tok, None)?;
+        self.recv_msg(chan).map(|(m, _)| m)
     }
 
     fn tx_close(&mut self, tx_tok: u64) -> Result<(), i64> {
-        let chan = self.txs.remove(&tx_tok).ok_or(EBADF)?;
+        Self::chan_end(&self.txs, tx_tok, None)?;
+        let chan = self.txs.remove(&tx_tok).expect("checked above");
         chan.close_tx(&self.sched);
         Ok(())
     }
 
     fn rx_close(&mut self, rx_tok: u64) -> Result<(), i64> {
-        let chan = self.rxs.remove(&rx_tok).ok_or(EBADF)?;
-        chan.close_rx();
+        Self::chan_end(&self.rxs, rx_tok, None)?;
+        let chan = self.rxs.remove(&rx_tok).expect("checked above");
+        chan.close_rx(&self.sched);
         Ok(())
     }
 
@@ -2187,6 +2516,100 @@ impl HostEnv for OsHost {
         Ok(exit_status_code(status))
     }
 
+    // ---- v0.11 carrying channels and timers --------------------------------------------
+    //
+    // A carrying channel is a `Chan` with `carry` set; its ends live in `txs`/`rxs` beside
+    // the `Bytes` ones (so `par_fork`, `par_join`, `reclaim` and drop move and close them the
+    // same way), and every contract checks the end's kind (`EBADF` otherwise).
+
+    fn chan_new_carry(
+        &mut self,
+        carry: Carry,
+        _sched_tok: u64,
+        tx_tok: u64,
+        rx_tok: u64,
+    ) -> Result<(), i64> {
+        self.new_chan(Some(carry), tx_tok, rx_tok);
+        Ok(())
+    }
+
+    fn tx_dup_carry(&mut self, carry: Carry, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let chan = Self::chan_end(&self.txs, tx_tok, Some(carry))?;
+        lock(&chan.state).live_tx += 1;
+        self.txs.insert(new_tok, chan);
+        Ok(())
+    }
+
+    /// The cap's state leaves this host only once the channel has accepted the message;
+    /// on any error it stays here under `cap_tok`.
+    fn chan_send_carry(
+        &mut self,
+        carry: Carry,
+        tx_tok: u64,
+        msg: &[u8],
+        cap_tok: u64,
+    ) -> Result<(), i64> {
+        let chan = Self::chan_end(&self.txs, tx_tok, Some(carry))?;
+        let sched = Arc::clone(&self.sched);
+        chan.send(&sched, msg, || self.take_carried(carry, cap_tok).map(Some))
+    }
+
+    fn chan_recv_carry(&mut self, carry: Carry, rx_tok: u64, new_tok: u64) -> Result<Vec<u8>, i64> {
+        let chan = Self::chan_end(&self.rxs, rx_tok, Some(carry))?;
+        let (msg, carried) = self.recv_msg(chan)?;
+        let carried = carried.expect("a carrying channel queues a cap with every message");
+        self.install_carried(new_tok, carried);
+        Ok(msg)
+    }
+
+    fn tx_close_carry(&mut self, carry: Carry, tx_tok: u64) -> Result<(), i64> {
+        Self::chan_end(&self.txs, tx_tok, Some(carry))?;
+        let chan = self.txs.remove(&tx_tok).expect("checked above");
+        chan.close_tx(&self.sched);
+        Ok(())
+    }
+
+    /// Caps still queued are dropped as if reclaimed (`Chan::close_rx`).
+    fn rx_close_carry(&mut self, carry: Carry, rx_tok: u64) -> Result<(), i64> {
+        Self::chan_end(&self.rxs, rx_tok, Some(carry))?;
+        let chan = self.rxs.remove(&rx_tok).expect("checked above");
+        chan.close_rx(&self.sched);
+        Ok(())
+    }
+
+    /// The timer takes the `Bytes`-channel `Tx` (still a live sender while pending). Real
+    /// time: `fixed_clock_ms` fixes only the wall clock, which a timer does not read. A zero
+    /// delay sends and closes at once, without the timer thread.
+    fn chan_send_after(
+        &mut self,
+        _mono_tok: u64,
+        ms: i64,
+        msg: &[u8],
+        tx_tok: u64,
+    ) -> Result<(), i64> {
+        if ms < 0 {
+            return Err(EINVAL);
+        }
+        Self::chan_end(&self.txs, tx_tok, None)?;
+        let chan = self.txs.remove(&tx_tok).expect("checked above");
+        if ms == 0 {
+            let _ = chan.send(&self.sched, msg, || Ok(None));
+            chan.close_tx(&self.sched);
+            return Ok(());
+        }
+        let delay = Duration::from_millis((ms as u64).min(TIMER_MAX_MS));
+        match self
+            .sched
+            .add_timer(Instant::now() + delay, msg.to_vec(), chan)
+        {
+            Ok(()) => Ok(()),
+            Err((err, chan)) => {
+                self.txs.insert(tx_tok, chan);
+                Err(err)
+            }
+        }
+    }
+
     /// Drops the state behind a finished task's returned caps: sessions are closed, sockets
     /// shut down, files and keys dropped, channel ends closed (a `Tx` counts toward end of
     /// stream). Singleton families (`kv`, stdin, peripherals) stay with the host.
@@ -2231,14 +2654,15 @@ impl HostEnv for OsHost {
                 }
                 ResourceId::Key(_) => key_toks.push(tok),
                 ResourceId::NonceCounter => nonce_toks.push(tok),
-                ResourceId::Tx => {
+                // A carrying `Rx` drops its queue: the caps in it are reclaimed too.
+                ResourceId::Tx | ResourceId::TxOf(_) => {
                     if let Some(c) = self.txs.remove(&tok) {
                         c.close_tx(&self.sched);
                     }
                 }
-                ResourceId::Rx => {
+                ResourceId::Rx | ResourceId::RxOf(_) => {
                     if let Some(c) = self.rxs.remove(&tok) {
-                        c.close_rx();
+                        c.close_rx(&self.sched);
                     }
                 }
                 ResourceId::Child => {
@@ -2273,8 +2697,9 @@ impl HostEnv for OsHost {
     /// - Read-only config is shared or cloned: `tls_cfg` (an `Arc`), policies, paths, fixed
     ///   clock, `fail_close_resources`; `secrets` only when a `Secret` cap is handed over.
     ///
-    /// - v0.9b: `Tx`/`Rx` ends move like other per-token state; the channel behind them is an
-    ///   `Arc` shared with whoever holds its other ends. The scheduler registry is shared
+    /// - v0.9b: `Tx`/`Rx` ends (and v0.11 carrying ends, `Tx:F`/`Rx:F`) move like other
+    ///   per-token state; the channel behind them is an `Arc` shared with whoever holds its
+    ///   other ends, and so is its queue with any caps in flight on it. The scheduler registry is shared
     ///   with the child, which starts counted as runnable. After `spawn_allowed` the child
     ///   is a task; otherwise it joins this host's open join group, which `sched_wait`
     ///   closes. Limits (`chan_max_*`, `task_limit`) are inherited.
@@ -2321,6 +2746,7 @@ impl HostEnv for OsHost {
         c.trace_out_path = self.trace_out_path.clone();
         c.fail_close_resources = self.fail_close_resources.clone();
         c.fixed_clock_ms = self.fixed_clock_ms;
+        c.mono_base = self.mono_base;
         c.root_net_policy = self.root_net_policy.clone();
         c.tls_cfg = Arc::clone(&self.tls_cfg);
         c.root_open_err = self.root_open_err;
@@ -2384,12 +2810,12 @@ impl HostEnv for OsHost {
                 }
                 ResourceId::Key(_) => key_toks.push(tok),
                 ResourceId::NonceCounter => nonce_toks.push(tok),
-                ResourceId::Tx => {
+                ResourceId::Tx | ResourceId::TxOf(_) => {
                     if let Some(ch) = self.txs.remove(&tok) {
                         c.txs.insert(tok, ch);
                     }
                 }
-                ResourceId::Rx => {
+                ResourceId::Rx | ResourceId::RxOf(_) => {
                     if let Some(ch) = self.rxs.remove(&tok) {
                         c.rxs.insert(tok, ch);
                     }

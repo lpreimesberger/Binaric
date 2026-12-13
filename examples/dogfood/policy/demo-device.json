@@ -1,0 +1,10 @@
+{
+  "format": "binaric-device-policy/1",
+  "device": "dogfood-demo",
+  "note": "Demo device policy for the api_handler .birc target: grants the five entry caps the orchestrator threads and allows exactly its combined effect set.",
+  "allow_effects": ["io", "kv", "secret", "clock", "http"],
+  "caps": ["stdout", "kv", "secret", "clock", "http"],
+  "pins": [],
+  "require_signed": false,
+  "trust": []
+}

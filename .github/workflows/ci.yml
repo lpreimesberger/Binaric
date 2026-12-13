@@ -194,3 +194,57 @@ jobs:
 
       - name: Report firmware binary size
         run: ls -l firmware/esp32s3/target/xtensa-esp32s3-none-elf/release/binaric-esp32s3
+
+  # ---------------------------------------------------------------------------
+  # Semantic PR diff (dogfood).
+  #
+  # Diffs the committed dogfood store (examples/dogfood/.binaric) between the
+  # base branch and the PR head. The diff tool is a binaric binary built from
+  # the BASE branch (never the PR head, which could alter src/diff.rs to hide an
+  # effect change); the PR's store is treated strictly as untrusted data.
+  #
+  # fetch-depth: 0 plus an explicit `git fetch` make `origin/<base>` present so
+  # `binaric diff` can read both refs straight from Git's object database.
+  #
+  # To gate merges on least-privilege widening, add `--deny-effect-widening` to
+  # the diff invocation (and/or run `binaric project check`).
+  # ---------------------------------------------------------------------------
+  pr-diff:
+    name: pr-diff
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch base ref
+        run: git fetch --no-tags origin "${{ github.base_ref }}"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build trusted binaric from base branch
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/binaric-base
+          mkdir -p /tmp/binaric-base
+          git archive "origin/${{ github.base_ref }}" | tar -x -C /tmp/binaric-base
+          cd /tmp/binaric-base
+          cargo build --release -p binaric
+
+      - name: Semantic diff (markdown)
+        run: |
+          set -euo pipefail
+          /tmp/binaric-base/target/release/binaric diff \
+            --git-store examples/dogfood/.binaric \
+            --format markdown \
+            "origin/${{ github.base_ref }}" HEAD > pr-diff.md
+          cat pr-diff.md
+
+      - name: Upload pr-diff.md
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-diff
+          path: pr-diff.md

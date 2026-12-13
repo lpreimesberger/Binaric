@@ -1,0 +1,4 @@
+# Build outputs (binaric project build). The store itself (.binaric/) is committed;
+# only its .sexpr sidecars and history/ are ignored (see the repo-root .gitignore
+# entries added by `binaric git init`).
+build/

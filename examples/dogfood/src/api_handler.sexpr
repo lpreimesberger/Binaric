@@ -1,0 +1,43 @@
+; api_handler: orchestrates the other three subgraphs via `@name` call refs.
+; Effects: [io kv secret clock http]. Entry caps threaded through the control flow.
+;
+;   @auth_check      -> verifies the API key (returns authed bool)
+;   @bump_counter    -> increments the KV hit counter
+;   @format_hit_json -> renders the response body
+;
+; `/health` short-circuits to a 200; anything else requires auth, then bumps and
+; renders. Unlike the raw `#<hash>` form used by init_cloud_demo_store, these call
+; sites use symbolic `@name` refs, which is what `binaric project import-dir`
+; resolves in callee-before-caller order.
+(program [io kv secret clock http] ((%out (cap stdout)) (%kv (cap kv)) (%sec (cap secret)) (%clk (cap clock)) (%http (cap http)) (%path str) (%key str) (%api_key str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+  (%health (const str "/health"))
+  (%is_health (prim str_eq %path %health))
+  ((%out_f %kv_f %sec_f %clk_f %http_f)
+    (gamma %is_health ((%g_out (cap stdout) %out) (%g_kv (cap kv) %kv) (%g_sec (cap secret) %sec) (%g_clk (cap clock) %clk) (%g_http (cap http) %http) (%g_key str %key) (%g_api str %api_key)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+      (branch false ((%f_out (cap stdout)) (%f_kv (cap kv)) (%f_sec (cap secret)) (%f_clk (cap clock)) (%f_http (cap http)) (%f_key str) (%f_api str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+        ((%f_sec1 %authed) (call @auth_check [secret] ((cap secret) str) -> ((cap secret) bool) %f_sec %f_api))
+        ((%i_out %i_kv %i_clk %i_http)
+          (gamma %authed ((%ig_out (cap stdout) %f_out) (%ig_kv (cap kv) %f_kv) (%ig_clk (cap clock) %f_clk) (%ig_http (cap http) %f_http) (%ig_key str %f_key)) -> ((cap stdout) (cap kv) (cap clock) (cap http))
+            (branch false ((%u_out (cap stdout)) (%u_kv (cap kv)) (%u_clk (cap clock)) (%u_http (cap http)) (%u_key str)) -> ((cap stdout) (cap kv) (cap clock) (cap http))
+              (%m_deny (const str "auth_denied"))
+              (%u_out1 (bedrock stdout_write %u_out %m_deny))
+              (%st401 (const i64 401))
+              (%eb (const str "{\"error\":\"unauthorized\"}"))
+              (%u_http1 (bedrock http_respond %u_http %st401 %eb))
+              (results %u_out1 %u_kv %u_clk %u_http1))
+            (branch true ((%a_out (cap stdout)) (%a_kv (cap kv)) (%a_clk (cap clock)) (%a_http (cap http)) (%a_key str)) -> ((cap stdout) (cap kv) (cap clock) (cap http))
+              ((%a_kv1 %hits) (call @bump_counter [kv] ((cap kv) str) -> ((cap kv) i64) %a_kv %a_key))
+              ((%a_clk1 %ts) (bedrock clock_now_ms %a_clk))
+              (%json (call @format_hit_json [] (str i64 i64) -> (str) %a_key %hits %ts))
+              (%m_ok (const str "hit_ok"))
+              (%a_out1 (bedrock stdout_write %a_out %m_ok))
+              (%st200 (const i64 200))
+              (%a_http1 (bedrock http_respond %a_http %st200 %json))
+              (results %a_out1 %a_kv1 %a_clk1 %a_http1))))
+        (results %i_out %i_kv %f_sec1 %i_clk %i_http))
+      (branch true ((%t_out (cap stdout)) (%t_kv (cap kv)) (%t_sec (cap secret)) (%t_clk (cap clock)) (%t_http (cap http)) (%t_key str) (%t_api str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))
+        (%st200_h (const i64 200))
+        (%hb (const str "{\"status\":\"healthy\"}"))
+        (%t_http1 (bedrock http_respond %t_http %st200_h %hb))
+        (results %t_out %t_kv %t_sec %t_clk %t_http1))))
+  (results %out_f %kv_f %sec_f %clk_f %http_f))

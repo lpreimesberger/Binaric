@@ -136,15 +136,18 @@ fn git_blob(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Reads `names/*.ref` (or falls back to v1 `manifest.json`) and the reachable object closure
-/// for `rev`, straight from Git's object database.
-pub fn snapshot_from_git_ref(repo: &Path, rev: &str) -> Result<Snapshot, String> {
+/// for `rev`, straight from Git's object database. `store_prefix` is the store's path inside
+/// the repo (e.g. `.binaric`, or `examples/dogfood/.binaric` for a subdirectory store).
+pub fn snapshot_from_git_ref(
+    repo: &Path,
+    rev: &str,
+    store_prefix: &str,
+) -> Result<Snapshot, String> {
     let mut names: BTreeMap<String, SubgraphHash> = BTreeMap::new();
+    let names_dir = format!("{store_prefix}/names/");
 
     // Layout v2: one names/<encoded>.ref per name.
-    let ls = git_text(
-        repo,
-        &["ls-tree", "-r", "--name-only", rev, ".binaric/names/"],
-    );
+    let ls = git_text(repo, &["ls-tree", "-r", "--name-only", rev, &names_dir]);
     if let Ok(listing) = ls {
         for line in listing.lines() {
             let line = line.trim();
@@ -170,7 +173,7 @@ pub fn snapshot_from_git_ref(repo: &Path, rev: &str) -> Result<Snapshot, String>
 
     // Layout v1 fallback.
     if names.is_empty() {
-        if let Ok(bytes) = git_blob(repo, rev, ".binaric/manifest.json") {
+        if let Ok(bytes) = git_blob(repo, rev, &format!("{store_prefix}/manifest.json")) {
             let text = String::from_utf8(bytes)
                 .map_err(|_| format!("manifest.json at '{rev}' is not UTF-8"))?;
             let manifest: Manifest = serde_json::from_str(&text)
@@ -187,7 +190,7 @@ pub fn snapshot_from_git_ref(repo: &Path, rev: &str) -> Result<Snapshot, String>
         if !visited.insert(hash) {
             continue;
         }
-        let path = format!(".binaric/objects/{}.bin", hash.to_hex());
+        let path = format!("{store_prefix}/objects/{}.bin", hash.to_hex());
         let bytes = git_blob(repo, rev, &path)?;
         let committed = decode_and_verify_canonical(HASH_FORMAT_VERSION, &bytes)
             .map_err(|e| format!("failed to decode '{rev}:{path}': {e}"))?;
@@ -1676,8 +1679,8 @@ mod tests {
         git(&dir, &["add", ".binaric"]);
         git(&dir, &["commit", "-q", "-m", "v2"]);
 
-        let old = snapshot_from_git_ref(&dir, "HEAD~1").unwrap();
-        let new = snapshot_from_git_ref(&dir, "HEAD").unwrap();
+        let old = snapshot_from_git_ref(&dir, "HEAD~1", ".binaric").unwrap();
+        let new = snapshot_from_git_ref(&dir, "HEAD", ".binaric").unwrap();
         let report = diff(&old, &new, &DiffOptions::default()).unwrap();
         assert!(report.widening, "name_changes: {:?}", report.name_changes);
         assert_eq!(report.name_changes.len(), 1);

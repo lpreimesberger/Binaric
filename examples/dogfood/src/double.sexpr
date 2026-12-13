@@ -1,0 +1,5 @@
+; double: a pure, trivially testable root used by `binaric project test`.
+(program [] ((%x i64)) -> (i64)
+  (%two (const i64 2))
+  (%d (prim mul %x %two))
+  (results %d))

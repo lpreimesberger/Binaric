@@ -7,3 +7,6 @@
 
 # Secret signing keys (bundle keygen). Never commit these.
 *.bkey.json
+examples/dogfood/.binaric/objects/*.sexpr
+examples/dogfood/.binaric/history/
+target/binaric/

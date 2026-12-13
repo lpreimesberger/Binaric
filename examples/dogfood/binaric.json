@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "name": "dogfood",
+  "store": ".binaric",
+  "roots": {
+    "auth_check": "auth_check",
+    "bump_counter": "bump_counter",
+    "format_hit_json": "format_hit_json",
+    "api_handler": "api_handler",
+    "double": "double"
+  },
+  "targets": {
+    "cloud-app": {
+      "kind": "bundle",
+      "roots": ["auth_check", "bump_counter", "format_hit_json", "api_handler"],
+      "out": "build/cloud-app.bnr",
+      "allow_effects": ["io", "kv", "secret", "clock", "http"]
+    },
+    "api-handler": {
+      "kind": "birc",
+      "root": "api_handler",
+      "out": "build/api-handler.birc",
+      "policy": "policy/demo-device.json"
+    },
+    "double-native": {
+      "kind": "elf",
+      "root": "double",
+      "out": "build/double"
+    }
+  },
+  "tests": [
+    { "name": "double-21-is-42", "root": "double", "args": [21], "expect_i64": 42 }
+  ]
+}

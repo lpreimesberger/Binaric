@@ -1,0 +1,3 @@
+examples/dogfood/.binaric/objects/*.bin -text diff=binaric
+*.bnr -text diff=binaric
+examples/dogfood/.binaric/names/*.ref text eol=lf

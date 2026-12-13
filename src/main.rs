@@ -165,7 +165,7 @@ fn store_help() -> String {
 
 fn diff_help() -> String {
     [
-        "binaric diff <old> <new> [--format text|markdown|json] [--sexpr|--no-sexpr] [--deny-effect-widening] [--store <dir>]",
+        "binaric diff <old> <new> [--format text|markdown|json] [--sexpr|--no-sexpr] [--deny-effect-widening] [--store <dir>] [--git-store <path>]",
         "",
         "<old> and <new> can be any pair of:",
         "  - git refs in the current repo (e.g. 'binaric diff origin/main HEAD')",
@@ -178,12 +178,15 @@ fn diff_help() -> String {
         "  --sexpr                       include readable @name-annotated .sexpr diffs (default)",
         "  --no-sexpr                    omit .sexpr diffs",
         "  --deny-effect-widening        fail (after printing) if any existing root widened its declared/derived effects or entry caps",
+        "  --git-store <path>            store path inside the repo for git-ref mode (default .binaric);",
+        "                                e.g. '--git-store examples/dogfood/.binaric'",
     ]
     .join("\n")
 }
 
 fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut store_dir: Option<PathBuf> = None;
+    let mut git_store = String::from(".binaric");
     let mut format = DiffFormat::Text;
     let mut include_sexpr = true;
     let mut deny_effect_widening = false;
@@ -197,6 +200,13 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
                     .get(i + 1)
                     .ok_or_else(|| "--store requires a directory path".to_string())?;
                 store_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--git-store" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--git-store requires a repo-relative store path".to_string())?;
+                git_store = p.trim_end_matches('/').to_string();
                 i += 2;
             }
             "--format" => {
@@ -247,8 +257,8 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let old_arg = &pos[0];
     let new_arg = &pos[1];
 
-    let old_snap = build_diff_snapshot(old_arg, store_dir.as_deref())?;
-    let new_snap = build_diff_snapshot(new_arg, store_dir.as_deref())?;
+    let old_snap = build_diff_snapshot(old_arg, store_dir.as_deref(), &git_store)?;
+    let new_snap = build_diff_snapshot(new_arg, store_dir.as_deref(), &git_store)?;
 
     let opts = DiffOptions {
         format,
@@ -265,7 +275,11 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
 }
 
 /// Resolves one `<old>`/`<new>` argument into a [`Snapshot`].
-fn build_diff_snapshot(arg: &str, store_dir: Option<&Path>) -> Result<Snapshot, String> {
+fn build_diff_snapshot(
+    arg: &str,
+    store_dir: Option<&Path>,
+    git_store: &str,
+) -> Result<Snapshot, String> {
     // --store mode: two individual subgraphs (name or hash) in one store.
     if let Some(dir) = store_dir {
         let store = Store::open(dir).map_err(|e| e.to_string())?;
@@ -285,7 +299,7 @@ fn build_diff_snapshot(arg: &str, store_dir: Option<&Path>) -> Result<Snapshot, 
         return snapshot_from_bundle(path, arg);
     }
     // Otherwise: a git ref in the current repo.
-    snapshot_from_git_ref(Path::new("."), arg)
+    snapshot_from_git_ref(Path::new("."), arg, git_store)
 }
 
 fn git_help() -> String {

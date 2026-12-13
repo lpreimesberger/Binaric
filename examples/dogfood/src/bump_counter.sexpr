@@ -1,0 +1,7 @@
+; bump_counter: increments a KV counter by one. [kv] only.
+(program [kv] ((%kv (cap kv)) (%key str)) -> ((cap kv) i64)
+  ((%kv1 %cur) (bedrock kv_get %kv %key))
+  (%one (const i64 1))
+  (%next (prim add %cur %one))
+  (%kv2 (bedrock kv_put %kv1 %key %next))
+  (results %kv2 %next))

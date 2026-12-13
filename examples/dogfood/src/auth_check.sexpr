@@ -1,0 +1,6 @@
+; auth_check: verifies an API key against the host secret store. [secret] only.
+(program [secret] ((%sec (cap secret)) (%provided str)) -> ((cap secret) bool)
+  (%key (const str "API_KEY"))
+  ((%sec1 %expected) (bedrock secret_get %sec %key))
+  (%ok (prim str_eq %expected %provided))
+  (results %sec1 %ok))

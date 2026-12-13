@@ -735,14 +735,14 @@ Phase 1 alone is a VM refactor with a stack win and no surface change, and it ca
   3. Otherwise run `waiti 0`. It lowers the interrupt level and halts in one step, so an interrupt that arrived after the check fires immediately.
   4. After the wake, restore `PS` and check again.
   - `xtensa_lx::interrupt::disable` cannot be used here. It clears INTENABLE, and `waiti` would then never wake. `waiti` must not run inside `critical_section::with` either, because that holds the level at 5.
-- **Touch stays polled.** Nothing in the repo says which pin carries the FT6336G's INT. While a touch watcher is live, the alarm is set to `min(deadline, next 10 ms touch sample)`, and the core halts between samples instead of spinning. Once the INT pin is confirmed on the board, it becomes a falling-edge interrupt that triggers the I2C read. That read happens in `idle_until`, not in the handler, because the handler must not use I2C.
+- **Touch.** A probe on the board found the FT6336G's INT on GPIO17. The chip is in trigger mode and gives a ~2 ms low pulse per new report. A falling-edge interrupt sets a flag, and `idle_until` then reads the panel over I2C. That read never happens in the handler. While a finger is down the panel is also read every 10 ms, so a release is caught even without a pulse. With no finger down there is no polling. Measured: an untouched 60 s run wakes 6 times, where the 10 ms polling took about 5,970.
 - **Measured, not assumed.** The firmware counts wakeups and halts per run, and the `events run` log line reports them. The current spin would show millions of poll iterations. The halt version should show about one wakeup per event, per 10 ms touch sample and per deadline.
 - **Fuel and the rules.** Nothing changes. Idling stays free, `poll_event` keeps its contract, and the `phase24b` and `phase25` tests do not move.
 
 **Light sleep, later and opt-in.** Light sleep drops the USB-Serial-JTAG console, and RX cannot wake the chip from it, because S3 has no USB wake source. So `idle_until` may light-sleep only when all of these hold:
 - the build sets a firmware switch (`LIGHT_SLEEP`, off by default, so a console stays usable);
 - no stdin watcher is live;
-- no touch watcher is live, unless the touch INT pin is known;
+- no touch watcher is live, unless GPIO17 is set up as a light-sleep wake source;
 - the wait is longer than a threshold.
 
 The wake sources are GPIO0 (low level) and the timer (`set_wakeup_deadline`). This waits until a battery-powered use needs it.

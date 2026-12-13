@@ -43,7 +43,7 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 
 ## Open, smallest first
 
-1. **Touch INT pin, then opt-in light sleep.** v0.14.1 interrupt wakeup is verified on the board: the core halts with `waiti` and wakes on the BOOT edge, serial RX and the alarm. Touch is still sampled every 10 ms. Next, find the FT6336G INT pin (unknown; probe GPIO17) so touch can wake the core too. Light sleep stays opt-in (designed in BEDROCK §6).
+1. **Opt-in light sleep** (designed in BEDROCK §6, interrupt wakeup). v0.14.1 interrupt wakeup is done and verified on the board: the core halts with `waiti` and wakes on the BOOT edge, the touch INT (GPIO17), serial RX and the alarm. An idle minute is 6 wakes. Light sleep only pays off on battery and drops the USB console.
 
 ## Plans under review (untracked)
 

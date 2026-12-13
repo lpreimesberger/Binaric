@@ -222,18 +222,22 @@ reached the app (`events run 1: gpio=6 touch=52 stdin=18 timeouts=1 errno=0`, an
 USB-Serial-JTAG receiver and esp-println share the port without trouble, and GPIO0 reads
 cleanly through its pull-up. There is no debounce, but the BOOT button showed no bounce.
 
-Interrupt wakeup (v0.14.1): `idle_until` no longer spins. The BOOT button (GPIO0, `AnyEdge`, listened to only while a `gpio_watch_t` is live), the USB-Serial-JTAG RX packet and a SYSTIMER `alarm0` one-shot each have a handler that only records into a ring in a `critical_section` static (GPIO edges are stamped in the handler through the same monotonic high-water clock) and clears its source. The idle loop masks interrupts (`rsil 15`), re-checks the ring and the clock, and only then halts with `waiti 0`, so a wakeup cannot be lost. The alarm is set to `min(deadline, next 10 ms touch sample)`; the touch panel stays polled (I2C is never touched in a handler). Each run's log line ends with `halts=H wakes=W polls=P` (`waiti` entries, returns from it, idle-loop passes); expect about one wake per event, per touch sample and per deadline instead of millions of polls. Light sleep is not used (it would drop the USB-Serial-JTAG console).
+Interrupt wakeup (v0.14.1): `idle_until` no longer spins. The BOOT button (GPIO0, `AnyEdge`, listened to only while a `gpio_watch_t` is live), the USB-Serial-JTAG RX packet and a SYSTIMER `alarm0` one-shot each have a handler that only records into a ring in a `critical_section` static (GPIO edges are stamped in the handler through the same monotonic high-water clock) and clears its source. The idle loop masks interrupts (`rsil 15`), re-checks the ring and the clock, and only then halts with `waiti 0`, so a wakeup cannot be lost. The FT6336G INT is GPIO17 (found with a probe: G_MODE 0x01, trigger mode, a ~2 ms active-low pulse per new report, only while touched). It is a falling-edge interrupt, listened to only while a `touch_watch_t` is live; the shared GPIO handler only sets a `touch_pending` flag, and `idle_until` reads the panel over I2C (never in a handler) when the flag is set, or every 10 ms while the last reported count is above 0 so a release is caught without a release pulse. With the finger up there is no touch poll: the alarm is just the deadline (capped at 10 s), and the no-lost-wakeup check also covers `touch_pending`. Each run's log line ends with `halts=H wakes=W polls=P` (`waiti` entries, returns from it, idle-loop passes); expect about one wake per event, per touch sample and per deadline instead of millions of polls. Light sleep is not used (it would drop the USB-Serial-JTAG console).
 
 On the board (2026-12-13), 4 runs over about 4.5 minutes: every run timed out on schedule
 with about 5,980 halts and the same number of wakes per 60 s, one per 10 ms touch sample.
 The old spin would have run millions of poll passes. All 64 serial pings arrived through
 the RX interrupt. In a later run, 10 BOOT presses and 10 taps came through as
 `gpio=20 touch=20` (`halts=5973`). Every press was a clean down/up pair from the edge
-interrupt, with no bounce duplicates.
+interrupt, with no bounce duplicates. Touch was still sampled every 10 ms in those runs.
+
+With the touch INT on GPIO17 (same day), an untouched 60 s run is `halts=6 wakes=6`: one
+wake per 10 s alarm cap. A run with 18 touch events was `halts=216`, the extra wakes being
+the 10 ms samples while a finger was down.
 
 The first try panicked after about 28 s inside esp-hal's `Delay` (`Sub failed! Other is not
 before self`): `Delay` subtracts raw `Instant`s, and the timer read stepped back. `idle_until`
-now spins on `mono_now_ns`, which keeps a high-water mark and so never goes backwards.
+now waits on `mono_now_ns` (see the interrupt wakeup above), which keeps a high-water mark and so never goes backwards.
 
 If the app's receive ever fails, the loop runs the gpio arm once more before it stops, because
 the receive result is not checked (this keeps the image under the VM's 512-instruction limit).

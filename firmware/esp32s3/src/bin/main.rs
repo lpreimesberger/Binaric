@@ -67,6 +67,7 @@ use esp_hal::{
     Blocking,
 };
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use critical_section::Mutex;
 use esp_println::println;
 
@@ -421,15 +422,27 @@ impl Shared {
 
 static SHARED: Mutex<RefCell<Shared>> = Mutex::new(RefCell::new(Shared::new()));
 static BUTTON: Mutex<RefCell<Option<Input<'static>>>> = Mutex::new(RefCell::new(None));
+/// FT6336G INT (GPIO17, active-low ~2 ms pulse per new report in trigger mode, only while
+/// touched). Listened to only while a touch watcher is live.
+static TOUCH_INT: Mutex<RefCell<Option<Input<'static>>>> = Mutex::new(RefCell::new(None));
+/// Set by the GPIO handler on a touch INT edge; `sample_events` takes it and reads over I2C.
+static TOUCH_PENDING: AtomicBool = AtomicBool::new(false);
 static USB_RX: Mutex<RefCell<Option<UsbSerialJtagRx<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
 static ALARM: Mutex<RefCell<Option<OneShotTimer<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
 
-/// BOOT button edge. Records `Gpio { level, mono_ns }` while a watcher is live; always clears.
+/// Shared GPIO handler. BOOT button edge: records `Gpio { level, mono_ns }` while a watcher is
+/// live. Touch INT edge: only sets `TOUCH_PENDING` (no I2C here). Both sources are cleared.
 #[esp_hal::handler]
 fn gpio_isr() {
     critical_section::with(|cs| {
+        if let Some(t) = TOUCH_INT.borrow_ref_mut(cs).as_mut()
+            && t.is_interrupt_set()
+        {
+            t.clear_interrupt();
+            TOUCH_PENDING.store(true, Ordering::Release);
+        }
         let mut button = BUTTON.borrow_ref_mut(cs);
         let Some(button) = button.as_mut() else { return };
         if !button.is_interrupt_set() {
@@ -483,7 +496,8 @@ fn alarm_isr() {
 const ALARM_MAX_US: i64 = 10_000_000;
 
 /// Event sources in thread context. GPIO and serial input arrive by interrupt into `SHARED`;
-/// the touch panel is still polled (I2C stays out of handlers, and the INT pin is not known).
+/// the touch panel is read in thread context (I2C stays out of handlers) after an INT edge, and
+/// polled while a finger is down.
 struct Events {
     gpio: bool,
     touch: bool,
@@ -540,7 +554,9 @@ impl<'d> Esp32S3Host<'d, '_> {
             return;
         }
         let now_us = (self.mono_now_ns() / 1_000).max(0);
-        if now_us - self.ev.touch_at_us >= TOUCH_POLL_US {
+        let pending = TOUCH_PENDING.swap(false, Ordering::AcqRel);
+        let down_due = self.ev.touch_last > 0 && now_us - self.ev.touch_at_us >= TOUCH_POLL_US;
+        if pending || down_due {
             self.ev.touch_at_us = now_us;
             // A failed read is just a missed sample.
             if let Ok((count, x, y)) = self.read_touch_raw()
@@ -671,7 +687,8 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             // Next time something must be looked at, in us.
             let mut target_us = (now / 1_000).saturating_add(ALARM_MAX_US);
             target_us = target_us.min(deadline_ns / 1_000 + 1);
-            if self.ev.touch {
+            // Finger up: no touch poll, the INT edge wakes us. Finger down: poll for the release.
+            if self.ev.touch && self.ev.touch_last > 0 {
                 target_us = target_us.min(self.ev.touch_at_us.saturating_add(TOUCH_POLL_US));
             }
             let wait_us = target_us - now / 1_000;
@@ -685,7 +702,9 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             });
             loop {
                 let ps = irq_mask_all();
-                let ready = Self::ring_len() > 0 || self.mono_now_ns() / 1_000 >= target_us;
+                let ready = Self::ring_len() > 0
+                    || TOUCH_PENDING.load(Ordering::Acquire)
+                    || self.mono_now_ns() / 1_000 >= target_us;
                 if !ready {
                     self.ev.halts = self.ev.halts.wrapping_add(1);
                     // SAFETY: `waiti 0` atomically lowers PS.INTLEVEL to 0 and halts until an
@@ -736,9 +755,24 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
         self.ev.touch = true;
         self.ev.touch_last = 0;
         self.ev.touch_at_us = i64::MIN / 2;
+        critical_section::with(|cs| {
+            if let Some(t) = TOUCH_INT.borrow_ref_mut(cs).as_mut() {
+                t.clear_interrupt();
+                t.listen(Event::FallingEdge);
+            }
+        });
+        // One initial read reports a finger already down.
+        TOUCH_PENDING.store(true, Ordering::Release);
         Ok(())
     }
     fn unwatch_touch(&mut self, _panel: u16) {
+        critical_section::with(|cs| {
+            if let Some(t) = TOUCH_INT.borrow_ref_mut(cs).as_mut() {
+                t.unlisten();
+                t.clear_interrupt();
+            }
+        });
+        TOUCH_PENDING.store(false, Ordering::Release);
         self.ev.touch = false;
     }
     fn watch_stdin(&mut self) -> Result<(), i64> {
@@ -1076,6 +1110,7 @@ fn main() -> ! {
     let mut io = Io::new(peripherals.IO_MUX);
     io.set_interrupt_handler(gpio_isr);
     let button = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
+    let touch_int = Input::new(peripherals.GPIO17, InputConfig::default().with_pull(Pull::Up));
     let mut usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
     usb.set_interrupt_handler(usb_isr);
     let (mut usb_rx, _usb_tx) = usb.split();
@@ -1088,6 +1123,7 @@ fn main() -> ! {
     alarm.listen();
     critical_section::with(|cs| {
         BUTTON.borrow_ref_mut(cs).replace(button);
+        TOUCH_INT.borrow_ref_mut(cs).replace(touch_int);
         USB_RX.borrow_ref_mut(cs).replace(usb_rx);
         ALARM.borrow_ref_mut(cs).replace(alarm);
     });

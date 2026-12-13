@@ -481,6 +481,9 @@ static USB_RX: Mutex<RefCell<Option<UsbSerialJtagRx<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
 static ALARM: Mutex<RefCell<Option<OneShotTimer<'static, Blocking>>>> =
     Mutex::new(RefCell::new(None));
+/// Set once per boot if arming the SYSTIMER alarm fails; `idle_until` then spins to the
+/// deadline instead of halting, and logs this the first time it happens.
+static ALARM_SCHED_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Shared GPIO handler. BOOT button edge: records `Gpio { level, mono_ns }` while a watcher is
 /// live. Touch INT edge: only sets `TOUCH_PENDING` (no I2C here). Both sources are cleared.
@@ -757,23 +760,31 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             if wait_us <= 0 {
                 continue;
             }
+            let mut armed = true;
             critical_section::with(|cs| {
                 if let Some(t) = ALARM.borrow_ref_mut(cs).as_mut() {
-                    let _ = t.schedule(Duration::from_micros(wait_us as u64));
+                    if t.schedule(Duration::from_micros(wait_us as u64)).is_err() {
+                        armed = false;
+                    }
                 }
             });
+            if !armed && !ALARM_SCHED_FAILED.swap(true, Ordering::Relaxed) {
+                println!("idle_until: alarm schedule failed; spinning to the deadline");
+            }
             loop {
                 let ps = irq_mask_all();
                 let ready = Self::ring_len() > 0
                     || TOUCH_PENDING.load(Ordering::Acquire)
                     || self.mono_now_ns() / 1_000 >= target_us;
-                if !ready {
+                if !ready && armed {
                     self.ev.halts = self.ev.halts.wrapping_add(1);
                     // SAFETY: `waiti 0` atomically lowers PS.INTLEVEL to 0 and halts until an
                     // interrupt; PS is restored right after.
                     unsafe { core::arch::asm!("waiti 0") };
                     self.ev.wakes = self.ev.wakes.wrapping_add(1);
                 }
+                // If the alarm failed to arm, halting could overshoot the deadline, so spin
+                // instead: `target_us` is at most `ALARM_MAX_US` ahead, so the spin is bounded.
                 irq_restore(ps);
                 if ready {
                     break;

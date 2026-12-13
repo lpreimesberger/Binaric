@@ -900,8 +900,11 @@ fn std_args(types: &[Type]) -> Vec<HostArg> {
         .collect()
 }
 
-/// Until phase 3b the device VM validates the four ops and answers `ENOSYS`, handing the `Tx<T>`
-/// back; the std engines on a host with no events answer exactly the same.
+/// The std engines on a host with no events answer `ENOSYS`, handing the `Tx<T>` back. The
+/// device VM (phase 3b) runs the four ops for real, so on a `Tx<T>` the host supplied (not one
+/// of the VM's own channel ends) it answers `EBADF`, and `EINVAL` for the gpio watch's edge
+/// argument 0 (checked first); the `Tx<T>` still comes back. The device behaviour proper is
+/// covered by `tests/phase24b_v014_device_watchers_embed.rs`.
 #[test]
 fn v14_embed_vm_validates_and_answers_enosys_for_every_source() {
     let stdin_ty = Type::Sum(vec![vec![Type::Bytes], vec![]]);
@@ -975,7 +978,16 @@ fn v14_embed_vm_validates_and_answers_enosys_for_every_source() {
         )
         .unwrap_or_else(|e| panic!("{op:?}: {e:?}"));
         let r_e = embed_outputs_to_host(&xip, &eo).unwrap();
-        assert_eq!(r_e, expected, "{op:?} embed");
+        let embed_errno = if matches!(op, ChanTypedOp::GpioWatchT { .. }) {
+            EINVAL
+        } else {
+            EBADF
+        };
+        let mut want_embed = expected.clone();
+        if let HostResult::Sum { fields, .. } = &mut want_embed[1] {
+            fields[1] = HostResult::I64(embed_errno);
+        }
+        assert_eq!(r_e, want_embed, "{op:?} embed");
 
         // Without the source's effect the image is refused, as for any other op.
         assert!(XipImage::validate(&bytes, EFFECT_SCHED & !EFFECT_SCHED).is_err());

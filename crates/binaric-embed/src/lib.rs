@@ -172,6 +172,37 @@ pub const MAX_QUEUED_MSGS: usize = 16;
 pub const CHAN_QUEUE_BYTES: usize = 512;
 /// v0.14 pending `chan_send_after` timers (the due-time heap's size).
 pub const MAX_TIMERS: usize = 8;
+/// v0.14 phase 3: most live event watchers (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`)
+/// at once. A pending `chan_send_after_t` timer takes a `MAX_TIMERS` slot instead.
+pub const MAX_WATCHERS: usize = 8;
+/// Longest chunk of input one [`DeviceEvent::Stdin`] carries; a longer read arrives as several
+/// events, in order. 32 keeps the event a small `Copy` value and a message well under the
+/// queue budget.
+pub const STDIN_EVENT_BYTES: usize = 32;
+/// Events one drain of `EmbedHost::poll_event` takes before the scheduler goes on (a host that
+/// always has one more cannot starve the tasks).
+const MAX_EVENTS_PER_POLL: usize = 64;
+
+/// One event a device host reports through [`EmbedHost::poll_event`] (v0.14 phase 3). The VM
+/// routes it to every watcher of its source as one arm-`k` typed message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceEvent {
+    /// `pin` changed to `level` (true = high) at `mono_ns` on the host's monotonic clock.
+    Gpio { pin: u16, level: bool, mono_ns: i64 },
+    /// A touch event on `panel`: `count` points down, the first at `(x, y)`.
+    Touch {
+        panel: u16,
+        count: i64,
+        x: i64,
+        y: i64,
+    },
+    /// `len` (at most [`STDIN_EVENT_BYTES`]) bytes of console input in `data[..len]`.
+    Stdin {
+        len: u8,
+        data: [u8; STDIN_EVENT_BYTES],
+    },
+}
+
 /// v0.14 longest message a timer can hold; `chan_send_after` with more answers `ENOBUFS`.
 pub const TIMER_MSG_BYTES: usize = 16;
 
@@ -249,6 +280,7 @@ pub const CAP_FAMILY_RX_T: u8 = 14;
 const ERRNO_EBADF: i64 = 9;
 const ERRNO_ENOSYS: i64 = 38;
 const ERRNO_EAGAIN: i64 = 11;
+const ERRNO_EBUSY: i64 = 16;
 const ERRNO_EPIPE: i64 = 32;
 const ERRNO_EDEADLK: i64 = 35;
 const ERRNO_ENOBUFS: i64 = 105;
@@ -1848,6 +1880,38 @@ struct Timer {
     msg: [u8; TIMER_MSG_BYTES],
 }
 
+/// What a [`Watcher`] watches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchKind {
+    Gpio,
+    Touch,
+    Stdin,
+}
+
+/// A live `gpio_watch_t` / `touch_watch_t` / `stdin_watch_t` (v0.14 phase 3): the host reports
+/// events for `kind`/`id`, and each one is queued on `chan` as arm `arm` of its `T`. The
+/// watcher owns the `Tx<T>` the program gave up: the end is gone from `ends` and its token
+/// from the ledger (as for a timer), and the sender count it held stays in the channel's
+/// `live_tx` until the watcher is dropped.
+#[derive(Clone, Copy)]
+struct Watcher {
+    kind: WatchKind,
+    chan: u8,
+    arm: u8,
+    /// gpio: 1 rising, 2 falling, 3 both.
+    edge: u8,
+    /// gpio pin or touch panel.
+    id: u16,
+}
+
+const NO_WATCHER: Watcher = Watcher {
+    kind: WatchKind::Gpio,
+    chan: 0,
+    arm: 0,
+    edge: 0,
+    id: 0,
+};
+
 const NO_END: End = End {
     tok: 0,
     chan: 0,
@@ -1891,6 +1955,9 @@ struct ChanTable {
     timers: [Timer; MAX_TIMERS],
     n_timers: usize,
     timer_seq: u32,
+    /// Live event watchers in install order (events reach them in that order).
+    watchers: [Watcher; MAX_WATCHERS],
+    n_watchers: usize,
     /// Channels (bit per slot) whose queue was dropped or run ended: caps still in flight in
     /// them are reclaimed by the next `TokenLedger::sweep`.
     dead: u8,
@@ -1921,6 +1988,8 @@ impl ChanTable {
             timers: [NO_TIMER; MAX_TIMERS],
             n_timers: 0,
             timer_seq: 0,
+            watchers: [NO_WATCHER; MAX_WATCHERS],
+            n_watchers: 0,
             dead: 0,
         }
     }
@@ -1939,6 +2008,7 @@ impl ChanTable {
         self.n_waiting = 0;
         self.n_wakes = 0;
         self.n_timers = 0;
+        self.n_watchers = 0;
         self.timer_seq = 0;
         self.dead = 0;
     }
@@ -2148,6 +2218,140 @@ impl ChanTable {
     fn wake_all(&mut self, chan: u8) {
         while self.waiting[..self.n_waiting].iter().any(|w| w.1 == chan) {
             self.wake_one(chan);
+        }
+    }
+
+    /// Another watcher of the same source, optionally excluding index `skip`.
+    fn watchers_of(&self, kind: WatchKind, id: u16, skip: usize) -> impl Iterator<Item = &Watcher> {
+        self.watchers[..self.n_watchers]
+            .iter()
+            .enumerate()
+            .filter(move |(i, w)| {
+                *i != skip && w.kind == kind && (kind == WatchKind::Stdin || w.id == id)
+            })
+            .map(|(_, w)| w)
+    }
+
+    // Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+    #[inline(never)]
+    fn stdin_watched(&self) -> bool {
+        self.watchers_of(WatchKind::Stdin, 0, usize::MAX)
+            .next()
+            .is_some()
+    }
+
+    /// Drops watcher `i`: the sender it held is closed, and the host stops reporting its source
+    /// if no other watcher still wants it.
+    fn drop_watcher(&mut self, i: usize, host: &mut dyn EmbedHost) {
+        let w = self.watchers[i];
+        self.watchers.copy_within(i + 1..self.n_watchers, i);
+        self.n_watchers -= 1;
+        let mut union = 0u8;
+        let mut others = false;
+        for o in self.watchers_of(w.kind, w.id, usize::MAX) {
+            others = true;
+            union |= o.edge;
+        }
+        match (w.kind, others) {
+            (WatchKind::Gpio, false) => host.unwatch_gpio(w.id),
+            (WatchKind::Touch, false) => host.unwatch_touch(w.id),
+            (WatchKind::Stdin, false) => host.unwatch_stdin(),
+            // Fewer edges wanted now: tell the host (a refusal changes nothing it reported).
+            (WatchKind::Gpio, true) => {
+                let _ = host.watch_gpio(w.id, union);
+            }
+            _ => {}
+        }
+        self.drop_sender(w.chan);
+    }
+
+    /// The channel's last receiver is gone: its next send would be `EPIPE`, so its watchers
+    /// stop and close their senders now (a deadlock check must not count them as live).
+    fn drop_watchers_of(&mut self, chan: u8, host: &mut dyn EmbedHost) {
+        let mut i = 0;
+        while i < self.n_watchers {
+            if self.watchers[i].chan == chan {
+                self.drop_watcher(i, host);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// End of run: every watcher goes.
+    fn drop_all_watchers(&mut self, host: &mut dyn EmbedHost) {
+        while self.n_watchers > 0 {
+            self.drop_watcher(self.n_watchers - 1, host);
+        }
+    }
+
+    /// Queues `msg` for watcher `i`'s channel. A full queue (or heap) drops this event, the
+    /// newest, and keeps what is already queued: a receiver that is behind reads the older
+    /// reports first, then the stream resumes with the next event. The channel having no
+    /// receiver left is `EPIPE`: the watcher stops.
+    fn deliver(&mut self, i: usize, msg: &[u8], host: &mut dyn EmbedHost) {
+        let chan = self.watchers[i].chan;
+        if self.chans[chan as usize].live_rx == 0 {
+            self.drop_watcher(i, host);
+        } else if self.has_room(msg.len()) {
+            self.push_msg(chan, msg, 0);
+            self.wake_one(chan);
+        }
+    }
+
+    /// Routes one event to every matching watcher, as arm `k` of its `T`: `Gpio` is
+    /// `(Bool level, I64 mono_ns)`, `Touch` `(I64 count, I64 x, I64 y)`, `Stdin` `(Bytes)`.
+    fn route_event(&mut self, ev: DeviceEvent, host: &mut dyn EmbedHost) {
+        let mut i = 0;
+        while i < self.n_watchers {
+            let w = self.watchers[i];
+            let mut buf = [0u8; 4 + STDIN_EVENT_BYTES];
+            buf[0] = w.arm;
+            let len = match (ev, w.kind) {
+                (
+                    DeviceEvent::Gpio {
+                        pin,
+                        level,
+                        mono_ns,
+                    },
+                    WatchKind::Gpio,
+                ) if pin == w.id && ((w.edge & 1 != 0 && level) || (w.edge & 2 != 0 && !level)) => {
+                    buf[1] = u8::from(level);
+                    buf[2..10].copy_from_slice(&mono_ns.to_le_bytes());
+                    10
+                }
+                (DeviceEvent::Touch { panel, count, x, y }, WatchKind::Touch) if panel == w.id => {
+                    buf[1..9].copy_from_slice(&count.to_le_bytes());
+                    buf[9..17].copy_from_slice(&x.to_le_bytes());
+                    buf[17..25].copy_from_slice(&y.to_le_bytes());
+                    25
+                }
+                (DeviceEvent::Stdin { len, data }, WatchKind::Stdin) => {
+                    let n = usize::from(len).min(STDIN_EVENT_BYTES);
+                    buf[1..3].copy_from_slice(&(n as u16).to_le_bytes());
+                    buf[3..3 + n].copy_from_slice(&data[..n]);
+                    3 + n
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let before = self.n_watchers;
+            self.deliver(i, &buf[..len], host);
+            if self.n_watchers == before {
+                i += 1;
+            }
+        }
+    }
+
+    /// Takes what the host has reported so far (at most `MAX_EVENTS_PER_POLL`).
+    fn pump_events(&mut self, host: &mut dyn EmbedHost) {
+        for _ in 0..MAX_EVENTS_PER_POLL {
+            let Some(ev) = host.poll_event() else {
+                break;
+            };
+            self.route_event(ev, host);
         }
     }
 
@@ -2494,8 +2698,12 @@ pub trait EmbedHost {
     fn sleep_ms(&mut self, _ms: i64) {}
     /// v0.14: every task is blocked and the earliest pending `chan_send_after` timer is due at
     /// `deadline_ns` on the `mono_now_ns` clock. Wait until then and return; the VM fires the
-    /// timers due by `deadline_ns` afterwards. A host may return early only if it has nothing
-    /// to wait for (it must not return before the deadline).
+    /// timers due by `deadline_ns` afterwards. With no watcher live a host must not return
+    /// before the deadline. While a watcher is live it **may return early**, whenever
+    /// `poll_event` may have something (or the deadline passed): the VM re-reads
+    /// `mono_now_ns`, fires what is due and polls. The deadline is `i64::MAX` when only
+    /// watchers are live, "until an event": the host must keep checking its sources, never
+    /// block with nothing able to wake it.
     ///
     /// This charges **no fuel**: fuel bounds instructions, not wall time. The VM never calls
     /// it while any task is ready, so a program that is only waiting is where the chip can
@@ -2517,6 +2725,37 @@ pub trait EmbedHost {
             }
             core::hint::spin_loop();
         }
+    }
+    /// v0.14 phase 3 event sources. A watcher op (`gpio_watch_t`, `touch_watch_t`,
+    /// `stdin_watch_t`) asks the host to start reporting the source through `poll_event`.
+    /// `Err(errno)` refuses it and the program gets its `Tx<T>` back with that errno; the
+    /// default is `ENOSYS`, "this host has no such source". For a pin, `edge` is 1 rising, 2
+    /// falling, 3 both, already checked; with several watchers on one pin it is the union of
+    /// their edges, and this is called again whenever it changes.
+    fn watch_gpio(&mut self, _pin: u16, _edge: u8) -> Result<(), i64> {
+        Err(ERRNO_ENOSYS)
+    }
+    /// Starts reporting touch events of `panel` (called once per panel, by its first watcher).
+    fn watch_touch(&mut self, _panel: u16) -> Result<(), i64> {
+        Err(ERRNO_ENOSYS)
+    }
+    /// Starts reporting console input (stdin is exclusive: only one watcher exists at a time,
+    /// and `stream_read` on it is `EBUSY` while it does).
+    fn watch_stdin(&mut self) -> Result<(), i64> {
+        Err(ERRNO_ENOSYS)
+    }
+    /// The last watcher of `pin` / `panel` / stdin is gone (its channel's receivers closed or
+    /// the run ended): stop reporting it. Defaults do nothing.
+    fn unwatch_gpio(&mut self, _pin: u16) {}
+    fn unwatch_touch(&mut self, _panel: u16) {}
+    fn unwatch_stdin(&mut self) {}
+    /// The next event the host has queued, if any; never blocks, never allocates. The VM calls
+    /// it only while a watcher is live: at every task switch, and in a loop while idle.
+    /// Events are delivered in the order returned; one with no watcher is dropped. The host
+    /// owns its own ring: if it overflows, dropping the oldest is the contract (the latest
+    /// level or position is the one that counts).
+    fn poll_event(&mut self) -> Option<DeviceEvent> {
+        None
     }
     /// Drives GPIO `pin`. The VM has already checked the caller holds a live `Cap<Pin(pin)>`.
     fn gpio_set(&mut self, _pin: u16, _level: bool) {}
@@ -4514,7 +4753,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                     usize::try_from(max_l).unwrap_or(max_avail).min(max_avail)
                 };
                 let (ok, written, err_code) =
-                    host.stream_read(max_l, &mut scratch.str_arena[off..off + req_cap]);
+                    stream_read_guarded(scratch, host, max_l, off, req_cap);
                 if written > req_cap {
                     return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
                 }
@@ -4701,6 +4940,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                         nregs,
                         pc_u32,
                     },
+                    host,
                     ledger,
                 )?;
                 if scratch.chans.dead != 0 {
@@ -4823,6 +5063,7 @@ impl<'a> TokenLedger<'a> {
             let c = chans.dead.trailing_zeros() as u8;
             chans.dead &= chans.dead - 1;
             let owner = OWNER_INFLIGHT | c;
+            chans.drop_watchers_of(c, host);
             for i in 0..*self.count {
                 let e = self.entries[i];
                 if e.1 != 0 && self.owners[i] == owner {
@@ -6296,8 +6537,8 @@ fn reclaim_slot<const REGS: usize, const STR_BUF: usize>(
 /// The root and each task are separate frame stacks. The running one goes on until it parks,
 /// ends or fails; then timers that came due fire, the tasks they and the last task's sends
 /// woke join the ready queue, and the head of the queue runs. With nothing ready: a pending
-/// timer means idle (`EmbedHost::idle_until`, which charges no fuel) and fire it; no timer but
-/// parked receivers means nothing can ever send, so they are all released with `EDEADLK`;
+/// timer or a live watcher means idle (`EmbedHost::idle_until`, which charges no fuel) and fire
+/// or poll; neither, but parked receivers means nothing can ever send, so they are all released with `EDEADLK`;
 /// with neither the run is over. It ends, as `exec` does on std, only when the root and every
 /// task have finished; timers still pending then are dropped.
 ///
@@ -6434,6 +6675,11 @@ fn run_sched<'f, const REGS: usize, const STR_BUF: usize>(
 
         // The next task to run.
         cur = loop {
+            // Hardware events first (at every task switch, so a program that is always busy
+            // still sees them), then the timers that came due. Neither charges fuel.
+            if scratch.chans.n_watchers > 0 {
+                scratch.chans.pump_events(host);
+            }
             if scratch.chans.n_timers > 0 {
                 let now = host.mono_now_ns();
                 scratch.chans.fire_due(now);
@@ -6447,6 +6693,18 @@ fn run_sched<'f, const REGS: usize, const STR_BUF: usize>(
                 scratch.str_used = sched.task(0).str_used;
                 scratch.sum_used = sched.task(0).sum_used;
                 return Ok(root_out.unwrap_or(out));
+            }
+            if scratch.chans.n_watchers > 0 {
+                // A live watcher is a live sender: the world may wake someone. Rest until the
+                // earliest timer, or until an event when there is none; the host may return
+                // early, and the next pass reads the clock and polls.
+                let deadline = if scratch.chans.n_timers > 0 {
+                    scratch.chans.timers[0].due
+                } else {
+                    i64::MAX
+                };
+                host.idle_until(deadline);
+                continue;
             }
             if scratch.chans.n_timers > 0 {
                 let deadline = scratch.chans.timers[0].due;
@@ -7809,6 +8067,7 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
     image: &XipImage<'_>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fw: FrameWindow,
+    host: &mut dyn EmbedHost,
     ledger: &mut TokenLedger<'_>,
 ) -> Result<(), EmbedError> {
     let FrameWindow {
@@ -7820,7 +8079,7 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
     if op_byte > 10 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
-    let (_arm, instance) = if op_byte >= 7 {
+    let (arm, instance) = if op_byte >= 7 {
         read_event_source_static(r, op_byte)?
     } else {
         (0, 0)
@@ -7878,9 +8137,9 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
             chan_close_op(scratch, ledger, fw, res, sum_idx, &in_regs, &out_regs)
         }
         7..=10 => {
-            // v0.14 event sources: this VM has no events yet (phase 3b), so the host-owned
-            // sender is refused, `Hand`-style: the source cap is kept and the `Tx<T>` comes
-            // back with `ENOSYS`.
+            // v0.14 event sources: `Hand { keep <source cap>, give Tx<T> }`. On success the
+            // host-side table (a timer or a watcher) owns the sender; on failure the `Tx<T>`
+            // comes back with the errno.
             let kept = match op_byte {
                 7 => ResourceId::Mono,
                 8 => ResourceId::Pin(instance),
@@ -7892,20 +8151,64 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
             ledger.require_live(kept, ktok)?;
             let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[tx_idx], tx_res, pc_u32)?;
             ledger.require_live(tx_res, ttok)?;
-            let sum_idx = find_sum2(image, &[], &[cap(tx_res), ValType::I64])?;
-            let arm = sum_arm(
+            // The arm's payload must be the source's (the checker enforces it; an image may
+            // not): `()`, `(Bool, I64)`, `(I64, I64, I64)`, `(Bytes)`.
+            let shape: &[ValType] = match op_byte {
+                7 => &[],
+                8 => &[ValType::Bool, ValType::I64],
+                9 => &[ValType::I64, ValType::I64, ValType::I64],
+                _ => &[ValType::Bytes],
+            };
+            let ValType::Sum(sum_def) = msg_ty else {
+                return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+            };
+            let arm = u8::try_from(arm).map_err(|_| EmbedError::BadSumTag)?;
+            let def = image.sum_def(u16::from(sum_def))?;
+            let variant = def
+                .variant_slice()
+                .get(usize::from(arm))
+                .ok_or(EmbedError::BadSumTag)?;
+            if variant.fields_slice() != shape {
+                return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+            }
+            let edge = if op_byte == 8 {
+                read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?
+            } else {
+                0
+            };
+            let ms = if op_byte == 7 {
+                read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?
+            } else {
+                0
+            };
+            let res = install_event_source(
                 scratch,
-                sum_idx,
-                1,
-                &[
-                    SlotVal::Cap {
-                        resource: tx_res,
-                        token_id: ttok,
-                    },
-                    SlotVal::I64(ERRNO_ENOSYS),
-                ],
-                pc_u32,
-            )?;
+                host,
+                family,
+                op_byte,
+                (arm, instance, edge, ms),
+                ttok,
+            );
+            let sum_idx = find_sum2(image, &[], &[cap(tx_res), ValType::I64])?;
+            let sum_slot = match res {
+                Ok(()) => {
+                    ledger.destroy_live(tx_res, ttok)?;
+                    sum_arm(scratch, sum_idx, 0, &[], pc_u32)?
+                }
+                Err(err) => sum_arm(
+                    scratch,
+                    sum_idx,
+                    1,
+                    &[
+                        SlotVal::Cap {
+                            resource: tx_res,
+                            token_id: ttok,
+                        },
+                        SlotVal::I64(err),
+                    ],
+                    pc_u32,
+                )?,
+            };
             write_slot(
                 scratch,
                 reg_base,
@@ -7916,7 +8219,7 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
                     token_id: ktok,
                 },
             )?;
-            write_slot(scratch, reg_base, nregs, out_regs[1], arm)
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
         }
         3 => {
             // chan_send_t: never blocks.
@@ -8015,6 +8318,92 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
             }
         }
     }
+}
+
+/// `stream_read` on stdin, unless a `stdin_watch_t` watcher owns the stream (as `OsHost`'s
+/// reader thread does): then `EBUSY` and the host is not asked. Out of line to keep the hot
+/// VM loop's frame as it was.
+#[inline(never)]
+fn stream_read_guarded<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    host: &mut dyn EmbedHost,
+    max_l: i64,
+    off: usize,
+    req_cap: usize,
+) -> (bool, usize, i64) {
+    if scratch.chans.stdin_watched() {
+        (false, 0, ERRNO_EBUSY)
+    } else {
+        host.stream_read(max_l, &mut scratch.str_arena[off..off + req_cap])
+    }
+}
+
+/// Hands the `Tx<T>` `ttok` to a timer (`chan_send_after_t`, op 7) or a watcher (8-10), after
+/// the checks `RecordingHost` makes: `EINVAL` for a negative `ms` or an edge outside 1..=3,
+/// `EBADF` if the end is not a sender of this `T`, `EBUSY` for a second stdin watcher,
+/// `ENOBUFS` with no timer or watcher slot left, and the host's own refusal (`ENOSYS` by
+/// default). `(arm, instance, edge, ms)` are the op's static and dynamic arguments. On `Ok`
+/// the end is removed and the table keeps its sender count; on `Err` nothing changed.
+fn install_event_source<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    host: &mut dyn EmbedHost,
+    family: u32,
+    op_byte: u8,
+    (arm, instance, edge, ms): (u8, u8, i64, i64),
+    ttok: u64,
+) -> Result<(), i64> {
+    if op_byte == 7 && ms < 0 || op_byte == 8 && !(1..=3).contains(&edge) {
+        return Err(ERRNO_EINVAL);
+    }
+    let chans = &mut scratch.chans;
+    let (end_idx, end) = chans.end_in(ttok, family, true).ok_or(ERRNO_EBADF)?;
+    let id = u16::from(instance);
+    if op_byte == 7 {
+        let due = host
+            .mono_now_ns()
+            .saturating_add(ms.saturating_mul(1_000_000));
+        // An empty arm is just its tag.
+        chans.add_timer(due, end.chan, &[arm])?;
+        chans.ends[end_idx] = NO_END;
+        return Ok(());
+    }
+    if chans.n_watchers >= MAX_WATCHERS {
+        return Err(ERRNO_ENOBUFS);
+    }
+    let (kind, edge) = match op_byte {
+        8 => (WatchKind::Gpio, edge as u8),
+        9 => (WatchKind::Touch, 0),
+        _ => (WatchKind::Stdin, 0),
+    };
+    match kind {
+        WatchKind::Gpio => {
+            let union = chans
+                .watchers_of(kind, id, usize::MAX)
+                .fold(edge, |u, w| u | w.edge);
+            host.watch_gpio(id, union)?;
+        }
+        WatchKind::Touch => {
+            if chans.watchers_of(kind, id, usize::MAX).next().is_none() {
+                host.watch_touch(id)?;
+            }
+        }
+        WatchKind::Stdin => {
+            if chans.stdin_watched() {
+                return Err(ERRNO_EBUSY);
+            }
+            host.watch_stdin()?;
+        }
+    }
+    chans.watchers[chans.n_watchers] = Watcher {
+        kind,
+        chan: end.chan,
+        arm,
+        edge,
+        id,
+    };
+    chans.n_watchers += 1;
+    chans.ends[end_idx] = NO_END;
+    Ok(())
 }
 
 /// The caps a sent message took with it: `(channel, caps, how many)`.
@@ -9945,7 +10334,7 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
                 mint_embed_arg(arg, image.arg_types[idx], image, scratch, host, &mut ledger)?;
         }
 
-        let out = run_frame(
+        let out = match run_frame(
             image,
             &init_slots[..args.len()],
             host,
@@ -9953,7 +10342,15 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
             scratch,
             &mut fuel,
             &mut ledger,
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                // Watchers never outlive the run, however it ended: the host stops reporting.
+                // (On success `drop_all` and the sweep below drop them with their channels.)
+                scratch.chans.drop_all_watchers(host);
+                return Err(e);
+            }
+        };
         // The run is over: whatever is still queued with caps inside is dropped, and every
         // cap in flight is reclaimed so the ledger below is exact.
         scratch.chans.drop_all();

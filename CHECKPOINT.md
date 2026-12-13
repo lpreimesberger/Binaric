@@ -12,6 +12,7 @@ Where Binaric stands after finishing `v0.13` typed channels on top of the concur
 | v0.11 | Carrying channels `Tx:F`/`Rx:F` move one cap per message (`conn listener file child tx rx`) under the new `Hand` law; `chan_send_after` timers; `select` is fan-in, not a primitive. | `1445cf3` docs, `c54c31d`, `0dfc753` |
 | v0.12 | `rx_dup`: shared receive queues — several receivers on one queue, for a worker pool without a dispatcher. | `2a5d1d3` docs, `a3cd54b` |
 | v0.13 | Parametric typed channels `Tx<T>`/`Rx<T>` (`ResourceId::{TxT,RxT}(Box<Type>)`, `HASH_FORMAT_VERSION = 3`, `NodeKind::ChanTyped`, BIRC op 35, `(cap (tx_t T))` / `(cap (rx_t T))` / `(typed ...)`, CBOM/IMPORTS, skill, editor/batch parity). | `0d985b1`..`151b5f4` + v0.13 completion commit |
+| v0.14 | Async on the device: resumable VM, cooperative tasks with channels, timers and the deadlock rule on the ESP32, typed hardware watchers. No `Pending<T>`. | `28cfc94`, `0e4b0eb` docs, `7f5639e`, `6500fa8`, `0ec8e9e`, `ba1f9bb`, + 3b |
 
 Fixes made along the way:
 - `OsHost` had inherited the trait's no-op clock: `sleep_ms` did nothing and `mono_now_ns` read 0 under `binaric run`. Both are real now (`0dfc753`).
@@ -28,7 +29,8 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 | Feature | interp / BIRC on `OsHost` | `no_std` VM (ESP32) | LLVM |
 | :--- | :--- | :--- | :--- |
 | `par` | concurrent | sequential; stops at the first failing branch | refuses |
-| `Bytes` channels, `spawn`, timers | concurrent, deadlock detection | cooperative tasks, in-VM channels and timers (v0.14 phase 2a) | refuses |
+| `Bytes` channels, `spawn`, timers | concurrent, deadlock detection | cooperative tasks, in-VM channels and timers (v0.14) | refuses |
+| typed watchers (`gpio`/`touch`/`stdin`, `chan_send_after_t`) | timer and stdin real; gpio/touch `ENOSYS` (scripted on `RecordingHost`) | real; firmware polls BOOT button, touch, USB serial | refuses |
 | env / proc | real | `ENOSYS` | refuses |
 | carrying channels, timers | real | in-VM (v0.14 phase 2) | refuses |
 | `rx_dup` (shared receive queues) | real | in-VM (v0.14 phase 2) | refuses |
@@ -41,7 +43,8 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 
 ## Open, smallest first
 
-1. **v0.14 async on the device: reviewed (Grok), building** (`BEDROCK_CONTRACTS.md` §6, "Async on the device (v0.14)"). No `Pending<T>`. The device VM gets a cooperative scheduler, so `spawn`, channels, timers and fan-in run on the ESP32 as they do on the desktop. Hardware events become typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, and the typed timer `chan_send_after_t`). Three phases: resumable VM (explicit frame stack, no behaviour change), then tasks, channels and timers with light sleep, then the typed watchers.
+1. **Try v0.14 on the board.** Phases 1-3 shipped and pass every gate, but nothing has run on the ESP32 itself yet. To do: flash the firmware, grant `pin:0` in a device policy, and OTA an event-loop app that watches the BOOT button, the touch panel and a timeout. Risks found in 3b: USB-Serial-JTAG is now taken at boot alongside esp-println (untested), GPIO0 input is untested, and there is no debounce.
+2. **Interrupt wakeup and light sleep** for `idle_until`. The firmware polls today, and light sleep would drop the USB-Serial-JTAG console.
 
 ## Plans under review (untracked)
 

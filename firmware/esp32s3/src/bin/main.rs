@@ -37,9 +37,11 @@
 mod sd;
 
 use binaric_embed::{
-    bota_target, text_runs, vm_exec, EmbedError, EmbedHost, HostArg, HostResult, HwGrants,
+    bota_target, text_runs, vm_exec, DeviceEvent, EmbedError, EmbedHost, HostArg, HostResult,
+    HwGrants,
     OtaApplyOutcome, OtaSlotManager, OtaTrust, PinSet, ResourceId, SliceResolver, TextStyle,
-    TrustedKey, VmScratch, EFFECT_HW, SIG_ALG_ED25519, SIG_ALG_MLDSA87, TEXT_MAX_BYTES,
+    TrustedKey, VmScratch, EFFECT_HW, SIG_ALG_ED25519, SIG_ALG_MLDSA87, STDIN_EVENT_BYTES,
+    TEXT_MAX_BYTES,
 };
 use embedded_sdmmc::{Mode, RawDirectory, VolumeIdx, VolumeManager};
 use esp_backtrace as _;
@@ -48,7 +50,7 @@ use esp_hal::{
     delay::Delay,
     dma::DmaTxStreamBuf,
     dma_tx_stream_buffer,
-    gpio::{Level, Output, OutputConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     spi::{
         master::{Config as SpiConfig, Spi},
         Mode as SpiMode,
@@ -59,6 +61,7 @@ use esp_hal::{
     sdmmc::{Config as SdConfig, SdHostController, SlotConfig},
     rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator},
     time::{Instant, Rate},
+    usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx},
     Blocking,
 };
 use esp_println::println;
@@ -168,6 +171,7 @@ const NO_KEY: i64 = 7;
 const ERRNO_EIO: i64 = 5;
 const ERRNO_ENXIO: i64 = 6;
 const ERRNO_EINVAL: i64 = 22;
+const ERRNO_ENOSYS: i64 = 38;
 const ERRNO_ENOENT: i64 = 2;
 
 const FUEL: u64 = 10_000;
@@ -319,9 +323,132 @@ struct Esp32S3Host<'d, 's> {
     phase: u32,
     notes: u32,
     underruns: u32,
+    /// v0.14 phase 3 event sources (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`), polled
+    /// from `poll_event` / `idle_until`; see `Events`.
+    ev: Events<'d>,
+}
+
+/// How many events wait for the VM between polls. When it is full the oldest goes (the latest
+/// level or position is the one that counts).
+const EVENT_RING: usize = 16;
+/// The touch controller is sampled this often while a touch watcher is live (about the
+/// FT6336G's own report rate, and a small I2C burst each time).
+const TOUCH_POLL_US: i64 = 10_000;
+/// The one GPIO the board lets a program watch: the BOOT button (active low, pulled up).
+/// Other pins are refused with `ENOSYS`, "this host has no such source". Granting the pin to
+/// a program is the device policy's job (`pins=[]` today); this only makes it possible.
+const BOOT_BUTTON_PIN: u16 = 0;
+
+/// Event sources and the ring in front of the VM. Everything is polled: no interrupt runs,
+/// so no event is lost only if it is still there at the next poll (a button press shorter
+/// than the poll gap, or more than `EVENT_RING` events between polls, can be). The follow-up
+/// is interrupt-driven wakeup (GPIO, touch INT, USB-Serial-JTAG RX) and light sleep in
+/// `idle_until`; light sleep needs the console to survive it first (see `idle_until`).
+struct Events<'d> {
+    button: Input<'d>,
+    usb_rx: UsbSerialJtagRx<'d, Blocking>,
+    /// `Some((last level))` while the BOOT button is watched.
+    gpio: Option<bool>,
+    touch: bool,
+    stdin: bool,
+    /// Touch count last reported, and when the controller was last read.
+    touch_last: i64,
+    touch_at_us: i64,
+    ring: [DeviceEvent; EVENT_RING],
+    head: usize,
+    len: usize,
+}
+
+impl Events<'_> {
+    fn any(&self) -> bool {
+        self.gpio.is_some() || self.touch || self.stdin
+    }
+
+    fn push(&mut self, ev: DeviceEvent) {
+        if self.len == EVENT_RING {
+            // Full: the oldest goes.
+            self.head = (self.head + 1) % EVENT_RING;
+            self.len -= 1;
+        }
+        self.ring[(self.head + self.len) % EVENT_RING] = ev;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<DeviceEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        let ev = self.ring[self.head];
+        self.head = (self.head + 1) % EVENT_RING;
+        self.len -= 1;
+        Some(ev)
+    }
 }
 
 impl<'d> Esp32S3Host<'d, '_> {
+    /// One FT6336G read: `(count, x, y)`, with anything but one or two points taken as
+    /// untouched (the controller tracks at most two; the rest is a glitch).
+    fn read_touch_raw(&mut self) -> Result<(i64, i64, i64), ()> {
+        // TD_STATUS, P1_XH, P1_XL, P1_YH, P1_YL: one burst from register 0x02.
+        let mut b = [0u8; 5];
+        self.i2c
+            .write_read(FT6336_ADDR, &[0x02], &mut b)
+            .map_err(|_| ())?;
+        let count = i64::from(b[0] & 0x0F);
+        Ok(if (1..=2).contains(&count) {
+            (
+                count,
+                i64::from(b[1] & 0x0F) << 8 | i64::from(b[2]),
+                i64::from(b[3] & 0x0F) << 8 | i64::from(b[4]),
+            )
+        } else {
+            (0, 0, 0)
+        })
+    }
+
+    /// Looks at every live source once and queues what changed. Never blocks and never
+    /// prints (the board stays silent).
+    fn sample_events(&mut self) {
+        let now_us = (self.mono_now_ns() / 1_000).max(0);
+        if let Some(last) = self.ev.gpio {
+            let level = self.ev.button.is_high();
+            if level != last {
+                self.ev.gpio = Some(level);
+                self.ev.push(DeviceEvent::Gpio {
+                    pin: BOOT_BUTTON_PIN,
+                    level,
+                    mono_ns: now_us * 1_000,
+                });
+            }
+        }
+        if self.ev.touch && now_us - self.ev.touch_at_us >= TOUCH_POLL_US {
+            self.ev.touch_at_us = now_us;
+            // A failed read is just a missed sample.
+            if let Ok((count, x, y)) = self.read_touch_raw()
+                && count != self.ev.touch_last
+            {
+                self.ev.touch_last = count;
+                self.ev.push(DeviceEvent::Touch {
+                    panel: u16::from(TOUCH),
+                    count,
+                    x,
+                    y,
+                });
+            }
+        }
+        if self.ev.stdin {
+            let mut data = [0u8; STDIN_EVENT_BYTES];
+            loop {
+                let n = self.ev.usb_rx.drain_rx_fifo(&mut data);
+                if n == 0 {
+                    break;
+                }
+                self.ev.push(DeviceEvent::Stdin { len: n as u8, data });
+                data = [0u8; STDIN_EVENT_BYTES];
+            }
+        }
+    }
+
     fn tx(&mut self) -> &mut TxTransfer<'d> {
         self.tx.as_mut().expect("audio stream is only taken inside restart_audio")
     }
@@ -397,12 +524,25 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
     fn mono_now_ns(&mut self) -> i64 {
         Instant::now().duration_since_epoch().as_micros() as i64 * 1_000
     }
-    /// The VM has nothing runnable and a `chan_send_after` timer pending. A plain busy wait
+    /// The VM has nothing runnable and a timer or an event watcher pending. A plain busy wait
     /// (`Delay` spins on the same timer `mono_now_ns` reads), deliberately not light sleep:
     /// the console is USB-Serial-JTAG, which disconnects when the chip light-sleeps. It is not
     /// charged to the VM's fuel (the VM does not count this call).
+    ///
+    /// With a watcher live it also looks at the event sources every 200 us and returns as soon
+    /// as one has something queued, so `i64::MAX` ("until an event") still polls and never
+    /// blocks with nothing able to wake it.
     fn idle_until(&mut self, deadline_ns: i64) {
         let delay = Delay::new();
+        if self.ev.any() {
+            loop {
+                self.sample_events();
+                if self.ev.len > 0 || deadline_ns <= self.mono_now_ns() {
+                    return;
+                }
+                delay.delay_micros(200);
+            }
+        }
         loop {
             let left_ns = deadline_ns - self.mono_now_ns();
             if left_ns <= 0 {
@@ -411,6 +551,45 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             // `delay_micros` takes a u32: wait in chunks so a long timer cannot wrap it.
             delay.delay_micros(((left_ns + 999) / 1_000).min(1_000_000) as u32);
         }
+    }
+    fn watch_gpio(&mut self, pin: u16, _edge: u8) -> Result<(), i64> {
+        if pin != BOOT_BUTTON_PIN {
+            return Err(ERRNO_ENOSYS);
+        }
+        // The VM filters edges per watcher; the host reports every change.
+        if self.ev.gpio.is_none() {
+            self.ev.gpio = Some(self.ev.button.is_high());
+        }
+        Ok(())
+    }
+    fn unwatch_gpio(&mut self, _pin: u16) {
+        self.ev.gpio = None;
+    }
+    fn watch_touch(&mut self, panel: u16) -> Result<(), i64> {
+        if panel != u16::from(TOUCH) {
+            return Err(ERRNO_ENOSYS);
+        }
+        self.ev.touch = true;
+        self.ev.touch_last = 0;
+        self.ev.touch_at_us = i64::MIN / 2;
+        Ok(())
+    }
+    fn unwatch_touch(&mut self, _panel: u16) {
+        self.ev.touch = false;
+    }
+    fn watch_stdin(&mut self) -> Result<(), i64> {
+        // Input typed before the program asked for it is not its business.
+        let mut junk = [0u8; STDIN_EVENT_BYTES];
+        while self.ev.usb_rx.drain_rx_fifo(&mut junk) > 0 {}
+        self.ev.stdin = true;
+        Ok(())
+    }
+    fn unwatch_stdin(&mut self) {
+        self.ev.stdin = false;
+    }
+    fn poll_event(&mut self) -> Option<DeviceEvent> {
+        self.sample_events();
+        self.ev.pop()
     }
     fn file_read(&mut self, dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
         if dir != u16::from(SONGS) {
@@ -488,22 +667,9 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
         if panel != u16::from(TOUCH) {
             return (false, 0, 0, 0, ERRNO_ENXIO);
         }
-        // TD_STATUS, P1_XH, P1_XL, P1_YH, P1_YL: one burst from register 0x02.
-        let mut b = [0u8; 5];
-        if self.i2c.write_read(FT6336_ADDR, &[0x02], &mut b).is_err() {
+        let Ok((count, x, y)) = self.read_touch_raw() else {
             self.touch_errors += 1;
             return (false, 0, 0, 0, ERRNO_EIO);
-        }
-        let count = i64::from(b[0] & 0x0F);
-        // The FT6336G tracks at most two points; anything else is a glitch, read as untouched.
-        let (count, x, y) = if (1..=2).contains(&count) {
-            (
-                count,
-                i64::from(b[1] & 0x0F) << 8 | i64::from(b[2]),
-                i64::from(b[3] & 0x0F) << 8 | i64::from(b[4]),
-            )
-        } else {
-            (0, 0, 0)
         };
         if count != self.last_touch {
             println!("touch: count {count} at ({x}, {y})");
@@ -851,6 +1017,25 @@ fn main() -> ! {
         phase: 0,
         notes: 0,
         underruns: 0,
+        ev: Events {
+            // The BOOT button; nothing else on the board uses GPIO0.
+            button: Input::new(
+                peripherals.GPIO0,
+                InputConfig::default().with_pull(Pull::Up),
+            ),
+            usb_rx: UsbSerialJtag::new(peripherals.USB_DEVICE).split().0,
+            gpio: None,
+            touch: false,
+            stdin: false,
+            touch_last: 0,
+            touch_at_us: 0,
+            ring: [DeviceEvent::Stdin {
+                len: 0,
+                data: [0; STDIN_EVENT_BYTES],
+            }; EVENT_RING],
+            head: 0,
+            len: 0,
+        },
     };
 
     let _ = host.led_write(u16::from(RGB_LED), &[0, 0, 0]);

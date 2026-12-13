@@ -1,18 +1,84 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      base:
+        description: 'Base version prefix (the release is named <base>+<increment>)'
+        required: false
+        default: '0.1'
+      prerelease:
+        description: 'Mark the release as a pre-release'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
   packages: write
 
+# A release is named by a counter, so never run two at once (they would race
+# on the same increment).
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # Name and create the release.
+  #
+  # The tag is `<base>+<N>`, where N is one more than the largest existing
+  # `<base>+<N>` release (so `0.1+1`, `0.1+2`, ...). The release and its tag
+  # are created together, atomically, at the commit that was dispatched.
+  # ---------------------------------------------------------------------------
+  create-release:
+    name: create release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      docker_tag: ${{ steps.release.outputs.docker_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute next incremental version and create the release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          base="${{ inputs.base }}"
+          base="${base:-0.1}"
+
+          # Largest existing `<base>+<N>` release name (N a plain integer).
+          max=0
+          page=1
+          while :; do
+            tags="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page" --jq '.[].tag_name' 2>/dev/null || true)"
+            [ -z "$tags" ] && break
+            while IFS= read -r t; do
+              if [[ "$t" == "$base"+* ]]; then
+                n="${t#"$base"+}"
+                if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt "$max" ]; then
+                  max="$n"
+                fi
+              fi
+            done <<< "$tags"
+            page=$((page + 1))
+          done
+
+          tag="$base+$((max + 1))"
+
+          args=(release create "$tag" --target "$GITHUB_SHA" --generate-notes)
+          [ "${{ inputs.prerelease }}" = "true" ] && args+=(--prerelease)
+          gh "${args[@]}"
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "docker_tag=${tag//+/-}" >> "$GITHUB_OUTPUT"
+          echo "Created release $tag"
+
   # ---------------------------------------------------------------------------
   # Release binaries.
   #
@@ -25,9 +91,13 @@ jobs:
   # Linux AArch64 is cross-compiled with `cross`; macOS x86_64 is cross-built
   # from the arm64 runner; Windows AArch64 (`aarch64-pc-windows-msvc`, tier 2)
   # is cross-built from the x64 runner.
+  #
+  # `binaric-runtime` lives in its own crate, so it is built with `package`
+  # (the root manifest only exposes the `binaric` bin).
   # ---------------------------------------------------------------------------
   release-binaries:
     name: release (${{ matrix.target }})
+    needs: create-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -53,26 +123,29 @@ jobs:
         with:
           bin: binaric
           target: ${{ matrix.target }}
+          ref: refs/tags/${{ needs.create-release.outputs.tag }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and upload `binaric-runtime` (portable runtime)
         uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: binaric-runtime
+          package: binaric-runtime
           target: ${{ matrix.target }}
+          ref: refs/tags/${{ needs.create-release.outputs.tag }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
   # Cloud-serve container image.
   #
   # Builds a multi-arch (amd64 + arm64) image from ./Dockerfile and pushes it
-  # to GHCR on tag pushes. On `workflow_dispatch` it only builds, so the image
-  # can be validated without publishing.
+  # to GHCR tagged with this release's name (Docker tags cannot contain `+`,
+  # so `0.1+N` becomes `0.1-N`) and `latest`.
   # ---------------------------------------------------------------------------
   docker:
     name: docker image (cloud serve)
     runs-on: ubuntu-latest
-    needs: release-binaries
+    needs: [create-release, release-binaries]
     steps:
       - uses: actions/checkout@v4
 
@@ -83,22 +156,25 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: startsWith(github.ref, 'refs/tags/')
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute image name (GHCR requires lowercase)
+        id: image
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image.outputs.name }}
           tags: |
-            type=ref,event=tag
-            type=ref,event=branch
-            type=sha
+            type=raw,value=${{ needs.create-release.outputs.docker_tag }}
+            type=raw,value=latest
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -106,7 +182,7 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

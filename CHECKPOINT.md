@@ -30,9 +30,9 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 | `par` | concurrent | sequential; stops at the first failing branch | refuses |
 | `Bytes` channels, `spawn`, timers | concurrent, deadlock detection | cooperative tasks, in-VM channels and timers (v0.14 phase 2a) | refuses |
 | env / proc | real | `ENOSYS` | refuses |
-| carrying channels, timers | real | `ENOSYS` | refuses |
-| `rx_dup` (shared receive queues) | real | `ENOSYS` | refuses |
-| `Tx<T>`/`Rx<T>` typed channels | real (incl. linear `Sum` fan-in) | validates; `ENOSYS` | refuses |
+| carrying channels, timers | real | in-VM (v0.14 phase 2) | refuses |
+| `rx_dup` (shared receive queues) | real | in-VM (v0.14 phase 2) | refuses |
+| `Tx<T>`/`Rx<T>` typed channels | real (incl. linear `Sum` fan-in) | in-VM (v0.14 phase 2b) | refuses |
 
 ## Decided
 

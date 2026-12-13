@@ -259,8 +259,8 @@ impl HostEnv for DefaultStdHost {
     fn stdout_write(&mut self, _msg: &str) {}
 }
 
-/// An embed host with only the required methods. The v0.13 typed-channel ops need no host
-/// method at all: `exec_chan_typed_enosys` hardcodes `ENOSYS`.
+/// An embed host with only the required methods. The typed-channel ops need no host method:
+/// since v0.14 phase 2b the device VM runs them itself.
 struct DefaultEmbedHost;
 impl EmbedHost for DefaultEmbedHost {
     fn stdout_write(&mut self, _msg: &str) {}
@@ -307,18 +307,54 @@ fn run_typed(op: ChanTypedOp, msg_ty: &Type, expected: Vec<HostResult>) {
     )
     .unwrap();
     let r_e = embed_outputs_to_host(&xip, &eo).unwrap();
-    assert_eq!(r_e, expected, "{op:?} embed");
+    assert_eq!(r_e, embed_expected(op, &expected), "{op:?} embed");
+}
+
+/// What the device VM answers where the std engines answer `ENOSYS` (v0.14 phase 2b: the
+/// channels are the VM's own). `chan_new_t` succeeds and mints both ends. Every other op is
+/// handed a cap the host supplied, which is not a channel end the VM opened, so it fails
+/// `EBADF` (9), through the same arm and with the same caps handed back.
+fn embed_expected(op: ChanTypedOp, std: &[HostResult]) -> Vec<HostResult> {
+    fn ebadf(r: &HostResult) -> HostResult {
+        match r {
+            HostResult::I64(38) => HostResult::I64(9),
+            HostResult::Sum {
+                variants,
+                tag,
+                fields,
+            } => HostResult::Sum {
+                variants: variants.clone(),
+                tag: *tag,
+                fields: fields.iter().map(ebadf).collect(),
+            },
+            other => other.clone(),
+        }
+    }
+    if op == ChanTypedOp::ChanNewT {
+        let HostResult::Sum { variants, .. } = &std[1] else {
+            unreachable!()
+        };
+        let ends = variants[0]
+            .iter()
+            .map(|t| match t {
+                Type::Cap(r) => cap(r.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        return vec![std[0].clone(), sum(variants.clone(), 0, ends)];
+    }
+    std.iter().map(ebadf).collect()
 }
 
 #[test]
-fn v13_typed_channels_enosys_on_three_engines_every_op_copy() {
+fn v13_typed_channels_std_enosys_device_runs_every_op_copy() {
     for op in ChanTypedOp::ALL {
         run_typed(op, &Type::I64, expected_copy(op));
     }
 }
 
 #[test]
-fn v13_typed_channels_enosys_on_three_engines_every_op_linear() {
+fn v13_typed_channels_std_enosys_device_runs_every_op_linear() {
     for op in ChanTypedOp::ALL {
         run_typed(op, &Type::Cap(ResourceId::Mono), expected_linear(op));
     }

@@ -246,7 +246,6 @@ pub const OP_RX_DUP_CARRY_LAST: u8 = 109;
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_RX_T: u8 = 14;
-const ERRNO_ENOSYS: i64 = 38;
 const ERRNO_EBADF: i64 = 9;
 const ERRNO_EAGAIN: i64 = 11;
 const ERRNO_EPIPE: i64 = 32;
@@ -1801,6 +1800,21 @@ struct Chan {
     in_use: bool,
     live_tx: u16,
     live_rx: u16,
+    /// What the channel carries, fixed at creation; every op checks it (`EBADF` on mismatch,
+    /// as std does for an end of another family): `FAMILY_BYTES`, `1 + carry kind`, or
+    /// `FAMILY_TYPED | fingerprint of the message type`.
+    family: u32,
+}
+
+/// `Bytes` channel (v0.9b).
+const FAMILY_BYTES: u32 = 0;
+/// A typed channel's family is this bit plus a 31-bit structural fingerprint of its message
+/// type, so two images (a task is another image) agree on `T` without sharing a type arena.
+const FAMILY_TYPED: u32 = 0x8000_0000;
+
+/// The family of a carrying channel (v0.11).
+const fn carry_family(c: Carry) -> u32 {
+    1 + c as u32
 }
 
 /// A live `Cap<Tx>` / `Cap<Rx>` token and the channel it is an end of (`tok == 0`: free slot).
@@ -1817,6 +1831,9 @@ struct End {
 struct Msg {
     chan: u8,
     len: u16,
+    /// Carrying channels: the token of the one cap in flight with the bytes (0: none). A typed
+    /// message holds its cap tokens inside its encoded bytes instead.
+    cap: u64,
 }
 
 /// A pending `chan_send_after`: after `due` (mono ns) `msg` goes to `chan` and the `Tx` the
@@ -1873,6 +1890,9 @@ struct ChanTable {
     timers: [Timer; MAX_TIMERS],
     n_timers: usize,
     timer_seq: u32,
+    /// Channels (bit per slot) whose queue was dropped or run ended: caps still in flight in
+    /// them are reclaimed by the next `TokenLedger::sweep`.
+    dead: u8,
 }
 
 impl ChanTable {
@@ -1882,9 +1902,14 @@ impl ChanTable {
                 in_use: false,
                 live_tx: 0,
                 live_rx: 0,
+                family: 0,
             }; MAX_CHANNELS],
             ends: [NO_END; MAX_LIVE_TOKENS],
-            msgs: [Msg { chan: 0, len: 0 }; MAX_QUEUED_MSGS],
+            msgs: [Msg {
+                chan: 0,
+                len: 0,
+                cap: 0,
+            }; MAX_QUEUED_MSGS],
             n_msgs: 0,
             data: [0; CHAN_QUEUE_BYTES],
             data_len: 0,
@@ -1895,6 +1920,7 @@ impl ChanTable {
             timers: [NO_TIMER; MAX_TIMERS],
             n_timers: 0,
             timer_seq: 0,
+            dead: 0,
         }
     }
 
@@ -1913,6 +1939,7 @@ impl ChanTable {
         self.n_wakes = 0;
         self.n_timers = 0;
         self.timer_seq = 0;
+        self.dead = 0;
     }
 
     fn end(&self, tok: u64) -> Option<(usize, End)> {
@@ -1923,13 +1950,19 @@ impl ChanTable {
         Some((i, self.ends[i]))
     }
 
+    /// The end `tok` if it is a sender (`want_tx`) or receiver of a channel of `family`.
+    fn end_in(&self, tok: u64, family: u32, want_tx: bool) -> Option<(usize, End)> {
+        self.end(tok)
+            .filter(|(_, e)| e.is_tx == want_tx && self.chans[e.chan as usize].family == family)
+    }
+
     fn free_end(&self) -> Option<usize> {
         self.ends.iter().position(|e| e.tok == 0)
     }
 
     /// `chan_new`: a channel with one sender and one receiver. `EAGAIN` (the host refuses, as std's may) when
     /// `MAX_CHANNELS` are open.
-    fn new_pair(&mut self, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {
+    fn new_pair(&mut self, family: u32, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {
         let c = self
             .chans
             .iter()
@@ -1954,17 +1987,15 @@ impl ChanTable {
             in_use: true,
             live_tx: 1,
             live_rx: 1,
+            family,
         };
         Ok(())
     }
 
     /// `tx_dup` / `rx_dup`: another end of the same channel as `tok` (which must be a `want_tx`
     /// end). `EBADF` for an unknown end, `EAGAIN` if there is no room for another end.
-    fn dup(&mut self, tok: u64, new_tok: u64, want_tx: bool) -> Result<(), i64> {
-        let (_, e) = self
-            .end(tok)
-            .filter(|(_, e)| e.is_tx == want_tx)
-            .ok_or(ERRNO_EBADF)?;
+    fn dup(&mut self, family: u32, tok: u64, new_tok: u64, want_tx: bool) -> Result<(), i64> {
+        let (_, e) = self.end_in(tok, family, want_tx).ok_or(ERRNO_EBADF)?;
         let slot = self.free_end().ok_or(ERRNO_EAGAIN)?;
         self.ends[slot] = End {
             tok: new_tok,
@@ -1999,7 +2030,17 @@ impl ChanTable {
         self.n_msgs -= 1;
     }
 
+    /// End of run: every open channel's queue is dropped.
+    fn drop_all(&mut self) {
+        for (i, c) in self.chans.iter().enumerate() {
+            if c.in_use {
+                self.dead |= 1 << i;
+            }
+        }
+    }
+
     fn drop_queue(&mut self, chan: u8) {
+        self.dead |= 1 << chan;
         while let Some((i, off, len)) = self.first_msg(chan) {
             self.remove_msg(i, off, len);
         }
@@ -2009,29 +2050,43 @@ impl ChanTable {
         self.n_msgs < MAX_QUEUED_MSGS && self.data_len + len <= CHAN_QUEUE_BYTES
     }
 
-    fn push_msg(&mut self, chan: u8, msg: &[u8]) {
+    fn push_msg(&mut self, chan: u8, msg: &[u8], cap: u64) {
         self.data[self.data_len..self.data_len + msg.len()].copy_from_slice(msg);
-        self.data_len += msg.len();
+        self.commit_msg(chan, msg.len(), cap);
+    }
+
+    /// Queues the `len` bytes already written at `data[data_len..]` (a typed message is
+    /// encoded in place).
+    fn commit_msg(&mut self, chan: u8, len: usize, cap: u64) {
+        self.data_len += len;
         self.msgs[self.n_msgs] = Msg {
             chan,
-            len: msg.len() as u16,
+            len: len as u16,
+            cap,
         };
         self.n_msgs += 1;
     }
 
     /// `chan_send` through the sender end `tok`. Never blocks. `EBADF` for an unknown end,
     /// `EPIPE` once every receiver is gone, `ENOBUFS` past the message or byte budget.
-    fn send(&mut self, tok: u64, msg: &[u8]) -> Result<(), i64> {
-        let (_, e) = self.end(tok).filter(|(_, e)| e.is_tx).ok_or(ERRNO_EBADF)?;
+    fn send(&mut self, family: u32, tok: u64, msg: &[u8], cap: u64) -> Result<(), i64> {
+        let chan = self.send_check(family, tok, msg.len())?;
+        self.push_msg(chan, msg, cap);
+        self.wake_one(chan);
+        Ok(())
+    }
+
+    /// The checks of a send of `len` bytes through `tok`, in std's order: the end, then
+    /// receivers (`EPIPE`), then room (`ENOBUFS`). Returns the channel.
+    fn send_check(&mut self, family: u32, tok: u64, len: usize) -> Result<u8, i64> {
+        let (_, e) = self.end_in(tok, family, true).ok_or(ERRNO_EBADF)?;
         if self.chans[e.chan as usize].live_rx == 0 {
             return Err(ERRNO_EPIPE);
         }
-        if !self.has_room(msg.len()) {
+        if !self.has_room(len) {
             return Err(ERRNO_ENOBUFS);
         }
-        self.push_msg(e.chan, msg);
-        self.wake_one(e.chan);
-        Ok(())
+        Ok(e.chan)
     }
 
     fn maybe_free(&mut self, chan: u8) {
@@ -2156,7 +2211,7 @@ impl ChanTable {
             let t = self.pop_timer();
             let len = t.len as usize;
             if self.chans[t.chan as usize].live_rx > 0 && self.has_room(len) {
-                self.push_msg(t.chan, &t.msg[..len]);
+                self.push_msg(t.chan, &t.msg[..len], 0);
                 self.wake_one(t.chan);
             }
             self.drop_sender(t.chan);
@@ -4592,6 +4647,9 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                     host,
                     ledger,
                 )?;
+                if scratch.chans.dead != 0 {
+                    ledger.sweep(host, &mut scratch.chans);
+                }
                 if scratch.blocked {
                     // `chan_recv` found nothing: park here and run it again when woken. It
                     // did nothing else, so it counts as one instruction once it completes.
@@ -4633,7 +4691,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 return Ok(Flow::Spawn);
             }
             OP_CHAN_TYPED => {
-                exec_chan_typed_enosys(
+                exec_chan_typed(
                     &mut r,
                     image,
                     scratch,
@@ -4644,12 +4702,25 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                     },
                     ledger,
                 )?;
+                if scratch.chans.dead != 0 {
+                    ledger.sweep(host, &mut scratch.chans);
+                }
+                if scratch.blocked {
+                    scratch.blocked = false;
+                    scratch.instrs_executed -= 1;
+                    st.top_mut().pc = pc;
+                    return Ok(Flow::Blocked);
+                }
                 pc += 1;
             }
             other => return Err(EmbedError::BadOpcode(other)),
         }
     }
 }
+
+/// Ledger owner of a cap in flight on channel slot `c` is `OWNER_INFLIGHT | c` (tasks are
+/// `0..MAX_TASKS`).
+const OWNER_INFLIGHT: u8 = 0x80;
 
 struct TokenLedger<'a> {
     entries: &'a mut [(ResourceId, u64, bool)],
@@ -4707,6 +4778,18 @@ impl<'a> TokenLedger<'a> {
                 .count()
     }
 
+    /// Hands a cap in flight on a channel to the running task, but only if that channel holds
+    /// it: a received token that isn't in flight there is never taken from anyone else.
+    fn claim_inflight(&mut self, resource: ResourceId, token_id: u64, from: u8) -> bool {
+        for (i, e) in self.entries[..*self.count].iter().enumerate() {
+            if e.0 == resource && e.1 == token_id && e.1 != 0 && self.owners[i] == from {
+                self.owners[i] = self.cur;
+                return true;
+            }
+        }
+        false
+    }
+
     fn set_owner(&mut self, resource: ResourceId, token_id: u64, owner: u8) {
         for (i, e) in self.entries[..*self.count].iter().enumerate() {
             if e.0 == resource && e.1 == token_id {
@@ -4715,13 +4798,36 @@ impl<'a> TokenLedger<'a> {
         }
     }
 
-    /// Takes every live cap `owner` holds off the ledger and hands it to its holder.
+    /// Takes every live cap `owner` holds off the ledger and hands it to its holder, then
+    /// reclaims whatever the channels it closed were holding in flight.
     fn reclaim_owned_by(&mut self, owner: u8, host: &mut dyn EmbedHost, chans: &mut ChanTable) {
         for i in 0..*self.count {
             let e = self.entries[i];
             if e.1 != 0 && self.owners[i] == owner {
                 self.entries[i].1 = 0;
                 reclaim_cap(e.0, e.1, host, chans);
+            }
+        }
+        self.sweep(host, chans);
+    }
+
+    /// A cap sent on a channel stays on the ledger under the channel's name until a receive
+    /// hands it to the receiver (`set_owner`), so it is held in exactly one place. If the
+    /// queue is dropped first (the last receiver closed or was reclaimed, or the run ended)
+    /// it is reclaimed like any cap whose holder is gone: a queued `Tx`/`Rx` counts as closed,
+    /// anything else goes to `EmbedHost::reclaim`. Reclaiming a queued end can drop another
+    /// queue, so this runs until none is left.
+    fn sweep(&mut self, host: &mut dyn EmbedHost, chans: &mut ChanTable) {
+        while chans.dead != 0 {
+            let c = chans.dead.trailing_zeros() as u8;
+            chans.dead &= chans.dead - 1;
+            let owner = OWNER_INFLIGHT | c;
+            for i in 0..*self.count {
+                let e = self.entries[i];
+                if e.1 != 0 && self.owners[i] == owner {
+                    self.entries[i].1 = 0;
+                    reclaim_cap(e.0, e.1, host, chans);
+                }
             }
         }
     }
@@ -5586,7 +5692,12 @@ fn reclaim_cap(
     chans: &mut ChanTable,
 ) {
     match resource {
-        ResourceId::Tx | ResourceId::Rx => {
+        ResourceId::Tx
+        | ResourceId::Rx
+        | ResourceId::TxOf(_)
+        | ResourceId::RxOf(_)
+        | ResourceId::TxT(_)
+        | ResourceId::RxT(_) => {
             chans.close_end(token_id);
         }
         _ => host.reclaim(resource, token_id),
@@ -6943,7 +7054,7 @@ fn exec_chan_send_after<const REGS: usize, const STR_BUF: usize>(
     let res = if ms < 0 {
         Err(ERRNO_EINVAL)
     } else {
-        match scratch.chans.end(ttok).filter(|(_, e)| e.is_tx) {
+        match scratch.chans.end_in(ttok, FAMILY_BYTES, true) {
             None => Err(ERRNO_EBADF),
             Some((i, e)) => {
                 let due = host
@@ -7005,11 +7116,266 @@ fn exec_chan_send_after<const REGS: usize, const STR_BUF: usize>(
     write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
 }
 
-/// The carrying `Tx:F` channel ops (v0.11), which need the typed-channel queue of v0.14
-/// phase 2b: until then each op answers `ENOSYS` the way its contract fails: the first cap comes back, a minting op's sum is the errno, and
-/// a hand-off or close hands its cap back with the errno.
+/// `chan_new` for any family: mints the two ends of a fresh channel from the `Sched` cap.
+/// `EAGAIN` (a host's policy refusal, as std documents for `Cap<Sched>`) when `MAX_CHANNELS`
+/// are open or the ledger has no room for both ends. `fam` is `(family, Tx res, Rx res)`.
+fn chan_new_op<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    ledger: &mut TokenLedger<'_>,
+    fw: FrameWindow,
+    fam: (u32, ResourceId, ResourceId),
+    sum_idx: u16,
+    in_regs: &[u16],
+    out_regs: &[u16],
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let (family, tx_res, rx_res) = fam;
+    let stok = read_cap_slot(
+        scratch,
+        reg_base,
+        nregs,
+        in_regs[0],
+        ResourceId::Sched,
+        pc_u32,
+    )?;
+    ledger.require_live(ResourceId::Sched, stok)?;
+    let tx_tok = ledger.alloc_id();
+    let rx_tok = ledger.alloc_id();
+    let made = if ledger.free_slots() < 2 {
+        Err(ERRNO_EAGAIN)
+    } else {
+        scratch.chans.new_pair(family, tx_tok, rx_tok)
+    };
+    let sum_slot = match made {
+        Ok(()) => {
+            ledger.mint_live(tx_res, tx_tok)?;
+            ledger.mint_live(rx_res, rx_tok)?;
+            let field_off = scratch.alloc_sum_fields(
+                &[
+                    SlotVal::Cap {
+                        resource: tx_res,
+                        token_id: tx_tok,
+                    },
+                    SlotVal::Cap {
+                        resource: rx_res,
+                        token_id: rx_tok,
+                    },
+                ],
+                pc_u32,
+            )?;
+            SlotVal::Sum {
+                sum_idx,
+                tag: 0,
+                field_off,
+                field_len: 2,
+            }
+        }
+        Err(err) => {
+            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
+            SlotVal::Sum {
+                sum_idx,
+                tag: 1,
+                field_off,
+                field_len: 1,
+            }
+        }
+    };
+    write_slot(
+        scratch,
+        reg_base,
+        nregs,
+        out_regs[0],
+        SlotVal::Cap {
+            resource: ResourceId::Sched,
+            token_id: stok,
+        },
+    )?;
+    write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
+}
+
+/// `tx_dup` / `rx_dup` for any family: another end of the same channel; the queue is shared.
+/// `fam` is `(family, end res)`.
+fn chan_dup_op<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    ledger: &mut TokenLedger<'_>,
+    fw: FrameWindow,
+    fam: (u32, ResourceId),
+    sum_idx: u16,
+    in_regs: &[u16],
+    out_regs: &[u16],
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let (family, res) = fam;
+    let want_tx = is_tx_res(res);
+    let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+    ledger.require_live(res, ttok)?;
+    let new_tok = ledger.alloc_id();
+    let made = if ledger.free_slots() == 0 {
+        Err(ERRNO_EAGAIN)
+    } else {
+        scratch.chans.dup(family, ttok, new_tok, want_tx)
+    };
+    let (ok, err) = match made {
+        Ok(()) => (true, 0),
+        Err(e) => (false, e),
+    };
+    if ok {
+        ledger.mint_live(res, new_tok)?;
+    }
+    let sum_slot = make_ext_mint_sum(
+        scratch,
+        MintSumInfo {
+            sum_idx,
+            child_res: res,
+            ok,
+            child_tok: new_tok,
+            extra_i64: None,
+            err,
+        },
+        pc_u32,
+    )?;
+    write_slot(
+        scratch,
+        reg_base,
+        nregs,
+        out_regs[0],
+        SlotVal::Cap {
+            resource: res,
+            token_id: ttok,
+        },
+    )?;
+    write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
+}
+
+fn is_tx_res(res: ResourceId) -> bool {
+    matches!(
+        res,
+        ResourceId::Tx | ResourceId::TxOf(_) | ResourceId::TxT(_)
+    )
+}
+
+/// `tx_close` / `rx_close` for any family: drops a sender or receiver; the last receiver
+/// closing drops the queue (and what is in flight in it, at the next sweep).
+fn chan_close_op<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    ledger: &mut TokenLedger<'_>,
+    fw: FrameWindow,
+    res: ResourceId,
+    sum_idx: u16,
+    in_regs: &[u16],
+    out_regs: &[u16],
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+    ledger.require_live(res, tok)?;
+    let sum_slot = if scratch.chans.close_end(tok) {
+        ledger.destroy_live(res, tok)?;
+        SlotVal::Sum {
+            sum_idx,
+            tag: 0,
+            field_off: 0,
+            field_len: 0,
+        }
+    } else {
+        let field_off = scratch.alloc_sum_fields(
+            &[
+                SlotVal::Cap {
+                    resource: res,
+                    token_id: tok,
+                },
+                SlotVal::I64(ERRNO_EBADF),
+            ],
+            pc_u32,
+        )?;
+        SlotVal::Sum {
+            sum_idx,
+            tag: 1,
+            field_off,
+            field_len: 2,
+        }
+    };
+    write_slot(scratch, reg_base, nregs, out_regs[0], sum_slot)
+}
+
+/// A `Sum` slot with `fields` in the pool (tag 1 is the failure arm of every channel op).
+fn sum_arm<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    sum_idx: u16,
+    tag: u16,
+    fields: &[SlotVal],
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    let field_off = if fields.is_empty() {
+        0
+    } else {
+        scratch.alloc_sum_fields(fields, pc)?
+    };
+    Ok(SlotVal::Sum {
+        sum_idx,
+        tag,
+        field_off,
+        field_len: fields.len() as u8,
+    })
+}
+
+/// How a `chan_recv` found its queue.
+enum Taken {
+    /// A message is at `msgs[i]` (data at `off`, `len` bytes).
+    Msg(usize, usize, usize),
+    /// Answer now with this errno (`EBADF`, `EPIPE`, `EDEADLK`).
+    Err(i64),
+    /// Nothing queued and a sender is alive: the task parked.
+    Parked,
+}
+
+/// The shared front of a `chan_recv`: the end's family check, the deadlock release, a queued
+/// message, end of stream, or parking the task (which re-runs the receive when woken).
+fn take_msg<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    family: u32,
+    rtok: u64,
+) -> Taken {
+    match scratch.chans.end_in(rtok, family, false) {
+        None => Taken::Err(ERRNO_EBADF),
+        Some(_) if scratch.released => {
+            scratch.released = false;
+            Taken::Err(ERRNO_EDEADLK)
+        }
+        Some((_, e)) => match scratch.chans.first_msg(e.chan) {
+            Some((i, off, len)) => Taken::Msg(i, off, len),
+            None if scratch.chans.chans[e.chan as usize].live_tx == 0 => Taken::Err(ERRNO_EPIPE),
+            None => {
+                scratch.chans.wait(scratch.cur_task, e.chan);
+                scratch.blocked = true;
+                Taken::Parked
+            }
+        },
+    }
+}
+
+/// The carrying `Tx:F` / `Rx:F` channel ops (v0.11, ops 67-102) and `rx_dup_F` (104-109).
+///
+/// A message is `(Bytes, Cap<F>)`. The device has one host, so the cap keeps its token: a send
+/// moves its ledger owner from the sending task to the channel (`OWNER_INFLIGHT | slot`),
+/// a receive moves it on to the receiving task and returns the same token. (std mints a
+/// fresh token in the receiver's host; tokens are unobservable, so this is not a visible
+/// difference.) A cap is therefore in exactly one place: a task's registers, or a queue.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn exec_carry_enosys<const REGS: usize, const STR_BUF: usize>(
+fn exec_chan_carry<const REGS: usize, const STR_BUF: usize>(
+    image: &XipImage<'_>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fw: FrameWindow,
     ledger: &mut TokenLedger<'_>,
@@ -7024,77 +7390,399 @@ fn exec_carry_enosys<const REGS: usize, const STR_BUF: usize>(
         pc_u32,
     } = fw;
     let sum_idx = meta_a as u16;
-    // (first input cap, the cap a failure hands back, if any; `None` = mint failure arm).
-    let (first, give, closes) = if op_byte >= OP_RX_DUP_CARRY_BASE {
+    if op_byte >= OP_RX_DUP_CARRY_BASE {
         let c = Carry::ALL[(op_byte - OP_RX_DUP_CARRY_BASE) as usize];
-        (ResourceId::RxOf(c), None, false)
-    } else {
-        let (c, op) = carry_op(op_byte);
-        let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
-        match op {
-            0 => (ResourceId::Sched, None, false),
-            1 => (tx, None, false),
-            2 => (tx, Some((2, c.resource())), false),
-            3 => (rx, None, false),
-            4 => (tx, Some((0, tx)), true),
-            _ => (rx, Some((0, rx)), true),
-        }
-    };
-    let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], first, pc_u32)?;
-    ledger.require_live(first, tok)?;
-    let sum_slot = match give {
-        Some((idx, res)) => {
-            let gtok = read_cap_slot(scratch, reg_base, nregs, in_regs[idx], res, pc_u32)?;
-            ledger.require_live(res, gtok)?;
-            let field_off = scratch.alloc_sum_fields(
-                &[
-                    SlotVal::Cap {
-                        resource: res,
-                        token_id: gtok,
-                    },
-                    SlotVal::I64(ERRNO_ENOSYS),
-                ],
-                pc_u32,
-            )?;
-            SlotVal::Sum {
-                sum_idx,
-                tag: 1,
-                field_off,
-                field_len: 2,
-            }
-        }
-        None => {
-            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(ERRNO_ENOSYS)], pc_u32)?;
-            SlotVal::Sum {
-                sum_idx,
-                tag: 1,
-                field_off,
-                field_len: 1,
-            }
-        }
-    };
-    if closes {
-        return write_slot(scratch, reg_base, nregs, out_regs[0], sum_slot);
+        return chan_dup_op(
+            scratch,
+            ledger,
+            fw,
+            (carry_family(c), ResourceId::RxOf(c)),
+            sum_idx,
+            in_regs,
+            out_regs,
+        );
     }
-    write_slot(
-        scratch,
-        reg_base,
-        nregs,
-        out_regs[0],
-        SlotVal::Cap {
-            resource: first,
-            token_id: tok,
-        },
-    )?;
-    write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
+    let (c, op) = carry_op(op_byte);
+    let (tx, rx, family, held) = (
+        ResourceId::TxOf(c),
+        ResourceId::RxOf(c),
+        carry_family(c),
+        c.resource(),
+    );
+    match op {
+        0 => chan_new_op(
+            scratch,
+            ledger,
+            fw,
+            (family, tx, rx),
+            sum_idx,
+            in_regs,
+            out_regs,
+        ),
+        1 => chan_dup_op(
+            scratch,
+            ledger,
+            fw,
+            (family, tx),
+            sum_idx,
+            in_regs,
+            out_regs,
+        ),
+        4 => chan_close_op(scratch, ledger, fw, tx, sum_idx, in_regs, out_regs),
+        5 => chan_close_op(scratch, ledger, fw, rx, sum_idx, in_regs, out_regs),
+        2 => {
+            // chan_send_F: `Hand { keep Tx:F, give F }`. Never blocks.
+            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx, pc_u32)?;
+            ledger.require_live(tx, ttok)?;
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let gtok = read_cap_slot(scratch, reg_base, nregs, in_regs[2], held, pc_u32)?;
+            ledger.require_live(held, gtok)?;
+            let sent = {
+                let VmScratch {
+                    str_arena, chans, ..
+                } = &mut *scratch;
+                let data = resolve_bytes_split(data_slot, image, &str_arena[..], pc_u32)?;
+                let checked = chans.send_check(family, ttok, data.len());
+                if let Ok(chan) = checked {
+                    chans.push_msg(chan, data, gtok);
+                    chans.wake_one(chan);
+                }
+                checked
+            };
+            let arm = match sent {
+                Ok(chan) => {
+                    ledger.set_owner(held, gtok, OWNER_INFLIGHT | chan);
+                    sum_arm(scratch, sum_idx, 0, &[], pc_u32)?
+                }
+                Err(err) => {
+                    let give = SlotVal::Cap {
+                        resource: held,
+                        token_id: gtok,
+                    };
+                    sum_arm(scratch, sum_idx, 1, &[give, SlotVal::I64(err)], pc_u32)?
+                }
+            };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: tx,
+                    token_id: ttok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], arm)
+        }
+        _ => {
+            // chan_recv_F: `MintDerived { Rx:F -> F }`, the success arm also holds the bytes.
+            let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx, pc_u32)?;
+            ledger.require_live(rx, rtok)?;
+            let arm = match take_msg(scratch, family, rtok) {
+                Taken::Parked => return Ok(()),
+                Taken::Err(err) => sum_arm(scratch, sum_idx, 1, &[SlotVal::I64(err)], pc_u32)?,
+                Taken::Msg(i, off, len) => {
+                    let at = scratch.str_used;
+                    if len > scratch.str_limit.saturating_sub(at) {
+                        return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                    }
+                    scratch.str_arena[at..at + len]
+                        .copy_from_slice(&scratch.chans.data[off..off + len]);
+                    let gtok = scratch.chans.msgs[i].cap;
+                    scratch.chans.remove_msg(i, off, len);
+                    scratch.str_used = at + len;
+                    scratch.peak_str_used = scratch.peak_str_used.max(scratch.str_used);
+                    ledger.set_owner(held, gtok, ledger.cur);
+                    let fields = [
+                        SlotVal::ArenaBytes {
+                            off: at as u16,
+                            len: len as u16,
+                        },
+                        SlotVal::Cap {
+                            resource: held,
+                            token_id: gtok,
+                        },
+                    ];
+                    sum_arm(scratch, sum_idx, 0, &fields, pc_u32)?
+                }
+            };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: rx,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], arm)
+        }
+    }
 }
 
-/// v0.13 typed channels. This VM has no scheduler, so each op answers `ENOSYS` the way its
-/// contract fails: the channel end cap always comes back, and the op's result sum (or the
-/// `(ok, err)` pair for a copy message) reports the errno. `ChanNewT` reports the errno with
-/// no minted caps; the close ops hand their end cap back *inside* their result sum.
+/// FNV-1a over a message type's structure: the family of a typed channel. Two images name
+/// the same `T` by different arena and sum indices, so the channel remembers this instead.
+struct Fnv(u32);
+
+impl Fnv {
+    fn mix(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+    }
+}
+
+fn type_fingerprint(image: &XipImage<'_>, ty: ValType, h: &mut Fnv) -> Result<(), EmbedError> {
+    match ty {
+        ValType::I64 => h.mix(&[1]),
+        ValType::Bool => h.mix(&[2]),
+        ValType::Str => h.mix(&[3]),
+        ValType::Bytes => h.mix(&[4]),
+        ValType::Buf => h.mix(&[5]),
+        ValType::Cap(res) => {
+            h.mix(&[6]);
+            resource_fingerprint(image, res, h)?;
+        }
+        ValType::Sum(idx) => {
+            let def = image.sum_def(idx as u16)?;
+            h.mix(&[7, def.variant_len]);
+            for v in def.variant_slice() {
+                h.mix(&[v.len]);
+                for f in v.fields_slice() {
+                    type_fingerprint(image, *f, h)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resource_fingerprint(
+    image: &XipImage<'_>,
+    res: ResourceId,
+    h: &mut Fnv,
+) -> Result<(), EmbedError> {
+    use core::hash::Hash;
+    // `Discriminant` hashes as one integer; the payload of the parameterized ones follows.
+    struct W<'a>(&'a mut Fnv);
+    impl core::hash::Hasher for W<'_> {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.mix(bytes);
+        }
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+    core::mem::discriminant(&res).hash(&mut W(h));
+    match res {
+        ResourceId::Key(a) => h.mix(&[a as u8]),
+        ResourceId::Pin(n)
+        | ResourceId::Pwm(n)
+        | ResourceId::I2c(n)
+        | ResourceId::Spi(n)
+        | ResourceId::Audio(n)
+        | ResourceId::Led(n)
+        | ResourceId::Touch(n)
+        | ResourceId::Display(n)
+        | ResourceId::Dir(n) => h.mix(&[n]),
+        ResourceId::TxOf(c) | ResourceId::RxOf(c) => h.mix(&[c as u8]),
+        ResourceId::TxT(i) | ResourceId::RxT(i) => {
+            type_fingerprint(image, image.type_node(i)?, h)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The family of a typed channel over `msg_ty` (v0.13).
+fn typed_family(image: &XipImage<'_>, msg_ty: ValType) -> Result<u32, EmbedError> {
+    let mut h = Fnv(0x811c_9dc5);
+    type_fingerprint(image, msg_ty, &mut h)?;
+    Ok(FAMILY_TYPED | (h.0 & !FAMILY_TYPED))
+}
+
+/// Why a message could not be encoded.
+enum MsgErr {
+    /// Past the queue's byte budget: `ENOBUFS` through the op's failure arm.
+    NoBufs,
+    /// A value that does not match its declared type (or a `Buf`, which a message cannot
+    /// hold): the program is wrong.
+    Vm(EmbedError),
+}
+
+impl From<EmbedError> for MsgErr {
+    fn from(e: EmbedError) -> Self {
+        MsgErr::Vm(e)
+    }
+}
+
+/// A message being encoded straight into the queue heap, and the caps inside it.
+struct Enc<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+    caps: [(ResourceId, u64); MAX_MSG_CAPS],
+    n_caps: usize,
+}
+
+/// Most caps one typed message may hold.
+const MAX_MSG_CAPS: usize = 8;
+
+impl Enc<'_> {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), MsgErr> {
+        let end = self.len + bytes.len();
+        if end > self.buf.len() {
+            return Err(MsgErr::NoBufs);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Encodes `v` (of type `ty` in `image`) as: `I64` 8 bytes LE, `Bool` 1, `Str`/`Bytes` a `u16`
+/// length and the bytes, `Cap` its 8-byte token, `Sum` its tag byte then the fields of that
+/// one arm. Nothing about the sender's image is in it, so any image with the same `T` can
+/// decode it.
+fn encode_val(
+    enc: &mut Enc<'_>,
+    image: &XipImage<'_>,
+    arena: &[u8],
+    pool: &[SlotVal],
+    v: SlotVal,
+    ty: ValType,
+    pc: u32,
+) -> Result<(), MsgErr> {
+    let bad = || MsgErr::Vm(EmbedError::TypeMismatch { pc });
+    match (ty, v) {
+        (ValType::I64, SlotVal::I64(x)) => enc.put(&x.to_le_bytes()),
+        (ValType::Bool, SlotVal::Bool(b)) => enc.put(&[u8::from(b)]),
+        (ValType::Str, SlotVal::ConstStr(i)) => {
+            let b = image.str_at(i)?.as_bytes();
+            enc.put(&(b.len() as u16).to_le_bytes())?;
+            enc.put(b)
+        }
+        (ValType::Str, SlotVal::ArenaStr { off, len }) => {
+            enc.put(&len.to_le_bytes())?;
+            enc.put(&arena[off as usize..off as usize + len as usize])
+        }
+        (ValType::Bytes, v @ (SlotVal::ConstBytes { .. } | SlotVal::ArenaBytes { .. })) => {
+            let b = resolve_bytes_split(v, image, arena, pc)?;
+            enc.put(&(b.len() as u16).to_le_bytes())?;
+            enc.put(b)
+        }
+        (ValType::Cap(res), SlotVal::Cap { resource, token_id }) if resource == res => {
+            if enc.n_caps == MAX_MSG_CAPS {
+                return Err(MsgErr::NoBufs);
+            }
+            enc.caps[enc.n_caps] = (res, token_id);
+            enc.n_caps += 1;
+            enc.put(&token_id.to_le_bytes())
+        }
+        (
+            ValType::Sum(idx),
+            SlotVal::Sum {
+                tag,
+                field_off,
+                field_len,
+                ..
+            },
+        ) => {
+            let def = image.sum_def(idx as u16)?;
+            let variant = def.variant_slice().get(tag as usize).ok_or_else(bad)?;
+            if variant.len != field_len {
+                return Err(bad());
+            }
+            enc.put(&[tag as u8])?;
+            for (i, ft) in variant.fields_slice().iter().enumerate() {
+                let fv = *pool.get(field_off as usize + i).ok_or_else(bad)?;
+                encode_val(enc, image, arena, pool, fv, *ft, pc)?;
+            }
+            Ok(())
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// The inverse of `encode_val`, into the running task's arena and sum pool (so the collector
+/// sees a received message like any other value). Caps in it change owner from the channel to
+/// the task: the token is the one that was sent.
+#[allow(clippy::too_many_arguments)]
+fn decode_val<const REGS: usize, const STR_BUF: usize>(
+    buf: &[u8],
+    pos: &mut usize,
+    image: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    ledger: &mut TokenLedger<'_>,
+    inflight_on: u8,
+    ty: ValType,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    fn take<'b>(buf: &'b [u8], pos: &mut usize, n: usize, pc: u32) -> Result<&'b [u8], EmbedError> {
+        let s = buf
+            .get(*pos..*pos + n)
+            .ok_or(EmbedError::TypeMismatch { pc })?;
+        *pos += n;
+        Ok(s)
+    }
+    match ty {
+        ValType::I64 => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(take(buf, pos, 8, pc)?);
+            Ok(SlotVal::I64(i64::from_le_bytes(b)))
+        }
+        ValType::Bool => Ok(SlotVal::Bool(take(buf, pos, 1, pc)?[0] != 0)),
+        ValType::Str | ValType::Bytes => {
+            let n = take(buf, pos, 2, pc)?;
+            let n = u16::from_le_bytes([n[0], n[1]]) as usize;
+            let (off, len) = scratch.alloc_str_bytes(take(buf, pos, n, pc)?, pc)?;
+            Ok(if ty == ValType::Str {
+                SlotVal::ArenaStr { off, len }
+            } else {
+                SlotVal::ArenaBytes { off, len }
+            })
+        }
+        ValType::Cap(resource) => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(take(buf, pos, 8, pc)?);
+            let token_id = u64::from_le_bytes(b);
+            // Static typing makes a mismatch unreachable, and the channel family check is a
+            // fingerprint; this keeps a forged token from ever becoming a cap.
+            if !ledger.claim_inflight(resource, token_id, inflight_on) {
+                return Err(EmbedError::TypeMismatch { pc });
+            }
+            Ok(SlotVal::Cap { resource, token_id })
+        }
+        ValType::Sum(idx) => {
+            let tag = take(buf, pos, 1, pc)?[0] as usize;
+            let def = image.sum_def(idx as u16)?;
+            let variant = def
+                .variant_slice()
+                .get(tag)
+                .ok_or(EmbedError::TypeMismatch { pc })?;
+            let mut fields = [SlotVal::Empty; MAX_SUM_FIELDS];
+            for (i, ft) in variant.fields_slice().iter().enumerate() {
+                fields[i] = decode_val(buf, pos, image, scratch, ledger, inflight_on, *ft, pc)?;
+            }
+            let n = variant.len as usize;
+            let field_off = scratch.alloc_sum_fields(&fields[..n], pc)?;
+            Ok(SlotVal::Sum {
+                sum_idx: idx as u16,
+                tag: tag as u16,
+                field_off,
+                field_len: n as u8,
+            })
+        }
+        ValType::Buf => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
+/// v0.13 typed channels, on the same queue as the others: a message is one value of `T`
+/// encoded into the heap (`encode_val`), and on receive decoded into the receiver's slice.
+/// Caps inside a message travel as in `exec_chan_carry`. `T` is a copy type (the `Preserve`
+/// shapes: `ok`/`err` scalars) or linear (`Hand` on send, `MintDerived` on receive).
 #[inline(never)]
-fn exec_chan_typed_enosys<const REGS: usize, const STR_BUF: usize>(
+fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
     r: &mut Reader<'_>,
     image: &XipImage<'_>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
@@ -7129,111 +7817,52 @@ fn exec_chan_typed_enosys<const REGS: usize, const STR_BUF: usize>(
     if argc != exp_in || outc != exp_out {
         return Err(EmbedError::ArgMismatch);
     }
-    let err = ERRNO_ENOSYS;
-
+    let family = typed_family(image, msg_ty)?;
+    let cap = |res| ValType::Cap(res);
     match op_byte {
         0 => {
-            // chan_new_t: `Sum[(Tx<T>, Rx<T>), (I64)]`; ENOSYS mints nothing and reports.
-            let tok = read_cap_slot(
+            let sum_idx = find_sum2(image, &[cap(tx_res), cap(rx_res)], &[ValType::I64])?;
+            chan_new_op(
                 scratch,
-                reg_base,
-                nregs,
-                in_regs[0],
-                ResourceId::Sched,
-                pc_u32,
-            )?;
-            ledger.require_live(ResourceId::Sched, tok)?;
-            let sum_idx = find_sum2(
-                image,
-                &[ValType::Cap(tx_res), ValType::Cap(rx_res)],
-                &[ValType::I64],
-            )?;
-            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[0],
-                SlotVal::Cap {
-                    resource: ResourceId::Sched,
-                    token_id: tok,
-                },
-            )?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[1],
-                SlotVal::Sum {
-                    sum_idx,
-                    tag: 1,
-                    field_off,
-                    field_len: 1,
-                },
+                ledger,
+                fw,
+                (family, tx_res, rx_res),
+                sum_idx,
+                &in_regs,
+                &out_regs,
             )
         }
-        1 => {
-            // tx_dup_t: mint a second `Tx<T>`; ENOSYS reports and mints nothing.
-            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx_res, pc_u32)?;
-            ledger.require_live(tx_res, tok)?;
-            let sum_idx = find_sum2(image, &[ValType::Cap(tx_res)], &[ValType::I64])?;
-            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
-            write_slot(
+        1 | 2 => {
+            let res = if op_byte == 1 { tx_res } else { rx_res };
+            let sum_idx = find_sum2(image, &[cap(res)], &[ValType::I64])?;
+            chan_dup_op(
                 scratch,
-                reg_base,
-                nregs,
-                out_regs[0],
-                SlotVal::Cap {
-                    resource: tx_res,
-                    token_id: tok,
-                },
-            )?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[1],
-                SlotVal::Sum {
-                    sum_idx,
-                    tag: 1,
-                    field_off,
-                    field_len: 1,
-                },
+                ledger,
+                fw,
+                (family, res),
+                sum_idx,
+                &in_regs,
+                &out_regs,
             )
         }
-        2 => {
-            // rx_dup_t: mint a second `Rx<T>`; ENOSYS reports and mints nothing.
-            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
-            ledger.require_live(rx_res, tok)?;
-            let sum_idx = find_sum2(image, &[ValType::Cap(rx_res)], &[ValType::I64])?;
-            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[0],
-                SlotVal::Cap {
-                    resource: rx_res,
-                    token_id: tok,
-                },
-            )?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[1],
-                SlotVal::Sum {
-                    sum_idx,
-                    tag: 1,
-                    field_off,
-                    field_len: 1,
-                },
-            )
+        5 | 6 => {
+            let res = if op_byte == 5 { tx_res } else { rx_res };
+            let sum_idx = find_sum2(image, &[], &[cap(res), ValType::I64])?;
+            chan_close_op(scratch, ledger, fw, res, sum_idx, &in_regs, &out_regs)
         }
         3 => {
-            // chan_send_t: `Hand { keep Tx<T>, give T }` (linear) or `(Tx<T>, ok, err)`.
+            // chan_send_t: never blocks.
             let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx_res, pc_u32)?;
             ledger.require_live(tx_res, tok)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let sent = send_typed(scratch, image, family, tok, msg_slot, msg_ty, pc_u32)?;
+            if let Ok((chan, caps, n)) = &sent {
+                // The caps inside are now in flight on the channel, not in this task.
+                for (res, t) in &caps[..*n] {
+                    ledger.set_owner(*res, *t, OWNER_INFLIGHT | *chan);
+                }
+            }
+            let err = sent.as_ref().err().copied().unwrap_or(0);
             write_slot(
                 scratch,
                 reg_base,
@@ -7245,30 +7874,51 @@ fn exec_chan_typed_enosys<const REGS: usize, const STR_BUF: usize>(
                 },
             )?;
             if linear {
-                let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
                 let sum_idx = find_sum2(image, &[], &[msg_ty, ValType::I64])?;
-                let field_off = scratch.alloc_sum_fields(&[msg_slot, SlotVal::I64(err)], pc_u32)?;
+                let arm = if sent.is_ok() {
+                    sum_arm(scratch, sum_idx, 0, &[], pc_u32)?
+                } else {
+                    // `Hand`: a failed send gives the message back, caps and all.
+                    sum_arm(scratch, sum_idx, 1, &[msg_slot, SlotVal::I64(err)], pc_u32)?
+                };
+                write_slot(scratch, reg_base, nregs, out_regs[1], arm)
+            } else {
                 write_slot(
                     scratch,
                     reg_base,
                     nregs,
                     out_regs[1],
-                    SlotVal::Sum {
-                        sum_idx,
-                        tag: 1,
-                        field_off,
-                        field_len: 2,
-                    },
-                )
-            } else {
-                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                    SlotVal::Bool(sent.is_ok()),
+                )?;
                 write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))
             }
         }
-        4 => {
-            // chan_recv_t: `MintDerived { Rx<T> -> T }` (linear) or `(Rx<T>, ok, T, err)`.
-            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
-            ledger.require_live(rx_res, tok)?;
+        _ => {
+            // chan_recv_t.
+            let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
+            ledger.require_live(rx_res, rtok)?;
+            let got = match take_msg(scratch, family, rtok) {
+                Taken::Parked => return Ok(()),
+                Taken::Err(err) => Err(err),
+                Taken::Msg(i, off, len) => {
+                    let mut buf = [0u8; CHAN_QUEUE_BYTES];
+                    buf[..len].copy_from_slice(&scratch.chans.data[off..off + len]);
+                    let mut pos = 0;
+                    let inflight_on = OWNER_INFLIGHT | scratch.chans.msgs[i].chan;
+                    let v = decode_val(
+                        &buf[..len],
+                        &mut pos,
+                        image,
+                        scratch,
+                        ledger,
+                        inflight_on,
+                        msg_ty,
+                        pc_u32,
+                    )?;
+                    scratch.chans.remove_msg(i, off, len);
+                    Ok(v)
+                }
+            };
             write_slot(
                 scratch,
                 reg_base,
@@ -7276,88 +7926,77 @@ fn exec_chan_typed_enosys<const REGS: usize, const STR_BUF: usize>(
                 out_regs[0],
                 SlotVal::Cap {
                     resource: rx_res,
-                    token_id: tok,
+                    token_id: rtok,
                 },
             )?;
             if linear {
                 let sum_idx = find_sum2(image, &[msg_ty], &[ValType::I64])?;
-                let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
-                write_slot(
-                    scratch,
-                    reg_base,
-                    nregs,
-                    out_regs[1],
-                    SlotVal::Sum {
-                        sum_idx,
-                        tag: 1,
-                        field_off,
-                        field_len: 1,
-                    },
-                )
+                let arm = match got {
+                    Ok(v) => sum_arm(scratch, sum_idx, 0, &[v], pc_u32)?,
+                    Err(e) => sum_arm(scratch, sum_idx, 1, &[SlotVal::I64(e)], pc_u32)?,
+                };
+                write_slot(scratch, reg_base, nregs, out_regs[1], arm)
             } else {
-                let def = default_slot(scratch, image, msg_ty, pc_u32)?;
-                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
-                write_slot(scratch, reg_base, nregs, out_regs[2], def)?;
+                let (ok, v, err) = match got {
+                    Ok(v) => (true, v, 0),
+                    Err(e) => (false, default_slot(scratch, image, msg_ty, pc_u32)?, e),
+                };
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+                write_slot(scratch, reg_base, nregs, out_regs[2], v)?;
                 write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))
             }
         }
-        5 => {
-            // tx_close_t: `Hand { give Tx<T> }`; ENOSYS hands the cap back with the errno.
-            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx_res, pc_u32)?;
-            ledger.require_live(tx_res, tok)?;
-            let sum_idx = find_sum2(image, &[], &[ValType::Cap(tx_res), ValType::I64])?;
-            let field_off = scratch.alloc_sum_fields(
-                &[
-                    SlotVal::Cap {
-                        resource: tx_res,
-                        token_id: tok,
-                    },
-                    SlotVal::I64(err),
-                ],
-                pc_u32,
-            )?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[0],
-                SlotVal::Sum {
-                    sum_idx,
-                    tag: 1,
-                    field_off,
-                    field_len: 2,
-                },
-            )
-        }
-        _ => {
-            // rx_close_t: `Hand { give Rx<T> }`; ENOSYS hands the cap back with the errno.
-            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
-            ledger.require_live(rx_res, tok)?;
-            let sum_idx = find_sum2(image, &[], &[ValType::Cap(rx_res), ValType::I64])?;
-            let field_off = scratch.alloc_sum_fields(
-                &[
-                    SlotVal::Cap {
-                        resource: rx_res,
-                        token_id: tok,
-                    },
-                    SlotVal::I64(err),
-                ],
-                pc_u32,
-            )?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[0],
-                SlotVal::Sum {
-                    sum_idx,
-                    tag: 1,
-                    field_off,
-                    field_len: 2,
-                },
-            )
-        }
     }
+}
+
+/// The caps a sent message took with it: `(channel, caps, how many)`.
+type Sent = (u8, [(ResourceId, u64); MAX_MSG_CAPS], usize);
+
+/// Encodes `msg` onto the queue of the channel `tok` sends into and wakes a receiver.
+/// `Ok(Err(errno))` is a refused send (the message stays with the sender).
+fn send_typed<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    image: &XipImage<'_>,
+    family: u32,
+    tok: u64,
+    msg: SlotVal,
+    msg_ty: ValType,
+    pc: u32,
+) -> Result<Result<Sent, i64>, EmbedError> {
+    let chan = match scratch.chans.send_check(family, tok, 0) {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    let VmScratch {
+        str_arena,
+        sum_fields,
+        chans,
+        ..
+    } = &mut *scratch;
+    let start = chans.data_len;
+    let mut enc = Enc {
+        buf: &mut chans.data[start..],
+        len: 0,
+        caps: [(ResourceId::Tx, 0); MAX_MSG_CAPS],
+        n_caps: 0,
+    };
+    match encode_val(
+        &mut enc,
+        image,
+        &str_arena[..],
+        &sum_fields[..],
+        msg,
+        msg_ty,
+        pc,
+    ) {
+        Ok(()) => {}
+        Err(MsgErr::NoBufs) => return Ok(Err(ERRNO_ENOBUFS)),
+        Err(MsgErr::Vm(e)) => return Err(e),
+    }
+    let (len, caps, n) = (enc.len, enc.caps, enc.n_caps);
+    chans.commit_msg(chan, len, 0);
+    chans.wake_one(chan);
+    Ok(Ok((chan, caps, n)))
 }
 
 #[inline(never)]
@@ -7392,9 +8031,11 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 image, scratch, fw, host, ledger, &in_regs, &out_regs, meta_a,
             );
         }
-        // The carrying channels (`Tx:F`, ops 67-102 and 104-109) answer `ENOSYS` until 2b.
+        // The carrying channels (`Tx:F`, ops 67-102 and 104-109).
         OP_CHAN_CARRY_BASE..=OP_RX_DUP_CARRY_LAST if op_byte != OP_RX_DUP => {
-            return exec_carry_enosys(scratch, fw, ledger, op_byte, &in_regs, &out_regs, meta_a);
+            return exec_chan_carry(
+                image, scratch, fw, ledger, op_byte, &in_regs, &out_regs, meta_a,
+            );
         }
         0 => {
             // TraceEmit
@@ -7426,23 +8067,22 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let ExtSumSpec::Close(target) = spec.sum else {
                 return Err(EmbedError::BadOpcode(op_byte));
             };
+            if matches!(target, ResourceId::Tx | ResourceId::Rx) {
+                // v0.9b channel ends are the VM's own: closing one drops a sender or receiver.
+                return chan_close_op(
+                    scratch,
+                    ledger,
+                    fw,
+                    target,
+                    meta_a as u16,
+                    &in_regs,
+                    &out_regs,
+                );
+            }
             let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], target, pc_u32)?;
             ledger.require_live(target, tok)?;
             let sum_idx = meta_a as u16;
-            // v0.9b channel ends are the VM's own: closing one drops a sender or receiver.
-            let closed = match target {
-                ResourceId::Tx | ResourceId::Rx => Some(if scratch.chans.close_end(tok) {
-                    Ok(())
-                } else {
-                    Err(ERRNO_EBADF)
-                }),
-                _ => None,
-            };
-            let (ok, err) = match closed {
-                Some(Ok(())) => (true, 0),
-                Some(Err(e)) => (false, e),
-                None => host.cap_close(target, tok),
-            };
+            let (ok, err) = host.cap_close(target, tok);
             let sum_slot = if ok {
                 ledger.destroy_live(target, tok)?;
                 SlotVal::Sum {
@@ -8717,117 +9357,31 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
         }
         53 => {
-            // ChanNew: mints two children (Tx, Rx) from the Sched cap. `EAGAIN` (a host's
-            // policy refusal, as std documents for `Cap<Sched>`) when `MAX_CHANNELS` are open
-            // or the ledger has no room for both ends.
-            let stok = read_cap_slot(
+            return chan_new_op(
                 scratch,
-                reg_base,
-                nregs,
-                in_regs[0],
-                ResourceId::Sched,
-                pc_u32,
-            )?;
-            ledger.require_live(ResourceId::Sched, stok)?;
-            let tx_tok = ledger.alloc_id();
-            let rx_tok = ledger.alloc_id();
-            let sum_idx = meta_a as u16;
-            let made = if ledger.free_slots() < 2 {
-                Err(ERRNO_EAGAIN)
-            } else {
-                scratch.chans.new_pair(tx_tok, rx_tok)
-            };
-            let sum_slot = match made {
-                Ok(()) => {
-                    ledger.mint_live(ResourceId::Tx, tx_tok)?;
-                    ledger.mint_live(ResourceId::Rx, rx_tok)?;
-                    let field_off = scratch.alloc_sum_fields(
-                        &[
-                            SlotVal::Cap {
-                                resource: ResourceId::Tx,
-                                token_id: tx_tok,
-                            },
-                            SlotVal::Cap {
-                                resource: ResourceId::Rx,
-                                token_id: rx_tok,
-                            },
-                        ],
-                        pc_u32,
-                    )?;
-                    SlotVal::Sum {
-                        sum_idx,
-                        tag: 0,
-                        field_off,
-                        field_len: 2,
-                    }
-                }
-                Err(err) => {
-                    let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
-                    SlotVal::Sum {
-                        sum_idx,
-                        tag: 1,
-                        field_off,
-                        field_len: 1,
-                    }
-                }
-            };
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[0],
-                SlotVal::Cap {
-                    resource: ResourceId::Sched,
-                    token_id: stok,
-                },
-            )?;
-            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+                ledger,
+                fw,
+                (FAMILY_BYTES, ResourceId::Tx, ResourceId::Rx),
+                meta_a as u16,
+                &in_regs,
+                &out_regs,
+            );
         }
         54 | OP_RX_DUP => {
-            // TxDup / RxDup: another end of the same channel; the queue is shared.
-            let (res, want_tx) = if op_byte == 54 {
-                (ResourceId::Tx, true)
+            let res = if op_byte == 54 {
+                ResourceId::Tx
             } else {
-                (ResourceId::Rx, false)
+                ResourceId::Rx
             };
-            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
-            ledger.require_live(res, ttok)?;
-            let new_tok = ledger.alloc_id();
-            let made = if ledger.free_slots() == 0 {
-                Err(ERRNO_EAGAIN)
-            } else {
-                scratch.chans.dup(ttok, new_tok, want_tx)
-            };
-            let (ok, err) = match made {
-                Ok(()) => (true, 0),
-                Err(e) => (false, e),
-            };
-            if ok {
-                ledger.mint_live(res, new_tok)?;
-            }
-            let sum_slot = make_ext_mint_sum(
+            return chan_dup_op(
                 scratch,
-                MintSumInfo {
-                    sum_idx: meta_a as u16,
-                    child_res: res,
-                    ok,
-                    child_tok: new_tok,
-                    extra_i64: None,
-                    err,
-                },
-                pc_u32,
-            )?;
-            write_slot(
-                scratch,
-                reg_base,
-                nregs,
-                out_regs[0],
-                SlotVal::Cap {
-                    resource: res,
-                    token_id: ttok,
-                },
-            )?;
-            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
+                ledger,
+                fw,
+                (FAMILY_BYTES, res),
+                meta_a as u16,
+                &in_regs,
+                &out_regs,
+            );
         }
         55 => {
             // ChanSend: never blocks.
@@ -8839,7 +9393,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                     str_arena, chans, ..
                 } = &mut *scratch;
                 let data = resolve_bytes_split(data_slot, image, &str_arena[..], pc_u32)?;
-                chans.send(ttok, data)
+                chans.send(FAMILY_BYTES, ttok, data, 0)
             };
             let (ok, err) = match sent {
                 Ok(()) => (true, 0),
@@ -8868,7 +9422,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Rx, pc_u32)?;
             ledger.require_live(ResourceId::Rx, rtok)?;
             let none = SlotVal::ArenaBytes { off: 0, len: 0 };
-            let (ok, data_slot, err) = match scratch.chans.end(rtok).filter(|(_, e)| !e.is_tx) {
+            let (ok, data_slot, err) = match scratch.chans.end_in(rtok, FAMILY_BYTES, false) {
                 None => (false, none, ERRNO_EBADF),
                 Some(_) if scratch.released => {
                     scratch.released = false;
@@ -9323,7 +9877,7 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
                 mint_embed_arg(arg, image.arg_types[idx], image, scratch, host, &mut ledger)?;
         }
 
-        run_frame(
+        let out = run_frame(
             image,
             &init_slots[..args.len()],
             host,
@@ -9331,7 +9885,12 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
             scratch,
             &mut fuel,
             &mut ledger,
-        )?
+        )?;
+        // The run is over: whatever is still queued with caps inside is dropped, and every
+        // cap in flight is reclaimed so the ledger below is exact.
+        scratch.chans.drop_all();
+        ledger.sweep(host, &mut scratch.chans);
+        out
     };
 
     if raw.len != image.result_len as usize {
@@ -9933,6 +10492,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_received_token_is_claimed_only_from_its_channel() {
+        let mut entries = [(ResourceId::Stdout, 0u64, false); 4];
+        let mut owners = [0u8; 4];
+        let mut count = 3usize;
+        let mut next = 10u64;
+        entries[0] = (ResourceId::Stdout, 5, false); // held by task 2
+        entries[1] = (ResourceId::Stdout, 6, false); // in flight on channel 1
+        entries[2] = (ResourceId::Stdout, 7, false); // in flight on channel 3
+        owners[0] = 2;
+        owners[1] = OWNER_INFLIGHT | 1;
+        owners[2] = OWNER_INFLIGHT | 3;
+        let mut ledger = TokenLedger {
+            entries: &mut entries,
+            owners: &mut owners,
+            cur: 4,
+            count: &mut count,
+            next_token_id: &mut next,
+        };
+        let ch1 = OWNER_INFLIGHT | 1;
+        assert!(
+            !ledger.claim_inflight(ResourceId::Stdout, 5, ch1),
+            "another task's cap"
+        );
+        assert!(
+            !ledger.claim_inflight(ResourceId::Stdout, 7, ch1),
+            "another channel's cap"
+        );
+        assert!(
+            !ledger.claim_inflight(ResourceId::Stdout, 99, ch1),
+            "an unknown token"
+        );
+        assert!(
+            !ledger.claim_inflight(ResourceId::Stdin, 6, ch1),
+            "the wrong resource"
+        );
+        assert!(ledger.claim_inflight(ResourceId::Stdout, 6, ch1));
+        assert!(
+            !ledger.claim_inflight(ResourceId::Stdout, 6, ch1),
+            "claimed once only"
+        );
+        assert_eq!(owners, [2, 4, OWNER_INFLIGHT | 3, 0]);
+    }
+
+    #[test]
     fn reject_invalid_magic_and_truncated() {
         assert_eq!(XipImage::validate(&[], 0), Err(EmbedError::Truncated));
         assert_eq!(XipImage::validate(b"BI", 0), Err(EmbedError::Truncated));
@@ -9946,24 +10549,62 @@ mod tests {
     fn channel_slots_run_out_at_max_channels_and_come_back_when_both_ends_close() {
         let mut t = ChanTable::new();
         for i in 0..MAX_CHANNELS as u64 {
-            t.new_pair(2 * i + 1, 2 * i + 2).unwrap();
+            t.new_pair(FAMILY_BYTES, 2 * i + 1, 2 * i + 2).unwrap();
         }
         assert_eq!(
-            t.new_pair(1000, 1001),
+            t.new_pair(FAMILY_BYTES, 1000, 1001),
             Err(ERRNO_EAGAIN),
             "every channel slot is taken"
         );
         // Closing only one end keeps the channel alive; closing both frees the slot.
         t.close_end(1);
-        assert_eq!(t.new_pair(1000, 1001), Err(ERRNO_EAGAIN));
+        assert_eq!(t.new_pair(FAMILY_BYTES, 1000, 1001), Err(ERRNO_EAGAIN));
         t.close_end(2);
-        t.new_pair(1000, 1001).unwrap();
+        t.new_pair(FAMILY_BYTES, 1000, 1001).unwrap();
+    }
+
+    #[test]
+    fn an_end_of_another_family_is_ebadf_for_every_channel_op() {
+        let mut t = ChanTable::new();
+        let carry = 1 + Carry::File as u32;
+        let typed = FAMILY_TYPED | 7;
+        t.new_pair(carry, 1, 2).unwrap();
+        // Right family works; any other family is `EBADF`, whatever the op.
+        assert!(t.end_in(1, carry, true).is_some());
+        for wrong in [FAMILY_BYTES, 1 + Carry::Conn as u32, typed] {
+            assert!(t.end_in(1, wrong, true).is_none());
+            assert!(t.end_in(2, wrong, false).is_none());
+            assert_eq!(t.send_check(wrong, 1, 1), Err(ERRNO_EBADF));
+            assert_eq!(t.dup(wrong, 1, 9, true), Err(ERRNO_EBADF));
+            assert_eq!(t.dup(wrong, 2, 9, false), Err(ERRNO_EBADF));
+        }
+        // And a Tx is not an Rx.
+        assert!(t.end_in(1, carry, false).is_none());
+        assert_eq!(t.send_check(carry, 2, 1), Err(ERRNO_EBADF));
+    }
+
+    #[test]
+    fn dropping_a_queue_marks_it_for_the_ledger_sweep_and_frees_its_bytes() {
+        let mut t = ChanTable::new();
+        t.new_pair(1 + Carry::File as u32, 1, 2).unwrap();
+        t.send(1 + Carry::File as u32, 1, b"ab", 77).unwrap();
+        assert_eq!(t.n_msgs, 1);
+        assert_eq!(t.dead, 0);
+        t.close_end(2);
+        assert_eq!((t.n_msgs, t.data_len), (0, 0), "the queue is gone");
+        assert_eq!(t.dead, 1, "chan 0 awaits its sweep");
+        // The end of a run drops every channel still open.
+        let mut t = ChanTable::new();
+        t.new_pair(FAMILY_BYTES, 1, 2).unwrap();
+        t.new_pair(FAMILY_BYTES, 3, 4).unwrap();
+        t.drop_all();
+        assert_eq!(t.dead, 0b11);
     }
 
     #[test]
     fn timers_fire_in_due_order_with_arrival_order_breaking_ties() {
         let mut t = ChanTable::new();
-        t.new_pair(1, 2).unwrap();
+        t.new_pair(FAMILY_BYTES, 1, 2).unwrap();
         // Each timer holds a sender: give the channel enough of them.
         t.chans[0].live_tx = 8;
         for (due, tag) in [(30, b'c'), (10, b'a'), (20, b'b'), (10, b'A'), (40, b'd')] {
@@ -9982,7 +10623,7 @@ mod tests {
     #[test]
     fn a_timer_heap_holds_max_timers_and_refuses_one_more() {
         let mut t = ChanTable::new();
-        t.new_pair(1, 2).unwrap();
+        t.new_pair(FAMILY_BYTES, 1, 2).unwrap();
         for i in 0..MAX_TIMERS {
             t.add_timer(i as i64, 0, b"x").unwrap();
         }
@@ -9996,18 +10637,18 @@ mod tests {
     #[test]
     fn a_send_wakes_one_waiter_and_end_of_stream_wakes_all() {
         let mut t = ChanTable::new();
-        t.new_pair(1, 2).unwrap();
-        t.dup(2, 3, false).unwrap();
+        t.new_pair(FAMILY_BYTES, 1, 2).unwrap();
+        t.dup(FAMILY_BYTES, 2, 3, false).unwrap();
         t.wait(1, 0);
         t.wait(2, 0);
-        t.send(1, b"m").unwrap();
+        t.send(FAMILY_BYTES, 1, b"m", 0).unwrap();
         assert_eq!(&t.wakes[..t.n_wakes], &[1], "first in, first woken");
         t.n_wakes = 0;
         t.close_end(1);
         assert_eq!(&t.wakes[..t.n_wakes], &[2], "the one still waiting");
         // With the last Tx gone, every waiter is woken to see end of stream.
         let mut t = ChanTable::new();
-        t.new_pair(1, 2).unwrap();
+        t.new_pair(FAMILY_BYTES, 1, 2).unwrap();
         t.wait(1, 0);
         t.wait(2, 0);
         t.close_end(1);

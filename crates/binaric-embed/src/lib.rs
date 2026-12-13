@@ -3222,54 +3222,189 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
     Ok(())
 }
 
+/// Where a frame's `Return` values go, and what it takes to finish the frame's owner.
+///
+/// v0.14 phase 1: the VM no longer recurses in Rust for `Call`, `Par` and `Spawn`. Every frame
+/// lives in a `FrameStack` and everything a suspended frame needs to resume sits in its
+/// `Frame` (or is re-read from its bytecode), never in a Rust local between instructions, so
+/// a frame stack is a self-contained thing a later phase can park and resume.
 #[derive(Clone, Copy)]
-struct FrameCfg {
-    reg_base: usize,
-    depth: usize,
-    keep_const_str_index_on_return: bool,
-    /// First instruction: 0 for an image's root frame, the branch's for a `Par` frame.
-    entry_pc: u32,
-    /// Register window size: the image's `num_regs`, or a `Par` branch's `nregs`.
-    nregs: u16,
-    /// Leading registers the caller already filled (`Par` args); the rest start empty.
-    preloaded: u16,
+enum Link {
+    /// The image's entry frame: its `Return` is the run's result.
+    Root,
+    /// A `Call` callee: results are remapped into the caller's image and land in `dsts`.
+    Call {
+        dstc: u8,
+        dsts: [u16; MAX_CALL_ARGS],
+    },
+    /// A `Par` branch of the parent's image. `pos` is the byte offset in that image of this
+    /// branch's `dstc` list (right after its args); `left` is how many branches follow.
+    Par { pos: u32, left: u16 },
+    /// A `Spawn`ed task run inline; see `SpawnLink`.
+    Spawn(SpawnLink),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_frame<const REGS: usize, const STR_BUF: usize>(
-    image: &XipImage<'_>,
+/// What `Spawn` keeps while its task runs. Not kept: the task's arguments and the spawner's
+/// destination registers. The spawner is suspended, so its registers are untouched and the
+/// `Spawn` instruction at its saved `pc` still names them (see `finish_spawn`).
+#[derive(Clone, Copy)]
+struct SpawnLink {
+    seq: u32,
+    str_mark: usize,
+    sum_mark: usize,
+    /// Ledger tokens minted from here on belong to the task.
+    first_task_tok: u64,
+    /// The spawner's fuel after `Spawn`'s own charge. The task runs on the shared counter
+    /// from this value and is not charged back: the counter is put back when it ends.
+    fuel: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Frame<'f> {
+    image: &'f XipImage<'f>,
+    /// The next instruction; for a suspended frame, the `Call`/`Par`/`Spawn` it waits in.
+    pc: usize,
+    reg_base: usize,
+    nregs: u16,
+    link: Link,
+}
+
+/// The frames of one run: the root plus at most `MAX_CALL_DEPTH` nested ones, the last entry
+/// being the running frame. Register windows are stacked: a child's starts where its
+/// parent's ends.
+struct FrameStack<'f> {
+    frames: [Frame<'f>; MAX_CALL_DEPTH + 1],
+    len: usize,
+    /// The values of the `Return` in flight, built in place and then moved to the frame's
+    /// owner by `complete`: one buffer, not a copy per hop.
+    out: ReturnedVals,
+}
+
+impl<'f> FrameStack<'f> {
+    fn new(filler: &'f XipImage<'f>) -> Self {
+        Self {
+            frames: [Frame {
+                image: filler,
+                pc: 0,
+                reg_base: 0,
+                nregs: 0,
+                link: Link::Root,
+            }; MAX_CALL_DEPTH + 1],
+            len: 0,
+            out: ReturnedVals {
+                vals: [SlotVal::Empty; MAX_ARGS],
+                len: 0,
+            },
+        }
+    }
+
+    fn top(&self) -> &Frame<'f> {
+        &self.frames[self.len - 1]
+    }
+
+    fn top_mut(&mut self) -> &mut Frame<'f> {
+        &mut self.frames[self.len - 1]
+    }
+
+    fn pop(&mut self) -> Option<Frame<'f>> {
+        self.len = self.len.checked_sub(1)?;
+        Some(self.frames[self.len])
+    }
+
+    /// Pushes a frame running `image` from `entry_pc` on `nregs` registers just past the
+    /// running frame's window. The first `preloaded` registers are already filled (a `Par`
+    /// branch's args); `args` then fill registers `0..`, and the rest start empty.
+    #[allow(clippy::too_many_arguments)]
+    fn enter<const REGS: usize, const STR_BUF: usize>(
+        &mut self,
+        image: &'f XipImage<'f>,
+        args: &[SlotVal],
+        preloaded: u16,
+        entry_pc: u32,
+        nregs: u16,
+        link: Link,
+        scratch: &mut VmScratch<REGS, STR_BUF>,
+    ) -> Result<(), EmbedError> {
+        if self.len > MAX_CALL_DEPTH {
+            return Err(EmbedError::CallDepthExceeded { pc: 0 });
+        }
+        let reg_base = match self.len {
+            0 => 0,
+            n => self.frames[n - 1].reg_base + self.frames[n - 1].nregs as usize,
+        };
+        let needed_end = reg_base + nregs as usize;
+        if needed_end > REGS {
+            return Err(EmbedError::CapacityExceeded("VmScratch register file"));
+        }
+        if needed_end > scratch.peak_regs_used {
+            scratch.peak_regs_used = needed_end;
+        }
+        if args.len() > nregs as usize || preloaded > nregs {
+            return Err(EmbedError::ArgMismatch);
+        }
+        for r in &mut scratch.regs[reg_base + preloaded as usize..needed_end] {
+            *r = SlotVal::Empty;
+        }
+        for (i, &val) in args.iter().enumerate() {
+            scratch.regs[reg_base + i] = val;
+        }
+        self.frames[self.len] = Frame {
+            image,
+            pc: entry_pc as usize,
+            reg_base,
+            nregs,
+            link,
+        };
+        self.len += 1;
+        Ok(())
+    }
+}
+
+/// Runs `image` on a fresh frame stack. An error unwinds the stack: frames are dropped until
+/// a spawned task's, which ends the task and lets its spawner carry on.
+fn run_frame<'f, const REGS: usize, const STR_BUF: usize>(
+    image: &'f XipImage<'f>,
     args: &[SlotVal],
-    cfg: FrameCfg,
     host: &mut dyn EmbedHost,
-    resolver: &dyn EmbedResolver,
+    resolver: &'f dyn EmbedResolver,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fuel: &mut u64,
     ledger: &mut TokenLedger<'_>,
 ) -> Result<ReturnedVals, EmbedError> {
-    let reg_base = cfg.reg_base;
-    if cfg.depth > MAX_CALL_DEPTH {
-        return Err(EmbedError::CallDepthExceeded { pc: 0 });
+    let mut st = FrameStack::new(image);
+    st.enter(image, args, 0, 0, image.num_regs, Link::Root, scratch)?;
+    loop {
+        match run_loop(&mut st, host, resolver, scratch, fuel, ledger) {
+            Ok(()) => return Ok(st.out),
+            Err(err) => unwind(&mut st, err, host, scratch, fuel, ledger)?,
+        }
     }
-    let nregs = cfg.nregs;
-    let needed_end = reg_base + nregs as usize;
-    if needed_end > REGS {
-        return Err(EmbedError::CapacityExceeded("VmScratch register file"));
-    }
-    if needed_end > scratch.peak_regs_used {
-        scratch.peak_regs_used = needed_end;
-    }
-    if args.len() > nregs as usize || cfg.preloaded > nregs {
-        return Err(EmbedError::ArgMismatch);
-    }
+}
 
-    for r in &mut scratch.regs[reg_base + cfg.preloaded as usize..needed_end] {
-        *r = SlotVal::Empty;
+/// Runs the top frame, and whatever frames it pushes, until the root returns or an error
+/// leaves the loop.
+fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
+    st: &mut FrameStack<'f>,
+    host: &mut dyn EmbedHost,
+    resolver: &'f dyn EmbedResolver,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    let (mut image, mut pc, mut reg_base, mut nregs) = {
+        let t = st.top();
+        (t.image, t.pc, t.reg_base, t.nregs)
+    };
+    // Loads the running frame (after a push or a pop) into the loop's locals.
+    macro_rules! reload {
+        () => {{
+            let t = st.top();
+            image = t.image;
+            pc = t.pc;
+            reg_base = t.reg_base;
+            nregs = t.nregs;
+        }};
     }
-    for (i, &val) in args.iter().enumerate() {
-        scratch.regs[reg_base + i] = val;
-    }
-
-    let mut pc = cfg.entry_pc as usize;
 
     loop {
         if pc >= image.code_len as usize {
@@ -3464,32 +3599,23 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                         promote_for_parent(raw_call_args[i], image, Some(callee), scratch, pc_u32)?;
                 }
 
-                let child_out = run_frame(
+                // The callee's frame runs on the loop's next turn; its `Return` lands in
+                // `dst_regs` (see `complete`) and resumes this frame after the `Call`.
+                st.top_mut().pc = pc;
+                st.enter(
                     callee,
                     &call_args[..argc],
-                    FrameCfg {
-                        reg_base: needed_end,
-                        depth: cfg.depth + 1,
-                        keep_const_str_index_on_return: false,
-                        entry_pc: 0,
-                        nregs: callee.num_regs,
-                        preloaded: 0,
+                    0,
+                    0,
+                    callee.num_regs,
+                    Link::Call {
+                        dstc: dstc as u8,
+                        dsts: dst_regs,
                     },
-                    host,
-                    resolver,
                     scratch,
-                    fuel,
-                    ledger,
                 )?;
-                if child_out.len != dstc {
-                    return Err(EmbedError::ArgMismatch);
-                }
-                for (i, &dst_reg) in dst_regs.iter().take(dstc).enumerate() {
-                    let mapped =
-                        remap_sum_for_target(child_out.vals[i], callee, image, scratch, pc_u32)?;
-                    write_slot(scratch, reg_base, nregs, dst_reg, mapped)?;
-                }
-                pc += 1;
+                reload!();
+                continue;
             }
             9 => {
                 // JumpIfFalse
@@ -3529,17 +3655,24 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 if len > MAX_ARGS {
                     return Err(EmbedError::CapacityExceeded("Return srcs"));
                 }
-                let mut vals = [SlotVal::Empty; MAX_ARGS];
-                for slot in vals.iter_mut().take(len) {
+                // A `Call` callee's constant-string handles are promoted into the caller's
+                // arena; every other frame hands its values on as they are.
+                let keep = !matches!(st.top().link, Link::Call { .. });
+                for i in 0..len {
                     let src = r.read_u16()?;
                     let raw = read_slot(scratch, reg_base, nregs, src, pc_u32)?;
-                    *slot = if cfg.keep_const_str_index_on_return {
+                    st.out.vals[i] = if keep {
                         raw
                     } else {
                         promote_for_parent(raw, image, None, scratch, pc_u32)?
                     };
                 }
-                return Ok(ReturnedVals { vals, len });
+                st.out.len = len;
+                if complete(st, host, scratch, fuel, ledger)? {
+                    return Ok(());
+                }
+                reload!();
+                continue;
             }
             13 => {
                 // I64ToStr
@@ -4055,39 +4188,20 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 pc += 1;
             }
             OP_PAR => {
-                exec_par(
-                    &mut r,
-                    image,
-                    FrameWindow {
-                        reg_base,
-                        nregs,
-                        pc_u32,
-                    },
-                    cfg.depth,
-                    host,
-                    resolver,
-                    scratch,
-                    fuel,
-                    ledger,
-                )?;
+                st.top_mut().pc = pc;
+                let branches = r.read_u16()?;
+                if par_branch(st, scratch, r.pos, branches)? {
+                    reload!();
+                    continue;
+                }
                 pc += 1;
             }
             OP_SPAWN => {
-                exec_spawn(
-                    &mut r,
-                    image,
-                    FrameWindow {
-                        reg_base,
-                        nregs,
-                        pc_u32,
-                    },
-                    cfg.depth,
-                    host,
-                    resolver,
-                    scratch,
-                    fuel,
-                    ledger,
-                )?;
+                st.top_mut().pc = pc;
+                if spawn_begin(&mut r, st, host, resolver, scratch, fuel, ledger)? {
+                    reload!();
+                    continue;
+                }
                 pc += 1;
             }
             OP_CHAN_TYPED => {
@@ -4694,16 +4808,20 @@ fn validate_par(r: &mut Reader<'_>, num_regs: u16, code_count: usize) -> Result<
     Ok(())
 }
 
-/// Runs a v0.9a `Par` on a sequential schedule: the branches run one after another in index
-/// order (no threads, no host forking; the design allows either schedule because no two
-/// branches share a capability). A branch is entered like a `Call`, but into a frame of this
-/// same image: its register window starts just past the parent's, frame registers
-/// `0..argc` are copied straight from the parent's arg registers (no temporary), it runs
-/// from `entry_pc` through `run_frame`, and its `Return` values land in the parent's dsts.
-/// Same image and same scratch, so strings, bytes, `Buf`s and sums need no promotion or
-/// remap; caps move as plain slots, and the one token ledger is shared, which on a sequential
-/// schedule is exactly the std VM's split-then-rejoin of the live set. A branch is one level
-/// of `MAX_CALL_DEPTH`.
+/// Starts the next v0.9a `Par` branch, if `left` is nonzero, as a frame on top of the stack.
+/// `pos` is the byte offset in the running frame's image of the branch's encoding (after the
+/// branch count, or after the previous branch's `dstc` list). Returns whether a frame was
+/// pushed; if not, every branch has run and the `Par` is over.
+///
+/// The branches run on a sequential schedule: one after another in index order (no threads,
+/// no host forking; the design allows either schedule because no two branches share a
+/// capability). A branch is entered like a `Call`, but into a frame of this same image: its
+/// register window starts just past the parent's, frame registers `0..argc` are copied
+/// straight from the parent's arg registers (no temporary), it runs from `entry_pc`, and its
+/// `Return` values land in the parent's dsts (`complete`). Same image and same scratch, so
+/// strings, bytes, `Buf`s and sums need no promotion or remap; caps move as plain slots, and
+/// the one token ledger is shared, which on a sequential schedule is exactly the std VM's
+/// split-then-rejoin of the live set. A branch is one level of `MAX_CALL_DEPTH`.
 ///
 /// Fuel: the branches share the parent's counter. The std VM gives each branch the fuel left
 /// at the `Par` and then charges the sum, failing if it exceeds what was left. Branch usage
@@ -4715,62 +4833,55 @@ fn validate_par(r: &mut Reader<'_>, num_regs: u16, code_count: usize) -> Result<
 /// a failing `par` never does more work than the fuel given.
 // Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn exec_par<const REGS: usize, const STR_BUF: usize>(
-    r: &mut Reader<'_>,
-    image: &XipImage<'_>,
-    parent: FrameWindow,
-    depth: usize,
-    host: &mut dyn EmbedHost,
-    resolver: &dyn EmbedResolver,
+fn par_branch<'f, const REGS: usize, const STR_BUF: usize>(
+    st: &mut FrameStack<'f>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
-    fuel: &mut u64,
-    ledger: &mut TokenLedger<'_>,
-) -> Result<(), EmbedError> {
-    let child_base = parent.reg_base + parent.nregs as usize;
-    for _ in 0..r.read_u16()? {
-        let entry_pc = r.read_u32()?;
-        let nregs = r.read_u16()?;
-        let argc = r.read_u16()?;
-        if argc > nregs || child_base + nregs as usize > REGS {
-            return Err(EmbedError::CapacityExceeded("VmScratch register file"));
-        }
-        for i in 0..argc as usize {
-            let src = r.read_u16()?;
-            scratch.regs[child_base + i] =
-                read_slot(scratch, parent.reg_base, parent.nregs, src, parent.pc_u32)?;
-        }
-        let out = run_frame(
-            image,
-            &[],
-            FrameCfg {
-                reg_base: child_base,
-                depth: depth + 1,
-                keep_const_str_index_on_return: true,
-                entry_pc,
-                nregs,
-                preloaded: argc,
-            },
-            host,
-            resolver,
-            scratch,
-            fuel,
-            ledger,
-        )?;
-        if r.read_u16()? as usize != out.len {
-            return Err(EmbedError::ArgMismatch);
-        }
-        for &val in out.vals.iter().take(out.len) {
-            let dst = r.read_u16()?;
-            write_slot(scratch, parent.reg_base, parent.nregs, dst, val)?;
-        }
+    pos: usize,
+    left: u16,
+) -> Result<bool, EmbedError> {
+    if left == 0 {
+        return Ok(false);
     }
-    Ok(())
+    let parent = *st.top();
+    let mut r = Reader::new(parent.image.bytes);
+    r.pos = pos;
+    let child_base = parent.reg_base + parent.nregs as usize;
+    let entry_pc = r.read_u32()?;
+    let nregs = r.read_u16()?;
+    let argc = r.read_u16()?;
+    if argc > nregs || child_base + nregs as usize > REGS {
+        return Err(EmbedError::CapacityExceeded("VmScratch register file"));
+    }
+    for i in 0..argc as usize {
+        let src = r.read_u16()?;
+        scratch.regs[child_base + i] = read_slot(
+            scratch,
+            parent.reg_base,
+            parent.nregs,
+            src,
+            parent.pc as u32,
+        )?;
+    }
+    st.enter(
+        parent.image,
+        &[],
+        argc,
+        entry_pc,
+        nregs,
+        Link::Par {
+            pos: r.pos as u32,
+            left: left - 1,
+        },
+        scratch,
+    )?;
+    Ok(true)
 }
 
-/// Runs a v0.9b `Spawn` on the sequential schedule: the task runs to completion now, inside
-/// `spawn`, like a `Call` whose results nobody receives. There is no scheduler admission
-/// (spawn is always allowed here, so the failure arm never occurs) and no thread.
+/// Starts a v0.9b `Spawn` on the sequential schedule: the task runs to completion now, inside
+/// `spawn`, like a `Call` whose results nobody receives, and the spawner resumes after it.
+/// There is no scheduler admission (spawn is always allowed here, so the failure arm never
+/// occurs) and no thread. Returns whether the task's frame was pushed; `false` means the task
+/// failed before it could start and the spawn is already finished.
 ///
 /// - Costs 1 fuel; the task starts with the fuel left and is not charged back.
 /// - The target is resolved and checked like a `Call` callee, except its results.
@@ -4781,21 +4892,23 @@ fn exec_par<const REGS: usize, const STR_BUF: usize>(
 /// - The task's arena and sum-pool use is released (nothing it made outlives it), so a
 ///   per-connection server does not grow the arena per task.
 /// - A task error goes to `host.task_failed(seq, err)` and does not stop the spawner.
+///
+/// The ending is `finish_spawn`, reached from `complete` (the task returned) or `unwind` (it
+/// failed).
 // Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn exec_spawn<const REGS: usize, const STR_BUF: usize>(
+fn spawn_begin<'f, const REGS: usize, const STR_BUF: usize>(
     r: &mut Reader<'_>,
-    image: &XipImage<'_>,
-    parent: FrameWindow,
-    depth: usize,
+    st: &mut FrameStack<'f>,
     host: &mut dyn EmbedHost,
-    resolver: &dyn EmbedResolver,
+    resolver: &'f dyn EmbedResolver,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fuel: &mut u64,
     ledger: &mut TokenLedger<'_>,
-) -> Result<(), EmbedError> {
-    let pc = parent.pc_u32;
+) -> Result<bool, EmbedError> {
+    let parent = *st.top();
+    let image = parent.image;
+    let pc = parent.pc as u32;
     if *fuel == 0 {
         return Err(EmbedError::OutOfFuel { pc });
     }
@@ -4804,7 +4917,7 @@ fn exec_spawn<const REGS: usize, const STR_BUF: usize>(
         .call_targets
         .get(r.read_u16()? as usize)
         .ok_or(EmbedError::CallIdxOutOfBounds)?;
-    let sum_idx = r.read_u16()?;
+    let _sum_idx = r.read_u16()?;
     let argc = meta.arg_len as usize;
     // Slot 0 is the sched cap, then the task's arguments.
     let mut raw = [SlotVal::Empty; MAX_CALL_ARGS + 1];
@@ -4823,19 +4936,21 @@ fn exec_spawn<const REGS: usize, const STR_BUF: usize>(
         }
         *slot = val;
     }
-    let sched_dst = r.read_u16()?;
-    let sum_dst = r.read_u16()?;
     if let SlotVal::Cap { resource, token_id } = raw[0] {
         ledger.require_live(resource, token_id)?;
     }
-    let (sched, raw) = (raw[0], &raw[1..]);
+    let raw = &raw[1..];
 
     let seq = scratch.tasks_spawned;
     scratch.tasks_spawned = seq.wrapping_add(1);
-    let (str_mark, sum_mark) = (scratch.str_used, scratch.sum_used);
-    let first_task_tok = *ledger.next_token_id;
-    let mut task_fuel = *fuel;
-    let res = (|| {
+    let link = SpawnLink {
+        seq,
+        str_mark: scratch.str_used,
+        sum_mark: scratch.sum_used,
+        first_task_tok: *ledger.next_token_id,
+        fuel: *fuel,
+    };
+    let started = (|| {
         let callee = resolver
             .resolve(&meta.target)
             .ok_or(EmbedError::CalleeNotFound)?;
@@ -4851,40 +4966,74 @@ fn exec_spawn<const REGS: usize, const STR_BUF: usize>(
         for i in 0..argc {
             args[i] = promote_for_parent(raw[i], image, Some(callee), scratch, pc)?;
         }
-        run_frame(
+        // Nobody receives the results (`Link::Spawn` keeps constant-string handles as they
+        // are: no promotion).
+        st.enter(
             callee,
             &args[..argc],
-            FrameCfg {
-                reg_base: parent.reg_base + parent.nregs as usize,
-                depth: depth + 1,
-                // Nobody receives the results: no promotion.
-                keep_const_str_index_on_return: true,
-                entry_pc: 0,
-                nregs: callee.num_regs,
-                preloaded: 0,
-            },
-            host,
-            resolver,
+            0,
+            0,
+            callee.num_regs,
+            Link::Spawn(link),
             scratch,
-            &mut task_fuel,
-            ledger,
         )
     })();
-
-    for &val in raw.iter().take(argc) {
-        reclaim_slot(val, scratch, ledger, host);
+    match started {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            finish_spawn(&link, Err(err), &parent, host, scratch, fuel, ledger)?;
+            Ok(false)
+        }
     }
+}
+
+/// Ends a `Spawn` whose task has run (`res` is its outcome): reclaims the task's caps,
+/// releases its arena and sum-pool use, reports a failure, puts the spawner's fuel back, and
+/// writes the spawner's destinations (the sched cap and the `Sum` tag 0). `parent` is the
+/// spawner, suspended at its `Spawn` instruction, whose operands name the task's arguments
+/// and the destinations: the spawner's registers are what they were when the task started
+/// (the task ran in the window above them), so nothing of this is saved in the link.
+// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+#[inline(never)]
+fn finish_spawn<const REGS: usize, const STR_BUF: usize>(
+    link: &SpawnLink,
+    res: Result<(), EmbedError>,
+    parent: &Frame<'_>,
+    host: &mut dyn EmbedHost,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    let pc = parent.pc as u32;
+    let mut r = Reader::new(parent.image.bytes);
+    r.pos = parent.image.code_offsets[parent.pc] as usize;
+    let _op = r.read_u8()?;
+    let _target = r.read_u16()?;
+    let sum_idx = r.read_u16()?;
+    let nargs = r.read_u16()?;
+    let mut sched = SlotVal::Empty;
+    for i in 0..nargs {
+        let val = read_slot(scratch, parent.reg_base, parent.nregs, r.read_u16()?, pc)?;
+        if i == 0 {
+            sched = val;
+        } else {
+            reclaim_slot(val, scratch, ledger, host);
+        }
+    }
+    let sched_dst = r.read_u16()?;
+    let sum_dst = r.read_u16()?;
     for e in ledger.entries[..*ledger.count].iter_mut() {
-        if e.1 >= first_task_tok {
+        if e.1 >= link.first_task_tok {
             host.reclaim(e.0, e.1);
             e.1 = 0;
         }
     }
-    scratch.str_used = str_mark;
-    scratch.sum_used = sum_mark;
+    scratch.str_used = link.str_mark;
+    scratch.sum_used = link.sum_mark;
     if let Err(err) = res {
-        host.task_failed(seq, err);
+        host.task_failed(link.seq, err);
     }
+    *fuel = link.fuel;
 
     write_slot(scratch, parent.reg_base, parent.nregs, sched_dst, sched)?;
     write_slot(
@@ -4901,7 +5050,87 @@ fn exec_spawn<const REGS: usize, const STR_BUF: usize>(
     )
 }
 
-/// `exec_spawn`: hands every still-live cap inside a task argument to `host.reclaim`.
+/// A frame executed `Return` with the values in `st.out`: pops it and hands them to its owner,
+/// which resumes after the instruction it was waiting in (a `Par` first starts its next
+/// branch). `true` means the root returned: `st.out` is the run's result.
+// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+#[inline(never)]
+fn complete<const REGS: usize, const STR_BUF: usize>(
+    st: &mut FrameStack<'_>,
+    host: &mut dyn EmbedHost,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<bool, EmbedError> {
+    let done = st.pop().ok_or(EmbedError::JumpOutOfBounds)?;
+    if st.len == 0 {
+        return Ok(true);
+    }
+    let parent = *st.top();
+    let pc = parent.pc as u32;
+    let n = st.out.len;
+    match done.link {
+        Link::Root => return Ok(true),
+        Link::Call { dstc, dsts } => {
+            if n != dstc as usize {
+                return Err(EmbedError::ArgMismatch);
+            }
+            for (i, &dst) in dsts.iter().take(n).enumerate() {
+                let mapped =
+                    remap_sum_for_target(st.out.vals[i], done.image, parent.image, scratch, pc)?;
+                write_slot(scratch, parent.reg_base, parent.nregs, dst, mapped)?;
+            }
+        }
+        Link::Par { pos, left } => {
+            let mut r = Reader::new(parent.image.bytes);
+            r.pos = pos as usize;
+            if r.read_u16()? as usize != n {
+                return Err(EmbedError::ArgMismatch);
+            }
+            for &val in st.out.vals.iter().take(n) {
+                let dst = r.read_u16()?;
+                write_slot(scratch, parent.reg_base, parent.nregs, dst, val)?;
+            }
+            if par_branch(st, scratch, r.pos, left)? {
+                return Ok(false);
+            }
+        }
+        Link::Spawn(link) => finish_spawn(&link, Ok(()), &parent, host, scratch, fuel, ledger)?,
+    }
+    st.top_mut().pc += 1;
+    Ok(false)
+}
+
+/// An error left the loop: drops frames until a spawned task's, whose failure is reported to
+/// the host and which lets its spawner resume after the `Spawn`. With no task on the stack the
+/// error is the run's.
+// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+#[inline(never)]
+fn unwind<const REGS: usize, const STR_BUF: usize>(
+    st: &mut FrameStack<'_>,
+    mut err: EmbedError,
+    host: &mut dyn EmbedHost,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    while let Some(done) = st.pop() {
+        if let Link::Spawn(link) = done.link {
+            let spawner = *st.top();
+            match finish_spawn(&link, Err(err), &spawner, host, scratch, fuel, ledger) {
+                Ok(()) => {
+                    st.top_mut().pc += 1;
+                    return Ok(());
+                }
+                // Even finishing failed (a bad destination register): the spawner's error.
+                Err(e) => err = e,
+            }
+        }
+    }
+    Err(err)
+}
+
+/// `finish_spawn`: hands every still-live cap inside a task argument to `host.reclaim`.
 fn reclaim_slot<const REGS: usize, const STR_BUF: usize>(
     slot: SlotVal,
     scratch: &VmScratch<REGS, STR_BUF>,
@@ -7736,14 +7965,6 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
         run_frame(
             image,
             &init_slots[..args.len()],
-            FrameCfg {
-                reg_base: 0,
-                depth: 0,
-                keep_const_str_index_on_return: true,
-                entry_pc: 0,
-                nregs: image.num_regs,
-                preloaded: 0,
-            },
             host,
             resolver,
             scratch,

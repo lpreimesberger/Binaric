@@ -664,6 +664,8 @@ Two places the rest of the section does not follow.
 
 #### Phase 1: a resumable VM (no behaviour change)
 
+> **Shipped.** Explicit `FrameStack` (root plus `MAX_CALL_DEPTH` frames); results, effects, fuel and errors pinned against fingerprints from the recursive VM (`tests/phase21_v014_frame_stack_embed.rs`). ESP32-S3 text 359153 → 349745 bytes (−9.4 KB). Host native stack at 8 calls deep 18256 → 3968 bytes, flat at any depth. RV32 qemu instruction count +1.5% (filter) to +6% (`ctrl_1000`), mostly per-run setup.
+
 Today the device VM is recursive Rust. `run_frame` calls itself for `Call`, `Par` and `Spawn` (the only three sites), so a frame can't be suspended halfway. Phase 1 replaces that recursion with an explicit frame stack of `MAX_CALL_DEPTH` entries (`pc`, register-window base, return destinations, the frame's kind). `Return` pops a frame instead of returning from Rust.
 
 - **No program-visible change.** Results, effects, fuel and errors are byte-for-byte what they are now; the existing embed tests are the gate. Images and hashes do not change.

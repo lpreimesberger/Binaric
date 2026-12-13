@@ -6,6 +6,7 @@ pub mod bytecode;
 pub mod check;
 pub mod cloud;
 pub mod device;
+pub mod diff;
 pub mod edit;
 pub mod embed_demo;
 pub mod fastpath;

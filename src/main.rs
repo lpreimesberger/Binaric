@@ -10,6 +10,10 @@ use binaric::cloud::{
     parse_query_string, serve_http, CloudCbom, CloudEngine, CloudRuntime, HttpRequest, ServeConfig,
 };
 use binaric::device::DevicePolicy;
+use binaric::diff::{
+    diff, render, snapshot_from_bundle, snapshot_from_git_ref, snapshot_from_hash,
+    snapshot_from_store, DiffFormat, DiffOptions, Snapshot,
+};
 use binaric::edit::{
     EditOp, EditOutcome, EditRejection, EditTrace, Editor, LegalOpTemplate, LegalSources,
 };
@@ -89,6 +93,7 @@ fn run_cli() -> Result<(), String> {
         Some("step") => cmd_step(),
         Some("session") => cmd_session(&args[2..]),
         Some("store") => cmd_store(&args[2..]),
+        Some("diff") => cmd_diff(&args[2..]),
         Some("bundle") => cmd_bundle(&args[2..]),
         Some("device") => cmd_device(&args[2..]),
         Some("ota") => cmd_ota(&args[2..]),
@@ -117,6 +122,7 @@ fn usage() -> String {
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
         "  binaric store <put|list|show|run|propagate|migrate|upgrade-layout|gc|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
+        "  binaric diff <old> <new> [--format text|markdown|json] [--sexpr] [--deny-effect-widening] [--store <dir>]",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -148,6 +154,131 @@ fn store_help() -> String {
         "  binaric store demo-cloud",
     ]
     .join("\n")
+}
+
+fn diff_help() -> String {
+    [
+        "binaric diff <old> <new> [--format text|markdown|json] [--sexpr|--no-sexpr] [--deny-effect-widening] [--store <dir>]",
+        "",
+        "<old> and <new> can be any pair of:",
+        "  - git refs in the current repo (e.g. 'binaric diff origin/main HEAD')",
+        "  - .bnr bundle files (e.g. 'binaric diff old.bnr new.bnr')",
+        "  - .binaric/ store directories (e.g. 'binaric diff dirA/.binaric dirB/.binaric')",
+        "  - individual subgraphs in one store: 'binaric diff --store .binaric <name_or_hash> <name_or_hash>'",
+        "",
+        "options:",
+        "  --format text|markdown|json   output format (default text)",
+        "  --sexpr                       include readable @name-annotated .sexpr diffs (default)",
+        "  --no-sexpr                    omit .sexpr diffs",
+        "  --deny-effect-widening        fail (after printing) if any existing root widened its declared/derived effects or entry caps",
+    ]
+    .join("\n")
+}
+
+fn cmd_diff(args: &[String]) -> Result<(), String> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut format = DiffFormat::Text;
+    let mut include_sexpr = true;
+    let mut deny_effect_widening = false;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                let dir = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--store requires a directory path".to_string())?;
+                store_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--format" => {
+                let f = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--format requires text|markdown|json".to_string())?;
+                format = match f.as_str() {
+                    "text" => DiffFormat::Text,
+                    "markdown" => DiffFormat::Markdown,
+                    "json" => DiffFormat::Json,
+                    other => {
+                        return Err(format!(
+                            "unknown --format '{other}' (expected text|markdown|json)"
+                        ));
+                    }
+                };
+                i += 2;
+            }
+            "--sexpr" => {
+                include_sexpr = true;
+                i += 1;
+            }
+            "--no-sexpr" => {
+                include_sexpr = false;
+                i += 1;
+            }
+            "--deny-effect-widening" => {
+                deny_effect_widening = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                println!("{}", diff_help());
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag '{other}'\n\n{}", diff_help()));
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if pos.len() != 2 {
+        return Err(diff_help());
+    }
+    let old_arg = &pos[0];
+    let new_arg = &pos[1];
+
+    let old_snap = build_diff_snapshot(old_arg, store_dir.as_deref())?;
+    let new_snap = build_diff_snapshot(new_arg, store_dir.as_deref())?;
+
+    let opts = DiffOptions {
+        format,
+        include_sexpr,
+        deny_effect_widening,
+    };
+    let report = diff(&old_snap, &new_snap, &opts)?;
+    print!("{}", render(&report, format));
+
+    if deny_effect_widening && report.widening {
+        return Err("effect/capability widening detected".to_string());
+    }
+    Ok(())
+}
+
+/// Resolves one `<old>`/`<new>` argument into a [`Snapshot`].
+fn build_diff_snapshot(arg: &str, store_dir: Option<&Path>) -> Result<Snapshot, String> {
+    // --store mode: two individual subgraphs (name or hash) in one store.
+    if let Some(dir) = store_dir {
+        let store = Store::open(dir).map_err(|e| e.to_string())?;
+        let hash = store.resolve_name(arg).map_err(|e| e.to_string())?;
+        // Use a common synthetic name so the two hashes are compared as a single
+        // "modified" root; the label carries the caller's identifier.
+        let mut snap = snapshot_from_hash(&store, "subgraph", hash)?;
+        snap.label = arg.to_string();
+        return Ok(snap);
+    }
+    let path = Path::new(arg);
+    if path.is_dir() {
+        let store = Store::open(path).map_err(|e| e.to_string())?;
+        return snapshot_from_store(&store, arg);
+    }
+    if arg.ends_with(".bnr") {
+        return snapshot_from_bundle(path, arg);
+    }
+    // Otherwise: a git ref in the current repo.
+    snapshot_from_git_ref(Path::new("."), arg)
 }
 
 fn session_help() -> String {

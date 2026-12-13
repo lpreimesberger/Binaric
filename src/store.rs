@@ -1097,7 +1097,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn encode_history_name(name: &str) -> String {
+pub(crate) fn encode_history_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for &b in name.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
@@ -1133,7 +1133,7 @@ fn check_names_encodings<'a>(names: impl IntoIterator<Item = &'a str>) -> Result
     Ok(())
 }
 
-fn decode_history_name(stem: &str) -> Option<String> {
+pub(crate) fn decode_history_name(stem: &str) -> Option<String> {
     let raw = stem.as_bytes();
     let mut bytes = Vec::with_capacity(raw.len());
     let mut i = 0;

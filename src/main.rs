@@ -116,7 +116,7 @@ fn usage() -> String {
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
-        "  binaric store <put|list|show|run|propagate|migrate|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
+        "  binaric store <put|list|show|run|propagate|migrate|upgrade-layout|gc|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -139,6 +139,8 @@ fn store_help() -> String {
         "  binaric store run <name_or_hash_or_prefix> [args...] [--store <dir>]",
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
         "  binaric store migrate [--store <dir>] [--compact]",
+        "  binaric store upgrade-layout [--store <dir>]",
+        "  binaric store gc [--dry-run] [--prune-history] [--store <dir>]",
         "  binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]",
         "  binaric device check <file.bnr> --policy <device.json>",
         "  binaric store import <file.bnr> [--as <ns>] [--trust <file.bpub>]... [--require-signed] [--store <dir>]",
@@ -1963,6 +1965,49 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                 );
             }
+            Ok(())
+        }
+        Some("upgrade-layout") => {
+            if pos.len() != 1 {
+                return Err("usage: binaric store upgrade-layout [--store <dir>]".to_string());
+            }
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            store.upgrade_layout().map_err(|e| e.to_string())?;
+            #[derive(Serialize)]
+            struct UpgradeLayoutOut {
+                store: String,
+                layout: &'static str,
+            }
+            let out = UpgradeLayoutOut {
+                store: store_dir.display().to_string(),
+                layout: "v2",
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("gc") => {
+            let mut dry_run = false;
+            let mut prune_history = false;
+            for arg in &pos[1..] {
+                if arg == "--dry-run" {
+                    dry_run = true;
+                } else if arg == "--prune-history" {
+                    prune_history = true;
+                } else {
+                    return Err(store_help());
+                }
+            }
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            let report = store
+                .gc(dry_run, prune_history)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         Some("export") => {

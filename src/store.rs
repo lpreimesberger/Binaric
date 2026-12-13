@@ -37,6 +37,18 @@ pub enum StoreError {
     AmbiguousPrefix { prefix: String, count: usize },
     #[error("unsupported store hash format version {found} (expected {expected}); run `binaric store migrate`")]
     UnsupportedHashVersion { found: u32, expected: u32 },
+    #[error("store has both manifest.json and format.json (interrupted layout upgrade); re-run `binaric store upgrade-layout`")]
+    MixedLayout,
+    #[error("unsupported store layout {found} (expected 2)")]
+    UnsupportedLayout { found: u32 },
+    #[error(
+        "store is layout v1 (has manifest.json); run `binaric store upgrade-layout` to convert"
+    )]
+    AlreadyV1,
+    #[error("names '{0}' and '{1}' map to the same filename (case-insensitive)")]
+    NameCollision(String, String),
+    #[error("encoded name for '{0}' is too long ({1} bytes)")]
+    NameTooLong(String, usize),
 }
 
 pub const CURRENT_HASH_VERSION: u32 = HASH_FORMAT_VERSION;
@@ -44,6 +56,11 @@ pub const CURRENT_HASH_VERSION: u32 = HASH_FORMAT_VERSION;
 fn default_legacy_hash_version() -> u32 {
     1
 }
+
+/// On-disk store layout. v2 splits `name -> hash` into one file per name under
+/// `names/` (so unrelated edits never merge-conflict), with `format.json` as the
+/// layout marker. v1 is the legacy single `manifest.json`.
+const STORE_LAYOUT_V2: u32 = 2;
 
 pub type ManifestEntrySummary = (String, SubgraphHash, EffectMask, Vec<String>);
 
@@ -54,6 +71,21 @@ pub struct MigrateReport {
     pub objects_migrated: usize,
     pub names_updated: usize,
     pub mapping: BTreeMap<SubgraphHash, SubgraphHash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoreFormat {
+    store_layout: u32,
+    hash_version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub scanned: usize,
+    pub reachable: usize,
+    pub removed: Vec<SubgraphHash>,
+    pub bytes_freed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +130,12 @@ pub struct ManifestMergeResult {
     pub conflicts: Vec<ManifestConflict>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    V1,
+    V2,
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
@@ -132,6 +170,91 @@ impl Store {
 
     fn manifest_path(&self) -> PathBuf {
         self.root.join("manifest.json")
+    }
+
+    fn format_path(&self) -> PathBuf {
+        self.root.join("format.json")
+    }
+
+    fn names_dir(&self) -> PathBuf {
+        self.root.join("names")
+    }
+
+    fn layout(&self) -> Layout {
+        if self.format_path().exists() {
+            Layout::V2
+        } else {
+            Layout::V1
+        }
+    }
+
+    fn read_names_refs(&self) -> Result<BTreeMap<String, SubgraphHash>, StoreError> {
+        let dir = self.names_dir();
+        let mut names = BTreeMap::new();
+        if !dir.exists() {
+            return Ok(names);
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            let Some(stem) = s.strip_suffix(".ref") else {
+                continue;
+            };
+            let Some(name) = decode_history_name(stem) else {
+                return Err(StoreError::Tampered(format!("invalid name filename '{s}'")));
+            };
+            if encode_history_name(&name) != stem {
+                return Err(StoreError::Tampered(format!(
+                    "non-canonical name filename '{s}'"
+                )));
+            }
+            let bytes = std::fs::read(entry.path())?;
+            if bytes.len() != 65 || bytes[64] != b'\n' {
+                return Err(StoreError::Tampered(format!(
+                    "invalid .ref content for '{s}': expected 64 hex chars + newline"
+                )));
+            }
+            let hex = &bytes[..64];
+            if !hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(StoreError::Tampered(format!(
+                    "invalid .ref hash for '{s}': expected lowercase hex"
+                )));
+            }
+            let hex_str = std::str::from_utf8(hex)
+                .map_err(|_| StoreError::Tampered(format!("invalid .ref hash for '{s}'")))?;
+            let hash = SubgraphHash::from_hex(hex_str)
+                .map_err(|e| StoreError::Tampered(format!("invalid .ref hash for '{s}': {e}")))?;
+            if names.insert(name.clone(), hash).is_some() {
+                return Err(StoreError::Tampered(format!("duplicate name '{name}'")));
+            }
+        }
+        Ok(names)
+    }
+
+    fn write_names_refs(&self, names: &BTreeMap<String, SubgraphHash>) -> Result<(), StoreError> {
+        let dir = self.names_dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut wanted = BTreeSet::new();
+        for (name, &hash) in names {
+            let fname = format!("{}.ref", encode_history_name(name));
+            let path = dir.join(&fname);
+            let mut body = String::with_capacity(65);
+            body.push_str(&hash.to_hex());
+            body.push('\n');
+            atomic_write(&path, body.as_bytes())?;
+            wanted.insert(fname);
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if s.ends_with(".ref") && !wanted.contains(s.as_ref()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn put(&self, committed: &CommittedProgram) -> Result<SubgraphHash, StoreError> {
@@ -206,7 +329,7 @@ impl Store {
     }
 
     pub fn get(&self, hash: SubgraphHash) -> Result<CommittedProgram, StoreError> {
-        if self.manifest_path().exists() {
+        if self.manifest_path().exists() || self.format_path().exists() {
             let _ = self.load_manifest()?;
         }
         let bin_path = self.bin_path(hash);
@@ -241,6 +364,16 @@ impl Store {
     pub fn bind_name(&self, name: &str, hash: SubgraphHash) -> Result<(), StoreError> {
         self.get(hash)?;
         let mut manifest = self.load_manifest()?;
+        if self.layout() == Layout::V2 {
+            let mut names: Vec<&str> = manifest
+                .names
+                .keys()
+                .filter(|n| n.as_str() != name)
+                .map(|n| n.as_str())
+                .collect();
+            names.push(name);
+            check_names_encodings(names)?;
+        }
         manifest.names.insert(name.to_string(), hash);
         let hist = manifest.history.entry(name.to_string()).or_default();
         if hist.last().copied() != Some(hash) {
@@ -336,9 +469,27 @@ impl Store {
     }
 
     fn load_manifest_raw(&self) -> Result<Manifest, StoreError> {
-        let path = self.manifest_path();
-        let mut manifest = if path.exists() {
-            let bytes = std::fs::read(&path)?;
+        let has_format = self.format_path().exists();
+        let has_manifest = self.manifest_path().exists();
+        if has_format && has_manifest {
+            return Err(StoreError::MixedLayout);
+        }
+
+        let mut manifest = if has_format {
+            let bytes = std::fs::read(self.format_path())?;
+            let fmt: StoreFormat = serde_json::from_slice(&bytes)?;
+            if fmt.store_layout != STORE_LAYOUT_V2 {
+                return Err(StoreError::UnsupportedLayout {
+                    found: fmt.store_layout,
+                });
+            }
+            Manifest {
+                hash_version: fmt.hash_version,
+                names: self.read_names_refs()?,
+                history: BTreeMap::new(),
+            }
+        } else if has_manifest {
+            let bytes = std::fs::read(self.manifest_path())?;
             serde_json::from_slice(&bytes)?
         } else {
             Manifest::default()
@@ -388,6 +539,11 @@ impl Store {
     }
 
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<(), StoreError> {
+        let layout = self.layout();
+        if layout == Layout::V2 {
+            check_names_encodings(manifest.names.keys().map(String::as_str))?;
+        }
+
         let hist_dir = self.history_dir();
         std::fs::create_dir_all(&hist_dir)?;
 
@@ -414,17 +570,169 @@ impl Store {
             }
         }
 
-        let slim = Manifest {
-            hash_version: manifest.hash_version,
-            names: manifest.names.clone(),
-            history: BTreeMap::new(),
-        };
-        let bytes = serde_json::to_vec_pretty(&slim)?;
-        atomic_write(&self.manifest_path(), &bytes)?;
+        match layout {
+            Layout::V2 => {
+                self.write_names_refs(&manifest.names)?;
+                let fmt = StoreFormat {
+                    store_layout: STORE_LAYOUT_V2,
+                    hash_version: manifest.hash_version,
+                };
+                let bytes = serde_json::to_vec_pretty(&fmt)?;
+                atomic_write(&self.format_path(), &bytes)?;
+            }
+            Layout::V1 => {
+                let slim = Manifest {
+                    hash_version: manifest.hash_version,
+                    names: manifest.names.clone(),
+                    history: BTreeMap::new(),
+                };
+                let bytes = serde_json::to_vec_pretty(&slim)?;
+                atomic_write(&self.manifest_path(), &bytes)?;
+            }
+        }
         Ok(())
     }
 
-    /// Re-hashes all `.sexpr` (and `.bin`-only v2) objects and updates `manifest.json` + split `.binaric/history/*.log`.
+    /// Initialize this store in layout v2 (`format.json` + `names/`). Idempotent if
+    /// already v2; errors with `AlreadyV1` if a v1 `manifest.json` exists (use
+    /// `upgrade_layout` instead).
+    pub fn init_v2(&self) -> Result<(), StoreError> {
+        if self.manifest_path().exists() {
+            return Err(StoreError::AlreadyV1);
+        }
+        if self.format_path().exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(self.names_dir())?;
+        let fmt = StoreFormat {
+            store_layout: STORE_LAYOUT_V2,
+            hash_version: CURRENT_HASH_VERSION,
+        };
+        let bytes = serde_json::to_vec_pretty(&fmt)?;
+        atomic_write(&self.format_path(), &bytes)?;
+        Ok(())
+    }
+
+    /// Atomically convert a v1 `manifest.json` store to layout v2 (writes
+    /// `names/*.ref`, then `format.json`, then removes `manifest.json`).
+    /// Idempotent: re-running after an interrupted upgrade (mixed layout) finishes
+    /// by re-writing names + format and removing `manifest.json`.
+    pub fn upgrade_layout(&self) -> Result<(), StoreError> {
+        let has_format = self.format_path().exists();
+        let has_manifest = self.manifest_path().exists();
+
+        if has_manifest {
+            // Read v1 names directly (works even in the mixed interrupted state);
+            // history is already stored per-name in history/*.log and is shared.
+            let bytes = std::fs::read(self.manifest_path())?;
+            let manifest: Manifest = serde_json::from_slice(&bytes)?;
+            check_names_encodings(manifest.names.keys().map(String::as_str))?;
+            self.write_names_refs(&manifest.names)?;
+            let fmt = StoreFormat {
+                store_layout: STORE_LAYOUT_V2,
+                hash_version: manifest.hash_version,
+            };
+            let fmt_bytes = serde_json::to_vec_pretty(&fmt)?;
+            atomic_write(&self.format_path(), &fmt_bytes)?;
+            std::fs::remove_file(self.manifest_path())?;
+            return Ok(());
+        }
+
+        if has_format {
+            // Already v2.
+            return Ok(());
+        }
+
+        // Empty store: initialize v2 directly.
+        self.init_v2()
+    }
+
+    /// Collect garbage: remove `.bin`/`.sexpr` objects unreachable from `names/*.ref`
+    /// (and, unless `prune_history`, from `history/*.log`) following Call+Spawn edges.
+    pub fn gc(&self, dry_run: bool, prune_history: bool) -> Result<GcReport, StoreError> {
+        let manifest = self.load_manifest_raw()?;
+
+        let mut roots: BTreeSet<SubgraphHash> = manifest.names.values().copied().collect();
+        if !prune_history {
+            for hist in manifest.history.values() {
+                roots.extend(hist.iter().copied());
+            }
+        }
+
+        let mut reachable: BTreeSet<SubgraphHash> = BTreeSet::new();
+        let mut queue: Vec<SubgraphHash> = roots.iter().copied().collect();
+        while let Some(h) = queue.pop() {
+            if !reachable.insert(h) {
+                continue;
+            }
+            match self.get(h) {
+                Ok(committed) => {
+                    for dep in committed.program.call_targets() {
+                        if !reachable.contains(&dep) {
+                            queue.push(dep);
+                        }
+                    }
+                }
+                Err(StoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let mut bin_hashes: Vec<SubgraphHash> = Vec::new();
+        let mut sexpr_hashes: BTreeSet<SubgraphHash> = BTreeSet::new();
+        if self.objects_dir().exists() {
+            for entry in std::fs::read_dir(self.objects_dir())? {
+                let entry = entry?;
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if let Some(stem) = s.strip_suffix(".bin") {
+                    if let Ok(h) = SubgraphHash::from_hex(stem) {
+                        bin_hashes.push(h);
+                    }
+                } else if let Some(stem) = s.strip_suffix(".sexpr") {
+                    if let Ok(h) = SubgraphHash::from_hex(stem) {
+                        sexpr_hashes.insert(h);
+                    }
+                }
+            }
+        }
+
+        let scanned = bin_hashes.len();
+        let mut removed: Vec<SubgraphHash> = Vec::new();
+        let mut bytes_freed: u64 = 0;
+        for h in bin_hashes {
+            if reachable.contains(&h) {
+                continue;
+            }
+            let bin_path = self.bin_path(h);
+            let size = std::fs::metadata(&bin_path).map(|m| m.len()).unwrap_or(0);
+            if !dry_run {
+                let _ = std::fs::remove_file(&bin_path);
+                let _ = std::fs::remove_file(self.sexpr_path(h));
+            }
+            removed.push(h);
+            bytes_freed += size;
+        }
+        if !dry_run {
+            for h in sexpr_hashes {
+                if !reachable.contains(&h) {
+                    let _ = std::fs::remove_file(self.sexpr_path(h));
+                }
+            }
+        }
+        removed.sort();
+
+        Ok(GcReport {
+            dry_run,
+            scanned,
+            reachable: reachable.len(),
+            removed,
+            bytes_freed,
+        })
+    }
+
+    /// Re-hashes all `.sexpr` (and `.bin`-only) objects and updates the name pointers
+    /// (`manifest.json` in v1, `names/*.ref` in v2) + split `.binaric/history/*.log`.
     pub fn migrate(&self) -> Result<MigrateReport, StoreError> {
         let mut manifest = self.load_manifest_raw()?;
         let from_version = manifest.hash_version;
@@ -802,6 +1110,29 @@ fn encode_history_name(name: &str) -> String {
     out
 }
 
+/// Validate a set of names before they become `names/<encoded>.ref` / `history/<encoded>.log`
+/// files: refuse names whose encoded filename would exceed 255 bytes, and refuse two names
+/// whose encodings differ only by ASCII case (which would collide on a case-insensitive
+/// filesystem). `encode_history_name` does not fold case, so this is the only collision class
+/// to guard against.
+fn check_names_encodings<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), StoreError> {
+    let mut seen: BTreeMap<String, &'a str> = BTreeMap::new();
+    for name in names {
+        let encoded = encode_history_name(name);
+        if encoded.len() + 4 > 255 {
+            return Err(StoreError::NameTooLong(name.to_string(), encoded.len()));
+        }
+        let key = encoded.to_ascii_lowercase();
+        if let Some(prev) = seen.insert(key, name) {
+            return Err(StoreError::NameCollision(
+                prev.to_string(),
+                name.to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn decode_history_name(stem: &str) -> Option<String> {
     let raw = stem.as_bytes();
     let mut bytes = Vec::with_capacity(raw.len());
@@ -929,7 +1260,7 @@ pub fn merge_manifests(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> M
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{EffectMask, Lit, Node, NodeId, PrimOp, Program, SrcPort, Type};
+    use crate::ir::{EffectMask, Lit, Node, NodeId, PrimOp, Program, ResourceId, SrcPort, Type};
 
     struct TempStoreDir {
         path: PathBuf,
@@ -1373,5 +1704,236 @@ mod tests {
         let h_io_row = desc.iter().find(|r| r.0 == "h_io_1").unwrap();
         assert_eq!(h_io_row.2, EffectMask::IO);
         assert_eq!(h_io_row.3, vec!["helper_v3".to_string()]);
+    }
+
+    fn make_const_leaf_committed(k: i64) -> CommittedProgram {
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![], vec![Type::I64]);
+        let body = prog.body;
+        prog.nodes.clear();
+        let k_id = NodeId(0);
+        prog.nodes.insert(
+            k_id,
+            Node {
+                id: k_id,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(k)),
+                inputs: vec![],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![k_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(k_id, 0)];
+        canonicalize_and_hash(&prog).unwrap()
+    }
+
+    fn make_spawn_caller_committed(target: SubgraphHash) -> CommittedProgram {
+        let mut prog = Program::new_with_holes(
+            EffectMask::SCHED,
+            vec![Type::Cap(ResourceId::Sched)],
+            vec![
+                Type::Cap(ResourceId::Sched),
+                crate::ir::spawn_result_sum(&[]),
+            ],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+        let sid = NodeId(0);
+        prog.nodes.insert(
+            sid,
+            Node {
+                id: sid,
+                region: body,
+                kind: NodeKind::Spawn {
+                    target,
+                    arg_types: vec![],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(body, 0)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![sid];
+        reg.result_srcs = vec![SrcPort::NodeOut(sid, 0), SrcPort::NodeOut(sid, 1)];
+        canonicalize_and_hash(&prog).unwrap()
+    }
+
+    #[test]
+    fn store_layout_v2_upgrade_roundtrip_and_mixed_refusal() {
+        let tmp = TempStoreDir::new("v2_roundtrip");
+        let store = Store::open(&tmp.path).unwrap();
+
+        // v1 by default: bind writes manifest.json, no format.json.
+        let c1 = make_const_add_committed(1);
+        let h1 = store.put(&c1).unwrap();
+        store.bind_name("alpha", h1).unwrap();
+        store.bind_name("pkg/beta", h1).unwrap();
+        assert!(store.manifest_path().exists());
+        assert!(!store.format_path().exists());
+
+        // Upgrade to v2: manifest.json gone, format.json + names/*.ref present.
+        store.upgrade_layout().unwrap();
+        assert!(!store.manifest_path().exists());
+        assert!(store.format_path().exists());
+
+        let manifest = store.load_manifest().unwrap();
+        assert_eq!(manifest.names.get("alpha").copied(), Some(h1));
+        assert_eq!(manifest.names.get("pkg/beta").copied(), Some(h1));
+        // Namespaced name encodes '/' so it is not a path separator.
+        assert!(store.names_dir().join("pkg%2fbeta.ref").exists());
+
+        // Idempotent re-upgrade.
+        store.upgrade_layout().unwrap();
+
+        // Further writes stay in v2.
+        let c2 = make_const_add_committed(2);
+        let h2 = store.put(&c2).unwrap();
+        store.bind_name("gamma", h2).unwrap();
+        assert!(store.format_path().exists());
+        assert!(!store.manifest_path().exists());
+        assert_eq!(store.resolve_name("gamma").unwrap(), h2);
+
+        // Mixed layout refused, then upgrade finishes the interrupted conversion.
+        let tmp2 = TempStoreDir::new("v2_mixed");
+        let s2 = Store::open(&tmp2.path).unwrap();
+        let c3 = make_const_add_committed(3);
+        let h3 = s2.put(&c3).unwrap();
+        s2.bind_name("x", h3).unwrap();
+        std::fs::write(s2.format_path(), br#"{"store_layout":2,"hash_version":3}"#).unwrap();
+        assert!(matches!(s2.load_manifest(), Err(StoreError::MixedLayout)));
+        s2.upgrade_layout().unwrap();
+        assert!(!s2.manifest_path().exists());
+        assert_eq!(s2.resolve_name("x").unwrap(), h3);
+    }
+
+    #[test]
+    fn store_v2_ref_strict_format_and_bin_only_clone() {
+        let tmp = TempStoreDir::new("v2_ref_strict");
+        let store = Store::open(&tmp.path).unwrap();
+        store.init_v2().unwrap();
+
+        let c = make_const_add_committed(7);
+        let h = store.put(&c).unwrap();
+        store.bind_name("add7", h).unwrap();
+
+        // .ref is exactly 65 bytes: 64 lowercase hex + '\n'.
+        let ref_path = store.names_dir().join("add7.ref");
+        let bytes = std::fs::read(&ref_path).unwrap();
+        let hex = h.to_hex();
+        assert_eq!(bytes.len(), 65);
+        assert_eq!(&bytes[..64], hex.as_bytes());
+        assert_eq!(bytes[64], b'\n');
+
+        // Clone scenario: delete .sexpr sidecars; get() still loads from .bin.
+        for entry in std::fs::read_dir(store.objects_dir()).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("sexpr") {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        assert_eq!(store.resolve_name("add7").unwrap(), h);
+        assert_eq!(store.get(h).unwrap().hash, c.hash);
+
+        // Non-65-byte .ref is a load error.
+        std::fs::write(&ref_path, b"short\n").unwrap();
+        assert!(matches!(
+            store.load_manifest(),
+            Err(StoreError::Tampered(_))
+        ));
+
+        // Uppercase hex is rejected (strict lowercase format).
+        std::fs::write(&ref_path, format!("{}\n", hex.to_ascii_uppercase())).unwrap();
+        assert!(matches!(
+            store.load_manifest(),
+            Err(StoreError::Tampered(_))
+        ));
+    }
+
+    #[test]
+    fn store_v2_case_collision_and_name_length() {
+        let tmp = TempStoreDir::new("v2_collision");
+        let store = Store::open(&tmp.path).unwrap();
+        store.init_v2().unwrap();
+
+        let c1 = make_const_add_committed(1);
+        let h1 = store.put(&c1).unwrap();
+        store.bind_name("Foo", h1).unwrap();
+
+        let c2 = make_const_add_committed(2);
+        let h2 = store.put(&c2).unwrap();
+        assert!(matches!(
+            store.bind_name("foo", h2),
+            Err(StoreError::NameCollision(a, b)) if a == "Foo" && b == "foo"
+        ));
+
+        // 252 ASCII chars -> 252 + 4 (".ref") = 256 > 255.
+        let long_name = "a".repeat(252);
+        assert!(matches!(
+            store.bind_name(&long_name, h2),
+            Err(StoreError::NameTooLong(name, 252)) if name == long_name
+        ));
+    }
+
+    #[test]
+    fn store_gc_keeps_call_spawn_and_prunes_orphans() {
+        let tmp = TempStoreDir::new("gc");
+        let store = Store::open(&tmp.path).unwrap();
+
+        let leaf = make_const_add_committed(5);
+        let leaf_h = store.put(&leaf).unwrap();
+        let worker = make_const_leaf_committed(9);
+        let worker_h = store.put(&worker).unwrap();
+        let caller = make_caller_committed(
+            EffectMask::PURE,
+            leaf_h,
+            vec![Type::I64],
+            vec![Type::I64],
+            EffectMask::PURE,
+        );
+        let caller_h = store.put(&caller).unwrap();
+        store.bind_name("caller", caller_h).unwrap();
+        let spawner = make_spawn_caller_committed(worker_h);
+        let spawner_h = store.put(&spawner).unwrap();
+        store.bind_name("spawner", spawner_h).unwrap();
+        let orphan = make_const_add_committed(77);
+        let orphan_h = store.put(&orphan).unwrap();
+
+        // Dry run removes nothing on disk.
+        let report = store.gc(true, false).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.removed, vec![orphan_h]);
+        assert!(store.bin_path(orphan_h).exists());
+
+        // Real gc prunes the orphan and keeps Call + Spawn closures.
+        let report = store.gc(false, false).unwrap();
+        assert_eq!(report.removed, vec![orphan_h]);
+        assert!(!store.bin_path(orphan_h).exists());
+        assert!(store.bin_path(caller_h).exists());
+        assert!(store.bin_path(leaf_h).exists());
+        assert!(store.bin_path(spawner_h).exists());
+        assert!(store.bin_path(worker_h).exists());
+    }
+
+    #[test]
+    fn store_gc_history_closures_and_prune_history() {
+        let tmp = TempStoreDir::new("gc_history");
+        let store = Store::open(&tmp.path).unwrap();
+
+        let c1 = make_const_add_committed(1);
+        let h1 = store.put(&c1).unwrap();
+        let c2 = make_const_add_committed(2);
+        let h2 = store.put(&c2).unwrap();
+
+        store.bind_name("f", h1).unwrap();
+        store.bind_name("f", h2).unwrap(); // history [h1, h2], name -> h2
+
+        // Default: history keeps the superseded h1 alive.
+        let report = store.gc(false, false).unwrap();
+        assert!(report.removed.is_empty());
+
+        // --prune-history drops the history-only object h1.
+        let report = store.gc(false, true).unwrap();
+        assert_eq!(report.removed, vec![h1]);
+        assert!(store.bin_path(h2).exists());
+        assert!(!store.bin_path(h1).exists());
     }
 }

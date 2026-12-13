@@ -160,6 +160,20 @@ pub const MAX_SUM_VARIANTS: usize = 4;
 pub const MAX_SUM_FIELDS: usize = 4;
 pub const MAX_SUM_POOL: usize = 64;
 pub const MAX_OUTPUT_SUM_POOL: usize = 16;
+/// Live capability tokens one run may hold at once (the token ledger's size).
+pub const MAX_LIVE_TOKENS: usize = MAX_ARGS * 2;
+/// v0.14 tasks the VM holds at once, the root included. `Spawn` past it answers `EAGAIN`.
+pub const MAX_TASKS: usize = 8;
+/// v0.14 `Bytes` channels open at once (a channel lives until both its ends are all closed).
+pub const MAX_CHANNELS: usize = 8;
+/// v0.14 queued messages, all channels together. A send past it answers `ENOBUFS`.
+pub const MAX_QUEUED_MSGS: usize = 16;
+/// v0.14 queued-bytes budget, all channels together. A send past it answers `ENOBUFS`.
+pub const CHAN_QUEUE_BYTES: usize = 512;
+/// v0.14 pending `chan_send_after` timers (the due-time heap's size).
+pub const MAX_TIMERS: usize = 8;
+/// v0.14 longest message a timer can hold; `chan_send_after` with more answers `ENOBUFS`.
+pub const TIMER_MSG_BYTES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAlg {
@@ -233,6 +247,11 @@ pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_RX_T: u8 = 14;
 const ERRNO_ENOSYS: i64 = 38;
+const ERRNO_EBADF: i64 = 9;
+const ERRNO_EAGAIN: i64 = 11;
+const ERRNO_EPIPE: i64 = 32;
+const ERRNO_EDEADLK: i64 = 35;
+const ERRNO_ENOBUFS: i64 = 105;
 
 /// Number of distinct message types a validated image may intern in its type arena (v0.13).
 /// The compiler interns every typed-cap payload (and the message type of each typed-channel
@@ -1774,12 +1793,396 @@ impl ExecSummary {
     }
 }
 
+/// One `Bytes` channel slot of the `ChanTable`: the refcounts of the v0.12 rule (`live_tx`
+/// counts every sender, a pending timer included; `live_rx` every receiver). The queue is
+/// shared by all channels (see `ChanTable`).
+#[derive(Clone, Copy)]
+struct Chan {
+    in_use: bool,
+    live_tx: u16,
+    live_rx: u16,
+}
+
+/// A live `Cap<Tx>` / `Cap<Rx>` token and the channel it is an end of (`tok == 0`: free slot).
+#[derive(Clone, Copy)]
+struct End {
+    tok: u64,
+    chan: u8,
+    is_tx: bool,
+}
+
+/// A queued message: its bytes are in `ChanTable::data`, at the sum of the lengths of the
+/// messages before it.
+#[derive(Clone, Copy)]
+struct Msg {
+    chan: u8,
+    len: u16,
+}
+
+/// A pending `chan_send_after`: after `due` (mono ns) `msg` goes to `chan` and the `Tx` the
+/// timer holds (still counted in `live_tx`) is closed. `seq` keeps equal due times in order.
+#[derive(Clone, Copy)]
+struct Timer {
+    due: i64,
+    seq: u32,
+    chan: u8,
+    len: u8,
+    msg: [u8; TIMER_MSG_BYTES],
+}
+
+const NO_END: End = End {
+    tok: 0,
+    chan: 0,
+    is_tx: false,
+};
+
+const NO_TIMER: Timer = Timer {
+    due: 0,
+    seq: 0,
+    chan: 0,
+    len: 0,
+    msg: [0; TIMER_MSG_BYTES],
+};
+
+/// v0.14 `Bytes` channels, receivers waiting on them, and timers, all in fixed arrays.
+///
+/// Queue layout: one FIFO of messages in arrival order (`msgs`) over one byte heap (`data`)
+/// where message bytes sit back to back in the same order. A channel's queue is the subsequence
+/// of its messages, so FIFO per channel and unicast delivery fall out. Removing a message
+/// closes the gap in `data` (a `copy_within`; the heap is at most `CHAN_QUEUE_BYTES`), so
+/// there is no fragmentation and the byte budget is exact. `MAX_QUEUED_MSGS` and
+/// `CHAN_QUEUE_BYTES` bound all channels together.
+///
+/// Waiting: a receiver that finds nothing registers `(task, chan)` in `waiting` (arrival order)
+/// and the task parks. A send wakes the first waiter of its channel, end of stream (the last
+/// sender gone) wakes all of them; the woken task ids go to `wakes`, which the scheduler moves
+/// to its ready queue, so wake order is event order. A woken receiver runs its `chan_recv`
+/// again from the top, so nothing is handed over in flight.
+struct ChanTable {
+    chans: [Chan; MAX_CHANNELS],
+    ends: [End; MAX_LIVE_TOKENS],
+    msgs: [Msg; MAX_QUEUED_MSGS],
+    n_msgs: usize,
+    data: [u8; CHAN_QUEUE_BYTES],
+    data_len: usize,
+    waiting: [(u8, u8); MAX_TASKS],
+    n_waiting: usize,
+    wakes: [u8; MAX_TASKS],
+    n_wakes: usize,
+    /// Binary min-heap on `(due, seq)`.
+    timers: [Timer; MAX_TIMERS],
+    n_timers: usize,
+    timer_seq: u32,
+}
+
+impl ChanTable {
+    const fn new() -> Self {
+        Self {
+            chans: [Chan {
+                in_use: false,
+                live_tx: 0,
+                live_rx: 0,
+            }; MAX_CHANNELS],
+            ends: [NO_END; MAX_LIVE_TOKENS],
+            msgs: [Msg { chan: 0, len: 0 }; MAX_QUEUED_MSGS],
+            n_msgs: 0,
+            data: [0; CHAN_QUEUE_BYTES],
+            data_len: 0,
+            waiting: [(0, 0); MAX_TASKS],
+            n_waiting: 0,
+            wakes: [0; MAX_TASKS],
+            n_wakes: 0,
+            timers: [NO_TIMER; MAX_TIMERS],
+            n_timers: 0,
+            timer_seq: 0,
+        }
+    }
+
+    /// Back to an empty table for a new run. Queue bytes, messages and timer slots need no
+    /// clearing: only the counts say what is live.
+    fn reset(&mut self) {
+        for c in &mut self.chans {
+            c.in_use = false;
+        }
+        for e in &mut self.ends {
+            e.tok = 0;
+        }
+        self.n_msgs = 0;
+        self.data_len = 0;
+        self.n_waiting = 0;
+        self.n_wakes = 0;
+        self.n_timers = 0;
+        self.timer_seq = 0;
+    }
+
+    fn end(&self, tok: u64) -> Option<(usize, End)> {
+        if tok == 0 {
+            return None;
+        }
+        let i = self.ends.iter().position(|e| e.tok == tok)?;
+        Some((i, self.ends[i]))
+    }
+
+    fn free_end(&self) -> Option<usize> {
+        self.ends.iter().position(|e| e.tok == 0)
+    }
+
+    /// `chan_new`: a channel with one sender and one receiver. `EAGAIN` (the host refuses, as std's may) when
+    /// `MAX_CHANNELS` are open.
+    fn new_pair(&mut self, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {
+        let c = self
+            .chans
+            .iter()
+            .position(|c| !c.in_use)
+            .ok_or(ERRNO_EAGAIN)?;
+        let a = self.free_end().ok_or(ERRNO_EAGAIN)?;
+        self.ends[a] = End {
+            tok: tx_tok,
+            chan: c as u8,
+            is_tx: true,
+        };
+        let Some(b) = self.free_end() else {
+            self.ends[a] = NO_END;
+            return Err(ERRNO_EAGAIN);
+        };
+        self.ends[b] = End {
+            tok: rx_tok,
+            chan: c as u8,
+            is_tx: false,
+        };
+        self.chans[c] = Chan {
+            in_use: true,
+            live_tx: 1,
+            live_rx: 1,
+        };
+        Ok(())
+    }
+
+    /// `tx_dup` / `rx_dup`: another end of the same channel as `tok` (which must be a `want_tx`
+    /// end). `EBADF` for an unknown end, `EAGAIN` if there is no room for another end.
+    fn dup(&mut self, tok: u64, new_tok: u64, want_tx: bool) -> Result<(), i64> {
+        let (_, e) = self
+            .end(tok)
+            .filter(|(_, e)| e.is_tx == want_tx)
+            .ok_or(ERRNO_EBADF)?;
+        let slot = self.free_end().ok_or(ERRNO_EAGAIN)?;
+        self.ends[slot] = End {
+            tok: new_tok,
+            chan: e.chan,
+            is_tx: want_tx,
+        };
+        let c = &mut self.chans[e.chan as usize];
+        if want_tx {
+            c.live_tx += 1;
+        } else {
+            c.live_rx += 1;
+        }
+        Ok(())
+    }
+
+    /// First queued message of `chan`: `(index in msgs, offset in data, length)`.
+    fn first_msg(&self, chan: u8) -> Option<(usize, usize, usize)> {
+        let mut off = 0usize;
+        for (i, m) in self.msgs[..self.n_msgs].iter().enumerate() {
+            if m.chan == chan {
+                return Some((i, off, m.len as usize));
+            }
+            off += m.len as usize;
+        }
+        None
+    }
+
+    fn remove_msg(&mut self, idx: usize, off: usize, len: usize) {
+        self.data.copy_within(off + len..self.data_len, off);
+        self.data_len -= len;
+        self.msgs.copy_within(idx + 1..self.n_msgs, idx);
+        self.n_msgs -= 1;
+    }
+
+    fn drop_queue(&mut self, chan: u8) {
+        while let Some((i, off, len)) = self.first_msg(chan) {
+            self.remove_msg(i, off, len);
+        }
+    }
+
+    fn has_room(&self, len: usize) -> bool {
+        self.n_msgs < MAX_QUEUED_MSGS && self.data_len + len <= CHAN_QUEUE_BYTES
+    }
+
+    fn push_msg(&mut self, chan: u8, msg: &[u8]) {
+        self.data[self.data_len..self.data_len + msg.len()].copy_from_slice(msg);
+        self.data_len += msg.len();
+        self.msgs[self.n_msgs] = Msg {
+            chan,
+            len: msg.len() as u16,
+        };
+        self.n_msgs += 1;
+    }
+
+    /// `chan_send` through the sender end `tok`. Never blocks. `EBADF` for an unknown end,
+    /// `EPIPE` once every receiver is gone, `ENOBUFS` past the message or byte budget.
+    fn send(&mut self, tok: u64, msg: &[u8]) -> Result<(), i64> {
+        let (_, e) = self.end(tok).filter(|(_, e)| e.is_tx).ok_or(ERRNO_EBADF)?;
+        if self.chans[e.chan as usize].live_rx == 0 {
+            return Err(ERRNO_EPIPE);
+        }
+        if !self.has_room(msg.len()) {
+            return Err(ERRNO_ENOBUFS);
+        }
+        self.push_msg(e.chan, msg);
+        self.wake_one(e.chan);
+        Ok(())
+    }
+
+    fn maybe_free(&mut self, chan: u8) {
+        let c = &mut self.chans[chan as usize];
+        if c.live_tx == 0 && c.live_rx == 0 {
+            c.in_use = false;
+        }
+    }
+
+    /// One sender of `chan` is gone; the last one ends the stream for every waiting receiver.
+    fn drop_sender(&mut self, chan: u8) {
+        let c = &mut self.chans[chan as usize];
+        c.live_tx = c.live_tx.saturating_sub(1);
+        if c.live_tx == 0 {
+            self.wake_all(chan);
+        }
+        self.maybe_free(chan);
+    }
+
+    /// `tx_close` / `rx_close` (and a reclaimed end). `false` if `tok` is not an end. The last
+    /// receiver closing drops the queue.
+    fn close_end(&mut self, tok: u64) -> bool {
+        let Some((i, e)) = self.end(tok) else {
+            return false;
+        };
+        self.ends[i] = NO_END;
+        if e.is_tx {
+            self.drop_sender(e.chan);
+        } else {
+            let c = &mut self.chans[e.chan as usize];
+            c.live_rx = c.live_rx.saturating_sub(1);
+            if c.live_rx == 0 {
+                self.drop_queue(e.chan);
+            }
+            self.maybe_free(e.chan);
+        }
+        true
+    }
+
+    fn wait(&mut self, task: u8, chan: u8) {
+        self.waiting[self.n_waiting] = (task, chan);
+        self.n_waiting += 1;
+    }
+
+    fn wake_one(&mut self, chan: u8) {
+        let Some(i) = self.waiting[..self.n_waiting]
+            .iter()
+            .position(|w| w.1 == chan)
+        else {
+            return;
+        };
+        self.wakes[self.n_wakes] = self.waiting[i].0;
+        self.n_wakes += 1;
+        self.waiting.copy_within(i + 1..self.n_waiting, i);
+        self.n_waiting -= 1;
+    }
+
+    fn wake_all(&mut self, chan: u8) {
+        while self.waiting[..self.n_waiting].iter().any(|w| w.1 == chan) {
+            self.wake_one(chan);
+        }
+    }
+
+    fn timer_before(a: &Timer, b: &Timer) -> bool {
+        (a.due, a.seq) < (b.due, b.seq)
+    }
+
+    /// `chan_send_after`, once the caller has handed over a `Tx` end: the timer keeps the
+    /// sender count the end held. `ENOBUFS` if the message or the heap does not fit.
+    fn add_timer(&mut self, due: i64, chan: u8, msg: &[u8]) -> Result<(), i64> {
+        if msg.len() > TIMER_MSG_BYTES || self.n_timers >= MAX_TIMERS {
+            return Err(ERRNO_ENOBUFS);
+        }
+        let mut t = NO_TIMER;
+        t.due = due;
+        t.seq = self.timer_seq;
+        t.chan = chan;
+        t.len = msg.len() as u8;
+        t.msg[..msg.len()].copy_from_slice(msg);
+        self.timer_seq = self.timer_seq.wrapping_add(1);
+        let mut i = self.n_timers;
+        self.timers[i] = t;
+        self.n_timers += 1;
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if !Self::timer_before(&self.timers[i], &self.timers[parent]) {
+                break;
+            }
+            self.timers.swap(i, parent);
+            i = parent;
+        }
+        Ok(())
+    }
+
+    fn pop_timer(&mut self) -> Timer {
+        let top = self.timers[0];
+        self.n_timers -= 1;
+        self.timers[0] = self.timers[self.n_timers];
+        let mut i = 0;
+        loop {
+            let (l, r) = (2 * i + 1, 2 * i + 2);
+            let mut m = i;
+            if l < self.n_timers && Self::timer_before(&self.timers[l], &self.timers[m]) {
+                m = l;
+            }
+            if r < self.n_timers && Self::timer_before(&self.timers[r], &self.timers[m]) {
+                m = r;
+            }
+            if m == i {
+                break;
+            }
+            self.timers.swap(i, m);
+            i = m;
+        }
+        top
+    }
+
+    /// Fires every timer due at `now`: its message is queued (silently dropped if every
+    /// receiver is gone or the queue is full) and the sender it held is closed.
+    fn fire_due(&mut self, now: i64) {
+        while self.n_timers > 0 && self.timers[0].due <= now {
+            let t = self.pop_timer();
+            let len = t.len as usize;
+            if self.chans[t.chan as usize].live_rx > 0 && self.has_room(len) {
+                self.push_msg(t.chan, &t.msg[..len]);
+                self.wake_one(t.chan);
+            }
+            self.drop_sender(t.chan);
+        }
+    }
+}
+
 pub struct VmScratch<const REGS: usize = 128, const STR_BUF: usize = 1024> {
     regs: [SlotVal; REGS],
     str_arena: [u8; STR_BUF],
     str_used: usize,
     sum_fields: [SlotVal; MAX_SUM_POOL],
     sum_used: usize,
+    /// The running task's slices of `str_arena` and `sum_fields` (v0.14): it allocates from
+    /// `*_used` up to `*_limit`. A single task (no `spawn`) sees the whole of both, as before.
+    str_limit: usize,
+    sum_limit: usize,
+    str_base: usize,
+    sum_base: usize,
+    chans: ChanTable,
+    /// The running task (0 is the root); `chan_recv` registers it as a waiter.
+    cur_task: u8,
+    /// Set by the running task's `chan_recv` that found nothing: the loop parks the task.
+    blocked: bool,
+    /// The scheduler released the running task from its `chan_recv` with `EDEADLK`.
+    released: bool,
     pub peak_regs_used: usize,
     pub peak_str_used: usize,
     pub instrs_executed: u64,
@@ -1802,6 +2205,14 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
             str_used: 0,
             sum_fields: [SlotVal::Empty; MAX_SUM_POOL],
             sum_used: 0,
+            str_limit: STR_BUF,
+            sum_limit: MAX_SUM_POOL,
+            str_base: 0,
+            sum_base: 0,
+            chans: ChanTable::new(),
+            cur_task: 0,
+            blocked: false,
+            released: false,
             peak_regs_used: 0,
             peak_str_used: 0,
             instrs_executed: 0,
@@ -1813,7 +2224,15 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
     pub fn reset_frame(&mut self) {
         self.str_used = 0;
         self.sum_used = 0;
+        self.str_limit = STR_BUF;
+        self.sum_limit = MAX_SUM_POOL;
+        self.str_base = 0;
+        self.sum_base = 0;
         self.tasks_spawned = 0;
+        self.chans.reset();
+        self.cur_task = 0;
+        self.blocked = false;
+        self.released = false;
     }
 
     pub fn reset_stats(&mut self) {
@@ -1828,7 +2247,7 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
         let end = off
             .checked_add(fields.len())
             .ok_or(EmbedError::SumPoolOverflow { pc })?;
-        if end > MAX_SUM_POOL || end > u16::MAX as usize {
+        if end > self.sum_limit || end > u16::MAX as usize {
             return Err(EmbedError::SumPoolOverflow { pc });
         }
         self.sum_fields[off..end].copy_from_slice(fields);
@@ -1841,7 +2260,7 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
         let end = off
             .checked_add(bytes.len())
             .ok_or(EmbedError::StringArenaOverflow { pc })?;
-        if end > STR_BUF || end > u16::MAX as usize {
+        if end > self.str_limit || end > u16::MAX as usize {
             return Err(EmbedError::StringArenaOverflow { pc });
         }
         self.str_arena[off..end].copy_from_slice(bytes);
@@ -1850,6 +2269,28 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
             self.peak_str_used = end;
         }
         Ok((off as u16, bytes.len() as u16))
+    }
+
+    /// Copies `len` arena bytes from `src` (anywhere in the arena: another task's slice) to
+    /// the running task's slice.
+    fn alloc_str_copy(&mut self, src: u16, len: u16, pc: u32) -> Result<(u16, u16), EmbedError> {
+        let (src, len) = (src as usize, len as usize);
+        if src + len > STR_BUF {
+            return Err(EmbedError::StringArenaOverflow { pc });
+        }
+        let off = self.str_used;
+        let end = off
+            .checked_add(len)
+            .ok_or(EmbedError::StringArenaOverflow { pc })?;
+        if end > self.str_limit || end > u16::MAX as usize {
+            return Err(EmbedError::StringArenaOverflow { pc });
+        }
+        self.str_arena.copy_within(src..src + len, off);
+        self.str_used = end;
+        if end > self.peak_str_used {
+            self.peak_str_used = end;
+        }
+        Ok((off as u16, len as u16))
     }
 
     fn push_concat(
@@ -1878,7 +2319,7 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
         let end = off
             .checked_add(total)
             .ok_or(EmbedError::StringArenaOverflow { pc })?;
-        if end > STR_BUF || end > u16::MAX as usize {
+        if end > self.str_limit || end > u16::MAX as usize {
             return Err(EmbedError::StringArenaOverflow { pc });
         }
         if let Some(s) = l_const {
@@ -1926,7 +2367,7 @@ impl<const REGS: usize, const STR_BUF: usize> VmScratch<REGS, STR_BUF> {
         let end = off
             .checked_add(total)
             .ok_or(EmbedError::StringArenaOverflow { pc })?;
-        if end > STR_BUF || end > u16::MAX as usize {
+        if end > self.str_limit || end > u16::MAX as usize {
             return Err(EmbedError::StringArenaOverflow { pc });
         }
         if l_from_img {
@@ -1995,6 +2436,32 @@ pub trait EmbedHost {
         0
     }
     fn sleep_ms(&mut self, _ms: i64) {}
+    /// v0.14: every task is blocked and the earliest pending `chan_send_after` timer is due at
+    /// `deadline_ns` on the `mono_now_ns` clock. Wait until then and return; the VM fires the
+    /// timers due by `deadline_ns` afterwards. A host may return early only if it has nothing
+    /// to wait for (it must not return before the deadline).
+    ///
+    /// This charges **no fuel**: fuel bounds instructions, not wall time. The VM never calls
+    /// it while any task is ready, so a program that is only waiting is where the chip can
+    /// rest; a device host overrides this to sleep or delay.
+    ///
+    /// Default: spin on `mono_now_ns` until the deadline. A host whose clock never moves
+    /// (the default `mono_now_ns` returns 0) would spin forever, so the spin gives up when
+    /// the clock has not changed over a long run of reads: such a host's timers fire at once.
+    fn idle_until(&mut self, deadline_ns: i64) {
+        let mut last = self.mono_now_ns();
+        let mut still = 0u32;
+        while last < deadline_ns && still < (1 << 22) {
+            let now = self.mono_now_ns();
+            if now == last {
+                still += 1;
+            } else {
+                still = 0;
+                last = now;
+            }
+            core::hint::spin_loop();
+        }
+    }
     /// Drives GPIO `pin`. The VM has already checked the caller holds a live `Cap<Pin(pin)>`.
     fn gpio_set(&mut self, _pin: u16, _level: bool) {}
     /// Samples GPIO `pin`.
@@ -2190,32 +2657,6 @@ pub trait EmbedHost {
     }
     fn tls_write(&mut self, _tls_tok: u64, _data: &[u8]) -> (bool, i64) {
         (false, 38)
-    }
-    /// v0.9b `chan_new`: bind a new channel to the engine-minted `tx_tok`/`rx_tok`.
-    /// Default: no scheduler (`ENOSYS`).
-    fn chan_new(&mut self, _sched_tok: u64, _tx_tok: u64, _rx_tok: u64) -> Result<(), i64> {
-        Err(38)
-    }
-    /// v0.9b `tx_dup`. Default: `ENOSYS`.
-    fn tx_dup(&mut self, _tx_tok: u64, _new_tok: u64) -> Result<(), i64> {
-        Err(38)
-    }
-    /// v0.9b `chan_send` (never blocks). Default: `ENOSYS`.
-    fn chan_send(&mut self, _tx_tok: u64, _msg: &[u8]) -> Result<(), i64> {
-        Err(38)
-    }
-    /// v0.9b `chan_recv`: copy one message into `out`, returning its length. A message
-    /// longer than `out` is an error the host reports (e.g. `ENOBUFS`). Default: `ENOSYS`.
-    fn chan_recv(&mut self, _rx_tok: u64, _out: &mut [u8]) -> Result<usize, i64> {
-        Err(38)
-    }
-    /// v0.9b `tx_close` (instead of `cap_close` for `Tx`). Default: `ENOSYS`.
-    fn tx_close(&mut self, _tx_tok: u64) -> Result<(), i64> {
-        Err(38)
-    }
-    /// v0.9b `rx_close` (instead of `cap_close` for `Rx`). Default: `ENOSYS`.
-    fn rx_close(&mut self, _rx_tok: u64) -> Result<(), i64> {
-        Err(38)
     }
     /// v0.9b: a finished task held this cap (among its results, or still live when it
     /// failed); nobody receives it, so the host drops its state. Default: no-op.
@@ -2775,7 +3216,7 @@ fn eval_buf_prim<const REGS: usize, const STR_BUF: usize>(
                 let end = off
                     .checked_add(len as usize)
                     .ok_or(EmbedError::StringArenaOverflow { pc: pc_u32 })?;
-                if end > STR_BUF || end > u16::MAX as usize {
+                if end > scratch.str_limit || end > u16::MAX as usize {
                     return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
                 }
                 scratch.str_arena[off..end].fill((fill & 0xff) as u8);
@@ -2808,7 +3249,7 @@ fn eval_buf_prim<const REGS: usize, const STR_BUF: usize>(
             let end = off
                 .checked_add(len)
                 .ok_or(EmbedError::StringArenaOverflow { pc: pc_u32 })?;
-            if end > STR_BUF || end > u16::MAX as usize {
+            if end > scratch.str_limit || end > u16::MAX as usize {
                 return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
             }
             if from_img {
@@ -2898,7 +3339,7 @@ fn eval_buf_prim<const REGS: usize, const STR_BUF: usize>(
                     let end = dst
                         .checked_add(n)
                         .ok_or(EmbedError::StringArenaOverflow { pc: pc_u32 })?;
-                    if end > STR_BUF || end > u16::MAX as usize {
+                    if end > scratch.str_limit || end > u16::MAX as usize {
                         return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
                     }
                     scratch
@@ -3224,60 +3665,42 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
 
 /// Where a frame's `Return` values go, and what it takes to finish the frame's owner.
 ///
-/// v0.14 phase 1: the VM no longer recurses in Rust for `Call`, `Par` and `Spawn`. Every frame
-/// lives in a `FrameStack` and everything a suspended frame needs to resume sits in its
-/// `Frame` (or is re-read from its bytecode), never in a Rust local between instructions, so
-/// a frame stack is a self-contained thing a later phase can park and resume.
+/// v0.14 phase 1: the VM no longer recurses in Rust for `Call` and `Par`. Every frame lives in
+/// a `FrameStack` and everything a suspended frame needs to resume sits in its `Frame` (or is
+/// re-read from its bytecode), never in a Rust local between instructions, so a frame stack is
+/// a self-contained thing that can be parked and resumed. Phase 2 gives each task its own.
 #[derive(Clone, Copy)]
 enum Link {
-    /// The image's entry frame: its `Return` is the run's result.
+    /// A task's base frame (the image's entry frame, for the root): its `Return` ends the task.
     Root,
-    /// A `Call` callee: results are remapped into the caller's image and land in `dsts`.
-    Call {
-        dstc: u8,
-        dsts: [u16; MAX_CALL_ARGS],
-    },
+    /// A `Call` callee: results are remapped into the caller's image and land in the
+    /// destination registers its `Call` instruction names (re-read from the caller's bytecode
+    /// at the caller's `pc`, so a frame stays small: there are eight tasks' worth of them).
+    Call,
     /// A `Par` branch of the parent's image. `pos` is the byte offset in that image of this
     /// branch's `dstc` list (right after its args); `left` is how many branches follow.
     Par { pos: u32, left: u16 },
-    /// A `Spawn`ed task run inline; see `SpawnLink`.
-    Spawn(SpawnLink),
-}
-
-/// What `Spawn` keeps while its task runs. Not kept: the task's arguments and the spawner's
-/// destination registers. The spawner is suspended, so its registers are untouched and the
-/// `Spawn` instruction at its saved `pc` still names them (see `finish_spawn`).
-#[derive(Clone, Copy)]
-struct SpawnLink {
-    seq: u32,
-    str_mark: usize,
-    sum_mark: usize,
-    /// Ledger tokens minted from here on belong to the task.
-    first_task_tok: u64,
-    /// The spawner's fuel after `Spawn`'s own charge. The task runs on the shared counter
-    /// from this value and is not charged back: the counter is put back when it ends.
-    fuel: u64,
 }
 
 #[derive(Clone, Copy)]
 struct Frame<'f> {
     image: &'f XipImage<'f>,
-    /// The next instruction; for a suspended frame, the `Call`/`Par`/`Spawn` it waits in.
+    /// The next instruction; for a suspended frame, the `Call`/`Par`/`Spawn` it waits in, or
+    /// the `chan_recv` it is parked on (it runs again when the task wakes).
     pc: usize,
     reg_base: usize,
     nregs: u16,
     link: Link,
 }
 
-/// The frames of one run: the root plus at most `MAX_CALL_DEPTH` nested ones, the last entry
-/// being the running frame. Register windows are stacked: a child's starts where its
-/// parent's ends.
+/// The frames of one task: its base frame plus at most `MAX_CALL_DEPTH` nested ones, the last
+/// entry being the running frame. Register windows are stacked inside the task's own slice
+/// `[base, limit)` of the register file: a child's starts where its parent's ends.
 struct FrameStack<'f> {
     frames: [Frame<'f>; MAX_CALL_DEPTH + 1],
     len: usize,
-    /// The values of the `Return` in flight, built in place and then moved to the frame's
-    /// owner by `complete`: one buffer, not a copy per hop.
-    out: ReturnedVals,
+    base: usize,
+    limit: usize,
 }
 
 impl<'f> FrameStack<'f> {
@@ -3291,10 +3714,8 @@ impl<'f> FrameStack<'f> {
                 link: Link::Root,
             }; MAX_CALL_DEPTH + 1],
             len: 0,
-            out: ReturnedVals {
-                vals: [SlotVal::Empty; MAX_ARGS],
-                len: 0,
-            },
+            base: 0,
+            limit: 0,
         }
     }
 
@@ -3309,6 +3730,14 @@ impl<'f> FrameStack<'f> {
     fn pop(&mut self) -> Option<Frame<'f>> {
         self.len = self.len.checked_sub(1)?;
         Some(self.frames[self.len])
+    }
+
+    /// Where the register windows of this task end right now (the base before any frame).
+    fn reg_end(&self) -> usize {
+        match self.len {
+            0 => self.base,
+            n => self.frames[n - 1].reg_base + self.frames[n - 1].nregs as usize,
+        }
     }
 
     /// Pushes a frame running `image` from `entry_pc` on `nregs` registers just past the
@@ -3328,16 +3757,14 @@ impl<'f> FrameStack<'f> {
         if self.len > MAX_CALL_DEPTH {
             return Err(EmbedError::CallDepthExceeded { pc: 0 });
         }
-        let reg_base = match self.len {
-            0 => 0,
-            n => self.frames[n - 1].reg_base + self.frames[n - 1].nregs as usize,
-        };
+        let reg_base = self.reg_end();
         let needed_end = reg_base + nregs as usize;
-        if needed_end > REGS {
+        if needed_end > self.limit {
             return Err(EmbedError::CapacityExceeded("VmScratch register file"));
         }
-        if needed_end > scratch.peak_regs_used {
-            scratch.peak_regs_used = needed_end;
+        // The peak is the largest window one task has used (a task's slice sits elsewhere).
+        if needed_end - self.base > scratch.peak_regs_used {
+            scratch.peak_regs_used = needed_end - self.base;
         }
         if args.len() > nregs as usize || preloaded > nregs {
             return Err(EmbedError::ArgMismatch);
@@ -3360,37 +3787,29 @@ impl<'f> FrameStack<'f> {
     }
 }
 
-/// Runs `image` on a fresh frame stack. An error unwinds the stack: frames are dropped until
-/// a spawned task's, which ends the task and lets its spawner carry on.
-fn run_frame<'f, const REGS: usize, const STR_BUF: usize>(
-    image: &'f XipImage<'f>,
-    args: &[SlotVal],
-    host: &mut dyn EmbedHost,
-    resolver: &'f dyn EmbedResolver,
-    scratch: &mut VmScratch<REGS, STR_BUF>,
-    fuel: &mut u64,
-    ledger: &mut TokenLedger<'_>,
-) -> Result<ReturnedVals, EmbedError> {
-    let mut st = FrameStack::new(image);
-    st.enter(image, args, 0, 0, image.num_regs, Link::Root, scratch)?;
-    loop {
-        match run_loop(&mut st, host, resolver, scratch, fuel, ledger) {
-            Ok(()) => return Ok(st.out),
-            Err(err) => unwind(&mut st, err, host, scratch, fuel, ledger)?,
-        }
-    }
+/// Why `run_loop` handed control back to the scheduler.
+enum Flow {
+    /// The task's base frame returned (its values are in `out`).
+    Done,
+    /// The task's `chan_recv` found an empty queue and registered as a waiter; its frame's `pc`
+    /// is still on the `chan_recv`, so the task runs it again when woken.
+    Blocked,
+    /// The task is at a `Spawn`; the scheduler performs it and resumes the task after it.
+    Spawn,
 }
 
-/// Runs the top frame, and whatever frames it pushes, until the root returns or an error
-/// leaves the loop.
+/// Runs one task: its top frame, and whatever frames it pushes, until its base frame returns,
+/// it parks in `chan_recv`, it reaches a `Spawn`, or an error leaves the loop. The scheduler
+/// calls it again to resume the task.
 fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
     st: &mut FrameStack<'f>,
+    out: &mut ReturnedVals,
     host: &mut dyn EmbedHost,
     resolver: &'f dyn EmbedResolver,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fuel: &mut u64,
     ledger: &mut TokenLedger<'_>,
-) -> Result<(), EmbedError> {
+) -> Result<Flow, EmbedError> {
     let (mut image, mut pc, mut reg_base, mut nregs) = {
         let t = st.top();
         (t.image, t.pc, t.reg_base, t.nregs)
@@ -3544,6 +3963,9 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
             }
             8 => {
                 // Call
+                if collect_due(scratch) {
+                    collect(scratch, st);
+                }
                 if *fuel == 0 {
                     return Err(EmbedError::OutOfFuel { pc: pc_u32 });
                 }
@@ -3575,10 +3997,6 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 if dstc != meta.result_len as usize || dstc > MAX_CALL_ARGS {
                     return Err(EmbedError::ArgMismatch);
                 }
-                let mut dst_regs = [0u16; MAX_CALL_ARGS];
-                for d in dst_regs.iter_mut().take(dstc) {
-                    *d = r.read_u16()?;
-                }
 
                 let callee = resolver
                     .resolve(&meta.target)
@@ -3600,7 +4018,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 }
 
                 // The callee's frame runs on the loop's next turn; its `Return` lands in
-                // `dst_regs` (see `complete`) and resumes this frame after the `Call`.
+                // the registers the `Call` names (see `complete`) and resumes this frame after the `Call`.
                 st.top_mut().pc = pc;
                 st.enter(
                     callee,
@@ -3608,10 +4026,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                     0,
                     0,
                     callee.num_regs,
-                    Link::Call {
-                        dstc: dstc as u8,
-                        dsts: dst_regs,
-                    },
+                    Link::Call,
                     scratch,
                 )?;
                 reload!();
@@ -3640,6 +4055,9 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 }
                 let b = read_bool_slot(scratch, reg_base, nregs, cond, pc_u32)?;
                 if b {
+                    if target_pc <= pc && collect_due(scratch) {
+                        collect(scratch, st);
+                    }
                     pc = target_pc;
                 } else {
                     pc += 1;
@@ -3647,7 +4065,11 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
             }
             11 => {
                 // Jump
-                pc = r.read_u32()? as usize;
+                let target_pc = r.read_u32()? as usize;
+                if target_pc <= pc && collect_due(scratch) {
+                    collect(scratch, st);
+                }
+                pc = target_pc;
             }
             12 => {
                 // Return
@@ -3657,19 +4079,19 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 }
                 // A `Call` callee's constant-string handles are promoted into the caller's
                 // arena; every other frame hands its values on as they are.
-                let keep = !matches!(st.top().link, Link::Call { .. });
+                let keep = !matches!(st.top().link, Link::Call);
                 for i in 0..len {
                     let src = r.read_u16()?;
                     let raw = read_slot(scratch, reg_base, nregs, src, pc_u32)?;
-                    st.out.vals[i] = if keep {
+                    out.vals[i] = if keep {
                         raw
                     } else {
                         promote_for_parent(raw, image, None, scratch, pc_u32)?
                     };
                 }
-                st.out.len = len;
-                if complete(st, host, scratch, fuel, ledger)? {
-                    return Ok(());
+                out.len = len;
+                if complete(st, out, scratch)? {
+                    return Ok(Flow::Done);
                 }
                 reload!();
                 continue;
@@ -3700,7 +4122,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 let key_slot = read_slot(scratch, reg_base, nregs, key, pc_u32)?;
                 let k = resolve_str_ref(key_slot, image, scratch, pc_u32)?;
                 let off = scratch.str_used;
-                let max_avail = STR_BUF.saturating_sub(off);
+                let max_avail = scratch.str_limit.saturating_sub(off);
                 let mut key_copy = [0u8; 64];
                 if k.len() > key_copy.len() {
                     return Err(EmbedError::CapacityExceeded("secret key len"));
@@ -4029,7 +4451,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                     read_cap_slot(scratch, reg_base, nregs, cap_src, ResourceId::Stdin, pc_u32)?;
                 let max_l = read_i64_slot(scratch, reg_base, nregs, max_len, pc_u32)?;
                 let off = scratch.str_used;
-                let max_avail = STR_BUF.saturating_sub(off);
+                let max_avail = scratch.str_limit.saturating_sub(off);
                 let req_cap = if max_l <= 0 {
                     0
                 } else {
@@ -4170,6 +4592,14 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                     host,
                     ledger,
                 )?;
+                if scratch.blocked {
+                    // `chan_recv` found nothing: park here and run it again when woken. It
+                    // did nothing else, so it counts as one instruction once it completes.
+                    scratch.blocked = false;
+                    scratch.instrs_executed -= 1;
+                    st.top_mut().pc = pc;
+                    return Ok(Flow::Blocked);
+                }
                 pc += 1;
             }
             OP_PERIPH => {
@@ -4197,12 +4627,10 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 pc += 1;
             }
             OP_SPAWN => {
+                // The scheduler owns the task table: it does the spawn and resumes this task
+                // at the next instruction.
                 st.top_mut().pc = pc;
-                if spawn_begin(&mut r, st, host, resolver, scratch, fuel, ledger)? {
-                    reload!();
-                    continue;
-                }
-                pc += 1;
+                return Ok(Flow::Spawn);
             }
             OP_CHAN_TYPED => {
                 exec_chan_typed_enosys(
@@ -4225,6 +4653,11 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
 
 struct TokenLedger<'a> {
     entries: &'a mut [(ResourceId, u64, bool)],
+    /// The task that holds each entry's cap (parallel to `entries`): who reclaims it if that
+    /// task ends or fails, and who a minted token belongs to. 0 is the root.
+    owners: &'a mut [u8],
+    /// The running task: the owner of what it mints.
+    cur: u8,
     count: &'a mut usize,
     next_token_id: &'a mut u64,
 }
@@ -4249,9 +4682,10 @@ impl<'a> TokenLedger<'a> {
     }
 
     fn mint_live(&mut self, resource: ResourceId, token_id: u64) -> Result<(), EmbedError> {
-        for e in self.entries[..*self.count].iter_mut() {
+        for (i, e) in self.entries[..*self.count].iter_mut().enumerate() {
             if e.1 == 0 {
                 *e = (resource, token_id, false);
+                self.owners[i] = self.cur;
                 return Ok(());
             }
         }
@@ -4259,8 +4693,37 @@ impl<'a> TokenLedger<'a> {
             return Err(EmbedError::CapacityExceeded("live capability tokens"));
         }
         self.entries[*self.count] = (resource, token_id, false);
+        self.owners[*self.count] = self.cur;
         *self.count += 1;
         Ok(())
+    }
+
+    /// Entries a `mint_live` can still take.
+    fn free_slots(&self) -> usize {
+        self.entries.len() - *self.count
+            + self.entries[..*self.count]
+                .iter()
+                .filter(|e| e.1 == 0)
+                .count()
+    }
+
+    fn set_owner(&mut self, resource: ResourceId, token_id: u64, owner: u8) {
+        for (i, e) in self.entries[..*self.count].iter().enumerate() {
+            if e.0 == resource && e.1 == token_id {
+                self.owners[i] = owner;
+            }
+        }
+    }
+
+    /// Takes every live cap `owner` holds off the ledger and hands it to its holder.
+    fn reclaim_owned_by(&mut self, owner: u8, host: &mut dyn EmbedHost, chans: &mut ChanTable) {
+        for i in 0..*self.count {
+            let e = self.entries[i];
+            if e.1 != 0 && self.owners[i] == owner {
+                self.entries[i].1 = 0;
+                reclaim_cap(e.0, e.1, host, chans);
+            }
+        }
     }
 
     fn destroy_live(&mut self, resource: ResourceId, token_id: u64) -> Result<(), EmbedError> {
@@ -4849,7 +5312,7 @@ fn par_branch<'f, const REGS: usize, const STR_BUF: usize>(
     let entry_pc = r.read_u32()?;
     let nregs = r.read_u16()?;
     let argc = r.read_u16()?;
-    if argc > nregs || child_base + nregs as usize > REGS {
+    if argc > nregs || child_base + nregs as usize > st.limit {
         return Err(EmbedError::CapacityExceeded("VmScratch register file"));
     }
     for i in 0..argc as usize {
@@ -4877,47 +5340,297 @@ fn par_branch<'f, const REGS: usize, const STR_BUF: usize>(
     Ok(true)
 }
 
-/// Starts a v0.9b `Spawn` on the sequential schedule: the task runs to completion now, inside
-/// `spawn`, like a `Call` whose results nobody receives, and the spawner resumes after it.
-/// There is no scheduler admission (spawn is always allowed here, so the failure arm never
-/// occurs) and no thread. Returns whether the task's frame was pushed; `false` means the task
-/// failed before it could start and the spawn is already finished.
+/// One task of the run: its own frame stack (and so its own register slice), its parked
+/// allocation cursors, and where it stands. Slot 0 is the root.
+struct Task<'f> {
+    st: FrameStack<'f>,
+    state: TaskState,
+    /// Released from its `chan_recv` by the deadlock rule: its next `chan_recv` answers
+    /// `EDEADLK` whatever the queue holds.
+    released: bool,
+    /// The spawn number `task_failed` reports.
+    seq: u32,
+    /// The task's arena and sum-pool cursors while it is not the running task.
+    str_used: usize,
+    sum_used: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskState {
+    Free,
+    /// Running, or in the ready queue.
+    Ready,
+    /// Parked in `chan_recv` (it is in `ChanTable::waiting`).
+    Blocked,
+}
+
+/// The run's tasks and its ready queue (v0.14 phase 2).
 ///
-/// - Costs 1 fuel; the task starts with the fuel left and is not charged back.
-/// - The target is resolved and checked like a `Call` callee, except its results.
-/// - Afterwards, success or failure, every cap the task holds goes to `host.reclaim` and
-///   leaves the ledger: the argument caps still live, and every cap minted during the task.
-///   (std reclaims only a successful task's results; a failed task's caps are lost there, but
-///   here the ledger must stay exact for the root's conservation check.)
-/// - The task's arena and sum-pool use is released (nothing it made outlives it), so a
-///   per-connection server does not grow the arena per task.
-/// - A task error goes to `host.task_failed(seq, err)` and does not stop the spawner.
+/// Scheduling is run until block: the running task goes on until it parks in `chan_recv`,
+/// ends or fails, and then the head of the ready queue runs. There is no preemption, so the
+/// schedule depends only on the program and on when the host's timers come due.
 ///
-/// The ending is `finish_spawn`, reached from `complete` (the task returned) or `unwind` (it
-/// failed).
-// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+/// Memory: each of the three scratch areas the tasks write to (the register file, the byte
+/// arena and the sum pool) is cut into `MAX_TASKS` equal slices. Task `t >= 1` owns the
+/// `t`-th slice from the top of each, for as long as it lives, and allocates inside it
+/// exactly as a lone task does (bump, never released: a task's slice is dropped whole when it
+/// ends, and the next task to take the slot starts it afresh). The root owns everything below
+/// the lowest live slice, so a program that never spawns sees the whole of each area. A fixed
+/// slice per task is what keeps interleaving safe: no task's allocation can land inside
+/// another's data, and running out is the same error a lone task gets (`StringArenaOverflow`,
+/// `SumPoolOverflow`, `CapacityExceeded`), never a stray write. `Spawn` checks that the root
+/// has not already grown into the slice it would need and that the target's frame fits the
+/// slice, and answers `EAGAIN` if not. Values a task is given are copied into its slice
+/// (`promote_into_task`), so no task points into another's.
+struct Sched<'f> {
+    /// Slot 0 (the root) is set up at the start; the others when a `spawn` takes them, so a run
+    /// that never spawns pays for one frame stack, not eight.
+    tasks: [Option<Task<'f>>; MAX_TASKS],
+    queue: [u8; MAX_TASKS],
+    q_head: usize,
+    q_len: usize,
+    root_done: bool,
+    /// `peak_str_used` as it stood when the running task was activated.
+    root_peak: usize,
+}
+
+/// The `t`-th slice from the top of an area of `total` entries: `[start, end)`.
+fn slice_bounds(total: usize, t: usize) -> (usize, usize) {
+    let sz = total / MAX_TASKS;
+    (total - t * sz, total - (t - 1) * sz)
+}
+
+/// What is left of an area of `total` entries for the root with slices `1..=max_live` taken.
+fn root_limit(total: usize, max_live: usize) -> usize {
+    total - max_live * (total / MAX_TASKS)
+}
+
+impl<'f> Task<'f> {
+    fn new(filler: &'f XipImage<'f>) -> Self {
+        Self {
+            st: FrameStack::new(filler),
+            state: TaskState::Free,
+            released: false,
+            seq: 0,
+            str_used: 0,
+            sum_used: 0,
+        }
+    }
+}
+
+impl<'f> Sched<'f> {
+    fn task(&mut self, t: usize) -> &mut Task<'f> {
+        self.tasks[t].as_mut().expect("a task that was set up")
+    }
+
+    fn state(&self, t: usize) -> TaskState {
+        self.tasks[t].as_ref().map_or(TaskState::Free, |x| x.state)
+    }
+
+    /// The highest slot in use; 0 if only the root is.
+    fn max_live(&self) -> usize {
+        (1..MAX_TASKS)
+            .rev()
+            .find(|&t| self.state(t) != TaskState::Free)
+            .unwrap_or(0)
+    }
+
+    fn live_tasks(&self) -> bool {
+        self.max_live() != 0
+    }
+
+    fn push_ready(&mut self, t: usize) {
+        self.queue[(self.q_head + self.q_len) % MAX_TASKS] = t as u8;
+        self.q_len += 1;
+    }
+
+    fn pop_ready(&mut self) -> Option<usize> {
+        if self.q_len == 0 {
+            return None;
+        }
+        let t = self.queue[self.q_head] as usize;
+        self.q_head = (self.q_head + 1) % MAX_TASKS;
+        self.q_len -= 1;
+        Some(t)
+    }
+
+    /// Moves the tasks the channel table woke, in event order, to the ready queue.
+    fn drain_wakes<const REGS: usize, const STR_BUF: usize>(
+        &mut self,
+        scratch: &mut VmScratch<REGS, STR_BUF>,
+    ) {
+        for i in 0..scratch.chans.n_wakes {
+            let t = scratch.chans.wakes[i] as usize;
+            self.task(t).state = TaskState::Ready;
+            self.push_ready(t);
+        }
+        scratch.chans.n_wakes = 0;
+    }
+
+    /// Nothing is ready or due, so nothing can ever send: every parked receiver is released
+    /// with `EDEADLK` (in the order they parked).
+    fn release_deadlocked<const REGS: usize, const STR_BUF: usize>(
+        &mut self,
+        scratch: &mut VmScratch<REGS, STR_BUF>,
+    ) {
+        for i in 0..scratch.chans.n_waiting {
+            let t = scratch.chans.waiting[i].0;
+            self.task(t as usize).released = true;
+            let n = scratch.chans.n_wakes;
+            scratch.chans.wakes[n] = t;
+            scratch.chans.n_wakes += 1;
+        }
+        scratch.chans.n_waiting = 0;
+        self.drain_wakes(scratch);
+    }
+
+    /// Sets the area limits the running task `t` allocates under: its own slice, or for the
+    /// root what is below the lowest live slice (which a `Spawn` or a task's end changes).
+    fn apply_limits<const REGS: usize, const STR_BUF: usize>(
+        &mut self,
+        t: usize,
+        scratch: &mut VmScratch<REGS, STR_BUF>,
+    ) {
+        let ml = self.max_live();
+        self.task(0).st.limit = root_limit(REGS, ml);
+        if t == 0 {
+            scratch.str_limit = root_limit(STR_BUF, ml);
+            scratch.sum_limit = root_limit(MAX_SUM_POOL, ml);
+            scratch.str_base = 0;
+            scratch.sum_base = 0;
+        } else {
+            (scratch.str_base, scratch.str_limit) = slice_bounds(STR_BUF, t);
+            (scratch.sum_base, scratch.sum_limit) = slice_bounds(MAX_SUM_POOL, t);
+        }
+    }
+
+    /// Makes `t` the running task: its allocation cursors, limits, ledger owner and
+    /// deadlock-release flag go live.
+    fn activate<const REGS: usize, const STR_BUF: usize>(
+        &mut self,
+        t: usize,
+        scratch: &mut VmScratch<REGS, STR_BUF>,
+        ledger: &mut TokenLedger<'_>,
+    ) {
+        self.apply_limits(t, scratch);
+        // `peak_str_used` is the most arena one task has used: while a task runs in a slice
+        // it counts from the slice's start (`save` puts the maximum back).
+        self.root_peak = scratch.peak_str_used;
+        if t != 0 {
+            scratch.peak_str_used = slice_bounds(STR_BUF, t).0;
+        }
+        scratch.str_used = self.task(t).str_used;
+        scratch.sum_used = self.task(t).sum_used;
+        scratch.cur_task = t as u8;
+        scratch.released = core::mem::take(&mut self.task(t).released);
+        ledger.cur = t as u8;
+    }
+
+    fn save<const REGS: usize, const STR_BUF: usize>(
+        &mut self,
+        t: usize,
+        scratch: &mut VmScratch<REGS, STR_BUF>,
+    ) {
+        self.task(t).str_used = scratch.str_used;
+        self.task(t).sum_used = scratch.sum_used;
+        if t != 0 {
+            let used = scratch.peak_str_used - slice_bounds(STR_BUF, t).0;
+            scratch.peak_str_used = self.root_peak.max(used);
+        }
+    }
+
+    /// A spawned task ended (`res` is how). Every cap it still holds, the arguments it was
+    /// given and what it minted, leaves the ledger and goes to the host, so the ledger stays
+    /// exact for the root's conservation check; a reclaimed channel end counts as closed.
+    /// A failure is reported to the host and does not stop anyone else.
+    fn finish_task(
+        &mut self,
+        t: usize,
+        res: Result<(), EmbedError>,
+        host: &mut dyn EmbedHost,
+        chans: &mut ChanTable,
+        ledger: &mut TokenLedger<'_>,
+    ) {
+        ledger.reclaim_owned_by(t as u8, host, chans);
+        let task = self.task(t);
+        task.state = TaskState::Free;
+        task.st.len = 0;
+        if let Err(err) = res {
+            host.task_failed(task.seq, err);
+        }
+    }
+
+    /// The root failed, so the run fails: every task still alive is dropped and its caps
+    /// go to the host.
+    fn abort(
+        &mut self,
+        host: &mut dyn EmbedHost,
+        chans: &mut ChanTable,
+        ledger: &mut TokenLedger<'_>,
+    ) {
+        for t in 1..MAX_TASKS {
+            if self.state(t) != TaskState::Free {
+                ledger.reclaim_owned_by(t as u8, host, chans);
+                self.task(t).state = TaskState::Free;
+            }
+        }
+    }
+}
+
+/// Hands a cap that is leaving the VM's books to whoever holds its state: a channel end is the
+/// VM's own and counts as closed, anything else goes to `host.reclaim`.
+fn reclaim_cap(
+    resource: ResourceId,
+    token_id: u64,
+    host: &mut dyn EmbedHost,
+    chans: &mut ChanTable,
+) {
+    match resource {
+        ResourceId::Tx | ResourceId::Rx => {
+            chans.close_end(token_id);
+        }
+        _ => host.reclaim(resource, token_id),
+    }
+}
+
+/// `Spawn`, performed by the scheduler for the running task `cur`, which sits at the
+/// instruction (`cur`'s top frame `pc`). The new task is made ready; `cur` carries on.
+///
+/// - Costs 1 fuel (the one counter of the run: the task is charged for what it runs).
+/// - `EAGAIN` through the failure arm, which hands every argument back, when `MAX_TASKS`
+///   are live or the task would not fit a slice (see `Sched`). Nothing is created then.
+/// - The target is resolved and checked like a `Call` callee, except its results. Failing
+///   that is a task failure, not the spawner's: `task_failed` is told at once, the
+///   arguments' caps are reclaimed, and the spawner sees success (the task "ran" and failed).
+/// - A task's arguments are copied into its slice and its caps change owner in the ledger,
+///   so the spawner's registers are not read again: the task's end needs nothing from them.
+///
+/// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
 #[inline(never)]
-fn spawn_begin<'f, const REGS: usize, const STR_BUF: usize>(
-    r: &mut Reader<'_>,
-    st: &mut FrameStack<'f>,
+fn do_spawn<'f, const REGS: usize, const STR_BUF: usize>(
+    sched: &mut Sched<'f>,
+    cur: usize,
     host: &mut dyn EmbedHost,
     resolver: &'f dyn EmbedResolver,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fuel: &mut u64,
     ledger: &mut TokenLedger<'_>,
-) -> Result<bool, EmbedError> {
-    let parent = *st.top();
+) -> Result<(), EmbedError> {
+    let parent = *sched.task(cur).st.top();
     let image = parent.image;
     let pc = parent.pc as u32;
     if *fuel == 0 {
         return Err(EmbedError::OutOfFuel { pc });
     }
     *fuel -= 1;
+    let mut r = Reader::new(image.bytes);
+    r.pos = image.code_offsets[parent.pc] as usize;
+    let _op = r.read_u8()?;
     let meta = image
         .call_targets
         .get(r.read_u16()? as usize)
         .ok_or(EmbedError::CallIdxOutOfBounds)?;
-    let _sum_idx = r.read_u16()?;
+    let sum_idx = r.read_u16()?;
     let argc = meta.arg_len as usize;
     // Slot 0 is the sched cap, then the task's arguments.
     let mut raw = [SlotVal::Empty; MAX_CALL_ARGS + 1];
@@ -4939,18 +5652,39 @@ fn spawn_begin<'f, const REGS: usize, const STR_BUF: usize>(
     if let SlotVal::Cap { resource, token_id } = raw[0] {
         ledger.require_live(resource, token_id)?;
     }
-    let raw = &raw[1..];
+    let sched_val = raw[0];
+    let sched_dst = r.read_u16()?;
+    let sum_dst = r.read_u16()?;
+    let task_args = &raw[1..=argc];
 
-    let seq = scratch.tasks_spawned;
-    scratch.tasks_spawned = seq.wrapping_add(1);
-    let link = SpawnLink {
-        seq,
-        str_mark: scratch.str_used,
-        sum_mark: scratch.sum_used,
-        first_task_tok: *ledger.next_token_id,
-        fuel: *fuel,
+    // `EAGAIN`: the failure arm gives every argument back.
+    macro_rules! refuse {
+        () => {{
+            let mut fields = [SlotVal::Empty; MAX_SUM_FIELDS];
+            fields[..argc].copy_from_slice(task_args);
+            fields[argc] = SlotVal::I64(ERRNO_EAGAIN);
+            let off = scratch.alloc_sum_fields(&fields[..argc + 1], pc)?;
+            write_slot(scratch, parent.reg_base, parent.nregs, sched_dst, sched_val)?;
+            return write_slot(
+                scratch,
+                parent.reg_base,
+                parent.nregs,
+                sum_dst,
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 1,
+                    field_off: off,
+                    field_len: (argc + 1) as u8,
+                },
+            );
+        }};
+    }
+
+    let Some(t) = (1..MAX_TASKS).find(|&t| sched.state(t) == TaskState::Free) else {
+        refuse!()
     };
-    let started = (|| {
+
+    let resolved = (|| {
         let callee = resolver
             .resolve(&meta.target)
             .ok_or(EmbedError::CalleeNotFound)?;
@@ -4962,80 +5696,127 @@ fn spawn_begin<'f, const REGS: usize, const STR_BUF: usize>(
         {
             return Err(EmbedError::SignatureMismatch);
         }
-        let mut args = [SlotVal::Empty; MAX_CALL_ARGS];
-        for i in 0..argc {
-            args[i] = promote_for_parent(raw[i], image, Some(callee), scratch, pc)?;
+        Ok(callee)
+    })();
+    let seq = scratch.tasks_spawned;
+    let callee = match resolved {
+        Ok(c) => c,
+        Err(err) => {
+            scratch.tasks_spawned = seq.wrapping_add(1);
+            for &a in task_args {
+                reclaim_slot(a, scratch, ledger, host);
+            }
+            host.task_failed(seq, err);
+            write_slot(scratch, parent.reg_base, parent.nregs, sched_dst, sched_val)?;
+            return write_slot(
+                scratch,
+                parent.reg_base,
+                parent.nregs,
+                sum_dst,
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 0,
+                    field_off: 0,
+                    field_len: 0,
+                },
+            );
         }
-        // Nobody receives the results (`Link::Spawn` keeps constant-string handles as they
-        // are: no promotion).
-        st.enter(
+    };
+
+    // Room: the target's frame fits the slice, and the root has not grown into the slices
+    // that the new highest slot would take from it.
+    let new_max = sched.max_live().max(t);
+    let (reg_lo, reg_hi) = slice_bounds(REGS, t);
+    let (root_str, root_sum) = if cur == 0 {
+        (scratch.str_used, scratch.sum_used)
+    } else {
+        (sched.task(0).str_used, sched.task(0).sum_used)
+    };
+    if callee.num_regs as usize > reg_hi - reg_lo
+        || sched.task(0).st.reg_end() > root_limit(REGS, new_max)
+        || root_str > root_limit(STR_BUF, new_max)
+        || root_sum > root_limit(MAX_SUM_POOL, new_max)
+    {
+        refuse!()
+    }
+
+    // Copy the arguments into the task's slices (the allocators work on the running task's
+    // cursors, so point them at the new task's for the copy).
+    let saved = (
+        scratch.str_used,
+        scratch.sum_used,
+        scratch.str_limit,
+        scratch.sum_limit,
+    );
+    let (str_lo, str_hi) = slice_bounds(STR_BUF, t);
+    let (sum_lo, sum_hi) = slice_bounds(MAX_SUM_POOL, t);
+    let peak_before = scratch.peak_str_used;
+    scratch.peak_str_used = str_lo;
+    (scratch.str_used, scratch.str_limit) = (str_lo, str_hi);
+    (scratch.sum_used, scratch.sum_limit) = (sum_lo, sum_hi);
+    let mut args = [SlotVal::Empty; MAX_CALL_ARGS];
+    let mut copied = Ok(());
+    for i in 0..argc {
+        match promote_into_task(task_args[i], image, callee, scratch, pc) {
+            Ok(v) => args[i] = v,
+            Err(e) => {
+                copied = Err(e);
+                break;
+            }
+        }
+    }
+    let (task_str, task_sum) = (scratch.str_used, scratch.sum_used);
+    (
+        scratch.str_used,
+        scratch.sum_used,
+        scratch.str_limit,
+        scratch.sum_limit,
+    ) = saved;
+    // The copy counts toward the arena peak like any task's use of its slice.
+    let copy_peak = scratch.peak_str_used - str_lo;
+    scratch.peak_str_used = peak_before;
+    if cur == 0 {
+        scratch.peak_str_used = peak_before.max(copy_peak);
+    } else {
+        sched.root_peak = sched.root_peak.max(copy_peak);
+    }
+    if copied.is_err() {
+        refuse!()
+    }
+    let task = sched.tasks[t].insert(Task::new(image));
+    task.st.len = 0;
+    task.st.base = reg_lo;
+    task.st.limit = reg_hi;
+    if task
+        .st
+        .enter(
             callee,
             &args[..argc],
             0,
             0,
             callee.num_regs,
-            Link::Spawn(link),
+            Link::Root,
             scratch,
         )
-    })();
-    match started {
-        Ok(()) => Ok(true),
-        Err(err) => {
-            finish_spawn(&link, Err(err), &parent, host, scratch, fuel, ledger)?;
-            Ok(false)
-        }
+        .is_err()
+    {
+        refuse!()
     }
-}
+    scratch.tasks_spawned = seq.wrapping_add(1);
+    task.seq = seq;
+    task.str_used = task_str;
+    task.sum_used = task_sum;
+    task.released = false;
+    task.state = TaskState::Ready;
+    for &a in task_args {
+        give_caps(a, t as u8, scratch, ledger);
+    }
+    // Wakes the spawner's earlier sends caused come first: ready order is event order.
+    sched.drain_wakes(scratch);
+    sched.push_ready(t);
+    sched.apply_limits(cur, scratch);
 
-/// Ends a `Spawn` whose task has run (`res` is its outcome): reclaims the task's caps,
-/// releases its arena and sum-pool use, reports a failure, puts the spawner's fuel back, and
-/// writes the spawner's destinations (the sched cap and the `Sum` tag 0). `parent` is the
-/// spawner, suspended at its `Spawn` instruction, whose operands name the task's arguments
-/// and the destinations: the spawner's registers are what they were when the task started
-/// (the task ran in the window above them), so nothing of this is saved in the link.
-// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
-#[inline(never)]
-fn finish_spawn<const REGS: usize, const STR_BUF: usize>(
-    link: &SpawnLink,
-    res: Result<(), EmbedError>,
-    parent: &Frame<'_>,
-    host: &mut dyn EmbedHost,
-    scratch: &mut VmScratch<REGS, STR_BUF>,
-    fuel: &mut u64,
-    ledger: &mut TokenLedger<'_>,
-) -> Result<(), EmbedError> {
-    let pc = parent.pc as u32;
-    let mut r = Reader::new(parent.image.bytes);
-    r.pos = parent.image.code_offsets[parent.pc] as usize;
-    let _op = r.read_u8()?;
-    let _target = r.read_u16()?;
-    let sum_idx = r.read_u16()?;
-    let nargs = r.read_u16()?;
-    let mut sched = SlotVal::Empty;
-    for i in 0..nargs {
-        let val = read_slot(scratch, parent.reg_base, parent.nregs, r.read_u16()?, pc)?;
-        if i == 0 {
-            sched = val;
-        } else {
-            reclaim_slot(val, scratch, ledger, host);
-        }
-    }
-    let sched_dst = r.read_u16()?;
-    let sum_dst = r.read_u16()?;
-    for e in ledger.entries[..*ledger.count].iter_mut() {
-        if e.1 >= link.first_task_tok {
-            host.reclaim(e.0, e.1);
-            e.1 = 0;
-        }
-    }
-    scratch.str_used = link.str_mark;
-    scratch.sum_used = link.sum_mark;
-    if let Err(err) = res {
-        host.task_failed(link.seq, err);
-    }
-    *fuel = link.fuel;
-
-    write_slot(scratch, parent.reg_base, parent.nregs, sched_dst, sched)?;
+    write_slot(scratch, parent.reg_base, parent.nregs, sched_dst, sched_val)?;
     write_slot(
         scratch,
         parent.reg_base,
@@ -5050,17 +5831,101 @@ fn finish_spawn<const REGS: usize, const STR_BUF: usize>(
     )
 }
 
-/// A frame executed `Return` with the values in `st.out`: pops it and hands them to its owner,
+/// Copies a value a task is given into the running task's slices (which `do_spawn` has
+/// pointed at the new task's): constant handles and the spawner's arena bytes are copied into
+/// the task's arena, and sums are rebuilt in its pool with the target image's sum index.
+/// Nothing the task holds points into the spawner's slices.
+fn promote_into_task<const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    src_img: &XipImage<'_>,
+    dst_img: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    match slot {
+        SlotVal::ConstStr(idx) => {
+            let (off, len) = scratch.alloc_str_bytes(src_img.str_at(idx)?.as_bytes(), pc)?;
+            Ok(SlotVal::ArenaStr { off, len })
+        }
+        SlotVal::ConstBytes { off, len } => {
+            let start = off as usize;
+            let end = start + len as usize;
+            let (off, len) = scratch.alloc_str_bytes(&src_img.bytes[start..end], pc)?;
+            Ok(SlotVal::ArenaBytes { off, len })
+        }
+        SlotVal::ArenaStr { off, len } => {
+            let (off, len) = scratch.alloc_str_copy(off, len, pc)?;
+            Ok(SlotVal::ArenaStr { off, len })
+        }
+        SlotVal::ArenaBytes { off, len } => {
+            let (off, len) = scratch.alloc_str_copy(off, len, pc)?;
+            Ok(SlotVal::ArenaBytes { off, len })
+        }
+        SlotVal::ArenaBuf { off, len } => {
+            let (off, len) = scratch.alloc_str_copy(off, len, pc)?;
+            Ok(SlotVal::ArenaBuf { off, len })
+        }
+        SlotVal::Sum {
+            sum_idx,
+            tag,
+            field_off,
+            field_len,
+        } => {
+            let n = field_len as usize;
+            if n > MAX_SUM_FIELDS || (field_off as usize) + n > MAX_SUM_POOL {
+                return Err(EmbedError::TypeMismatch { pc });
+            }
+            let mut tmp = [SlotVal::Empty; MAX_SUM_FIELDS];
+            tmp[..n]
+                .copy_from_slice(&scratch.sum_fields[field_off as usize..field_off as usize + n]);
+            for field in tmp.iter_mut().take(n) {
+                *field = promote_into_task(*field, src_img, dst_img, scratch, pc)?;
+            }
+            let new_sum_idx = find_matching_sum_idx(src_img, sum_idx, dst_img)?;
+            let new_off = scratch.alloc_sum_fields(&tmp[..n], pc)?;
+            Ok(SlotVal::Sum {
+                sum_idx: new_sum_idx,
+                tag,
+                field_off: new_off,
+                field_len,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+/// Makes task `t` the ledger owner of every cap inside `slot` (a task argument).
+fn give_caps<const REGS: usize, const STR_BUF: usize>(
+    slot: SlotVal,
+    t: u8,
+    scratch: &VmScratch<REGS, STR_BUF>,
+    ledger: &mut TokenLedger<'_>,
+) {
+    match slot {
+        SlotVal::Cap { resource, token_id } => ledger.set_owner(resource, token_id, t),
+        SlotVal::Sum {
+            field_off,
+            field_len,
+            ..
+        } => {
+            let start = field_off as usize;
+            for i in start..start + field_len as usize {
+                give_caps(scratch.sum_fields[i], t, scratch, ledger);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A frame executed `Return` with the values in `out`: pops it and hands them to its owner,
 /// which resumes after the instruction it was waiting in (a `Par` first starts its next
-/// branch). `true` means the root returned: `st.out` is the run's result.
+/// branch). `true` means the task's base frame returned: `out` is the task's result.
 // Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
 #[inline(never)]
 fn complete<const REGS: usize, const STR_BUF: usize>(
     st: &mut FrameStack<'_>,
-    host: &mut dyn EmbedHost,
+    out: &ReturnedVals,
     scratch: &mut VmScratch<REGS, STR_BUF>,
-    fuel: &mut u64,
-    ledger: &mut TokenLedger<'_>,
 ) -> Result<bool, EmbedError> {
     let done = st.pop().ok_or(EmbedError::JumpOutOfBounds)?;
     if st.len == 0 {
@@ -5068,16 +5933,27 @@ fn complete<const REGS: usize, const STR_BUF: usize>(
     }
     let parent = *st.top();
     let pc = parent.pc as u32;
-    let n = st.out.len;
+    let n = out.len;
     match done.link {
         Link::Root => return Ok(true),
-        Link::Call { dstc, dsts } => {
-            if n != dstc as usize {
+        Link::Call => {
+            // The caller is parked at its `Call`: target, args, then the destinations.
+            let mut r = Reader::new(parent.image.bytes);
+            r.pos = parent.image.code_offsets[parent.pc] as usize;
+            let _op = r.read_u8()?;
+            let _target = r.read_u16()?;
+            let argc = r.read_u16()? as usize;
+            for _ in 0..argc {
+                r.read_u16()?;
+            }
+            let dstc = r.read_u16()? as usize;
+            if n != dstc {
                 return Err(EmbedError::ArgMismatch);
             }
-            for (i, &dst) in dsts.iter().take(n).enumerate() {
+            for i in 0..n {
+                let dst = r.read_u16()?;
                 let mapped =
-                    remap_sum_for_target(st.out.vals[i], done.image, parent.image, scratch, pc)?;
+                    remap_sum_for_target(out.vals[i], done.image, parent.image, scratch, pc)?;
                 write_slot(scratch, parent.reg_base, parent.nregs, dst, mapped)?;
             }
         }
@@ -5087,7 +5963,7 @@ fn complete<const REGS: usize, const STR_BUF: usize>(
             if r.read_u16()? as usize != n {
                 return Err(EmbedError::ArgMismatch);
             }
-            for &val in st.out.vals.iter().take(n) {
+            for &val in out.vals.iter().take(n) {
                 let dst = r.read_u16()?;
                 write_slot(scratch, parent.reg_base, parent.nregs, dst, val)?;
             }
@@ -5095,55 +5971,197 @@ fn complete<const REGS: usize, const STR_BUF: usize>(
                 return Ok(false);
             }
         }
-        Link::Spawn(link) => finish_spawn(&link, Ok(()), &parent, host, scratch, fuel, ledger)?,
     }
     st.top_mut().pc += 1;
     Ok(false)
 }
 
-/// An error left the loop: drops frames until a spawned task's, whose failure is reported to
-/// the host and which lets its spawner resume after the `Spawn`. With no task on the stack the
-/// error is the run's.
-// Kept out of line so the hot VM loop's frame does not grow (RV32 peak stack).
+/// The running task's arena and sum pool allocate by bumping and never free, so a loop that
+/// builds a value per iteration would run its slice dry. The loop's back-edges and calls are
+/// the safe points (no arena slice is borrowed there): once less than half the slice is free,
+/// `collect` compacts what the task can still reach and the loop goes on in bounded memory,
+/// as long as one iteration's live data fits.
+fn collect_due<const REGS: usize, const STR_BUF: usize>(
+    scratch: &VmScratch<REGS, STR_BUF>,
+) -> bool {
+    (scratch.str_limit - scratch.str_used) * 2 < scratch.str_limit - scratch.str_base
+        || (scratch.sum_limit - scratch.sum_used) * 2 < scratch.sum_limit - scratch.sum_base
+}
+
+/// Calls `f` on every arena reference `(off, len)` held in the live register windows of `st`
+/// and in the sum pool `[sum_base, sum_used)`: each slot once.
+fn each_arena_ref(
+    regs: &mut [SlotVal],
+    pool: &mut [SlotVal],
+    st: &FrameStack<'_>,
+    f: &mut dyn FnMut(&mut u16, u16),
+) {
+    let mut visit = |v: &mut SlotVal| match v {
+        SlotVal::ArenaStr { off, len }
+        | SlotVal::ArenaBytes { off, len }
+        | SlotVal::ArenaBuf { off, len } => f(off, *len),
+        _ => {}
+    };
+    for fr in &st.frames[..st.len] {
+        for v in &mut regs[fr.reg_base..fr.reg_base + fr.nregs as usize] {
+            visit(v);
+        }
+    }
+    for v in pool {
+        visit(v);
+    }
+}
+
+/// Marks the sum-pool fields of the block `(off, len)` live (blocks outside the task's pool
+/// are not ours and stay as they are).
+fn mark_block(live: &mut [bool; MAX_SUM_POOL], lo: usize, hi: usize, off: u16, len: u8) {
+    let (a, b) = (off as usize, off as usize + len as usize);
+    if a >= lo && b <= hi {
+        for l in &mut live[a..b] {
+            *l = true;
+        }
+    }
+}
+
+/// Garbage-collects the running task: sum-pool blocks first (mark from the live registers,
+/// then slide the live fields down in order), then arena bytes (slide the live ranges down,
+/// merging overlapping ones), fixing every reference as it moves. Order is kept, so all of it
+/// is one pass of memmoves; no allocation and nothing outside the task's slices is touched.
 #[inline(never)]
-fn unwind<const REGS: usize, const STR_BUF: usize>(
-    st: &mut FrameStack<'_>,
-    mut err: EmbedError,
-    host: &mut dyn EmbedHost,
+fn collect<const REGS: usize, const STR_BUF: usize>(
     scratch: &mut VmScratch<REGS, STR_BUF>,
-    fuel: &mut u64,
-    ledger: &mut TokenLedger<'_>,
-) -> Result<(), EmbedError> {
-    while let Some(done) = st.pop() {
-        if let Link::Spawn(link) = done.link {
-            let spawner = *st.top();
-            match finish_spawn(&link, Err(err), &spawner, host, scratch, fuel, ledger) {
-                Ok(()) => {
-                    st.top_mut().pc += 1;
-                    return Ok(());
-                }
-                // Even finishing failed (a bad destination register): the spawner's error.
-                Err(e) => err = e,
+    st: &FrameStack<'_>,
+) {
+    let (sb, su) = (scratch.sum_base, scratch.sum_used);
+    let mut live = [false; MAX_SUM_POOL];
+    let mut scanned = [false; MAX_SUM_POOL];
+    for fr in &st.frames[..st.len] {
+        for v in &scratch.regs[fr.reg_base..fr.reg_base + fr.nregs as usize] {
+            if let SlotVal::Sum {
+                field_off,
+                field_len,
+                ..
+            } = *v
+            {
+                mark_block(&mut live, sb, su, field_off, field_len);
             }
         }
     }
-    Err(err)
+    loop {
+        let mut progress = false;
+        for j in sb..su {
+            if live[j] && !scanned[j] {
+                scanned[j] = true;
+                progress = true;
+                if let SlotVal::Sum {
+                    field_off,
+                    field_len,
+                    ..
+                } = scratch.sum_fields[j]
+                {
+                    mark_block(&mut live, sb, su, field_off, field_len);
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    // Where a block at `off` lands: the live fields below it.
+    let moved = |live: &[bool; MAX_SUM_POOL], off: u16| -> u16 {
+        let o = off as usize;
+        if o < sb || o > su {
+            return off;
+        }
+        (sb + live[sb..o].iter().filter(|l| **l).count()) as u16
+    };
+    let fix = |v: &mut SlotVal, live: &[bool; MAX_SUM_POOL]| {
+        if let SlotVal::Sum { field_off, .. } = v {
+            *field_off = moved(live, *field_off);
+        }
+    };
+    for fr in &st.frames[..st.len] {
+        for v in &mut scratch.regs[fr.reg_base..fr.reg_base + fr.nregs as usize] {
+            fix(v, &live);
+        }
+    }
+    let mut dst = sb;
+    for j in sb..su {
+        if live[j] {
+            let mut v = scratch.sum_fields[j];
+            fix(&mut v, &live);
+            scratch.sum_fields[dst] = v;
+            dst += 1;
+        }
+    }
+    scratch.sum_used = dst;
+
+    let (ab, au) = (scratch.str_base, scratch.str_used);
+    let VmScratch {
+        regs,
+        sum_fields,
+        str_arena,
+        ..
+    } = scratch;
+    let pool = &mut sum_fields[sb..dst];
+    let (mut cursor, mut out) = (ab, ab);
+    loop {
+        // The lowest live range at or above the cursor, grown over every reference that
+        // overlaps or touches it.
+        let mut lo = usize::MAX;
+        each_arena_ref(regs, pool, st, &mut |off, len| {
+            let o = *off as usize;
+            if len > 0 && o >= cursor && o + len as usize <= au && o < lo {
+                lo = o;
+            }
+        });
+        if lo == usize::MAX {
+            break;
+        }
+        let mut end = lo;
+        loop {
+            let before = end;
+            each_arena_ref(regs, pool, st, &mut |off, len| {
+                let o = *off as usize;
+                if len > 0 && o >= lo && o <= end && o + len as usize <= au {
+                    end = end.max(o + len as usize);
+                }
+            });
+            if end == before {
+                break;
+            }
+        }
+        str_arena.copy_within(lo..end, out);
+        each_arena_ref(regs, pool, st, &mut |off, len| {
+            let o = *off as usize;
+            if len > 0 && o >= lo && o < end && o + len as usize <= au {
+                *off = (o - lo + out) as u16;
+            }
+        });
+        out += end - lo;
+        cursor = end;
+    }
+    // Empty values name no bytes: park them at the start.
+    each_arena_ref(regs, pool, st, &mut |off, len| {
+        if len == 0 {
+            *off = ab as u16;
+        }
+    });
+    scratch.str_used = out;
 }
 
-/// `finish_spawn`: hands every still-live cap inside a task argument to `host.reclaim`.
+/// Hands every cap inside a value that is going away (a refused task's argument) to whoever
+/// holds its state, and takes it off the ledger.
 fn reclaim_slot<const REGS: usize, const STR_BUF: usize>(
     slot: SlotVal,
-    scratch: &VmScratch<REGS, STR_BUF>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
     ledger: &mut TokenLedger<'_>,
     host: &mut dyn EmbedHost,
 ) {
     match slot {
         SlotVal::Cap { resource, token_id } => {
-            for e in ledger.entries[..*ledger.count].iter_mut() {
-                if e.1 == token_id && e.0 == resource {
-                    host.reclaim(resource, token_id);
-                    e.1 = 0;
-                }
+            if ledger.destroy_live(resource, token_id).is_ok() {
+                reclaim_cap(resource, token_id, host, &mut scratch.chans);
             }
         }
         SlotVal::Sum {
@@ -5153,10 +6171,186 @@ fn reclaim_slot<const REGS: usize, const STR_BUF: usize>(
         } => {
             let start = field_off as usize;
             for i in start..start + field_len as usize {
-                reclaim_slot(scratch.sum_fields[i], scratch, ledger, host);
+                let field = scratch.sum_fields[i];
+                reclaim_slot(field, scratch, ledger, host);
             }
         }
         _ => {}
+    }
+}
+
+/// Runs `image` as the root task, and every task it spawns, to completion.
+///
+/// The root and each task are separate frame stacks. The running one goes on until it parks,
+/// ends or fails; then timers that came due fire, the tasks they and the last task's sends
+/// woke join the ready queue, and the head of the queue runs. With nothing ready: a pending
+/// timer means idle (`EmbedHost::idle_until`, which charges no fuel) and fire it; no timer but
+/// parked receivers means nothing can ever send, so they are all released with `EDEADLK`;
+/// with neither the run is over. It ends, as `exec` does on std, only when the root and every
+/// task have finished; timers still pending then are dropped.
+///
+/// An error in the root fails the run at once (tasks still alive are dropped, their caps
+/// reclaimed). An error in a task is reported through `task_failed` and ends that task only,
+/// including `OutOfFuel`: the fuel counter is one for the whole run.
+#[inline(never)]
+fn run_frame<'f, const REGS: usize, const STR_BUF: usize>(
+    image: &'f XipImage<'f>,
+    args: &[SlotVal],
+    host: &mut dyn EmbedHost,
+    resolver: &'f dyn EmbedResolver,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<ReturnedVals, EmbedError> {
+    // The root runs on its own until it parks or spawns: a program that does neither (most of
+    // them) never builds the task table, which is several KB of stack and setup.
+    let mut out = ReturnedVals {
+        vals: [SlotVal::Empty; MAX_ARGS],
+        len: 0,
+    };
+    let mut root = Task::new(image);
+    root.st.base = 0;
+    root.st.limit = REGS;
+    root.st
+        .enter(image, args, 0, 0, image.num_regs, Link::Root, scratch)?;
+    let flow = run_loop(
+        &mut root.st,
+        &mut out,
+        host,
+        resolver,
+        scratch,
+        fuel,
+        ledger,
+    );
+    match flow {
+        Ok(Flow::Done) => Ok(out),
+        Err(e) => Err(e),
+        Ok(Flow::Blocked | Flow::Spawn) => {
+            run_sched(root, flow, out, host, resolver, scratch, fuel, ledger)
+        }
+    }
+}
+
+/// The scheduler, entered when the root first parks or spawns (`first` is how it stopped).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_sched<'f, const REGS: usize, const STR_BUF: usize>(
+    root: Task<'f>,
+    first: Result<Flow, EmbedError>,
+    mut out: ReturnedVals,
+    host: &mut dyn EmbedHost,
+    resolver: &'f dyn EmbedResolver,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fuel: &mut u64,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<ReturnedVals, EmbedError> {
+    // Built here, not by a constructor: a `Sched` is several KB, and returning one by value
+    // is a byte-wise `memcpy` of all of it.
+    let mut sched = Sched {
+        tasks: [const { None }; MAX_TASKS],
+        queue: [0; MAX_TASKS],
+        q_head: 0,
+        q_len: 0,
+        root_done: false,
+        root_peak: 0,
+    };
+    sched.tasks[0] = Some(root);
+    // The root's results, set aside only if a task is still alive to overwrite `out`.
+    let mut root_out: Option<ReturnedVals> = None;
+    {
+        let root = sched.task(0);
+        root.state = TaskState::Ready;
+        // Where the root's allocation cursors stand now.
+        root.str_used = scratch.str_used;
+        root.sum_used = scratch.sum_used;
+    }
+    let mut first = Some(first);
+    let mut cur = 0usize;
+    loop {
+        let mut flow = match first.take() {
+            Some(flow) => flow,
+            None => {
+                sched.activate(cur, scratch, ledger);
+                run_loop(
+                    &mut sched.task(cur).st,
+                    &mut out,
+                    host,
+                    resolver,
+                    scratch,
+                    fuel,
+                    ledger,
+                )
+            }
+        };
+        while let Ok(Flow::Spawn) = flow {
+            flow = match do_spawn(&mut sched, cur, host, resolver, scratch, fuel, ledger) {
+                Ok(()) => {
+                    sched.task(cur).st.top_mut().pc += 1;
+                    run_loop(
+                        &mut sched.task(cur).st,
+                        &mut out,
+                        host,
+                        resolver,
+                        scratch,
+                        fuel,
+                        ledger,
+                    )
+                }
+                Err(e) => Err(e),
+            };
+        }
+        sched.save(cur, scratch);
+        match flow {
+            Ok(Flow::Done) if cur == 0 => {
+                if sched.live_tasks() {
+                    root_out = Some(out);
+                }
+                sched.root_done = true;
+                sched.task(0).state = TaskState::Free;
+            }
+            Ok(Flow::Done) => {
+                sched.finish_task(cur, Ok(()), host, &mut scratch.chans, ledger);
+            }
+            Ok(Flow::Blocked) => sched.task(cur).state = TaskState::Blocked,
+            Ok(Flow::Spawn) => return Err(EmbedError::BadOpcode(OP_SPAWN)),
+            Err(e) if cur == 0 => {
+                sched.abort(host, &mut scratch.chans, ledger);
+                return Err(e);
+            }
+            Err(e) => sched.finish_task(cur, Err(e), host, &mut scratch.chans, ledger),
+        }
+
+        // The next task to run.
+        cur = loop {
+            if scratch.chans.n_timers > 0 {
+                let now = host.mono_now_ns();
+                scratch.chans.fire_due(now);
+            }
+            sched.drain_wakes(scratch);
+            if let Some(t) = sched.pop_ready() {
+                break t;
+            }
+            if sched.root_done && !sched.live_tasks() {
+                // The root's results sit in its slices: put its cursors back for the checks.
+                scratch.str_used = sched.task(0).str_used;
+                scratch.sum_used = sched.task(0).sum_used;
+                return Ok(root_out.unwrap_or(out));
+            }
+            if scratch.chans.n_timers > 0 {
+                let deadline = scratch.chans.timers[0].due;
+                host.idle_until(deadline);
+                // `idle_until` returns at the deadline: everything due by it fires.
+                scratch.chans.fire_due(deadline);
+                continue;
+            }
+            if scratch.chans.n_waiting > 0 {
+                sched.release_deadlocked(scratch);
+                continue;
+            }
+            // Unreachable: a live task is ready, parked, or the one that just ended.
+            sched.abort(host, &mut scratch.chans, ledger);
+            return Err(EmbedError::CapacityExceeded("scheduler: nothing to run"));
+        };
     }
 }
 
@@ -5310,7 +6504,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
                 }
             };
             let off = scratch.str_used;
-            let avail = STR_BUF.saturating_sub(off);
+            let avail = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) = if name_len == 0 || offset < 0 || len < 0 {
                 (false, 0, ERRNO_EINVAL)
             } else {
@@ -5367,7 +6561,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             // I2C / SPI: input bytes come from consts or the used arena; the reply is written
             // into the free arena, so the two borrows never overlap.
             let off = scratch.str_used;
-            let avail = STR_BUF.saturating_sub(off);
+            let avail = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) = if op == PERIPH_I2C_XFER {
                 let addr = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
                 let wr_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
@@ -5710,8 +6904,109 @@ fn validate_chan_typed(
     Ok(())
 }
 
-/// v0.11 carrying channels and timers. This VM has no scheduler, so each op answers `ENOSYS`
-/// the way its contract fails: the first cap comes back, a minting op's sum is the errno, and
+/// v0.11 `chan_send_after(mono, ms, bytes, tx)`: hands the `Tx` to a timer. After `ms` the
+/// timer queues `bytes` on the channel (dropped silently if nobody can receive) and closes
+/// the sender it holds. Until then it is a live sender for end of stream, and it counts as
+/// runnable for the deadlock rule (the scheduler idles for it instead of releasing receivers).
+/// Failure hands the `Tx` back: `EINVAL` for negative `ms`, `EBADF` for an unknown end,
+/// `ENOBUFS` if the heap is full or `bytes` is longer than `TIMER_MSG_BYTES`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn exec_chan_send_after<const REGS: usize, const STR_BUF: usize>(
+    image: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fw: FrameWindow,
+    host: &mut dyn EmbedHost,
+    ledger: &mut TokenLedger<'_>,
+    in_regs: &[u16],
+    out_regs: &[u16],
+    meta_a: u32,
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let mtok = read_cap_slot(
+        scratch,
+        reg_base,
+        nregs,
+        in_regs[0],
+        ResourceId::Mono,
+        pc_u32,
+    )?;
+    ledger.require_live(ResourceId::Mono, mtok)?;
+    let ms = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+    let data_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+    let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[3], ResourceId::Tx, pc_u32)?;
+    ledger.require_live(ResourceId::Tx, ttok)?;
+    let res = if ms < 0 {
+        Err(ERRNO_EINVAL)
+    } else {
+        match scratch.chans.end(ttok).filter(|(_, e)| e.is_tx) {
+            None => Err(ERRNO_EBADF),
+            Some((i, e)) => {
+                let due = host
+                    .mono_now_ns()
+                    .saturating_add(ms.saturating_mul(1_000_000));
+                let VmScratch {
+                    str_arena, chans, ..
+                } = &mut *scratch;
+                let data = resolve_bytes_split(data_slot, image, &str_arena[..], pc_u32)?;
+                let added = chans.add_timer(due, e.chan, data);
+                if added.is_ok() {
+                    // The timer holds the end's sender count; the end itself is gone.
+                    chans.ends[i] = NO_END;
+                }
+                added
+            }
+        }
+    };
+    let sum_idx = meta_a as u16;
+    let sum_slot = match res {
+        Ok(()) => {
+            ledger.destroy_live(ResourceId::Tx, ttok)?;
+            SlotVal::Sum {
+                sum_idx,
+                tag: 0,
+                field_off: 0,
+                field_len: 0,
+            }
+        }
+        Err(err) => {
+            let field_off = scratch.alloc_sum_fields(
+                &[
+                    SlotVal::Cap {
+                        resource: ResourceId::Tx,
+                        token_id: ttok,
+                    },
+                    SlotVal::I64(err),
+                ],
+                pc_u32,
+            )?;
+            SlotVal::Sum {
+                sum_idx,
+                tag: 1,
+                field_off,
+                field_len: 2,
+            }
+        }
+    };
+    write_slot(
+        scratch,
+        reg_base,
+        nregs,
+        out_regs[0],
+        SlotVal::Cap {
+            resource: ResourceId::Mono,
+            token_id: mtok,
+        },
+    )?;
+    write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
+}
+
+/// The carrying `Tx:F` channel ops (v0.11), which need the typed-channel queue of v0.14
+/// phase 2b: until then each op answers `ENOSYS` the way its contract fails: the first cap comes back, a minting op's sum is the errno, and
 /// a hand-off or close hands its cap back with the errno.
 #[inline(never)]
 fn exec_carry_enosys<const REGS: usize, const STR_BUF: usize>(
@@ -5730,11 +7025,7 @@ fn exec_carry_enosys<const REGS: usize, const STR_BUF: usize>(
     } = fw;
     let sum_idx = meta_a as u16;
     // (first input cap, the cap a failure hands back, if any; `None` = mint failure arm).
-    let (first, give, closes) = if op_byte == OP_CHAN_SEND_AFTER {
-        (ResourceId::Mono, Some((3, ResourceId::Tx)), false)
-    } else if op_byte == OP_RX_DUP {
-        (ResourceId::Rx, None, false)
-    } else if op_byte >= OP_RX_DUP_CARRY_BASE {
+    let (first, give, closes) = if op_byte >= OP_RX_DUP_CARRY_BASE {
         let c = Carry::ALL[(op_byte - OP_RX_DUP_CARRY_BASE) as usize];
         (ResourceId::RxOf(c), None, false)
     } else {
@@ -6096,7 +7387,13 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
     }
 
     match op_byte {
-        OP_CHAN_SEND_AFTER..=OP_RX_DUP_CARRY_LAST => {
+        OP_CHAN_SEND_AFTER => {
+            return exec_chan_send_after(
+                image, scratch, fw, host, ledger, &in_regs, &out_regs, meta_a,
+            );
+        }
+        // The carrying channels (`Tx:F`, ops 67-102 and 104-109) answer `ENOSYS` until 2b.
+        OP_CHAN_CARRY_BASE..=OP_RX_DUP_CARRY_LAST if op_byte != OP_RX_DUP => {
             return exec_carry_enosys(scratch, fw, ledger, op_byte, &in_regs, &out_regs, meta_a);
         }
         0 => {
@@ -6132,10 +7429,13 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], target, pc_u32)?;
             ledger.require_live(target, tok)?;
             let sum_idx = meta_a as u16;
-            // v0.9b channel ends close through their own host methods.
+            // v0.9b channel ends are the VM's own: closing one drops a sender or receiver.
             let closed = match target {
-                ResourceId::Tx => Some(host.tx_close(tok)),
-                ResourceId::Rx => Some(host.rx_close(tok)),
+                ResourceId::Tx | ResourceId::Rx => Some(if scratch.chans.close_end(tok) {
+                    Ok(())
+                } else {
+                    Err(ERRNO_EBADF)
+                }),
                 _ => None,
             };
             let (ok, err) = match closed {
@@ -6269,7 +7569,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.require_live(ResourceId::File, ftok)?;
             let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
-            let max_avail = STR_BUF.saturating_sub(off);
+            let max_avail = scratch.str_limit.saturating_sub(off);
             let req_cap = if max_l <= 0 {
                 0
             } else {
@@ -6400,7 +7700,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 let path = resolve_bytes_split(path_slot, image, used, pc_u32)?;
                 host.fs_list(rtok, path, free)
             };
-            if written > STR_BUF.saturating_sub(off) {
+            if written > scratch.str_limit.saturating_sub(off) {
                 return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
             }
             let data_slot = finish_arena_bytes(scratch, off, ok, written);
@@ -6519,7 +7819,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 let name = resolve_bytes_split(name_slot, image, used, pc_u32)?;
                 host.net_resolve(dtok, name, free)
             };
-            if written > STR_BUF.saturating_sub(off) {
+            if written > scratch.str_limit.saturating_sub(off) {
                 return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
             }
             let addrs_slot = finish_arena_bytes(scratch, off, ok, written);
@@ -6761,7 +8061,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.require_live(ResourceId::Conn, ctok)?;
             let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
-            let max_avail = STR_BUF.saturating_sub(off);
+            let max_avail = scratch.str_limit.saturating_sub(off);
             let req_cap = if max_l <= 0 {
                 0
             } else {
@@ -6872,7 +8172,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let ml = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
             let tmo = read_i64_slot(scratch, reg_base, nregs, in_regs[4], pc_u32)?;
             let off = scratch.str_used;
-            let max_avail = STR_BUF.saturating_sub(off);
+            let max_avail = scratch.str_limit.saturating_sub(off);
             let req_cap = if ml <= 0 {
                 0
             } else {
@@ -6932,7 +8232,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.require_live(ResourceId::PublicRng, rtok)?;
             let len = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
-            let free_len = STR_BUF.saturating_sub(off);
+            let free_len = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) =
                 host.crypto_random_bytes(rtok, len, &mut scratch.str_arena[off..]);
             if written > free_len {
@@ -6957,7 +8257,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             // Sha256
             let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
             let off = scratch.str_used;
-            let free_len = STR_BUF.saturating_sub(off);
+            let free_len = scratch.str_limit.saturating_sub(off);
             let (ok, written) = {
                 let (used, free) = scratch.str_arena.split_at_mut(off);
                 let data = resolve_bytes_split(data_slot, image, used, pc_u32)?;
@@ -6990,7 +8290,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             };
             let ktok = ledger.alloc_id();
             let off = scratch.str_used;
-            let free_len = STR_BUF.saturating_sub(off);
+            let free_len = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) = if op_byte == 31 {
                 host.crypto_keygen_mldsa87(rtok, ktok, &mut scratch.str_arena[off..])
             } else {
@@ -7036,7 +8336,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.require_live(key_res, ktok)?;
             let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
-            let free_len = STR_BUF.saturating_sub(off);
+            let free_len = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) = {
                 let (used, free) = scratch.str_arena.split_at_mut(off);
                 let msg = resolve_bytes_split(msg_slot, image, used, pc_u32)?;
@@ -7145,7 +8445,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let aad_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
             let pt_slot = read_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
             let off = scratch.str_used;
-            let free_len = STR_BUF.saturating_sub(off);
+            let free_len = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) = {
                 let (used, free) = scratch.str_arena.split_at_mut(off);
                 let aad = resolve_bytes_split(aad_slot, image, used, pc_u32)?;
@@ -7188,7 +8488,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let aad_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let sealed_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
             let off = scratch.str_used;
-            let free_len = STR_BUF.saturating_sub(off);
+            let free_len = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) = {
                 let (used, free) = scratch.str_arena.split_at_mut(off);
                 let aad = resolve_bytes_split(aad_slot, image, used, pc_u32)?;
@@ -7220,7 +8520,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.require_live(key_res, ktok)?;
             let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
-            let free_len = STR_BUF.saturating_sub(off);
+            let free_len = scratch.str_limit.saturating_sub(off);
             let (ok, written, err) = {
                 let (used, free) = scratch.str_arena.split_at_mut(off);
                 let msg = resolve_bytes_split(msg_slot, image, used, pc_u32)?;
@@ -7357,7 +8657,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.require_live(ResourceId::Tls, ttok)?;
             let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
-            let max_avail = STR_BUF.saturating_sub(off);
+            let max_avail = scratch.str_limit.saturating_sub(off);
             let req_cap = if max_l <= 0 {
                 0
             } else {
@@ -7417,7 +8717,9 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
         }
         53 => {
-            // ChanNew: mints two children (Tx, Rx) from the Sched cap.
+            // ChanNew: mints two children (Tx, Rx) from the Sched cap. `EAGAIN` (a host's
+            // policy refusal, as std documents for `Cap<Sched>`) when `MAX_CHANNELS` are open
+            // or the ledger has no room for both ends.
             let stok = read_cap_slot(
                 scratch,
                 reg_base,
@@ -7430,7 +8732,12 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let tx_tok = ledger.alloc_id();
             let rx_tok = ledger.alloc_id();
             let sum_idx = meta_a as u16;
-            let sum_slot = match host.chan_new(stok, tx_tok, rx_tok) {
+            let made = if ledger.free_slots() < 2 {
+                Err(ERRNO_EAGAIN)
+            } else {
+                scratch.chans.new_pair(tx_tok, rx_tok)
+            };
+            let sum_slot = match made {
                 Ok(()) => {
                     ledger.mint_live(ResourceId::Tx, tx_tok)?;
                     ledger.mint_live(ResourceId::Rx, rx_tok)?;
@@ -7476,23 +8783,33 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
         }
-        54 => {
-            // TxDup
-            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Tx, pc_u32)?;
-            ledger.require_live(ResourceId::Tx, ttok)?;
+        54 | OP_RX_DUP => {
+            // TxDup / RxDup: another end of the same channel; the queue is shared.
+            let (res, want_tx) = if op_byte == 54 {
+                (ResourceId::Tx, true)
+            } else {
+                (ResourceId::Rx, false)
+            };
+            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+            ledger.require_live(res, ttok)?;
             let new_tok = ledger.alloc_id();
-            let (ok, err) = match host.tx_dup(ttok, new_tok) {
+            let made = if ledger.free_slots() == 0 {
+                Err(ERRNO_EAGAIN)
+            } else {
+                scratch.chans.dup(ttok, new_tok, want_tx)
+            };
+            let (ok, err) = match made {
                 Ok(()) => (true, 0),
                 Err(e) => (false, e),
             };
             if ok {
-                ledger.mint_live(ResourceId::Tx, new_tok)?;
+                ledger.mint_live(res, new_tok)?;
             }
             let sum_slot = make_ext_mint_sum(
                 scratch,
                 MintSumInfo {
                     sum_idx: meta_a as u16,
-                    child_res: ResourceId::Tx,
+                    child_res: res,
                     ok,
                     child_tok: new_tok,
                     extra_i64: None,
@@ -7506,19 +8823,25 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 nregs,
                 out_regs[0],
                 SlotVal::Cap {
-                    resource: ResourceId::Tx,
+                    resource: res,
                     token_id: ttok,
                 },
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
         }
         55 => {
-            // ChanSend
+            // ChanSend: never blocks.
             let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Tx, pc_u32)?;
             ledger.require_live(ResourceId::Tx, ttok)?;
             let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
-            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
-            let (ok, err) = match host.chan_send(ttok, data) {
+            let sent = {
+                let VmScratch {
+                    str_arena, chans, ..
+                } = &mut *scratch;
+                let data = resolve_bytes_split(data_slot, image, &str_arena[..], pc_u32)?;
+                chans.send(ttok, data)
+            };
+            let (ok, err) = match sent {
                 Ok(()) => (true, 0),
                 Err(e) => (false, e),
             };
@@ -7536,18 +8859,53 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
         56 => {
-            // ChanRecv
+            // ChanRecv. An empty queue with a live sender parks the task (`scratch.blocked`;
+            // the loop leaves its `pc` here, so this runs again when it wakes). Everything
+            // else answers at once: a message; end of stream (`EPIPE`, every sender gone and
+            // the queue drained); or `EDEADLK` if the scheduler released the task because
+            // nothing could ever send (whatever the queue holds, so the outcome never
+            // depends on timing).
             let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Rx, pc_u32)?;
             ledger.require_live(ResourceId::Rx, rtok)?;
-            let off = scratch.str_used;
-            let (ok, written, err) = match host.chan_recv(rtok, &mut scratch.str_arena[off..]) {
-                Ok(n) => (true, n, 0),
-                Err(e) => (false, 0, e),
+            let none = SlotVal::ArenaBytes { off: 0, len: 0 };
+            let (ok, data_slot, err) = match scratch.chans.end(rtok).filter(|(_, e)| !e.is_tx) {
+                None => (false, none, ERRNO_EBADF),
+                Some(_) if scratch.released => {
+                    scratch.released = false;
+                    (false, none, ERRNO_EDEADLK)
+                }
+                Some((_, e)) => match scratch.chans.first_msg(e.chan) {
+                    Some((i, off, len)) => {
+                        let at = scratch.str_used;
+                        if len > scratch.str_limit.saturating_sub(at) {
+                            return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+                        }
+                        scratch.str_arena[at..at + len]
+                            .copy_from_slice(&scratch.chans.data[off..off + len]);
+                        scratch.chans.remove_msg(i, off, len);
+                        scratch.str_used = at + len;
+                        if scratch.str_used > scratch.peak_str_used {
+                            scratch.peak_str_used = scratch.str_used;
+                        }
+                        (
+                            true,
+                            SlotVal::ArenaBytes {
+                                off: at as u16,
+                                len: len as u16,
+                            },
+                            0,
+                        )
+                    }
+                    None if scratch.chans.chans[e.chan as usize].live_tx == 0 => {
+                        (false, none, ERRNO_EPIPE)
+                    }
+                    None => {
+                        scratch.chans.wait(scratch.cur_task, e.chan);
+                        scratch.blocked = true;
+                        return Ok(());
+                    }
+                },
             };
-            if written > STR_BUF.saturating_sub(off) {
-                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
-            }
-            let data_slot = finish_arena_bytes(scratch, off, ok, written);
             write_slot(
                 scratch,
                 reg_base,
@@ -7581,7 +8939,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 host.env_get(etok, name, free)
             };
             let written = found.unwrap_or(0);
-            if written > STR_BUF.saturating_sub(off) {
+            if written > scratch.str_limit.saturating_sub(off) {
                 return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
             }
             let data_slot = finish_arena_bytes(scratch, off, found.is_some(), written);
@@ -7702,7 +9060,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             if op_byte == 63 {
                 let max_l = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
                 let off = scratch.str_used;
-                let max_avail = STR_BUF.saturating_sub(off);
+                let max_avail = scratch.str_limit.saturating_sub(off);
                 let req_cap = usize::try_from(max_l).unwrap_or(0).min(max_avail);
                 let (ok, written, err) =
                     match host.child_read(ctok, &mut scratch.str_arena[off..off + req_cap]) {
@@ -7946,13 +9304,16 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
     scratch.reset_frame();
 
     let mut next_token_id: u64 = 1;
-    let mut expected_tokens: [(ResourceId, u64, bool); MAX_ARGS * 2] =
-        [(ResourceId::Stdout, 0, false); MAX_ARGS * 2];
+    let mut expected_tokens: [(ResourceId, u64, bool); MAX_LIVE_TOKENS] =
+        [(ResourceId::Stdout, 0, false); MAX_LIVE_TOKENS];
     let mut expected_count: usize = 0;
+    let mut owners = [0u8; MAX_LIVE_TOKENS];
 
     let raw = {
         let mut ledger = TokenLedger {
             entries: &mut expected_tokens,
+            owners: &mut owners,
+            cur: 0,
             count: &mut expected_count,
             next_token_id: &mut next_token_id,
         };
@@ -8579,5 +9940,77 @@ mod tests {
             XipImage::validate(b"NOPE1234", 0),
             Err(EmbedError::InvalidMagic)
         );
+    }
+
+    #[test]
+    fn channel_slots_run_out_at_max_channels_and_come_back_when_both_ends_close() {
+        let mut t = ChanTable::new();
+        for i in 0..MAX_CHANNELS as u64 {
+            t.new_pair(2 * i + 1, 2 * i + 2).unwrap();
+        }
+        assert_eq!(
+            t.new_pair(1000, 1001),
+            Err(ERRNO_EAGAIN),
+            "every channel slot is taken"
+        );
+        // Closing only one end keeps the channel alive; closing both frees the slot.
+        t.close_end(1);
+        assert_eq!(t.new_pair(1000, 1001), Err(ERRNO_EAGAIN));
+        t.close_end(2);
+        t.new_pair(1000, 1001).unwrap();
+    }
+
+    #[test]
+    fn timers_fire_in_due_order_with_arrival_order_breaking_ties() {
+        let mut t = ChanTable::new();
+        t.new_pair(1, 2).unwrap();
+        // Each timer holds a sender: give the channel enough of them.
+        t.chans[0].live_tx = 8;
+        for (due, tag) in [(30, b'c'), (10, b'a'), (20, b'b'), (10, b'A'), (40, b'd')] {
+            t.add_timer(due, 0, &[tag]).unwrap();
+        }
+        t.fire_due(25);
+        assert_eq!(
+            &t.data[..t.data_len],
+            b"aAb",
+            "due order, then the order they were armed in"
+        );
+        assert_eq!(t.n_timers, 2);
+        assert_eq!(t.timers[0].due, 30);
+    }
+
+    #[test]
+    fn a_timer_heap_holds_max_timers_and_refuses_one_more() {
+        let mut t = ChanTable::new();
+        t.new_pair(1, 2).unwrap();
+        for i in 0..MAX_TIMERS {
+            t.add_timer(i as i64, 0, b"x").unwrap();
+        }
+        assert_eq!(t.add_timer(0, 0, b"x"), Err(ERRNO_ENOBUFS));
+        assert_eq!(
+            t.add_timer(0, 0, &[0; TIMER_MSG_BYTES + 1]),
+            Err(ERRNO_ENOBUFS)
+        );
+    }
+
+    #[test]
+    fn a_send_wakes_one_waiter_and_end_of_stream_wakes_all() {
+        let mut t = ChanTable::new();
+        t.new_pair(1, 2).unwrap();
+        t.dup(2, 3, false).unwrap();
+        t.wait(1, 0);
+        t.wait(2, 0);
+        t.send(1, b"m").unwrap();
+        assert_eq!(&t.wakes[..t.n_wakes], &[1], "first in, first woken");
+        t.n_wakes = 0;
+        t.close_end(1);
+        assert_eq!(&t.wakes[..t.n_wakes], &[2], "the one still waiting");
+        // With the last Tx gone, every waiter is woken to see end of stream.
+        let mut t = ChanTable::new();
+        t.new_pair(1, 2).unwrap();
+        t.wait(1, 0);
+        t.wait(2, 0);
+        t.close_end(1);
+        assert_eq!(&t.wakes[..t.n_wakes], &[1, 2]);
     }
 }

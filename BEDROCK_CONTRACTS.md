@@ -673,6 +673,8 @@ Today the device VM is recursive Rust. `run_frame` calls itself for `Call`, `Par
 
 #### Phase 2: cooperative tasks, channels and timers on the device
 
+> **2a shipped:** tasks, `Bytes` channels (incl. `rx_dup`), `chan_send_after` timers, `idle_until`, the deadlock rule and shared fuel (`tests/phase23_v014_device_sched_embed.rs`). Limits are `pub const`s in `binaric-embed`: `MAX_TASKS = 8` (root included), `MAX_CHANNELS = 8`, `MAX_QUEUED_MSGS = 16` over a `CHAN_QUEUE_BYTES = 512` heap, `MAX_TIMERS = 8`, `MAX_LIVE_TOKENS = 32`. Each spawned task owns a fixed 1/`MAX_TASKS` slice of the registers, byte arena and sum pool; overrunning it fails that task alone. A compacting collector runs at loop back-edges and calls when a slice is over half full, so a receive loop runs indefinitely in bounded memory (the pre-v0.14 VM leaked in every `theta`). The firmware's `idle_until` busy-waits; light sleep is a follow-up, because the board's USB-Serial-JTAG console drops in light sleep. ESP32-S3 text +15.3 KB over phase 1; RV32 `ctrl_1000` −2.8%. **2b** (carrying `Tx:F` and typed `Tx<T>` channels on the device) is next.
+
 With frames resumable, a task is just a frame stack. The VM holds up to `MAX_TASKS` of them (proposed 8, a build-time const like the other `MAX_*`) in fixed arrays: no allocator, as now.
 
 - **`spawn` makes a task** instead of running the target inline: a new frame stack, made ready. `EAGAIN` at `MAX_TASKS`, the same answer a std host gives at its task limit.

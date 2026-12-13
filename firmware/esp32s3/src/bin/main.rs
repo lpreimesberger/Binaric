@@ -397,6 +397,21 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
     fn mono_now_ns(&mut self) -> i64 {
         Instant::now().duration_since_epoch().as_micros() as i64 * 1_000
     }
+    /// The VM has nothing runnable and a `chan_send_after` timer pending. A plain busy wait
+    /// (`Delay` spins on the same timer `mono_now_ns` reads), deliberately not light sleep:
+    /// the console is USB-Serial-JTAG, which disconnects when the chip light-sleeps. It is not
+    /// charged to the VM's fuel (the VM does not count this call).
+    fn idle_until(&mut self, deadline_ns: i64) {
+        let delay = Delay::new();
+        loop {
+            let left_ns = deadline_ns - self.mono_now_ns();
+            if left_ns <= 0 {
+                break;
+            }
+            // `delay_micros` takes a u32: wait in chunks so a long timer cannot wrap it.
+            delay.delay_micros(((left_ns + 999) / 1_000).min(1_000_000) as u32);
+        }
+    }
     fn file_read(&mut self, dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
         if dir != u16::from(SONGS) {
             return (false, 0, ERRNO_ENXIO);

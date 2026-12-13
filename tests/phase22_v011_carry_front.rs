@@ -716,7 +716,15 @@ fn v11_default_hosts_enosys_on_three_engines_every_kind() {
         )
         .unwrap();
         let r_e = embed_outputs_to_host(&xip, &eo).unwrap();
-        assert_eq!(r_e, r_i, "{kind}");
+        // The plain `chan_send_after` (result 2) is a real op on the embed VM since v0.14
+        // phase 2a: the Tx handed in is a host argument, not a channel the VM opened, so it
+        // answers EBADF (9) with the Tx handed back, where the std default host says ENOSYS.
+        // Every carrying op still answers ENOSYS until phase 2b.
+        let mut want = r_i.clone();
+        if let HostResult::Sum { fields, .. } = &mut want[2] {
+            fields[1] = HostResult::I64(9);
+        }
+        assert_eq!(r_e, want, "{kind}");
         assert_eq!(binaric_embed::Carry::ALL[i] as usize, i);
     }
 }

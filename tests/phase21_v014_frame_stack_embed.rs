@@ -65,7 +65,11 @@ fn run_once(root: &str, libs: &[String], args: &[EArg<'_>], fuel: u64) -> (Strin
     let bytes = exec_bytes(root);
     let xip = XipImage::validate(&bytes, u64::MAX).expect("root image validates");
     let mut host = EHost::default();
-    let mut scratch: VmScratch<128, 1024> = VmScratch::new();
+    // v0.14 phase 2: each task owns 1/MAX_TASKS of the register file and arena, so the task
+    // scenarios (a task seven calls deep needs 30 registers) run on a scratch big enough for
+    // that slice. The non-spawn scenarios do not care about capacity: their numbers are
+    // unchanged from the recursive VM.
+    let mut scratch: VmScratch<256, 2048> = VmScratch::new();
     let r = embed_exec(
         &xip,
         args,
@@ -295,8 +299,10 @@ fn scenarios() -> Vec<(String, String, Vec<String>, Vec<EArg<'static>>)> {
         "(%y (prim add %five %five))".into(),
         vec![],
     ));
-    // The task is depth 1: it can call 7 deep, the 8th callee is one too many.
-    for callees in [7, 8] {
+    // A task has its own frame stack (phase 2): its base frame plus 8 callees fit, the 9th
+    // callee is one too many. (Before phase 2 a task stacked on its spawner's frames, so the
+    // limit was 7 callees.)
+    for callees in [7, 8, 9] {
         let libs = chain_libs(callees);
         let top = hex(libs.last().unwrap());
         push(spawn_case(
@@ -403,27 +409,31 @@ const GOLDEN: &[(&str, &str)] = &[
     ),
     (
         "task ok",
-        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=9 calls=0 regs=9 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=07466173142051cd"#,
+        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=9 calls=0 regs=5 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=806371a2649d8eb9"#,
     ),
     (
         "task calls 7 deep",
-        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=36 calls=7 regs=30 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=ff6d8efcbaaa4907"#,
+        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=36 calls=7 regs=25 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=d9187776ac9d26fc"#,
     ),
     (
         "task calls 8 deep",
-        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=22 calls=8 regs=30 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[(0, CallDepthExceeded { pc: 0 })] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=444a9e6d3e2fedb6"#,
+        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=40 calls=8 regs=28 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=57f5faad504011b4"#,
+    ),
+    (
+        "task calls 9 deep",
+        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=24 calls=9 regs=28 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[(0, CallDepthExceeded { pc: 0 })] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=e29ec93db7696e04"#,
     ),
     (
         "task: call in par branch fails",
-        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=10 calls=2 regs=13 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[(0, CalleeNotFound)] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=80a47ccc4368c189"#,
+        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=10 calls=2 regs=8 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[(0, CalleeNotFound)] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=75182a7b50f2924f"#,
     ),
     (
         "task: call in par branch ok",
-        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=22 calls=3 regs=20 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=c91a347f2153d209"#,
+        r#"[Cap(Sched), Sum { variants: [[], [Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=22 calls=3 regs=15 str=1 | lines=["a", "b"] reclaimed=[Stdout] failures=[] | min_fuel=1 below=Err(OutOfFuel { pc: 3 }) | sweep=dc66e540fd0ca858"#,
     ),
     (
         "nested spawn, inner fails",
-        r#"[Cap(Sched), Sum { variants: [[], [Cap(Sched), Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=10 calls=2 regs=19 str=4 | lines=["deep"] reclaimed=[Stdout, Sched] failures=[(1, CalleeNotFound)] | min_fuel=1 below=Err(OutOfFuel { pc: 1 }) | sweep=4128858d9aff1bc2"#,
+        r#"[Cap(Sched), Sum { variants: [[], [Cap(Sched), Cap(Stdout), Str, I64]], tag: 0, fields: [] }] | instrs=10 calls=2 regs=8 str=4 | lines=["deep"] reclaimed=[Sched, Stdout] failures=[(1, CalleeNotFound)] | min_fuel=1 below=Err(OutOfFuel { pc: 1 }) | sweep=4103553dd743f5a4"#,
     ),
 ];
 
@@ -431,10 +441,15 @@ const GOLDEN: &[(&str, &str)] = &[
 fn frame_stack_changes_nothing_a_program_can_see() {
     let all = scenarios();
     assert_eq!(all.len(), GOLDEN.len());
+    let mut diffs = Vec::new();
     for ((name, root, libs, args), (gname, want)) in all.iter().zip(GOLDEN) {
         assert_eq!(name, gname);
-        assert_eq!(&fingerprint(root, libs, args), want, "{name}");
+        let got = fingerprint(root, libs, args);
+        if &got != want {
+            diffs.push(format!("{name}\n  want {want}\n  got  {got}"));
+        }
     }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
 }
 
 /// Host that records how deep the native stack is whenever the program writes to stdout.
@@ -460,6 +475,10 @@ impl EmbedHost for SpHost {
 
 /// Native stack the VM holds while a program prints from `frames` frames down.
 fn stack_at_print(root: &str, libs: &[String]) -> usize {
+    stack_at_print_with(root, libs, &[EArg::Cap(ERes::Stdout)])
+}
+
+fn stack_at_print_with(root: &str, libs: &[String], eargs: &[EArg<'_>]) -> usize {
     let lib_bytes: Vec<Vec<u8>> = libs.iter().map(|s| exec_bytes(s)).collect();
     let xips: Vec<XipImage<'_>> = lib_bytes
         .iter()
@@ -467,16 +486,18 @@ fn stack_at_print(root: &str, libs: &[String]) -> usize {
         .collect();
     let bytes = exec_bytes(root);
     let xip = XipImage::validate(&bytes, u64::MAX).unwrap();
+    // The scratch is static memory on a device: measure from just below it, so what is left is
+    // the VM's own native stack.
+    let mut scratch: VmScratch<256, 1024> = VmScratch::new();
     let here = 0u8;
     let base = std::hint::black_box(&here) as *const u8 as usize;
     let mut host = SpHost {
         base,
         used: Vec::new(),
     };
-    let mut scratch: VmScratch<128, 1024> = VmScratch::new();
     embed_exec(
         &xip,
-        &[EArg::Cap(ERes::Stdout)],
+        eargs,
         &mut host,
         &SliceResolver(&xips),
         &mut scratch,
@@ -533,6 +554,29 @@ fn native_stack_does_not_grow_with_call_depth() {
     // Slack for alignment only; before phase 1 each level cost over a kilobyte.
     assert!(deep <= shallow + 64, "{shallow} B vs {deep} B");
     assert!(par_deep <= shallow + 64, "{shallow} B vs {par_deep} B");
+}
+
+/// A task eight calls deep: the scheduler (with its table of tasks) is on the native stack
+/// too, but only once a program spawns or parks, and the depth is still in the frame stacks.
+#[test]
+fn native_stack_with_a_task_eight_calls_deep() {
+    let (r2, l2) = print_chain(2);
+    let shallow = stack_at_print(&r2, &l2);
+    let (task, mut libs) = print_chain(9);
+    let root = format!(
+        r#"(program [io sched] ((%s (cap sched)) (%o (cap stdout))) -> ((cap sched) (sum () ((cap stdout) i64)))
+  ((%s1 %sp) (spawn #{} [io] ((cap stdout)) %s %o))
+  (results %s1 %sp))"#,
+        hex(&task)
+    );
+    libs.push(task);
+    let in_task = stack_at_print_with(&root, &libs, &SCHED_OUT);
+    println!("native stack at print: no task {shallow} B, task 8 calls deep {in_task} B");
+    // Eight task slots of frame stacks and the scheduler state: a fixed cost, not per call.
+    // (Release builds only: debug frames are not comparable.)
+    if !cfg!(debug_assertions) {
+        assert!(in_task <= shallow + 8192, "{shallow} B vs {in_task} B");
+    }
 }
 
 /// `Return` costs no fuel: a chain of eight calls runs on exactly eight units, and one fewer

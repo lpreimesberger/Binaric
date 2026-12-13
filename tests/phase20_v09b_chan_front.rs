@@ -526,7 +526,14 @@ fn v09b_default_hosts_answer_enosys_on_three_engines() {
     )
     .unwrap();
     let r_e = embed_outputs_to_host(&xip, &eo).unwrap();
-    assert_eq!(r_e, r_i);
+    // Since v0.14 phase 2a the embed VM runs `Bytes` channels itself (the host trait no longer
+    // carries them), so the program's send/recv succeeds there: the received message, "hi",
+    // and a zero errno. The std default host still answers ENOSYS (r_i above); everything the
+    // channel ops do not touch agrees.
+    assert_eq!(r_e[..4], r_i[..4]);
+    assert_eq!(r_e[4], HostResult::Bool(true));
+    assert_eq!(r_e[5], HostResult::Bytes(b"hi".to_vec()));
+    assert_eq!(r_e[6], HostResult::I64(0));
 }
 
 #[test]

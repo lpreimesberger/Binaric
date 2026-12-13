@@ -28,7 +28,7 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 | Feature | interp / BIRC on `OsHost` | `no_std` VM (ESP32) | LLVM |
 | :--- | :--- | :--- | :--- |
 | `par` | concurrent | sequential; stops at the first failing branch | refuses |
-| `Bytes` channels, `spawn` | concurrent, deadlock detection | tasks run inline; channels `ENOSYS` | refuses |
+| `Bytes` channels, `spawn`, timers | concurrent, deadlock detection | cooperative tasks, in-VM channels and timers (v0.14 phase 2a) | refuses |
 | env / proc | real | `ENOSYS` | refuses |
 | carrying channels, timers | real | `ENOSYS` | refuses |
 | `rx_dup` (shared receive queues) | real | `ENOSYS` | refuses |

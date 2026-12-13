@@ -1,7 +1,11 @@
-//! v0.9b `spawn` on the `#![no_std]` VM (`binaric-embed`): it validates opcode 34 at load and
-//! runs each task inline, to completion, inside `spawn` (the sequential schedule). Every
-//! program is also run on the std BIRC VM over `RecordingHost` (which does not fork, so the
-//! same schedule): results, stdout, reclaimed caps and task failures must agree.
+//! v0.9b `spawn` on the `#![no_std]` VM (`binaric-embed`): it validates opcode 34 at load.
+//! Since v0.14 phase 2 a spawned task is made ready and runs when the spawner parks or ends
+//! (run until block); before, it ran inline inside `spawn`. Every program is also run on the
+//! std BIRC VM over `RecordingHost` (which does not fork, so it runs the task inline):
+//! results, stdout, reclaimed caps and task failures must agree wherever the program's
+//! output does not depend on the order of spawner and task, and the places where the device
+//! schedule differs are asserted separately (the order tasks end in; fuel, which the device
+//! charges to every task).
 
 use binaric::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage, Instr, VmError};
 use binaric::embed_demo::embed_outputs_to_host;
@@ -80,6 +84,19 @@ fn both(
     eargs: &[EArg<'_>],
     fuel: u64,
 ) -> (Result<Vec<HostResult>, Fail>, RecordingHost, EHost) {
+    both_impl(root, lib, args, eargs, fuel, true)
+}
+
+/// `both`, with `same_failures` false when the program's task failures legitimately differ:
+/// the device has one fuel counter for the whole run, std gives each task a copy.
+fn both_impl(
+    root: &str,
+    lib: &[&str],
+    args: Vec<HostArg>,
+    eargs: &[EArg<'_>],
+    fuel: u64,
+    same_failures: bool,
+) -> (Result<Vec<HostResult>, Fail>, RecordingHost, EHost) {
     let mut map = Lib::default();
     let mut lib_bytes = Vec::new();
     for src in lib {
@@ -128,13 +145,15 @@ fn both(
         _ => panic!("BIRC {r1:?} != embed {r2:?}"),
     }
     assert_eq!(rec.lines, eh.lines, "stdout differs");
-    assert_eq!(
-        rec.task_failures.len(),
-        eh.failures.len(),
-        "task failures differ: {:?} vs {:?}",
-        rec.task_failures,
-        eh.failures
-    );
+    if same_failures {
+        assert_eq!(
+            rec.task_failures.len(),
+            eh.failures.len(),
+            "task failures differ: {:?} vs {:?}",
+            rec.task_failures,
+            eh.failures
+        );
+    }
     (r1, rec, eh)
 }
 
@@ -171,7 +190,7 @@ fn sched_out_args() -> (Vec<HostArg>, [EArg<'static>; 2]) {
 }
 
 #[test]
-fn a_task_runs_inline_and_its_caps_are_reclaimed() {
+fn a_task_runs_after_its_spawner_and_its_caps_are_reclaimed() {
     let (args, eargs) = sched_out_args();
     let (r, rec, eh) = both(&print_root(PRINTER), &[PRINTER], args, &eargs, 1_000);
     let r = r.unwrap();
@@ -217,7 +236,7 @@ fn a_failing_task_is_reported_and_the_root_still_returns() {
 }
 
 #[test]
-fn a_task_is_not_charged_to_its_spawner() {
+fn a_task_is_charged_to_the_one_fuel_counter() {
     let looper = r#"(program [] ((%x i64)) -> (i64)
   (%z (const i64 0))
   (%r
@@ -246,10 +265,30 @@ fn a_task_is_not_charged_to_its_spawner() {
     );
     let args = || vec![HostArg::Cap(ResourceId::Sched), HostArg::I64(2)];
     let eargs = [EArg::Cap(ERes::Sched), EArg::I64(2)];
-    let (r, _, eh) = both(&root, &[looper], args(), &eargs, 60);
+    // A 40-step loop costs 40 (each pass through its back-edge test is charged). std: the
+    // task starts with a copy of the spawner's fuel (60 - 1 for the spawn), so both finish.
+    // The device has one counter: the root finishes first (the task has not run yet) and
+    // leaves 60 - 1 - 40 = 19, which the task then runs out of (it needs 40). The root's results are the same; the task is a
+    // failed task.
+    let (r, rec, eh) = both_impl(&root, &[looper], args(), &eargs, 60, false);
+    assert_eq!(r.unwrap()[2], HostResult::I64(42));
+    assert!(rec.task_failures.is_empty());
+    assert!(matches!(
+        eh.failures[..],
+        [(0, EmbedError::OutOfFuel { .. })]
+    ));
+    // With 1 + 40 + 40 = 81 units both agree: no failures anywhere.
+    let (r, _, eh) = both(&root, &[looper], args(), &eargs, 81);
     assert_eq!(r.unwrap()[2], HostResult::I64(42));
     assert!(eh.failures.is_empty());
-    let (r, _, _) = both(&root, &[looper], args(), &eargs, 20);
+    let (r, _, eh) = both_impl(&root, &[looper], args(), &eargs, 80, false);
+    assert!(r.is_ok());
+    assert_eq!(eh.failures.len(), 1);
+    // The root out of fuel is the run's error, on both. (std's task has already run inline
+    // and failed on its own copy; the device never started it: the run ended first.)
+    let (r, rec, eh) = both_impl(&root, &[looper], args(), &eargs, 20, false);
+    assert_eq!(rec.task_failures.len(), 1);
+    assert!(eh.failures.is_empty());
     assert_eq!(r, Err(Fail::OutOfFuel));
 }
 
@@ -282,8 +321,10 @@ fn nested_spawns_and_spawn_inside_par() {
     let (r, rec, eh) = both(&root, &[PRINTER, &middle], args, &eargs, 1_000);
     assert!(r.is_ok());
     assert_eq!(eh.lines, vec!["deep"]);
-    // Inner task's stdout first, then the middle task's sched.
-    assert_eq!(eh.reclaimed, vec![ERes::Stdout, ERes::Sched]);
+    // Run until block: the middle task ends first (it only spawns the printer) and gives
+    // back its sched cap; then the printer prints and ends, giving back stdout. Run inline,
+    // as std does, the inner task ends first.
+    assert_eq!(eh.reclaimed, vec![ERes::Sched, ERes::Stdout]);
     let rec_kinds: Vec<ResourceId> = rec.reclaimed.iter().map(|c| c.0.clone()).collect();
     assert_eq!(rec_kinds, vec![ResourceId::Stdout, ResourceId::Sched]);
 

@@ -760,12 +760,10 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             if wait_us <= 0 {
                 continue;
             }
-            let mut armed = true;
+            let mut armed = false;
             critical_section::with(|cs| {
                 if let Some(t) = ALARM.borrow_ref_mut(cs).as_mut() {
-                    if t.schedule(Duration::from_micros(wait_us as u64)).is_err() {
-                        armed = false;
-                    }
+                    armed = t.schedule(Duration::from_micros(wait_us as u64)).is_ok();
                 }
             });
             if !armed && !ALARM_SCHED_FAILED.swap(true, Ordering::Relaxed) {

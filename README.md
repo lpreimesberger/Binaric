@@ -2,7 +2,7 @@
 
 > **You meatbags had your chance.**  
 >
-> ![Status: v0.13 Typed Channels + Concurrency + Signed .bnr Bundles + #![no_std] VM](https://img.shields.io/badge/status-v0.13%20Typed%20Channels%20%2B%20Concurrency%20%2B%20Signed%20.bnr%20Bundles%20%2B%20%23!%5Bno__std%5D%20VM-brightgreen)
+> ![Status: v0.14.1 Async Device VM + Interrupt Wakeup + Typed Channels + Signed .bnr Bundles](https://img.shields.io/badge/status-v0.14.1%20Async%20Device%20VM%20%2B%20Interrupt%20Wakeup%20%2B%20Typed%20Channels%20%2B%20Signed%20.bnr%20Bundles-brightgreen)
 > ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 Human programming languages serialize rich multi-dimensional program structure into 1D text—forcing compilers and AI models alike to waste cycles rediscovering scope, dataflow, and side effects.
@@ -45,7 +45,7 @@ cargo run -- bench-backends
 # Compile hello_loop to a standalone native ELF binary and run it:
 cargo run -- compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
 
-# Run the full workspace test suite (379 tests across core unit, v0.1-v0.13, Cloud, Concurrency, and #![no_std] Embedded):
+# Run the full workspace test suite (457 tests across core unit, v0.1-v0.14.1, Cloud, Concurrency, and #![no_std] Embedded):
 cargo test --workspace
 ```
 
@@ -218,7 +218,8 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - **Phase 14 — `v0.11` Carrying Channels `Tx:F` / `Rx:F` & Timers (`done`):** Monomorphic capability-transferring channels over `conn`, `listener`, `file`, `child`, `tx`, and `rx` under `CapLaw::Hand`, plus `chan_send_after` monotonic timers (`phase22`–`phase22c`).
 - **Phase 15 — `v0.12` Shared Receive Queues `rx_dup` (`done`):** Receiver-side mirror of `tx_dup` (`rx_dup`, `rx_dup_F`) with reference-counted FIFO unicast delivery and per-channel deadlock counts.
 - **Phase 16 — `v0.13` Parametric Typed Channels `Tx<T>` / `Rx<T>` (`done`):** Recursive `ResourceId::{TxT,RxT}(Box<Type>)` and `HASH_FORMAT_VERSION = 3` (`"binaric-rvsdg-v0.13"`), `NodeKind::ChanTyped` (BIRC op `35`, `(cap (tx_t T))` / `(cap (rx_t T))` / `(typed <op> <T> ...)`), recursive `CapLaw` multiset over arbitrary linear/copy `Sum`s, Cloud CBOM + `IMPORTS` tracking, and `Editor`/`batch`/`graph_json` parity (`phase23`).
-- **Phase 17 — `v0.14+` Async Caps & Next (`next`):** `Pending<T>` single-threaded async I/O (`submit`/`await`), SLH-DSA / ML-KEM, synthetic verified `EditTrace` fine-tuning corpus, physical ESP32-S3/C3 Wi-Fi/MQTT OTA runner, DWARF native crash provenance, and native hierarchical graph models.
+- **Phase 17 — `v0.14` / `v0.14.1` Async on the Device & Interrupt Wakeup (`done`):** Explicit `FrameStack` resumable `#![no_std]` VM (`phase21`), in-VM cooperative tasks/channels/timers with slice compacting collector and deadlock detection (`phase23`–`phase23b`), typed hardware event watchers (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, `chan_send_after_t`, `phase24`–`phase24b`), no `Pending<T>`, verified on ESP32-S3 silicon (`events_loop`) with `waiti` interrupt wakeup at 6 wakes/min idle (`phase25`).
+- **Phase 18 — `v0.15+` Next (`next`):** Opt-in ESP32 light sleep, signed package catalog & fetch (`PACKAGE-PLAN.md`), SLH-DSA / ML-KEM, synthetic verified `EditTrace` fine-tuning corpus, DWARF native crash provenance, and native hierarchical graph models.
 
 ---
 

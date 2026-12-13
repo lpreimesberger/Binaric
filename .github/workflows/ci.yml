@@ -36,6 +36,12 @@ jobs:
       - name: Clippy (warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check binaric-embed (no_std)
+        run: cargo check -p binaric-embed --no-default-features
+
+      - name: Check generated skill guide
+        run: cargo run -- skill --check
+
   # ---------------------------------------------------------------------------
   # Full workspace test suite on Linux. Native LLVM ELF compilation in the
   # tests shells out to `clang`, so install it first.
@@ -148,21 +154,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Espressif toolchain (espup)
+        id: esp-cache
         uses: actions/cache@v4
         with:
-          path: ~/.rustup/toolchains/esp
-          key: esp-toolchain-${{ hashFiles('firmware/esp32s3/Cargo.lock', 'firmware/esp32s3/rust-toolchain.toml') }}
+          path: |
+            ~/.rustup/toolchains/esp
+            ~/export-esp.sh
+          key: esp-toolchain-v1-${{ hashFiles('firmware/esp32s3/rust-toolchain.toml') }}
 
       - name: Cache firmware build artifacts
         uses: actions/cache@v4
         with:
           path: firmware/esp32s3/target
           key: esp32s3-target-${{ hashFiles('firmware/esp32s3/Cargo.lock', 'firmware/esp32s3/rust-toolchain.toml') }}
+          restore-keys: |
+            esp32s3-target-
 
       - name: Install espup
+        if: steps.esp-cache.outputs.cache-hit != 'true'
         run: cargo install espup --locked
 
       - name: Install Espressif toolchain for ESP32-S3
+        if: steps.esp-cache.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.MAH_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
         run: espup install --targets esp32s3
 
       - name: Clippy (warnings denied)

@@ -20,7 +20,10 @@ use binaric::edit::{
 use binaric::embed_demo::run_embed_cli;
 use binaric::fastpath::fastpath_table;
 use binaric::graph_json;
-use binaric::hash::{canonicalize_and_hash, CommittedProgram};
+use binaric::hash::{
+    canonicalize_and_hash, decode_canonical_bytes, CommittedProgram, HASH_DOMAIN_TAG,
+    HASH_FORMAT_VERSION,
+};
 use binaric::hello_loop_trace;
 use binaric::interp::{
     exec, exec_with_resolver, EmptyResolver, HostArg, HostResult, InterpError, NetPolicy,
@@ -94,6 +97,7 @@ fn run_cli() -> Result<(), String> {
         Some("session") => cmd_session(&args[2..]),
         Some("store") => cmd_store(&args[2..]),
         Some("diff") => cmd_diff(&args[2..]),
+        Some("git") => cmd_git(&args[2..]),
         Some("bundle") => cmd_bundle(&args[2..]),
         Some("device") => cmd_device(&args[2..]),
         Some("ota") => cmd_ota(&args[2..]),
@@ -123,6 +127,7 @@ fn usage() -> String {
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
         "  binaric store <put|list|show|run|propagate|migrate|upgrade-layout|gc|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
         "  binaric diff <old> <new> [--format text|markdown|json] [--sexpr] [--deny-effect-widening] [--store <dir>]",
+        "  binaric git <init|textconv|help> ...",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -279,6 +284,273 @@ fn build_diff_snapshot(arg: &str, store_dir: Option<&Path>) -> Result<Snapshot, 
     }
     // Otherwise: a git ref in the current repo.
     snapshot_from_git_ref(Path::new("."), arg)
+}
+
+fn git_help() -> String {
+    [
+        "binaric git commands:",
+        "  binaric git init [--store <dir>] [--upgrade]",
+        "  binaric git textconv <path>",
+        "",
+        "binaric git init:",
+        "  Initializes <store> (default .binaric) in layout v2, or upgrades a v1",
+        "  manifest.json store with --upgrade. Appends recommended .gitignore entries",
+        "  (.binaric/objects/*.sexpr, .binaric/history/, target/binaric/) and .gitattributes",
+        "  entries (.bin and .bnr as binary with diff=binaric; .ref as text eol=lf) idempotently,",
+        "  and sets the local git config diff.binaric.textconv = \"binaric git textconv\".",
+        "",
+        "binaric git textconv:",
+        "  Git invokes this with a temporary blob path; decoding depends strictly on the",
+        "  file's bytes (no sibling objects/ lookup from a temp path).",
+        "  .bin -> canonical object: 2-line header (hash, effects) + print_program",
+        "  .bnr -> bundle inspect summary (roots, effects, entry caps, contracts, signatures)",
+        "  .ref -> raw 64-hex hash line",
+    ]
+    .join("\n")
+}
+
+fn cmd_git(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("help") | Some("--help") | Some("-h") | None => {
+            println!("{}", git_help());
+            Ok(())
+        }
+        Some("init") => cmd_git_init(&args[1..]),
+        Some("textconv") => cmd_git_textconv(&args[1..]),
+        Some(other) => Err(format!("unknown git subcommand '{other}'\n{}", git_help())),
+    }
+}
+
+fn cmd_git_init(args: &[String]) -> Result<(), String> {
+    let mut store_dir = PathBuf::from(".binaric");
+    let mut upgrade = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                let dir = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--store requires a directory path".to_string())?;
+                store_dir = PathBuf::from(dir);
+                i += 2;
+            }
+            "--upgrade" => {
+                upgrade = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag '{other}'\n{}", git_help())),
+        }
+    }
+
+    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+    if upgrade {
+        store.upgrade_layout().map_err(|e| e.to_string())?;
+    } else {
+        store.init_v2().map_err(|e| e.to_string())?;
+    }
+
+    let store_str = store_dir.to_string_lossy().to_string();
+    let gitignore_entries = [
+        format!("{store_str}/objects/*.sexpr"),
+        format!("{store_str}/history/"),
+        "target/binaric/".to_string(),
+    ];
+    let gitignore_lines: Vec<&str> = gitignore_entries.iter().map(String::as_str).collect();
+    let gi_added = ensure_gitignore_lines(Path::new(".gitignore"), &gitignore_lines)?;
+
+    let gitattr_entries = [
+        (
+            format!("{store_str}/objects/*.bin"),
+            "-text diff=binaric".to_string(),
+        ),
+        ("*.bnr".to_string(), "-text diff=binaric".to_string()),
+        (
+            format!("{store_str}/names/*.ref"),
+            "text eol=lf".to_string(),
+        ),
+    ];
+    let ga_added = ensure_gitattributes_entries(Path::new(".gitattributes"), &gitattr_entries)?;
+
+    let textconv_status = configure_textconv();
+
+    let mut out = String::new();
+    out.push_str("binaric git init\n");
+    out.push_str(&format!("  store:        {store_str} (layout v2)\n"));
+    out.push_str(&format!(
+        "  .gitignore:   {} new entr{}\n",
+        gi_added,
+        if gi_added == 1 { "y" } else { "ies" }
+    ));
+    out.push_str(&format!(
+        "  .gitattributes: {} new entr{}\n",
+        ga_added,
+        if ga_added == 1 { "y" } else { "ies" }
+    ));
+    out.push_str(&format!("  textconv:     {textconv_status}\n"));
+    out.push_str(&format!(
+        "  note:         {store_str}/history/ is gitignored; fresh clones start with an empty local @prev\n"
+    ));
+    out.push_str("  collaborators: git config diff.binaric.textconv \"binaric git textconv\"\n");
+    print!("{out}");
+    Ok(())
+}
+
+fn cmd_git_textconv(args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err("usage: binaric git textconv <path>".to_string());
+    }
+    let path = &args[0];
+    let bytes = fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    print!("{}", textconv_bytes(&bytes)?);
+    Ok(())
+}
+
+/// Decodes a blob strictly from its bytes (Git passes a temp path, not the repo path).
+fn textconv_bytes(bytes: &[u8]) -> Result<String, String> {
+    if is_bundle_bytes(bytes) {
+        let bundle = Bundle::from_bytes(bytes).map_err(|e| e.to_string())?;
+        return Ok(textconv_bundle_summary(&bundle));
+    }
+    if bytes.starts_with(HASH_DOMAIN_TAG) {
+        let prog = decode_canonical_bytes(HASH_FORMAT_VERSION, bytes).map_err(|e| e.to_string())?;
+        let hash_hex: String = blake3::hash(bytes)
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let fx = format_effect_names(prog.declared_effects);
+        let fx_s = if fx.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", fx.join(", "))
+        };
+        let mut out = format!("; hash: {hash_hex}\n; effects: {fx_s}\n");
+        out.push_str(&print_program(&prog));
+        return Ok(out);
+    }
+    if let Some(hash) = parse_ref_bytes(bytes) {
+        return Ok(format!("{hash}\n"));
+    }
+    Err("unrecognized textconv content (not .bin, .bnr, or .ref bytes)".to_string())
+}
+
+fn parse_ref_bytes(bytes: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(bytes).ok()?.trim_end();
+    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn textconv_bundle_summary(bundle: &Bundle) -> String {
+    let report = bundle.inspect_report();
+    let mut out = String::new();
+    out.push_str(&format!("; bundle: {}\n", report.bundle_id));
+    out.push_str(&format!("; signature: {}\n", report.signature_status));
+    for root in &report.roots {
+        let fx = format_effect_names(root.imports.effects);
+        let fx_s = if fx.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", fx.join(", "))
+        };
+        let caps = if root.imports.entry_caps.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", root.imports.entry_caps.join(", "))
+        };
+        let contracts = if root.imports.contracts.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[{}]", root.imports.contracts.join(", "))
+        };
+        out.push_str(&format!("root {} {}\n", root.name, root.hash.to_hex()));
+        out.push_str(&format!("  effects: {fx_s}\n"));
+        out.push_str(&format!("  entry_caps: {caps}\n"));
+        out.push_str(&format!("  contracts: {contracts}\n"));
+    }
+    if !report.names.is_empty() {
+        out.push_str("; names:\n");
+        for n in &report.names {
+            out.push_str(&format!("  {} {}\n", n.name, n.hash.to_hex()));
+        }
+    }
+    out
+}
+
+fn ensure_gitignore_lines(path: &Path, lines: &[&str]) -> Result<usize, String> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing_lines: Vec<&str> = existing.lines().map(str::trim_end).collect();
+    let mut out = existing.clone();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let mut added = 0usize;
+    for line in lines {
+        if existing_lines.iter().any(|l| l == line) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        added += 1;
+    }
+    if added > 0 {
+        fs::write(path, &out).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
+    Ok(added)
+}
+
+fn ensure_gitattributes_entries(
+    path: &Path,
+    entries: &[(String, String)],
+) -> Result<usize, String> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing_patterns: Vec<&str> = existing
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    let mut out = existing.clone();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let mut added = 0usize;
+    for (pattern, attrs) in entries {
+        if existing_patterns.contains(&pattern.as_str()) {
+            continue;
+        }
+        out.push_str(&format!("{pattern} {attrs}\n"));
+        added += 1;
+    }
+    if added > 0 {
+        fs::write(path, &out).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
+    Ok(added)
+}
+
+fn configure_textconv() -> String {
+    let in_repo = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !in_repo {
+        return "(skipped: not inside a git repository)".to_string();
+    }
+    match Command::new("git")
+        .args([
+            "config",
+            "--local",
+            "diff.binaric.textconv",
+            "binaric git textconv",
+        ])
+        .status()
+    {
+        Ok(status) if status.success() => {
+            "git config --local diff.binaric.textconv = \"binaric git textconv\"".to_string()
+        }
+        Ok(_) => "(git config failed)".to_string(),
+        Err(e) => format!("(git config failed: {e})"),
+    }
 }
 
 fn session_help() -> String {
@@ -4224,4 +4496,157 @@ fn cmd_cloud_demo() -> Result<(), String> {
 
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn pure_committed() -> CommittedProgram {
+        let src = r#"(program [] () -> (i64)
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%sum (prim add %one %two))
+  (results %sum))"#;
+        let prog = parse_program(src).expect("parse pure program");
+        canonicalize_and_hash(&prog).expect("commit pure program")
+    }
+
+    fn tempdir(label: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("binaric_git_test_{}_{}", label, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn textconv_decodes_bin_bnr_and_ref_from_temp_bytes() {
+        let committed = pure_committed();
+        let hash = SubgraphHash(committed.hash);
+
+        // .bin -> canonical object header + print_program
+        let dir = tempdir("bin");
+        let bin_path = dir.join("blob.bin");
+        fs::write(&bin_path, &committed.canonical_bytes).unwrap();
+        let out = textconv_bytes(&fs::read(&bin_path).unwrap()).unwrap();
+        assert!(
+            out.starts_with(&format!("; hash: {}\n", hash.to_hex())),
+            "bin header: {out}"
+        );
+        assert!(out.contains("; effects: []"), "bin effects: {out}");
+        assert!(out.contains("(prim add"), "bin program: {out}");
+
+        // .bnr -> bundle inspect summary
+        let mut objects = BTreeMap::new();
+        objects.insert(hash, committed.clone());
+        let roots = vec![("add".to_string(), hash)];
+        let bundle_bytes =
+            Bundle::build_with_ancillary_for_test(&roots, &objects, None, None, &[]).unwrap();
+        let bnr_path = dir.join("blob.bnr");
+        fs::write(&bnr_path, &bundle_bytes).unwrap();
+        let out = textconv_bytes(&fs::read(&bnr_path).unwrap()).unwrap();
+        assert!(out.contains("; bundle:"), "bnr summary: {out}");
+        assert!(out.contains("root add "), "bnr root: {out}");
+        assert!(
+            out.contains("; signature: unsigned"),
+            "bnr signature: {out}"
+        );
+
+        // .ref -> raw 64-hex hash line
+        let ref_path = dir.join("blob.ref");
+        fs::write(&ref_path, format!("{}\n", hash.to_hex())).unwrap();
+        let out = textconv_bytes(&fs::read(&ref_path).unwrap()).unwrap();
+        assert_eq!(out.trim(), hash.to_hex(), "ref line: {out}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gitignore_and_gitattributes_are_idempotent() {
+        let dir = tempdir("idempotent");
+        let gi = dir.join(".gitignore");
+        let ga = dir.join(".gitattributes");
+
+        let gi_lines = [
+            ".binaric/objects/*.sexpr",
+            ".binaric/history/",
+            "target/binaric/",
+        ];
+        let gi_lines_ref: Vec<&str> = gi_lines.to_vec();
+        let first = ensure_gitignore_lines(&gi, &gi_lines_ref).unwrap();
+        assert_eq!(first, 3);
+        let second = ensure_gitignore_lines(&gi, &gi_lines_ref).unwrap();
+        assert_eq!(second, 0, "gitignore must be idempotent");
+        assert_eq!(fs::read_to_string(&gi).unwrap().lines().count(), 3);
+
+        let ga_entries = [
+            (
+                ".binaric/objects/*.bin".to_string(),
+                "-text diff=binaric".to_string(),
+            ),
+            ("*.bnr".to_string(), "-text diff=binaric".to_string()),
+            (
+                ".binaric/names/*.ref".to_string(),
+                "text eol=lf".to_string(),
+            ),
+        ];
+        let first = ensure_gitattributes_entries(&ga, &ga_entries).unwrap();
+        assert_eq!(first, 3);
+        let second = ensure_gitattributes_entries(&ga, &ga_entries).unwrap();
+        assert_eq!(second, 0, "gitattributes must be idempotent");
+        assert_eq!(fs::read_to_string(&ga).unwrap().lines().count(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_init_is_idempotent_in_temp_repo() {
+        let dir = tempdir("init");
+        let _ = Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status();
+        let _ = Command::new("git")
+            .args(["config", "user.email", "t@t"])
+            .current_dir(&dir)
+            .status();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(&dir)
+            .status();
+
+        let store_arg = vec!["init".to_string()];
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        cmd_git(&store_arg).unwrap();
+        cmd_git(&store_arg).unwrap();
+        std::env::set_current_dir(&cwd).unwrap();
+
+        let gi = fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert_eq!(gi.lines().count(), 3, ".gitignore: {gi}");
+        assert!(gi.contains(".binaric/objects/*.sexpr"));
+        assert!(gi.contains(".binaric/history/"));
+        assert!(gi.contains("target/binaric/"));
+
+        let ga = fs::read_to_string(dir.join(".gitattributes")).unwrap();
+        assert_eq!(ga.lines().count(), 3, ".gitattributes: {ga}");
+        assert!(ga.contains(".binaric/objects/*.bin -text diff=binaric"));
+        assert!(ga.contains("*.bnr -text diff=binaric"));
+        assert!(ga.contains(".binaric/names/*.ref text eol=lf"));
+
+        assert!(dir.join(".binaric/format.json").exists());
+        let cfg = Command::new("git")
+            .args(["config", "--local", "diff.binaric.textconv"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&cfg.stdout).trim(),
+            "binaric git textconv"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

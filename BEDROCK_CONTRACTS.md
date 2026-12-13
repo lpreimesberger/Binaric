@@ -718,7 +718,7 @@ Phase 1 alone is a VM refactor with a stack win and no surface change, and it ca
 
 #### Interrupt wakeup (v0.14.1, FNK0104 firmware)
 
-**Status: shipped. On the board the halt loop, the alarm and the serial RX interrupt are verified; the BOOT edge interrupt is not yet** (firmware/esp32s3/README.md). This changes only the firmware. The language, the VM, `EmbedHost` and BIRC stay the same, and so do the results programs see. Today `idle_until` busy-spins and polls. Instead, the core halts until an interrupt arrives.
+**Status: shipped and verified on the board: the halt loop, the alarm, the serial RX interrupt and the BOOT edge interrupt** (firmware/esp32s3/README.md). This changes only the firmware. The language, the VM, `EmbedHost` and BIRC stay the same, and so do the results programs see. Today `idle_until` busy-spins and polls. Instead, the core halts until an interrupt arrives.
 
 - **Sources.**
   - **BOOT button:** a GPIO0 `AnyEdge` interrupt.

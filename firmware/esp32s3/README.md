@@ -227,8 +227,9 @@ Interrupt wakeup (v0.14.1): `idle_until` no longer spins. The BOOT button (GPIO0
 On the board (2026-12-13), 4 runs over about 4.5 minutes: every run timed out on schedule
 with about 5,980 halts and the same number of wakes per 60 s, one per 10 ms touch sample.
 The old spin would have run millions of poll passes. All 64 serial pings arrived through
-the RX interrupt. **The BOOT edge interrupt is not verified yet:** nobody pressed the button
-during the soak.
+the RX interrupt. In a later run, 10 BOOT presses and 10 taps came through as
+`gpio=20 touch=20` (`halts=5973`). Every press was a clean down/up pair from the edge
+interrupt, with no bounce duplicates.
 
 The first try panicked after about 28 s inside esp-hal's `Delay` (`Sub failed! Other is not
 before self`): `Delay` subtracts raw `Instant`s, and the timer read stepped back. `idle_until`

@@ -823,7 +823,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.10: env, processes** | `Cap<Env>` + `env_get` (allowlisted, snapshot); `Cap<Proc>`/`Cap<Child>` + `proc_spawn` (allowlisted absolute exe, no shell, explicit environment, stdin/stdout pipes, `child_wait` destroys) |
 | **v0.11: caps over channels, timers** | Carrying channels `Tx:F`/`Rx:F` move one cap per message (`conn listener file child tx rx`) under the new `Hand` law; `chan_send_after` timers; `select` is fan-in, not a primitive |
 | **v0.12-v0.13** | `rx_dup` shared receive queues; typed channels `Tx<T>`/`Rx<T>` (recursive `ResourceId`, hash format 3) |
-| **v0.14: async on the device** | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device with light sleep when idle; hardware events as typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, plus the typed timer `chan_send_after_t`). No `Pending<T>` |
+| **v0.14: async on the device** | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device; `waiti` halt with interrupt wakeup (v0.14.1); light sleep opt-in, later; hardware events as typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, plus the typed timer `chan_send_after_t`). No `Pending<T>` |
 | **later** | more `_watch` sources, GPU |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.

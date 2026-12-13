@@ -915,7 +915,8 @@ fn v07a_widened_caps_linearity_soundness_and_backwards_compat() {
   ((%k1 %ok %sig %err) (bedrock sign_mldsa87 %k %msg))
   (results %k1 %ok %sig %err))"#;
     let committed = compile_src(key_roundtrip_src);
-    let decoded = decode_and_verify_canonical(HASH_FORMAT_VERSION, &committed.canonical_bytes).unwrap();
+    let decoded =
+        decode_and_verify_canonical(HASH_FORMAT_VERSION, &committed.canonical_bytes).unwrap();
     assert_eq!(decoded.hash_hex(), committed.hash_hex());
 
     let printed = print_program(&committed.program);

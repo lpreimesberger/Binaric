@@ -1,7 +1,7 @@
 use crate::check::{check_commit, CheckError};
 use crate::ir::{
-    BedrockId, CapWire, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region,
-    RegionId, ResourceId, SrcPort, SubgraphHash, Type, MAX_PAR_BRANCHES,
+    BedrockId, CapWire, ChanTypedOp, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp,
+    Program, Region, RegionId, ResourceId, SrcPort, SubgraphHash, Type, MAX_PAR_BRANCHES,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -713,6 +713,15 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type) {
     }
 }
 
+/// Content-addressed contract identity for a v0.13 typed-channel op (`op` name + canonical
+/// hash of `msg_ty`, so `chan_send_t` over different message types produce distinct IDs).
+pub fn chan_typed_contract_id(op: ChanTypedOp, msg_ty: &Type) -> String {
+    let mut buf = Vec::new();
+    encode_type(&mut buf, msg_ty);
+    let hash = blake3::hash(&buf);
+    format!("{}#{}", op.base_contract_id(), hash.to_hex())
+}
+
 fn encode_edge(
     out: &mut Vec<u8>,
     src: SrcPort,
@@ -929,10 +938,7 @@ fn decode_type(cursor: &mut ByteCursor<'_>, depth: usize) -> Result<Type, Decode
             let ty = decode_type(cursor, depth + 1)?;
             ResourceId::from_typed_wire(family, &ty)
                 .map(Type::Cap)
-                .ok_or(DecodeError::UnknownParamResource {
-                    family,
-                    param: 0,
-                })
+                .ok_or(DecodeError::UnknownParamResource { family, param: 0 })
         }
         4 => Ok(Type::Bytes),
         7 => Ok(Type::Buf),
@@ -1205,6 +1211,17 @@ fn decode_region(
                     branch_inputs,
                     branch_outputs,
                 }
+            }
+            13 => {
+                let op_byte = cursor.read_u8()?;
+                let op = ChanTypedOp::ALL
+                    .get(op_byte as usize)
+                    .copied()
+                    .ok_or_else(|| {
+                        DecodeError::NonCanonical(format!("unknown ChanTyped op {op_byte}"))
+                    })?;
+                let msg_ty = decode_type(cursor, 0)?;
+                NodeKind::ChanTyped { op, msg_ty }
             }
             other => return Err(DecodeError::UnknownNodeKind(other)),
         };

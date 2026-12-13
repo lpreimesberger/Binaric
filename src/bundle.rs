@@ -279,6 +279,10 @@ pub fn derive_root_imports(
                     contracts.insert(op.contract_id().to_string());
                     effects = effects.union(op.effect());
                 }
+                NodeKind::ChanTyped { op, msg_ty } => {
+                    contracts.insert(crate::hash::chan_typed_contract_id(*op, msg_ty));
+                    effects = effects.union(EffectMask::SCHED);
+                }
                 NodeKind::Call { target, .. } => {
                     if visited.insert(*target) {
                         queue.push_back(*target);
@@ -333,6 +337,10 @@ pub fn derive_root_imports_from_map(
                 NodeKind::PeriphCall { op, .. } => {
                     contracts.insert(op.contract_id().to_string());
                     effects = effects.union(op.effect());
+                }
+                NodeKind::ChanTyped { op, msg_ty } => {
+                    contracts.insert(crate::hash::chan_typed_contract_id(*op, msg_ty));
+                    effects = effects.union(EffectMask::SCHED);
                 }
                 NodeKind::Call { target, .. } => {
                     if visited.insert(*target) {

@@ -6,7 +6,8 @@
 use crate::cloud::format_effect_names;
 use crate::hash::{HASH_DOMAIN_TAG, HASH_FORMAT_VERSION};
 use crate::ir::{
-    spawn_output_types, BedrockId, CapLaw, EffectMask, PeriphOp, PrimOp, ResourceId, Type,
+    chan_typed_cap_law, chan_typed_input_types, chan_typed_output_types, spawn_output_types,
+    BedrockId, CapLaw, ChanTypedOp, EffectMask, PeriphOp, PrimOp, ResourceId, Type,
 };
 use crate::sexpr::format_type;
 use std::fs;
@@ -19,8 +20,8 @@ pub const FIX_END: &str = "<!-- /binaric:fixtures -->";
 
 /// Node heads the stable page must name. Parser atoms that are not heads stay off this list.
 pub const FORM_HEADS: &[&str] = &[
-    "const", "prim", "bedrock", "periph", "call", "gamma", "theta", "match", "inject", "par",
-    "spawn", "seq", "if",
+    "const", "prim", "bedrock", "periph", "typed", "call", "gamma", "theta", "match", "inject",
+    "par", "spawn", "seq", "if",
 ];
 
 const SKILL_TEMPLATE: &str = include_str!("../tools/skill/SKILL.md");
@@ -281,8 +282,13 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
     } else {
         0
     };
+    let typed_n = if allowed(EffectMask::SCHED, filter) {
+        ChanTypedOp::ALL.len()
+    } else {
+        0
+    };
     out.push_str(&format!(
-        "{prims} primops, {bedrock_n} bedrock contracts, {periph_n} peripheral ops.\n\n"
+        "{prims} primops, {bedrock_n} bedrock contracts, {periph_n} peripheral ops, {typed_n} typed-channel ops.\n\n"
     ));
 
     out.push_str("## Types\n\n");
@@ -377,6 +383,34 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         }
         out.push('\n');
     }
+
+    if allowed(EffectMask::SCHED, filter) {
+        out.push_str("## Typed Channels\n\n");
+        out.push_str("Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T)>`.\n\n");
+        out.push_str("| contract | name | T | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+        let copy_ph = Type::Bytes;
+        let lin_ph = Type::Cap(ResourceId::Ota);
+        let subst_ph = |s: String| s.replace("(cap ota)", "<T>").replace("bytes", "<T>");
+        for &op in &ChanTypedOp::ALL {
+            let variants: &[(&str, &Type)] = match op {
+                ChanTypedOp::ChanSendT | ChanTypedOp::ChanRecvT => {
+                    &[("copy", &copy_ph), ("linear", &lin_ph)]
+                }
+                _ => &[("any", &copy_ph)],
+            };
+            for &(kind_label, ph) in variants {
+                let ins = subst_ph(tys(&chan_typed_input_types(op, ph)));
+                let outs = subst_ph(tys(&chan_typed_output_types(op, ph)));
+                let law = subst_ph(format_cap_law(chan_typed_cap_law(op, ph)));
+                out.push_str(&format!(
+                    "| `{}#<T>` | `{}` | {kind_label} | {ins} | {outs} | `sched` | {law} |\n",
+                    op.base_contract_id(),
+                    op.name(),
+                ));
+            }
+        }
+        out.push('\n');
+    }
     out
 }
 
@@ -430,21 +464,33 @@ fn tys(types: &[Type]) -> String {
     }
 }
 
+fn cap_label(res: &ResourceId) -> String {
+    match res {
+        ResourceId::TxT(inner) => format!("tx_t {}", format_type(inner)),
+        ResourceId::RxT(inner) => format!("rx_t {}", format_type(inner)),
+        other => other.name().to_string(),
+    }
+}
+
 fn format_cap_law(law: CapLaw) -> String {
     match law {
         CapLaw::Preserve => "`preserve`".to_string(),
         CapLaw::MintDerived { parent, child } => {
-            format!("`mint {} -> {}`", parent.name(), format_type(&child))
+            format!("`mint {} -> {}`", cap_label(&parent), format_type(&child))
         }
         CapLaw::MintDerived2 { parent, children } => format!(
             "`mint {} -> {}, {}`",
-            parent.name(),
-            children[0].name(),
-            children[1].name()
+            cap_label(&parent),
+            cap_label(&children[0]),
+            cap_label(&children[1])
         ),
-        CapLaw::Destroy { target } => format!("`destroy {}`", target.name()),
+        CapLaw::Destroy { target } => format!("`destroy {}`", cap_label(&target)),
         CapLaw::Hand { keep, give } => {
-            format!("`hand keep {} give {}`", keep.name(), format_type(&give))
+            format!(
+                "`hand keep {} give {}`",
+                cap_label(&keep),
+                format_type(&give)
+            )
         }
     }
 }
@@ -457,6 +503,10 @@ fn resource_rows(filter: Option<EffectMask>) -> Vec<String> {
         .collect();
     if allowed(EffectMask::HW, filter) {
         rows.extend(parameterized_rows());
+    }
+    if allowed(EffectMask::SCHED, filter) {
+        rows.push("(cap (tx_t <T>))".to_string());
+        rows.push("(cap (rx_t <T>))".to_string());
     }
     rows
 }
@@ -702,6 +752,14 @@ mod tests {
         for op in PeriphOp::ALL {
             assert!(full.contains(op.name()), "{}", op.name());
         }
+        for op in ChanTypedOp::ALL {
+            assert!(full.contains(op.name()), "{}", op.name());
+            assert!(
+                full.contains(op.base_contract_id()),
+                "{}",
+                op.base_contract_id()
+            );
+        }
         assert!(full.contains("proc"));
         assert!(full.contains("env"));
         let filtered = inventory_markdown(Some(EffectMask::IO));
@@ -709,6 +767,7 @@ mod tests {
         assert!(filtered.contains("stdout_write"));
         assert!(!filtered.contains("kv_get"));
         assert!(!filtered.contains("gpio_set"));
+        assert!(!filtered.contains("chan_new_t"));
         assert!(filtered.contains("i64_to_str"));
     }
 

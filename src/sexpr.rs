@@ -1,6 +1,6 @@
 use crate::ir::{
-    BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program, Region,
-    RegionId, ResourceId, SrcPort, SubgraphHash, Type, MAX_PAR_BRANCHES,
+    BedrockId, ChanTypedOp, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
+    Region, RegionId, ResourceId, SrcPort, SubgraphHash, Type, MAX_PAR_BRANCHES,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -107,6 +107,8 @@ pub fn format_type(ty: &Type) -> String {
         Type::Str => "str".to_string(),
         Type::Bytes => "bytes".to_string(),
         Type::Buf => "buf".to_string(),
+        Type::Cap(ResourceId::TxT(inner)) => format!("(cap (tx_t {}))", format_type(inner)),
+        Type::Cap(ResourceId::RxT(inner)) => format!("(cap (rx_t {}))", format_type(inner)),
         Type::Cap(res) => format!("(cap {})", res.name()),
         Type::Sum(variants) => {
             let parts: Vec<String> = variants
@@ -1179,14 +1181,38 @@ impl<'a> Parser<'a> {
                 let (kw, kline, kcol) = self.expect_atom("composite type ('cap' or 'sum')")?;
                 match kw.as_str() {
                     "cap" => {
-                        let (res, line, col) = self.expect_atom("capability resource")?;
-                        let resource = ResourceId::from_name(&res).ok_or_else(|| {
-                            ParseError::at(
-                                line,
-                                col,
-                                format!("unknown capability resource '{res}'"),
-                            )
-                        })?;
+                        let resource = if matches!(
+                            self.peek().map(|t| &t.kind),
+                            Some(TokenKind::LParen)
+                        ) {
+                            self.pos += 1;
+                            let (head, hdline, hdcol) =
+                                self.expect_atom("typed channel end ('tx_t' or 'rx_t')")?;
+                            let inner = self.parse_type()?;
+                            self.expect_rparen()?;
+                            match head.as_str() {
+                                "tx_t" => ResourceId::TxT(Box::new(inner)),
+                                "rx_t" => ResourceId::RxT(Box::new(inner)),
+                                other => {
+                                    return Err(ParseError::at(
+                                            hdline,
+                                            hdcol,
+                                            format!(
+                                                "unknown parameterized capability '{other}' (expected 'tx_t' or 'rx_t')"
+                                            ),
+                                        ));
+                                }
+                            }
+                        } else {
+                            let (res, line, col) = self.expect_atom("capability resource")?;
+                            ResourceId::from_name(&res).ok_or_else(|| {
+                                ParseError::at(
+                                    line,
+                                    col,
+                                    format!("unknown capability resource '{res}'"),
+                                )
+                            })?
+                        };
                         self.expect_rparen()?;
                         Ok(Type::Cap(resource))
                     }
@@ -1784,6 +1810,31 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_rparen()?;
                 (NodeKind::PeriphCall { op, param }, inputs)
+            }
+            "typed" => {
+                let (op_str, oline, ocol) = self.expect_atom("typed channel op")?;
+                let op = ChanTypedOp::from_name(&op_str).ok_or_else(|| {
+                    ParseError::at(oline, ocol, format!("unknown typed channel op '{op_str}'"))
+                })?;
+                let msg_ty = self.parse_type()?;
+                let expected_tys = crate::ir::chan_typed_input_types(op, &msg_ty);
+                let mut inputs = Vec::with_capacity(expected_tys.len());
+                for (idx, expected_ty) in expected_tys.into_iter().enumerate() {
+                    let (v, l, c) = self.expect_val()?;
+                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    if actual_ty != expected_ty {
+                        return Err(ParseError::at(
+                            l,
+                            c,
+                            format!(
+                                "typed '{op_str}' arg {idx} expects {expected_ty:?}, got {actual_ty:?}"
+                            ),
+                        ));
+                    }
+                    inputs.push(src);
+                }
+                self.expect_rparen()?;
+                (NodeKind::ChanTyped { op, msg_ty }, inputs)
             }
             "call" => {
                 let (target_atom, tline, tcol) =

@@ -910,7 +910,8 @@ fn v06b_trace_emit_and_stream_close_four_way() {
                 ..Default::default()
             };
             let ri =
-                exec_with_resolver(&prog, vec![HostArg::Cap(res.clone())], &mut hi, &r, 10_000).unwrap();
+                exec_with_resolver(&prog, vec![HostArg::Cap(res.clone())], &mut hi, &r, 10_000)
+                    .unwrap();
 
             let mut hb = RecordingHost {
                 fail_close_resources: fail_set.clone(),
@@ -941,7 +942,11 @@ fn v06b_trace_emit_and_stream_close_four_way() {
                     &[("BINARIC_FAIL_CLOSE", res_name)],
                 )
             } else {
-                run_elf(&elf, &[HostArg::Cap(res.clone())], &[("BINARIC_FAIL_CLOSE", "")])
+                run_elf(
+                    &elf,
+                    &[HostArg::Cap(res.clone())],
+                    &[("BINARIC_FAIL_CLOSE", "")],
+                )
             };
             assert_eq!(lines, expected_cli_lines(&ri));
         }

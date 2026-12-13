@@ -1,8 +1,8 @@
 use crate::edit::{EditOp, EditOutcome, EditRejection, Editor};
 use crate::hash::CommittedProgram;
 use crate::ir::{
-    BedrockId, DstPort, EffectMask, Lit, NodeBlueprint, NodeId, NodeKind, PrimOp, RegionId,
-    ResourceId, SrcPort, SubgraphHash, Type,
+    BedrockId, ChanTypedOp, DstPort, EffectMask, Lit, NodeBlueprint, NodeId, NodeKind, PrimOp,
+    RegionId, ResourceId, SrcPort, SubgraphHash, Type,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -672,7 +672,7 @@ fn parse_prim_name(w: &str) -> Option<PrimOp> {
         "shl" => Some(PrimOp::Shl),
         "shr_u" | "shru" => Some(PrimOp::ShrU),
         "shr_s" | "shrs" => Some(PrimOp::ShrS),
-        _ => None,
+        other => PrimOp::ALL.iter().copied().find(|op| op.name() == other),
     }
 }
 
@@ -686,6 +686,24 @@ fn parse_batch_type(tokens: &[Tok], pos: &mut usize) -> Result<Type, String> {
             *pos += 1;
             let head = expect_word(tokens, pos, "'cap' or 'sum'")?;
             if head.eq_ignore_ascii_case("cap") {
+                if matches!(tokens.get(*pos), Some(Tok::LParen)) {
+                    *pos += 1;
+                    let end = expect_word(tokens, pos, "'tx_t' or 'rx_t'")?;
+                    let inner = parse_batch_type(tokens, pos)?;
+                    match tokens.get(*pos) {
+                        Some(Tok::RParen) => *pos += 1,
+                        other => return Err(format!("expected ')', got {other:?}")),
+                    }
+                    match tokens.get(*pos) {
+                        Some(Tok::RParen) => *pos += 1,
+                        other => return Err(format!("expected ')', got {other:?}")),
+                    }
+                    return match end.to_ascii_lowercase().as_str() {
+                        "tx_t" => Ok(Type::Cap(ResourceId::TxT(Box::new(inner)))),
+                        "rx_t" => Ok(Type::Cap(ResourceId::RxT(Box::new(inner)))),
+                        other => Err(format!("expected 'tx_t' or 'rx_t', got '{other}'")),
+                    };
+                }
                 let res = expect_word(tokens, pos, "resource name")?;
                 match tokens.get(*pos) {
                     Some(Tok::RParen) => *pos += 1,
@@ -748,6 +766,7 @@ fn parse_single_type(w: &str) -> Result<Type, String> {
         "bool" => Ok(Type::Bool),
         "str" => Ok(Type::Str),
         "bytes" => Ok(Type::Bytes),
+        "buf" => Ok(Type::Buf),
         _ => {
             let inner = low
                 .strip_prefix("cap:")
@@ -934,6 +953,20 @@ fn parse_blueprint(tokens: &[Tok], pos: &mut usize) -> Result<NodeBlueprint, Str
                 arg_types,
                 effects,
             })
+        }
+        "seq" => {
+            let types = parse_type_list(tokens, pos)?;
+            if types.is_empty() {
+                return Err("seq blueprint requires at least 1 type".to_string());
+            }
+            Ok(NodeBlueprint::Seq { types })
+        }
+        "typed" => {
+            let op_word = expect_word(tokens, pos, "typed channel op")?;
+            let op = ChanTypedOp::from_name(&op_word.to_ascii_lowercase())
+                .ok_or_else(|| format!("unknown typed channel op '{op_word}'"))?;
+            let msg_ty = parse_batch_type(tokens, pos)?;
+            Ok(NodeBlueprint::ChanTyped { op, msg_ty })
         }
         _ => {
             if let Some(op) = parse_prim_name(head) {

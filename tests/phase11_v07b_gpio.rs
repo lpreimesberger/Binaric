@@ -93,7 +93,8 @@ fn v07b_pin_cap_canonical_roundtrip_and_hw_effect() {
     assert!(!committed.program.declared_effects.contains(EffectMask::RAW));
 
     // Canonical bytes decode to the same hash.
-    let decoded = decode_and_verify_canonical(HASH_FORMAT_VERSION, &committed.canonical_bytes).unwrap();
+    let decoded =
+        decode_and_verify_canonical(HASH_FORMAT_VERSION, &committed.canonical_bytes).unwrap();
     assert_eq!(decoded.hash_hex(), committed.hash_hex());
 
     // S-expr print/reparse is a fixed point.

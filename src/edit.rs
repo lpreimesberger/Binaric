@@ -248,34 +248,7 @@ impl Editor {
             }
         }
 
-        for op in [
-            PrimOp::Add,
-            PrimOp::Sub,
-            PrimOp::Mul,
-            PrimOp::BitAnd,
-            PrimOp::Eq,
-            PrimOp::Lt,
-            PrimOp::StrEq,
-            PrimOp::StrConcat,
-            PrimOp::I64ToStr,
-            PrimOp::Not,
-            PrimOp::And,
-            PrimOp::Or,
-            PrimOp::BytesLen,
-            PrimOp::BytesEq,
-            PrimOp::BytesConcat,
-            PrimOp::BytesAt,
-            PrimOp::BytesSlice,
-            PrimOp::BytesOfU8,
-            PrimOp::StrAsBytes,
-            PrimOp::StrFromBytes,
-            PrimOp::BitOr,
-            PrimOp::BitXor,
-            PrimOp::BitNot,
-            PrimOp::Shl,
-            PrimOp::ShrU,
-            PrimOp::ShrS,
-        ] {
+        for &op in PrimOp::ALL {
             candidates.push(NodeBlueprint::PrimOp(op));
         }
 
@@ -330,13 +303,24 @@ impl Editor {
     }
 
     pub fn open_linear_obligations(&self) -> Vec<(SrcPort, ResourceId)> {
+        self.open_linear_types()
+            .into_iter()
+            .filter_map(|(src, ty)| match ty {
+                Type::Cap(res) => Some((src, res)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Unused linear outputs across all regions (including `Cap`, `Buf`, and linear `Sum`).
+    pub fn open_linear_types(&self) -> Vec<(SrcPort, Type)> {
         let mut out = Vec::new();
         for (&rid, reg) in &self.prog.regions {
             for (idx, ty) in reg.args.iter().enumerate() {
-                if let Type::Cap(res) = ty {
+                if ty.is_linear() {
                     let src = SrcPort::RegionArg(rid, idx as u16);
                     if self.prog.uses_of_src(src).is_empty() {
-                        out.push((src, res.clone()));
+                        out.push((src, ty.clone()));
                     }
                 }
             }
@@ -348,10 +332,10 @@ impl Editor {
                     continue;
                 }
                 for (idx, ty) in node.output_types().into_iter().enumerate() {
-                    if let Type::Cap(res) = ty {
+                    if ty.is_linear() {
                         let src = SrcPort::NodeOut(nid, idx as u16);
                         if self.prog.uses_of_src(src).is_empty() {
-                            out.push((src, res));
+                            out.push((src, ty));
                         }
                     }
                 }
@@ -1165,6 +1149,7 @@ fn instantiate_blueprint(
             arg_types,
             effects,
         },
+        NodeBlueprint::Seq { types } => NodeKind::Seq { types },
         NodeBlueprint::ChanTyped { op, msg_ty } => NodeKind::ChanTyped { op, msg_ty },
         NodeBlueprint::Gamma {
             forwarded_types,

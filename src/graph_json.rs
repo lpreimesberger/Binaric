@@ -5,7 +5,7 @@ use crate::hash::CommittedProgram;
 use crate::interp::SubgraphResolver;
 use crate::ir::{
     chan_typed_cap_law, CapLaw, DstPort, EffectMask, Lit, Node, NodeKind, Program, RegionId,
-    SrcPort, SubgraphHash, Type,
+    ResourceId, SrcPort, SubgraphHash, Type,
 };
 use crate::sexpr::{format_type, print_program};
 use crate::store::Store;
@@ -714,11 +714,18 @@ pub fn from_editor(editor: &Editor) -> GraphJsonDocument {
         .collect();
 
     let open_linear_obligations = editor
-        .open_linear_obligations()
+        .open_linear_types()
         .into_iter()
-        .map(|(src, res)| LinearObligationJson {
-            src: endpoint_from_src(src),
-            resource: res.name().to_string(),
+        .map(|(src, ty)| {
+            let resource = match ty {
+                Type::Cap(ResourceId::TxT(_)) | Type::Cap(ResourceId::RxT(_)) => format_type(&ty),
+                Type::Cap(res) => res.name().to_string(),
+                _ => format_type(&ty),
+            };
+            LinearObligationJson {
+                src: endpoint_from_src(src),
+                resource,
+            }
         })
         .collect();
 

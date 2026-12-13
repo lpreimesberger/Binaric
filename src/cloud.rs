@@ -333,6 +333,11 @@ pub fn audit_cloud_function(
                     local_bedrock.insert(b.clone());
                     all_bedrock.insert(b);
                 }
+                NodeKind::ChanTyped { op, .. } => {
+                    let b = op.name().to_string();
+                    local_bedrock.insert(b.clone());
+                    all_bedrock.insert(b);
+                }
                 NodeKind::Call { target, .. } | NodeKind::Spawn { target, .. } => {
                     local_deps.insert(*target);
                     if visited.insert(*target) {

@@ -1,6 +1,6 @@
-# Checkpoint — 2026-12-12
+# Checkpoint — 2026-12-13
 
-Where Binaric stands after the concurrency run (v0.9a through v0.11). The design source of truth is still `BEDROCK_CONTRACTS.md`. This file is a bookmark for picking the work back up.
+Where Binaric stands after finishing `v0.13` typed channels on top of the concurrency run (`v0.9a` through `v0.13`). The design source of truth is still `BEDROCK_CONTRACTS.md`. This file is a bookmark for picking the work back up.
 
 ## Shipped this run
 
@@ -11,6 +11,7 @@ Where Binaric stands after the concurrency run (v0.9a through v0.11). The design
 | v0.10 | `env_get` over an allowlisted snapshot; `proc_spawn` with an absolute-path exec allowlist, no shell, explicit environment. | `f0d178b` docs, `002b928` + `6d43487` |
 | v0.11 | Carrying channels `Tx:F`/`Rx:F` move one cap per message (`conn listener file child tx rx`) under the new `Hand` law; `chan_send_after` timers; `select` is fan-in, not a primitive. | `1445cf3` docs, `c54c31d`, `0dfc753` |
 | v0.12 | `rx_dup`: shared receive queues — several receivers on one queue, for a worker pool without a dispatcher. | `2a5d1d3` docs, `a3cd54b` |
+| v0.13 | Parametric typed channels `Tx<T>`/`Rx<T>` (`ResourceId::{TxT,RxT}(Box<Type>)`, `HASH_FORMAT_VERSION = 3`, `NodeKind::ChanTyped`, BIRC op 35, `(cap (tx_t T))` / `(cap (rx_t T))` / `(typed ...)`, CBOM/IMPORTS, skill, editor/batch parity). | `0d985b1`..`151b5f4` + v0.13 completion commit |
 
 Fixes made along the way:
 - `OsHost` had inherited the trait's no-op clock: `sleep_ms` did nothing and `mono_now_ns` read 0 under `binaric run`. Both are real now (`0dfc753`).
@@ -18,8 +19,9 @@ Fixes made along the way:
 - `binaric-runtime run` takes `--allow-env`, `--allow-exec` and `--exec-cwd`, the same as `binaric run`.
 - Both `binaric run` and `binaric-runtime run` take `--allow-sched`; before it, a bundle using `spawn` or channels could not be granted `Cap<Sched>`.
 - `host_api_edges_reclaim_and_par_moves` (phase21b) was flaky: it killed `cat` after end of stdout but before the process had exited, getting 137 instead of 0 about one run in six. It now waits for the exit. One unexplained failure in 40 runs was seen right after the fix; 160 runs since were clean.
+- Completed `v0.13` integration & bit-rot cleanup: added `TypeArena::is_empty`, canonical decode tag `13` (`ChanTyped`), `NodeKind::ChanTyped` in `derive_root_imports`/`derive_root_imports_from_map`/`audit_cloud_function`, recursive `check_type_well_formed` on `TxT`/`RxT` (rejecting empty sums and `Buf`), S-expr `(cap (tx_t T))`/`(cap (rx_t T))`/`(typed ...)`, `skill` generator & `tools/skill/SKILL.md` typed-channel table, `Editor::legal_ops` (`PrimOp::ALL`) + `NodeBlueprint::Seq` + `Editor::open_linear_types` + `batch` catch-up, and `interp`/`llvm` clippy cleanup.
 
-Gates at this checkpoint: `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace` (369 passed, 0 failed), the `binaric-embed` no_std build, and the ESP32-S3 firmware clippy and release build all pass.
+Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (379 passed, 0 failed), `cargo check -p binaric-embed --no-default-features`, and `cargo run -- skill --check` all pass.
 
 ## Engine support
 
@@ -30,6 +32,7 @@ Gates at this checkpoint: `cargo fmt`, `cargo clippy --workspace --all-targets -
 | env / proc | real | `ENOSYS` | refuses |
 | carrying channels, timers | real | `ENOSYS` | refuses |
 | `rx_dup` (shared receive queues) | real | `ENOSYS` | refuses |
+| `Tx<T>`/`Rx<T>` typed channels | real (incl. linear `Sum` fan-in) | validates; `ENOSYS` | refuses |
 
 ## Decided
 
@@ -38,8 +41,7 @@ Gates at this checkpoint: `cargo fmt`, `cargo clippy --workspace --all-targets -
 
 ## Open, smallest first
 
-1. **Typed messages `Tx<T>`.** Any `T`, including a `Sum` of "a conn" or "stop". Needs a recursive `ResourceId` (decision 10). Lifts the limit that a carrying channel can't also take a timer or control message. *Design landed in `BEDROCK_CONTRACTS.md` §6 (v0.13): `ResourceId::{TxT,RxT}(Box<Type>)` (drops `Copy`), `NodeKind::ChanTyped { op, msg_ty }`, `CapLaw::{Hand.give, MintDerived.child}` widen to `Type` with a recursive `linear_multiset`, new cap families `TX_T`/`RX_T` and a hash-format bump. Implementation next.*
-2. **Async I/O (`Pending`) for the ESP32.** Single-threaded hosts; should share one design with fan-in waiting.
+1. **Async I/O (`Pending<T>`) for the ESP32.** Single-threaded hosts; reuses the recursive `ResourceId` / `Type` encoding landed in `v0.13` and should share one design with fan-in waiting.
 
 ## Plans under review (untracked)
 

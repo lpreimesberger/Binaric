@@ -1272,7 +1272,10 @@ impl OsHost {
     /// v0.13: moves the state behind every cap in `caps` (in field order) so it can travel
     /// on a typed channel. `EINVAL` for a cap not among the six carrying kinds; `EBADF` if
     /// this host holds no such cap. On `Err` nothing moved.
-    fn take_typed_caps(&mut self, caps: &[(ResourceId, u64)]) -> Result<Vec<(ResourceId, Carried)>, i64> {
+    fn take_typed_caps(
+        &mut self,
+        caps: &[(ResourceId, u64)],
+    ) -> Result<Vec<(ResourceId, Carried)>, i64> {
         let mut out = Vec::with_capacity(caps.len());
         for (res, tok) in caps {
             let carry = res.as_carry().ok_or(EINVAL)?;

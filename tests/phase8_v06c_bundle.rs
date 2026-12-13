@@ -272,7 +272,9 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
 
     // Truncations
     for cut in [0, 5, 18, 30, corpus[0].canonical_bytes.len() - 1] {
-        assert!(decode_canonical_bytes(HASH_FORMAT_VERSION, &corpus[0].canonical_bytes[..cut]).is_err());
+        assert!(
+            decode_canonical_bytes(HASH_FORMAT_VERSION, &corpus[0].canonical_bytes[..cut]).is_err()
+        );
     }
 
     // Malicious huge u32::MAX lengths must reject immediately without OOM

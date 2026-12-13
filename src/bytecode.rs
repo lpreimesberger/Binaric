@@ -1990,7 +1990,9 @@ fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
                 b.dsts.iter_mut().for_each(|r| f(r, true));
             }
         }
-        Instr::ChanTyped { inputs, outputs, .. } => {
+        Instr::ChanTyped {
+            inputs, outputs, ..
+        } => {
             inputs.iter_mut().for_each(|r| f(r, false));
             outputs.iter_mut().for_each(|r| f(r, true));
         }
@@ -2211,11 +2213,7 @@ fn decode_prim_op(tag: u8) -> Result<PrimOp, BytecodeError> {
         .ok_or_else(|| BytecodeError::Malformed(format!("unknown PrimOp tag {t}", t = tag)))
 }
 
-fn encode_instr(
-    out: &mut Vec<u8>,
-    instr: &Instr,
-    sum_index: &HashMap<&[Vec<Type>], u16>,
-) {
+fn encode_instr(out: &mut Vec<u8>, instr: &Instr, sum_index: &HashMap<&[Vec<Type>], u16>) {
     match instr {
         Instr::ConstI64 { dst, val } => {
             out.push(0);
@@ -2776,9 +2774,7 @@ impl<'a> Reader<'a> {
                 let family = self.read_u8("typed resource family")?;
                 let ty = self.read_type(sum_defs, allow_param_caps)?;
                 let res = ResourceId::from_typed_wire(family, &ty).ok_or_else(|| {
-                    BytecodeError::Malformed(format!(
-                        "unknown typed resource family {family}"
-                    ))
+                    BytecodeError::Malformed(format!("unknown typed resource family {family}"))
                 })?;
                 Ok(Type::Cap(res))
             }
@@ -4980,7 +4976,14 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::AeadSealAes256Gcm => {
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
-            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "AeadSealAes256Gcm key")?;
+            let ktok = read_cap(
+                regs,
+                inputs[0],
+                key_res.clone(),
+                image,
+                pc,
+                "AeadSealAes256Gcm key",
+            )?;
             check_live(tracker, key_res.clone(), ktok)?;
             let ntok = read_cap(
                 regs,
@@ -5020,7 +5023,14 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::AeadOpenAes256Gcm => {
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
-            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "AeadOpenAes256Gcm key")?;
+            let ktok = read_cap(
+                regs,
+                inputs[0],
+                key_res.clone(),
+                image,
+                pc,
+                "AeadOpenAes256Gcm key",
+            )?;
             check_live(tracker, key_res.clone(), ktok)?;
             let aad = read_bytes(regs, inputs[1], image, pc, "AeadOpenAes256Gcm aad")?;
             let sealed = read_bytes(regs, inputs[2], image, pc, "AeadOpenAes256Gcm sealed")?;
@@ -5076,7 +5086,14 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::HmacSha256Sign => {
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
-            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "HmacSha256Sign")?;
+            let ktok = read_cap(
+                regs,
+                inputs[0],
+                key_res.clone(),
+                image,
+                pc,
+                "HmacSha256Sign",
+            )?;
             check_live(tracker, key_res.clone(), ktok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "HmacSha256Sign msg")?;
             let (ok, tag, err) = host.crypto_hmac_sha256_sign(ktok, &msg);
@@ -5096,7 +5113,14 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::HmacSha256Verify => {
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
-            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "HmacSha256Verify")?;
+            let ktok = read_cap(
+                regs,
+                inputs[0],
+                key_res.clone(),
+                image,
+                pc,
+                "HmacSha256Verify",
+            )?;
             check_live(tracker, key_res.clone(), ktok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "HmacSha256Verify msg")?;
             let tag = read_bytes(regs, inputs[2], image, pc, "HmacSha256Verify tag")?;
@@ -6270,7 +6294,9 @@ fn mint_vm_host_arg(
 fn collect_vm_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64), usize>) {
     match val {
         Value::Cap { resource, token_id } => {
-            *actual_tokens.entry((resource.clone(), *token_id)).or_insert(0) += 1;
+            *actual_tokens
+                .entry((resource.clone(), *token_id))
+                .or_insert(0) += 1;
         }
         Value::Sum { fields, .. } => {
             for f in fields {

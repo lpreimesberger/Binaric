@@ -1,5 +1,5 @@
 use crate::ir::{
-    CapLaw, DstPort, EffectMask, NodeId, NodeKind, Program, RegionId, SrcPort, Type,
+    CapLaw, DstPort, EffectMask, NodeId, NodeKind, Program, RegionId, ResourceId, SrcPort, Type,
     MAX_PAR_BRANCHES,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -43,28 +43,39 @@ pub enum CheckError {
 }
 
 fn check_type_well_formed(ty: &Type) -> Result<(), CheckError> {
-    if let Type::Sum(variants) = ty {
-        if variants.is_empty() {
-            return Err(CheckError::Structural(
-                "sum type must have at least 1 variant".to_string(),
-            ));
-        }
-        if variants.len() > u16::MAX as usize {
-            return Err(CheckError::Structural(format!(
-                "sum type exceeds u16 variant count limit ({})",
-                variants.len()
-            )));
-        }
-        for fields in variants {
-            for field_ty in fields {
-                if *field_ty == Type::Buf {
-                    return Err(CheckError::Structural(
-                        "Buf cannot be a sum field (v0.8a)".to_string(),
-                    ));
+    match ty {
+        Type::Sum(variants) => {
+            if variants.is_empty() {
+                return Err(CheckError::Structural(
+                    "sum type must have at least 1 variant".to_string(),
+                ));
+            }
+            if variants.len() > u16::MAX as usize {
+                return Err(CheckError::Structural(format!(
+                    "sum type exceeds u16 variant count limit ({})",
+                    variants.len()
+                )));
+            }
+            for fields in variants {
+                for field_ty in fields {
+                    if *field_ty == Type::Buf {
+                        return Err(CheckError::Structural(
+                            "Buf cannot be a sum field (v0.8a)".to_string(),
+                        ));
+                    }
+                    check_type_well_formed(field_ty)?;
                 }
-                check_type_well_formed(field_ty)?;
             }
         }
+        Type::Cap(ResourceId::TxT(inner) | ResourceId::RxT(inner)) => {
+            if **inner == Type::Buf {
+                return Err(CheckError::Structural(
+                    "Buf cannot be a typed-channel message type (v0.13)".to_string(),
+                ));
+            }
+            check_type_well_formed(inner)?;
+        }
+        _ => {}
     }
     Ok(())
 }

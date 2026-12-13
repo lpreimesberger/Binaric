@@ -13,9 +13,9 @@ The program is a graph of nodes. An edit is accepted or rejected.
 9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
 10. Errors are `bool`, `i64`, or a `sum`.
 
-Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`.
+Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`. A typed channel end is `(cap (tx_t <T>))` or `(cap (rx_t <T>))`; its ops use `(typed <op> <T> <args...>)`.
 
-Node heads: `const`, `prim`, `bedrock`, `periph`, `call`, `gamma`, `theta`, `match`, `inject`, `par`, `spawn`, `seq`, `if`.
+Node heads: `const`, `prim`, `bedrock`, `periph`, `typed`, `call`, `gamma`, `theta`, `match`, `inject`, `par`, `spawn`, `seq`, `if`.
 
 Commands, with `--store .binaric` when the graphs are in a store:
 
@@ -32,12 +32,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: caedcf2da0e43a7fcb8e6987d1b6d289fda2041a7eeee7b11b07e9dc912579ea
+inventory_stamp: d0227d1beb93c73427c3fc493946fb6210033eccbe5d3cd4ba3c889c6daed41e
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-34 primops, 123 bedrock contracts, 12 peripheral ops.
+34 primops, 123 bedrock contracts, 12 peripheral ops, 7 typed-channel ops.
 
 ## Types
 
@@ -127,6 +127,8 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `(cap touch:<n>)` |
 | `(cap display:<n>)` |
 | `(cap dir:<n>)` |
+| `(cap (tx_t <T>))` |
+| `(cap (rx_t <T>))` |
 
 ## Primops
 
@@ -311,6 +313,22 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.hw.file_read/1` | `file_read` | `(cap dir:<n>)` | `(cap dir:<n>) str i64 i64` | `(cap dir:<n>) bool bytes i64` | `hw` | `preserve` |
 | `binaric.hw.file_write/1` | `file_write` | `(cap dir:<n>)` | `(cap dir:<n>) str bytes` | `(cap dir:<n>) bool i64` | `hw` | `preserve` |
 | `binaric.hw.draw_text/1` | `draw_text` | `(cap display:<n>)` | `(cap display:<n>) i64 i64 str i64 i64 i64` | `(cap display:<n>) bool i64` | `hw` | `preserve` |
+
+## Typed Channels
+
+Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T)>`.
+
+| contract | name | T | in | out | effects | cap law |
+| --- | --- | --- | --- | --- | --- | --- |
+| `binaric.chan.new_t/1#<T>` | `chan_new_t` | any | `(cap sched)` | `(cap sched) (sum ((cap (tx_t <T>)) (cap (rx_t <T>))) (i64))` | `sched` | `mint sched -> tx_t <T>, rx_t <T>` |
+| `binaric.chan.tx_dup_t/1#<T>` | `tx_dup_t` | any | `(cap (tx_t <T>))` | `(cap (tx_t <T>)) (sum ((cap (tx_t <T>))) (i64))` | `sched` | `mint tx_t <T> -> (cap (tx_t <T>))` |
+| `binaric.chan.rx_dup_t/1#<T>` | `rx_dup_t` | any | `(cap (rx_t <T>))` | `(cap (rx_t <T>)) (sum ((cap (rx_t <T>))) (i64))` | `sched` | `mint rx_t <T> -> (cap (rx_t <T>))` |
+| `binaric.chan.send_t/1#<T>` | `chan_send_t` | copy | `(cap (tx_t <T>)) <T>` | `(cap (tx_t <T>)) bool i64` | `sched` | `preserve` |
+| `binaric.chan.send_t/1#<T>` | `chan_send_t` | linear | `(cap (tx_t <T>)) <T>` | `(cap (tx_t <T>)) (sum () (<T> i64))` | `sched` | `hand keep tx_t <T> give <T>` |
+| `binaric.chan.recv_t/1#<T>` | `chan_recv_t` | copy | `(cap (rx_t <T>))` | `(cap (rx_t <T>)) bool <T> i64` | `sched` | `preserve` |
+| `binaric.chan.recv_t/1#<T>` | `chan_recv_t` | linear | `(cap (rx_t <T>))` | `(cap (rx_t <T>)) (sum (<T>) (i64))` | `sched` | `mint rx_t <T> -> <T>` |
+| `binaric.chan.tx_close_t/1#<T>` | `tx_close_t` | any | `(cap (tx_t <T>))` | `(sum () ((cap (tx_t <T>)) i64))` | `sched` | `destroy tx_t <T>` |
+| `binaric.chan.rx_close_t/1#<T>` | `rx_close_t` | any | `(cap (rx_t <T>))` | `(sum () ((cap (rx_t <T>)) i64))` | `sched` | `destroy rx_t <T>` |
 <!-- /binaric:inventory -->
 
 <!-- binaric:fixtures -->

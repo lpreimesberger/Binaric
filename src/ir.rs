@@ -95,9 +95,15 @@ impl KeyAlg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapWire {
     Simple(u8),
-    Parameterized { family: u8, param: u16 },
+    Parameterized {
+        family: u8,
+        param: u16,
+    },
     /// v0.13 typed channel end: the cap's `param` is a full message `Type`, not a `u16`.
-    Typed { family: u8, ty: Box<Type> },
+    Typed {
+        family: u8,
+        ty: Box<Type>,
+    },
 }
 
 /// Upper bound on `NodeKind::Par` branches (v0.9a). A `par` has 1..=64 branches.
@@ -1155,6 +1161,31 @@ impl ChanTypedOp {
             ChanTypedOp::RxCloseT => "rx_close_t",
         }
     }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "chan_new_t" => Some(ChanTypedOp::ChanNewT),
+            "tx_dup_t" => Some(ChanTypedOp::TxDupT),
+            "rx_dup_t" => Some(ChanTypedOp::RxDupT),
+            "chan_send_t" => Some(ChanTypedOp::ChanSendT),
+            "chan_recv_t" => Some(ChanTypedOp::ChanRecvT),
+            "tx_close_t" => Some(ChanTypedOp::TxCloseT),
+            "rx_close_t" => Some(ChanTypedOp::RxCloseT),
+            _ => None,
+        }
+    }
+
+    pub const fn base_contract_id(self) -> &'static str {
+        match self {
+            ChanTypedOp::ChanNewT => "binaric.chan.new_t/1",
+            ChanTypedOp::TxDupT => "binaric.chan.tx_dup_t/1",
+            ChanTypedOp::RxDupT => "binaric.chan.rx_dup_t/1",
+            ChanTypedOp::ChanSendT => "binaric.chan.send_t/1",
+            ChanTypedOp::ChanRecvT => "binaric.chan.recv_t/1",
+            ChanTypedOp::TxCloseT => "binaric.chan.tx_close_t/1",
+            ChanTypedOp::RxCloseT => "binaric.chan.rx_close_t/1",
+        }
+    }
 }
 
 /// BIRC bedrock op of v0.11 `chan_send_after`.
@@ -2162,7 +2193,10 @@ impl BedrockId {
             ],
             BedrockId::ChildWait => vec![child_wait_sum()],
             BedrockId::ChanSendAfter => {
-                vec![Type::Cap(ResourceId::Mono), hand_sum(Type::Cap(ResourceId::Tx))]
+                vec![
+                    Type::Cap(ResourceId::Mono),
+                    hand_sum(Type::Cap(ResourceId::Tx)),
+                ]
             }
             &BedrockId::ChanCarry(op, c) => {
                 let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
@@ -2323,7 +2357,7 @@ fn verify_cap_law_impl(name: &str, law: CapLaw, inputs: &[Type], outputs: &[Type
             );
             // The minted child is the only added capability: outputs == inputs + child.
             let mut want_outputs = Program::linear_multiset(inputs);
-            for (res, n) in Program::linear_multiset(&[child.clone()]) {
+            for (res, n) in Program::linear_multiset(std::slice::from_ref(&child)) {
                 *want_outputs.entry(res).or_insert(0) += n;
             }
             assert_eq!(
@@ -2355,7 +2389,7 @@ fn verify_cap_law_impl(name: &str, law: CapLaw, inputs: &[Type], outputs: &[Type
             // linear `Sum` child contributes the union of its arms.
             assert_eq!(
                 Program::linear_multiset(&variants[0]),
-                Program::linear_multiset(&[child.clone()]),
+                Program::linear_multiset(std::slice::from_ref(&child)),
                 "MintDerived {name} success arm must contain {child:?}"
             );
             assert_eq!(
@@ -2409,7 +2443,10 @@ fn verify_cap_law_impl(name: &str, law: CapLaw, inputs: &[Type], outputs: &[Type
             );
             assert_eq!(
                 variants[0],
-                vec![Type::Cap(children[0].clone()), Type::Cap(children[1].clone())],
+                vec![
+                    Type::Cap(children[0].clone()),
+                    Type::Cap(children[1].clone())
+                ],
                 "MintDerived2 {name} success arm must be exactly {children:?}"
             );
             assert!(
@@ -2428,11 +2465,7 @@ fn verify_cap_law_impl(name: &str, law: CapLaw, inputs: &[Type], outputs: &[Type
             let [Type::Sum(variants)] = outputs else {
                 panic!("Destroy {name} must return exactly one Sum");
             };
-            assert_eq!(
-                variants.len(),
-                2,
-                "Destroy {name} sum must have 2 variants"
-            );
+            assert_eq!(variants.len(), 2, "Destroy {name} sum must have 2 variants");
             assert!(
                 variants[0].iter().all(|t| !t.is_linear()),
                 "Destroy {name} success arm must hold only copy values"
@@ -2976,6 +3009,9 @@ pub enum NodeBlueprint {
         arg_types: Vec<Type>,
         effects: EffectMask,
     },
+    Seq {
+        types: Vec<Type>,
+    },
     ChanTyped {
         op: ChanTypedOp,
         msg_ty: Type,
@@ -3014,6 +3050,7 @@ impl NodeBlueprint {
             }
             NodeBlueprint::Par { branch_inputs, .. } => branch_inputs.concat(),
             NodeBlueprint::Spawn { arg_types, .. } => spawn_input_types(arg_types),
+            NodeBlueprint::Seq { types } => types.clone(),
             NodeBlueprint::ChanTyped { op, msg_ty } => chan_typed_input_types(*op, msg_ty),
         }
     }
@@ -3031,6 +3068,7 @@ impl NodeBlueprint {
             NodeBlueprint::Match { output_types, .. } => output_types.clone(),
             NodeBlueprint::Par { branch_outputs, .. } => branch_outputs.concat(),
             NodeBlueprint::Spawn { arg_types, .. } => spawn_output_types(arg_types),
+            NodeBlueprint::Seq { types } => types.clone(),
             NodeBlueprint::ChanTyped { op, msg_ty } => chan_typed_output_types(*op, msg_ty),
         }
     }

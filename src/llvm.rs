@@ -1898,9 +1898,10 @@ fn lower_region(
                 )));
             }
             NodeKind::ChanTyped { .. } => {
-                return Err(LlvmError::Unsupported(format!(
+                return Err(LlvmError::Unsupported(
                     "typed channels (v0.13) have no native lowering; use the interpreter or BIRC"
-                )));
+                        .to_string(),
+                ));
             }
             // SSA aliases; nodes are emitted in topological order, which is the ordering.
             NodeKind::Seq { .. } => inputs.clone(),

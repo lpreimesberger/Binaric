@@ -919,11 +919,10 @@ fn collect_caps(val: &Value, out: &mut Vec<(ResourceId, u64)>) {
 // so the decoder can pick the variant. The decoder is driven by the *type*, so sender and
 // receiver agree on framing without a schema in the message itself.
 
+pub(crate) type EncodedTypedValue = (Vec<u8>, Vec<(ResourceId, u64)>);
+
 /// Serialize a value of type `ty` into `(bytes, caps)` (see module note above).
-pub(crate) fn encode_typed_value(
-    ty: &Type,
-    val: &Value,
-) -> Result<(Vec<u8>, Vec<(ResourceId, u64)>), InterpError> {
+pub(crate) fn encode_typed_value(ty: &Type, val: &Value) -> Result<EncodedTypedValue, InterpError> {
     let mut caps = Vec::new();
     let mut out = Vec::new();
     encode_typed_into(ty, val, &mut caps, &mut out)?;
@@ -956,11 +955,14 @@ fn encode_typed_into(
             }
             caps.push((resource.clone(), *token_id));
         }
-        (Type::Sum(variants), Value::Sum {
-            variants: vv,
-            tag,
-            fields,
-        }) => {
+        (
+            Type::Sum(variants),
+            Value::Sum {
+                variants: vv,
+                tag,
+                fields,
+            },
+        ) => {
             if vv != variants {
                 return Err(err(
                     "typed value's Sum variants disagree with its type".to_string()
@@ -976,7 +978,7 @@ fn encode_typed_into(
                     fields.len()
                 )));
             }
-            out.extend_from_slice(&(*tag as u16).to_le_bytes());
+            out.extend_from_slice(&tag.to_le_bytes());
             for (fty, fval) in fields_ty.iter().zip(fields.iter()) {
                 encode_typed_into(fty, fval, caps, out)?;
             }
@@ -1068,9 +1070,10 @@ fn decode_typed_from(
             Ok(Value::Buf(take_codec_bytes(bytes, n)?.to_vec()))
         }
         Type::Cap(res) => {
-            let (res2, tok) = caps.get(*ci).cloned().ok_or_else(|| {
-                err(format!("typed value decode: missing cap for Cap<{res:?}>"))
-            })?;
+            let (res2, tok) = caps
+                .get(*ci)
+                .cloned()
+                .ok_or_else(|| err(format!("typed value decode: missing cap for Cap<{res:?}>")))?;
             *ci += 1;
             if res2 != *res {
                 return Err(err(format!(
@@ -1667,12 +1670,14 @@ pub struct RecordingCarryChan {
     pub live_rx: usize,
 }
 
+pub type RecordingTypedMsg = (Vec<u8>, Vec<(ResourceId, RecordingCarried)>);
+
 /// One `RecordingHost` typed channel (v0.13). Each queued message is `(bytes, caps)`: the
 /// serialized copy scalars plus every carried cap's resource and fake state, in field order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingTypedChan {
     pub msg_ty: Type,
-    pub queue: VecDeque<(Vec<u8>, Vec<(ResourceId, RecordingCarried)>)>,
+    pub queue: VecDeque<RecordingTypedMsg>,
     pub bytes: usize,
     pub live_tx: usize,
     pub live_rx: usize,
@@ -3203,7 +3208,9 @@ fn mint_host_arg(
 fn collect_value_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64), usize>) {
     match val {
         Value::Cap { resource, token_id } => {
-            *actual_tokens.entry((resource.clone(), *token_id)).or_insert(0) += 1;
+            *actual_tokens
+                .entry((resource.clone(), *token_id))
+                .or_insert(0) += 1;
         }
         Value::Sum { fields, .. } => {
             for f in fields {
@@ -4306,7 +4313,10 @@ fn make_mint_pk_sum(
     pk: Vec<u8>,
     err: i64,
 ) -> Value {
-    let variants = vec![vec![Type::Cap(child_res.clone()), Type::Bytes], vec![Type::I64]];
+    let variants = vec![
+        vec![Type::Cap(child_res.clone()), Type::Bytes],
+        vec![Type::I64],
+    ];
     if ok {
         Value::Sum {
             variants,
@@ -4485,8 +4495,10 @@ pub fn eval_carry_bedrock(
             let stok = take(tracker, 0, ResourceId::Sched)?;
             let tx_tok = tracker.alloc_id();
             let rx_tok = tracker.alloc_id();
-            let variants =
-                vec![vec![Type::Cap(tx_res.clone()), Type::Cap(rx_res.clone())], vec![Type::I64]];
+            let variants = vec![
+                vec![Type::Cap(tx_res.clone()), Type::Cap(rx_res.clone())],
+                vec![Type::I64],
+            ];
             let sum = match host.chan_new_carry(c, stok, tx_tok, rx_tok) {
                 Ok(()) => {
                     tracker.mint_live(tx_res.clone(), tx_tok);
@@ -4702,15 +4714,20 @@ pub fn eval_chan_typed(
                 Ok(vec![cap(rx_res, rtok), sum])
             } else {
                 // `Preserve`: `(Rx<T>, Bool ok, T, I64 err)`; on failure a placeholder value.
-                let (ok, val, err) = match host.chan_recv_t(msg_ty, rtok, &mut || tracker.alloc_id())
-                {
-                    Ok((val, minted)) => {
-                        debug_assert!(minted.is_empty(), "copy message must carry no caps");
-                        (true, val, 0)
-                    }
-                    Err(e) => (false, default_value(msg_ty), e),
-                };
-                Ok(vec![cap(rx_res, rtok), Value::Bool(ok), val, Value::I64(err)])
+                let (ok, val, err) =
+                    match host.chan_recv_t(msg_ty, rtok, &mut || tracker.alloc_id()) {
+                        Ok((val, minted)) => {
+                            debug_assert!(minted.is_empty(), "copy message must carry no caps");
+                            (true, val, 0)
+                        }
+                        Err(e) => (false, default_value(msg_ty), e),
+                    };
+                Ok(vec![
+                    cap(rx_res, rtok),
+                    Value::Bool(ok),
+                    val,
+                    Value::I64(err),
+                ])
             }
         }
         ChanTypedOp::TxCloseT => {

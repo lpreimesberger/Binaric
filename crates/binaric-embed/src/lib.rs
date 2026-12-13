@@ -410,6 +410,10 @@ impl TypeArena {
         self.len
     }
 
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn get(&self, idx: TypeIdx) -> Option<ValType> {
         if (idx.0 as usize) < self.len as usize {
             Some(self.nodes[idx.0 as usize])
@@ -1568,7 +1572,14 @@ impl<'a> XipImage<'a> {
                     }
                 }
                 OP_CHAN_TYPED => {
-                    validate_chan_typed(&mut r, &mut type_arena, bytes, &sum_def_offsets[..sum_count], num_regs, allow_param_caps)?;
+                    validate_chan_typed(
+                        &mut r,
+                        &mut type_arena,
+                        bytes,
+                        &sum_def_offsets[..sum_count],
+                        num_regs,
+                        allow_param_caps,
+                    )?;
                 }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
@@ -2539,12 +2550,7 @@ fn resource_eq_cross(
     }
 }
 
-fn type_idx_eq_cross(
-    img_a: &XipImage<'_>,
-    x: TypeIdx,
-    img_b: &XipImage<'_>,
-    y: TypeIdx,
-) -> bool {
+fn type_idx_eq_cross(img_a: &XipImage<'_>, x: TypeIdx, img_b: &XipImage<'_>, y: TypeIdx) -> bool {
     match (img_a.type_node(x), img_b.type_node(y)) {
         (Ok(a), Ok(b)) => val_types_equal(img_a, a, img_b, b),
         _ => false,
@@ -5467,8 +5473,7 @@ fn validate_chan_typed(
     let mut tmp = [0u16; MAX_CALL_ARGS];
     let argc = r.read_reg_list_into(&mut tmp, num_regs, "ChanTyped.in")?;
     let outc = r.read_reg_list_into(&mut tmp, num_regs, "ChanTyped.out")?;
-    let linear =
-        val_type_is_linear(bytes, sum_def_offsets, allow_param_caps, type_arena, msg_ty)?;
+    let linear = val_type_is_linear(bytes, sum_def_offsets, allow_param_caps, type_arena, msg_ty)?;
     let (exp_in, exp_out) = chan_typed_arity(op_byte, linear);
     if argc != exp_in || outc != exp_out {
         return Err(EmbedError::ArgMismatch);
@@ -5722,8 +5727,7 @@ fn exec_chan_typed_enosys<const REGS: usize, const STR_BUF: usize>(
             if linear {
                 let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
                 let sum_idx = find_sum2(image, &[], &[msg_ty, ValType::I64])?;
-                let field_off =
-                    scratch.alloc_sum_fields(&[msg_slot, SlotVal::I64(err)], pc_u32)?;
+                let field_off = scratch.alloc_sum_fields(&[msg_slot, SlotVal::I64(err)], pc_u32)?;
                 write_slot(
                     scratch,
                     reg_base,

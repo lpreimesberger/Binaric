@@ -566,9 +566,9 @@ The limitation: one receiver reads one channel, so a carrying channel (`Rx:conn`
 - **Other engines.** The `no_std` VM validates the new ops and cap families and answers `ENOSYS` itself, without new `EmbedHost` methods: about 1.5 KB of flash, and a device host that wants channels later adds them then. LLVM refuses them.
 - **Wire.** `chan_send_after` is BIRC bedrock op 66. The carrying contracts are ops 67-102, kind-major in the carry-kind order above (`conn`'s six first), and within a kind in the table's order. The carrying ends are a new parameterized cap family. No hash-format bump: every addition is a new name or family code.
 
-#### `rx_dup`: shared receive queues (v0.12, design)
+#### `rx_dup`: shared receive queues (v0.12)
 
-> **Status: design, not shipped.** The receiver-side mirror of `tx_dup`: several `Rx` ends over one queue, so a worker pool needs no dispatcher. This section replaces the v0.9b/v0.11 line "one receiver per channel is what keeps the deadlock rule simple" with a per-channel-count rule. It is the next Open item in `CHECKPOINT.md`.
+> **Status: shipped (`v0.12`, commits `a3cd54b` / `2a5d1d3`).** The receiver-side mirror of `tx_dup`: several `Rx` ends over one queue, so a worker pool needs no dispatcher. This section replaces the v0.9b/v0.11 line "one receiver per channel is what keeps the deadlock rule simple" with a per-channel-count rule.
 
 v0.9b and v0.11 give every channel one receiver: `Rx` and `Rx:F` are linear and there is no `rx_dup`, so a worker pool is a dispatcher plus one carrying channel per worker. `rx_dup` removes the dispatcher — every worker holds an `Rx:conn` over the same queue, and the queue hands each connection to exactly one worker.
 
@@ -597,9 +597,9 @@ A receiver blocks by `runnable -= 1`, `blocked[chan].count += 1`, `waiting += 1`
 
 **Wire.** `rx_dup` is BIRC op 103 and `rx_dup_F` is ops 104-109, kind-major in `Carry::ALL` order. They are new `BedrockId` variants — `RxDup` and `RxDupOf(Carry)` — appended to `BedrockId::ALL`, *not* a seventh `ChanCarryOp`: a seventh op would change the carrying stride from 6 to 7 and renumber the pinned ops 67-102. No cap-family change (`rx_dup_F` reuses `Rx:F`, family 12) and no hash-format bump: every addition is a new name or op.
 
-#### Typed messages `Tx<T>` (v0.13, design)
+#### Typed messages `Tx<T>` (v0.13)
 
-> **Status: design, not shipped.** The next Open item in `CHECKPOINT.md`. Generalises a channel's message from "one `Bytes`" (v0.9b) and "one cap of a fixed kind" (v0.11) to "one value of any `Type`", so a single channel can fan in a connection *and* a stop/timer/control message. This is the deferred half of decision 10: it makes `ResourceId` recursive.
+> **Status: shipped (`v0.13`).** Generalises a channel's message from "one `Bytes`" (v0.9b) and "one cap of a fixed kind" (v0.11) to "one value of any `Type`", so a single channel can fan in a connection *and* a stop/timer/control message. This is the deferred half of decision 10: it makes `ResourceId` recursive.
 
 v0.11 carrying channels are closed over a six-kind `Carry` enum, so an `Rx:conn` receives only `Cap<Conn>` and nothing else — its shutdown is end-of-stream, not a "stop" message. A typed channel `Tx<T>` lifts that: with `T = Sum[(Cap<Conn>), (I64 stop)]` one receiver gets "a conn" *or* "stop", a timer aims a `chan_send_after`-style stop into the same queue, and the worker pool needs no separate control channel.
 
@@ -630,11 +630,11 @@ A typed message is a value of type `T`; if `T` is a `Sum` the message *is* the t
 
 **Engines.** The interp and BIRC implement the seven ops over the same `Arc<Chan>` machinery, keyed by the new `TxT`/`RxT` token families; the queue already stores `(Bytes, Option<cap>)`, and a typed message reuses it with `T` carried as data (`Bytes` for copy arms, a cap token for linear arms — a `Sum` message is exactly one arm, so one slot still suffices). `HostEnv` gains the seven `*_t` methods defaulting to `ENOSYS`; `RecordingHost` fakes them with the same refcounts; `OsHost` implements them. The `no_std` VM validates the new ops, cap families and (bounded) message types and answers `ENOSYS`; LLVM refuses them for now.
 
-**Wire and identity.** New cap families `CAP_FAMILY_TX_T` and `CAP_FAMILY_RX_T` whose payload is a length-prefixed `Type` (the existing tag encoding), not a `u16 param`. The seven ops take new BIRC opcodes (a contiguous run after 109). Contract identity is the op name plus the content hash of `T`, the same way a `Call`'s identity pins its argument types — so `chan_send_t` over two different `T`s are two different contracts, and a `Sum` message reuses the existing `Sum` hash encoding. **This is a hash-format bump** (the cap wire and the type encoding both change); it rides the next flag day, and programs using the new ends carry the bumped domain tag.
+**Wire and identity.** New cap families `CAP_FAMILY_TX_T` (`13`) and `CAP_FAMILY_RX_T` (`14`) whose payload is a length-prefixed `Type` (the existing tag encoding), not a `u16 param`. The seven ops share BIRC opcode `35` (`Instr::ChanTyped`, carrying `ChanTypedOp` and `TypeIdx`). Contract identity is `binaric.chan.<op>/1#<blake3(encode_type(T))>` (`src/hash.rs::chan_typed_contract_id`), so `chan_send_t` over two different `T`s are two different contracts, and a `Sum` message reuses the existing `Sum` hash encoding. **Hash-format bump shipped (`HASH_FORMAT_VERSION = 3`, domain `"binaric-rvsdg-v0.13"`).**
 
 ### Next
 
-- **Typed messages `Tx<T>`** (designed above): implementation is the next Open item. **Async I/O** (`Pending<T>`) is now the same recursive-`ResourceId` shape, so it can be designed on top of the `TxT`/`RxT` change rather than re-litigating decision 10.
+- **Typed messages `Tx<T>`** (shipped in v0.13). **Async I/O** (`Pending<T>`) is now the next Open item and can reuse the recursive `ResourceId` / `Type` encoding rather than re-litigating decision 10.
 - **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
 - **Atomics:** avoid; channels first.
 

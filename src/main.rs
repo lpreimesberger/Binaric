@@ -305,7 +305,7 @@ fn build_diff_snapshot(
 fn git_help() -> String {
     [
         "binaric git commands:",
-        "  binaric git init [--store <dir>] [--upgrade]",
+        "  binaric git init [--store <dir>] [--upgrade] [--no-sexpr-cache]",
         "  binaric git textconv <path>",
         "",
         "binaric git init:",
@@ -340,6 +340,7 @@ fn cmd_git(args: &[String]) -> Result<(), String> {
 fn cmd_git_init(args: &[String]) -> Result<(), String> {
     let mut store_dir = PathBuf::from(".binaric");
     let mut upgrade = false;
+    let mut no_sexpr_cache = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -354,6 +355,10 @@ fn cmd_git_init(args: &[String]) -> Result<(), String> {
                 upgrade = true;
                 i += 1;
             }
+            "--no-sexpr-cache" => {
+                no_sexpr_cache = true;
+                i += 1;
+            }
             other => return Err(format!("unknown flag '{other}'\n{}", git_help())),
         }
     }
@@ -363,6 +368,11 @@ fn cmd_git_init(args: &[String]) -> Result<(), String> {
         store.upgrade_layout().map_err(|e| e.to_string())?;
     } else {
         store.init_v2().map_err(|e| e.to_string())?;
+    }
+    if no_sexpr_cache {
+        store
+            .set_write_sexpr_cache(false)
+            .map_err(|e| e.to_string())?;
     }
 
     let store_str = store_dir.to_string_lossy().to_string();

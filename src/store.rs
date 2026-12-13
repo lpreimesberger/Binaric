@@ -57,6 +57,10 @@ fn default_legacy_hash_version() -> u32 {
     1
 }
 
+fn default_write_sexpr_cache() -> bool {
+    true
+}
+
 /// On-disk store layout. v2 splits `name -> hash` into one file per name under
 /// `names/` (so unrelated edits never merge-conflict), with `format.json` as the
 /// layout marker. v1 is the legacy single `manifest.json`.
@@ -77,6 +81,8 @@ pub struct MigrateReport {
 struct StoreFormat {
     store_layout: u32,
     hash_version: u32,
+    #[serde(default = "default_write_sexpr_cache")]
+    write_sexpr_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +172,19 @@ impl Store {
 
     fn sexpr_path(&self, hash: SubgraphHash) -> PathBuf {
         self.objects_dir().join(format!("{}.sexpr", hash.to_hex()))
+    }
+
+    /// Reads `format.json`'s `write_sexpr_cache` flag (default true when the flag
+    /// is absent, or when the store is v1 and has no `format.json`). Controls
+    /// whether `put`/`migrate` write derived `.sexpr` sidecars beside `.bin`.
+    fn write_sexpr_cache_enabled(&self) -> Result<bool, StoreError> {
+        if self.format_path().exists() {
+            let bytes = std::fs::read(self.format_path())?;
+            let fmt: StoreFormat = serde_json::from_slice(&bytes)?;
+            Ok(fmt.write_sexpr_cache)
+        } else {
+            Ok(true)
+        }
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -322,9 +341,11 @@ impl Store {
         }
 
         let hash = SubgraphHash(committed.hash);
-        let sexpr_text = print_program(&committed.program);
         atomic_write(&self.bin_path(hash), &committed.canonical_bytes)?;
-        atomic_write(&self.sexpr_path(hash), sexpr_text.as_bytes())?;
+        if self.write_sexpr_cache_enabled()? {
+            let sexpr_text = print_program(&committed.program);
+            atomic_write(&self.sexpr_path(hash), sexpr_text.as_bytes())?;
+        }
         Ok(hash)
     }
 
@@ -576,6 +597,7 @@ impl Store {
                 let fmt = StoreFormat {
                     store_layout: STORE_LAYOUT_V2,
                     hash_version: manifest.hash_version,
+                    write_sexpr_cache: self.write_sexpr_cache_enabled()?,
                 };
                 let bytes = serde_json::to_vec_pretty(&fmt)?;
                 atomic_write(&self.format_path(), &bytes)?;
@@ -607,7 +629,21 @@ impl Store {
         let fmt = StoreFormat {
             store_layout: STORE_LAYOUT_V2,
             hash_version: CURRENT_HASH_VERSION,
+            write_sexpr_cache: true,
         };
+        let bytes = serde_json::to_vec_pretty(&fmt)?;
+        atomic_write(&self.format_path(), &bytes)?;
+        Ok(())
+    }
+
+    /// Toggle `write_sexpr_cache` in `format.json` (v2 stores only). When false,
+    /// `put`/`migrate` stop writing derived `.sexpr` sidecars, for strictly
+    /// `.bin`-only disks. `Store::get` never requires a sidecar, so a store that
+    /// toggles this off stays fully loadable.
+    pub fn set_write_sexpr_cache(&self, enabled: bool) -> Result<(), StoreError> {
+        let bytes = std::fs::read(self.format_path())?;
+        let mut fmt: StoreFormat = serde_json::from_slice(&bytes)?;
+        fmt.write_sexpr_cache = enabled;
         let bytes = serde_json::to_vec_pretty(&fmt)?;
         atomic_write(&self.format_path(), &bytes)?;
         Ok(())
@@ -631,6 +667,7 @@ impl Store {
             let fmt = StoreFormat {
                 store_layout: STORE_LAYOUT_V2,
                 hash_version: manifest.hash_version,
+                write_sexpr_cache: true,
             };
             let fmt_bytes = serde_json::to_vec_pretty(&fmt)?;
             atomic_write(&self.format_path(), &fmt_bytes)?;
@@ -822,9 +859,11 @@ impl Store {
             }
             let committed = canonicalize_and_hash(&prog)?;
             let new_hash = SubgraphHash(committed.hash);
-            let sexpr_text = print_program(&committed.program);
             atomic_write(&self.bin_path(new_hash), &committed.canonical_bytes)?;
-            atomic_write(&self.sexpr_path(new_hash), sexpr_text.as_bytes())?;
+            if self.write_sexpr_cache_enabled()? {
+                let sexpr_text = print_program(&committed.program);
+                atomic_write(&self.sexpr_path(new_hash), sexpr_text.as_bytes())?;
+            }
             mapping.insert(old_hash, new_hash);
             new_hashes.insert(new_hash);
         }
@@ -1846,6 +1885,43 @@ mod tests {
             store.load_manifest(),
             Err(StoreError::Tampered(_))
         ));
+    }
+
+    #[test]
+    fn store_v2_write_sexpr_cache_flag() {
+        let tmp = TempStoreDir::new("v2_no_sexpr");
+        let store = Store::open(&tmp.path).unwrap();
+        store.init_v2().unwrap();
+
+        // Default: sidecars are written.
+        let c1 = make_const_add_committed(1);
+        let h1 = store.put(&c1).unwrap();
+        assert!(store.sexpr_path(h1).exists());
+
+        // Toggle off: put writes .bin only, get() still loads from .bin.
+        store.set_write_sexpr_cache(false).unwrap();
+        let c2 = make_const_add_committed(2);
+        let h2 = store.put(&c2).unwrap();
+        assert!(store.bin_path(h2).exists());
+        assert!(!store.sexpr_path(h2).exists());
+        assert_eq!(store.get(h2).unwrap().hash, c2.hash);
+
+        // format.json records the flag; a re-open preserves it.
+        let fmt_bytes = std::fs::read(store.format_path()).unwrap();
+        let fmt: StoreFormat = serde_json::from_slice(&fmt_bytes).unwrap();
+        assert!(!fmt.write_sexpr_cache);
+
+        let reopened = Store::open(&tmp.path).unwrap();
+        assert!(!reopened.write_sexpr_cache_enabled().unwrap());
+        let c3 = make_const_add_committed(3);
+        let h3 = reopened.put(&c3).unwrap();
+        assert!(!reopened.sexpr_path(h3).exists());
+
+        // Toggle back on.
+        reopened.set_write_sexpr_cache(true).unwrap();
+        let c4 = make_const_add_committed(4);
+        let h4 = reopened.put(&c4).unwrap();
+        assert!(reopened.sexpr_path(h4).exists());
     }
 
     #[test]

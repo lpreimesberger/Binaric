@@ -42,6 +42,35 @@ pub enum CheckError {
     Structural(String),
 }
 
+/// v0.14 phase 3: an event source sends one statically chosen arm of a `Sum`, so the arm must
+/// exist and its payload must be exactly what the source produces. Rejecting a mismatch here is
+/// what lets the receiver's `match` trust the fields it unpacks.
+fn check_event_source_arm(op: crate::ir::ChanTypedOp, msg_ty: &Type) -> Result<(), CheckError> {
+    let (Some(arm), Some(payload)) = (op.arm(), crate::ir::chan_typed_arm_payload(op)) else {
+        return Ok(());
+    };
+    let Type::Sum(variants) = msg_ty else {
+        return Err(CheckError::Structural(format!(
+            "{} needs a Sum message type, got {msg_ty:?}",
+            op.name()
+        )));
+    };
+    let Some(variant) = variants.get(usize::from(arm)) else {
+        return Err(CheckError::Structural(format!(
+            "{} arm {arm} is out of range for a Sum with {} variant(s)",
+            op.name(),
+            variants.len()
+        )));
+    };
+    if *variant != payload {
+        return Err(CheckError::Structural(format!(
+            "{} arm {arm} must carry exactly {payload:?}, but the Sum's variant is {variant:?}",
+            op.name()
+        )));
+    }
+    Ok(())
+}
+
 fn check_type_well_formed(ty: &Type) -> Result<(), CheckError> {
     match ty {
         Type::Sum(variants) => {
@@ -188,6 +217,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 }
                 NodeKind::ChanTyped { op, msg_ty } => {
                     check_type_well_formed(msg_ty)?;
+                    check_event_source_arm(*op, msg_ty)?;
                     crate::ir::verify_chan_typed_cap_law(*op, msg_ty);
                 }
                 NodeKind::PeriphCall { .. } => {}

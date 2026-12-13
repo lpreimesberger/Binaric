@@ -396,6 +396,9 @@ struct Sched {
     state: Mutex<SchedState>,
     /// v0.11 `chan_send_after` timers, served by one thread per registry.
     timers: Arc<Timers>,
+    /// Set when the run is over (`end_of_run`): a `stdin_watch_t` reader stops after the read
+    /// it is blocked in, and sends nothing more.
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 /// Receivers of one channel blocked in `chan_recv` (one entry per channel, whatever the
@@ -415,6 +418,10 @@ struct SchedState {
     /// the deadlock rule (the clock will wake it), but none is a thread: when no thread is
     /// runnable or blocked the run is over and they are dropped (`Sched::end_of_run`).
     timers_pending: usize,
+    /// v0.14: `stdin_watch_t` reader threads still open. Like a pending timer, each is a
+    /// live sender the world can wake (input may arrive), so none of them lets a deadlock be
+    /// declared; unlike a timer it is a thread, blocked in `read`, that cannot be dropped.
+    readers_pending: usize,
     /// Receivers blocked in `chan_recv`, by channel id, each with how many receivers.
     blocked: BTreeMap<u64, Blocked>,
     /// Receivers a sender or the last `tx_close` already counted runnable but that have
@@ -457,7 +464,11 @@ impl SchedState {
     /// return `EDEADLK`). The caller notifies the returned channels after dropping every lock.
     #[must_use]
     fn declare(&mut self) -> Vec<Arc<Chan>> {
-        if self.runnable != 0 || self.timers_pending != 0 || self.blocked.is_empty() {
+        if self.runnable != 0
+            || self.timers_pending != 0
+            || self.readers_pending != 0
+            || self.blocked.is_empty()
+        {
             return Vec::new();
         }
         let blocked = std::mem::take(&mut self.blocked);
@@ -490,7 +501,9 @@ impl SchedState {
     /// Every thread of the run has finished (none runnable, none blocked) while timers are
     /// still pending: they will be dropped.
     fn run_over_with_timers(&self) -> bool {
-        self.runnable == 0 && self.blocked.is_empty() && self.timers_pending != 0
+        self.runnable == 0
+            && self.blocked.is_empty()
+            && (self.timers_pending != 0 || self.readers_pending != 0)
     }
 }
 
@@ -511,6 +524,7 @@ impl Sched {
                 ..SchedState::default()
             }),
             timers: Arc::new(Timers::default()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -521,12 +535,13 @@ impl Sched {
         due: Instant,
         msg: Vec<u8>,
         chan: Arc<Chan>,
+        typed: bool,
     ) -> Result<(), (i64, Arc<Chan>)> {
         lock(&self.state).timers_pending += 1;
         let mut t = lock(&self.timers.st);
         t.seq += 1;
         let key = (due, t.seq);
-        t.pending.insert(key, (msg, chan));
+        t.pending.insert(key, (msg, chan, typed));
         if t.running {
             drop(t);
             self.timers.cv.notify_all();
@@ -543,7 +558,7 @@ impl Sched {
                 Ok(())
             }
             Err(_) => {
-                let (_, chan) = t.pending.remove(&key).expect("inserted above");
+                let (_, chan, _) = t.pending.remove(&key).expect("inserted above");
                 drop(t);
                 self.timers_done(1);
                 Err((EAGAIN, chan))
@@ -555,8 +570,14 @@ impl Sched {
     /// channel drops it, as nobody is left to tell), then its `Tx` closes. The receiver it
     /// wakes is counted runnable before the timer stops counting, so a deadlock is never
     /// declared in between.
-    fn fire_timer(&self, msg: &[u8], chan: Arc<Chan>) {
-        let _ = chan.send(self, msg, || Ok(None));
+    fn fire_timer(&self, msg: &[u8], chan: Arc<Chan>, typed: bool) {
+        // A typed timer (`chan_send_after_t`) queues a `Typed` message: its receiver is
+        // `chan_recv_t`, which refuses a `Plain` one.
+        let _ = if typed {
+            chan.send_typed(self, msg, || Ok(Vec::new()))
+        } else {
+            chan.send(self, msg, || Ok(None))
+        };
         chan.close_tx(self);
         self.timers_done(1);
     }
@@ -570,13 +591,27 @@ impl Sched {
         notify_released(woken);
     }
 
+    /// A `stdin_watch_t` reader thread ended (input closed, receiver gone, or run over): it
+    /// stops counting as a live sender, and the deadlock rule is re-applied. Its `Tx` is
+    /// closed first, as for a fired timer, so a woken receiver is counted runnable before
+    /// the reader stops counting.
+    fn reader_done(&self) {
+        let mut s = lock(&self.state);
+        s.readers_pending = s.readers_pending.saturating_sub(1);
+        let woken = s.declare();
+        drop(s);
+        notify_released(woken);
+    }
+
     /// The root and every task have finished: timers still pending are dropped, their `Tx`s
     /// closed. (A timer the thread is firing right now is not in the queue and finishes.)
     fn end_of_run(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let dropped = std::mem::take(&mut lock(&self.timers.st).pending);
         self.timers.cv.notify_all();
         let n = dropped.len();
-        for (_, (_, chan)) in dropped {
+        for (_, (_, chan, _)) in dropped {
             chan.close_tx(self);
         }
         if n > 0 {
@@ -608,11 +643,14 @@ struct Timers {
     cv: Condvar,
 }
 
+/// A pending timer's `(message, channel whose Tx it holds, typed)`.
+type PendingTimer = (Vec<u8>, Arc<Chan>, bool);
+
 #[derive(Default)]
 struct TimerState {
-    /// `(due, seq)` -> `(message, channel whose Tx the timer holds)`. `seq` breaks ties
-    /// in arming order.
-    pending: BTreeMap<(Instant, u64), (Vec<u8>, Arc<Chan>)>,
+    /// `(due, seq)` -> `(message, channel whose Tx the timer holds, typed)`. `seq` breaks ties
+    /// in arming order. `typed` marks a v0.14 `chan_send_after_t` timer (a `Typed` message).
+    pending: BTreeMap<(Instant, u64), PendingTimer>,
     seq: u64,
     /// A `timer_thread` is serving the queue.
     running: bool,
@@ -646,12 +684,82 @@ fn timer_thread(timers: Arc<Timers>, sched: Weak<Sched>) {
                 .0;
             continue;
         }
-        let (msg, chan) = st.pending.remove(&(due, seq)).expect("first key");
+        let (msg, chan, typed) = st.pending.remove(&(due, seq)).expect("first key");
         drop(st);
         if let Some(sched) = sched.upgrade() {
-            sched.fire_timer(&msg, chan);
+            sched.fire_timer(&msg, chan, typed);
         }
         st = lock(&timers.st);
+    }
+}
+
+/// The queued bytes of arm `arm` of the sum `ty` with `fields` (v0.14 event sources). `EINVAL`
+/// if `ty` is not a sum or has no such arm: the checker rejects that, an image may not.
+fn event_msg(ty: &Type, arm: u16, fields: Vec<Value>) -> Result<Vec<u8>, i64> {
+    let Type::Sum(variants) = ty else {
+        return Err(EINVAL);
+    };
+    if usize::from(arm) >= variants.len() {
+        return Err(EINVAL);
+    }
+    let val = Value::Sum {
+        variants: variants.clone(),
+        tag: arm,
+        fields,
+    };
+    crate::interp::encode_typed_value(ty, &val)
+        .map(|(bytes, _)| bytes)
+        .map_err(|_| EINVAL)
+}
+
+/// Bytes read from stdin per message.
+const STDIN_CHUNK: usize = 4096;
+
+/// The `stdin_watch_t` reader: sends `first` (input buffered before the watch), then what
+/// `src` yields, a chunk per message, until EOF, an unrecoverable read error, the receiver
+/// going away, or the run ending. Then it closes its `Tx` and stops counting as a live
+/// sender. Holds the registry only weakly, so it never keeps a finished program alive.
+fn stdin_reader_thread(
+    sched: Weak<Sched>,
+    chan: Arc<Chan>,
+    ty: Type,
+    arm: u16,
+    first: Vec<u8>,
+    mut src: Box<dyn Read + Send>,
+) {
+    // `false` once nothing more can be delivered.
+    let deliver = |chunk: &[u8]| -> bool {
+        let Some(sched) = sched.upgrade() else {
+            return false;
+        };
+        let Ok(msg) = event_msg(&ty, arm, vec![Value::Bytes(chunk.to_vec())]) else {
+            return false;
+        };
+        loop {
+            if sched.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            match chan.send_typed(&sched, &msg, || Ok(Vec::new())) {
+                Ok(()) => return true,
+                // Queue full: input is not dropped, so wait for the receiver to drain it.
+                Err(ENOBUFS) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => return false, // EPIPE: the last receiver closed
+            }
+        }
+    };
+    let mut open = first.chunks(STDIN_CHUNK).all(&deliver);
+    let mut buf = vec![0u8; STDIN_CHUNK];
+    while open {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => open = deliver(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if let Some(sched) = sched.upgrade() {
+        chan.close_tx(&sched);
+        sched.reader_done();
     }
 }
 
@@ -847,6 +955,13 @@ pub struct OsHost {
     pub secrets: BTreeMap<String, String>,
     pub stdin_buf: Vec<u8>,
     pub stdin_pos: usize,
+    /// Where a `stdin_watch_t` reads input after `stdin_buf`'s unread bytes. `None` (the
+    /// default) is this process's real stdin; an embedder or test can supply any reader.
+    /// The watcher takes it, so it is read by one thread only.
+    pub stdin_reader: Option<Box<dyn Read + Send>>,
+    /// A `stdin_watch_t` owns stdin (v0.14): `stream_read` on `Cap<Stdin>` is `EBUSY`, so the
+    /// watcher and a reader never split the input between them.
+    stdin_watched: bool,
     pub traces: Vec<TraceRecord>,
     pub fail_close_resources: BTreeSet<ResourceId>,
     pub http_response: Option<(i64, String)>,
@@ -974,6 +1089,8 @@ impl OsHost {
             secrets: BTreeMap::new(),
             stdin_buf: Vec::new(),
             stdin_pos: 0,
+            stdin_reader: None,
+            stdin_watched: false,
             traces: Vec::new(),
             fail_close_resources: BTreeSet::new(),
             http_response: None,
@@ -1747,6 +1864,10 @@ impl HostEnv for OsHost {
     fn stream_read(&mut self, max_len: i64) -> (bool, Vec<u8>, i64) {
         if max_len < 0 {
             return (false, Vec::new(), 22);
+        }
+        if self.stdin_watched {
+            // A `stdin_watch_t` owns stdin: reading here would steal its input.
+            return (false, Vec::new(), EBUSY);
         }
         let avail = self.stdin_buf.len().saturating_sub(self.stdin_pos);
         let n = avail.min(max_len as usize);
@@ -2833,7 +2954,7 @@ impl HostEnv for OsHost {
         let delay = Duration::from_millis((ms as u64).min(TIMER_MAX_MS));
         match self
             .sched
-            .add_timer(Instant::now() + delay, msg.to_vec(), chan)
+            .add_timer(Instant::now() + delay, msg.to_vec(), chan, false)
         {
             Ok(()) => Ok(()),
             Err((err, chan)) => {
@@ -2909,6 +3030,86 @@ impl HostEnv for OsHost {
         Self::chan_end_typed(&self.rxs, rx_tok, ty)?;
         let chan = self.rxs.remove(&rx_tok).expect("checked above");
         chan.close_rx(&self.sched);
+        Ok(())
+    }
+
+    /// v0.14: after `ms` the timer sends the empty arm `arm` of `T` and closes the `Tx`, on the
+    /// same timer thread and under the same deadlock and end-of-run rules as `chan_send_after`
+    /// (it takes the `Tx`, a live sender while pending). A zero delay sends at once.
+    fn chan_send_after_t(
+        &mut self,
+        ty: &Type,
+        _mono_tok: u64,
+        ms: i64,
+        tx_tok: u64,
+        arm: u16,
+    ) -> Result<(), i64> {
+        if ms < 0 {
+            return Err(EINVAL);
+        }
+        Self::chan_end_typed(&self.txs, tx_tok, ty)?;
+        let msg = event_msg(ty, arm, Vec::new())?;
+        let chan = self.txs.remove(&tx_tok).expect("checked above");
+        if ms == 0 {
+            let _ = chan.send_typed(&self.sched, &msg, || Ok(Vec::new()));
+            chan.close_tx(&self.sched);
+            return Ok(());
+        }
+        let delay = Duration::from_millis((ms as u64).min(TIMER_MAX_MS));
+        match self
+            .sched
+            .add_timer(Instant::now() + delay, msg, chan, true)
+        {
+            Ok(()) => Ok(()),
+            Err((err, chan)) => {
+                self.txs.insert(tx_tok, chan);
+                Err(err)
+            }
+        }
+    }
+
+    /// v0.14: a reader thread sends each chunk of input as arm `arm` `(Bytes)` and closes the
+    /// `Tx` at end of input. Input is `stdin_buf`'s unread bytes first, then `stdin_reader`
+    /// (or this process's real stdin) until EOF. The watcher takes stdin exclusively: a
+    /// second watcher, and every later `stream_read`, is `EBUSY`. The reader is a live
+    /// sender while open (no `EDEADLK` for a receiver waiting on it) and stops, dropping its
+    /// `Tx`, when the last receiver is gone (`EPIPE`) or the run ends; a thread blocked in
+    /// `read` on the real stdin cannot be interrupted and is left to process exit.
+    fn stdin_watch_t(
+        &mut self,
+        ty: &Type,
+        _stdin_tok: u64,
+        tx_tok: u64,
+        arm: u16,
+    ) -> Result<(), i64> {
+        if self.stdin_watched {
+            return Err(EBUSY);
+        }
+        Self::chan_end_typed(&self.txs, tx_tok, ty)?;
+        // Validate the arm up front; the reader encodes one message per chunk later.
+        event_msg(ty, arm, vec![Value::Bytes(Vec::new())])?;
+        let chan = Arc::clone(&self.txs[&tx_tok]);
+        let first = self.stdin_buf[self.stdin_pos.min(self.stdin_buf.len())..].to_vec();
+        let src: Box<dyn Read + Send> = match self.stdin_reader.take() {
+            Some(r) => r,
+            None => Box::new(std::io::stdin()),
+        };
+        lock(&self.sched.state).readers_pending += 1;
+        let weak = Arc::downgrade(&self.sched);
+        let ty2 = ty.clone();
+        let thread_chan = Arc::clone(&chan);
+        let started = std::thread::Builder::new()
+            .name("binaric-stdin".to_string())
+            .spawn(move || stdin_reader_thread(weak, thread_chan, ty2, arm, first, src));
+        if started.is_err() {
+            let mut s = lock(&self.sched.state);
+            s.readers_pending = s.readers_pending.saturating_sub(1);
+            return Err(EAGAIN);
+        }
+        // The reader holds the `Tx` from here on (still counted in `live_tx`).
+        self.txs.remove(&tx_tok);
+        self.stdin_pos = self.stdin_buf.len();
+        self.stdin_watched = true;
         Ok(())
     }
 
@@ -3153,6 +3354,8 @@ impl HostEnv for OsHost {
         if fams.stdin {
             c.stdin_buf = std::mem::take(&mut self.stdin_buf);
             c.stdin_pos = std::mem::take(&mut self.stdin_pos);
+            c.stdin_reader = self.stdin_reader.take();
+            c.stdin_watched = self.stdin_watched;
         }
         if fams.periph {
             c.periph = std::mem::take(&mut self.periph);
@@ -3191,6 +3394,8 @@ impl HostEnv for OsHost {
         if c.par_owned.stdin {
             self.stdin_buf = std::mem::take(&mut c.stdin_buf);
             self.stdin_pos = c.stdin_pos;
+            self.stdin_reader = c.stdin_reader.take();
+            self.stdin_watched = c.stdin_watched;
             self.par_lent.stdin = false;
         }
         if c.par_owned.periph {

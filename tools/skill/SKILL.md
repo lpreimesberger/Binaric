@@ -13,7 +13,7 @@ The program is a graph of nodes. An edit is accepted or rejected.
 9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
 10. Errors are `bool`, `i64`, or a `sum`.
 
-Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`. A typed channel end is `(cap (tx_t <T>))` or `(cap (rx_t <T>))`; its ops use `(typed <op> <T> <args...>)`.
+Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`. A typed channel end is `(cap (tx_t <T>))` or `(cap (rx_t <T>))`; its ops use `(typed <op> <T> <args...>)`. The event sources `chan_send_after_t`, `gpio_watch_t`, `touch_watch_t` and `stdin_watch_t` send one arm of a sum `T` and take the arm index (and the pin or panel) after `T`: `(typed gpio_watch_t <T> <k> <n> %pin %edge %tx)`.
 
 Node heads: `const`, `prim`, `bedrock`, `periph`, `typed`, `call`, `gamma`, `theta`, `match`, `inject`, `par`, `spawn`, `seq`, `if`.
 
@@ -32,12 +32,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: d0227d1beb93c73427c3fc493946fb6210033eccbe5d3cd4ba3c889c6daed41e
+inventory_stamp: 65975906858a3b07a77732c1c7cfbe8623fc2a4ccbe5cc872b2b32208d42e7e6
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-34 primops, 123 bedrock contracts, 12 peripheral ops, 7 typed-channel ops.
+34 primops, 123 bedrock contracts, 12 peripheral ops, 11 typed-channel ops.
 
 ## Types
 
@@ -316,7 +316,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 
 ## Typed Channels
 
-Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T)>`.
+Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T)>`. The event sources (`chan_send_after_t`, `gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`) take static data after `T`: `(typed <op> <T> <k> <args...>)`, or `(typed <op> <T> <k> <n> <args...>)` for the pin or panel watchers. `T` must be a sum whose variant `k` is exactly the source's payload, and the static data is part of the contract ID.
 
 | contract | name | T | in | out | effects | cap law |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -329,6 +329,10 @@ Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T
 | `binaric.chan.recv_t/1#<T>` | `chan_recv_t` | linear | `(cap (rx_t <T>))` | `(cap (rx_t <T>)) (sum (<T>) (i64))` | `sched` | `mint rx_t <T> -> <T>` |
 | `binaric.chan.tx_close_t/1#<T>` | `tx_close_t` | any | `(cap (tx_t <T>))` | `(sum () ((cap (tx_t <T>)) i64))` | `sched` | `destroy tx_t <T>` |
 | `binaric.chan.rx_close_t/1#<T>` | `rx_close_t` | any | `(cap (rx_t <T>))` | `(sum () ((cap (rx_t <T>)) i64))` | `sched` | `destroy rx_t <T>` |
+| `binaric.chan.send_after_t/1#<T,k>` | `chan_send_after_t` | sum, arm k = `()` | `(cap mono) i64 (cap (tx_t <T>))` | `(cap mono) (sum () ((cap (tx_t <T>)) i64))` | `clock sched` | `hand keep mono give (cap (tx_t <T>))` |
+| `binaric.hw.gpio_watch_t/1#<T,k,n>` | `gpio_watch_t` | sum, arm k = `bool i64` | `(cap pin:<n>) i64 (cap (tx_t <T>))` | `(cap pin:<n>) (sum () ((cap (tx_t <T>)) i64))` | `hw sched` | `hand keep pin:<n> give (cap (tx_t <T>))` |
+| `binaric.hw.touch_watch_t/1#<T,k,n>` | `touch_watch_t` | sum, arm k = `i64 i64 i64` | `(cap touch:<n>) (cap (tx_t <T>))` | `(cap touch:<n>) (sum () ((cap (tx_t <T>)) i64))` | `hw sched` | `hand keep touch:<n> give (cap (tx_t <T>))` |
+| `binaric.stream.stdin_watch_t/1#<T,k>` | `stdin_watch_t` | sum, arm k = `bytes` | `(cap stdin) (cap (tx_t <T>))` | `(cap stdin) (sum () ((cap (tx_t <T>)) i64))` | `io sched` | `hand keep stdin give (cap (tx_t <T>))` |
 <!-- /binaric:inventory -->
 
 <!-- binaric:fixtures -->

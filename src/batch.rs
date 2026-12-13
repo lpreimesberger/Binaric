@@ -963,9 +963,18 @@ fn parse_blueprint(tokens: &[Tok], pos: &mut usize) -> Result<NodeBlueprint, Str
         }
         "typed" => {
             let op_word = expect_word(tokens, pos, "typed channel op")?;
-            let op = ChanTypedOp::from_name(&op_word.to_ascii_lowercase())
+            let mut op = ChanTypedOp::from_name(&op_word.to_ascii_lowercase())
                 .ok_or_else(|| format!("unknown typed channel op '{op_word}'"))?;
             let msg_ty = parse_batch_type(tokens, pos)?;
+            // v0.14 event sources: `typed <op> <T> <arm> [<pin|panel>]`, as in the S-expr form.
+            let mut statics = [0u16; 2];
+            for slot in statics.iter_mut().take(op.static_words()) {
+                let w = expect_word(tokens, pos, "arm / pin / panel (u16)")?;
+                *slot = w.parse::<u16>().map_err(|_| {
+                    format!("typed '{op_word}' static data must be a u16, got '{w}'")
+                })?;
+            }
+            op = op.with_static(statics[0], statics[1]);
             Ok(NodeBlueprint::ChanTyped { op, msg_ty })
         }
         _ => {

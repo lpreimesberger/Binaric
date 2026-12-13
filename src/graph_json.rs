@@ -422,10 +422,15 @@ fn build_node_json(
         }
         NodeKind::ChanTyped { op, msg_ty } => {
             out.kind = "bedrock".to_string();
-            out.label = format!("bedrock {}<{}>", op.name(), format_type(msg_ty));
+            let statics: String = [op.arm(), op.instance()]
+                .into_iter()
+                .flatten()
+                .map(|w| format!(", {w}"))
+                .collect();
+            out.label = format!("bedrock {}<{}{statics}>", op.name(), format_type(msg_ty));
             out.bedrock = Some(op.name().to_string());
             out.cap_law = Some(format_cap_law(chan_typed_cap_law(*op, msg_ty)));
-            out.effect = effect_label_single(EffectMask::SCHED);
+            out.effect = effect_label_single(op.effect());
         }
         NodeKind::Hole(ty) => {
             let ts = format_type(ty);

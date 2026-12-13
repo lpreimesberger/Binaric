@@ -629,6 +629,11 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
         // content hash of `T`, so two `chan_send_t` nodes over different `T`s hash apart.
         NodeKind::ChanTyped { op, msg_ty } => {
             payload.push(op.index() as u8);
+            // v0.14: the event sources carry static data after the op code (arm, then the pin
+            // or panel). Ops 0-6 have none, so their bytes (and every v0.13 hash) are unchanged.
+            for word in chan_typed_static_words(*op) {
+                payload.extend_from_slice(&word.to_le_bytes());
+            }
             encode_type(&mut payload, msg_ty);
             (13u8, payload)
         }
@@ -713,11 +718,32 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type) {
     }
 }
 
-/// Content-addressed contract identity for a v0.13 typed-channel op (`op` name + canonical
-/// hash of `msg_ty`, so `chan_send_t` over different message types produce distinct IDs).
+/// The static data of an event-source op as wire words: `arm`, then the pin or panel if any.
+fn chan_typed_static_words(op: ChanTypedOp) -> Vec<u16> {
+    let mut words = Vec::new();
+    if let Some(arm) = op.arm() {
+        words.push(arm);
+    }
+    if let Some(instance) = op.instance() {
+        words.push(instance);
+    }
+    words
+}
+
+/// Content-addressed contract identity for a typed-channel op (`op` name + canonical hash of
+/// `msg_ty`, so `chan_send_t` over different message types produce distinct IDs).
+///
+/// The v0.14 event sources hash their static data in after the type: the arm decides which
+/// variant of `T` reaches the receiver and the pin or panel decides which hardware is
+/// watched, so `gpio_watch_t` on arm 0 / pin 4 and on arm 1 / pin 5 are different contracts
+/// for the purposes of imports, the CBOM and policy. The v0.13 ops have no static data, so
+/// their identities are unchanged.
 pub fn chan_typed_contract_id(op: ChanTypedOp, msg_ty: &Type) -> String {
     let mut buf = Vec::new();
     encode_type(&mut buf, msg_ty);
+    for word in chan_typed_static_words(op) {
+        buf.extend_from_slice(&word.to_le_bytes());
+    }
     let hash = blake3::hash(&buf);
     format!("{}#{}", op.base_contract_id(), hash.to_hex())
 }
@@ -1214,12 +1240,16 @@ fn decode_region(
             }
             13 => {
                 let op_byte = cursor.read_u8()?;
-                let op = ChanTypedOp::ALL
-                    .get(op_byte as usize)
-                    .copied()
-                    .ok_or_else(|| {
-                        DecodeError::NonCanonical(format!("unknown ChanTyped op {op_byte}"))
-                    })?;
+                let mut words = [0u16; 2];
+                for w in words
+                    .iter_mut()
+                    .take(ChanTypedOp::static_words_for_index(op_byte as usize))
+                {
+                    *w = cursor.read_u16()?;
+                }
+                let op = ChanTypedOp::from_index(op_byte as usize, words[0], words[1]).ok_or_else(
+                    || DecodeError::NonCanonical(format!("unknown ChanTyped op {op_byte}")),
+                )?;
                 let msg_ty = decode_type(cursor, 0)?;
                 NodeKind::ChanTyped { op, msg_ty }
             }

@@ -690,7 +690,9 @@ pub enum Instr {
     ///
     /// ```text
     /// u8   opcode = 35
-    /// u8   op                      ChanTypedOp::index() (0..=6)
+    /// u8   op                      ChanTypedOp::index() (0..=10)
+    /// u16  arm                     only ops 7-10 (v0.14 event sources)
+    /// u16  pin / panel             only ops 8 (gpio_watch_t) and 9 (touch_watch_t)
     /// Type ty                      message type (encoded like a sum field; a Sum is a
     ///                              u16 index into sum_defs)
     /// u16  inputs_len, then inputs_len  x u16   registers
@@ -2547,6 +2549,14 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr, sum_index: &HashMap<&[Vec<Type
         } => {
             out.push(OP_CHAN_TYPED);
             out.push(op.index() as u8);
+            // v0.14: the event sources carry static data (arm, then pin/panel) before the
+            // type. Ops 0-6 have none, so every v0.13 image is byte-identical.
+            if let Some(arm) = op.arm() {
+                out.extend_from_slice(&arm.to_le_bytes());
+            }
+            if let Some(instance) = op.instance() {
+                out.extend_from_slice(&instance.to_le_bytes());
+            }
             encode_type(out, ty, sum_index);
             encode_u16_list(out, inputs);
             encode_u16_list(out, outputs);
@@ -3185,12 +3195,16 @@ impl<'a> Reader<'a> {
             }
             OP_CHAN_TYPED => {
                 let op_byte = self.read_u8("ChanTyped.op")?;
-                let op = ChanTypedOp::ALL
-                    .get(op_byte as usize)
-                    .copied()
-                    .ok_or_else(|| {
-                        BytecodeError::Malformed(format!("unknown ChanTyped op {op_byte}"))
-                    })?;
+                let mut words = [0u16; 2];
+                for w in words
+                    .iter_mut()
+                    .take(ChanTypedOp::static_words_for_index(op_byte as usize))
+                {
+                    *w = self.read_u16("ChanTyped.static")?;
+                }
+                let op = ChanTypedOp::from_index(op_byte as usize, words[0], words[1]).ok_or_else(
+                    || BytecodeError::Malformed(format!("unknown ChanTyped op {op_byte}")),
+                )?;
                 let ty = self.read_type(sum_defs, allow_param_caps)?;
                 let inputs = self.read_reg_list(num_regs, "ChanTyped.inputs")?;
                 let outputs = self.read_reg_list(num_regs, "ChanTyped.outputs")?;
@@ -3205,6 +3219,19 @@ impl<'a> Reader<'a> {
                         exp_ins.len(),
                         exp_outs.len()
                     )));
+                }
+                // An image is untrusted input: the arm must exist and carry the source's payload
+                // (the checker's rule), or a host would be asked to build an ill-typed message.
+                if let Some(payload) = crate::ir::chan_typed_arm_payload(op) {
+                    let ok = match (&ty, op.arm()) {
+                        (Type::Sum(vs), Some(k)) => vs.get(usize::from(k)) == Some(&payload),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(BytecodeError::Malformed(format!(
+                            "ChanTyped {op:?}: arm does not carry {payload:?} in {ty:?}"
+                        )));
+                    }
                 }
                 Ok(Instr::ChanTyped {
                     op,

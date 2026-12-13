@@ -6,8 +6,9 @@
 use crate::cloud::format_effect_names;
 use crate::hash::{HASH_DOMAIN_TAG, HASH_FORMAT_VERSION};
 use crate::ir::{
-    chan_typed_cap_law, chan_typed_input_types, chan_typed_output_types, spawn_output_types,
-    BedrockId, CapLaw, ChanTypedOp, EffectMask, PeriphOp, PrimOp, ResourceId, Type,
+    chan_typed_arm_payload, chan_typed_cap_law, chan_typed_input_types, chan_typed_output_types,
+    spawn_output_types, BedrockId, CapLaw, ChanTypedOp, EffectMask, PeriphOp, PrimOp, ResourceId,
+    Type,
 };
 use crate::sexpr::format_type;
 use std::fs;
@@ -282,11 +283,10 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
     } else {
         0
     };
-    let typed_n = if allowed(EffectMask::SCHED, filter) {
-        ChanTypedOp::ALL.len()
-    } else {
-        0
-    };
+    let typed_n = ChanTypedOp::ALL_KINDS
+        .iter()
+        .filter(|op| allowed(op.effect(), filter))
+        .count();
     out.push_str(&format!(
         "{prims} primops, {bedrock_n} bedrock contracts, {periph_n} peripheral ops, {typed_n} typed-channel ops.\n\n"
     ));
@@ -384,14 +384,44 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         out.push('\n');
     }
 
-    if allowed(EffectMask::SCHED, filter) {
+    if ChanTypedOp::ALL_KINDS
+        .iter()
+        .any(|op| allowed(op.effect(), filter))
+    {
         out.push_str("## Typed Channels\n\n");
-        out.push_str("Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T)>`.\n\n");
+        out.push_str("Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T)>`. The event sources (`chan_send_after_t`, `gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`) take static data after `T`: `(typed <op> <T> <k> <args...>)`, or `(typed <op> <T> <k> <n> <args...>)` for the pin or panel watchers. `T` must be a sum whose variant `k` is exactly the source's payload, and the static data is part of the contract ID.\n\n");
         out.push_str("| contract | name | T | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");
         let copy_ph = Type::Bytes;
         let lin_ph = Type::Cap(ResourceId::Ota);
+        let sum_ph = Type::Sum(vec![vec![Type::Cap(ResourceId::Ota), Type::Bytes]]);
         let subst_ph = |s: String| s.replace("(cap ota)", "<T>").replace("bytes", "<T>");
-        for &op in &ChanTypedOp::ALL {
+        let subst_sum = |s: String| {
+            s.replace(&format_type(&sum_ph), "<T>")
+                .replace("pin:0", "pin:<n>")
+                .replace("touch:0", "touch:<n>")
+        };
+        for &op in &ChanTypedOp::ALL_KINDS {
+            if !allowed(op.effect(), filter) {
+                continue;
+            }
+            if let Some(payload) = chan_typed_arm_payload(op) {
+                let kind_label = format!("sum, arm k = {}", tys(&payload));
+                let ins = subst_sum(tys(&chan_typed_input_types(op, &sum_ph)));
+                let outs = subst_sum(tys(&chan_typed_output_types(op, &sum_ph)));
+                let law = subst_sum(format_cap_law(chan_typed_cap_law(op, &sum_ph)));
+                let ident = if op.instance().is_some() {
+                    "<T,k,n>"
+                } else {
+                    "<T,k>"
+                };
+                out.push_str(&format!(
+                    "| `{}#{ident}` | `{}` | {kind_label} | {ins} | {outs} | {} | {law} |\n",
+                    op.base_contract_id(),
+                    op.name(),
+                    effects_cell(op.effect()),
+                ));
+                continue;
+            }
             let variants: &[(&str, &Type)] = match op {
                 ChanTypedOp::ChanSendT | ChanTypedOp::ChanRecvT => {
                     &[("copy", &copy_ph), ("linear", &lin_ph)]
@@ -403,9 +433,10 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
                 let outs = subst_ph(tys(&chan_typed_output_types(op, ph)));
                 let law = subst_ph(format_cap_law(chan_typed_cap_law(op, ph)));
                 out.push_str(&format!(
-                    "| `{}#<T>` | `{}` | {kind_label} | {ins} | {outs} | `sched` | {law} |\n",
+                    "| `{}#<T>` | `{}` | {kind_label} | {ins} | {outs} | {} | {law} |\n",
                     op.base_contract_id(),
                     op.name(),
+                    effects_cell(op.effect()),
                 ));
             }
         }
@@ -752,7 +783,7 @@ mod tests {
         for op in PeriphOp::ALL {
             assert!(full.contains(op.name()), "{}", op.name());
         }
-        for op in ChanTypedOp::ALL {
+        for op in ChanTypedOp::ALL_KINDS {
             assert!(full.contains(op.name()), "{}", op.name());
             assert!(
                 full.contains(op.base_contract_id()),

@@ -185,6 +185,8 @@ fn expected_copy(op: ChanTypedOp) -> Vec<HostResult> {
             1,
             vec![cap(rx.clone()), i64(38)],
         )],
+        // The v0.14 event sources are covered by phase24_v014_typed_watchers.
+        _ => unreachable!("v0.13 test only covers the seven v0.13 ops"),
     }
 }
 
@@ -250,6 +252,8 @@ fn expected_linear(op: ChanTypedOp) -> Vec<HostResult> {
             1,
             vec![cap(rx.clone()), i64(38)],
         )],
+        // The v0.14 event sources are covered by phase24_v014_typed_watchers.
+        _ => unreachable!("v0.13 test only covers the seven v0.13 ops"),
     }
 }
 

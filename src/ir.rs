@@ -1110,11 +1110,17 @@ impl ChanCarryOp {
     }
 }
 
-/// v0.13: the seven typed-channel operations, parametric in the message type `T`. They are a
-/// closed set mirroring v0.9b/v0.11/v0.12, but because `T` is open-ended they live in
+/// v0.13: the seven typed-channel operations, parametric in the message type `T`, plus the four
+/// v0.14 phase-3 event sources (`chan_send_after_t`, `gpio_watch_t`, `touch_watch_t`,
+/// `stdin_watch_t`). They are a closed set, but because `T` is open-ended they live in
 /// [`NodeKind::ChanTyped`] rather than in the closed [`BedrockId`]. The success/failure shape
-/// is chosen by `T.is_linear()`: copy messages use `Bool ok, I64 err`, linear messages use a
-/// two-arm `Sum` that mints/hands the message.
+/// of the v0.13 ops is chosen by `T.is_linear()`: copy messages use `Bool ok, I64 err`, linear
+/// messages use a two-arm `Sum` that mints/hands the message.
+///
+/// The v0.14 ops carry static data: `arm` is the variant of `T` the source sends, and `pin` /
+/// `panel` is the instance of the capability it watches. They are part of the op (and so of the
+/// hash) because the checker needs them to match the arm's payload against the source and the
+/// cap type against the instance; a runtime arm would defeat that check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ChanTypedOp {
     ChanNewT,
@@ -1124,9 +1130,29 @@ pub enum ChanTypedOp {
     ChanRecvT,
     TxCloseT,
     RxCloseT,
+    /// `(Cap<Mono>, I64 ms, Cap<Tx<T>>)`: after `ms`, send the empty arm `arm`, then close.
+    ChanSendAfterT {
+        arm: u16,
+    },
+    /// `(Cap<Pin(pin)>, I64 edge, Cap<Tx<T>>)`: one `(Bool level, I64 mono_ns)` per edge.
+    GpioWatchT {
+        arm: u16,
+        pin: u16,
+    },
+    /// `(Cap<Touch(panel)>, Cap<Tx<T>>)`: one `(I64 count, I64 x, I64 y)` per touch event.
+    TouchWatchT {
+        arm: u16,
+        panel: u16,
+    },
+    /// `(Cap<Stdin>, Cap<Tx<T>>)`: one `(Bytes)` per chunk of input.
+    StdinWatchT {
+        arm: u16,
+    },
 }
 
 impl ChanTypedOp {
+    /// The seven v0.13 ops (no static data). The v0.14 event sources are listed by
+    /// [`ChanTypedOp::ALL_KINDS`]; their wire decode goes through [`ChanTypedOp::from_index`].
     pub const ALL: [ChanTypedOp; 7] = [
         ChanTypedOp::ChanNewT,
         ChanTypedOp::TxDupT,
@@ -1137,6 +1163,22 @@ impl ChanTypedOp {
         ChanTypedOp::RxCloseT,
     ];
 
+    /// One representative (arm 0, instance 0) of every op, for inventories and docs.
+    pub const ALL_KINDS: [ChanTypedOp; 11] = [
+        ChanTypedOp::ChanNewT,
+        ChanTypedOp::TxDupT,
+        ChanTypedOp::RxDupT,
+        ChanTypedOp::ChanSendT,
+        ChanTypedOp::ChanRecvT,
+        ChanTypedOp::TxCloseT,
+        ChanTypedOp::RxCloseT,
+        ChanTypedOp::ChanSendAfterT { arm: 0 },
+        ChanTypedOp::GpioWatchT { arm: 0, pin: 0 },
+        ChanTypedOp::TouchWatchT { arm: 0, panel: 0 },
+        ChanTypedOp::StdinWatchT { arm: 0 },
+    ];
+
+    /// The wire op code (0-6 are v0.13, 7-10 are v0.14 and are followed by their static data).
     pub const fn index(self) -> usize {
         match self {
             ChanTypedOp::ChanNewT => 0,
@@ -1146,10 +1188,83 @@ impl ChanTypedOp {
             ChanTypedOp::ChanRecvT => 4,
             ChanTypedOp::TxCloseT => 5,
             ChanTypedOp::RxCloseT => 6,
+            ChanTypedOp::ChanSendAfterT { .. } => 7,
+            ChanTypedOp::GpioWatchT { .. } => 8,
+            ChanTypedOp::TouchWatchT { .. } => 9,
+            ChanTypedOp::StdinWatchT { .. } => 10,
         }
     }
 
-    /// Surface name (v0.13, `chan_new_t` ... `rx_close_t`).
+    /// Inverse of [`ChanTypedOp::index`] given the decoded static data (`arm`, then the
+    /// instance for the ops that have one; unused values are ignored).
+    pub fn from_index(index: usize, arm: u16, instance: u16) -> Option<Self> {
+        match index {
+            7 => Some(ChanTypedOp::ChanSendAfterT { arm }),
+            8 => Some(ChanTypedOp::GpioWatchT { arm, pin: instance }),
+            9 => Some(ChanTypedOp::TouchWatchT {
+                arm,
+                panel: instance,
+            }),
+            10 => Some(ChanTypedOp::StdinWatchT { arm }),
+            i => ChanTypedOp::ALL.get(i).copied(),
+        }
+    }
+
+    /// How many `u16`s of static data follow the op code on the wire: 0 (v0.13 ops), 1 (`arm`),
+    /// or 2 (`arm`, then the pin or panel).
+    pub const fn static_words(self) -> usize {
+        match self {
+            ChanTypedOp::ChanSendAfterT { .. } | ChanTypedOp::StdinWatchT { .. } => 1,
+            ChanTypedOp::GpioWatchT { .. } | ChanTypedOp::TouchWatchT { .. } => 2,
+            _ => 0,
+        }
+    }
+
+    /// Like [`ChanTypedOp::static_words`] but from the wire op code alone.
+    pub const fn static_words_for_index(index: usize) -> usize {
+        match index {
+            7 | 10 => 1,
+            8 | 9 => 2,
+            _ => 0,
+        }
+    }
+
+    /// The arm of `T` an event source sends (`None` for the v0.13 ops).
+    pub const fn arm(self) -> Option<u16> {
+        match self {
+            ChanTypedOp::ChanSendAfterT { arm }
+            | ChanTypedOp::GpioWatchT { arm, .. }
+            | ChanTypedOp::TouchWatchT { arm, .. }
+            | ChanTypedOp::StdinWatchT { arm } => Some(arm),
+            _ => None,
+        }
+    }
+
+    /// The pin or panel a watcher is bound to (`None` for every other op).
+    pub const fn instance(self) -> Option<u16> {
+        match self {
+            ChanTypedOp::GpioWatchT { pin, .. } => Some(pin),
+            ChanTypedOp::TouchWatchT { panel, .. } => Some(panel),
+            _ => None,
+        }
+    }
+
+    /// Effects of the op: the v0.13 ops are `SCHED`; the event sources add the effect of what
+    /// they listen to (BEDROCK_CONTRACTS.md, v0.14 phase 3).
+    pub const fn effect(self) -> EffectMask {
+        match self {
+            ChanTypedOp::ChanSendAfterT { .. } => {
+                EffectMask(EffectMask::SCHED.0 | EffectMask::CLOCK.0)
+            }
+            ChanTypedOp::GpioWatchT { .. } | ChanTypedOp::TouchWatchT { .. } => {
+                EffectMask(EffectMask::SCHED.0 | EffectMask::HW.0)
+            }
+            ChanTypedOp::StdinWatchT { .. } => EffectMask(EffectMask::SCHED.0 | EffectMask::IO.0),
+            _ => EffectMask::SCHED,
+        }
+    }
+
+    /// Surface name (v0.13 `chan_new_t` ... `rx_close_t`; v0.14 `chan_send_after_t` ...).
     pub const fn name(self) -> &'static str {
         match self {
             ChanTypedOp::ChanNewT => "chan_new_t",
@@ -1159,9 +1274,15 @@ impl ChanTypedOp {
             ChanTypedOp::ChanRecvT => "chan_recv_t",
             ChanTypedOp::TxCloseT => "tx_close_t",
             ChanTypedOp::RxCloseT => "rx_close_t",
+            ChanTypedOp::ChanSendAfterT { .. } => "chan_send_after_t",
+            ChanTypedOp::GpioWatchT { .. } => "gpio_watch_t",
+            ChanTypedOp::TouchWatchT { .. } => "touch_watch_t",
+            ChanTypedOp::StdinWatchT { .. } => "stdin_watch_t",
         }
     }
 
+    /// Looks an op up by surface name. The v0.14 event sources come back with arm and instance
+    /// 0; the caller fills in the real static data with [`ChanTypedOp::with_static`].
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "chan_new_t" => Some(ChanTypedOp::ChanNewT),
@@ -1171,7 +1292,25 @@ impl ChanTypedOp {
             "chan_recv_t" => Some(ChanTypedOp::ChanRecvT),
             "tx_close_t" => Some(ChanTypedOp::TxCloseT),
             "rx_close_t" => Some(ChanTypedOp::RxCloseT),
+            "chan_send_after_t" => Some(ChanTypedOp::ChanSendAfterT { arm: 0 }),
+            "gpio_watch_t" => Some(ChanTypedOp::GpioWatchT { arm: 0, pin: 0 }),
+            "touch_watch_t" => Some(ChanTypedOp::TouchWatchT { arm: 0, panel: 0 }),
+            "stdin_watch_t" => Some(ChanTypedOp::StdinWatchT { arm: 0 }),
             _ => None,
+        }
+    }
+
+    /// Replaces the static data of an event source (a no-op on the v0.13 ops).
+    pub const fn with_static(self, arm: u16, instance: u16) -> Self {
+        match self {
+            ChanTypedOp::ChanSendAfterT { .. } => ChanTypedOp::ChanSendAfterT { arm },
+            ChanTypedOp::GpioWatchT { .. } => ChanTypedOp::GpioWatchT { arm, pin: instance },
+            ChanTypedOp::TouchWatchT { .. } => ChanTypedOp::TouchWatchT {
+                arm,
+                panel: instance,
+            },
+            ChanTypedOp::StdinWatchT { .. } => ChanTypedOp::StdinWatchT { arm },
+            other => other,
         }
     }
 
@@ -1184,6 +1323,10 @@ impl ChanTypedOp {
             ChanTypedOp::ChanRecvT => "binaric.chan.recv_t/1",
             ChanTypedOp::TxCloseT => "binaric.chan.tx_close_t/1",
             ChanTypedOp::RxCloseT => "binaric.chan.rx_close_t/1",
+            ChanTypedOp::ChanSendAfterT { .. } => "binaric.chan.send_after_t/1",
+            ChanTypedOp::GpioWatchT { .. } => "binaric.hw.gpio_watch_t/1",
+            ChanTypedOp::TouchWatchT { .. } => "binaric.hw.touch_watch_t/1",
+            ChanTypedOp::StdinWatchT { .. } => "binaric.stream.stdin_watch_t/1",
         }
     }
 }
@@ -2584,8 +2727,9 @@ pub enum NodeKind {
         types: Vec<Type>,
     },
     /// v0.13 typed channel op over message type `msg_ty` (see BEDROCK_CONTRACTS.md §6).
-    /// The op is one of seven closed ops; the message type is open-ended, so this is a node
-    /// kind rather than a `BedrockId`. All seven ops are effect `SCHED`.
+    /// The op is one of a closed set; the message type is open-ended, so this is a node kind
+    /// rather than a `BedrockId`. The seven v0.13 ops are effect `SCHED`; see
+    /// [`ChanTypedOp::effect`] for the v0.14 event sources.
     ChanTyped {
         op: ChanTypedOp,
         msg_ty: Type,
@@ -2642,6 +2786,40 @@ pub fn chan_typed_input_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
             vec![rx_t_cap(msg_ty)]
         }
         ChanTypedOp::ChanSendT => vec![tx_t_cap(msg_ty), msg_ty.clone()],
+        ChanTypedOp::ChanSendAfterT { .. } => {
+            vec![Type::Cap(ResourceId::Mono), Type::I64, tx_t_cap(msg_ty)]
+        }
+        ChanTypedOp::GpioWatchT { pin, .. } => {
+            vec![Type::Cap(ResourceId::Pin(pin)), Type::I64, tx_t_cap(msg_ty)]
+        }
+        ChanTypedOp::TouchWatchT { panel, .. } => {
+            vec![Type::Cap(ResourceId::Touch(panel)), tx_t_cap(msg_ty)]
+        }
+        ChanTypedOp::StdinWatchT { .. } => vec![Type::Cap(ResourceId::Stdin), tx_t_cap(msg_ty)],
+    }
+}
+
+/// The resource a v0.14 event source keeps (`None` for the v0.13 ops).
+fn chan_typed_kept(op: ChanTypedOp) -> Option<ResourceId> {
+    match op {
+        ChanTypedOp::ChanSendAfterT { .. } => Some(ResourceId::Mono),
+        ChanTypedOp::GpioWatchT { pin, .. } => Some(ResourceId::Pin(pin)),
+        ChanTypedOp::TouchWatchT { panel, .. } => Some(ResourceId::Touch(panel)),
+        ChanTypedOp::StdinWatchT { .. } => Some(ResourceId::Stdin),
+        _ => None,
+    }
+}
+
+/// The payload an arm must have to carry what a v0.14 event source sends (`None` for the
+/// v0.13 ops). Exact match: a timer tick is `()`, a gpio edge `(Bool level, I64 mono_ns)`, a
+/// touch `(I64 count, I64 x, I64 y)`, a stdin chunk `(Bytes)`.
+pub fn chan_typed_arm_payload(op: ChanTypedOp) -> Option<Vec<Type>> {
+    match op {
+        ChanTypedOp::ChanSendAfterT { .. } => Some(vec![]),
+        ChanTypedOp::GpioWatchT { .. } => Some(vec![Type::Bool, Type::I64]),
+        ChanTypedOp::TouchWatchT { .. } => Some(vec![Type::I64, Type::I64, Type::I64]),
+        ChanTypedOp::StdinWatchT { .. } => Some(vec![Type::Bytes]),
+        _ => None,
     }
 }
 
@@ -2682,6 +2860,13 @@ pub fn chan_typed_output_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
         }
         ChanTypedOp::TxCloseT => vec![hand_sum(tx_t_cap(msg_ty))],
         ChanTypedOp::RxCloseT => vec![hand_sum(rx_t_cap(msg_ty))],
+        ChanTypedOp::ChanSendAfterT { .. }
+        | ChanTypedOp::GpioWatchT { .. }
+        | ChanTypedOp::TouchWatchT { .. }
+        | ChanTypedOp::StdinWatchT { .. } => {
+            let keep = chan_typed_kept(op).expect("event source keeps a cap");
+            vec![Type::Cap(keep), hand_sum(tx_t_cap(msg_ty))]
+        }
     }
 }
 
@@ -2728,6 +2913,13 @@ pub fn chan_typed_cap_law(op: ChanTypedOp, msg_ty: &Type) -> CapLaw {
         },
         ChanTypedOp::RxCloseT => CapLaw::Destroy {
             target: ResourceId::RxT(Box::new(msg_ty.clone())),
+        },
+        ChanTypedOp::ChanSendAfterT { .. }
+        | ChanTypedOp::GpioWatchT { .. }
+        | ChanTypedOp::TouchWatchT { .. }
+        | ChanTypedOp::StdinWatchT { .. } => CapLaw::Hand {
+            keep: chan_typed_kept(op).expect("event source keeps a cap"),
+            give: tx_t_cap(msg_ty),
         },
     }
 }
@@ -3080,7 +3272,7 @@ impl NodeBlueprint {
             NodeBlueprint::PeriphCall { op, .. } => op.effect(),
             NodeBlueprint::Call { effects, .. } => *effects,
             NodeBlueprint::Spawn { effects, .. } => effects.union(EffectMask::SCHED),
-            NodeBlueprint::ChanTyped { .. } => EffectMask::SCHED,
+            NodeBlueprint::ChanTyped { op, .. } => op.effect(),
             _ => EffectMask::PURE,
         }
     }
@@ -3380,7 +3572,7 @@ impl Program {
             | NodeKind::Inject { .. } => EffectMask::PURE,
             NodeKind::BedrockCall(id) => id.effect(),
             NodeKind::PeriphCall { op, .. } => op.effect(),
-            NodeKind::ChanTyped { .. } => EffectMask::SCHED,
+            NodeKind::ChanTyped { op, .. } => op.effect(),
             NodeKind::Call { effects, .. } => *effects,
             NodeKind::Spawn { effects, .. } => effects.union(EffectMask::SCHED),
             NodeKind::Gamma { branches, .. } => self

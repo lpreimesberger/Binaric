@@ -247,6 +247,7 @@ pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_RX_T: u8 = 14;
 const ERRNO_EBADF: i64 = 9;
+const ERRNO_ENOSYS: i64 = 38;
 const ERRNO_EAGAIN: i64 = 11;
 const ERRNO_EPIPE: i64 = 32;
 const ERRNO_EDEADLK: i64 = 35;
@@ -6936,8 +6937,25 @@ fn chan_typed_arity(op_byte: u8, linear: bool) -> (usize, usize) {
             }
         } // chan_recv_t
         5 => (1, 1), // tx_close_t
-        _ => (1, 1), // rx_close_t
+        // v0.14 phase 3 event sources: (source cap, [copy args], Tx<T>) -> (kept cap, Hand sum).
+        7 | 8 => (3, 2),  // chan_send_after_t, gpio_watch_t
+        9 | 10 => (2, 2), // touch_watch_t, stdin_watch_t
+        _ => (1, 1),      // rx_close_t
     }
+}
+
+/// Reads the static data of a v0.14 event source (`op_byte` 7-10): the arm, then the pin or
+/// panel for `gpio_watch_t` (8) and `touch_watch_t` (9). Returns `(arm, instance)`. A pin or
+/// panel past 255 is refused, as for a granted `Pin` (`ResourceId` keeps the instance in a
+/// `u8`); no target MCU has that many.
+fn read_event_source_static(r: &mut Reader<'_>, op_byte: u8) -> Result<(u16, u8), EmbedError> {
+    let arm = r.read_u16()?;
+    let mut instance = 0u8;
+    if op_byte == 8 || op_byte == 9 {
+        let n = r.read_u16()?;
+        instance = u8::try_from(n).map_err(|_| EmbedError::BadParamResource(op_byte, n))?;
+    }
+    Ok((arm, instance))
 }
 
 /// Finds the sum-definition index of the two-variant sum `[v0, v1]` inside `image`. The
@@ -6999,8 +7017,12 @@ fn validate_chan_typed(
     allow_param_caps: bool,
 ) -> Result<(), EmbedError> {
     let op_byte = r.read_u8()?;
-    if op_byte > 6 {
+    if op_byte > 10 {
         return Err(EmbedError::BadOpcode(op_byte));
+    }
+    if op_byte >= 7 {
+        // v0.14 event sources are decoded and validated here; running them is phase 3b.
+        read_event_source_static(r, op_byte)?;
     }
     let msg_ty = r.read_type(type_arena, sum_def_offsets.len(), allow_param_caps, true)?;
     type_arena.intern(msg_ty)?;
@@ -7795,9 +7817,14 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
         pc_u32,
     } = fw;
     let op_byte = r.read_u8()?;
-    if op_byte > 6 {
+    if op_byte > 10 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
+    let (_arm, instance) = if op_byte >= 7 {
+        read_event_source_static(r, op_byte)?
+    } else {
+        (0, 0)
+    };
     let mut arena = image.type_arena;
     let msg_ty = r.read_type(
         &mut arena,
@@ -7849,6 +7876,47 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
             let res = if op_byte == 5 { tx_res } else { rx_res };
             let sum_idx = find_sum2(image, &[], &[cap(res), ValType::I64])?;
             chan_close_op(scratch, ledger, fw, res, sum_idx, &in_regs, &out_regs)
+        }
+        7..=10 => {
+            // v0.14 event sources: this VM has no events yet (phase 3b), so the host-owned
+            // sender is refused, `Hand`-style: the source cap is kept and the `Tx<T>` comes
+            // back with `ENOSYS`.
+            let kept = match op_byte {
+                7 => ResourceId::Mono,
+                8 => ResourceId::Pin(instance),
+                9 => ResourceId::Touch(instance),
+                _ => ResourceId::Stdin,
+            };
+            let tx_idx = if op_byte <= 8 { 2 } else { 1 };
+            let ktok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], kept, pc_u32)?;
+            ledger.require_live(kept, ktok)?;
+            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[tx_idx], tx_res, pc_u32)?;
+            ledger.require_live(tx_res, ttok)?;
+            let sum_idx = find_sum2(image, &[], &[cap(tx_res), ValType::I64])?;
+            let arm = sum_arm(
+                scratch,
+                sum_idx,
+                1,
+                &[
+                    SlotVal::Cap {
+                        resource: tx_res,
+                        token_id: ttok,
+                    },
+                    SlotVal::I64(ERRNO_ENOSYS),
+                ],
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: kept,
+                    token_id: ktok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], arm)
         }
         3 => {
             // chan_send_t: never blocks.

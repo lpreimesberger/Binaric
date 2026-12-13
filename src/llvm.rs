@@ -1899,7 +1899,7 @@ fn lower_region(
             }
             NodeKind::ChanTyped { .. } => {
                 return Err(LlvmError::Unsupported(
-                    "typed channels (v0.13) have no native lowering; use the interpreter or BIRC"
+                    "typed channels and event sources (v0.13, v0.14) have no native lowering; use the interpreter or BIRC"
                         .to_string(),
                 ));
             }

@@ -840,6 +840,64 @@ pub trait HostEnv {
     fn rx_close_t(&mut self, _ty: &Type, _rx_tok: u64) -> Result<(), i64> {
         Err(38)
     }
+
+    // ---- v0.14 phase 3: device events are typed senders the host owns ------------------
+    //
+    // Each takes the `Tx<T>` end `tx_tok` and, later, sends arm `arm` of the sum `ty` on it
+    // (the checker has already matched the arm's payload to the source). The host owns the
+    // `Tx` from `Ok` on: it is a live sender until the source is exhausted or the channel's
+    // last receiver is gone (`EPIPE` on its next send), then the host drops it. On `Err` the
+    // host took nothing and the engine hands the `Tx` back. `ty` is passed, as for the other
+    // typed ops, so a host can check the end really carries `T` (`EBADF` if not).
+
+    /// `chan_send_after_t<T, k>`: after `ms` milliseconds send the empty arm `arm`, then close
+    /// the `Tx`. `EINVAL` for negative `ms`. A pending timer is a live sender. Default:
+    /// `ENOSYS`.
+    fn chan_send_after_t(
+        &mut self,
+        _ty: &Type,
+        _mono_tok: u64,
+        _ms: i64,
+        _tx_tok: u64,
+        _arm: u16,
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `gpio_watch_t<T, k, n>`: one `(Bool level, I64 mono_ns)` per matching edge of pin
+    /// `pin` (`edge`: 1 rising, 2 falling, 3 both; anything else is `EINVAL`). Default:
+    /// `ENOSYS`.
+    fn gpio_watch_t(
+        &mut self,
+        _ty: &Type,
+        _pin: u16,
+        _edge: i64,
+        _tx_tok: u64,
+        _arm: u16,
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `touch_watch_t<T, k, n>`: one `(I64 count, I64 x, I64 y)` per touch event of panel
+    /// `panel`. Default: `ENOSYS`.
+    fn touch_watch_t(
+        &mut self,
+        _ty: &Type,
+        _panel: u16,
+        _tx_tok: u64,
+        _arm: u16,
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// `stdin_watch_t<T, k>`: one `(Bytes)` per chunk of input, closing the `Tx` at end of
+    /// input. Default: `ENOSYS`.
+    fn stdin_watch_t(
+        &mut self,
+        _ty: &Type,
+        _stdin_tok: u64,
+        _tx_tok: u64,
+        _arm: u16,
+    ) -> Result<(), i64> {
+        Err(38)
+    }
 }
 
 /// v0.10 limit on the combined `argv` + `env` bytes of one `proc_spawn` (1 MiB).
@@ -1657,6 +1715,54 @@ pub struct RecordingHost {
     /// v0.11 `chan_send_after` timers, in the order they were set. Nothing sleeps: a receive
     /// that would wait for one delivers it at once and advances `mono_ns` to its due time.
     pub timers: Vec<RecordingTimer>,
+    /// v0.14 scripted GPIO edges per pin, as `(level, mono_ns)` in order. A `gpio_watch_t` on
+    /// the pin takes the pin's script when it is installed.
+    pub gpio_script: BTreeMap<u16, VecDeque<(bool, i64)>>,
+    /// v0.14 scripted touches per panel, as `(count, x, y)` in order; taken by the first
+    /// `touch_watch_t` on the panel.
+    pub touch_script: BTreeMap<u16, VecDeque<(i64, i64, i64)>>,
+    /// v0.14 scripted stdin chunks; taken by the first `stdin_watch_t`. With no chunks, the
+    /// unread rest of `stdin_buf` is delivered as one chunk (and consumed).
+    pub stdin_chunks: VecDeque<Vec<u8>>,
+    /// v0.14 typed event sources (`chan_send_after_t` and the watchers), in install order.
+    /// Nothing sleeps and no interrupt fires: a `chan_recv_t` that would block pulls the next
+    /// event from them (watchers first, in install order and script order; then the earliest
+    /// timer, advancing `mono_ns` to its due time). A source with nothing left is dropped and
+    /// its `Tx` closed; so is every source of a channel whose last `Rx` closed.
+    pub typed_sources: Vec<RecordingTypedSource>,
+}
+
+/// What a [`RecordingTypedSource`] sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingSourceKind {
+    /// `chan_send_after_t`: the empty arm once, at `due_ns`.
+    Timer { ms: i64, due_ns: i64 },
+    /// `gpio_watch_t`: the pin's remaining scripted edges that match `edge` (1 rising,
+    /// 2 falling, 3 both), as `(level, mono_ns)`.
+    Gpio {
+        pin: u16,
+        edge: i64,
+        script: VecDeque<(bool, i64)>,
+    },
+    /// `touch_watch_t`: the panel's remaining scripted `(count, x, y)` events.
+    Touch {
+        panel: u16,
+        script: VecDeque<(i64, i64, i64)>,
+    },
+    /// `stdin_watch_t`: the remaining scripted chunks.
+    Stdin { chunks: VecDeque<Vec<u8>> },
+}
+
+/// One `RecordingHost` v0.14 event source: it holds a `Tx<T>` of typed channel `chan` (still
+/// a live sender) and sends arm `arm` of `T` per event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingTypedSource {
+    /// Index into `typed_chans`.
+    pub chan: usize,
+    pub arm: u16,
+    pub kind: RecordingSourceKind,
+    /// Exhausted or stopped; its `Tx` is closed.
+    pub done: bool,
 }
 
 /// One `RecordingHost` carrying channel (v0.11). Each queued message holds the fake state of
@@ -1916,6 +2022,127 @@ impl RecordingHost {
         out
     }
 
+    /// Checks that `arm` of the sum `ty` exists and that `tx_tok` is a `Tx<ty>` end; returns
+    /// the channel. Nothing is taken yet, so a refused watcher leaves every script in place.
+    fn rec_check_source(&self, ty: &Type, tx_tok: u64, arm: u16) -> Result<usize, i64> {
+        let i = self.rec_typed_chan(&self.typed_tx, ty, tx_tok)?;
+        match ty {
+            Type::Sum(vs) if usize::from(arm) < vs.len() => Ok(i),
+            _ => Err(22), // EINVAL: the checker rejects this; an image may not
+        }
+    }
+
+    /// Takes the end into a new source. The source holds the `Tx` (a live sender) from now on.
+    fn rec_push_source(&mut self, chan: usize, tx_tok: u64, arm: u16, kind: RecordingSourceKind) {
+        self.typed_tx.remove(&tx_tok);
+        self.typed_sources.push(RecordingTypedSource {
+            chan,
+            arm,
+            kind,
+            done: false,
+        });
+    }
+
+    /// Builds the queued bytes of arm `arm` with `fields` over the sum `ty`.
+    fn rec_event_msg(ty: &Type, arm: u16, fields: Vec<Value>) -> Option<Vec<u8>> {
+        let Type::Sum(variants) = ty else {
+            return None;
+        };
+        let val = Value::Sum {
+            variants: variants.clone(),
+            tag: arm,
+            fields,
+        };
+        encode_typed_value(ty, &val).ok().map(|(bytes, _)| bytes)
+    }
+
+    /// Called when a receive on typed channel `i` would block with an empty queue: pulls the
+    /// next scripted event into the queue (see `typed_sources`), dropping exhausted sources
+    /// on the way. Leaves the queue empty if the world has nothing more to send.
+    fn rec_pump_typed(&mut self, i: usize) {
+        let ty = self.typed_chans[i].msg_ty.clone();
+        for s in 0..self.typed_sources.len() {
+            if self.typed_sources[s].chan != i || self.typed_sources[s].done {
+                continue;
+            }
+            let arm = self.typed_sources[s].arm;
+            let (event, ts): (Option<Vec<Value>>, Option<i64>) =
+                match &mut self.typed_sources[s].kind {
+                    RecordingSourceKind::Timer { .. } => continue,
+                    RecordingSourceKind::Gpio { edge, script, .. } => {
+                        // Edges that do not match are consumed, as the hardware would not
+                        // have reported them.
+                        let mut found = None;
+                        while let Some((level, ts)) = script.pop_front() {
+                            if (*edge == 1 && level) || (*edge == 2 && !level) || *edge == 3 {
+                                found = Some((vec![Value::Bool(level), Value::I64(ts)], ts));
+                                break;
+                            }
+                        }
+                        match found {
+                            Some((f, ts)) => (Some(f), Some(ts)),
+                            None => (None, None),
+                        }
+                    }
+                    RecordingSourceKind::Touch { script, .. } => (
+                        script
+                            .pop_front()
+                            .map(|(c, x, y)| vec![Value::I64(c), Value::I64(x), Value::I64(y)]),
+                        None,
+                    ),
+                    RecordingSourceKind::Stdin { chunks } => {
+                        (chunks.pop_front().map(|c| vec![Value::Bytes(c)]), None)
+                    }
+                };
+            match event {
+                Some(fields) => {
+                    if let Some(ts) = ts {
+                        self.mono_ns = self.mono_ns.max(ts);
+                    }
+                    if let Some(msg) = Self::rec_event_msg(&ty, arm, fields) {
+                        let c = &mut self.typed_chans[i];
+                        c.bytes += msg.len();
+                        c.queue.push_back((msg, Vec::new()));
+                        return;
+                    }
+                    // An ill-typed arm cannot be delivered: treat the source as broken.
+                    self.typed_sources[s].done = true;
+                    let c = &mut self.typed_chans[i];
+                    c.live_tx = c.live_tx.saturating_sub(1);
+                }
+                None => {
+                    self.typed_sources[s].done = true;
+                    let c = &mut self.typed_chans[i];
+                    c.live_tx = c.live_tx.saturating_sub(1);
+                }
+            }
+        }
+        // No watcher has anything left: "sleep" until the earliest pending timer is due.
+        let due = (0..self.typed_sources.len())
+            .filter(|&s| {
+                let src = &self.typed_sources[s];
+                src.chan == i && !src.done && matches!(src.kind, RecordingSourceKind::Timer { .. })
+            })
+            .min_by_key(|&s| match self.typed_sources[s].kind {
+                RecordingSourceKind::Timer { due_ns, .. } => due_ns,
+                _ => i64::MAX,
+            });
+        if let Some(s) = due {
+            let arm = self.typed_sources[s].arm;
+            if let RecordingSourceKind::Timer { due_ns, .. } = self.typed_sources[s].kind {
+                self.mono_ns = self.mono_ns.max(due_ns);
+            }
+            self.typed_sources[s].done = true;
+            let c = &mut self.typed_chans[i];
+            c.live_tx = c.live_tx.saturating_sub(1);
+            if let Some(msg) = Self::rec_event_msg(&ty, arm, Vec::new()) {
+                let c = &mut self.typed_chans[i];
+                c.bytes += msg.len();
+                c.queue.push_back((msg, Vec::new()));
+            }
+        }
+    }
+
     fn rec_close_typed_tx(&mut self, ty: &Type, tx_tok: u64) -> Result<(), i64> {
         let i = self.rec_typed_chan(&self.typed_tx, ty, tx_tok)?;
         self.typed_tx.remove(&tx_tok);
@@ -1932,6 +2159,17 @@ impl RecordingHost {
         if c.live_rx > 0 {
             return Ok(());
         }
+        // The last receiver is gone: a source's next send would be `EPIPE`, so it stops and
+        // drops its `Tx`.
+        for src in self
+            .typed_sources
+            .iter_mut()
+            .filter(|s| s.chan == i && !s.done)
+        {
+            src.done = true;
+            self.typed_chans[i].live_tx = self.typed_chans[i].live_tx.saturating_sub(1);
+        }
+        let c = &mut self.typed_chans[i];
         c.bytes = 0;
         let queue = std::mem::take(&mut c.queue);
         for (_, caps) in queue {
@@ -3067,6 +3305,10 @@ impl HostEnv for RecordingHost {
         fresh_tok: &mut dyn FnMut() -> u64,
     ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
         let i = self.rec_typed_chan(&self.typed_rx, ty, rx_tok)?;
+        if self.typed_chans[i].queue.is_empty() && self.typed_chans[i].live_tx > 0 {
+            // Would block: the world (timers, scripted hardware) may wake it.
+            self.rec_pump_typed(i);
+        }
         let c = &mut self.typed_chans[i];
         let Some((msg, carried)) = c.queue.pop_front() else {
             return Err(if c.live_tx == 0 { 32 } else { 35 }); // EPIPE / EDEADLK
@@ -3083,6 +3325,77 @@ impl HostEnv for RecordingHost {
 
     fn rx_close_t(&mut self, ty: &Type, rx_tok: u64) -> Result<(), i64> {
         self.rec_close_typed_rx(ty, rx_tok)
+    }
+
+    // v0.14 phase 3: typed event sources over the scripts above.
+
+    fn chan_send_after_t(
+        &mut self,
+        ty: &Type,
+        _mono_tok: u64,
+        ms: i64,
+        tx_tok: u64,
+        arm: u16,
+    ) -> Result<(), i64> {
+        if ms < 0 {
+            return Err(22); // EINVAL
+        }
+        let chan = self.rec_check_source(ty, tx_tok, arm)?;
+        let due_ns = self.mono_ns.saturating_add(ms.saturating_mul(1_000_000));
+        self.rec_push_source(chan, tx_tok, arm, RecordingSourceKind::Timer { ms, due_ns });
+        Ok(())
+    }
+
+    fn gpio_watch_t(
+        &mut self,
+        ty: &Type,
+        pin: u16,
+        edge: i64,
+        tx_tok: u64,
+        arm: u16,
+    ) -> Result<(), i64> {
+        if !(1..=3).contains(&edge) {
+            return Err(22); // EINVAL
+        }
+        let chan = self.rec_check_source(ty, tx_tok, arm)?;
+        let script = self.gpio_script.remove(&pin).unwrap_or_default();
+        self.rec_push_source(
+            chan,
+            tx_tok,
+            arm,
+            RecordingSourceKind::Gpio { pin, edge, script },
+        );
+        Ok(())
+    }
+
+    fn touch_watch_t(&mut self, ty: &Type, panel: u16, tx_tok: u64, arm: u16) -> Result<(), i64> {
+        let chan = self.rec_check_source(ty, tx_tok, arm)?;
+        let script = self.touch_script.remove(&panel).unwrap_or_default();
+        self.rec_push_source(
+            chan,
+            tx_tok,
+            arm,
+            RecordingSourceKind::Touch { panel, script },
+        );
+        Ok(())
+    }
+
+    fn stdin_watch_t(
+        &mut self,
+        ty: &Type,
+        _stdin_tok: u64,
+        tx_tok: u64,
+        arm: u16,
+    ) -> Result<(), i64> {
+        let chan = self.rec_check_source(ty, tx_tok, arm)?;
+        let mut chunks = std::mem::take(&mut self.stdin_chunks);
+        if chunks.is_empty() && self.stdin_pos < self.stdin_buf.len() {
+            chunks.push_back(self.stdin_buf[self.stdin_pos..].to_vec());
+        }
+        // The watcher owns stdin from here on: nothing is left for `stream_read`.
+        self.stdin_pos = self.stdin_buf.len();
+        self.rec_push_source(chan, tx_tok, arm, RecordingSourceKind::Stdin { chunks });
+        Ok(())
     }
 
     fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
@@ -4739,6 +5052,47 @@ pub fn eval_chan_typed(
             let rtok = take(tracker, 0, rx_res.clone())?;
             let r = host.rx_close_t(msg_ty, rtok);
             Ok(vec![give_up_sum(tracker, rx_res, rtok, r)?])
+        }
+        // v0.14 phase 3: `Hand { keep <source cap>, give Tx<T> }`. The host owns the `Tx` only
+        // on `Ok`; `give_up_sum` takes it out of the live set then, and hands it back (same
+        // token) on `Err`, so a refused watcher never loses the sender.
+        ChanTypedOp::ChanSendAfterT { arm } => {
+            let mtok = take(tracker, 0, ResourceId::Mono)?;
+            let ms = extract_i64(&inputs[1], name, 1)?;
+            let ttok = take(tracker, 2, tx_res.clone())?;
+            let r = host.chan_send_after_t(msg_ty, mtok, ms, ttok, arm);
+            Ok(vec![
+                cap(ResourceId::Mono, mtok),
+                give_up_sum(tracker, tx_res, ttok, r)?,
+            ])
+        }
+        ChanTypedOp::GpioWatchT { arm, pin } => {
+            let ptok = take(tracker, 0, ResourceId::Pin(pin))?;
+            let edge = extract_i64(&inputs[1], name, 1)?;
+            let ttok = take(tracker, 2, tx_res.clone())?;
+            let r = host.gpio_watch_t(msg_ty, pin, edge, ttok, arm);
+            Ok(vec![
+                cap(ResourceId::Pin(pin), ptok),
+                give_up_sum(tracker, tx_res, ttok, r)?,
+            ])
+        }
+        ChanTypedOp::TouchWatchT { arm, panel } => {
+            let ptok = take(tracker, 0, ResourceId::Touch(panel))?;
+            let ttok = take(tracker, 1, tx_res.clone())?;
+            let r = host.touch_watch_t(msg_ty, panel, ttok, arm);
+            Ok(vec![
+                cap(ResourceId::Touch(panel), ptok),
+                give_up_sum(tracker, tx_res, ttok, r)?,
+            ])
+        }
+        ChanTypedOp::StdinWatchT { arm } => {
+            let stok = take(tracker, 0, ResourceId::Stdin)?;
+            let ttok = take(tracker, 1, tx_res.clone())?;
+            let r = host.stdin_watch_t(msg_ty, stok, ttok, arm);
+            Ok(vec![
+                cap(ResourceId::Stdin, stok),
+                give_up_sum(tracker, tx_res, ttok, r)?,
+            ])
         }
     }
 }

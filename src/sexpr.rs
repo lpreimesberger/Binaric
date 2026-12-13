@@ -325,9 +325,15 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 .iter()
                 .map(|&src| format_src(prog, src))
                 .collect();
+            // v0.14 event sources spell their static data (arm, then pin/panel) after `T`.
+            let statics: String = [op.arm(), op.instance()]
+                .into_iter()
+                .flatten()
+                .map(|w| format!(" {w}"))
+                .collect();
             let _ = write!(
                 out,
-                "({lhs} (typed {} {} {}))",
+                "({lhs} (typed {} {}{statics} {}))",
                 op.name(),
                 format_type(msg_ty),
                 args.join(" ")
@@ -1813,10 +1819,27 @@ impl<'a> Parser<'a> {
             }
             "typed" => {
                 let (op_str, oline, ocol) = self.expect_atom("typed channel op")?;
-                let op = ChanTypedOp::from_name(&op_str).ok_or_else(|| {
+                let mut op = ChanTypedOp::from_name(&op_str).ok_or_else(|| {
                     ParseError::at(oline, ocol, format!("unknown typed channel op '{op_str}'"))
                 })?;
                 let msg_ty = self.parse_type()?;
+                // v0.14 event sources: `(typed <op> <T> <arm> [<pin|panel>] args...)`.
+                let mut statics = [0u16; 2];
+                for (slot, what) in statics
+                    .iter_mut()
+                    .zip(["arm (u16)", "pin or panel (u16)"])
+                    .take(op.static_words())
+                {
+                    let (w_str, wline, wcol) = self.expect_atom(what)?;
+                    *slot = w_str.parse::<u16>().map_err(|_| {
+                        ParseError::at(
+                            wline,
+                            wcol,
+                            format!("typed '{op_str}' {what} must be a u16, got '{w_str}'"),
+                        )
+                    })?;
+                }
+                op = op.with_static(statics[0], statics[1]);
                 let expected_tys = crate::ir::chan_typed_input_types(op, &msg_ty);
                 let mut inputs = Vec::with_capacity(expected_tys.len());
                 for (idx, expected_ty) in expected_tys.into_iter().enumerate() {

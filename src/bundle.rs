@@ -281,7 +281,7 @@ pub fn derive_root_imports(
                 }
                 NodeKind::ChanTyped { op, msg_ty } => {
                     contracts.insert(crate::hash::chan_typed_contract_id(*op, msg_ty));
-                    effects = effects.union(EffectMask::SCHED);
+                    effects = effects.union(op.effect());
                 }
                 NodeKind::Call { target, .. } => {
                     if visited.insert(*target) {
@@ -340,7 +340,7 @@ pub fn derive_root_imports_from_map(
                 }
                 NodeKind::ChanTyped { op, msg_ty } => {
                     contracts.insert(crate::hash::chan_typed_contract_id(*op, msg_ty));
-                    effects = effects.union(EffectMask::SCHED);
+                    effects = effects.union(op.effect());
                 }
                 NodeKind::Call { target, .. } => {
                     if visited.insert(*target) {

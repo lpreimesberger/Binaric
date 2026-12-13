@@ -40,7 +40,7 @@ use binaric_embed::{
     bota_target, text_runs, vm_exec, DeviceEvent, EmbedError, EmbedHost, HostArg, HostResult,
     HwGrants,
     OtaApplyOutcome, OtaSlotManager, OtaTrust, PinSet, ResourceId, SliceResolver, TextStyle,
-    TrustedKey, VmScratch, EFFECT_HW, SIG_ALG_ED25519, SIG_ALG_MLDSA87, STDIN_EVENT_BYTES,
+    TrustedKey, VmScratch, EFFECT_CLOCK, EFFECT_HW, EFFECT_IO, EFFECT_SCHED, SIG_ALG_ED25519, SIG_ALG_MLDSA87, STDIN_EVENT_BYTES,
     TEXT_MAX_BYTES,
 };
 use embedded_sdmmc::{Mode, RawDirectory, VolumeIdx, VolumeManager};
@@ -75,6 +75,7 @@ static JUKEBOX: &[u8] = include_bytes!("../../apps/jukebox_tick.birc");
 static SKETCH: &[u8] = include_bytes!("../../apps/sketch_tick.birc");
 static ECHO: &[u8] = include_bytes!("../../apps/echo_tick.birc");
 static CANVAS: &[u8] = include_bytes!("../../apps/canvas_tick.birc");
+static EVENTS: &[u8] = include_bytes!("../../apps/events_loop.birc");
 
 // Signed updates (BOTA) for the boot self-test: canvas v2 (cyan ink), signed by the board's two
 // trusted dev keys and by a stranger (`apps/sign_updates.sh`), plus v2 as bare BIRC.
@@ -116,8 +117,14 @@ enum BootApp {
     Echo,
     /// `canvas_tick`, a silent pixel canvas that keeps its drawing in `/BINARIC/SKETCH.BIN`.
     Canvas,
+    /// `events_loop`, the silent v0.14 typed-watcher demo: the BOOT button, the touch panel
+    /// and serial input as events on one channel, until a timeout; then it runs again. Not a
+    /// tick app: each run is a full scheduled `vm_exec`. Its policy is wider than the others
+    /// (see `ALLOWED_EFFECTS` and `GRANTS`), mirrored in `devices/policies/fnk0104-events.policy.json`.
+    Events,
 }
-const BOOT_APP: BootApp = BootApp::Canvas;
+const BOOT_APP: BootApp = BootApp::Events;
+const IS_EVENTS: bool = matches!(BOOT_APP, BootApp::Events);
 static BREATHE: &[u8] = include_bytes!("../../apps/breathe_tick.birc");
 static ROGUE_PIN: &[u8] = include_bytes!("../../apps/rogue_pin.birc");
 
@@ -131,9 +138,14 @@ const SONGS_FOLDER: &str = "BINARIC";
 const SONG_TICKS: i64 = 32;
 const SPEAKER: u8 = 0;
 const RGB_LED: u8 = 0;
-const ALLOWED_EFFECTS: u64 = EFFECT_HW;
+const ALLOWED_EFFECTS: u64 = if IS_EVENTS {
+    EFFECT_HW | EFFECT_SCHED | EFFECT_CLOCK | EFFECT_IO
+} else {
+    EFFECT_HW
+};
 const GRANTS: HwGrants = HwGrants {
-    pins: PinSet::NONE,
+    // Events mode grants pin 0 (the BOOT button) for `gpio_watch_t`; every other mode no pins.
+    pins: if IS_EVENTS { PinSet::NONE.with(BOOT_BUTTON_PIN as u8) } else { PinSet::NONE },
     pwm: 0,
     i2c: 0,
     spi: 0,
@@ -175,6 +187,11 @@ const ERRNO_ENOSYS: i64 = 38;
 const ERRNO_ENOENT: i64 = 2;
 
 const FUEL: u64 = 10_000;
+/// Events mode: one run waits up to this long for its timeout (the app's `timeout_ms`).
+const EVENTS_TIMEOUT_MS: i64 = 60_000;
+/// One counter for the whole run and every task; waiting, polling and delivery cost nothing, so
+/// this bounds what the program does with its events, not how long it runs.
+const EVENTS_FUEL: u64 = 5_000_000;
 
 /// One period of a sine, 64 steps, full scale.
 const SINE: [i16; 64] = [
@@ -354,6 +371,8 @@ struct Events<'d> {
     /// Touch count last reported, and when the controller was last read.
     touch_last: i64,
     touch_at_us: i64,
+    /// High-water mark of the timer, in us (see `mono_now_ns`).
+    mono_hw_us: i64,
     ring: [DeviceEvent; EVENT_RING],
     head: usize,
     len: usize,
@@ -521,35 +540,39 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
     fn clock_now_ms(&mut self) -> i64 {
         Instant::now().duration_since_epoch().as_millis() as i64
     }
+    /// Never goes backwards. The raw timer read can, very rarely, step back (seen on the board:
+    /// esp-hal's `Delay` panicked in `Instant - Instant`), so this keeps a high-water mark.
     fn mono_now_ns(&mut self) -> i64 {
-        Instant::now().duration_since_epoch().as_micros() as i64 * 1_000
+        let raw = Instant::now().duration_since_epoch().as_micros() as i64;
+        self.ev.mono_hw_us = self.ev.mono_hw_us.max(raw);
+        self.ev.mono_hw_us * 1_000
     }
     /// The VM has nothing runnable and a timer or an event watcher pending. A plain busy wait
-    /// (`Delay` spins on the same timer `mono_now_ns` reads), deliberately not light sleep:
-    /// the console is USB-Serial-JTAG, which disconnects when the chip light-sleeps. It is not
-    /// charged to the VM's fuel (the VM does not count this call).
+    /// on `mono_now_ns`, deliberately not light sleep: the console is USB-Serial-JTAG, which
+    /// disconnects when the chip light-sleeps. Not `Delay`: it subtracts raw `Instant`s and
+    /// panics if the timer read steps back, which happened on the board. It is not charged to
+    /// the VM's fuel (the VM does not count this call).
     ///
     /// With a watcher live it also looks at the event sources every 200 us and returns as soon
     /// as one has something queued, so `i64::MAX` ("until an event") still polls and never
     /// blocks with nothing able to wake it.
     fn idle_until(&mut self, deadline_ns: i64) {
-        let delay = Delay::new();
-        if self.ev.any() {
-            loop {
+        let watching = self.ev.any();
+        loop {
+            if watching {
                 self.sample_events();
-                if self.ev.len > 0 || deadline_ns <= self.mono_now_ns() {
+                if self.ev.len > 0 {
                     return;
                 }
-                delay.delay_micros(200);
             }
-        }
-        loop {
-            let left_ns = deadline_ns - self.mono_now_ns();
-            if left_ns <= 0 {
-                break;
+            let now = self.mono_now_ns();
+            if deadline_ns <= now {
+                return;
             }
-            // `delay_micros` takes a u32: wait in chunks so a long timer cannot wrap it.
-            delay.delay_micros(((left_ns + 999) / 1_000).min(1_000_000) as u32);
+            let until = now.saturating_add(if watching { 200_000 } else { 1_000_000_000 }).min(deadline_ns);
+            while self.mono_now_ns() < until {
+                core::hint::spin_loop();
+            }
         }
     }
     fn watch_gpio(&mut self, pin: u16, _edge: u8) -> Result<(), i64> {
@@ -589,7 +612,21 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
     }
     fn poll_event(&mut self) -> Option<DeviceEvent> {
         self.sample_events();
-        self.ev.pop()
+        let ev = self.ev.pop()?;
+        // One short line per event handed to the VM, so the serial log shows what arrived.
+        match ev {
+            DeviceEvent::Gpio { pin, level, .. } => {
+                println!("event gpio pin={pin} level={}", u8::from(level));
+            }
+            DeviceEvent::Touch { panel, count, x, y } => {
+                println!("event touch panel={panel} count={count} x={x} y={y}");
+            }
+            DeviceEvent::Stdin { len, data } => {
+                let text = core::str::from_utf8(&data[..usize::from(len)]).unwrap_or("<non-utf8>");
+                println!("event stdin len={len} {text:?}");
+            }
+        }
+        Some(ev)
     }
     fn file_read(&mut self, dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
         if dir != u16::from(SONGS) {
@@ -1029,6 +1066,7 @@ fn main() -> ! {
             stdin: false,
             touch_last: 0,
             touch_at_us: 0,
+            mono_hw_us: 0,
             ring: [DeviceEvent::Stdin {
                 len: 0,
                 data: [0; STDIN_EVENT_BYTES],
@@ -1039,11 +1077,16 @@ fn main() -> ! {
     };
 
     let _ = host.led_write(u16::from(RGB_LED), &[0, 0, 0]);
-    println!(
-        "binaric-esp32s3: policy effects=HW caps=[touch:{TOUCH}, audio:{SPEAKER}, led:{RGB_LED}, \
-         display:{DISPLAY}, dir:{SONGS}] pins=[] (FT6336G, ES8311 speaker, WS2812 on GPIO42, ILI9341, \
-         microSD /{SONGS_FOLDER})"
-    );
+    if IS_EVENTS {
+        // `run_events` prints the wider Events policy (effects and caps) once it installs.
+        println!("binaric-esp32s3: policy pins=[{BOOT_BUTTON_PIN}] (Events mode)");
+    } else {
+        println!(
+            "binaric-esp32s3: policy effects=HW caps=[touch:{TOUCH}, audio:{SPEAKER}, led:{RGB_LED}, \
+             display:{DISPLAY}, dir:{SONGS}] pins=[] (FT6336G, ES8311 speaker, WS2812 on GPIO42, ILI9341, \
+             microSD /{SONGS_FOLDER})"
+        );
+    }
 
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     let mut scratch: VmScratch<160, 1024> = VmScratch::new();
@@ -1067,6 +1110,7 @@ fn main() -> ! {
     match BOOT_APP {
         BootApp::Sketch => run_sketch(&mut host, &mut scratch),
         BootApp::Echo => run_echo(&mut host, &mut scratch),
+        BootApp::Events => run_events(&mut host, &mut scratch),
         BootApp::Canvas => {
             ota_self_test(&mut host);
             let mut canvas = canvas_from_card(&mut host);
@@ -1500,6 +1544,66 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) 
             );
         }
         tick += 1;
+    }
+}
+
+/// Events mode forever: `events_loop` is one scheduled run (typed watchers on the BOOT button,
+/// the touch panel and serial input; a timeout ends it), and then it runs again, which
+/// re-draws the screen. Unlike the tick apps this is a full `vm_exec` that idles inside
+/// `EmbedHost::idle_until` between events. Silent: no audio contract is granted or used.
+#[allow(
+    clippy::large_stack_frames,
+    reason = "XipImage is a ~4 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
+)]
+fn run_events(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) -> ! {
+    // The image is 3.9 KB: a 4 KB slot.
+    let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
+    match mgr.install_initial(EVENTS) {
+        Ok(_) => println!(
+            "install events_loop: OK ({} B) - press BOOT, touch, or type; {EVENTS_TIMEOUT_MS} ms per run",
+            EVENTS.len()
+        ),
+        Err(e) => halt("install events_loop", e),
+    }
+    println!("events policy: effects=HW|SCHED|CLOCK|IO caps=[touch:{TOUCH}, display:{DISPLAY}, sched, mono, stdin] pins=[{BOOT_BUTTON_PIN}]");
+    let mut run: u32 = 0;
+    loop {
+        run += 1;
+        // `(gpio, touch, stdin, timeouts, errno)`, or what went wrong.
+        let out: Result<Option<[i64; 5]>, EmbedError> =
+            match mgr.begin_frame().and_then(|()| mgr.active_image()) {
+                Ok(img) => vm_exec(
+                    &img,
+                    &[
+                        HostArg::Cap(ResourceId::Sched),
+                        HostArg::Cap(ResourceId::Pin(BOOT_BUTTON_PIN as u8)),
+                        HostArg::Cap(ResourceId::Touch(TOUCH)),
+                        HostArg::Cap(ResourceId::Display(DISPLAY)),
+                        HostArg::Cap(ResourceId::Mono),
+                        HostArg::Cap(ResourceId::Stdin),
+                        HostArg::I64(EVENTS_TIMEOUT_MS),
+                    ],
+                    host,
+                    &SliceResolver(&[]),
+                    scratch,
+                    EVENTS_FUEL,
+                )
+                .map(|o| match o.as_slice() {
+                    [_, _, _, _, _, _, HostResult::I64(g), HostResult::I64(t), HostResult::I64(s), HostResult::I64(o), HostResult::I64(err), ..] => {
+                        Some([*g, *t, *s, *o, *err])
+                    }
+                    _ => None,
+                }),
+                Err(e) => Err(e),
+            };
+        match out {
+            Ok(Some([g, t, s, o, err])) => {
+                println!("events run {run}: gpio={g} touch={t} stdin={s} timeouts={o} errno={err}");
+            }
+            Ok(None) => println!("events run {run}: unexpected results"),
+            Err(e) => println!("events run {run}: exec error {e:?}"),
+        }
+        mgr.end_frame_quiescent();
     }
 }
 

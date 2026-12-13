@@ -208,6 +208,28 @@ shared `VmScratch<160, 256>`. The game is replayed on interp, BIRC and the
 `no_std` VM by `phase14` (`esp32s3_echo_plays_a_game`). On the board it runs about 20 ticks a
 second with 0 underruns.
 
+## Events (v0.14)
+
+`BootApp::Events` (the default) (`BOOT_APP` in `src/bin/main.rs`) runs `events_loop` (`apps/gen_events.py`), a silent demo of the v0.14 typed watchers. It is not a tick app: each run is one scheduled `vm_exec`, and the VM idles in `EmbedHost::idle_until` between events. One typed channel carries a 4-arm `Sum`; `tx_dup_t` copies go to `gpio_watch_t` (the BOOT button, pin 0, both edges), `touch_watch_t` (panel 0), `stdin_watch_t` (the USB-Serial-JTAG input) and `chan_send_after_t` (the timeout). The screen shows "v0.14 events" and three hint lines, then "BOOT down"/"BOOT up" with a press count, a touch count with a dot under the finger, and the last serial chunk as text (`rx: ...`). After 60 s the timeout arm ends the run and the firmware runs the app again (which re-draws).
+
+The serial log has one line per event handed to the VM (`event gpio pin=0 level=0`, `event touch panel=0 count=1 x=.. y=..`, `event stdin len=2 "hi"`) and one per run (`events run N: gpio=.. touch=.. stdin=.. timeouts=1 errno=0`). No audio contract is granted or used.
+
+The compiled-in policy is wider in this mode only: effects `HW|SCHED|CLOCK|IO`, `pin:0` (so the board file no longer reserves GPIO0, the BOOT key, which is sampled only at reset), `touch:0`, `display:0`, and the `sched`, `mono` and `stdin` caps. `devices/policies/fnk0104-events.policy.json` mirrors it. `tests/phase25_v014_board_events_app.rs` runs the app with scripted events on the std engine and on the `no_std` VM, and checks the image is fresh and the policy admits it. The image is about 3.9 KB (a 4 KB slot), 38 registers, `VmScratch<160, 1024>`.
+
+Verified on the board (2026-12-13), over a 4-minute soak: three full runs, BOOT presses, 76
+touch events and a serial line every 3 s from the host. Every event the firmware logged
+reached the app (`events run 1: gpio=6 touch=52 stdin=18 timeouts=1 errno=0`, and so on). The
+USB-Serial-JTAG receiver and esp-println share the port without trouble, and GPIO0 reads
+cleanly through its pull-up. There is no debounce, but the BOOT button showed no bounce.
+
+The first try panicked after about 28 s inside esp-hal's `Delay` (`Sub failed! Other is not
+before self`): `Delay` subtracts raw `Instant`s, and the timer read stepped back. `idle_until`
+now spins on `mono_now_ns`, which keeps a high-water mark and so never goes backwards.
+
+If the app's receive ever fails, the loop runs the gpio arm once more before it stops, because
+the receive result is not checked (this keeps the image under the VM's 512-instruction limit).
+That cannot happen while the timeout timer is pending.
+
 ## Your own song
 
 A song is up to 32 notes of 8 bytes (frequency, length, volume, LED colour). Make one with

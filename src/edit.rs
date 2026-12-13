@@ -1165,6 +1165,7 @@ fn instantiate_blueprint(
             arg_types,
             effects,
         },
+        NodeBlueprint::ChanTyped { op, msg_ty } => NodeKind::ChanTyped { op, msg_ty },
         NodeBlueprint::Gamma {
             forwarded_types,
             output_types,

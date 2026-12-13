@@ -4,8 +4,8 @@ use crate::edit::{Editor, LegalSources};
 use crate::hash::CommittedProgram;
 use crate::interp::SubgraphResolver;
 use crate::ir::{
-    CapLaw, DstPort, EffectMask, Lit, Node, NodeKind, Program, RegionId, SrcPort, SubgraphHash,
-    Type,
+    chan_typed_cap_law, CapLaw, DstPort, EffectMask, Lit, Node, NodeKind, Program, RegionId,
+    SrcPort, SubgraphHash, Type,
 };
 use crate::sexpr::{format_type, print_program};
 use crate::store::Store;
@@ -419,6 +419,13 @@ fn build_node_json(
         NodeKind::Seq { types } => {
             out.kind = "seq".to_string();
             out.label = format!("seq ({})", types.len());
+        }
+        NodeKind::ChanTyped { op, msg_ty } => {
+            out.kind = "bedrock".to_string();
+            out.label = format!("bedrock {}<{}>", op.name(), format_type(msg_ty));
+            out.bedrock = Some(op.name().to_string());
+            out.cap_law = Some(format_cap_law(chan_typed_cap_law(*op, msg_ty)));
+            out.effect = effect_label_single(EffectMask::SCHED);
         }
         NodeKind::Hole(ty) => {
             let ts = format_type(ty);

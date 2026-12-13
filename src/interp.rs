@@ -3369,6 +3369,13 @@ fn eval_region<'s, 'e>(
             }
             // Nodes run in topological order, so this already happens after its inputs exist.
             NodeKind::Seq { .. } => inputs.clone(),
+            // v0.13 typed channels: engine support lands in the next step.
+            NodeKind::ChanTyped { .. } => {
+                return Err(InterpError::RuntimeError(
+                    "typed channels (v0.13) are not yet implemented in the interpreter"
+                        .to_string(),
+                ));
+            }
         };
 
         node_outputs.insert(nid, outs);

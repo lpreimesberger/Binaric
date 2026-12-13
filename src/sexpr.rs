@@ -317,6 +317,20 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                 .collect();
             let _ = write!(out, "({lhs} (seq {}))", args.join(" "));
         }
+        NodeKind::ChanTyped { op, msg_ty } => {
+            let args: Vec<String> = node
+                .inputs
+                .iter()
+                .map(|&src| format_src(prog, src))
+                .collect();
+            let _ = write!(
+                out,
+                "({lhs} (typed {} {} {}))",
+                op.name(),
+                format_type(msg_ty),
+                args.join(" ")
+            );
+        }
         NodeKind::PeriphCall { op, param } => {
             let args: Vec<String> = node
                 .inputs

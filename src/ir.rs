@@ -1089,6 +1089,59 @@ impl ChanCarryOp {
     }
 }
 
+/// v0.13: the seven typed-channel operations, parametric in the message type `T`. They are a
+/// closed set mirroring v0.9b/v0.11/v0.12, but because `T` is open-ended they live in
+/// [`NodeKind::ChanTyped`] rather than in the closed [`BedrockId`]. The success/failure shape
+/// is chosen by `T.is_linear()`: copy messages use `Bool ok, I64 err`, linear messages use a
+/// two-arm `Sum` that mints/hands the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ChanTypedOp {
+    ChanNewT,
+    TxDupT,
+    RxDupT,
+    ChanSendT,
+    ChanRecvT,
+    TxCloseT,
+    RxCloseT,
+}
+
+impl ChanTypedOp {
+    pub const ALL: [ChanTypedOp; 7] = [
+        ChanTypedOp::ChanNewT,
+        ChanTypedOp::TxDupT,
+        ChanTypedOp::RxDupT,
+        ChanTypedOp::ChanSendT,
+        ChanTypedOp::ChanRecvT,
+        ChanTypedOp::TxCloseT,
+        ChanTypedOp::RxCloseT,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            ChanTypedOp::ChanNewT => 0,
+            ChanTypedOp::TxDupT => 1,
+            ChanTypedOp::RxDupT => 2,
+            ChanTypedOp::ChanSendT => 3,
+            ChanTypedOp::ChanRecvT => 4,
+            ChanTypedOp::TxCloseT => 5,
+            ChanTypedOp::RxCloseT => 6,
+        }
+    }
+
+    /// Surface name (v0.13, `chan_new_t` ... `rx_close_t`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            ChanTypedOp::ChanNewT => "chan_new_t",
+            ChanTypedOp::TxDupT => "tx_dup_t",
+            ChanTypedOp::RxDupT => "rx_dup_t",
+            ChanTypedOp::ChanSendT => "chan_send_t",
+            ChanTypedOp::ChanRecvT => "chan_recv_t",
+            ChanTypedOp::TxCloseT => "tx_close_t",
+            ChanTypedOp::RxCloseT => "rx_close_t",
+        }
+    }
+}
+
 /// BIRC bedrock op of v0.11 `chan_send_after`.
 pub const BIRC_OP_CHAN_SEND_AFTER: u8 = 66;
 /// First BIRC bedrock op of the v0.11 carrying contracts: `67 + 6 * kind + op`, kind-major in
@@ -2207,180 +2260,202 @@ impl BedrockId {
     pub fn verify_cap_law(&self) {
         let inputs = self.input_types();
         let outputs = self.output_types();
-        match self.cap_law() {
-            CapLaw::Preserve => {
-                assert!(
-                    !inputs
-                        .iter()
-                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
-                    "Preserve BedrockId::{self:?} cannot accept linear sum inputs"
-                );
-                assert!(
-                    !outputs
-                        .iter()
-                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
-                    "Preserve BedrockId::{self:?} cannot return linear sum outputs"
-                );
-                assert_eq!(
-                    Program::linear_multiset(&inputs),
-                    Program::linear_multiset(&outputs),
-                    "Preserve BedrockId::{self:?} violates cap conservation"
-                );
-            }
-            CapLaw::MintDerived { parent, child } => {
-                assert!(
-                    inputs.contains(&Type::Cap(parent.clone())),
-                    "MintDerived BedrockId::{self:?} missing parent {parent:?} in inputs"
-                );
-                assert!(
-                    !inputs
-                        .iter()
-                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
-                    "MintDerived BedrockId::{self:?} cannot accept linear sum inputs"
-                );
-                // The minted child is the only added capability: outputs == inputs + child.
-                let mut want_outputs = Program::linear_multiset(&inputs);
-                for (res, n) in Program::linear_multiset(&[child.clone()]) {
-                    *want_outputs.entry(res).or_insert(0) += n;
-                }
-                assert_eq!(
-                    Program::linear_multiset(&outputs),
-                    want_outputs,
-                    "MintDerived BedrockId::{self:?} must fork and return parent cap, minting {child:?}"
-                );
-                let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
-                    .iter()
-                    .filter_map(|t| match t {
-                        Type::Sum(v) if t.is_linear() => Some(v),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(
-                    linear_sums.len(),
-                    1,
-                    "MintDerived BedrockId::{self:?} must return exactly one linear Sum"
-                );
-                let variants = linear_sums[0];
-                assert_eq!(
-                    variants.len(),
-                    2,
-                    "MintDerived BedrockId::{self:?} sum must have 2 variants"
-                );
-                // The success arm is the child plus copy values on either side (`keygen`'s
-                // public key after it, v0.11 `chan_recv_F`'s message bytes before it). With
-                // `child` widened to a `Type` (v0.13), the multiset check is recursive: a
-                // linear `Sum` child contributes the union of its arms.
-                assert_eq!(
-                    Program::linear_multiset(&variants[0]),
-                    Program::linear_multiset(&[child.clone()]),
-                    "MintDerived BedrockId::{self:?} success arm must contain {child:?}"
-                );
-                assert_eq!(
-                    variants[0].iter().filter(|t| t.is_linear()).count(),
-                    usize::from(child.is_linear()),
-                    "MintDerived BedrockId::{self:?} success arm may hold only copies besides {child:?}"
-                );
-                assert!(
-                    variants[1].iter().all(|t| !t.is_linear()),
-                    "MintDerived BedrockId::{self:?} failure arm must not return any cap"
-                );
-            }
-            CapLaw::MintDerived2 { parent, children } => {
-                assert!(
-                    inputs.contains(&Type::Cap(parent.clone())),
-                    "MintDerived2 BedrockId::{self:?} missing parent {parent:?} in inputs"
-                );
-                assert!(
-                    !inputs
-                        .iter()
-                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
-                    "MintDerived2 BedrockId::{self:?} cannot accept linear sum inputs"
-                );
-                // The two minted children are the only added capabilities.
-                let mut want_outputs = Program::linear_multiset(&inputs);
-                for child in [children[0].clone(), children[1].clone()] {
-                    *want_outputs.entry(child).or_insert(0) += 1;
-                }
-                assert_eq!(
-                    Program::linear_multiset(&outputs),
-                    want_outputs,
-                    "MintDerived2 BedrockId::{self:?} must fork and return parent cap, minting {children:?}"
-                );
-                let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
-                    .iter()
-                    .filter_map(|t| match t {
-                        Type::Sum(v) if t.is_linear() => Some(v),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(
-                    linear_sums.len(),
-                    1,
-                    "MintDerived2 BedrockId::{self:?} must return exactly one linear Sum"
-                );
-                let variants = linear_sums[0];
-                assert_eq!(
-                    variants.len(),
-                    2,
-                    "MintDerived2 BedrockId::{self:?} sum must have 2 variants"
-                );
-                assert_eq!(
-                    variants[0],
-                    vec![Type::Cap(children[0].clone()), Type::Cap(children[1].clone())],
-                    "MintDerived2 BedrockId::{self:?} success arm must be exactly {children:?}"
-                );
-                assert!(
-                    variants[1].iter().all(|t| !t.is_linear()),
-                    "MintDerived2 BedrockId::{self:?} failure arm must not return any cap"
-                );
-            }
-            CapLaw::Destroy { target } => {
-                assert_eq!(
-                    inputs,
-                    vec![Type::Cap(target.clone())],
-                    "Destroy BedrockId::{self:?} inputs must be [Cap({target:?})]"
-                );
-                // The success arm may carry copy values (v0.10 `child_wait`: the exit
-                // status); the cap is gone either way, so it must hold nothing linear.
-                let [Type::Sum(variants)] = outputs.as_slice() else {
-                    panic!("Destroy BedrockId::{self:?} must return exactly one Sum");
-                };
-                assert_eq!(
-                    variants.len(),
-                    2,
-                    "Destroy BedrockId::{self:?} sum must have 2 variants"
-                );
-                assert!(
-                    variants[0].iter().all(|t| !t.is_linear()),
-                    "Destroy BedrockId::{self:?} success arm must hold only copy values"
-                );
-                assert_eq!(
-                    variants[1],
-                    vec![Type::Cap(target.clone()), Type::I64],
-                    "Destroy BedrockId::{self:?} failure arm must be (Cap({target:?}), I64)"
-                );
-            }
-            CapLaw::Hand { keep, give } => {
-                let n = inputs.len();
-                assert!(
-                    n >= 2
-                        && inputs[0] == Type::Cap(keep.clone())
-                        && inputs[n - 1] == give.clone()
-                        && inputs[1..n - 1].iter().all(|t| !t.is_linear()),
-                    "Hand BedrockId::{self:?} inputs must be (Cap({keep:?}), copies..., {give:?})"
-                );
-                assert_eq!(
-                    outputs,
-                    vec![Type::Cap(keep.clone()), hand_sum(give.clone())],
-                    "Hand BedrockId::{self:?} outputs must be (Cap({keep:?}), Sum[(), ({give:?}, I64)])"
-                );
-            }
-        }
+        verify_cap_law_impl(
+            &format!("BedrockId::{self:?}"),
+            self.cap_law(),
+            &inputs,
+            &outputs,
+        );
     }
 
     pub fn assert_conserves_caps(&self) {
         self.verify_cap_law();
     }
+}
+
+/// Asserts the shared capability-law invariants for one contract (`name` is a debug label).
+fn verify_cap_law_impl(name: &str, law: CapLaw, inputs: &[Type], outputs: &[Type]) {
+    match law {
+        CapLaw::Preserve => {
+            assert!(
+                !inputs
+                    .iter()
+                    .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                "Preserve {name} cannot accept linear sum inputs"
+            );
+            assert!(
+                !outputs
+                    .iter()
+                    .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                "Preserve {name} cannot return linear sum outputs"
+            );
+            assert_eq!(
+                Program::linear_multiset(inputs),
+                Program::linear_multiset(outputs),
+                "Preserve {name} violates cap conservation"
+            );
+        }
+        CapLaw::MintDerived { parent, child } => {
+            assert!(
+                inputs.contains(&Type::Cap(parent.clone())),
+                "MintDerived {name} missing parent {parent:?} in inputs"
+            );
+            assert!(
+                !inputs
+                    .iter()
+                    .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                "MintDerived {name} cannot accept linear sum inputs"
+            );
+            // The minted child is the only added capability: outputs == inputs + child.
+            let mut want_outputs = Program::linear_multiset(inputs);
+            for (res, n) in Program::linear_multiset(&[child.clone()]) {
+                *want_outputs.entry(res).or_insert(0) += n;
+            }
+            assert_eq!(
+                Program::linear_multiset(outputs),
+                want_outputs,
+                "MintDerived {name} must fork and return parent cap, minting {child:?}"
+            );
+            let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
+                .iter()
+                .filter_map(|t| match t {
+                    Type::Sum(v) if t.is_linear() => Some(v),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                linear_sums.len(),
+                1,
+                "MintDerived {name} must return exactly one linear Sum"
+            );
+            let variants = linear_sums[0];
+            assert_eq!(
+                variants.len(),
+                2,
+                "MintDerived {name} sum must have 2 variants"
+            );
+            // The success arm is the child plus copy values on either side (`keygen`'s
+            // public key after it, v0.11 `chan_recv_F`'s message bytes before it). With
+            // `child` widened to a `Type` (v0.13), the multiset check is recursive: a
+            // linear `Sum` child contributes the union of its arms.
+            assert_eq!(
+                Program::linear_multiset(&variants[0]),
+                Program::linear_multiset(&[child.clone()]),
+                "MintDerived {name} success arm must contain {child:?}"
+            );
+            assert_eq!(
+                variants[0].iter().filter(|t| t.is_linear()).count(),
+                usize::from(child.is_linear()),
+                "MintDerived {name} success arm may hold only copies besides {child:?}"
+            );
+            assert!(
+                variants[1].iter().all(|t| !t.is_linear()),
+                "MintDerived {name} failure arm must not return any cap"
+            );
+        }
+        CapLaw::MintDerived2 { parent, children } => {
+            assert!(
+                inputs.contains(&Type::Cap(parent.clone())),
+                "MintDerived2 {name} missing parent {parent:?} in inputs"
+            );
+            assert!(
+                !inputs
+                    .iter()
+                    .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
+                "MintDerived2 {name} cannot accept linear sum inputs"
+            );
+            // The two minted children are the only added capabilities.
+            let mut want_outputs = Program::linear_multiset(inputs);
+            for child in [children[0].clone(), children[1].clone()] {
+                *want_outputs.entry(child).or_insert(0) += 1;
+            }
+            assert_eq!(
+                Program::linear_multiset(outputs),
+                want_outputs,
+                "MintDerived2 {name} must fork and return parent cap, minting {children:?}"
+            );
+            let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
+                .iter()
+                .filter_map(|t| match t {
+                    Type::Sum(v) if t.is_linear() => Some(v),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                linear_sums.len(),
+                1,
+                "MintDerived2 {name} must return exactly one linear Sum"
+            );
+            let variants = linear_sums[0];
+            assert_eq!(
+                variants.len(),
+                2,
+                "MintDerived2 {name} sum must have 2 variants"
+            );
+            assert_eq!(
+                variants[0],
+                vec![Type::Cap(children[0].clone()), Type::Cap(children[1].clone())],
+                "MintDerived2 {name} success arm must be exactly {children:?}"
+            );
+            assert!(
+                variants[1].iter().all(|t| !t.is_linear()),
+                "MintDerived2 {name} failure arm must not return any cap"
+            );
+        }
+        CapLaw::Destroy { target } => {
+            assert_eq!(
+                inputs,
+                vec![Type::Cap(target.clone())],
+                "Destroy {name} inputs must be [Cap({target:?})]"
+            );
+            // The success arm may carry copy values (v0.10 `child_wait`: the exit
+            // status); the cap is gone either way, so it must hold nothing linear.
+            let [Type::Sum(variants)] = outputs else {
+                panic!("Destroy {name} must return exactly one Sum");
+            };
+            assert_eq!(
+                variants.len(),
+                2,
+                "Destroy {name} sum must have 2 variants"
+            );
+            assert!(
+                variants[0].iter().all(|t| !t.is_linear()),
+                "Destroy {name} success arm must hold only copy values"
+            );
+            assert_eq!(
+                variants[1],
+                vec![Type::Cap(target.clone()), Type::I64],
+                "Destroy {name} failure arm must be (Cap({target:?}), I64)"
+            );
+        }
+        CapLaw::Hand { keep, give } => {
+            let n = inputs.len();
+            assert!(
+                n >= 2
+                    && inputs[0] == Type::Cap(keep.clone())
+                    && inputs[n - 1] == give.clone()
+                    && inputs[1..n - 1].iter().all(|t| !t.is_linear()),
+                "Hand {name} inputs must be (Cap({keep:?}), copies..., {give:?})"
+            );
+            assert_eq!(
+                outputs,
+                vec![Type::Cap(keep.clone()), hand_sum(give.clone())],
+                "Hand {name} outputs must be (Cap({keep:?}), Sum[(), ({give:?}, I64)])"
+            );
+        }
+    }
+}
+
+/// Asserts a v0.13 typed-channel op's capability law (BEDROCK_CONTRACTS.md §6).
+pub fn verify_chan_typed_cap_law(op: ChanTypedOp, msg_ty: &Type) {
+    let inputs = chan_typed_input_types(op, msg_ty);
+    let outputs = chan_typed_output_types(op, msg_ty);
+    verify_cap_law_impl(
+        &format!("ChanTyped({op:?}, {msg_ty:?})"),
+        chan_typed_cap_law(op, msg_ty),
+        &inputs,
+        &outputs,
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2460,6 +2535,13 @@ pub enum NodeKind {
     Seq {
         types: Vec<Type>,
     },
+    /// v0.13 typed channel op over message type `msg_ty` (see BEDROCK_CONTRACTS.md §6).
+    /// The op is one of seven closed ops; the message type is open-ended, so this is a node
+    /// kind rather than a `BedrockId`. All seven ops are effect `SCHED`.
+    ChanTyped {
+        op: ChanTypedOp,
+        msg_ty: Type,
+    },
 }
 
 impl NodeKind {
@@ -2491,6 +2573,115 @@ pub fn carry_recv_sum(c: Carry) -> Type {
         vec![Type::Bytes, Type::Cap(c.resource())],
         vec![Type::I64],
     ])
+}
+
+/// `Cap<Tx<T>>`: the sending end of a typed channel over message type `T` (v0.13).
+pub fn tx_t_cap(msg_ty: &Type) -> Type {
+    Type::Cap(ResourceId::TxT(Box::new(msg_ty.clone())))
+}
+
+/// `Cap<Rx<T>>`: the receiving end of a typed channel over message type `T` (v0.13).
+pub fn rx_t_cap(msg_ty: &Type) -> Type {
+    Type::Cap(ResourceId::RxT(Box::new(msg_ty.clone())))
+}
+
+/// Inputs of a v0.13 typed-channel op (see BEDROCK_CONTRACTS.md §6).
+pub fn chan_typed_input_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
+    match op {
+        ChanTypedOp::ChanNewT => vec![Type::Cap(ResourceId::Sched)],
+        ChanTypedOp::TxDupT | ChanTypedOp::TxCloseT => vec![tx_t_cap(msg_ty)],
+        ChanTypedOp::RxDupT | ChanTypedOp::ChanRecvT | ChanTypedOp::RxCloseT => {
+            vec![rx_t_cap(msg_ty)]
+        }
+        ChanTypedOp::ChanSendT => vec![tx_t_cap(msg_ty), msg_ty.clone()],
+    }
+}
+
+/// Outputs of a v0.13 typed-channel op, chosen by `msg_ty.is_linear()`.
+pub fn chan_typed_output_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
+    match op {
+        ChanTypedOp::ChanNewT => vec![
+            Type::Cap(ResourceId::Sched),
+            Type::Sum(vec![
+                vec![tx_t_cap(msg_ty), rx_t_cap(msg_ty)],
+                vec![Type::I64],
+            ]),
+        ],
+        ChanTypedOp::TxDupT => vec![
+            tx_t_cap(msg_ty),
+            Type::Sum(vec![vec![tx_t_cap(msg_ty)], vec![Type::I64]]),
+        ],
+        ChanTypedOp::RxDupT => vec![
+            rx_t_cap(msg_ty),
+            Type::Sum(vec![vec![rx_t_cap(msg_ty)], vec![Type::I64]]),
+        ],
+        ChanTypedOp::ChanSendT => {
+            if msg_ty.is_linear() {
+                vec![tx_t_cap(msg_ty), hand_sum(msg_ty.clone())]
+            } else {
+                vec![tx_t_cap(msg_ty), Type::Bool, Type::I64]
+            }
+        }
+        ChanTypedOp::ChanRecvT => {
+            if msg_ty.is_linear() {
+                vec![
+                    rx_t_cap(msg_ty),
+                    Type::Sum(vec![vec![msg_ty.clone()], vec![Type::I64]]),
+                ]
+            } else {
+                vec![rx_t_cap(msg_ty), Type::Bool, msg_ty.clone(), Type::I64]
+            }
+        }
+        ChanTypedOp::TxCloseT => vec![hand_sum(tx_t_cap(msg_ty))],
+        ChanTypedOp::RxCloseT => vec![hand_sum(rx_t_cap(msg_ty))],
+    }
+}
+
+/// Capability law of a v0.13 typed-channel op (see BEDROCK_CONTRACTS.md §6).
+pub fn chan_typed_cap_law(op: ChanTypedOp, msg_ty: &Type) -> CapLaw {
+    match op {
+        ChanTypedOp::ChanNewT => CapLaw::MintDerived2 {
+            parent: ResourceId::Sched,
+            children: [
+                ResourceId::TxT(Box::new(msg_ty.clone())),
+                ResourceId::RxT(Box::new(msg_ty.clone())),
+            ],
+        },
+        ChanTypedOp::TxDupT => CapLaw::MintDerived {
+            parent: ResourceId::TxT(Box::new(msg_ty.clone())),
+            child: tx_t_cap(msg_ty),
+        },
+        ChanTypedOp::RxDupT => CapLaw::MintDerived {
+            parent: ResourceId::RxT(Box::new(msg_ty.clone())),
+            child: rx_t_cap(msg_ty),
+        },
+        ChanTypedOp::ChanSendT => {
+            if msg_ty.is_linear() {
+                CapLaw::Hand {
+                    keep: ResourceId::TxT(Box::new(msg_ty.clone())),
+                    give: msg_ty.clone(),
+                }
+            } else {
+                CapLaw::Preserve
+            }
+        }
+        ChanTypedOp::ChanRecvT => {
+            if msg_ty.is_linear() {
+                CapLaw::MintDerived {
+                    parent: ResourceId::RxT(Box::new(msg_ty.clone())),
+                    child: msg_ty.clone(),
+                }
+            } else {
+                CapLaw::Preserve
+            }
+        }
+        ChanTypedOp::TxCloseT => CapLaw::Destroy {
+            target: ResourceId::TxT(Box::new(msg_ty.clone())),
+        },
+        ChanTypedOp::RxCloseT => CapLaw::Destroy {
+            target: ResourceId::RxT(Box::new(msg_ty.clone())),
+        },
+    }
 }
 
 /// Inputs of a v0.9b `spawn` with argument types `arg_types`: `Cap<Sched>`, then the args.
@@ -2770,6 +2961,10 @@ pub enum NodeBlueprint {
         arg_types: Vec<Type>,
         effects: EffectMask,
     },
+    ChanTyped {
+        op: ChanTypedOp,
+        msg_ty: Type,
+    },
 }
 
 impl NodeBlueprint {
@@ -2804,6 +2999,7 @@ impl NodeBlueprint {
             }
             NodeBlueprint::Par { branch_inputs, .. } => branch_inputs.concat(),
             NodeBlueprint::Spawn { arg_types, .. } => spawn_input_types(arg_types),
+            NodeBlueprint::ChanTyped { op, msg_ty } => chan_typed_input_types(*op, msg_ty),
         }
     }
 
@@ -2820,6 +3016,7 @@ impl NodeBlueprint {
             NodeBlueprint::Match { output_types, .. } => output_types.clone(),
             NodeBlueprint::Par { branch_outputs, .. } => branch_outputs.concat(),
             NodeBlueprint::Spawn { arg_types, .. } => spawn_output_types(arg_types),
+            NodeBlueprint::ChanTyped { op, msg_ty } => chan_typed_output_types(*op, msg_ty),
         }
     }
 
@@ -2830,6 +3027,7 @@ impl NodeBlueprint {
             NodeBlueprint::PeriphCall { op, .. } => op.effect(),
             NodeBlueprint::Call { effects, .. } => *effects,
             NodeBlueprint::Spawn { effects, .. } => effects.union(EffectMask::SCHED),
+            NodeBlueprint::ChanTyped { .. } => EffectMask::SCHED,
             _ => EffectMask::PURE,
         }
     }
@@ -2876,6 +3074,7 @@ impl Node {
             }
             NodeKind::Par { branch_inputs, .. } => branch_inputs.concat(),
             NodeKind::Spawn { arg_types, .. } => spawn_input_types(arg_types),
+            NodeKind::ChanTyped { op, msg_ty } => chan_typed_input_types(*op, msg_ty),
         }
     }
 
@@ -2893,6 +3092,7 @@ impl Node {
             NodeKind::Match { output_types, .. } => output_types.clone(),
             NodeKind::Par { branch_outputs, .. } => branch_outputs.concat(),
             NodeKind::Spawn { arg_types, .. } => spawn_output_types(arg_types),
+            NodeKind::ChanTyped { op, msg_ty } => chan_typed_output_types(*op, msg_ty),
             NodeKind::Hole(ty) => vec![ty.clone()],
         }
     }
@@ -3127,6 +3327,7 @@ impl Program {
             | NodeKind::Inject { .. } => EffectMask::PURE,
             NodeKind::BedrockCall(id) => id.effect(),
             NodeKind::PeriphCall { op, .. } => op.effect(),
+            NodeKind::ChanTyped { .. } => EffectMask::SCHED,
             NodeKind::Call { effects, .. } => *effects,
             NodeKind::Spawn { effects, .. } => effects.union(EffectMask::SCHED),
             NodeKind::Gamma { branches, .. } => self

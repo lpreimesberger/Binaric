@@ -1897,6 +1897,11 @@ fn lower_region(
                     "spawn {nid:?} (detached task) has no native lowering; use the interpreter or BIRC"
                 )));
             }
+            NodeKind::ChanTyped { .. } => {
+                return Err(LlvmError::Unsupported(format!(
+                    "typed channels (v0.13) have no native lowering; use the interpreter or BIRC"
+                )));
+            }
             // SSA aliases; nodes are emitted in topological order, which is the ordering.
             NodeKind::Seq { .. } => inputs.clone(),
             NodeKind::PeriphCall { op, param } => {

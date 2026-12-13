@@ -175,6 +175,10 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 NodeKind::BedrockCall(id) => {
                     id.verify_cap_law();
                 }
+                NodeKind::ChanTyped { op, msg_ty } => {
+                    check_type_well_formed(msg_ty)?;
+                    crate::ir::verify_chan_typed_cap_law(*op, msg_ty);
+                }
                 NodeKind::PeriphCall { .. } => {}
                 NodeKind::Seq { types } => {
                     if types.is_empty() || types.len() > u16::MAX as usize {
@@ -437,6 +441,13 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 // minted child, so these must be exempt explicitly rather than accidentally.)
                 NodeKind::BedrockCall(id) => !matches!(
                     id.cap_law(),
+                    CapLaw::Destroy { .. }
+                        | CapLaw::Hand { .. }
+                        | CapLaw::MintDerived { .. }
+                        | CapLaw::MintDerived2 { .. }
+                ),
+                NodeKind::ChanTyped { op, msg_ty } => !matches!(
+                    crate::ir::chan_typed_cap_law(*op, msg_ty),
                     CapLaw::Destroy { .. }
                         | CapLaw::Hand { .. }
                         | CapLaw::MintDerived { .. }

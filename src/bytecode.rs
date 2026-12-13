@@ -1626,6 +1626,10 @@ impl<'a> Compiler<'a> {
                     self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), r);
                 }
             }
+            // v0.13 typed channels are not yet lowered (they ride the next flag day).
+            NodeKind::ChanTyped { .. } => {
+                unimplemented!("typed channels (v0.13) are not yet lowered to bytecode")
+            }
         }
     }
 }
@@ -6290,6 +6294,9 @@ fn summarize_node(node: &Node) -> String {
         NodeKind::Spawn { target, .. } => format!("Spawn(#{})", &target.to_hex()[..12]),
         NodeKind::Hole(ty) => format!("Hole({ty:?})"),
         NodeKind::Seq { types } => format!("Seq({})", types.len()),
+        NodeKind::ChanTyped { op, msg_ty } => {
+            format!("ChanTyped({}({:?}))", op.name(), msg_ty)
+        }
     }
 }
 

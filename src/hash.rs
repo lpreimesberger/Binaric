@@ -140,7 +140,8 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
             | NodeKind::PeriphCall { .. }
             | NodeKind::Theta { .. }
             | NodeKind::Call { .. }
-            | NodeKind::Spawn { .. } => true,
+            | NodeKind::Spawn { .. }
+            | NodeKind::ChanTyped { .. } => true,
             NodeKind::Gamma { .. } | NodeKind::Match { .. } | NodeKind::Par { .. } => {
                 !work.direct_node_effect(nid).is_pure()
                     || node.input_types().iter().any(Type::is_linear)
@@ -623,6 +624,13 @@ fn encode_node_syntax(node: &Node) -> (u8, Vec<u8>) {
             encode_type_slice(&mut payload, arg_types);
             payload.extend_from_slice(&effects.bits().to_le_bytes());
             (12u8, payload)
+        }
+        // v0.13: op index, then the message type. Contract identity is the op name plus the
+        // content hash of `T`, so two `chan_send_t` nodes over different `T`s hash apart.
+        NodeKind::ChanTyped { op, msg_ty } => {
+            payload.push(op.index() as u8);
+            encode_type(&mut payload, msg_ty);
+            (13u8, payload)
         }
     }
 }

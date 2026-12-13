@@ -1,5 +1,9 @@
-use crate::interp::{encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord};
-use crate::ir::{Carry, ResourceId, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE};
+use crate::interp::{
+    decode_typed_value, encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord, Value,
+};
+use crate::ir::{
+    Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
+};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -138,6 +142,7 @@ const EBUSY: i64 = 16;
 const EPIPE: i64 = 32;
 const EDEADLK: i64 = 35;
 const ENOBUFS: i64 = 105;
+const EIO: i64 = 5;
 
 /// Default `OsHost` channel limits (BEDROCK_CONTRACTS §6): queued messages and bytes.
 pub const CHAN_MAX_MSGS: usize = 4096;
@@ -182,16 +187,38 @@ impl Carried {
     }
 }
 
-/// One queued message: bytes, and on a carrying channel the cap's state.
-type Msg = (Vec<u8>, Option<Carried>);
+/// One queued message. A `Bytes` channel message is `Plain(msg, None)`; a carrying channel
+/// message is `Plain(msg, Some(cap))`; a typed channel message is `Typed(msg, caps)` with one
+/// entry per cap in field order (each tagged with its resource so the receiver can install
+/// it under a fresh token of the right family).
+enum Msg {
+    Plain(Vec<u8>, Option<Carried>),
+    Typed(Vec<u8>, Vec<(ResourceId, Carried)>),
+}
+
+impl Msg {
+    fn len(&self) -> usize {
+        match self {
+            Msg::Plain(bytes, _) | Msg::Typed(bytes, _) => bytes.len(),
+        }
+    }
+}
+
+/// What each message on a channel carries: nothing (`Bytes`), one cap of a fixed kind
+/// (v0.11 carrying), or a typed value's caps (v0.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChanKind {
+    Bytes,
+    Carry(Carry),
+    Typed(Type),
+}
 
 /// One channel: the queue every host holding an end of it shares.
 struct Chan {
     /// Unique within its registry: the key of `SchedState::blocked`.
     id: u64,
-    /// v0.11: `None` for a `Bytes` channel, else the kind of cap each message carries. An end
-    /// used with the wrong family's contract is `EBADF`.
-    carry: Option<Carry>,
+    /// What each message carries. An end used with the wrong family's contract is `EBADF`.
+    kind: ChanKind,
     max_msgs: usize,
     max_bytes: usize,
     state: Mutex<ChanState>,
@@ -254,9 +281,10 @@ impl Chan {
         self.cv.notify_all();
     }
 
-    /// Queues a message unless the receiver is gone (`EPIPE`) or a limit is reached
-    /// (`ENOBUFS`; a carried cap counts as one message). `carried` runs only once both
-    /// checks pass, under this channel's lock, so a failure leaves the cap with the sender.
+    /// Queues a `Bytes`/carrying message unless the receiver is gone (`EPIPE`) or a limit is
+    /// reached (`ENOBUFS`; a carried cap counts as one message). `carried` runs only once
+    /// both checks pass, under this channel's lock, so a failure leaves the cap with the
+    /// sender.
     fn send(
         &self,
         sched: &Sched,
@@ -271,7 +299,29 @@ impl Chan {
             return Err(ENOBUFS);
         }
         let carried = carried()?;
-        st.queue.push_back((msg.to_vec(), carried));
+        st.queue.push_back(Msg::Plain(msg.to_vec(), carried));
+        st.bytes += msg.len();
+        self.wake_one(sched, st.waiting);
+        Ok(())
+    }
+
+    /// Queues a typed message (`bytes` + one cap entry per carried cap). Same admission
+    /// checks and atomicity contract as `send`; the whole cap list is moved at once.
+    fn send_typed(
+        &self,
+        sched: &Sched,
+        msg: &[u8],
+        carried: impl FnOnce() -> Result<Vec<(ResourceId, Carried)>, i64>,
+    ) -> Result<(), i64> {
+        let mut st = lock(&self.state);
+        if st.live_rx == 0 {
+            return Err(EPIPE);
+        }
+        if st.queue.len() >= self.max_msgs || st.bytes.saturating_add(msg.len()) > self.max_bytes {
+            return Err(ENOBUFS);
+        }
+        let carried = carried()?;
+        st.queue.push_back(Msg::Typed(msg.to_vec(), carried));
         st.bytes += msg.len();
         self.wake_one(sched, st.waiting);
         Ok(())
@@ -298,9 +348,18 @@ impl Chan {
         st.bytes = 0;
         let queue = std::mem::take(&mut st.queue);
         drop(st);
-        for (_, carried) in queue {
-            if let Some(c) = carried {
-                c.reclaim(sched);
+        for msg in queue {
+            match msg {
+                Msg::Plain(_, carried) => {
+                    if let Some(c) = carried {
+                        c.reclaim(sched);
+                    }
+                }
+                Msg::Typed(_, caps) => {
+                    for (_, c) in caps {
+                        c.reclaim(sched);
+                    }
+                }
             }
         }
     }
@@ -312,9 +371,20 @@ impl Drop for Chan {
     /// Sockets and files close on drop by themselves.
     fn drop(&mut self) {
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        for (_, carried) in std::mem::take(&mut st.queue) {
-            if let Some(Carried::Child(c)) = carried {
-                c.kill_and_reap();
+        for msg in std::mem::take(&mut st.queue) {
+            match msg {
+                Msg::Plain(_, carried) => {
+                    if let Some(Carried::Child(c)) = carried {
+                        c.kill_and_reap();
+                    }
+                }
+                Msg::Typed(_, caps) => {
+                    for (_, carried) in caps {
+                        if let Carried::Child(c) = carried {
+                            c.kill_and_reap();
+                        }
+                    }
+                }
             }
         }
     }
@@ -1099,24 +1169,44 @@ impl OsHost {
         lock(&self.sched.state).timers_pending
     }
 
-    /// The channel behind end `tok` in `ends`, if it is of kind `carry` (`None`: a `Bytes`
-    /// channel); otherwise `EBADF`, whether the token is unknown or of another family.
-    fn chan_end(
-        ends: &BTreeMap<u64, Arc<Chan>>,
-        tok: u64,
-        carry: Option<Carry>,
-    ) -> Result<Arc<Chan>, i64> {
+    /// The channel behind end `tok` in `ends`, if it is a `Bytes` channel; otherwise `EBADF`
+    /// (unknown token or another family).
+    fn chan_end_bytes(ends: &BTreeMap<u64, Arc<Chan>>, tok: u64) -> Result<Arc<Chan>, i64> {
         match ends.get(&tok) {
-            Some(c) if c.carry == carry => Ok(Arc::clone(c)),
+            Some(c) if c.kind == ChanKind::Bytes => Ok(Arc::clone(c)),
             _ => Err(EBADF),
         }
     }
 
-    fn new_chan(&mut self, carry: Option<Carry>, tx_tok: u64, rx_tok: u64) {
+    /// As `chan_end_bytes`, for a v0.11 carrying channel of kind `carry`.
+    fn chan_end_carry(
+        ends: &BTreeMap<u64, Arc<Chan>>,
+        tok: u64,
+        carry: Carry,
+    ) -> Result<Arc<Chan>, i64> {
+        match ends.get(&tok) {
+            Some(c) if c.kind == ChanKind::Carry(carry) => Ok(Arc::clone(c)),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// As `chan_end_bytes`, for a v0.13 typed channel over message type `ty`.
+    fn chan_end_typed(
+        ends: &BTreeMap<u64, Arc<Chan>>,
+        tok: u64,
+        ty: &Type,
+    ) -> Result<Arc<Chan>, i64> {
+        match ends.get(&tok) {
+            Some(c) if c.kind == ChanKind::Typed(ty.clone()) => Ok(Arc::clone(c)),
+            _ => Err(EBADF),
+        }
+    }
+
+    fn new_chan(&mut self, kind: ChanKind, tx_tok: u64, rx_tok: u64) {
         let id = lock(&self.sched.state).fresh_id();
         let chan = Arc::new(Chan {
             id,
-            carry,
+            kind,
             max_msgs: self.chan_max_msgs,
             max_bytes: self.chan_max_bytes,
             state: Mutex::new(ChanState {
@@ -1136,7 +1226,7 @@ impl OsHost {
     /// On `Err` nothing moved.
     fn take_carried(&mut self, carry: Carry, tok: u64) -> Result<Carried, i64> {
         let bytes_end = |ends: &mut BTreeMap<u64, Arc<Chan>>| match ends.get(&tok) {
-            Some(c) if c.carry.is_none() => ends.remove(&tok),
+            Some(c) if c.kind == ChanKind::Bytes => ends.remove(&tok),
             _ => None,
         };
         let taken = match carry {
@@ -1179,6 +1269,35 @@ impl OsHost {
         }
     }
 
+    /// v0.13: moves the state behind every cap in `caps` (in field order) so it can travel
+    /// on a typed channel. `EINVAL` for a cap not among the six carrying kinds; `EBADF` if
+    /// this host holds no such cap. On `Err` nothing moved.
+    fn take_typed_caps(&mut self, caps: &[(ResourceId, u64)]) -> Result<Vec<(ResourceId, Carried)>, i64> {
+        let mut out = Vec::with_capacity(caps.len());
+        for (res, tok) in caps {
+            let carry = res.as_carry().ok_or(EINVAL)?;
+            let carried = self.take_carried(carry, *tok)?;
+            out.push((res.clone(), carried));
+        }
+        Ok(out)
+    }
+
+    /// v0.13: installs a received typed message's caps under fresh engine tokens, in field
+    /// order.
+    fn install_typed_caps(
+        &mut self,
+        carried: Vec<(ResourceId, Carried)>,
+        fresh_tok: &mut dyn FnMut() -> u64,
+    ) -> Vec<(ResourceId, u64)> {
+        let mut out = Vec::with_capacity(carried.len());
+        for (res, c) in carried {
+            let tok = fresh_tok();
+            self.install_carried(tok, c);
+            out.push((res, tok));
+        }
+        out
+    }
+
     /// Blocks until a message, end of stream (`EPIPE`) or deadlock (`EDEADLK`). While it
     /// waits this thread is not runnable. A sender (or the last `tx_close`) counts this
     /// receiver runnable before it can `sched_done`, so a queued message or a closed `Tx`
@@ -1192,7 +1311,7 @@ impl OsHost {
         let mut st = lock(&chan.state);
         loop {
             if let Some(m) = st.queue.pop_front() {
-                st.bytes -= m.0.len();
+                st.bytes -= m.len();
                 return Ok(m);
             }
             if st.live_tx == 0 {
@@ -2372,43 +2491,46 @@ impl HostEnv for OsHost {
     // ---- v0.9b channels and tasks ---------------------------------------------------
 
     fn chan_new(&mut self, _sched_tok: u64, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {
-        self.new_chan(None, tx_tok, rx_tok);
+        self.new_chan(ChanKind::Bytes, tx_tok, rx_tok);
         Ok(())
     }
 
     fn tx_dup(&mut self, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
-        let chan = Self::chan_end(&self.txs, tx_tok, None)?;
+        let chan = Self::chan_end_bytes(&self.txs, tx_tok)?;
         lock(&chan.state).live_tx += 1;
         self.txs.insert(new_tok, chan);
         Ok(())
     }
 
     fn rx_dup(&mut self, rx_tok: u64, new_tok: u64) -> Result<(), i64> {
-        let chan = Self::chan_end(&self.rxs, rx_tok, None)?;
+        let chan = Self::chan_end_bytes(&self.rxs, rx_tok)?;
         lock(&chan.state).live_rx += 1;
         self.rxs.insert(new_tok, chan);
         Ok(())
     }
 
     fn chan_send(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
-        let chan = Self::chan_end(&self.txs, tx_tok, None)?;
+        let chan = Self::chan_end_bytes(&self.txs, tx_tok)?;
         chan.send(&self.sched, msg, || Ok(None))
     }
 
     fn chan_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
-        let chan = Self::chan_end(&self.rxs, rx_tok, None)?;
-        self.recv_msg(chan).map(|(m, _)| m)
+        let chan = Self::chan_end_bytes(&self.rxs, rx_tok)?;
+        match self.recv_msg(chan)? {
+            Msg::Plain(msg, None) => Ok(msg),
+            _ => Err(EBADF),
+        }
     }
 
     fn tx_close(&mut self, tx_tok: u64) -> Result<(), i64> {
-        Self::chan_end(&self.txs, tx_tok, None)?;
+        Self::chan_end_bytes(&self.txs, tx_tok)?;
         let chan = self.txs.remove(&tx_tok).expect("checked above");
         chan.close_tx(&self.sched);
         Ok(())
     }
 
     fn rx_close(&mut self, rx_tok: u64) -> Result<(), i64> {
-        Self::chan_end(&self.rxs, rx_tok, None)?;
+        Self::chan_end_bytes(&self.rxs, rx_tok)?;
         let chan = self.rxs.remove(&rx_tok).expect("checked above");
         chan.close_rx(&self.sched);
         Ok(())
@@ -2628,19 +2750,19 @@ impl HostEnv for OsHost {
         tx_tok: u64,
         rx_tok: u64,
     ) -> Result<(), i64> {
-        self.new_chan(Some(carry), tx_tok, rx_tok);
+        self.new_chan(ChanKind::Carry(carry), tx_tok, rx_tok);
         Ok(())
     }
 
     fn tx_dup_carry(&mut self, carry: Carry, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
-        let chan = Self::chan_end(&self.txs, tx_tok, Some(carry))?;
+        let chan = Self::chan_end_carry(&self.txs, tx_tok, carry)?;
         lock(&chan.state).live_tx += 1;
         self.txs.insert(new_tok, chan);
         Ok(())
     }
 
     fn rx_dup_carry(&mut self, carry: Carry, rx_tok: u64, new_tok: u64) -> Result<(), i64> {
-        let chan = Self::chan_end(&self.rxs, rx_tok, Some(carry))?;
+        let chan = Self::chan_end_carry(&self.rxs, rx_tok, carry)?;
         lock(&chan.state).live_rx += 1;
         self.rxs.insert(new_tok, chan);
         Ok(())
@@ -2655,21 +2777,23 @@ impl HostEnv for OsHost {
         msg: &[u8],
         cap_tok: u64,
     ) -> Result<(), i64> {
-        let chan = Self::chan_end(&self.txs, tx_tok, Some(carry))?;
+        let chan = Self::chan_end_carry(&self.txs, tx_tok, carry)?;
         let sched = Arc::clone(&self.sched);
         chan.send(&sched, msg, || self.take_carried(carry, cap_tok).map(Some))
     }
 
     fn chan_recv_carry(&mut self, carry: Carry, rx_tok: u64, new_tok: u64) -> Result<Vec<u8>, i64> {
-        let chan = Self::chan_end(&self.rxs, rx_tok, Some(carry))?;
-        let (msg, carried) = self.recv_msg(chan)?;
-        let carried = carried.expect("a carrying channel queues a cap with every message");
+        let chan = Self::chan_end_carry(&self.rxs, rx_tok, carry)?;
+        let (msg, carried) = match self.recv_msg(chan)? {
+            Msg::Plain(msg, Some(carried)) => (msg, carried),
+            _ => return Err(EBADF),
+        };
         self.install_carried(new_tok, carried);
         Ok(msg)
     }
 
     fn tx_close_carry(&mut self, carry: Carry, tx_tok: u64) -> Result<(), i64> {
-        Self::chan_end(&self.txs, tx_tok, Some(carry))?;
+        Self::chan_end_carry(&self.txs, tx_tok, carry)?;
         let chan = self.txs.remove(&tx_tok).expect("checked above");
         chan.close_tx(&self.sched);
         Ok(())
@@ -2677,7 +2801,7 @@ impl HostEnv for OsHost {
 
     /// Caps still queued are dropped as if reclaimed (`Chan::close_rx`).
     fn rx_close_carry(&mut self, carry: Carry, rx_tok: u64) -> Result<(), i64> {
-        Self::chan_end(&self.rxs, rx_tok, Some(carry))?;
+        Self::chan_end_carry(&self.rxs, rx_tok, carry)?;
         let chan = self.rxs.remove(&rx_tok).expect("checked above");
         chan.close_rx(&self.sched);
         Ok(())
@@ -2696,7 +2820,7 @@ impl HostEnv for OsHost {
         if ms < 0 {
             return Err(EINVAL);
         }
-        Self::chan_end(&self.txs, tx_tok, None)?;
+        Self::chan_end_bytes(&self.txs, tx_tok)?;
         let chan = self.txs.remove(&tx_tok).expect("checked above");
         if ms == 0 {
             let _ = chan.send(&self.sched, msg, || Ok(None));
@@ -2714,6 +2838,75 @@ impl HostEnv for OsHost {
                 Err(err)
             }
         }
+    }
+
+    // ---- v0.13 typed channels ----------------------------------------------------------
+
+    fn chan_new_t(
+        &mut self,
+        ty: &Type,
+        _sched_tok: u64,
+        tx_tok: u64,
+        rx_tok: u64,
+    ) -> Result<(), i64> {
+        self.new_chan(ChanKind::Typed(ty.clone()), tx_tok, rx_tok);
+        Ok(())
+    }
+
+    fn tx_dup_t(&mut self, ty: &Type, tx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let chan = Self::chan_end_typed(&self.txs, tx_tok, ty)?;
+        lock(&chan.state).live_tx += 1;
+        self.txs.insert(new_tok, chan);
+        Ok(())
+    }
+
+    fn rx_dup_t(&mut self, ty: &Type, rx_tok: u64, new_tok: u64) -> Result<(), i64> {
+        let chan = Self::chan_end_typed(&self.rxs, rx_tok, ty)?;
+        lock(&chan.state).live_rx += 1;
+        self.rxs.insert(new_tok, chan);
+        Ok(())
+    }
+
+    fn chan_send_t(
+        &mut self,
+        ty: &Type,
+        tx_tok: u64,
+        msg: &[u8],
+        caps: &[(ResourceId, u64)],
+    ) -> Result<(), i64> {
+        let chan = Self::chan_end_typed(&self.txs, tx_tok, ty)?;
+        let sched = Arc::clone(&self.sched);
+        chan.send_typed(&sched, msg, || self.take_typed_caps(caps))
+    }
+
+    fn chan_recv_t(
+        &mut self,
+        ty: &Type,
+        rx_tok: u64,
+        fresh_tok: &mut dyn FnMut() -> u64,
+    ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
+        let chan = Self::chan_end_typed(&self.rxs, rx_tok, ty)?;
+        let (msg, carried) = match self.recv_msg(chan)? {
+            Msg::Typed(msg, carried) => (msg, carried),
+            _ => return Err(EBADF),
+        };
+        let caps = self.install_typed_caps(carried, fresh_tok);
+        let val = decode_typed_value(ty, &msg, &caps).map_err(|_| EIO)?;
+        Ok((val, caps))
+    }
+
+    fn tx_close_t(&mut self, ty: &Type, tx_tok: u64) -> Result<(), i64> {
+        Self::chan_end_typed(&self.txs, tx_tok, ty)?;
+        let chan = self.txs.remove(&tx_tok).expect("checked above");
+        chan.close_tx(&self.sched);
+        Ok(())
+    }
+
+    fn rx_close_t(&mut self, ty: &Type, rx_tok: u64) -> Result<(), i64> {
+        Self::chan_end_typed(&self.rxs, rx_tok, ty)?;
+        let chan = self.rxs.remove(&rx_tok).expect("checked above");
+        chan.close_rx(&self.sched);
+        Ok(())
     }
 
     /// Drops the state behind a finished task's returned caps: sessions are closed, sockets
@@ -2770,6 +2963,12 @@ impl HostEnv for OsHost {
                     if let Some(c) = self.rxs.remove(&tok) {
                         c.close_rx(&self.sched);
                     }
+                }
+                ResourceId::TxT(ty) => {
+                    let _ = self.tx_close_t(&ty, tok);
+                }
+                ResourceId::RxT(ty) => {
+                    let _ = self.rx_close_t(&ty, tok);
                 }
                 ResourceId::Child => {
                     if let Some(c) = self.children.remove(&tok) {
@@ -2916,12 +3115,12 @@ impl HostEnv for OsHost {
                 }
                 ResourceId::Key(_) => key_toks.push(tok),
                 ResourceId::NonceCounter => nonce_toks.push(tok),
-                ResourceId::Tx | ResourceId::TxOf(_) => {
+                ResourceId::Tx | ResourceId::TxOf(_) | ResourceId::TxT(_) => {
                     if let Some(ch) = self.txs.remove(&tok) {
                         c.txs.insert(tok, ch);
                     }
                 }
-                ResourceId::Rx | ResourceId::RxOf(_) => {
+                ResourceId::Rx | ResourceId::RxOf(_) | ResourceId::RxT(_) => {
                     if let Some(ch) = self.rxs.remove(&tok) {
                         c.rxs.insert(tok, ch);
                     }

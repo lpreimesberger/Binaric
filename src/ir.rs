@@ -498,6 +498,21 @@ impl ResourceId {
         }
     }
 
+    /// The v0.11 `Carry` kind this cap corresponds to, when it can travel on a carrying or
+    /// typed channel. Step 4 typed messages carry only these six kinds (`Conn`, `Listener`,
+    /// `File`, `Child`, and `Bytes`-channel `Tx`/`Rx`); other cap kinds are `EINVAL` for now.
+    pub const fn as_carry(&self) -> Option<Carry> {
+        match self {
+            ResourceId::Conn => Some(Carry::Conn),
+            ResourceId::Listener => Some(Carry::Listener),
+            ResourceId::File => Some(Carry::File),
+            ResourceId::Child => Some(Carry::Child),
+            ResourceId::Tx => Some(Carry::Tx),
+            ResourceId::Rx => Some(Carry::Rx),
+            _ => None,
+        }
+    }
+
     /// True for hardware-tier caps (`HW` effect family).
     pub const fn is_hw(&self) -> bool {
         matches!(

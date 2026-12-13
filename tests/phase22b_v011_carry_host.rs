@@ -896,7 +896,7 @@ fn tag(r: &HostResult) -> u16 {
 }
 
 fn caps(rs: &[ResourceId]) -> Vec<HostArg> {
-    rs.iter().map(|&r| HostArg::Cap(r)).collect()
+    rs.iter().map(|r| HostArg::Cap(r.clone())).collect()
 }
 
 // The `phase22c` programs, unchanged, now on real sockets, processes and clocks.

@@ -2078,7 +2078,11 @@ const FLAG_PARAM_CAPS: u8 = 1 << 3;
 
 fn type_uses_param_caps(ty: &Type) -> bool {
     match ty {
-        Type::Cap(res) => matches!(res.wire_repr(), CapWire::Parameterized { .. }),
+        Type::Cap(res) => match res.wire_repr() {
+            CapWire::Parameterized { .. } => true,
+            CapWire::Typed { ty, .. } => type_uses_param_caps(&ty),
+            _ => false,
+        },
         Type::Sum(variants) => variants
             .iter()
             .any(|fields| fields.iter().any(type_uses_param_caps)),
@@ -2102,6 +2106,11 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type, sum_index: &HashMap<&[Vec<Type>], u
                 out.push(6);
                 out.push(family);
                 out.extend_from_slice(&param.to_le_bytes());
+            }
+            CapWire::Typed { family, ty } => {
+                out.push(8);
+                out.push(family);
+                encode_type(out, &ty, sum_index);
             }
         },
         Type::Sum(variants) => {
@@ -2671,6 +2680,21 @@ impl<'a> Reader<'a> {
                 let res = ResourceId::from_param_wire(family, param).ok_or_else(|| {
                     BytecodeError::Malformed(format!(
                         "unknown parameterized resource ({family}, {param})"
+                    ))
+                })?;
+                Ok(Type::Cap(res))
+            }
+            8 => {
+                if !allow_param_caps {
+                    return Err(BytecodeError::Malformed(
+                        "typed cap tag 8 without FLAG_PARAM_CAPS".into(),
+                    ));
+                }
+                let family = self.read_u8("typed resource family")?;
+                let ty = self.read_type(sum_defs, allow_param_caps)?;
+                let res = ResourceId::from_typed_wire(family, &ty).ok_or_else(|| {
+                    BytecodeError::Malformed(format!(
+                        "unknown typed resource family {family}"
                     ))
                 })?;
                 Ok(Type::Cap(res))
@@ -3342,7 +3366,7 @@ fn value_ty(val: &Value) -> Type {
         Value::Str(_) => Type::Str,
         Value::Bytes(_) => Type::Bytes,
         Value::Buf(_) => Type::Buf,
-        Value::Cap { resource, .. } => Type::Cap(*resource),
+        Value::Cap { resource, .. } => Type::Cap(resource.clone()),
         Value::Sum { variants, .. } => Type::Sum(variants.clone()),
     }
 }
@@ -3353,7 +3377,7 @@ fn host_arg_ty(arg: &HostArg) -> Type {
         HostArg::Bool(_) => Type::Bool,
         HostArg::Str(_) => Type::Str,
         HostArg::Bytes(_) => Type::Bytes,
-        HostArg::Cap(r) => Type::Cap(*r),
+        HostArg::Cap(r) => Type::Cap(r.clone()),
         HostArg::Sum { variants, .. } => Type::Sum(variants.clone()),
     }
 }
@@ -3803,14 +3827,14 @@ fn exec_vm_bedrock_ext(
             let crate::ir::CapLaw::Destroy { target } = bid.cap_law() else {
                 unreachable!()
             };
-            let tok = read_cap(regs, inputs[0], target, image, pc, bid.name())?;
-            check_live(tracker, target, tok)?;
+            let tok = read_cap(regs, inputs[0], target.clone(), image, pc, bid.name())?;
+            check_live(tracker, target.clone(), tok)?;
             let variants = get_sum_variants()?;
             // v0.9b channel ends close through their own host methods.
-            let (ok, err) = match target {
+            let (ok, err) = match target.clone() {
                 ResourceId::Tx => host_unit(host.tx_close(tok)),
                 ResourceId::Rx => host_unit(host.rx_close(tok)),
-                _ => host.cap_close(target, tok),
+                _ => host.cap_close(target.clone(), tok),
             };
             let sum_val = if ok {
                 tracker
@@ -4695,7 +4719,7 @@ fn exec_vm_bedrock_ext(
             let (ok, pk, err) = host.crypto_keygen_mldsa87(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::MlDsa87);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             write_reg(
                 regs,
@@ -4717,8 +4741,8 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::SignMlDsa87 => {
             let key_res = ResourceId::Key(KeyAlg::MlDsa87);
-            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "SignMlDsa87")?;
-            check_live(tracker, key_res, ktok)?;
+            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "SignMlDsa87")?;
+            check_live(tracker, key_res.clone(), ktok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "SignMlDsa87 msg")?;
             let (ok, sig, err) = host.crypto_sign_mldsa87(ktok, &msg);
             write_reg(
@@ -4757,7 +4781,7 @@ fn exec_vm_bedrock_ext(
             let (ok, pk, err) = host.crypto_keygen_ed25519(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::Ed25519);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             write_reg(
                 regs,
@@ -4779,8 +4803,8 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::SignEd25519 => {
             let key_res = ResourceId::Key(KeyAlg::Ed25519);
-            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "SignEd25519")?;
-            check_live(tracker, key_res, ktok)?;
+            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "SignEd25519")?;
+            check_live(tracker, key_res.clone(), ktok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "SignEd25519 msg")?;
             let (ok, sig, err) = host.crypto_sign_ed25519(ktok, &msg);
             write_reg(
@@ -4819,7 +4843,7 @@ fn exec_vm_bedrock_ext(
             let (ok, err) = host.crypto_keygen_aes256gcm(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::Aes256Gcm);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             write_reg(
                 regs,
@@ -4841,8 +4865,8 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::AeadSealAes256Gcm => {
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
-            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "AeadSealAes256Gcm key")?;
-            check_live(tracker, key_res, ktok)?;
+            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "AeadSealAes256Gcm key")?;
+            check_live(tracker, key_res.clone(), ktok)?;
             let ntok = read_cap(
                 regs,
                 inputs[1],
@@ -4881,8 +4905,8 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::AeadOpenAes256Gcm => {
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
-            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "AeadOpenAes256Gcm key")?;
-            check_live(tracker, key_res, ktok)?;
+            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "AeadOpenAes256Gcm key")?;
+            check_live(tracker, key_res.clone(), ktok)?;
             let aad = read_bytes(regs, inputs[1], image, pc, "AeadOpenAes256Gcm aad")?;
             let sealed = read_bytes(regs, inputs[2], image, pc, "AeadOpenAes256Gcm sealed")?;
             let (ok, pt, err) = host.crypto_aead_open(ktok, &aad, &sealed);
@@ -4915,7 +4939,7 @@ fn exec_vm_bedrock_ext(
             let (ok, err) = host.crypto_keygen_hmac_sha256(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::HmacSha256);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             write_reg(
                 regs,
@@ -4937,8 +4961,8 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::HmacSha256Sign => {
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
-            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "HmacSha256Sign")?;
-            check_live(tracker, key_res, ktok)?;
+            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "HmacSha256Sign")?;
+            check_live(tracker, key_res.clone(), ktok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "HmacSha256Sign msg")?;
             let (ok, tag, err) = host.crypto_hmac_sha256_sign(ktok, &msg);
             write_reg(
@@ -4957,8 +4981,8 @@ fn exec_vm_bedrock_ext(
         }
         BedrockId::HmacSha256Verify => {
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
-            let ktok = read_cap(regs, inputs[0], key_res, image, pc, "HmacSha256Verify")?;
-            check_live(tracker, key_res, ktok)?;
+            let ktok = read_cap(regs, inputs[0], key_res.clone(), image, pc, "HmacSha256Verify")?;
+            check_live(tracker, key_res.clone(), ktok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "HmacSha256Verify msg")?;
             let tag = read_bytes(regs, inputs[2], image, pc, "HmacSha256Verify tag")?;
             let valid = host.crypto_hmac_sha256_verify(ktok, &msg, &tag);
@@ -5907,9 +5931,9 @@ fn vm_run_code<'s, 'e>(
                 outputs,
             } => {
                 let res = op.cap(*param);
-                let tok = read_cap(&regs, inputs[0], res, image, pc, op.name())?;
+                let tok = read_cap(&regs, inputs[0], res.clone(), image, pc, op.name())?;
                 tracker
-                    .require_live(res, tok)
+                    .require_live(res.clone(), tok)
                     .map_err(|e| vm_err_from_interp(image, pc, e))?;
                 let cap = Value::Cap {
                     resource: res,
@@ -6064,8 +6088,8 @@ fn mint_vm_host_arg(
         HostArg::Bytes(b) => Ok(Value::Bytes(b)),
         HostArg::Cap(resource) => {
             let token_id = tracker.alloc_id();
-            tracker.mint_live(resource, token_id);
-            host.on_root_cap_minted(resource, token_id);
+            tracker.mint_live(resource.clone(), token_id);
+            host.on_root_cap_minted(resource.clone(), token_id);
             Ok(Value::Cap { resource, token_id })
         }
         HostArg::Sum {
@@ -6102,7 +6126,7 @@ fn mint_vm_host_arg(
 fn collect_vm_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64), usize>) {
     match val {
         Value::Cap { resource, token_id } => {
-            *actual_tokens.entry((*resource, *token_id)).or_insert(0) += 1;
+            *actual_tokens.entry((resource.clone(), *token_id)).or_insert(0) += 1;
         }
         Value::Sum { fields, .. } => {
             for f in fields {
@@ -6230,7 +6254,7 @@ pub fn vm_exec_with_fastpath(
         collect_vm_tokens(val, &mut actual_tokens);
     }
     let expected_tokens: BTreeMap<(ResourceId, u64), usize> =
-        tracker.live.iter().map(|&k| (k, 1usize)).collect();
+        tracker.live.iter().map(|k| (k.clone(), 1usize)).collect();
     if actual_tokens != expected_tokens {
         return Err(VmError::TokenMismatch(format!(
             "expected capability tokens {expected_tokens:?}, got {actual_tokens:?}"

@@ -275,8 +275,8 @@ fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, Str
                         .and_then(|s| s.strip_suffix(')'))
                 })
                 .unwrap_or(trimmed.as_str());
-            if ResourceId::from_name(inner) == Some(*res) {
-                Ok(HostArg::Cap(*res))
+            if ResourceId::from_name(inner) == Some(res.clone()) {
+                Ok(HostArg::Cap(res.clone()))
             } else {
                 Err(format!(
                     "arg {idx} expected cap:{}, got '{raw}'",
@@ -539,7 +539,7 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let mut pos_cursor = 0usize;
     for ty in body_args {
         match ty {
-            Type::Cap(res) => host_args.push(HostArg::Cap(*res)),
+            Type::Cap(res) => host_args.push(HostArg::Cap(res.clone())),
             other => {
                 host_args.push(parse_host_arg(&pos_args[pos_cursor], other, pos_cursor)?);
                 pos_cursor += 1;

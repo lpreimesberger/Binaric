@@ -140,6 +140,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Dir(n) => {
             EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8"))
         }
+        ResourceId::TxT(_) | ResourceId::RxT(_) => {
+            unreachable!("typed channels are not supported in the embed mirror yet")
+        }
     }
 }
 
@@ -198,7 +201,7 @@ fn to_embed_arg(arg: &HostArg) -> EmbedHostArg<'_> {
         HostArg::Bool(b) => EmbedHostArg::Bool(*b),
         HostArg::Str(s) => EmbedHostArg::Str(s.as_str()),
         HostArg::Bytes(b) => EmbedHostArg::Bytes(b.as_slice()),
-        HostArg::Cap(r) => EmbedHostArg::Cap(to_embed_res(*r)),
+        HostArg::Cap(r) => EmbedHostArg::Cap(to_embed_res(r.clone())),
         HostArg::Sum { .. } => panic!("sum args not used as root args in test"),
     }
 }
@@ -896,7 +899,7 @@ fn v06b_trace_emit_and_stream_close_four_way() {
         for fail_mode in [false, true] {
             let mut fail_set = BTreeSet::new();
             if fail_mode {
-                fail_set.insert(res);
+                fail_set.insert(res.clone());
             }
 
             let mut hi = RecordingHost {
@@ -904,13 +907,13 @@ fn v06b_trace_emit_and_stream_close_four_way() {
                 ..Default::default()
             };
             let ri =
-                exec_with_resolver(&prog, vec![HostArg::Cap(res)], &mut hi, &r, 10_000).unwrap();
+                exec_with_resolver(&prog, vec![HostArg::Cap(res.clone())], &mut hi, &r, 10_000).unwrap();
 
             let mut hb = RecordingHost {
                 fail_close_resources: fail_set.clone(),
                 ..Default::default()
             };
-            let rb = vm_exec(&img, vec![HostArg::Cap(res)], &mut hb, &r, 10_000).unwrap();
+            let rb = vm_exec(&img, vec![HostArg::Cap(res.clone())], &mut hb, &r, 10_000).unwrap();
             assert_eq!(ri, rb);
 
             let mut he = RecordingEmbedBridge::default();
@@ -918,7 +921,7 @@ fn v06b_trace_emit_and_stream_close_four_way() {
             let mut scr: VmScratch<128, 2048> = VmScratch::new();
             let eo = embed_vm_exec(
                 &xip,
-                &[EmbedHostArg::Cap(to_embed_res(res))],
+                &[EmbedHostArg::Cap(to_embed_res(res.clone()))],
                 &mut he,
                 &SliceResolver(&[]),
                 &mut scr,
@@ -931,11 +934,11 @@ fn v06b_trace_emit_and_stream_close_four_way() {
             let (lines, _) = if fail_mode {
                 run_elf(
                     &elf,
-                    &[HostArg::Cap(res)],
+                    &[HostArg::Cap(res.clone())],
                     &[("BINARIC_FAIL_CLOSE", res_name)],
                 )
             } else {
-                run_elf(&elf, &[HostArg::Cap(res)], &[("BINARIC_FAIL_CLOSE", "")])
+                run_elf(&elf, &[HostArg::Cap(res.clone())], &[("BINARIC_FAIL_CLOSE", "")])
             };
             assert_eq!(lines, expected_cli_lines(&ri));
         }

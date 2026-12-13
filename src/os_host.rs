@@ -2720,7 +2720,7 @@ impl HostEnv for OsHost {
     /// shut down, files and keys dropped, channel ends closed (a `Tx` counts toward end of
     /// stream). Singleton families (`kv`, stdin, peripherals) stay with the host.
     fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
-        for &(res, tok) in caps {
+        for (res, tok) in caps.iter().cloned() {
             if res == ResourceId::Tls {
                 if let Some((conn_tok, mut sess)) = self.tls_sessions.remove(&tok) {
                     if let Some(stream) = self.conns.get_mut(&conn_tok) {
@@ -2732,7 +2732,7 @@ impl HostEnv for OsHost {
         }
         let mut key_toks = Vec::new();
         let mut nonce_toks = Vec::new();
-        for &(res, tok) in caps {
+        for (res, tok) in caps.iter().cloned() {
             match res {
                 ResourceId::Conn => {
                     if self.conn_busy(tok) {
@@ -2861,7 +2861,7 @@ impl HostEnv for OsHost {
         c.exec_cwd = self.exec_cwd.clone();
 
         // Sessions first, so a Conn handed over with its own session is already in place.
-        for &(res, tok) in caps {
+        for (res, tok) in caps.iter().cloned() {
             if res == ResourceId::Tls {
                 if let Some((conn_tok, sess)) = self.tls_sessions.remove(&tok) {
                     if let Some(stream) = self.conns.remove(&conn_tok) {
@@ -2877,7 +2877,7 @@ impl HostEnv for OsHost {
         }
         let mut key_toks = Vec::new();
         let mut nonce_toks = Vec::new();
-        for &(res, tok) in caps {
+        for (res, tok) in caps.iter().cloned() {
             match res {
                 ResourceId::FsRoot => {
                     if let Some(p) = self.fs_roots.remove(&tok) {

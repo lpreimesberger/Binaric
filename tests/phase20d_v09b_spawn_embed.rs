@@ -284,7 +284,7 @@ fn nested_spawns_and_spawn_inside_par() {
     assert_eq!(eh.lines, vec!["deep"]);
     // Inner task's stdout first, then the middle task's sched.
     assert_eq!(eh.reclaimed, vec![ERes::Stdout, ERes::Sched]);
-    let rec_kinds: Vec<ResourceId> = rec.reclaimed.iter().map(|c| c.0).collect();
+    let rec_kinds: Vec<ResourceId> = rec.reclaimed.iter().map(|c| c.0.clone()).collect();
     assert_eq!(rec_kinds, vec![ResourceId::Stdout, ResourceId::Sched]);
 
     // Spawn in a par branch; the other branch is pure.

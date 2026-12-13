@@ -451,7 +451,7 @@ fn resource_rows(filter: Option<EffectMask>) -> Vec<String> {
     let mut rows: Vec<String> = ResourceId::ALL
         .iter()
         .filter(|res| resource_visible(res, filter))
-        .map(|res| format_type(&Type::Cap(*res)))
+        .map(|res| format_type(&Type::Cap(res.clone())))
         .collect();
     if allowed(EffectMask::HW, filter) {
         rows.extend(parameterized_rows());
@@ -498,7 +498,7 @@ fn parameterized_rows() -> Vec<String> {
         ResourceId::Display(0),
         ResourceId::Dir(0),
     ];
-    samples.iter().map(|res| pattern_cap(*res)).collect()
+    samples.iter().map(|res| pattern_cap(res.clone())).collect()
 }
 
 fn pattern_cap(res: ResourceId) -> String {
@@ -551,7 +551,9 @@ fn cover_resources(r: ResourceId) {
         | ResourceId::Display(_)
         | ResourceId::Dir(_)
         | ResourceId::TxOf(_)
-        | ResourceId::RxOf(_) => {}
+        | ResourceId::RxOf(_)
+        | ResourceId::TxT(_)
+        | ResourceId::RxT(_) => {}
     }
 }
 

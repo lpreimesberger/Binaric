@@ -92,10 +92,12 @@ impl KeyAlg {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapWire {
     Simple(u8),
     Parameterized { family: u8, param: u16 },
+    /// v0.13 typed channel end: the cap's `param` is a full message `Type`, not a `u16`.
+    Typed { family: u8, ty: Box<Type> },
 }
 
 /// Upper bound on `NodeKind::Par` branches (v0.9a). A `par` has 1..=64 branches.
@@ -124,6 +126,10 @@ pub const CAP_FAMILY_DIR: u8 = 10;
 pub const CAP_FAMILY_TX_OF: u8 = 11;
 /// v0.11 carrying channel, receiving end `Cap<Rx:F>`; `param` = the carried cap's simple code.
 pub const CAP_FAMILY_RX_OF: u8 = 12;
+/// v0.13 typed channel, sending end `Cap<Tx:T>`; the payload is a full message `Type`.
+pub const CAP_FAMILY_TX_T: u8 = 13;
+/// v0.13 typed channel, receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
+pub const CAP_FAMILY_RX_T: u8 = 14;
 
 /// v0.11: the kind of cap a carrying channel moves, fixed when the channel is made. Only caps
 /// whose host state is per token (and already moves at `par_fork`) can travel; carrying ends
@@ -214,7 +220,7 @@ impl Carry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ResourceId {
     Stdout,
     Kv,
@@ -281,6 +287,11 @@ pub enum ResourceId {
     TxOf(Carry),
     /// `Cap<Rx:F>`: the receiving end of a carrying channel (v0.11). Minted by `chan_new_F`.
     RxOf(Carry),
+    /// `Cap<Tx:T>`: the sending end of a typed channel (v0.13). Each message is one value of
+    /// type `T` — copy or linear — so a `Sum` message fans several kinds into one queue.
+    TxT(Box<Type>),
+    /// `Cap<Rx:T>`: the receiving end of a typed channel (v0.13).
+    RxT(Box<Type>),
 }
 
 impl ResourceId {
@@ -330,7 +341,7 @@ impl ResourceId {
         ResourceId::RxOf(Carry::Rx),
     ];
 
-    pub const fn wire_repr(&self) -> CapWire {
+    pub fn wire_repr(&self) -> CapWire {
         match self {
             ResourceId::Stdout => CapWire::Simple(0),
             ResourceId::Kv => CapWire::Simple(1),
@@ -407,6 +418,23 @@ impl ResourceId {
                 family: CAP_FAMILY_RX_OF,
                 param: c.wire_code() as u16,
             },
+            ResourceId::TxT(ty) => CapWire::Typed {
+                family: CAP_FAMILY_TX_T,
+                ty: ty.clone(),
+            },
+            ResourceId::RxT(ty) => CapWire::Typed {
+                family: CAP_FAMILY_RX_T,
+                ty: ty.clone(),
+            },
+        }
+    }
+
+    /// Decodes a v0.13 typed channel end from a cap family plus its message `Type` payload.
+    pub fn from_typed_wire(family: u8, ty: &Type) -> Option<Self> {
+        match family {
+            CAP_FAMILY_TX_T => Some(ResourceId::TxT(Box::new(ty.clone()))),
+            CAP_FAMILY_RX_T => Some(ResourceId::RxT(Box::new(ty.clone()))),
+            _ => None,
         }
     }
 
@@ -557,6 +585,8 @@ impl ResourceId {
             ResourceId::RxOf(Carry::Child) => "rx:child",
             ResourceId::RxOf(Carry::Tx) => "rx:tx",
             ResourceId::RxOf(Carry::Rx) => "rx:rx",
+            ResourceId::TxT(_) => "tx_t",
+            ResourceId::RxT(_) => "rx_t",
         }
     }
 
@@ -1000,7 +1030,7 @@ pub const FS_O_CREATE: i64 = 4;
 pub const FS_O_TRUNC: i64 = 8;
 pub const FS_O_APPEND: i64 = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CapLaw {
     Preserve,
     MintDerived {
@@ -1501,7 +1531,7 @@ impl BedrockId {
         Self::ALL.iter().copied().find(|id| id.contract_id() == cid)
     }
 
-    pub const fn cap_law(&self) -> CapLaw {
+    pub fn cap_law(&self) -> CapLaw {
         match self {
             BedrockId::StdoutWrite
             | BedrockId::KvGet
@@ -1566,7 +1596,7 @@ impl BedrockId {
                         children: [tx, rx],
                     },
                     ChanCarryOp::TxDup => CapLaw::MintDerived {
-                        parent: tx,
+                        parent: tx.clone(),
                         child: tx,
                     },
                     ChanCarryOp::Send => CapLaw::Hand {
@@ -2071,7 +2101,7 @@ impl BedrockId {
                         Type::Cap(ResourceId::Sched),
                         Type::Sum(vec![vec![Type::Cap(tx), Type::Cap(rx)], vec![Type::I64]]),
                     ],
-                    ChanCarryOp::TxDup => vec![Type::Cap(tx), open_sum(tx)],
+                    ChanCarryOp::TxDup => vec![Type::Cap(tx.clone()), open_sum(tx)],
                     ChanCarryOp::Send => vec![Type::Cap(tx), hand_sum(c.resource())],
                     ChanCarryOp::Recv => vec![Type::Cap(rx), carry_recv_sum(c)],
                     ChanCarryOp::TxClose => vec![close_sum(tx)],
@@ -2197,7 +2227,7 @@ impl BedrockId {
             }
             CapLaw::MintDerived { parent, child } => {
                 assert!(
-                    inputs.contains(&Type::Cap(parent)),
+                    inputs.contains(&Type::Cap(parent.clone())),
                     "MintDerived BedrockId::{self:?} missing parent {parent:?} in inputs"
                 );
                 assert!(
@@ -2232,7 +2262,7 @@ impl BedrockId {
                 // The success arm is the child plus copy values on either side (`keygen`'s
                 // public key after it, v0.11 `chan_recv_F`'s message bytes before it).
                 let mut want_child = BTreeMap::new();
-                want_child.insert(child, 1usize);
+                want_child.insert(child.clone(), 1usize);
                 assert_eq!(
                     Program::linear_multiset(&variants[0]),
                     want_child,
@@ -2256,7 +2286,7 @@ impl BedrockId {
             }
             CapLaw::MintDerived2 { parent, children } => {
                 assert!(
-                    inputs.contains(&Type::Cap(parent)),
+                    inputs.contains(&Type::Cap(parent.clone())),
                     "MintDerived2 BedrockId::{self:?} missing parent {parent:?} in inputs"
                 );
                 assert!(
@@ -2290,7 +2320,7 @@ impl BedrockId {
                 );
                 assert_eq!(
                     variants[0],
-                    vec![Type::Cap(children[0]), Type::Cap(children[1])],
+                    vec![Type::Cap(children[0].clone()), Type::Cap(children[1].clone())],
                     "MintDerived2 BedrockId::{self:?} success arm must be exactly {children:?}"
                 );
                 assert!(
@@ -2301,7 +2331,7 @@ impl BedrockId {
             CapLaw::Destroy { target } => {
                 assert_eq!(
                     inputs,
-                    vec![Type::Cap(target)],
+                    vec![Type::Cap(target.clone())],
                     "Destroy BedrockId::{self:?} inputs must be [Cap({target:?})]"
                 );
                 // The success arm may carry copy values (v0.10 `child_wait`: the exit
@@ -2320,7 +2350,7 @@ impl BedrockId {
                 );
                 assert_eq!(
                     variants[1],
-                    vec![Type::Cap(target), Type::I64],
+                    vec![Type::Cap(target.clone()), Type::I64],
                     "Destroy BedrockId::{self:?} failure arm must be (Cap({target:?}), I64)"
                 );
             }
@@ -2328,14 +2358,14 @@ impl BedrockId {
                 let n = inputs.len();
                 assert!(
                     n >= 2
-                        && inputs[0] == Type::Cap(keep)
-                        && inputs[n - 1] == Type::Cap(give)
+                        && inputs[0] == Type::Cap(keep.clone())
+                        && inputs[n - 1] == Type::Cap(give.clone())
                         && inputs[1..n - 1].iter().all(|t| !t.is_linear()),
                     "Hand BedrockId::{self:?} inputs must be (Cap({keep:?}), copies..., Cap({give:?}))"
                 );
                 assert_eq!(
                     outputs,
-                    vec![Type::Cap(keep), hand_sum(give)],
+                    vec![Type::Cap(keep.clone()), hand_sum(give.clone())],
                     "Hand BedrockId::{self:?} outputs must be (Cap({keep:?}), Sum[(), (Cap({give:?}), I64)])"
                 );
             }
@@ -3124,7 +3154,7 @@ impl Program {
         let mut counts = BTreeMap::new();
         for ty in types {
             if let Type::Cap(res) = ty {
-                *counts.entry(*res).or_insert(0) += 1;
+                *counts.entry(res.clone()).or_insert(0) += 1;
             }
         }
         counts

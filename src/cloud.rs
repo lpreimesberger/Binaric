@@ -190,7 +190,7 @@ fn capabilities_from_program(prog: &CommittedProgram) -> Vec<String> {
     if let Some(body) = prog.program.regions.get(&prog.program.body) {
         for ty in &body.args {
             if let Type::Cap(res) = ty {
-                caps.insert(resource_name(*res).to_string());
+                caps.insert(resource_name(res.clone()).to_string());
             }
         }
     }
@@ -704,7 +704,7 @@ fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<Host
 
     for ty in &body.args {
         match ty {
-            Type::Cap(res) => host_args.push(HostArg::Cap(*res)),
+            Type::Cap(res) => host_args.push(HostArg::Cap(res.clone())),
             Type::Str => {
                 let v = match non_cap_idx {
                     0 => req.path.clone(),

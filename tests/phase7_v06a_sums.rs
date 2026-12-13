@@ -96,7 +96,7 @@ fn format_sum_field_like_c_shim(r: &HostResult) -> String {
         HostResult::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         HostResult::Str(s) => format!("{s:?}"),
         HostResult::Bytes(b) => format_bytes_hex(b),
-        HostResult::Cap(res) => format!("(cap {})", res_cli_name(*res)),
+        HostResult::Cap(res) => format!("(cap {})", res_cli_name(res.clone())),
         HostResult::Sum { tag, fields, .. } => {
             if fields.is_empty() {
                 format!("(sum {tag})")
@@ -191,6 +191,9 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
             }
             ResourceId::Dir(n) => {
                 EmbedResourceId::Dir(u8::try_from(*n).expect("embed hw instances are u8"))
+            }
+            ResourceId::TxT(_) | ResourceId::RxT(_) => {
+                unreachable!("typed channels are not supported in the embed mirror yet")
             }
         }),
         HostArg::Sum { .. } => panic!("host test inputs use non-sum args"),

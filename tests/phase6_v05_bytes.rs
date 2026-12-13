@@ -183,6 +183,9 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Dir(n) => {
             EmbedResourceId::Dir(u8::try_from(n).expect("embed hw instances are u8"))
         }
+        ResourceId::TxT(_) | ResourceId::RxT(_) => {
+            unreachable!("typed channels are not supported in the embed mirror yet")
+        }
     }
 }
 
@@ -303,7 +306,7 @@ fn parse_cli_outputs(stdout: &str, result_tys: &[Type]) -> Vec<HostResult> {
                 out.push(HostResult::Bytes(decode_hex_lit(raw_lines[line_idx])));
                 line_idx += 1;
             }
-            Type::Cap(r) => out.push(HostResult::Cap(*r)),
+            Type::Cap(r) => out.push(HostResult::Cap(r.clone())),
             Type::Sum(_) => panic!("sum CLI outputs not handled in phase6_v05_bytes"),
         }
     }
@@ -362,7 +365,7 @@ fn assert_pure_four_way(tag: &str, src: &str, cases: &[Vec<HostArg>], fuel: u64)
                 HostArg::Bool(b) => EmbedHostArg::Bool(*b),
                 HostArg::Str(s) => EmbedHostArg::Str(s.as_str()),
                 HostArg::Bytes(b) => EmbedHostArg::Bytes(b.as_slice()),
-                HostArg::Cap(r) => EmbedHostArg::Cap(to_embed_res(*r)),
+                HostArg::Cap(r) => EmbedHostArg::Cap(to_embed_res(r.clone())),
                 HostArg::Sum { .. } => unreachable!(),
             })
             .collect();

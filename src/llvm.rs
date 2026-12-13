@@ -2770,6 +2770,10 @@ fn res_code(r: ResourceId) -> i32 {
         // Unreachable in practice: emission rejects carrying-channel caps up front.
         ResourceId::TxOf(c) => 2000 + c.index() as i32,
         ResourceId::RxOf(c) => 2100 + c.index() as i32,
+        // Unreachable in practice: typed channels are refused before native codegen.
+        ResourceId::TxT(_) | ResourceId::RxT(_) => {
+            unreachable!("typed channels are refused before native codegen")
+        }
     }
 }
 
@@ -2781,7 +2785,7 @@ fn sched_cap_in(ty: &Type) -> Option<ResourceId> {
             | ResourceId::Rx
             | ResourceId::TxOf(_)
             | ResourceId::RxOf(_)),
-        ) => Some(*r),
+        ) => Some(r.clone()),
         Type::Sum(vs) => vs.iter().flatten().find_map(sched_cap_in),
         _ => None,
     }
@@ -2789,7 +2793,7 @@ fn sched_cap_in(ty: &Type) -> Option<ResourceId> {
 
 fn proc_cap_in(ty: &Type) -> Option<ResourceId> {
     match ty {
-        Type::Cap(r @ (ResourceId::Env | ResourceId::Proc | ResourceId::Child)) => Some(*r),
+        Type::Cap(r @ (ResourceId::Env | ResourceId::Proc | ResourceId::Child)) => Some(r.clone()),
         Type::Sum(vs) => vs.iter().flatten().find_map(proc_cap_in),
         _ => None,
     }
@@ -2797,7 +2801,7 @@ fn proc_cap_in(ty: &Type) -> Option<ResourceId> {
 
 fn hw_cap_in(ty: &Type) -> Option<ResourceId> {
     match ty {
-        Type::Cap(r) if r.is_hw() => Some(*r),
+        Type::Cap(r) if r.is_hw() => Some(r.clone()),
         Type::Sum(vs) => vs.iter().flatten().find_map(hw_cap_in),
         _ => None,
     }
@@ -2811,7 +2815,7 @@ fn collect_c_minted_caps(ty: &Type, next_tok: &mut i64, out: &mut Vec<(ResourceI
     if let Type::Cap(r) = ty {
         let tok = *next_tok;
         *next_tok += 1;
-        out.push((*r, tok));
+        out.push((r.clone(), tok));
     }
 }
 
@@ -2826,7 +2830,7 @@ fn emit_c_collect_caps(
     let pad = " ".repeat(indent);
     match ty {
         Type::Cap(r) => {
-            let code = res_code(*r);
+            let code = res_code(r.clone());
             let _ = writeln!(c, "{pad}if (ret_cap_n < 64) {{");
             if store_arrays {
                 let _ = writeln!(c, "{pad}    ret_cap_res[ret_cap_n] = {code};");
@@ -2955,7 +2959,7 @@ fn emit_c_print_sum(
                         let _ = writeln!(
                             c,
                             "{pad}                printf(\"(cap {})\");",
-                            res_name(*r)
+                            res_name(r.clone())
                         );
                     }
                     Type::Buf => unreachable!("Buf is refused before native codegen"),
@@ -2994,7 +2998,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
     let mut cap_args: Vec<(usize, ResourceId)> = Vec::new();
     for (idx, ty) in body.args.iter().enumerate() {
         if let Type::Cap(res) = ty {
-            cap_args.push((idx, *res));
+            cap_args.push((idx, res.clone()));
         } else {
             non_cap_args += 1;
         }
@@ -3093,7 +3097,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
                 let tok = next_token;
                 collect_c_minted_caps(ty, &mut next_token, &mut cap_minted);
                 if let Some((res, _)) = cap_minted.last() {
-                    let rcode = res_code(*res);
+                    let rcode = res_code(res.clone());
                     let _ = writeln!(c, "    binaric_cap_mint_root({rcode}, {tok});");
                 }
                 let _ = writeln!(c, "    args_i64[{idx}] = {tok};");

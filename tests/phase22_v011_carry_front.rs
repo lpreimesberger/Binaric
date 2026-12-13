@@ -204,13 +204,16 @@ fn v11_carry_cap_families_and_spellings() {
         ] {
             let spelled = format!("{prefix}:{name}");
             assert_eq!(res.name(), spelled);
-            assert_eq!(ResourceId::from_name(&spelled), Some(res));
+            assert_eq!(ResourceId::from_name(&spelled), Some(res.clone()));
             let wire = CapWire::Parameterized {
                 family: fam,
                 param: u16::from(code),
             };
             assert_eq!(res.wire_repr(), wire);
-            assert_eq!(ResourceId::from_param_wire(fam, u16::from(code)), Some(res));
+            assert_eq!(
+                ResourceId::from_param_wire(fam, u16::from(code)),
+                Some(res.clone())
+            );
             assert!(ResourceId::ALL.contains(&res));
             assert!(!res.is_hw());
             assert_eq!(
@@ -365,16 +368,16 @@ fn v11_contract_names_codes_laws_and_effects() {
         assert_eq!(
             id.cap_law(),
             CapLaw::MintDerived {
-                parent: rx,
-                child: rx
+                parent: rx.clone(),
+                child: rx.clone()
             }
         );
-        assert_eq!(id.input_types(), vec![Type::Cap(rx)]);
+        assert_eq!(id.input_types(), vec![Type::Cap(rx.clone())]);
         assert_eq!(
             id.output_types(),
             vec![
-                Type::Cap(rx),
-                Type::Sum(vec![vec![Type::Cap(rx)], vec![Type::I64]])
+                Type::Cap(rx.clone()),
+                Type::Sum(vec![vec![Type::Cap(rx.clone())], vec![Type::I64]])
             ]
         );
         id.verify_cap_law();
@@ -400,32 +403,32 @@ fn v11_contract_names_codes_laws_and_effects() {
             ChanCarryOp::New,
             CapLaw::MintDerived2 {
                 parent: ResourceId::Sched,
-                children: [tx, rx],
+                children: [tx.clone(), rx.clone()],
             },
         ),
         (
             ChanCarryOp::TxDup,
             CapLaw::MintDerived {
-                parent: tx,
-                child: tx,
+                parent: tx.clone(),
+                child: tx.clone(),
             },
         ),
         (
             ChanCarryOp::Send,
             CapLaw::Hand {
-                keep: tx,
+                keep: tx.clone(),
                 give: ResourceId::Conn,
             },
         ),
         (
             ChanCarryOp::Recv,
             CapLaw::MintDerived {
-                parent: rx,
+                parent: rx.clone(),
                 child: ResourceId::Conn,
             },
         ),
-        (ChanCarryOp::TxClose, CapLaw::Destroy { target: tx }),
-        (ChanCarryOp::RxClose, CapLaw::Destroy { target: rx }),
+        (ChanCarryOp::TxClose, CapLaw::Destroy { target: tx.clone() }),
+        (ChanCarryOp::RxClose, CapLaw::Destroy { target: rx.clone() }),
     ];
     for (op, law) in laws {
         assert_eq!(BedrockId::ChanCarry(op, c).cap_law(), law, "{op:?}");
@@ -435,14 +438,14 @@ fn v11_contract_names_codes_laws_and_effects() {
     assert_eq!(
         BedrockId::ChanCarry(ChanCarryOp::Send, c).output_types(),
         vec![
-            Type::Cap(tx),
+            Type::Cap(tx.clone()),
             Type::Sum(vec![vec![], vec![Type::Cap(ResourceId::Conn), Type::I64]])
         ]
     );
     assert_eq!(
         BedrockId::ChanCarry(ChanCarryOp::Recv, c).output_types(),
         vec![
-            Type::Cap(rx),
+            Type::Cap(rx.clone()),
             Type::Sum(vec![
                 vec![Type::Bytes, Type::Cap(ResourceId::Conn)],
                 vec![Type::I64]

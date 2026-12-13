@@ -38,7 +38,7 @@ impl Value {
             Value::Str(_) => Type::Str,
             Value::Bytes(_) => Type::Bytes,
             Value::Buf(_) => Type::Buf,
-            Value::Cap { resource, .. } => Type::Cap(*resource),
+            Value::Cap { resource, .. } => Type::Cap(resource.clone()),
             Value::Sum { variants, .. } => Type::Sum(variants.clone()),
         }
     }
@@ -65,7 +65,7 @@ impl HostArg {
             HostArg::Bool(_) => Type::Bool,
             HostArg::Str(_) => Type::Str,
             HostArg::Bytes(_) => Type::Bytes,
-            HostArg::Cap(r) => Type::Cap(*r),
+            HostArg::Cap(r) => Type::Cap(r.clone()),
             HostArg::Sum { variants, .. } => Type::Sum(variants.clone()),
         }
     }
@@ -246,7 +246,7 @@ impl TokenTracker {
     }
 
     pub fn require_live(&self, resource: ResourceId, token_id: u64) -> Result<(), InterpError> {
-        if self.is_live(resource, token_id) {
+        if self.is_live(resource.clone(), token_id) {
             Ok(())
         } else {
             Err(InterpError::TokenMismatch(format!(
@@ -256,7 +256,7 @@ impl TokenTracker {
     }
 
     pub fn destroy_live(&mut self, resource: ResourceId, token_id: u64) -> Result<(), InterpError> {
-        if self.live.remove(&(resource, token_id)) {
+        if self.live.remove(&(resource.clone(), token_id)) {
             Ok(())
         } else {
             Err(InterpError::TokenMismatch(format!(
@@ -843,7 +843,7 @@ impl HostEnv for NullHost {
 /// not a cap, and needs no host state.
 fn collect_caps(val: &Value, out: &mut Vec<(ResourceId, u64)>) {
     match val {
-        Value::Cap { resource, token_id } => out.push((*resource, *token_id)),
+        Value::Cap { resource, token_id } => out.push((resource.clone(), *token_id)),
         Value::Sum { fields, .. } => fields.iter().for_each(|f| collect_caps(f, out)),
         Value::I64(_) | Value::Bool(_) | Value::Str(_) | Value::Bytes(_) | Value::Buf(_) => {}
     }
@@ -901,7 +901,7 @@ where
         caps.retain(|c| tracker.live.remove(c));
         trackers.push(TokenTracker {
             next_token_id: 0,
-            live: caps.iter().copied().collect(),
+            live: caps.iter().cloned().collect(),
             shared_next: Some(Arc::clone(&shared)),
         });
         branch_caps.push(caps);
@@ -1192,8 +1192,8 @@ where
     }
     let mut caps = Vec::new();
     inputs.iter().for_each(|v| collect_caps(v, &mut caps));
-    for &(resource, token_id) in &caps {
-        tracker.require_live(resource, token_id)?;
+    for (resource, token_id) in &caps {
+        tracker.require_live(resource.clone(), *token_id)?;
     }
     let Type::Sum(variants) = crate::ir::spawn_result_sum(arg_types) else {
         unreachable!("spawn_result_sum is a sum")
@@ -1223,7 +1223,7 @@ where
     );
     let mut task_tracker = TokenTracker {
         next_token_id: 0,
-        live: caps.iter().copied().collect(),
+        live: caps.iter().cloned().collect(),
         shared_next: Some(shared),
     };
     let seq = cx.tasks.seq.fetch_add(1, AtomicOrdering::Relaxed);
@@ -2635,8 +2635,8 @@ impl HostEnv for RecordingHost {
     }
 
     fn reclaim(&mut self, caps: &[(ResourceId, u64)]) {
-        for &(res, tok) in caps {
-            match res {
+        for (res, tok) in caps.iter().cloned() {
+            match res.clone() {
                 ResourceId::TxOf(c) => {
                     let _ = self.rec_close_carry_tx(c, tok);
                 }
@@ -2713,8 +2713,8 @@ fn mint_host_arg(
         HostArg::Bytes(b) => Ok(Value::Bytes(b)),
         HostArg::Cap(resource) => {
             let token_id = tracker.alloc_id();
-            tracker.mint_live(resource, token_id);
-            host.on_root_cap_minted(resource, token_id);
+            tracker.mint_live(resource.clone(), token_id);
+            host.on_root_cap_minted(resource.clone(), token_id);
             Ok(Value::Cap { resource, token_id })
         }
         HostArg::Sum {
@@ -2751,7 +2751,7 @@ fn mint_host_arg(
 fn collect_value_tokens(val: &Value, actual_tokens: &mut BTreeMap<(ResourceId, u64), usize>) {
     match val {
         Value::Cap { resource, token_id } => {
-            *actual_tokens.entry((*resource, *token_id)).or_insert(0) += 1;
+            *actual_tokens.entry((resource.clone(), *token_id)).or_insert(0) += 1;
         }
         Value::Sum { fields, .. } => {
             for f in fields {
@@ -2870,7 +2870,7 @@ pub fn exec_with_resolver(
     }
 
     let expected_tokens: BTreeMap<(ResourceId, u64), usize> =
-        tracker.live.iter().map(|&k| (k, 1usize)).collect();
+        tracker.live.iter().map(|k| (k.clone(), 1usize)).collect();
     if actual_tokens != expected_tokens {
         return Err(InterpError::TokenMismatch(format!(
             "expected capability tokens {expected_tokens:?}, got {actual_tokens:?}"
@@ -3405,8 +3405,8 @@ fn eval_periph_call(
         )));
     }
     let res = op.cap(param);
-    let token_id = extract_cap(&inputs[0], res, op.name())?;
-    tracker.require_live(res, token_id)?;
+    let token_id = extract_cap(&inputs[0], res.clone(), op.name())?;
+    tracker.require_live(res.clone(), token_id)?;
     let cap = Value::Cap {
         resource: res,
         token_id,
@@ -3817,7 +3817,7 @@ fn make_mint_sum(
     extra_i64: Option<i64>,
     err: i64,
 ) -> Value {
-    let mut v0 = vec![Type::Cap(child_res)];
+    let mut v0 = vec![Type::Cap(child_res.clone())];
     if extra_i64.is_some() {
         v0.push(Type::I64);
     }
@@ -3851,7 +3851,7 @@ fn make_mint_pk_sum(
     pk: Vec<u8>,
     err: i64,
 ) -> Value {
-    let variants = vec![vec![Type::Cap(child_res), Type::Bytes], vec![Type::I64]];
+    let variants = vec![vec![Type::Cap(child_res.clone()), Type::Bytes], vec![Type::I64]];
     if ok {
         Value::Sum {
             variants,
@@ -3945,7 +3945,7 @@ fn give_up_sum(
     tok: u64,
     r: Result<(), i64>,
 ) -> Result<Value, InterpError> {
-    let variants = vec![vec![], vec![Type::Cap(res), Type::I64]];
+    let variants = vec![vec![], vec![Type::Cap(res.clone()), Type::I64]];
     Ok(match r {
         Ok(()) => {
             tracker.destroy_live(res, tok)?;
@@ -3987,8 +3987,8 @@ pub fn eval_carry_bedrock(
     }
     let cap = |resource, token_id| Value::Cap { resource, token_id };
     let take = |tracker: &TokenTracker, idx: usize, res: ResourceId| {
-        let tok = extract_cap(&inputs[idx], res, name)?;
-        tracker.require_live(res, tok)?;
+        let tok = extract_cap(&inputs[idx], res.clone(), name)?;
+        tracker.require_live(res.clone(), tok)?;
         Ok::<u64, InterpError>(tok)
     };
     let (op, c) = match id {
@@ -4006,14 +4006,14 @@ pub fn eval_carry_bedrock(
         BedrockId::ChanCarry(op, c) => (op, c),
         BedrockId::RxDupOf(c) => {
             let rx_res = ResourceId::RxOf(c);
-            let rtok = take(tracker, 0, rx_res)?;
+            let rtok = take(tracker, 0, rx_res.clone())?;
             let new_tok = tracker.alloc_id();
             let (ok, err) = host_unit(host.rx_dup_carry(c, rtok, new_tok));
             if ok {
-                tracker.mint_live(rx_res, new_tok);
+                tracker.mint_live(rx_res.clone(), new_tok);
             }
             return Ok(vec![
-                cap(rx_res, rtok),
+                cap(rx_res.clone(), rtok),
                 make_mint_sum(rx_res, ok, new_tok, None, err),
             ]);
         }
@@ -4030,11 +4030,12 @@ pub fn eval_carry_bedrock(
             let stok = take(tracker, 0, ResourceId::Sched)?;
             let tx_tok = tracker.alloc_id();
             let rx_tok = tracker.alloc_id();
-            let variants = vec![vec![Type::Cap(tx_res), Type::Cap(rx_res)], vec![Type::I64]];
+            let variants =
+                vec![vec![Type::Cap(tx_res.clone()), Type::Cap(rx_res.clone())], vec![Type::I64]];
             let sum = match host.chan_new_carry(c, stok, tx_tok, rx_tok) {
                 Ok(()) => {
-                    tracker.mint_live(tx_res, tx_tok);
-                    tracker.mint_live(rx_res, rx_tok);
+                    tracker.mint_live(tx_res.clone(), tx_tok);
+                    tracker.mint_live(rx_res.clone(), rx_tok);
                     Value::Sum {
                         variants,
                         tag: 0,
@@ -4050,21 +4051,21 @@ pub fn eval_carry_bedrock(
             Ok(vec![cap(ResourceId::Sched, stok), sum])
         }
         ChanCarryOp::TxDup => {
-            let ttok = take(tracker, 0, tx_res)?;
+            let ttok = take(tracker, 0, tx_res.clone())?;
             let new_tok = tracker.alloc_id();
             let (ok, err) = host_unit(host.tx_dup_carry(c, ttok, new_tok));
             if ok {
-                tracker.mint_live(tx_res, new_tok);
+                tracker.mint_live(tx_res.clone(), new_tok);
             }
             Ok(vec![
-                cap(tx_res, ttok),
+                cap(tx_res.clone(), ttok),
                 make_mint_sum(tx_res, ok, new_tok, None, err),
             ])
         }
         ChanCarryOp::Send => {
-            let ttok = take(tracker, 0, tx_res)?;
+            let ttok = take(tracker, 0, tx_res.clone())?;
             let msg = extract_bytes(&inputs[1], name, 1)?;
-            let gtok = take(tracker, 2, f_res)?;
+            let gtok = take(tracker, 2, f_res.clone())?;
             let r = host.chan_send_carry(c, ttok, msg, gtok);
             Ok(vec![
                 cap(tx_res, ttok),
@@ -4072,14 +4073,14 @@ pub fn eval_carry_bedrock(
             ])
         }
         ChanCarryOp::Recv => {
-            let rtok = take(tracker, 0, rx_res)?;
+            let rtok = take(tracker, 0, rx_res.clone())?;
             let new_tok = tracker.alloc_id();
             let Type::Sum(variants) = crate::ir::carry_recv_sum(c) else {
                 unreachable!("carry_recv_sum is a sum")
             };
             let sum = match host.chan_recv_carry(c, rtok, new_tok) {
                 Ok(msg) => {
-                    tracker.mint_live(f_res, new_tok);
+                    tracker.mint_live(f_res.clone(), new_tok);
                     Value::Sum {
                         variants,
                         tag: 0,
@@ -4095,12 +4096,12 @@ pub fn eval_carry_bedrock(
             Ok(vec![cap(rx_res, rtok), sum])
         }
         ChanCarryOp::TxClose => {
-            let ttok = take(tracker, 0, tx_res)?;
+            let ttok = take(tracker, 0, tx_res.clone())?;
             let r = host.tx_close_carry(c, ttok);
             Ok(vec![give_up_sum(tracker, tx_res, ttok, r)?])
         }
         ChanCarryOp::RxClose => {
-            let rtok = take(tracker, 0, rx_res)?;
+            let rtok = take(tracker, 0, rx_res.clone())?;
             let r = host.rx_close_carry(c, rtok);
             Ok(vec![give_up_sum(tracker, rx_res, rtok, r)?])
         }
@@ -4120,15 +4121,15 @@ fn eval_destroy_bedrock(
             inputs.len()
         )));
     }
-    let tok = extract_cap(&inputs[0], target_res, op_name)?;
-    tracker.require_live(target_res, tok)?;
+    let tok = extract_cap(&inputs[0], target_res.clone(), op_name)?;
+    tracker.require_live(target_res.clone(), tok)?;
     // v0.9b channel ends close through their own host methods.
-    let (ok, err) = match target_res {
+    let (ok, err) = match target_res.clone() {
         ResourceId::Tx => host_unit(host.tx_close(tok)),
         ResourceId::Rx => host_unit(host.rx_close(tok)),
-        _ => host.cap_close(target_res, tok),
+        _ => host.cap_close(target_res.clone(), tok),
     };
-    let variants = vec![vec![], vec![Type::Cap(target_res), Type::I64]];
+    let variants = vec![vec![], vec![Type::Cap(target_res.clone()), Type::I64]];
     let res = if ok {
         tracker.destroy_live(target_res, tok)?;
         Value::Sum {
@@ -5201,7 +5202,7 @@ fn eval_bedrock_call(
             let (ok, pk, err) = host.crypto_keygen_mldsa87(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::MlDsa87);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             Ok(vec![
                 Value::Cap {
@@ -5218,8 +5219,8 @@ fn eval_bedrock_call(
                 ));
             }
             let child_res = ResourceId::Key(KeyAlg::MlDsa87);
-            let ktok = extract_cap(&inputs[0], child_res, "SignMlDsa87")?;
-            tracker.require_live(child_res, ktok)?;
+            let ktok = extract_cap(&inputs[0], child_res.clone(), "SignMlDsa87")?;
+            tracker.require_live(child_res.clone(), ktok)?;
             let msg = extract_bytes(&inputs[1], "SignMlDsa87", 1)?;
             let (ok, sig, err) = host.crypto_sign_mldsa87(ktok, msg);
             Ok(vec![
@@ -5262,7 +5263,7 @@ fn eval_bedrock_call(
             let (ok, pk, err) = host.crypto_keygen_ed25519(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::Ed25519);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             Ok(vec![
                 Value::Cap {
@@ -5279,8 +5280,8 @@ fn eval_bedrock_call(
                 ));
             }
             let child_res = ResourceId::Key(KeyAlg::Ed25519);
-            let ktok = extract_cap(&inputs[0], child_res, "SignEd25519")?;
-            tracker.require_live(child_res, ktok)?;
+            let ktok = extract_cap(&inputs[0], child_res.clone(), "SignEd25519")?;
+            tracker.require_live(child_res.clone(), ktok)?;
             let msg = extract_bytes(&inputs[1], "SignEd25519", 1)?;
             let (ok, sig, err) = host.crypto_sign_ed25519(ktok, msg);
             Ok(vec![
@@ -5323,7 +5324,7 @@ fn eval_bedrock_call(
             let (ok, err) = host.crypto_keygen_aes256gcm(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::Aes256Gcm);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             Ok(vec![
                 Value::Cap {
@@ -5340,8 +5341,8 @@ fn eval_bedrock_call(
                 ));
             }
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
-            let ktok = extract_cap(&inputs[0], key_res, "AeadSealAes256Gcm")?;
-            tracker.require_live(key_res, ktok)?;
+            let ktok = extract_cap(&inputs[0], key_res.clone(), "AeadSealAes256Gcm")?;
+            tracker.require_live(key_res.clone(), ktok)?;
             let ntok = extract_cap(&inputs[1], ResourceId::NonceCounter, "AeadSealAes256Gcm")?;
             tracker.require_live(ResourceId::NonceCounter, ntok)?;
             let aad = extract_bytes(&inputs[2], "AeadSealAes256Gcm", 2)?;
@@ -5368,8 +5369,8 @@ fn eval_bedrock_call(
                 ));
             }
             let key_res = ResourceId::Key(KeyAlg::Aes256Gcm);
-            let ktok = extract_cap(&inputs[0], key_res, "AeadOpenAes256Gcm")?;
-            tracker.require_live(key_res, ktok)?;
+            let ktok = extract_cap(&inputs[0], key_res.clone(), "AeadOpenAes256Gcm")?;
+            tracker.require_live(key_res.clone(), ktok)?;
             let aad = extract_bytes(&inputs[1], "AeadOpenAes256Gcm", 1)?;
             let sealed = extract_bytes(&inputs[2], "AeadOpenAes256Gcm", 2)?;
             let (ok, pt, err) = host.crypto_aead_open(ktok, aad, sealed);
@@ -5402,7 +5403,7 @@ fn eval_bedrock_call(
             let (ok, err) = host.crypto_keygen_hmac_sha256(rtok, ktok);
             let child_res = ResourceId::Key(KeyAlg::HmacSha256);
             if ok {
-                tracker.mint_live(child_res, ktok);
+                tracker.mint_live(child_res.clone(), ktok);
             }
             Ok(vec![
                 Value::Cap {
@@ -5419,8 +5420,8 @@ fn eval_bedrock_call(
                 ));
             }
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
-            let ktok = extract_cap(&inputs[0], key_res, "HmacSha256Sign")?;
-            tracker.require_live(key_res, ktok)?;
+            let ktok = extract_cap(&inputs[0], key_res.clone(), "HmacSha256Sign")?;
+            tracker.require_live(key_res.clone(), ktok)?;
             let msg = extract_bytes(&inputs[1], "HmacSha256Sign", 1)?;
             let (ok, tag, err) = host.crypto_hmac_sha256_sign(ktok, msg);
             Ok(vec![
@@ -5440,8 +5441,8 @@ fn eval_bedrock_call(
                 ));
             }
             let key_res = ResourceId::Key(KeyAlg::HmacSha256);
-            let ktok = extract_cap(&inputs[0], key_res, "HmacSha256Verify")?;
-            tracker.require_live(key_res, ktok)?;
+            let ktok = extract_cap(&inputs[0], key_res.clone(), "HmacSha256Verify")?;
+            tracker.require_live(key_res.clone(), ktok)?;
             let msg = extract_bytes(&inputs[1], "HmacSha256Verify", 1)?;
             let tag = extract_bytes(&inputs[2], "HmacSha256Verify", 2)?;
             Ok(vec![

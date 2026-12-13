@@ -336,7 +336,7 @@ impl Editor {
                 if let Type::Cap(res) = ty {
                     let src = SrcPort::RegionArg(rid, idx as u16);
                     if self.prog.uses_of_src(src).is_empty() {
-                        out.push((src, *res));
+                        out.push((src, res.clone()));
                     }
                 }
             }

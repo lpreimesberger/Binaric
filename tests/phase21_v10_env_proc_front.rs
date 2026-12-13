@@ -103,7 +103,7 @@ fn v10_ir_codes_names_laws_and_effects() {
         (ResourceId::Proc, "proc", 25),
         (ResourceId::Child, "child", 26),
     ] {
-        assert_eq!(ResourceId::from_name(name), Some(r));
+        assert_eq!(ResourceId::from_name(name), Some(r.clone()));
         assert_eq!(r.name(), name);
         assert_eq!(r.wire_repr(), binaric::ir::CapWire::Simple(code));
         assert_eq!(ResourceId::from_simple_wire(code), Some(r));

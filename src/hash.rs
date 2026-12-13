@@ -689,6 +689,11 @@ fn encode_type(out: &mut Vec<u8>, ty: &Type) {
                 out.push(family);
                 out.extend_from_slice(&param.to_le_bytes());
             }
+            CapWire::Typed { family, ty } => {
+                out.push(8u8);
+                out.push(family);
+                encode_type(out, &ty);
+            }
         },
         Type::Sum(variants) => {
             out.push(5u8);
@@ -910,6 +915,16 @@ fn decode_type(cursor: &mut ByteCursor<'_>, depth: usize) -> Result<Type, Decode
             ResourceId::from_param_wire(family, param)
                 .map(Type::Cap)
                 .ok_or(DecodeError::UnknownParamResource { family, param })
+        }
+        8 => {
+            let family = cursor.read_u8()?;
+            let ty = decode_type(cursor, depth + 1)?;
+            ResourceId::from_typed_wire(family, &ty)
+                .map(Type::Cap)
+                .ok_or(DecodeError::UnknownParamResource {
+                    family,
+                    param: 0,
+                })
         }
         4 => Ok(Type::Bytes),
         7 => Ok(Type::Buf),

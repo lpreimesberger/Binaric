@@ -6576,9 +6576,20 @@ fn run_frame<'f, const REGS: usize, const STR_BUF: usize>(
     );
     match flow {
         Ok(Flow::Done) => Ok(out),
-        Err(e) => Err(e),
+        Err(e) => {
+            // Watchers never outlive the run, however it ended: the host stops reporting.
+            // (On success `drop_all` and the sweep in `vm_exec` drop them with their channels.)
+            scratch.chans.drop_all_watchers(host);
+            Err(e)
+        }
         Ok(Flow::Blocked | Flow::Spawn) => {
-            run_sched(root, flow, out, host, resolver, scratch, fuel, ledger)
+            match run_sched(root, flow, out, host, resolver, scratch, fuel, ledger) {
+                Ok(out) => Ok(out),
+                Err(e) => {
+                    scratch.chans.drop_all_watchers(host);
+                    Err(e)
+                }
+            }
         }
     }
 }
@@ -10333,7 +10344,7 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
                 mint_embed_arg(arg, image.arg_types[idx], image, scratch, host, &mut ledger)?;
         }
 
-        let out = match run_frame(
+        let out = run_frame(
             image,
             &init_slots[..args.len()],
             host,
@@ -10341,15 +10352,7 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
             scratch,
             &mut fuel,
             &mut ledger,
-        ) {
-            Ok(out) => out,
-            Err(e) => {
-                // Watchers never outlive the run, however it ended: the host stops reporting.
-                // (On success `drop_all` and the sweep below drop them with their channels.)
-                scratch.chans.drop_all_watchers(host);
-                return Err(e);
-            }
-        };
+        )?;
         // The run is over: whatever is still queued with caps inside is dropped, and every
         // cap in flight is reclaimed so the ledger below is exact.
         scratch.chans.drop_all();

@@ -959,7 +959,7 @@ fn decode_hex_str(hex: &str) -> Result<Vec<u8>, String> {
         return Err(format!("hex byte literal must have even length: '{hex}'"));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
         let b =
             u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;

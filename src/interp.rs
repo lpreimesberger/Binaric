@@ -4479,7 +4479,7 @@ impl PeriphSim {
     }
 
     pub fn led_write(&mut self, strip: u16, rgb: &[u8]) -> (bool, i64) {
-        if rgb.len() % 3 != 0 || rgb.len() / 3 > LED_SIM_MAX_PIXELS {
+        if !rgb.len().is_multiple_of(3) || rgb.len() / 3 > LED_SIM_MAX_PIXELS {
             return (false, ERRNO_EINVAL);
         }
         self.led_frames.push((strip, rgb.to_vec()));

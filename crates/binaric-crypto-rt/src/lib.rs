@@ -205,7 +205,7 @@ impl KeyVault {
 
     pub fn clear(&mut self) {
         self.keys.clear();
-        for (_, state) in self.nonces.iter_mut() {
+        for state in self.nonces.values_mut() {
             state.0.zeroize();
             state.1 = 0;
         }

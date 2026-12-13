@@ -955,10 +955,7 @@ impl Editor {
                 return false;
             }
         }
-        if ty.is_linear() && self.prog.uses_of_src(src).into_iter().any(|u| u != dst) {
-            return false;
-        }
-        true
+        !(ty.is_linear() && self.prog.uses_of_src(src).into_iter().any(|u| u != dst))
     }
 
     fn is_legal_capture_src(&self, src: SrcPort, top_struct_node: NodeId, ty: &Type) -> bool {

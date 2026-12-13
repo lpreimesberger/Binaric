@@ -3339,10 +3339,8 @@ impl HostEnv for OsHost {
                         c.gpio_levels.insert(pin, level);
                     }
                 }
-                ResourceId::Secret => {
-                    if c.secrets.is_empty() {
-                        c.secrets = self.secrets.clone();
-                    }
+                ResourceId::Secret if c.secrets.is_empty() => {
+                    c.secrets = self.secrets.clone();
                 }
                 _ => {}
             }

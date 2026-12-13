@@ -4375,10 +4375,10 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 // A `Call` callee's constant-string handles are promoted into the caller's
                 // arena; every other frame hands its values on as they are.
                 let keep = !matches!(st.top().link, Link::Call);
-                for i in 0..len {
+                for out_val in out.vals.iter_mut().take(len) {
                     let src = r.read_u16()?;
                     let raw = read_slot(scratch, reg_base, nregs, src, pc_u32)?;
-                    out.vals[i] = if keep {
+                    *out_val = if keep {
                         raw
                     } else {
                         promote_for_parent(raw, image, None, scratch, pc_u32)?
@@ -5807,8 +5807,8 @@ impl<'f> Sched<'f> {
         &mut self,
         scratch: &mut VmScratch<REGS, STR_BUF>,
     ) {
-        for i in 0..scratch.chans.n_wakes {
-            let t = scratch.chans.wakes[i] as usize;
+        for &t in scratch.chans.wakes.iter().take(scratch.chans.n_wakes) {
+            let t = t as usize;
             self.task(t).state = TaskState::Ready;
             self.push_ready(t);
         }
@@ -6303,10 +6303,9 @@ fn complete<const REGS: usize, const STR_BUF: usize>(
             if n != dstc {
                 return Err(EmbedError::ArgMismatch);
             }
-            for i in 0..n {
+            for &val in out.vals.iter().take(n) {
                 let dst = r.read_u16()?;
-                let mapped =
-                    remap_sum_for_target(out.vals[i], done.image, parent.image, scratch, pc)?;
+                let mapped = remap_sum_for_target(val, done.image, parent.image, scratch, pc)?;
                 write_slot(scratch, parent.reg_base, parent.nregs, dst, mapped)?;
             }
         }

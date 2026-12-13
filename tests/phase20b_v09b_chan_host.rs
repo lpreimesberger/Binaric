@@ -158,7 +158,7 @@ fn two_producers_in_forked_children_feed_a_receiving_parent() {
         h.par_join(a);
         h.par_join(b);
         assert_eq!(got.len(), 100);
-        for tag in [b'a', b'b'] {
+        for tag in *b"ab" {
             let seq: Vec<u8> = got.iter().filter(|m| m[0] == tag).map(|m| m[1]).collect();
             assert_eq!(seq, (0..50).collect::<Vec<u8>>(), "per-Tx FIFO for {tag}");
         }

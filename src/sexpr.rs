@@ -790,7 +790,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     ));
                 }
                 let mut bytes = Vec::with_capacity(hex.len() / 2);
-                for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+                for (i, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                     let hi = (pair[0] as char).to_digit(16).ok_or_else(|| {
                         ParseError::at(
                             tok_line,
@@ -1587,8 +1587,7 @@ impl<'a> Parser<'a> {
                 ),
             ));
         }
-        for (port, ((var, line, col), ty)) in lhs_vars.iter().zip(out_types.into_iter()).enumerate()
-        {
+        for (port, ((var, line, col), ty)) in lhs_vars.iter().zip(out_types).enumerate() {
             if scope
                 .insert(var.clone(), (SrcPort::NodeOut(nid, port as u16), ty))
                 .is_some()

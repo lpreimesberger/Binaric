@@ -802,7 +802,7 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
             u64::from_le_bytes(bad_pad[1].1[base + 32..base + 40].try_into().unwrap()) as usize;
         let len =
             u32::from_le_bytes(bad_pad[1].1[base + 40..base + 44].try_into().unwrap()) as usize;
-        if len % 8 != 0 {
+        if !len.is_multiple_of(8) {
             pad_pos_opt = Some(off + len);
             break;
         }

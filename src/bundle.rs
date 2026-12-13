@@ -537,7 +537,7 @@ pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
         return Err(format!("hex string has odd length {}", trimmed.len()));
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
-    for (i, pair) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+    for (i, pair) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(pair).map_err(|e| format!("invalid hex UTF-8: {e}"))?;
         let byte = u8::from_str_radix(s, 16)
             .map_err(|_| format!("invalid hex byte '{s}' at offset {i}"))?;

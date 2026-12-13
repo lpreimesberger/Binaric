@@ -5331,7 +5331,7 @@ fn vm_run_code<'s, 'e>(
                         ),
                     ));
                 }
-                for (&dst, val) in dsts.iter().zip(outs.into_iter()) {
+                for (&dst, val) in dsts.iter().zip(outs) {
                     write_reg(&mut regs, dst, val, image, pc)?;
                 }
                 pc += 1;
@@ -5731,7 +5731,7 @@ fn vm_run_code<'s, 'e>(
                         &meta.result_types,
                         &call_args,
                     ) {
-                        for (&dst, val) in dsts.iter().zip(fast_outs.into_iter()) {
+                        for (&dst, val) in dsts.iter().zip(fast_outs) {
                             write_reg(&mut regs, dst, val, image, pc)?;
                         }
                         pc += 1;
@@ -5830,7 +5830,7 @@ fn vm_run_code<'s, 'e>(
                         ),
                     ));
                 }
-                for (&dst, val) in dsts.iter().zip(call_outs.into_iter()) {
+                for (&dst, val) in dsts.iter().zip(call_outs) {
                     write_reg(&mut regs, dst, val, image, pc)?;
                 }
                 pc += 1;
@@ -5973,7 +5973,7 @@ fn vm_run_code<'s, 'e>(
                         ),
                     ));
                 }
-                for (&dst, val) in dsts.iter().zip(fields.into_iter()) {
+                for (&dst, val) in dsts.iter().zip(fields) {
                     write_reg(&mut regs, dst, val, image, pc)?;
                 }
                 pc += 1;

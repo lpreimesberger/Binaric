@@ -15,7 +15,7 @@ impl SubgraphHash {
             return Err(format!("expected 64 hex chars, got {}", s.len()));
         }
         let mut bytes = [0u8; 32];
-        for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+        for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = (chunk[0] as char)
                 .to_digit(16)
                 .ok_or_else(|| format!("invalid hex digit at byte {i}"))?;

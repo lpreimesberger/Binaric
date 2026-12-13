@@ -43,7 +43,7 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 
 ## Open, smallest first
 
-1. **Interrupt wakeup and light sleep** for `idle_until`. The firmware polls today, and light sleep would drop the USB-Serial-JTAG console.
+1. **Press BOOT on the v0.14.1 firmware.** Interrupt wakeup shipped: the core halts with `waiti` and wakes on the alarm and on serial RX, all verified on the board. The BOOT-edge interrupt has not had a press yet, so a run with presses must show `event gpio` lines. After that come the touch INT pin (unknown; probe GPIO17) and the opt-in light sleep (designed in BEDROCK §6).
 
 ## Plans under review (untracked)
 

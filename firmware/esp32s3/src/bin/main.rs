@@ -26,6 +26,7 @@
 //! (active low). RGB LED: one WS2812 on GPIO42 (GRB, RMT channel 0).
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 #![deny(
     clippy::mem_forget,
     reason = "mem::forget is generally not safe to do with esp_hal types, especially those \
@@ -50,7 +51,7 @@ use esp_hal::{
     delay::Delay,
     dma::DmaTxStreamBuf,
     dma_tx_stream_buffer,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+    gpio::{Event, Input, InputConfig, Io, Level, Output, OutputConfig, Pull},
     spi::{
         master::{Config as SpiConfig, Spi},
         Mode as SpiMode,
@@ -60,10 +61,13 @@ use esp_hal::{
     main,
     sdmmc::{Config as SdConfig, SdHostController, SlotConfig},
     rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator},
-    time::{Instant, Rate},
+    time::{Duration, Instant, Rate},
+    timer::{systimer::SystemTimer, OneShotTimer},
     usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx},
     Blocking,
 };
+use core::cell::RefCell;
+use critical_section::Mutex;
 use esp_println::println;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -340,9 +344,9 @@ struct Esp32S3Host<'d, 's> {
     phase: u32,
     notes: u32,
     underruns: u32,
-    /// v0.14 phase 3 event sources (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`), polled
-    /// from `poll_event` / `idle_until`; see `Events`.
-    ev: Events<'d>,
+    /// v0.14 phase 3 event sources (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`); GPIO and
+    /// serial arrive by interrupt, touch is polled; see `Events`.
+    ev: Events,
 }
 
 /// How many events wait for the VM between polls. When it is full the oldest goes (the latest
@@ -356,31 +360,42 @@ const TOUCH_POLL_US: i64 = 10_000;
 /// a program is the device policy's job (`pins=[]` today); this only makes it possible.
 const BOOT_BUTTON_PIN: u16 = 0;
 
-/// Event sources and the ring in front of the VM. Everything is polled: no interrupt runs,
-/// so no event is lost only if it is still there at the next poll (a button press shorter
-/// than the poll gap, or more than `EVENT_RING` events between polls, can be). The follow-up
-/// is interrupt-driven wakeup (GPIO, touch INT, USB-Serial-JTAG RX) and light sleep in
-/// `idle_until`; light sleep needs the console to survive it first (see `idle_until`).
-struct Events<'d> {
-    button: Input<'d>,
-    usb_rx: UsbSerialJtagRx<'d, Blocking>,
-    /// `Some((last level))` while the BOOT button is watched.
-    gpio: Option<bool>,
-    touch: bool,
-    stdin: bool,
-    /// Touch count last reported, and when the controller was last read.
-    touch_last: i64,
-    touch_at_us: i64,
-    /// High-water mark of the timer, in us (see `mono_now_ns`).
+/// State shared between thread context and the interrupt handlers, behind `critical_section`.
+/// The handlers only record: they push into the ring, clear their source and return.
+struct Shared {
+    /// A GPIO watcher is live: the GPIO handler queues edges (otherwise it only clears).
+    gpio_live: bool,
+    /// Last level queued (or sampled at `watch_gpio`), so a bounce to the same level is silent.
+    gpio_last: bool,
+    /// A stdin watcher is live: the RX handler queues chunks (otherwise it discards them).
+    stdin_live: bool,
+    /// High-water mark of the timer, in us. Every VM-facing time, including the stamp the GPIO
+    /// handler puts on an edge, goes through `now_us`, so stamps never step back.
     mono_hw_us: i64,
     ring: [DeviceEvent; EVENT_RING],
     head: usize,
     len: usize,
 }
 
-impl Events<'_> {
-    fn any(&self) -> bool {
-        self.gpio.is_some() || self.touch || self.stdin
+impl Shared {
+    #[allow(clippy::large_stack_frames, reason = "const-evaluated into a static; never runs")]
+    const fn new() -> Self {
+        Self {
+            gpio_live: false,
+            gpio_last: true,
+            stdin_live: false,
+            mono_hw_us: 0,
+            ring: [DeviceEvent::Stdin { len: 0, data: [0; STDIN_EVENT_BYTES] }; EVENT_RING],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Never goes backwards: the raw timer read can, very rarely, step back (seen on the board).
+    fn now_us(&mut self) -> i64 {
+        let raw = Instant::now().duration_since_epoch().as_micros() as i64;
+        self.mono_hw_us = self.mono_hw_us.max(raw);
+        self.mono_hw_us
     }
 
     fn push(&mut self, ev: DeviceEvent) {
@@ -404,6 +419,99 @@ impl Events<'_> {
     }
 }
 
+static SHARED: Mutex<RefCell<Shared>> = Mutex::new(RefCell::new(Shared::new()));
+static BUTTON: Mutex<RefCell<Option<Input<'static>>>> = Mutex::new(RefCell::new(None));
+static USB_RX: Mutex<RefCell<Option<UsbSerialJtagRx<'static, Blocking>>>> =
+    Mutex::new(RefCell::new(None));
+static ALARM: Mutex<RefCell<Option<OneShotTimer<'static, Blocking>>>> =
+    Mutex::new(RefCell::new(None));
+
+/// BOOT button edge. Records `Gpio { level, mono_ns }` while a watcher is live; always clears.
+#[esp_hal::handler]
+fn gpio_isr() {
+    critical_section::with(|cs| {
+        let mut button = BUTTON.borrow_ref_mut(cs);
+        let Some(button) = button.as_mut() else { return };
+        if !button.is_interrupt_set() {
+            return;
+        }
+        button.clear_interrupt();
+        let level = button.is_high();
+        let mut sh = SHARED.borrow_ref_mut(cs);
+        if sh.gpio_live && level != sh.gpio_last {
+            sh.gpio_last = level;
+            let mono_ns = sh.now_us() * 1_000;
+            sh.push(DeviceEvent::Gpio { pin: BOOT_BUTTON_PIN, level, mono_ns });
+        }
+    });
+}
+
+/// USB-Serial-JTAG RX packet: drains the FIFO into `Stdin` chunks (or drops the bytes when no
+/// stdin watcher is live), then clears the interrupt.
+#[esp_hal::handler]
+fn usb_isr() {
+    critical_section::with(|cs| {
+        let mut rx = USB_RX.borrow_ref_mut(cs);
+        let Some(rx) = rx.as_mut() else { return };
+        let mut sh = SHARED.borrow_ref_mut(cs);
+        let mut data = [0u8; STDIN_EVENT_BYTES];
+        loop {
+            let n = rx.drain_rx_fifo(&mut data);
+            if n == 0 {
+                break;
+            }
+            if sh.stdin_live {
+                sh.push(DeviceEvent::Stdin { len: n as u8, data });
+            }
+            data = [0u8; STDIN_EVENT_BYTES];
+        }
+        rx.reset_rx_packet_recv_interrupt();
+    });
+}
+
+/// SYSTIMER alarm0: its only job is to end `waiti`. The deadline is re-checked against the clock.
+#[esp_hal::handler]
+fn alarm_isr() {
+    critical_section::with(|cs| {
+        if let Some(t) = ALARM.borrow_ref_mut(cs).as_mut() {
+            t.clear_interrupt();
+        }
+    });
+}
+
+/// Longest single alarm; `idle_until` re-arms until the real deadline.
+const ALARM_MAX_US: i64 = 10_000_000;
+
+/// Event sources in thread context. GPIO and serial input arrive by interrupt into `SHARED`;
+/// the touch panel is still polled (I2C stays out of handlers, and the INT pin is not known).
+struct Events {
+    gpio: bool,
+    touch: bool,
+    stdin: bool,
+    /// Touch count last reported, and when the controller was last read.
+    touch_last: i64,
+    touch_at_us: i64,
+    /// Per-run idle counters (`reset_idle_counters` / `idle_counters`).
+    halts: u32,
+    wakes: u32,
+    polls: u32,
+}
+
+/// Mask all interrupts and return the old `PS`.
+#[inline(always)]
+fn irq_mask_all() -> u32 {
+    let ps: u32;
+    // SAFETY: raises PS.INTLEVEL to 15; restored by `irq_restore`.
+    unsafe { core::arch::asm!("rsil {0}, 15", out(reg) ps) };
+    ps
+}
+
+#[inline(always)]
+fn irq_restore(ps: u32) {
+    // SAFETY: writes back a PS value read by `irq_mask_all`.
+    unsafe { core::arch::asm!("wsr.ps {0}", "rsync", in(reg) ps) };
+}
+
 impl<'d> Esp32S3Host<'d, '_> {
     /// One FT6336G read: `(count, x, y)`, with anything but one or two points taken as
     /// untouched (the controller tracks at most two; the rest is a glitch).
@@ -425,47 +533,41 @@ impl<'d> Esp32S3Host<'d, '_> {
         })
     }
 
-    /// Looks at every live source once and queues what changed. Never blocks and never
-    /// prints (the board stays silent).
+    /// Samples the touch panel if a watcher is live and a sample is due. Never blocks and never
+    /// prints (the board stays silent). GPIO and serial are already in the ring.
     fn sample_events(&mut self) {
-        let now_us = (self.mono_now_ns() / 1_000).max(0);
-        if let Some(last) = self.ev.gpio {
-            let level = self.ev.button.is_high();
-            if level != last {
-                self.ev.gpio = Some(level);
-                self.ev.push(DeviceEvent::Gpio {
-                    pin: BOOT_BUTTON_PIN,
-                    level,
-                    mono_ns: now_us * 1_000,
-                });
-            }
+        if !self.ev.touch {
+            return;
         }
-        if self.ev.touch && now_us - self.ev.touch_at_us >= TOUCH_POLL_US {
+        let now_us = (self.mono_now_ns() / 1_000).max(0);
+        if now_us - self.ev.touch_at_us >= TOUCH_POLL_US {
             self.ev.touch_at_us = now_us;
             // A failed read is just a missed sample.
             if let Ok((count, x, y)) = self.read_touch_raw()
                 && count != self.ev.touch_last
             {
                 self.ev.touch_last = count;
-                self.ev.push(DeviceEvent::Touch {
-                    panel: u16::from(TOUCH),
-                    count,
-                    x,
-                    y,
+                critical_section::with(|cs| {
+                    SHARED.borrow_ref_mut(cs).push(DeviceEvent::Touch {
+                        panel: u16::from(TOUCH),
+                        count,
+                        x,
+                        y,
+                    });
                 });
             }
         }
-        if self.ev.stdin {
-            let mut data = [0u8; STDIN_EVENT_BYTES];
-            loop {
-                let n = self.ev.usb_rx.drain_rx_fifo(&mut data);
-                if n == 0 {
-                    break;
-                }
-                self.ev.push(DeviceEvent::Stdin { len: n as u8, data });
-                data = [0u8; STDIN_EVENT_BYTES];
-            }
-        }
+    }
+
+    /// Zeroes the per-run idle counters.
+    fn reset_idle_counters(&mut self) {
+        self.ev.halts = 0;
+        self.ev.wakes = 0;
+        self.ev.polls = 0;
+    }
+
+    fn ring_len() -> usize {
+        critical_section::with(|cs| SHARED.borrow_ref(cs).len)
     }
 
     fn tx(&mut self) -> &mut TxTransfer<'d> {
@@ -540,38 +642,61 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
     fn clock_now_ms(&mut self) -> i64 {
         Instant::now().duration_since_epoch().as_millis() as i64
     }
-    /// Never goes backwards. The raw timer read can, very rarely, step back (seen on the board:
-    /// esp-hal's `Delay` panicked in `Instant - Instant`), so this keeps a high-water mark.
+    /// Never goes backwards (see `Shared::now_us`).
     fn mono_now_ns(&mut self) -> i64 {
-        let raw = Instant::now().duration_since_epoch().as_micros() as i64;
-        self.ev.mono_hw_us = self.ev.mono_hw_us.max(raw);
-        self.ev.mono_hw_us * 1_000
+        critical_section::with(|cs| SHARED.borrow_ref_mut(cs).now_us()) * 1_000
     }
-    /// The VM has nothing runnable and a timer or an event watcher pending. A plain busy wait
-    /// on `mono_now_ns`, deliberately not light sleep: the console is USB-Serial-JTAG, which
-    /// disconnects when the chip light-sleeps. Not `Delay`: it subtracts raw `Instant`s and
-    /// panics if the timer read steps back, which happened on the board. It is not charged to
-    /// the VM's fuel (the VM does not count this call).
+    /// The VM has nothing runnable and a timer or an event watcher pending. The core halts
+    /// (`waiti`) until an interrupt: the BOOT edge, a serial packet, or the SYSTIMER alarm set
+    /// to `min(deadline, next touch sample)`. Light sleep is deliberately not used: the console
+    /// is USB-Serial-JTAG, which disconnects when the chip light-sleeps. Not `Delay`: it
+    /// subtracts raw `Instant`s and panics if the timer read steps back (seen on the board).
+    /// Not charged to the VM's fuel.
     ///
-    /// With a watcher live it also looks at the event sources every 200 us and returns as soon
-    /// as one has something queued, so `i64::MAX` ("until an event") still polls and never
-    /// blocks with nothing able to wake it.
+    /// No lost wakeup: `rsil 15` masks interrupts, the ring and the clock are re-checked, and
+    /// `waiti 0` lowers the level and halts in one step, so an interrupt that arrived after the
+    /// check fires at once. Returns as soon as an event is queued or the deadline has passed
+    /// (`i64::MAX` waits for an event).
     fn idle_until(&mut self, deadline_ns: i64) {
-        let watching = self.ev.any();
         loop {
-            if watching {
-                self.sample_events();
-                if self.ev.len > 0 {
-                    return;
-                }
+            self.ev.polls = self.ev.polls.wrapping_add(1);
+            self.sample_events();
+            if Self::ring_len() > 0 {
+                return;
             }
             let now = self.mono_now_ns();
             if deadline_ns <= now {
                 return;
             }
-            let until = now.saturating_add(if watching { 200_000 } else { 1_000_000_000 }).min(deadline_ns);
-            while self.mono_now_ns() < until {
-                core::hint::spin_loop();
+            // Next time something must be looked at, in us.
+            let mut target_us = (now / 1_000).saturating_add(ALARM_MAX_US);
+            target_us = target_us.min(deadline_ns / 1_000 + 1);
+            if self.ev.touch {
+                target_us = target_us.min(self.ev.touch_at_us.saturating_add(TOUCH_POLL_US));
+            }
+            let wait_us = target_us - now / 1_000;
+            if wait_us <= 0 {
+                continue;
+            }
+            critical_section::with(|cs| {
+                if let Some(t) = ALARM.borrow_ref_mut(cs).as_mut() {
+                    let _ = t.schedule(Duration::from_micros(wait_us as u64));
+                }
+            });
+            loop {
+                let ps = irq_mask_all();
+                let ready = Self::ring_len() > 0 || self.mono_now_ns() / 1_000 >= target_us;
+                if !ready {
+                    self.ev.halts = self.ev.halts.wrapping_add(1);
+                    // SAFETY: `waiti 0` atomically lowers PS.INTLEVEL to 0 and halts until an
+                    // interrupt; PS is restored right after.
+                    unsafe { core::arch::asm!("waiti 0") };
+                    self.ev.wakes = self.ev.wakes.wrapping_add(1);
+                }
+                irq_restore(ps);
+                if ready {
+                    break;
+                }
             }
         }
     }
@@ -580,13 +705,29 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             return Err(ERRNO_ENOSYS);
         }
         // The VM filters edges per watcher; the host reports every change.
-        if self.ev.gpio.is_none() {
-            self.ev.gpio = Some(self.ev.button.is_high());
+        if !self.ev.gpio {
+            critical_section::with(|cs| {
+                if let Some(b) = BUTTON.borrow_ref_mut(cs).as_mut() {
+                    let mut sh = SHARED.borrow_ref_mut(cs);
+                    sh.gpio_last = b.is_high();
+                    sh.gpio_live = true;
+                    b.clear_interrupt();
+                    b.listen(Event::AnyEdge);
+                }
+            });
+            self.ev.gpio = true;
         }
         Ok(())
     }
     fn unwatch_gpio(&mut self, _pin: u16) {
-        self.ev.gpio = None;
+        critical_section::with(|cs| {
+            if let Some(b) = BUTTON.borrow_ref_mut(cs).as_mut() {
+                b.unlisten();
+                b.clear_interrupt();
+            }
+            SHARED.borrow_ref_mut(cs).gpio_live = false;
+        });
+        self.ev.gpio = false;
     }
     fn watch_touch(&mut self, panel: u16) -> Result<(), i64> {
         if panel != u16::from(TOUCH) {
@@ -602,17 +743,23 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
     }
     fn watch_stdin(&mut self) -> Result<(), i64> {
         // Input typed before the program asked for it is not its business.
-        let mut junk = [0u8; STDIN_EVENT_BYTES];
-        while self.ev.usb_rx.drain_rx_fifo(&mut junk) > 0 {}
+        critical_section::with(|cs| {
+            if let Some(rx) = USB_RX.borrow_ref_mut(cs).as_mut() {
+                let mut junk = [0u8; STDIN_EVENT_BYTES];
+                while rx.drain_rx_fifo(&mut junk) > 0 {}
+            }
+            SHARED.borrow_ref_mut(cs).stdin_live = true;
+        });
         self.ev.stdin = true;
         Ok(())
     }
     fn unwatch_stdin(&mut self) {
+        critical_section::with(|cs| SHARED.borrow_ref_mut(cs).stdin_live = false);
         self.ev.stdin = false;
     }
     fn poll_event(&mut self) -> Option<DeviceEvent> {
         self.sample_events();
-        let ev = self.ev.pop()?;
+        let ev = critical_section::with(|cs| SHARED.borrow_ref_mut(cs).pop())?;
         // One short line per event handed to the VM, so the serial log shows what arrived.
         match ev {
             DeviceEvent::Gpio { pin, level, .. } => {
@@ -923,6 +1070,28 @@ fn main() -> ! {
     let peripherals = esp_hal::init(config);
     let delay = Delay::new();
 
+    // v0.14.1 interrupt wakeup sources (see `idle_until`): the BOOT button (GPIO0, listened to
+    // only while watched), USB-Serial-JTAG RX, and SYSTIMER alarm0 (unit 0 is left alone, so
+    // `Instant::now` keeps working). Handlers only record; see `gpio_isr`, `usb_isr`, `alarm_isr`.
+    let mut io = Io::new(peripherals.IO_MUX);
+    io.set_interrupt_handler(gpio_isr);
+    let button = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
+    let mut usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
+    usb.set_interrupt_handler(usb_isr);
+    let (mut usb_rx, _usb_tx) = usb.split();
+    if IS_EVENTS {
+        usb_rx.listen_rx_packet_recv_interrupt();
+    }
+    let systimer = SystemTimer::new(peripherals.SYSTIMER);
+    let mut alarm = OneShotTimer::new(systimer.alarm0);
+    alarm.set_interrupt_handler(alarm_isr);
+    alarm.listen();
+    critical_section::with(|cs| {
+        BUTTON.borrow_ref_mut(cs).replace(button);
+        USB_RX.borrow_ref_mut(cs).replace(usb_rx);
+        ALARM.borrow_ref_mut(cs).replace(alarm);
+    });
+
     // Amplifier off while the codec comes up (GPIO1, active low).
     let mut amp = Output::new(peripherals.GPIO1, Level::High, OutputConfig::default());
 
@@ -1055,24 +1224,14 @@ fn main() -> ! {
         notes: 0,
         underruns: 0,
         ev: Events {
-            // The BOOT button; nothing else on the board uses GPIO0.
-            button: Input::new(
-                peripherals.GPIO0,
-                InputConfig::default().with_pull(Pull::Up),
-            ),
-            usb_rx: UsbSerialJtag::new(peripherals.USB_DEVICE).split().0,
-            gpio: None,
+            gpio: false,
             touch: false,
             stdin: false,
             touch_last: 0,
             touch_at_us: 0,
-            mono_hw_us: 0,
-            ring: [DeviceEvent::Stdin {
-                len: 0,
-                data: [0; STDIN_EVENT_BYTES],
-            }; EVENT_RING],
-            head: 0,
-            len: 0,
+            halts: 0,
+            wakes: 0,
+            polls: 0,
         },
     };
 
@@ -1569,6 +1728,7 @@ fn run_events(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
     let mut run: u32 = 0;
     loop {
         run += 1;
+        host.reset_idle_counters();
         // `(gpio, touch, stdin, timeouts, errno)`, or what went wrong.
         let out: Result<Option<[i64; 5]>, EmbedError> =
             match mgr.begin_frame().and_then(|()| mgr.active_image()) {
@@ -1598,7 +1758,10 @@ fn run_events(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
             };
         match out {
             Ok(Some([g, t, s, o, err])) => {
-                println!("events run {run}: gpio={g} touch={t} stdin={s} timeouts={o} errno={err}");
+                println!(
+                    "events run {run}: gpio={g} touch={t} stdin={s} timeouts={o} errno={err} halts={} wakes={} polls={}",
+                    host.ev.halts, host.ev.wakes, host.ev.polls
+                );
             }
             Ok(None) => println!("events run {run}: unexpected results"),
             Err(e) => println!("events run {run}: exec error {e:?}"),

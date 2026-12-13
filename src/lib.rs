@@ -16,6 +16,7 @@ pub mod interp;
 pub mod ir;
 pub mod llvm;
 pub mod os_host;
+pub mod project;
 pub mod sexpr;
 pub mod skill;
 pub mod store;

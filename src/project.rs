@@ -1,0 +1,1367 @@
+//! Project manifest (`binaric.json`) and `binaric project check|test|build|import-dir|export-sexpr`.
+//!
+//! Zero new dependencies: the manifest is plain `serde_json`, effect names parse through the
+//! same strict table used by `cloud`/`device`, and builds reuse `Bundle`, `compile_to_bytecode`
+//! and `compile_to_native`. Builds never mutate `.binaric/` and never sign.
+
+use crate::bundle::{derive_root_imports, Bundle};
+use crate::bytecode::{compile_to_bytecode, vm_exec};
+use crate::cloud::{audit_cloud_function, check_policy};
+use crate::device::DevicePolicy;
+use crate::hash::{canonicalize_and_hash, CommittedProgram};
+use crate::interp::{exec_with_resolver, HostArg, HostResult, RecordingHost};
+use crate::ir::{EffectMask, SubgraphHash, Type};
+use crate::llvm::{compile_to_native_with_options, LlvmEmitOptions};
+use crate::sexpr::{
+    parse_program_with_resolver, print_program, CallTargetResolver, ResolvedCallTarget,
+};
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+const SCHEMA_VERSION: u32 = 1;
+const DEFAULT_FUEL: u64 = 10_000;
+
+fn default_store() -> String {
+    ".binaric".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTargetKind {
+    Bundle,
+    Birc,
+    Elf,
+}
+
+impl ProjectTargetKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ProjectTargetKind::Bundle => "bundle",
+            ProjectTargetKind::Birc => "birc",
+            ProjectTargetKind::Elf => "elf",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProjectTarget {
+    pub kind: ProjectTargetKind,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub out: Option<String>,
+    #[serde(default)]
+    pub deny_effects: Vec<String>,
+    #[serde(default)]
+    pub allow_effects: Vec<String>,
+    #[serde(default)]
+    pub policy: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProjectTest {
+    pub name: String,
+    pub root: String,
+    #[serde(default)]
+    pub args: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub expect_bool: Option<bool>,
+    #[serde(default)]
+    pub expect_i64: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProjectManifest {
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default = "default_store")]
+    pub store: String,
+    pub roots: BTreeMap<String, String>,
+    #[serde(default)]
+    pub targets: BTreeMap<String, ProjectTarget>,
+    #[serde(default)]
+    pub tests: Vec<ProjectTest>,
+}
+
+/// Reads and validates a `binaric.json` manifest.
+pub fn load_manifest(path: &Path) -> Result<ProjectManifest, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let manifest: ProjectManifest = serde_json::from_str(&text)
+        .map_err(|e| format!("failed to parse '{}': {e}", path.display()))?;
+    if manifest.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported schema_version {} in '{}' (expected {SCHEMA_VERSION})",
+            manifest.schema_version,
+            path.display()
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Directory that relative paths in the manifest (`store`, `out`, `policy`) resolve against.
+pub fn project_base_dir(manifest_path: &Path) -> PathBuf {
+    manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn parse_effect_name(name: &str) -> Result<EffectMask, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "pure" => Ok(EffectMask::PURE),
+        "io" => Ok(EffectMask::IO),
+        "kv" => Ok(EffectMask::KV),
+        "secret" => Ok(EffectMask::SECRET),
+        "clock" => Ok(EffectMask::CLOCK),
+        "http" => Ok(EffectMask::HTTP),
+        "fs" => Ok(EffectMask::FS),
+        "net" => Ok(EffectMask::NET),
+        "crypto" => Ok(EffectMask::CRYPTO),
+        "hw" => Ok(EffectMask::HW),
+        "raw" => Ok(EffectMask::RAW),
+        "sched" => Ok(EffectMask::SCHED),
+        "proc" => Ok(EffectMask::PROC),
+        "env" => Ok(EffectMask::ENV),
+        other => Err(format!(
+            "unknown effect name '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env)"
+        )),
+    }
+}
+
+fn parse_effect_list(names: &[String]) -> Result<EffectMask, String> {
+    let mut mask = EffectMask::PURE;
+    for n in names {
+        mask = mask.union(parse_effect_name(n)?);
+    }
+    Ok(mask)
+}
+
+/// Maps a target's `roots[]` / `root` to `(project_root_key, store_name)` pairs through the
+/// top-level `roots` map. A referenced project-root key that is absent is a hard error.
+fn target_root_store_names(
+    manifest: &ProjectManifest,
+    target: &ProjectTarget,
+    target_name: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let keys: Vec<&str> = match target.kind {
+        ProjectTargetKind::Bundle => {
+            if !target.roots.is_empty() && target.root.is_some() {
+                return Err(format!(
+                    "target '{target_name}' (bundle) uses \"roots\", not \"root\""
+                ));
+            }
+            if target.roots.is_empty() {
+                return Err(format!(
+                    "target '{target_name}' (bundle) requires a non-empty \"roots\" list"
+                ));
+            }
+            target.roots.iter().map(String::as_str).collect()
+        }
+        ProjectTargetKind::Birc | ProjectTargetKind::Elf => {
+            if !target.roots.is_empty() {
+                return Err(format!(
+                    "target '{target_name}' ({}) uses \"root\", not \"roots\"",
+                    target.kind.as_str()
+                ));
+            }
+            let root = target.root.as_deref().ok_or_else(|| {
+                format!(
+                    "target '{target_name}' ({}) requires a single \"root\"",
+                    target.kind.as_str()
+                )
+            })?;
+            vec![root]
+        }
+    };
+
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let store_name = manifest.roots.get(key).ok_or_else(|| {
+            format!("target '{target_name}' references missing roots key '{key}'")
+        })?;
+        out.push((key.to_string(), store_name.clone()));
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+struct TargetCheckResult {
+    target: String,
+    kind: String,
+    status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
+}
+
+#[derive(Serialize)]
+struct ProjectCheckReport {
+    name: String,
+    store: String,
+    targets: Vec<TargetCheckResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    strict_findings: Vec<StrictFinding>,
+}
+
+#[derive(Serialize)]
+struct StrictFinding {
+    kind: &'static str,
+    caller_hash: String,
+    caller_name: Option<String>,
+    target_hash: String,
+    reason: String,
+}
+
+/// `binaric project check [path] [--strict]`.
+pub fn project_check(
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    strict: bool,
+) -> Result<(), String> {
+    let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
+    let known_names: BTreeMap<SubgraphHash, String> = store
+        .list_names()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(name, hash)| (hash, name))
+        .collect();
+
+    let mut targets = Vec::new();
+    let mut failed = 0usize;
+
+    for (target_name, target) in &manifest.targets {
+        let result = check_one_target(
+            manifest,
+            base_dir,
+            target_name,
+            target,
+            &store,
+            &known_names,
+        );
+        match result {
+            Ok(()) => targets.push(TargetCheckResult {
+                target: target_name.clone(),
+                kind: target.kind.as_str().to_string(),
+                status: "PASS".to_string(),
+                detail: String::new(),
+            }),
+            Err(msg) => {
+                failed += 1;
+                targets.push(TargetCheckResult {
+                    target: target_name.clone(),
+                    kind: target.kind.as_str().to_string(),
+                    status: "FAIL".to_string(),
+                    detail: msg,
+                });
+            }
+        }
+    }
+
+    let mut strict_findings = Vec::new();
+    if strict {
+        strict_findings = strict_check(manifest, &store)?;
+        if !strict_findings.is_empty() {
+            failed += strict_findings.len();
+        }
+    }
+
+    let report = ProjectCheckReport {
+        name: manifest.name.clone(),
+        store: manifest.store.clone(),
+        targets,
+        strict_findings,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+
+    if failed > 0 {
+        return Err(format!("project check failed: {failed} violation(s)"));
+    }
+    Ok(())
+}
+
+fn check_one_target(
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    target_name: &str,
+    target: &ProjectTarget,
+    store: &Store,
+    known_names: &BTreeMap<SubgraphHash, String>,
+) -> Result<(), String> {
+    let roots = target_root_store_names(manifest, target, target_name)?;
+
+    // Resolve each root cleanly (decode + verify) and link transitively (zero broken callees).
+    let mut committed_roots: Vec<(String, CommittedProgram)> = Vec::with_capacity(roots.len());
+    for (proj_key, store_name) in &roots {
+        let hash = store
+            .resolve_name(store_name)
+            .map_err(|e| format!("root '{proj_key}' -> store name '{store_name}': {e}"))?;
+        let committed = store
+            .get(hash)
+            .map_err(|e| format!("root '{proj_key}' ({store_name}): {e}"))?;
+        let _ = derive_root_imports(&committed, store)
+            .map_err(|e| format!("root '{proj_key}' ({store_name}): broken callee: {e}"))?;
+        committed_roots.push((store_name.clone(), committed));
+    }
+
+    match target.kind {
+        ProjectTargetKind::Bundle => {
+            let deny = parse_effect_list(&target.deny_effects)?;
+            let allow = if target.allow_effects.is_empty() {
+                None
+            } else {
+                Some(parse_effect_list(&target.allow_effects)?)
+            };
+            for (store_name, committed) in &committed_roots {
+                let cbom = audit_cloud_function(
+                    committed,
+                    Some(store_name.as_str()),
+                    store,
+                    Some(known_names),
+                )?;
+                check_policy(&cbom, allow, deny)
+                    .map_err(|e| format!("root '{store_name}': {e}"))?;
+            }
+        }
+        ProjectTargetKind::Birc => {
+            let policy_rel = target.policy.as_deref().ok_or_else(|| {
+                format!("target '{target_name}' (birc) requires a \"policy\" path")
+            })?;
+            let policy_path = base_dir.join(policy_rel);
+            let policy = DevicePolicy::load(&policy_path)
+                .map_err(|e| format!("policy '{policy_rel}': {e}"))?;
+            let store_names: Vec<String> = committed_roots.iter().map(|(n, _)| n.clone()).collect();
+            let (_raw, bundle) = Bundle::export_from_store(store, &store_names, false, None)
+                .map_err(|e| e.to_string())?;
+            let report = policy.check_bundle(&bundle);
+            if !report.accepted() {
+                return Err(format!(
+                    "device policy REJECT (code {}): {}",
+                    report.code(),
+                    serde_json::to_string(&report).unwrap_or_default()
+                ));
+            }
+        }
+        ProjectTargetKind::Elf => {
+            if !target.deny_effects.is_empty() || !target.allow_effects.is_empty() {
+                let deny = parse_effect_list(&target.deny_effects)?;
+                let allow = if target.allow_effects.is_empty() {
+                    None
+                } else {
+                    Some(parse_effect_list(&target.allow_effects)?)
+                };
+                for (store_name, committed) in &committed_roots {
+                    let cbom = audit_cloud_function(
+                        committed,
+                        Some(store_name.as_str()),
+                        store,
+                        Some(known_names),
+                    )?;
+                    check_policy(&cbom, allow, deny)
+                        .map_err(|e| format!("root '{store_name}': {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walk every root's transitive closure and flag superseded (unpropagated) call targets and
+/// annotation-mismatched call sites.
+fn strict_check(manifest: &ProjectManifest, store: &Store) -> Result<Vec<StrictFinding>, String> {
+    let mf = store.load_manifest().map_err(|e| e.to_string())?;
+    let mut superseded: BTreeMap<SubgraphHash, String> = BTreeMap::new();
+    for (name, hist) in &mf.history {
+        if let Some(cur) = mf.names.get(name) {
+            for h in hist {
+                if *h != *cur {
+                    superseded.entry(*h).or_insert_with(|| name.clone());
+                }
+            }
+        }
+    }
+
+    // Collect the reachable object set from every target root.
+    let mut queue: Vec<SubgraphHash> = Vec::new();
+    for target in manifest.targets.values() {
+        let roots = match target.kind {
+            ProjectTargetKind::Bundle => target.roots.clone(),
+            ProjectTargetKind::Birc | ProjectTargetKind::Elf => {
+                target.root.iter().cloned().collect()
+            }
+        };
+        for key in roots {
+            if let Some(store_name) = manifest.roots.get(&key) {
+                if let Ok(hash) = store.resolve_name(store_name) {
+                    queue.push(hash);
+                }
+            }
+        }
+    }
+
+    let mut reachable: BTreeSet<SubgraphHash> = BTreeSet::new();
+    while let Some(hash) = queue.pop() {
+        if !reachable.insert(hash) {
+            continue;
+        }
+        let committed = store.get(hash).map_err(|e| e.to_string())?;
+        queue.extend(committed.program.call_targets());
+    }
+
+    let mut name_map: BTreeMap<SubgraphHash, String> = BTreeMap::new();
+    for (name, hash) in &mf.names {
+        name_map.entry(*hash).or_insert_with(|| name.clone());
+    }
+
+    let mut findings = Vec::new();
+    for caller_hash in &reachable {
+        let caller = store.get(*caller_hash).map_err(|e| e.to_string())?;
+        for node in caller.program.nodes.values() {
+            let Some(target) = node.kind.subgraph_target() else {
+                continue;
+            };
+            if let Some(name) = superseded.get(&target) {
+                findings.push(StrictFinding {
+                    kind: "unpropagated",
+                    caller_hash: caller_hash.to_hex(),
+                    caller_name: name_map.get(caller_hash).cloned(),
+                    target_hash: target.to_hex(),
+                    reason: format!("calls/spawns superseded hash of '{name}'"),
+                });
+                continue;
+            }
+            // Annotation mismatch: compare the call site's annotation to the callee's body.
+            let callee = match store.get(target) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let callee_body = callee.program.regions.get(&callee.program.body);
+            let callee_args = callee_body.map(|b| b.args.clone()).unwrap_or_default();
+            let callee_results = callee_body.map(|b| b.results.clone()).unwrap_or_default();
+            let callee_declared = callee.program.declared_effects;
+            let mut problems: Vec<&'static str> = Vec::new();
+            match &node.kind {
+                crate::ir::NodeKind::Call {
+                    arg_types,
+                    result_types,
+                    effects,
+                    ..
+                } => {
+                    if arg_types != &callee_args {
+                        problems.push("arg_types");
+                    }
+                    if result_types != &callee_results {
+                        problems.push("result_types");
+                    }
+                    if *effects != callee_declared {
+                        problems.push("effects");
+                    }
+                }
+                crate::ir::NodeKind::Spawn {
+                    arg_types, effects, ..
+                } => {
+                    if arg_types != &callee_args {
+                        problems.push("arg_types");
+                    }
+                    if *effects != callee_declared {
+                        problems.push("effects");
+                    }
+                }
+                _ => {}
+            }
+            if !problems.is_empty() {
+                findings.push(StrictFinding {
+                    kind: "annotation-mismatch",
+                    caller_hash: caller_hash.to_hex(),
+                    caller_name: name_map.get(caller_hash).cloned(),
+                    target_hash: target.to_hex(),
+                    reason: format!("calls/spawns with mismatched {}", problems.join(", ")),
+                });
+            }
+        }
+    }
+    Ok(findings)
+}
+
+#[derive(Serialize)]
+struct TestResult {
+    name: String,
+    root: String,
+    status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    detail: String,
+    results: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ProjectTestReport {
+    name: String,
+    tests: Vec<TestResult>,
+}
+
+/// `binaric project test [path]`.
+pub fn project_test(manifest: &ProjectManifest, base_dir: &Path) -> Result<(), String> {
+    let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
+    let mut tests = Vec::new();
+    let mut failed = 0usize;
+
+    for test in &manifest.tests {
+        match run_one_test(&store, manifest, test) {
+            Ok(results) => tests.push(TestResult {
+                name: test.name.clone(),
+                root: test.root.clone(),
+                status: "PASS".to_string(),
+                detail: String::new(),
+                results,
+            }),
+            Err(msg) => {
+                failed += 1;
+                tests.push(TestResult {
+                    name: test.name.clone(),
+                    root: test.root.clone(),
+                    status: "FAIL".to_string(),
+                    detail: msg,
+                    results: Vec::new(),
+                });
+            }
+        }
+    }
+
+    let report = ProjectTestReport {
+        name: manifest.name.clone(),
+        tests,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+
+    if failed > 0 {
+        return Err(format!("project test failed: {failed} test(s)"));
+    }
+    Ok(())
+}
+
+fn run_one_test(
+    store: &Store,
+    manifest: &ProjectManifest,
+    test: &ProjectTest,
+) -> Result<Vec<String>, String> {
+    let store_name = manifest
+        .roots
+        .get(&test.root)
+        .cloned()
+        .unwrap_or_else(|| test.root.clone());
+    let hash = store
+        .resolve_name(&store_name)
+        .map_err(|e| format!("root '{store_name}': {e}"))?;
+    let committed = store.get(hash).map_err(|e| e.to_string())?;
+    let body = committed
+        .program
+        .regions
+        .get(&committed.program.body)
+        .ok_or_else(|| format!("root '{store_name}' missing body region"))?;
+    let arg_types = body.args.clone();
+
+    if test.args.len() != arg_types.len() {
+        return Err(format!(
+            "root '{store_name}' expects {} argument(s) ({arg_types:?}), test declares {}",
+            arg_types.len(),
+            test.args.len()
+        ));
+    }
+    let host_args = test
+        .args
+        .iter()
+        .zip(arg_types.iter())
+        .enumerate()
+        .map(|(i, (json, ty))| parse_test_arg(json, ty, i))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut host_interp = RecordingHost::default();
+    let interp_results = exec_with_resolver(
+        &committed,
+        host_args.clone(),
+        &mut host_interp,
+        store,
+        DEFAULT_FUEL,
+    )
+    .map_err(|e| format!("interpreter: {e}"))?;
+
+    let image = compile_to_bytecode(&committed);
+    let mut host_vm = RecordingHost::default();
+    let birc_results = vm_exec(&image, host_args.clone(), &mut host_vm, store, DEFAULT_FUEL)
+        .map_err(|e| format!("BIRC VM: {e}"))?;
+
+    if interp_results != birc_results {
+        return Err(format!(
+            "interp != BIRC: interp={:?} birc={:?}",
+            format_host_results(&interp_results),
+            format_host_results(&birc_results)
+        ));
+    }
+
+    if let Some(expected) = test.expect_bool {
+        match interp_results.first() {
+            Some(HostResult::Bool(v)) if *v == expected => {}
+            other => {
+                return Err(format!(
+                    "expected first result Bool({expected}), got {}",
+                    describe_first_result(other)
+                ));
+            }
+        }
+    }
+    if let Some(expected) = test.expect_i64 {
+        match interp_results.first() {
+            Some(HostResult::I64(v)) if *v == expected => {}
+            other => {
+                return Err(format!(
+                    "expected first result I64({expected}), got {}",
+                    describe_first_result(other)
+                ));
+            }
+        }
+    }
+
+    Ok(format_host_results(&interp_results))
+}
+
+fn describe_first_result(r: Option<&HostResult>) -> String {
+    match r {
+        Some(v) => format_host_result(v),
+        None => "no result".to_string(),
+    }
+}
+
+fn parse_test_arg(json: &serde_json::Value, ty: &Type, idx: usize) -> Result<HostArg, String> {
+    match ty {
+        Type::I64 => json
+            .as_i64()
+            .map(HostArg::I64)
+            .ok_or_else(|| format!("arg {idx}: expected i64 (JSON number), got {json}")),
+        Type::Bool => json
+            .as_bool()
+            .map(HostArg::Bool)
+            .ok_or_else(|| format!("arg {idx}: expected bool (JSON bool), got {json}")),
+        Type::Str => json
+            .as_str()
+            .map(|s| HostArg::Str(s.to_string()))
+            .ok_or_else(|| format!("arg {idx}: expected string (JSON string), got {json}")),
+        Type::Bytes => json
+            .as_str()
+            .map(|s| HostArg::Bytes(s.as_bytes().to_vec()))
+            .ok_or_else(|| format!("arg {idx}: expected bytes (JSON string), got {json}")),
+        Type::Buf => Err(format!("arg {idx}: Buf cannot be a test argument")),
+        Type::Cap(_) => Err(format!(
+            "arg {idx}: capability arguments are not grantable in project tests (schema_version 1 default-deny)"
+        )),
+        Type::Sum(_) => Err(format!(
+            "arg {idx}: sum-type arguments are not supported in project tests"
+        )),
+    }
+}
+
+fn format_host_result(r: &HostResult) -> String {
+    match r {
+        HostResult::I64(v) => format!("I64({v})"),
+        HostResult::Bool(b) => format!("Bool({b})"),
+        HostResult::Str(s) => format!("Str({s:?})"),
+        HostResult::Bytes(b) => format!(
+            "Bytes(#x\"{}\")",
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        ),
+        HostResult::Cap(res) => format!("Cap({res:?})"),
+        HostResult::Sum { tag, fields, .. } => {
+            let inner: Vec<String> = fields.iter().map(format_host_result).collect();
+            format!("Sum({tag}, [{}])", inner.join(", "))
+        }
+    }
+}
+
+fn format_host_results(results: &[HostResult]) -> Vec<String> {
+    results.iter().map(format_host_result).collect()
+}
+
+#[derive(Debug, Serialize)]
+struct BuildTargetResult {
+    target: String,
+    kind: String,
+    output: String,
+    bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objects: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ProjectBuildReport {
+    name: String,
+    targets: Vec<BuildTargetResult>,
+}
+
+/// `binaric project build [target] [--all]`.
+pub fn project_build(
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    target_filter: Option<&str>,
+    all: bool,
+) -> Result<(), String> {
+    if !all && target_filter.is_none() {
+        return Err("usage: binaric project build <target> | --all".to_string());
+    }
+    let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
+
+    let names: Vec<&String> = if all {
+        manifest.targets.keys().collect()
+    } else {
+        let name = target_filter.expect("checked non-null");
+        if !manifest.targets.contains_key(name) {
+            return Err(format!(
+                "unknown target '{name}' (available: {})",
+                manifest
+                    .targets
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let (key, _) = manifest
+            .targets
+            .get_key_value(name)
+            .expect("checked contains_key");
+        vec![key]
+    };
+
+    let mut results = Vec::new();
+    for name in names {
+        let target = &manifest.targets[name];
+        let result = build_one_target(&store, manifest, base_dir, name, target)?;
+        results.push(result);
+    }
+
+    let report = ProjectBuildReport {
+        name: manifest.name.clone(),
+        targets: results,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn resolve_out_path(base_dir: &Path, out_rel: &str) -> PathBuf {
+    let p = Path::new(out_rel);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn build_one_target(
+    store: &Store,
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    target_name: &str,
+    target: &ProjectTarget,
+) -> Result<BuildTargetResult, String> {
+    let roots = target_root_store_names(manifest, target, target_name)?;
+    let out_rel = target
+        .out
+        .as_deref()
+        .ok_or_else(|| format!("target '{target_name}' requires an \"out\" path"))?;
+    let out_path = resolve_out_path(base_dir, out_rel);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create parent dir for '{out_rel}': {e}"))?;
+        }
+    }
+
+    match target.kind {
+        ProjectTargetKind::Bundle => {
+            let store_names: Vec<String> = roots.iter().map(|(_, s)| s.clone()).collect();
+            let (raw, bundle) = Bundle::export_from_store(store, &store_names, false, None)
+                .map_err(|e| e.to_string())?;
+            std::fs::write(&out_path, &raw)
+                .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+            Ok(BuildTargetResult {
+                target: target_name.to_string(),
+                kind: target.kind.as_str().to_string(),
+                output: out_path.display().to_string(),
+                bytes: raw.len(),
+                roots: Some(bundle.roots.len()),
+                objects: Some(bundle.index.len()),
+            })
+        }
+        ProjectTargetKind::Birc => {
+            let (_, store_name) = &roots[0];
+            let hash = store.resolve_name(store_name).map_err(|e| e.to_string())?;
+            let committed = store.get(hash).map_err(|e| e.to_string())?;
+            let exec_bytes = compile_to_bytecode(&committed).to_exec_bytes();
+            std::fs::write(&out_path, &exec_bytes)
+                .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+            Ok(BuildTargetResult {
+                target: target_name.to_string(),
+                kind: target.kind.as_str().to_string(),
+                output: out_path.display().to_string(),
+                bytes: exec_bytes.len(),
+                roots: Some(1),
+                objects: None,
+            })
+        }
+        ProjectTargetKind::Elf => {
+            let (_, store_name) = &roots[0];
+            let hash = store.resolve_name(store_name).map_err(|e| e.to_string())?;
+            let committed = store.get(hash).map_err(|e| e.to_string())?;
+            let report = compile_to_native_with_options(
+                &committed,
+                store,
+                &out_path,
+                LlvmEmitOptions::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(BuildTargetResult {
+                target: target_name.to_string(),
+                kind: target.kind.as_str().to_string(),
+                output: out_path.display().to_string(),
+                bytes: report.binary_bytes as usize,
+                roots: Some(1),
+                objects: None,
+            })
+        }
+    }
+}
+
+/// `binaric project import-dir <dir>`: parses a folder of `.sexpr` files in strict
+/// callee-before-caller order. A cycle or a missing `@name` callee fails the import.
+pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("read dir '{}': {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sexpr") {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("non-UTF-8 filename '{}'", path.display()))?
+            .to_string();
+        let contents = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read '{}': {e}", path.display()))?;
+        files.push((name, contents));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Seed resolution from names already bound in the store.
+    let mut resolved: BTreeMap<String, ResolvedCallTarget> = BTreeMap::new();
+    for (name, hash) in store.list_names().map_err(|e| e.to_string())? {
+        let committed = store.get(hash).map_err(|e| e.to_string())?;
+        let body = committed
+            .program
+            .regions
+            .get(&committed.program.body)
+            .ok_or_else(|| format!("store name '{name}' missing body region"))?;
+        resolved.insert(
+            name,
+            ResolvedCallTarget {
+                hash,
+                effects: committed.program.declared_effects,
+                arg_types: body.args.clone(),
+                result_types: body.results.clone(),
+            },
+        );
+    }
+
+    let mut remaining: BTreeSet<usize> = (0..files.len()).collect();
+    let mut imported = 0usize;
+    while !remaining.is_empty() {
+        let mut progress = false;
+        let batch: Vec<usize> = remaining.iter().copied().collect();
+        for idx in batch {
+            let (name, contents) = &files[idx];
+            let resolver = ImportResolver {
+                store,
+                resolved: &resolved,
+            };
+            let prog = match parse_program_with_resolver(contents, Some(&resolver)) {
+                Ok(p) => p,
+                Err(_) => continue, // missing @name callee not yet imported
+            };
+            let committed =
+                canonicalize_and_hash(&prog).map_err(|e| format!("'{name}.sexpr': {e}"))?;
+            // `put` re-validates the closure: a missing callee (cycle) or a mismatched link
+            // fails here, so we only import complete, well-linked subgraphs.
+            let hash = match store.put(&committed) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            store
+                .bind_name(name, hash)
+                .map_err(|e| format!("bind '{name}': {e}"))?;
+            let body = committed
+                .program
+                .regions
+                .get(&committed.program.body)
+                .ok_or_else(|| format!("'{name}.sexpr' missing body region"))?;
+            resolved.insert(
+                name.clone(),
+                ResolvedCallTarget {
+                    hash,
+                    effects: committed.program.declared_effects,
+                    arg_types: body.args.clone(),
+                    result_types: body.results.clone(),
+                },
+            );
+            remaining.remove(&idx);
+            imported += 1;
+            progress = true;
+        }
+        if !progress {
+            let stuck: Vec<&str> = remaining.iter().map(|&i| files[i].0.as_str()).collect();
+            return Err(format!(
+                "import-dir failed to link {} file(s) (cycle or missing @name callee): {}",
+                stuck.len(),
+                stuck.join(", ")
+            ));
+        }
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "imported": imported,
+            "store": store.root().display().to_string(),
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+/// `binaric project export-sexpr <dir>`: writes human-readable `<name>.sexpr` snapshots.
+pub fn project_export_sexpr(dir: &Path, store: &Store) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let names = store.list_names().map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for (name, hash) in names {
+        let committed = store.get(hash).map_err(|e| e.to_string())?;
+        let sexpr = print_program(&committed.program);
+        let fname = format!("{}.sexpr", crate::store::encode_history_name(&name));
+        std::fs::write(dir.join(fname), sexpr).map_err(|e| format!("write '{name}.sexpr': {e}"))?;
+        written += 1;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "exported": written,
+            "dir": dir.display().to_string(),
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+struct ImportResolver<'a> {
+    store: &'a Store,
+    resolved: &'a BTreeMap<String, ResolvedCallTarget>,
+}
+
+impl CallTargetResolver for ImportResolver<'_> {
+    fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String> {
+        if let Some(rt) = self.resolved.get(spec) {
+            return Ok(rt.clone());
+        }
+        let hash = self.store.resolve_name(spec).map_err(|e| e.to_string())?;
+        let committed = self.store.get(hash).map_err(|e| e.to_string())?;
+        let body = committed
+            .program
+            .regions
+            .get(&committed.program.body)
+            .ok_or_else(|| format!("callee '{spec}' missing body region"))?;
+        Ok(ResolvedCallTarget {
+            hash,
+            effects: committed.program.declared_effects,
+            arg_types: body.args.clone(),
+            result_types: body.results.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BedrockId, Lit, Node, NodeId, NodeKind, PrimOp, Program, ResourceId, SrcPort};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tempdir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "binaric_project_test_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn pure_i64_root(k: i64) -> CommittedProgram {
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let body = prog.body;
+        prog.nodes.clear();
+        let k_id = NodeId(0);
+        let add_id = NodeId(1);
+        prog.nodes.insert(
+            k_id,
+            Node {
+                id: k_id,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(k)),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            add_id,
+            Node {
+                id: add_id,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(k_id, 0)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![k_id, add_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(add_id, 0)];
+        canonicalize_and_hash(&prog).unwrap()
+    }
+
+    fn pure_bool_root() -> CommittedProgram {
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![], vec![Type::Bool]);
+        let body = prog.body;
+        prog.nodes.clear();
+        let t_id = NodeId(0);
+        prog.nodes.insert(
+            t_id,
+            Node {
+                id: t_id,
+                region: body,
+                kind: NodeKind::Const(Lit::Bool(true)),
+                inputs: vec![],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![t_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(t_id, 0)];
+        canonicalize_and_hash(&prog).unwrap()
+    }
+
+    fn io_root() -> CommittedProgram {
+        let mut prog = Program::new_with_holes(
+            EffectMask::IO,
+            vec![Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+        let s_id = NodeId(0);
+        let w_id = NodeId(1);
+        prog.nodes.insert(
+            s_id,
+            Node {
+                id: s_id,
+                region: body,
+                kind: NodeKind::Const(Lit::Str("hi".into())),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            w_id,
+            Node {
+                id: w_id,
+                region: body,
+                kind: NodeKind::BedrockCall(BedrockId::StdoutWrite),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(s_id, 0)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![s_id, w_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(w_id, 0)];
+        canonicalize_and_hash(&prog).unwrap()
+    }
+
+    fn store_with(name: &str, committed: &CommittedProgram) -> (PathBuf, Store) {
+        let dir = tempdir("store");
+        let store = Store::open(&dir).unwrap();
+        let hash = store.put(committed).unwrap();
+        store.bind_name(name, hash).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn effect_names_parse_strictly() {
+        assert_eq!(parse_effect_name("fs").unwrap(), EffectMask::FS);
+        assert_eq!(parse_effect_name("pure").unwrap(), EffectMask::PURE);
+        assert!(parse_effect_name("not_an_effect").is_err());
+        let list = parse_effect_list(&["fs".to_string(), "proc".to_string()]).unwrap();
+        assert_eq!(list, EffectMask::FS.union(EffectMask::PROC));
+    }
+
+    #[test]
+    fn missing_roots_key_is_refused() {
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::new(),
+            targets: BTreeMap::from([(
+                "cloud".to_string(),
+                ProjectTarget {
+                    kind: ProjectTargetKind::Bundle,
+                    roots: vec!["api".to_string()],
+                    root: None,
+                    out: Some("target/binaric/x.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+        };
+        let err =
+            target_root_store_names(&manifest, &manifest.targets["cloud"], "cloud").unwrap_err();
+        assert!(err.contains("missing roots key 'api'"), "got: {err}");
+    }
+
+    #[test]
+    fn default_deny_cap_test_arg() {
+        let cap_ty = Type::Cap(ResourceId::Stdout);
+        let err = parse_test_arg(&serde_json::json!("stdout"), &cap_ty, 0).unwrap_err();
+        assert!(err.contains("not grantable"), "got: {err}");
+    }
+
+    #[test]
+    fn project_test_pure_passes_and_assertion_fails() {
+        let committed = pure_i64_root(41);
+        let (_dir, store) = store_with("add41", &committed);
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            tests: vec![ProjectTest {
+                name: "add_one".to_string(),
+                root: "add41".to_string(),
+                args: vec![serde_json::json!(1)],
+                expect_bool: None,
+                expect_i64: Some(42),
+            }],
+        };
+
+        // Passing assertion.
+        let result = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap();
+        assert_eq!(result, vec!["I64(42)".to_string()]);
+
+        // Wrong expectation must fail.
+        let mut bad = manifest.clone();
+        bad.tests[0].expect_i64 = Some(0);
+        let err = run_one_test(&store, &bad, &bad.tests[0]).unwrap_err();
+        assert!(err.contains("expected first result I64(0)"), "got: {err}");
+    }
+
+    #[test]
+    fn project_test_pure_bool_assertion() {
+        let committed = pure_bool_root();
+        let (_dir, store) = store_with("true_val", &committed);
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            tests: vec![ProjectTest {
+                name: "is_true".to_string(),
+                root: "true_val".to_string(),
+                args: vec![],
+                expect_bool: Some(true),
+                expect_i64: None,
+            }],
+        };
+
+        // Passing bool assertion.
+        let result = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap();
+        assert_eq!(result, vec!["Bool(true)".to_string()]);
+
+        // Wrong expectation must fail.
+        let mut bad = manifest.clone();
+        bad.tests[0].expect_bool = Some(false);
+        let err = run_one_test(&store, &bad, &bad.tests[0]).unwrap_err();
+        assert!(
+            err.contains("expected first result Bool(false)"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn default_deny_test_fails_on_cap_arg() {
+        let committed = io_root();
+        let (_dir, store) = store_with("io", &committed);
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            tests: vec![ProjectTest {
+                name: "needs_stdout".to_string(),
+                root: "io".to_string(),
+                args: vec![serde_json::json!("stdout")],
+                expect_bool: None,
+                expect_i64: None,
+            }],
+        };
+        let err = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap_err();
+        assert!(err.contains("not grantable"), "got: {err}");
+    }
+
+    #[test]
+    fn deterministic_bundle_build_byte_identical() {
+        let committed = pure_i64_root(7);
+        let (_dir, store) = store_with("root", &committed);
+        let base = tempdir("base");
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("root".to_string(), "root".to_string())]),
+            targets: BTreeMap::from([(
+                "cloud".to_string(),
+                ProjectTarget {
+                    kind: ProjectTargetKind::Bundle,
+                    roots: vec!["root".to_string()],
+                    root: None,
+                    out: Some("target/binaric/svc.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+        };
+
+        let _ = build_one_target(
+            &store,
+            &manifest,
+            &base,
+            "cloud",
+            &manifest.targets["cloud"],
+        )
+        .unwrap();
+        let first = std::fs::read(base.join("target/binaric/svc.bnr")).unwrap();
+        let _ = build_one_target(
+            &store,
+            &manifest,
+            &base,
+            "cloud",
+            &manifest.targets["cloud"],
+        )
+        .unwrap();
+        let second = std::fs::read(base.join("target/binaric/svc.bnr")).unwrap();
+        assert_eq!(first, second);
+        assert!(!first.is_empty());
+    }
+
+    #[test]
+    fn elf_refusal_leaves_no_partial_output() {
+        // A `buf_new` primop passes check_commit (pure, flat-conserving) but has no LLVM
+        // lowering; the emitter refuses it before clang writes any output.
+        let mut prog = Program::new_with_holes(
+            EffectMask::PURE,
+            vec![Type::I64, Type::I64],
+            vec![Type::Bool, Type::Buf],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+        let cid = NodeId(0);
+        prog.nodes.insert(
+            cid,
+            Node {
+                id: cid,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::BufNew),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![cid];
+        reg.result_srcs = vec![SrcPort::NodeOut(cid, 0), SrcPort::NodeOut(cid, 1)];
+        let committed = canonicalize_and_hash(&prog).unwrap();
+        let (_dir, store) = store_with("buf", &committed);
+        let base = tempdir("base");
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("buf".to_string(), "buf".to_string())]),
+            targets: BTreeMap::from([(
+                "native".to_string(),
+                ProjectTarget {
+                    kind: ProjectTargetKind::Elf,
+                    roots: vec![],
+                    root: Some("buf".to_string()),
+                    out: Some("target/binaric/buf".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+        };
+
+        let err = build_one_target(
+            &store,
+            &manifest,
+            &base,
+            "native",
+            &manifest.targets["native"],
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(
+            !base.join("target/binaric/buf").exists(),
+            "no partial ELF may be left behind"
+        );
+    }
+
+    #[test]
+    fn import_dir_missing_callee_is_refused() {
+        let dir = tempdir("importdir");
+        std::fs::write(
+            dir.join("caller.sexpr"),
+            "(program [] () -> (i64)\n  (%r (call @missing 0))\n  (results %r))",
+        )
+        .unwrap();
+        let store_dir = tempdir("store");
+        let store = Store::open(&store_dir).unwrap();
+        let err = project_import_dir(&dir, &store).unwrap_err();
+        assert!(err.contains("cycle or missing"), "got: {err}");
+    }
+}

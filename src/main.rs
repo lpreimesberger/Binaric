@@ -98,6 +98,7 @@ fn run_cli() -> Result<(), String> {
         Some("store") => cmd_store(&args[2..]),
         Some("diff") => cmd_diff(&args[2..]),
         Some("git") => cmd_git(&args[2..]),
+        Some("project") => cmd_project(&args[2..]),
         Some("bundle") => cmd_bundle(&args[2..]),
         Some("device") => cmd_device(&args[2..]),
         Some("ota") => cmd_ota(&args[2..]),
@@ -128,6 +129,7 @@ fn usage() -> String {
         "  binaric store <put|list|show|run|propagate|migrate|upgrade-layout|gc|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
         "  binaric diff <old> <new> [--format text|markdown|json] [--sexpr] [--deny-effect-widening] [--store <dir>]",
         "  binaric git <init|textconv|help> ...",
+        "  binaric project <check|test|build|import-dir|export-sexpr|help> ...",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -1983,6 +1985,182 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(session_help()),
+    }
+}
+
+fn project_help() -> String {
+    [
+        "binaric project commands:",
+        "  binaric project check [path] [--strict]",
+        "  binaric project test [path]",
+        "  binaric project build [target] [--all] [--path <manifest>]",
+        "  binaric project import-dir <dir> [--store <dir>]",
+        "  binaric project export-sexpr <dir> [--store <dir>]",
+        "",
+        "binaric project check:",
+        "  Loads binaric.json (default ./binaric.json), resolves every target root against",
+        "  the project store (default .binaric relative to the manifest), validates the",
+        "  transitive closure, audits cloud/bundle/elf targets against allow/deny effects,",
+        "  and runs DevicePolicy::check_bundle for birc targets. --strict additionally",
+        "  fails on unpropagated (superseded) call targets and annotation mismatches.",
+        "",
+        "binaric project test:",
+        "  Runs each test under a pure, default-deny RecordingHost: interp and BIRC must",
+        "  agree on results. expect_bool / expect_i64 assert results[0]. Tests requiring",
+        "  capabilities fail until grants/fixtures are added to a later schema_version.",
+        "",
+        "binaric project build:",
+        "  Builds one target (or --all). Never mutates .binaric/ and never signs. Produces",
+        "  unsigned .bnr (bundle), .birc (bytecode), or an ELF (native) — byte-reproducible",
+        "  for bundle/birc; ELF fails cleanly with no partial output on unsupported constructs.",
+        "",
+        "binaric project import-dir <dir>:",
+        "  Imports a folder of .sexpr files in strict callee-before-caller order; a cycle or",
+        "  missing @name callee fails the import.",
+        "",
+        "binaric project export-sexpr <dir>:",
+        "  Writes human-readable <name>.sexpr snapshots of the store (inspection only).",
+    ]
+    .join("\n")
+}
+
+fn cmd_project(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("help") | Some("--help") | Some("-h") | None => {
+            println!("{}", project_help());
+            Ok(())
+        }
+        Some("check") => {
+            let mut path = PathBuf::from("binaric.json");
+            let mut strict = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--strict" => {
+                        strict = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{other}'\n{}", project_help()))
+                    }
+                    other => {
+                        path = PathBuf::from(other);
+                        i += 1;
+                    }
+                }
+            }
+            let manifest = binaric::project::load_manifest(&path)?;
+            let base_dir = binaric::project::project_base_dir(&path);
+            binaric::project::project_check(&manifest, &base_dir, strict)
+        }
+        Some("test") => {
+            let mut path = PathBuf::from("binaric.json");
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{other}'\n{}", project_help()))
+                    }
+                    other => {
+                        path = PathBuf::from(other);
+                        i += 1;
+                    }
+                }
+            }
+            let manifest = binaric::project::load_manifest(&path)?;
+            let base_dir = binaric::project::project_base_dir(&path);
+            binaric::project::project_test(&manifest, &base_dir)
+        }
+        Some("build") => {
+            let mut path = PathBuf::from("binaric.json");
+            let mut target_filter: Option<String> = None;
+            let mut all = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--all" => {
+                        all = true;
+                        i += 1;
+                    }
+                    "--path" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--path requires a manifest path".to_string())?;
+                        path = PathBuf::from(p);
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{other}'\n{}", project_help()))
+                    }
+                    other => {
+                        if target_filter.is_some() {
+                            return Err("build takes at most one target (or --all)".to_string());
+                        }
+                        target_filter = Some(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let manifest = binaric::project::load_manifest(&path)?;
+            let base_dir = binaric::project::project_base_dir(&path);
+            binaric::project::project_build(&manifest, &base_dir, target_filter.as_deref(), all)
+        }
+        Some("import-dir") => {
+            let mut i = 1;
+            let mut dir: Option<PathBuf> = None;
+            let mut store_dir = PathBuf::from(".binaric");
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" => {
+                        let d = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--store requires a directory path".to_string())?;
+                        store_dir = PathBuf::from(d);
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{other}'\n{}", project_help()))
+                    }
+                    other => {
+                        dir = Some(PathBuf::from(other));
+                        i += 1;
+                    }
+                }
+            }
+            let dir = dir.ok_or_else(|| "usage: binaric project import-dir <dir>".to_string())?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            binaric::project::project_import_dir(&dir, &store)
+        }
+        Some("export-sexpr") => {
+            let mut i = 1;
+            let mut dir: Option<PathBuf> = None;
+            let mut store_dir = PathBuf::from(".binaric");
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" => {
+                        let d = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--store requires a directory path".to_string())?;
+                        store_dir = PathBuf::from(d);
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{other}'\n{}", project_help()))
+                    }
+                    other => {
+                        dir = Some(PathBuf::from(other));
+                        i += 1;
+                    }
+                }
+            }
+            let dir = dir.ok_or_else(|| "usage: binaric project export-sexpr <dir>".to_string())?;
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            binaric::project::project_export_sexpr(&dir, &store)
+        }
+        Some(other) => Err(format!(
+            "unknown project subcommand '{other}'\n{}",
+            project_help()
+        )),
     }
 }
 

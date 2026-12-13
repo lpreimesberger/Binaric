@@ -41,7 +41,7 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 
 ## Open, smallest first
 
-1. **Async I/O (`Pending<T>`) for the ESP32.** Single-threaded hosts; reuses the recursive `ResourceId` / `Type` encoding landed in `v0.13` and should share one design with fan-in waiting.
+1. **v0.14 async on the device: design up for review** (`BEDROCK_CONTRACTS.md` §6, "Async on the device (v0.14)"). Proposes no `Pending<T>`. Instead the device VM gets a cooperative scheduler, so `spawn`, channels, timers and fan-in run on the ESP32 as they do on the desktop. Hardware events become host-owned senders (`gpio_watch`, `touch_watch`, `stdin_watch`). Three phases: resumable VM (explicit frame stack, no behaviour change), then tasks, channels and timers with light sleep, then `_watch` contracts. Needs the professor's review of the "why not `Pending<T>`" decision before phase 1 starts.
 
 ## Plans under review (untracked)
 

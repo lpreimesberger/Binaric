@@ -632,10 +632,67 @@ A typed message is a value of type `T`; if `T` is a `Sum` the message *is* the t
 
 **Wire and identity.** New cap families `CAP_FAMILY_TX_T` (`13`) and `CAP_FAMILY_RX_T` (`14`) whose payload is a length-prefixed `Type` (the existing tag encoding), not a `u16 param`. The seven ops share BIRC opcode `35` (`Instr::ChanTyped`, carrying `ChanTypedOp` and `TypeIdx`). Contract identity is `binaric.chan.<op>/1#<blake3(encode_type(T))>` (`src/hash.rs::chan_typed_contract_id`), so `chan_send_t` over two different `T`s are two different contracts, and a `Sum` message reuses the existing `Sum` hash encoding. **Hash-format bump shipped (`HASH_FORMAT_VERSION = 3`, domain `"binaric-rvsdg-v0.13"`).**
 
+### Async on the device (v0.14)
+
+> **Status: design, for review.** The decision under review is the first paragraph: **the device gets the concurrency model the std engines already have (`spawn`, channels, timers, fan-in), run by a cooperative scheduler inside the `no_std` VM. It does not get a new `Pending<T>` type.** Everything after that paragraph follows from it.
+
+**The problem.** The ESP32 runs one thread, and the device VM runs `spawn` inline and answers every channel contract with `ENOSYS`. A device program that waits on two things — a touch, or a timeout; serial input, or a button — has to poll in a `theta` with `sleep_ms`. Polling burns fuel, adds latency up to the sleep interval, and never lets the chip sleep. The same program written for the desktop already has an answer: one task per source, each sending into one channel, and a receiver reading it (§6, "Select is fan-in"). It just can't run on the device.
+
+**Why not `Pending<T>`.** The earlier plan (the old **Next** bullet, and decision 10's deferral) was `submit` → linear `Cap<Pending<T>>` → `await`. Measured against what v0.9b–v0.13 shipped:
+
+- **It is a second concurrency model.** A program would overlap I/O one way on the desktop (tasks and channels) and another way on the device (pending handles). The skill, the checker, the engines, and every model writing Binaric would carry both.
+- **It needs a select after all.** `await` on one handle overlaps work but can't *react*: "touch or timeout, whichever comes first" needs `await_any` over handles of different `T`s. That's the variadic `select` node §6 already declined.
+- **It doubles contracts.** Each op that can be awaited needs a `_submit` twin (`touch_read_submit`, `stream_read_submit`, …) in the table, the wire and all four engines.
+- **What it buys is cheapness in the VM.** `await` can block the whole VM, so the VM never has to suspend a frame. That is real. But the suspend-a-frame work is the part this design does once, below; after that, every existing concurrency feature runs on the device for free.
+
+"Forgot to await" as a commit-time error is still had: an unreceived `Rx` is a linear cap, and the checker already rejects dropping one.
+
+#### Phase 1: a resumable VM (no behaviour change)
+
+Today the device VM is recursive Rust. `run_frame` calls itself for `Call`, `Par` and `Spawn` (the only three sites), so a frame can't be suspended halfway. Phase 1 replaces that recursion with an explicit frame stack of `MAX_CALL_DEPTH` entries (`pc`, register-window base, return destinations, the frame's kind). `Return` pops a frame instead of returning from Rust.
+
+- **No program-visible change.** Results, effects, fuel and errors are byte-for-byte what they are now; the existing embed tests are the gate. Images and hashes do not change.
+- **It pays for itself.** The VM's peak native stack drops to one `run_frame`, flat, regardless of call depth. That matters on RV32 and Xtensa, where the code already keeps `exec_par` out of line to protect stack. Report the before/after peak stack and flash.
+
+#### Phase 2: cooperative tasks, channels and timers on the device
+
+With frames resumable, a task is just a frame stack. The VM holds up to `MAX_TASKS` of them (proposed 8, a build-time const like the other `MAX_*`) in fixed arrays: no allocator, as now.
+
+- **`spawn` makes a task** instead of running the target inline: a new frame stack, made ready. `EAGAIN` at `MAX_TASKS`, the same answer a std host gives at its task limit.
+- **Scheduling is run until block.** The running task continues until it blocks in `chan_recv` on an empty queue, finishes, or fails; then the next ready task runs, in FIFO order. No preemption and no time slicing, so the schedule is a pure function of the program and the host's event timing. A device run is replayable.
+- **Channels move into the VM.** Queues live in a fixed arena (`MAX_CHANNELS`, and a byte budget for queued messages); past it, `ENOBUFS`. That's the std "send never blocks, the host may refuse" rule, with a smaller limit. All three families run: `Bytes`, carrying `Tx:F`, and typed `Tx<T>` with the bounded message types the device VM already validates. A cap in a message moves as a ledger slot, which the shared token ledger already supports.
+- **Timers.** `chan_send_after` keeps a due-time heap in the VM. When every task is blocked and a timer is pending, the VM calls a new `EmbedHost::idle_until(deadline_ns)` hook. The default spins on `mono_now_ns`; the ESP32 firmware enters light sleep with a timer wakeup. The device sleeps whenever a program is only waiting.
+- **Deadlock.** With every task blocked, no timer pending, and no event source live (phase 3), nothing can ever send, so each blocked receiver gets `EDEADLK`. That's the std rule, decided without a race because the scheduler is single-threaded.
+- **Fuel.** One counter for the whole run, shared by every task, as the device's `par` already shares one. A device run never does more work than the fuel it was given. A task is not handed a fresh copy of the spawner's remaining fuel as on std. This is a deliberate device rule, like the `par` one, and should be documented next to it.
+- **`par` stays as decided**: sequential, stops at the first failing branch. Running branches as tasks is possible after phase 2, but it's left out until something needs it.
+
+Device capacity: the VM's `REGS` window is split between tasks, or the build raises it. The image validator rejects at load time a program whose static frame needs can't fit `MAX_TASKS` tasks of the declared depth.
+
+#### Phase 3: device events are senders the host owns
+
+`chan_send_after` already established the pattern: the program hands the host a `Tx`, and the host sends on it later. Phase 3 applies it to hardware:
+
+| Contract | Signature | Law | Effect |
+| :--- | :--- | :--- | :--- |
+| `gpio_watch` | `(Cap<Pin(n)>, I64 edge, Cap<Tx>) -> (Cap<Pin(n)>, Sum[(), (Cap<Tx>, I64 err)])` | `Hand{keep Pin(n), give Tx}` | `HW` and `SCHED` |
+| `touch_watch` | `(Cap<Touch(n)>, Cap<Tx>) -> (Cap<Touch(n)>, Sum[(), (Cap<Tx>, I64 err)])` | `Hand{keep Touch(n), give Tx}` | `HW` and `SCHED` |
+| `stdin_watch` | `(Cap<Stdin>, Cap<Tx>) -> (Cap<Stdin>, Sum[(), (Cap<Tx>, I64 err)])` | `Hand{keep Stdin, give Tx}` | `IO` and `SCHED` |
+
+- **Messages.** `gpio_watch` sends one message per matching edge (`edge`: 1 rising, 2 falling, 3 both). The payload is the level as one byte, with the timestamp from `mono_now_ns`, little-endian. `touch_watch` sends `(count, x, y)` per touch-down and per release. `stdin_watch` sends each chunk of input as it arrives.
+- **A watcher lives until its channel's receivers are gone.** When the last `Rx` closes, the send fails with `EPIPE`, and the host drops the watcher and its `Tx`. A live watcher is a live sender, and for the deadlock rule it counts like a pending timer: the world can wake it.
+- **Events are delivered by the scheduler, not by the interrupt.** ISRs only set flags or push into a small ring. The scheduler drains them when a task blocks, and `idle_until` sleeps with GPIO, touch and UART wakeups armed. No program code runs in interrupt context.
+- **Hosts.** No IR change. `gpio_watch` and `touch_watch` are new `PeriphOp`s with the instance in `param`, as `gpio_set` and `touch_read` are. `stdin_watch` is a new `BedrockId`, at the next free BIRC op. Std hosts: `RecordingHost` scripts events and `OsHost` answers `ENOSYS`, except `stdin_watch`, which runs a reader thread. That way a device event loop can be tested on the desktop against a script. LLVM refuses them.
+
+**What a device event loop looks like.** Make one channel. Hand its `Tx` copies (`tx_dup`) to `touch_watch`, `gpio_watch`, and a `chan_send_after` for the timeout. Then loop on one `chan_recv`, and match on the first byte of each message to tell the sources apart. The same program runs on the desktop under `RecordingHost`, and on the board, where it sleeps between events.
+
+#### Order of work
+
+Phase 1 alone is a VM refactor with a stack win and no surface change, and it can ship and soak on the board by itself. Phase 2 makes v0.9b–v0.13 programs run on the device. Phase 3 is the part a device user notices. Each phase is its own release, with docs updated and the gates (including the firmware build and flash size) green before the next starts. Watching more devices (I2C interrupts, audio completion, display vsync) follows phase 3 the same way, one `_watch` contract at a time, as boards need them.
+
 ### Next
 
-- **Typed messages `Tx<T>`** (shipped in v0.13). **Async I/O** (`Pending<T>`) is now the next Open item and can reuse the recursive `ResourceId` / `Type` encoding rather than re-litigating decision 10.
-- **Async I/O.** `submit` -> linear `Cap<Pending<T>>` -> `await`, for single-threaded hosts (the ESP32). `Pending` is a **derived cap** (`MintDerived`). "Forgot to await" becomes a commit-time error.
+- **Typed messages `Tx<T>`** (shipped in v0.13).
+- **Async I/O** is the device scheduler above (v0.14, design). The earlier `submit` → `Cap<Pending<T>>` → `await` plan is not adopted; see "Why not `Pending<T>`".
 - **Atomics:** avoid; channels first.
 
 ### Accelerators
@@ -678,7 +735,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | 7 | Attenuation | **Fork** (return the parent and a `Sum<child, Err>`). |
 | 8 | Shipped-contract changes | Add new versioned contracts; don't mutate (`kv_lookup` beside `kv_get`). |
 | 9 | Sum types | **General N-ary.** `Sum` = ordered variants, each with a payload tuple; hashed by variant order. Pure `Inject(tag, payload…)` constructor; `Match` eliminator with N regions (region *i* gets the captures plus variant *i*'s payload; all regions return identical result types). A sum is **linear iff any variant payload is linear**, so `Match` is the only way to consume it; per-region exact-linearity already covers every arm. `Gamma` stays as-is (conceptually `Match` on a 2-variant sum); migrating it is not required. Surface sugar `(match x (ok f …) (err e …))` with auto-capture, as with `if`. |
-| 10 | `Key<alg>` typing | **Closed enum.** `ResourceId::Key(KeyAlg)` with `KeyAlg` a small closed enum (`Ed25519`, `MlDsa87`, …); never an open string. BIRC cap tag widens to `(family: u8, param: u16)` for both uses: `param` = instance for granted caps (pins), algorithm for family-typed caps (keys). `ResourceId` stays `Copy`. **`Pending<T>` deferred** (it would make `ResourceId` recursive; nothing needs it before async). |
+| 10 | `Key<alg>` typing | **Closed enum.** `ResourceId::Key(KeyAlg)` with `KeyAlg` a small closed enum (`Ed25519`, `MlDsa87`, …); never an open string. BIRC cap tag widens to `(family: u8, param: u16)` for both uses: `param` = instance for granted caps (pins), algorithm for family-typed caps (keys). `ResourceId` stays `Copy`. **`Pending<T>` deferred** (it would make `ResourceId` recursive; nothing needs it before async). *Later: `ResourceId` became recursive for typed channels in v0.13; `Pending<T>` itself is not adopted (§6, async on the device, v0.14).* |
 | 11 | Versioned contract IDs | **One flag day at the start of v0.6**, bundled with the sum-type hash-format change, and **after the current benchmark runs finish**. Canonical names (`binaric.kv.lookup/1`) replace the `u8` ordinal in `src/hash.rs`; the domain tag is bumped; stored programs and benchmark baselines are re-hashed once. Until then, ordinals are append-only. |
 | 12 | `Bytes` representation | **Value semantics, no view promise.** v0.5 keeps `Vec<u8>` in the interpreter, so `bytes_slice`/`bytes_concat` are O(n). Moving to `Rc<[u8]>` plus a range later is invisible to programs. LLVM backend: per-invocation bump arena freed on return (fits Lambda/CLI). If a long-running `theta` grows it, reset the arena per iteration and copy results out; RVSDG regions provide the lifetimes. Deferred until a program needs it. |
 | 13 | Hardware tiers | **Two effect bits, `HW` and `RAW`**, not a single `unsafe`. `HW` = bounded peripherals that cannot break the capability model; `RAW` = MMIO/port I/O/DMA, which can. Contracts are generic; the instance lives in the cap's `param` and in `NodeKind::PeriphCall { op, param }`. Device policy (effects + instances) is checked from `IMPORTS` before load, and **a valid signature never overrides policy**. |
@@ -707,7 +764,9 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.9b: channels, tasks** | `Cap<Sched>`; `Bytes` channels with linear `Tx`/`Rx` ends; detached `spawn` of a subgraph that consumes its caps; deadlock is `EDEADLK`, not a hang |
 | **v0.10: env, processes** | `Cap<Env>` + `env_get` (allowlisted, snapshot); `Cap<Proc>`/`Cap<Child>` + `proc_spawn` (allowlisted absolute exe, no shell, explicit environment, stdin/stdout pipes, `child_wait` destroys) |
 | **v0.11: caps over channels, timers** | Carrying channels `Tx:F`/`Rx:F` move one cap per message (`conn listener file child tx rx`) under the new `Hand` law; `chan_send_after` timers; `select` is fan-in, not a primitive |
-| **later** | typed messages `Tx<T>`, async/`Pending`, GPU |
+| **v0.12-v0.13** | `rx_dup` shared receive queues; typed channels `Tx<T>`/`Rx<T>` (recursive `ResourceId`, hash format 3) |
+| **v0.14: async on the device** *(design)* | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device with light sleep when idle; hardware events as host-owned senders (`gpio_watch`, `touch_watch`, `stdin_watch`). No `Pending<T>` |
+| **later** | more `_watch` sources, GPU |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 

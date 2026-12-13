@@ -32,7 +32,7 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 2
 hash_domain: binaric-rvsdg-v0.6
-inventory_stamp: c72f7fa489a36cde1039e11f6329a4d1e03aa8fdd0f1ed73f1f0970d99c32119
+inventory_stamp: caedcf2da0e43a7fcb8e6987d1b6d289fda2041a7eeee7b11b07e9dc912579ea
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
@@ -188,8 +188,8 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.stream.close/1` | `stream_close` | `(cap stdout)` | `(sum () ((cap stdout) i64))` | `io` | `destroy stdout` |
 | `binaric.stdin.close/1` | `stdin_close` | `(cap stdin)` | `(sum () ((cap stdin) i64))` | `io` | `destroy stdin` |
 | `binaric.stderr.close/1` | `stderr_close` | `(cap stderr)` | `(sum () ((cap stderr) i64))` | `io` | `destroy stderr` |
-| `binaric.fs.open/1` | `fs_open` | `(cap fs_root) bytes i64` | `(cap fs_root) (sum ((cap file)) (i64))` | `fs` | `mint fs_root -> file` |
-| `binaric.fs.subdir/1` | `fs_subdir` | `(cap fs_root) bytes` | `(cap fs_root) (sum ((cap fs_root)) (i64))` | `fs` | `mint fs_root -> fs_root` |
+| `binaric.fs.open/1` | `fs_open` | `(cap fs_root) bytes i64` | `(cap fs_root) (sum ((cap file)) (i64))` | `fs` | `mint fs_root -> (cap file)` |
+| `binaric.fs.subdir/1` | `fs_subdir` | `(cap fs_root) bytes` | `(cap fs_root) (sum ((cap fs_root)) (i64))` | `fs` | `mint fs_root -> (cap fs_root)` |
 | `binaric.fs.root_close/1` | `fs_root_close` | `(cap fs_root)` | `(sum () ((cap fs_root) i64))` | `fs` | `destroy fs_root` |
 | `binaric.fs.read/1` | `fs_read` | `(cap file) i64` | `(cap file) bool bytes i64` | `fs` | `preserve` |
 | `binaric.fs.write/1` | `fs_write` | `(cap file) bytes` | `(cap file) bool i64` | `fs` | `preserve` |
@@ -201,11 +201,11 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.fs.rename/1` | `fs_rename` | `(cap fs_root) bytes bytes` | `(cap fs_root) bool i64` | `fs` | `preserve` |
 | `binaric.fs.mkdir/1` | `fs_mkdir` | `(cap fs_root) bytes` | `(cap fs_root) bool i64` | `fs` | `preserve` |
 | `binaric.net.resolve/1` | `net_resolve` | `(cap dns) bytes` | `(cap dns) bool bytes i64` | `net` | `preserve` |
-| `binaric.net.connect/1` | `net_connect` | `(cap net) bytes i64` | `(cap net) (sum ((cap conn)) (i64))` | `net` | `mint net -> conn` |
-| `binaric.net.listen/1` | `net_listen` | `(cap net) bytes i64` | `(cap net) (sum ((cap listener) i64) (i64))` | `net` | `mint net -> listener` |
-| `binaric.net.accept/1` | `net_accept` | `(cap listener)` | `(cap listener) (sum ((cap conn)) (i64))` | `net` | `mint listener -> conn` |
-| `binaric.net.restrict/1` | `net_restrict` | `(cap net) bytes` | `(cap net) (sum ((cap net_scoped)) (i64))` | `net` | `mint net -> net_scoped` |
-| `binaric.net.scoped_connect/1` | `net_scoped_connect` | `(cap net_scoped) bytes i64` | `(cap net_scoped) (sum ((cap conn)) (i64))` | `net` | `mint net_scoped -> conn` |
+| `binaric.net.connect/1` | `net_connect` | `(cap net) bytes i64` | `(cap net) (sum ((cap conn)) (i64))` | `net` | `mint net -> (cap conn)` |
+| `binaric.net.listen/1` | `net_listen` | `(cap net) bytes i64` | `(cap net) (sum ((cap listener) i64) (i64))` | `net` | `mint net -> (cap listener)` |
+| `binaric.net.accept/1` | `net_accept` | `(cap listener)` | `(cap listener) (sum ((cap conn)) (i64))` | `net` | `mint listener -> (cap conn)` |
+| `binaric.net.restrict/1` | `net_restrict` | `(cap net) bytes` | `(cap net) (sum ((cap net_scoped)) (i64))` | `net` | `mint net -> (cap net_scoped)` |
+| `binaric.net.scoped_connect/1` | `net_scoped_connect` | `(cap net_scoped) bytes i64` | `(cap net_scoped) (sum ((cap conn)) (i64))` | `net` | `mint net_scoped -> (cap conn)` |
 | `binaric.net.scoped_close/1` | `net_scoped_close` | `(cap net_scoped)` | `(sum () ((cap net_scoped) i64))` | `net` | `destroy net_scoped` |
 | `binaric.conn.read/1` | `conn_read` | `(cap conn) i64` | `(cap conn) bool bytes i64` | `net` | `preserve` |
 | `binaric.conn.write/1` | `conn_write` | `(cap conn) bytes` | `(cap conn) bool i64` | `net` | `preserve` |
@@ -215,85 +215,85 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.udp.recv/1` | `udp_recv` | `(cap net) bytes i64 i64 i64` | `(cap net) bool bytes bytes i64 i64` | `net` | `preserve` |
 | `binaric.crypto.random_bytes/1` | `random_bytes` | `(cap public_rng) i64` | `(cap public_rng) bool bytes i64` | `crypto` | `preserve` |
 | `binaric.crypto.sha256/1` | `sha256` | `bytes` | `bytes` | `crypto` | `preserve` |
-| `binaric.crypto.keygen_mldsa87/1` | `keygen_mldsa87` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:ml_dsa_87) bytes) (i64))` | `crypto` | `mint key_rng -> key:ml_dsa_87` |
+| `binaric.crypto.keygen_mldsa87/1` | `keygen_mldsa87` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:ml_dsa_87) bytes) (i64))` | `crypto` | `mint key_rng -> (cap key:ml_dsa_87)` |
 | `binaric.crypto.sign_mldsa87/1` | `sign_mldsa87` | `(cap key:ml_dsa_87) bytes` | `(cap key:ml_dsa_87) bool bytes i64` | `crypto` | `preserve` |
 | `binaric.crypto.verify_mldsa87/1` | `verify_mldsa87` | `bytes bytes bytes` | `bool` | `crypto` | `preserve` |
 | `binaric.crypto.key_destroy_mldsa87/1` | `key_destroy_mldsa87` | `(cap key:ml_dsa_87)` | `(sum () ((cap key:ml_dsa_87) i64))` | `crypto` | `destroy key:ml_dsa_87` |
-| `binaric.crypto.keygen_ed25519/1` | `keygen_ed25519` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:ed25519) bytes) (i64))` | `crypto` | `mint key_rng -> key:ed25519` |
+| `binaric.crypto.keygen_ed25519/1` | `keygen_ed25519` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:ed25519) bytes) (i64))` | `crypto` | `mint key_rng -> (cap key:ed25519)` |
 | `binaric.crypto.sign_ed25519/1` | `sign_ed25519` | `(cap key:ed25519) bytes` | `(cap key:ed25519) bool bytes i64` | `crypto` | `preserve` |
 | `binaric.crypto.verify_ed25519/1` | `verify_ed25519` | `bytes bytes bytes` | `bool` | `crypto` | `preserve` |
 | `binaric.crypto.key_destroy_ed25519/1` | `key_destroy_ed25519` | `(cap key:ed25519)` | `(sum () ((cap key:ed25519) i64))` | `crypto` | `destroy key:ed25519` |
-| `binaric.crypto.keygen_aes256gcm/1` | `keygen_aes256gcm` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:aes_256_gcm)) (i64))` | `crypto` | `mint key_rng -> key:aes_256_gcm` |
+| `binaric.crypto.keygen_aes256gcm/1` | `keygen_aes256gcm` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:aes_256_gcm)) (i64))` | `crypto` | `mint key_rng -> (cap key:aes_256_gcm)` |
 | `binaric.crypto.aead_seal_aes256gcm/1` | `aead_seal_aes256gcm` | `(cap key:aes_256_gcm) (cap nonce_counter) bytes bytes` | `(cap key:aes_256_gcm) (cap nonce_counter) bool bytes i64` | `crypto` | `preserve` |
 | `binaric.crypto.aead_open_aes256gcm/1` | `aead_open_aes256gcm` | `(cap key:aes_256_gcm) bytes bytes` | `(cap key:aes_256_gcm) bool bytes i64` | `crypto` | `preserve` |
 | `binaric.crypto.key_destroy_aes256gcm/1` | `key_destroy_aes256gcm` | `(cap key:aes_256_gcm)` | `(sum () ((cap key:aes_256_gcm) i64))` | `crypto` | `destroy key:aes_256_gcm` |
-| `binaric.crypto.keygen_hmac_sha256/1` | `keygen_hmac_sha256` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:hmac_sha256)) (i64))` | `crypto` | `mint key_rng -> key:hmac_sha256` |
+| `binaric.crypto.keygen_hmac_sha256/1` | `keygen_hmac_sha256` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:hmac_sha256)) (i64))` | `crypto` | `mint key_rng -> (cap key:hmac_sha256)` |
 | `binaric.crypto.hmac_sha256_sign/1` | `hmac_sha256_sign` | `(cap key:hmac_sha256) bytes` | `(cap key:hmac_sha256) bool bytes i64` | `crypto` | `preserve` |
 | `binaric.crypto.hmac_sha256_verify/1` | `hmac_sha256_verify` | `(cap key:hmac_sha256) bytes bytes` | `(cap key:hmac_sha256) bool` | `crypto` | `preserve` |
 | `binaric.crypto.key_destroy_hmac_sha256/1` | `key_destroy_hmac_sha256` | `(cap key:hmac_sha256)` | `(sum () ((cap key:hmac_sha256) i64))` | `crypto` | `destroy key:hmac_sha256` |
 | `binaric.ota.apply/1` | `ota_apply` | `(cap ota) bytes` | `(cap ota) bool i64` | `hw` | `preserve` |
-| `binaric.tls.connect/1` | `tls_connect` | `(cap conn) bytes` | `(cap conn) (sum ((cap tls)) (i64))` | `net crypto` | `mint conn -> tls` |
-| `binaric.tls.accept/1` | `tls_accept` | `(cap conn)` | `(cap conn) (sum ((cap tls)) (i64))` | `net crypto` | `mint conn -> tls` |
+| `binaric.tls.connect/1` | `tls_connect` | `(cap conn) bytes` | `(cap conn) (sum ((cap tls)) (i64))` | `net crypto` | `mint conn -> (cap tls)` |
+| `binaric.tls.accept/1` | `tls_accept` | `(cap conn)` | `(cap conn) (sum ((cap tls)) (i64))` | `net crypto` | `mint conn -> (cap tls)` |
 | `binaric.tls.read/1` | `tls_read` | `(cap tls) i64` | `(cap tls) bool bytes i64` | `net crypto` | `preserve` |
 | `binaric.tls.write/1` | `tls_write` | `(cap tls) bytes` | `(cap tls) bool i64` | `net crypto` | `preserve` |
 | `binaric.tls.close/1` | `tls_close` | `(cap tls)` | `(sum () ((cap tls) i64))` | `net crypto` | `destroy tls` |
 | `binaric.chan.new/1` | `chan_new` | `(cap sched)` | `(cap sched) (sum ((cap tx) (cap rx)) (i64))` | `sched` | `mint sched -> tx, rx` |
-| `binaric.chan.tx_dup/1` | `tx_dup` | `(cap tx)` | `(cap tx) (sum ((cap tx)) (i64))` | `sched` | `mint tx -> tx` |
+| `binaric.chan.tx_dup/1` | `tx_dup` | `(cap tx)` | `(cap tx) (sum ((cap tx)) (i64))` | `sched` | `mint tx -> (cap tx)` |
 | `binaric.chan.send/1` | `chan_send` | `(cap tx) bytes` | `(cap tx) bool i64` | `sched` | `preserve` |
 | `binaric.chan.recv/1` | `chan_recv` | `(cap rx)` | `(cap rx) bool bytes i64` | `sched` | `preserve` |
 | `binaric.chan.tx_close/1` | `tx_close` | `(cap tx)` | `(sum () ((cap tx) i64))` | `sched` | `destroy tx` |
 | `binaric.chan.rx_close/1` | `rx_close` | `(cap rx)` | `(sum () ((cap rx) i64))` | `sched` | `destroy rx` |
-| `binaric.chan.rx_dup/1` | `rx_dup` | `(cap rx)` | `(cap rx) (sum ((cap rx)) (i64))` | `sched` | `mint rx -> rx` |
+| `binaric.chan.rx_dup/1` | `rx_dup` | `(cap rx)` | `(cap rx) (sum ((cap rx)) (i64))` | `sched` | `mint rx -> (cap rx)` |
 | `binaric.env.get/1` | `env_get` | `(cap env) bytes` | `(cap env) bool bytes` | `env` | `preserve` |
-| `binaric.proc.spawn/1` | `proc_spawn` | `(cap proc) bytes bytes bytes` | `(cap proc) (sum ((cap child)) (i64))` | `proc` | `mint proc -> child` |
+| `binaric.proc.spawn/1` | `proc_spawn` | `(cap proc) bytes bytes bytes` | `(cap proc) (sum ((cap child)) (i64))` | `proc` | `mint proc -> (cap child)` |
 | `binaric.child.write/1` | `child_write` | `(cap child) bytes` | `(cap child) bool i64` | `proc` | `preserve` |
 | `binaric.child.close_stdin/1` | `child_close_stdin` | `(cap child)` | `(cap child) bool i64` | `proc` | `preserve` |
 | `binaric.child.read/1` | `child_read` | `(cap child) i64` | `(cap child) bool bytes i64` | `proc` | `preserve` |
 | `binaric.child.kill/1` | `child_kill` | `(cap child)` | `(cap child) bool i64` | `proc` | `preserve` |
 | `binaric.child.wait/1` | `child_wait` | `(cap child)` | `(sum (i64) ((cap child) i64))` | `proc` | `destroy child` |
-| `binaric.chan.send_after/1` | `chan_send_after` | `(cap mono) i64 bytes (cap tx)` | `(cap mono) (sum () ((cap tx) i64))` | `clock sched` | `hand keep mono give tx` |
+| `binaric.chan.send_after/1` | `chan_send_after` | `(cap mono) i64 bytes (cap tx)` | `(cap mono) (sum () ((cap tx) i64))` | `clock sched` | `hand keep mono give (cap tx)` |
 | `binaric.chan.new_conn/1` | `chan_new_conn` | `(cap sched)` | `(cap sched) (sum ((cap tx:conn) (cap rx:conn)) (i64))` | `sched` | `mint sched -> tx:conn, rx:conn` |
-| `binaric.chan.tx_dup_conn/1` | `tx_dup_conn` | `(cap tx:conn)` | `(cap tx:conn) (sum ((cap tx:conn)) (i64))` | `sched` | `mint tx:conn -> tx:conn` |
-| `binaric.chan.send_conn/1` | `chan_send_conn` | `(cap tx:conn) bytes (cap conn)` | `(cap tx:conn) (sum () ((cap conn) i64))` | `sched` | `hand keep tx:conn give conn` |
-| `binaric.chan.recv_conn/1` | `chan_recv_conn` | `(cap rx:conn)` | `(cap rx:conn) (sum (bytes (cap conn)) (i64))` | `sched` | `mint rx:conn -> conn` |
+| `binaric.chan.tx_dup_conn/1` | `tx_dup_conn` | `(cap tx:conn)` | `(cap tx:conn) (sum ((cap tx:conn)) (i64))` | `sched` | `mint tx:conn -> (cap tx:conn)` |
+| `binaric.chan.send_conn/1` | `chan_send_conn` | `(cap tx:conn) bytes (cap conn)` | `(cap tx:conn) (sum () ((cap conn) i64))` | `sched` | `hand keep tx:conn give (cap conn)` |
+| `binaric.chan.recv_conn/1` | `chan_recv_conn` | `(cap rx:conn)` | `(cap rx:conn) (sum (bytes (cap conn)) (i64))` | `sched` | `mint rx:conn -> (cap conn)` |
 | `binaric.chan.tx_close_conn/1` | `tx_close_conn` | `(cap tx:conn)` | `(sum () ((cap tx:conn) i64))` | `sched` | `destroy tx:conn` |
 | `binaric.chan.rx_close_conn/1` | `rx_close_conn` | `(cap rx:conn)` | `(sum () ((cap rx:conn) i64))` | `sched` | `destroy rx:conn` |
 | `binaric.chan.new_listener/1` | `chan_new_listener` | `(cap sched)` | `(cap sched) (sum ((cap tx:listener) (cap rx:listener)) (i64))` | `sched` | `mint sched -> tx:listener, rx:listener` |
-| `binaric.chan.tx_dup_listener/1` | `tx_dup_listener` | `(cap tx:listener)` | `(cap tx:listener) (sum ((cap tx:listener)) (i64))` | `sched` | `mint tx:listener -> tx:listener` |
-| `binaric.chan.send_listener/1` | `chan_send_listener` | `(cap tx:listener) bytes (cap listener)` | `(cap tx:listener) (sum () ((cap listener) i64))` | `sched` | `hand keep tx:listener give listener` |
-| `binaric.chan.recv_listener/1` | `chan_recv_listener` | `(cap rx:listener)` | `(cap rx:listener) (sum (bytes (cap listener)) (i64))` | `sched` | `mint rx:listener -> listener` |
+| `binaric.chan.tx_dup_listener/1` | `tx_dup_listener` | `(cap tx:listener)` | `(cap tx:listener) (sum ((cap tx:listener)) (i64))` | `sched` | `mint tx:listener -> (cap tx:listener)` |
+| `binaric.chan.send_listener/1` | `chan_send_listener` | `(cap tx:listener) bytes (cap listener)` | `(cap tx:listener) (sum () ((cap listener) i64))` | `sched` | `hand keep tx:listener give (cap listener)` |
+| `binaric.chan.recv_listener/1` | `chan_recv_listener` | `(cap rx:listener)` | `(cap rx:listener) (sum (bytes (cap listener)) (i64))` | `sched` | `mint rx:listener -> (cap listener)` |
 | `binaric.chan.tx_close_listener/1` | `tx_close_listener` | `(cap tx:listener)` | `(sum () ((cap tx:listener) i64))` | `sched` | `destroy tx:listener` |
 | `binaric.chan.rx_close_listener/1` | `rx_close_listener` | `(cap rx:listener)` | `(sum () ((cap rx:listener) i64))` | `sched` | `destroy rx:listener` |
 | `binaric.chan.new_file/1` | `chan_new_file` | `(cap sched)` | `(cap sched) (sum ((cap tx:file) (cap rx:file)) (i64))` | `sched` | `mint sched -> tx:file, rx:file` |
-| `binaric.chan.tx_dup_file/1` | `tx_dup_file` | `(cap tx:file)` | `(cap tx:file) (sum ((cap tx:file)) (i64))` | `sched` | `mint tx:file -> tx:file` |
-| `binaric.chan.send_file/1` | `chan_send_file` | `(cap tx:file) bytes (cap file)` | `(cap tx:file) (sum () ((cap file) i64))` | `sched` | `hand keep tx:file give file` |
-| `binaric.chan.recv_file/1` | `chan_recv_file` | `(cap rx:file)` | `(cap rx:file) (sum (bytes (cap file)) (i64))` | `sched` | `mint rx:file -> file` |
+| `binaric.chan.tx_dup_file/1` | `tx_dup_file` | `(cap tx:file)` | `(cap tx:file) (sum ((cap tx:file)) (i64))` | `sched` | `mint tx:file -> (cap tx:file)` |
+| `binaric.chan.send_file/1` | `chan_send_file` | `(cap tx:file) bytes (cap file)` | `(cap tx:file) (sum () ((cap file) i64))` | `sched` | `hand keep tx:file give (cap file)` |
+| `binaric.chan.recv_file/1` | `chan_recv_file` | `(cap rx:file)` | `(cap rx:file) (sum (bytes (cap file)) (i64))` | `sched` | `mint rx:file -> (cap file)` |
 | `binaric.chan.tx_close_file/1` | `tx_close_file` | `(cap tx:file)` | `(sum () ((cap tx:file) i64))` | `sched` | `destroy tx:file` |
 | `binaric.chan.rx_close_file/1` | `rx_close_file` | `(cap rx:file)` | `(sum () ((cap rx:file) i64))` | `sched` | `destroy rx:file` |
 | `binaric.chan.new_child/1` | `chan_new_child` | `(cap sched)` | `(cap sched) (sum ((cap tx:child) (cap rx:child)) (i64))` | `sched` | `mint sched -> tx:child, rx:child` |
-| `binaric.chan.tx_dup_child/1` | `tx_dup_child` | `(cap tx:child)` | `(cap tx:child) (sum ((cap tx:child)) (i64))` | `sched` | `mint tx:child -> tx:child` |
-| `binaric.chan.send_child/1` | `chan_send_child` | `(cap tx:child) bytes (cap child)` | `(cap tx:child) (sum () ((cap child) i64))` | `sched` | `hand keep tx:child give child` |
-| `binaric.chan.recv_child/1` | `chan_recv_child` | `(cap rx:child)` | `(cap rx:child) (sum (bytes (cap child)) (i64))` | `sched` | `mint rx:child -> child` |
+| `binaric.chan.tx_dup_child/1` | `tx_dup_child` | `(cap tx:child)` | `(cap tx:child) (sum ((cap tx:child)) (i64))` | `sched` | `mint tx:child -> (cap tx:child)` |
+| `binaric.chan.send_child/1` | `chan_send_child` | `(cap tx:child) bytes (cap child)` | `(cap tx:child) (sum () ((cap child) i64))` | `sched` | `hand keep tx:child give (cap child)` |
+| `binaric.chan.recv_child/1` | `chan_recv_child` | `(cap rx:child)` | `(cap rx:child) (sum (bytes (cap child)) (i64))` | `sched` | `mint rx:child -> (cap child)` |
 | `binaric.chan.tx_close_child/1` | `tx_close_child` | `(cap tx:child)` | `(sum () ((cap tx:child) i64))` | `sched` | `destroy tx:child` |
 | `binaric.chan.rx_close_child/1` | `rx_close_child` | `(cap rx:child)` | `(sum () ((cap rx:child) i64))` | `sched` | `destroy rx:child` |
 | `binaric.chan.new_tx/1` | `chan_new_tx` | `(cap sched)` | `(cap sched) (sum ((cap tx:tx) (cap rx:tx)) (i64))` | `sched` | `mint sched -> tx:tx, rx:tx` |
-| `binaric.chan.tx_dup_tx/1` | `tx_dup_tx` | `(cap tx:tx)` | `(cap tx:tx) (sum ((cap tx:tx)) (i64))` | `sched` | `mint tx:tx -> tx:tx` |
-| `binaric.chan.send_tx/1` | `chan_send_tx` | `(cap tx:tx) bytes (cap tx)` | `(cap tx:tx) (sum () ((cap tx) i64))` | `sched` | `hand keep tx:tx give tx` |
-| `binaric.chan.recv_tx/1` | `chan_recv_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum (bytes (cap tx)) (i64))` | `sched` | `mint rx:tx -> tx` |
+| `binaric.chan.tx_dup_tx/1` | `tx_dup_tx` | `(cap tx:tx)` | `(cap tx:tx) (sum ((cap tx:tx)) (i64))` | `sched` | `mint tx:tx -> (cap tx:tx)` |
+| `binaric.chan.send_tx/1` | `chan_send_tx` | `(cap tx:tx) bytes (cap tx)` | `(cap tx:tx) (sum () ((cap tx) i64))` | `sched` | `hand keep tx:tx give (cap tx)` |
+| `binaric.chan.recv_tx/1` | `chan_recv_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum (bytes (cap tx)) (i64))` | `sched` | `mint rx:tx -> (cap tx)` |
 | `binaric.chan.tx_close_tx/1` | `tx_close_tx` | `(cap tx:tx)` | `(sum () ((cap tx:tx) i64))` | `sched` | `destroy tx:tx` |
 | `binaric.chan.rx_close_tx/1` | `rx_close_tx` | `(cap rx:tx)` | `(sum () ((cap rx:tx) i64))` | `sched` | `destroy rx:tx` |
 | `binaric.chan.new_rx/1` | `chan_new_rx` | `(cap sched)` | `(cap sched) (sum ((cap tx:rx) (cap rx:rx)) (i64))` | `sched` | `mint sched -> tx:rx, rx:rx` |
-| `binaric.chan.tx_dup_rx/1` | `tx_dup_rx` | `(cap tx:rx)` | `(cap tx:rx) (sum ((cap tx:rx)) (i64))` | `sched` | `mint tx:rx -> tx:rx` |
-| `binaric.chan.send_rx/1` | `chan_send_rx` | `(cap tx:rx) bytes (cap rx)` | `(cap tx:rx) (sum () ((cap rx) i64))` | `sched` | `hand keep tx:rx give rx` |
-| `binaric.chan.recv_rx/1` | `chan_recv_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum (bytes (cap rx)) (i64))` | `sched` | `mint rx:rx -> rx` |
+| `binaric.chan.tx_dup_rx/1` | `tx_dup_rx` | `(cap tx:rx)` | `(cap tx:rx) (sum ((cap tx:rx)) (i64))` | `sched` | `mint tx:rx -> (cap tx:rx)` |
+| `binaric.chan.send_rx/1` | `chan_send_rx` | `(cap tx:rx) bytes (cap rx)` | `(cap tx:rx) (sum () ((cap rx) i64))` | `sched` | `hand keep tx:rx give (cap rx)` |
+| `binaric.chan.recv_rx/1` | `chan_recv_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum (bytes (cap rx)) (i64))` | `sched` | `mint rx:rx -> (cap rx)` |
 | `binaric.chan.tx_close_rx/1` | `tx_close_rx` | `(cap tx:rx)` | `(sum () ((cap tx:rx) i64))` | `sched` | `destroy tx:rx` |
 | `binaric.chan.rx_close_rx/1` | `rx_close_rx` | `(cap rx:rx)` | `(sum () ((cap rx:rx) i64))` | `sched` | `destroy rx:rx` |
-| `binaric.chan.rx_dup_conn/1` | `rx_dup_conn` | `(cap rx:conn)` | `(cap rx:conn) (sum ((cap rx:conn)) (i64))` | `sched` | `mint rx:conn -> rx:conn` |
-| `binaric.chan.rx_dup_listener/1` | `rx_dup_listener` | `(cap rx:listener)` | `(cap rx:listener) (sum ((cap rx:listener)) (i64))` | `sched` | `mint rx:listener -> rx:listener` |
-| `binaric.chan.rx_dup_file/1` | `rx_dup_file` | `(cap rx:file)` | `(cap rx:file) (sum ((cap rx:file)) (i64))` | `sched` | `mint rx:file -> rx:file` |
-| `binaric.chan.rx_dup_child/1` | `rx_dup_child` | `(cap rx:child)` | `(cap rx:child) (sum ((cap rx:child)) (i64))` | `sched` | `mint rx:child -> rx:child` |
-| `binaric.chan.rx_dup_tx/1` | `rx_dup_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum ((cap rx:tx)) (i64))` | `sched` | `mint rx:tx -> rx:tx` |
-| `binaric.chan.rx_dup_rx/1` | `rx_dup_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum ((cap rx:rx)) (i64))` | `sched` | `mint rx:rx -> rx:rx` |
+| `binaric.chan.rx_dup_conn/1` | `rx_dup_conn` | `(cap rx:conn)` | `(cap rx:conn) (sum ((cap rx:conn)) (i64))` | `sched` | `mint rx:conn -> (cap rx:conn)` |
+| `binaric.chan.rx_dup_listener/1` | `rx_dup_listener` | `(cap rx:listener)` | `(cap rx:listener) (sum ((cap rx:listener)) (i64))` | `sched` | `mint rx:listener -> (cap rx:listener)` |
+| `binaric.chan.rx_dup_file/1` | `rx_dup_file` | `(cap rx:file)` | `(cap rx:file) (sum ((cap rx:file)) (i64))` | `sched` | `mint rx:file -> (cap rx:file)` |
+| `binaric.chan.rx_dup_child/1` | `rx_dup_child` | `(cap rx:child)` | `(cap rx:child) (sum ((cap rx:child)) (i64))` | `sched` | `mint rx:child -> (cap rx:child)` |
+| `binaric.chan.rx_dup_tx/1` | `rx_dup_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum ((cap rx:tx)) (i64))` | `sched` | `mint rx:tx -> (cap rx:tx)` |
+| `binaric.chan.rx_dup_rx/1` | `rx_dup_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum ((cap rx:rx)) (i64))` | `sched` | `mint rx:rx -> (cap rx:rx)` |
 
 ## Peripheral
 

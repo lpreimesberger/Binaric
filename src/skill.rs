@@ -434,7 +434,7 @@ fn format_cap_law(law: CapLaw) -> String {
     match law {
         CapLaw::Preserve => "`preserve`".to_string(),
         CapLaw::MintDerived { parent, child } => {
-            format!("`mint {} -> {}`", parent.name(), child.name())
+            format!("`mint {} -> {}`", parent.name(), format_type(&child))
         }
         CapLaw::MintDerived2 { parent, children } => format!(
             "`mint {} -> {}, {}`",
@@ -443,7 +443,9 @@ fn format_cap_law(law: CapLaw) -> String {
             children[1].name()
         ),
         CapLaw::Destroy { target } => format!("`destroy {}`", target.name()),
-        CapLaw::Hand { keep, give } => format!("`hand keep {} give {}`", keep.name(), give.name()),
+        CapLaw::Hand { keep, give } => {
+            format!("`hand keep {} give {}`", keep.name(), format_type(&give))
+        }
     }
 }
 

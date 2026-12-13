@@ -157,7 +157,7 @@ fn v10_ir_codes_names_laws_and_effects() {
         BedrockId::ProcSpawn.cap_law(),
         CapLaw::MintDerived {
             parent: ResourceId::Proc,
-            child: ResourceId::Child,
+            child: Type::Cap(ResourceId::Child),
         }
     );
     assert_eq!(

@@ -275,7 +275,7 @@ fn v11_contract_names_codes_laws_and_effects() {
         send_after.cap_law(),
         CapLaw::Hand {
             keep: ResourceId::Mono,
-            give: ResourceId::Tx,
+            give: Type::Cap(ResourceId::Tx),
         }
     );
     assert_eq!(
@@ -334,7 +334,7 @@ fn v11_contract_names_codes_laws_and_effects() {
         rx_dup.cap_law(),
         CapLaw::MintDerived {
             parent: ResourceId::Rx,
-            child: ResourceId::Rx,
+            child: Type::Cap(ResourceId::Rx),
         }
     );
     assert_eq!(rx_dup.input_types(), vec![Type::Cap(ResourceId::Rx)]);
@@ -369,7 +369,7 @@ fn v11_contract_names_codes_laws_and_effects() {
             id.cap_law(),
             CapLaw::MintDerived {
                 parent: rx.clone(),
-                child: rx.clone()
+                child: Type::Cap(rx.clone())
             }
         );
         assert_eq!(id.input_types(), vec![Type::Cap(rx.clone())]);
@@ -410,21 +410,21 @@ fn v11_contract_names_codes_laws_and_effects() {
             ChanCarryOp::TxDup,
             CapLaw::MintDerived {
                 parent: tx.clone(),
-                child: tx.clone(),
+                child: Type::Cap(tx.clone()),
             },
         ),
         (
             ChanCarryOp::Send,
             CapLaw::Hand {
                 keep: tx.clone(),
-                give: ResourceId::Conn,
+                give: Type::Cap(ResourceId::Conn),
             },
         ),
         (
             ChanCarryOp::Recv,
             CapLaw::MintDerived {
                 parent: rx.clone(),
-                child: ResourceId::Conn,
+                child: Type::Cap(ResourceId::Conn),
             },
         ),
         (ChanCarryOp::TxClose, CapLaw::Destroy { target: tx.clone() }),

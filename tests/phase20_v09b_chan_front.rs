@@ -211,7 +211,7 @@ fn v09b_ir_codes_names_laws_and_effects() {
         BedrockId::TxDup.cap_law(),
         CapLaw::MintDerived {
             parent: ResourceId::Tx,
-            child: ResourceId::Tx,
+            child: Type::Cap(ResourceId::Tx),
         }
     );
     assert_eq!(

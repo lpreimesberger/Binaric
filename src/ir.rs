@@ -1035,7 +1035,7 @@ pub enum CapLaw {
     Preserve,
     MintDerived {
         parent: ResourceId,
-        child: ResourceId,
+        child: Type,
     },
     /// Like `MintDerived`, but the success arm carries two children, in order (v0.9b
     /// `chan_new`: `Sched -> (Tx, Rx)`).
@@ -1051,7 +1051,7 @@ pub enum CapLaw {
     /// failure the arm hands it back with the errno, so a failed hand-off never loses authority.
     Hand {
         keep: ResourceId,
-        give: ResourceId,
+        give: Type,
     },
 }
 
@@ -1582,11 +1582,11 @@ impl BedrockId {
             | BedrockId::ChildKill => CapLaw::Preserve,
             BedrockId::ProcSpawn => CapLaw::MintDerived {
                 parent: ResourceId::Proc,
-                child: ResourceId::Child,
+                child: Type::Cap(ResourceId::Child),
             },
             BedrockId::ChanSendAfter => CapLaw::Hand {
                 keep: ResourceId::Mono,
-                give: ResourceId::Tx,
+                give: Type::Cap(ResourceId::Tx),
             },
             &BedrockId::ChanCarry(op, c) => {
                 let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
@@ -1597,16 +1597,16 @@ impl BedrockId {
                     },
                     ChanCarryOp::TxDup => CapLaw::MintDerived {
                         parent: tx.clone(),
-                        child: tx,
+                        child: Type::Cap(tx),
                     },
                     ChanCarryOp::Send => CapLaw::Hand {
                         keep: tx,
-                        give: c.resource(),
+                        give: Type::Cap(c.resource()),
                     },
                     // The success arm is `(Bytes, Cap<F>)`: copies before the child.
                     ChanCarryOp::Recv => CapLaw::MintDerived {
                         parent: rx,
-                        child: c.resource(),
+                        child: Type::Cap(c.resource()),
                     },
                     ChanCarryOp::TxClose => CapLaw::Destroy { target: tx },
                     ChanCarryOp::RxClose => CapLaw::Destroy { target: rx },
@@ -1614,7 +1614,7 @@ impl BedrockId {
             }
             BedrockId::RxDupOf(c) => CapLaw::MintDerived {
                 parent: ResourceId::RxOf(*c),
-                child: ResourceId::RxOf(*c),
+                child: Type::Cap(ResourceId::RxOf(*c)),
             },
             // The success arm carries the exit status (a copy value), not `()`.
             BedrockId::ChildWait => CapLaw::Destroy {
@@ -1626,11 +1626,11 @@ impl BedrockId {
             },
             BedrockId::TxDup => CapLaw::MintDerived {
                 parent: ResourceId::Tx,
-                child: ResourceId::Tx,
+                child: Type::Cap(ResourceId::Tx),
             },
             BedrockId::RxDup => CapLaw::MintDerived {
                 parent: ResourceId::Rx,
-                child: ResourceId::Rx,
+                child: Type::Cap(ResourceId::Rx),
             },
             BedrockId::TxClose => CapLaw::Destroy {
                 target: ResourceId::Tx,
@@ -1640,7 +1640,7 @@ impl BedrockId {
             },
             BedrockId::TlsConnect | BedrockId::TlsAccept => CapLaw::MintDerived {
                 parent: ResourceId::Conn,
-                child: ResourceId::Tls,
+                child: Type::Cap(ResourceId::Tls),
             },
             BedrockId::TlsClose => CapLaw::Destroy {
                 target: ResourceId::Tls,
@@ -1683,47 +1683,47 @@ impl BedrockId {
             },
             BedrockId::FsOpen => CapLaw::MintDerived {
                 parent: ResourceId::FsRoot,
-                child: ResourceId::File,
+                child: Type::Cap(ResourceId::File),
             },
             BedrockId::FsSubdir => CapLaw::MintDerived {
                 parent: ResourceId::FsRoot,
-                child: ResourceId::FsRoot,
+                child: Type::Cap(ResourceId::FsRoot),
             },
             BedrockId::NetConnect => CapLaw::MintDerived {
                 parent: ResourceId::Net,
-                child: ResourceId::Conn,
+                child: Type::Cap(ResourceId::Conn),
             },
             BedrockId::NetListen => CapLaw::MintDerived {
                 parent: ResourceId::Net,
-                child: ResourceId::Listener,
+                child: Type::Cap(ResourceId::Listener),
             },
             BedrockId::NetAccept => CapLaw::MintDerived {
                 parent: ResourceId::Listener,
-                child: ResourceId::Conn,
+                child: Type::Cap(ResourceId::Conn),
             },
             BedrockId::NetRestrict => CapLaw::MintDerived {
                 parent: ResourceId::Net,
-                child: ResourceId::NetScoped,
+                child: Type::Cap(ResourceId::NetScoped),
             },
             BedrockId::NetScopedConnect => CapLaw::MintDerived {
                 parent: ResourceId::NetScoped,
-                child: ResourceId::Conn,
+                child: Type::Cap(ResourceId::Conn),
             },
             BedrockId::KeygenMlDsa87 => CapLaw::MintDerived {
                 parent: ResourceId::KeyRng,
-                child: ResourceId::Key(KeyAlg::MlDsa87),
+                child: Type::Cap(ResourceId::Key(KeyAlg::MlDsa87)),
             },
             BedrockId::KeygenEd25519 => CapLaw::MintDerived {
                 parent: ResourceId::KeyRng,
-                child: ResourceId::Key(KeyAlg::Ed25519),
+                child: Type::Cap(ResourceId::Key(KeyAlg::Ed25519)),
             },
             BedrockId::KeygenAes256Gcm => CapLaw::MintDerived {
                 parent: ResourceId::KeyRng,
-                child: ResourceId::Key(KeyAlg::Aes256Gcm),
+                child: Type::Cap(ResourceId::Key(KeyAlg::Aes256Gcm)),
             },
             BedrockId::KeygenHmacSha256 => CapLaw::MintDerived {
                 parent: ResourceId::KeyRng,
-                child: ResourceId::Key(KeyAlg::HmacSha256),
+                child: Type::Cap(ResourceId::Key(KeyAlg::HmacSha256)),
             },
         }
     }
@@ -2093,7 +2093,9 @@ impl BedrockId {
                 Type::I64,
             ],
             BedrockId::ChildWait => vec![child_wait_sum()],
-            BedrockId::ChanSendAfter => vec![Type::Cap(ResourceId::Mono), hand_sum(ResourceId::Tx)],
+            BedrockId::ChanSendAfter => {
+                vec![Type::Cap(ResourceId::Mono), hand_sum(Type::Cap(ResourceId::Tx))]
+            }
             &BedrockId::ChanCarry(op, c) => {
                 let (tx, rx) = (ResourceId::TxOf(c), ResourceId::RxOf(c));
                 match op {
@@ -2102,7 +2104,7 @@ impl BedrockId {
                         Type::Sum(vec![vec![Type::Cap(tx), Type::Cap(rx)], vec![Type::I64]]),
                     ],
                     ChanCarryOp::TxDup => vec![Type::Cap(tx.clone()), open_sum(tx)],
-                    ChanCarryOp::Send => vec![Type::Cap(tx), hand_sum(c.resource())],
+                    ChanCarryOp::Send => vec![Type::Cap(tx), hand_sum(Type::Cap(c.resource()))],
                     ChanCarryOp::Recv => vec![Type::Cap(rx), carry_recv_sum(c)],
                     ChanCarryOp::TxClose => vec![close_sum(tx)],
                     ChanCarryOp::RxClose => vec![close_sum(rx)],
@@ -2236,10 +2238,15 @@ impl BedrockId {
                         .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
                     "MintDerived BedrockId::{self:?} cannot accept linear sum inputs"
                 );
+                // The minted child is the only added capability: outputs == inputs + child.
+                let mut want_outputs = Program::linear_multiset(&inputs);
+                for (res, n) in Program::linear_multiset(&[child.clone()]) {
+                    *want_outputs.entry(res).or_insert(0) += n;
+                }
                 assert_eq!(
-                    Program::linear_multiset(&inputs),
                     Program::linear_multiset(&outputs),
-                    "MintDerived BedrockId::{self:?} must fork and return parent cap"
+                    want_outputs,
+                    "MintDerived BedrockId::{self:?} must fork and return parent cap, minting {child:?}"
                 );
                 let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
                     .iter()
@@ -2260,24 +2267,18 @@ impl BedrockId {
                     "MintDerived BedrockId::{self:?} sum must have 2 variants"
                 );
                 // The success arm is the child plus copy values on either side (`keygen`'s
-                // public key after it, v0.11 `chan_recv_F`'s message bytes before it).
-                let mut want_child = BTreeMap::new();
-                want_child.insert(child.clone(), 1usize);
+                // public key after it, v0.11 `chan_recv_F`'s message bytes before it). With
+                // `child` widened to a `Type` (v0.13), the multiset check is recursive: a
+                // linear `Sum` child contributes the union of its arms.
                 assert_eq!(
                     Program::linear_multiset(&variants[0]),
-                    want_child,
+                    Program::linear_multiset(&[child.clone()]),
                     "MintDerived BedrockId::{self:?} success arm must contain {child:?}"
                 );
                 assert_eq!(
                     variants[0].iter().filter(|t| t.is_linear()).count(),
-                    1,
+                    usize::from(child.is_linear()),
                     "MintDerived BedrockId::{self:?} success arm may hold only copies besides {child:?}"
-                );
-                assert!(
-                    !variants[0]
-                        .iter()
-                        .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
-                    "MintDerived BedrockId::{self:?} success arm cannot nest linear sums"
                 );
                 assert!(
                     variants[1].iter().all(|t| !t.is_linear()),
@@ -2295,10 +2296,15 @@ impl BedrockId {
                         .any(|t| matches!(t, Type::Sum(_)) && t.is_linear()),
                     "MintDerived2 BedrockId::{self:?} cannot accept linear sum inputs"
                 );
+                // The two minted children are the only added capabilities.
+                let mut want_outputs = Program::linear_multiset(&inputs);
+                for child in [children[0].clone(), children[1].clone()] {
+                    *want_outputs.entry(child).or_insert(0) += 1;
+                }
                 assert_eq!(
-                    Program::linear_multiset(&inputs),
                     Program::linear_multiset(&outputs),
-                    "MintDerived2 BedrockId::{self:?} must fork and return parent cap"
+                    want_outputs,
+                    "MintDerived2 BedrockId::{self:?} must fork and return parent cap, minting {children:?}"
                 );
                 let linear_sums: Vec<&Vec<Vec<Type>>> = outputs
                     .iter()
@@ -2359,14 +2365,14 @@ impl BedrockId {
                 assert!(
                     n >= 2
                         && inputs[0] == Type::Cap(keep.clone())
-                        && inputs[n - 1] == Type::Cap(give.clone())
+                        && inputs[n - 1] == give.clone()
                         && inputs[1..n - 1].iter().all(|t| !t.is_linear()),
-                    "Hand BedrockId::{self:?} inputs must be (Cap({keep:?}), copies..., Cap({give:?}))"
+                    "Hand BedrockId::{self:?} inputs must be (Cap({keep:?}), copies..., {give:?})"
                 );
                 assert_eq!(
                     outputs,
                     vec![Type::Cap(keep.clone()), hand_sum(give.clone())],
-                    "Hand BedrockId::{self:?} outputs must be (Cap({keep:?}), Sum[(), (Cap({give:?}), I64)])"
+                    "Hand BedrockId::{self:?} outputs must be (Cap({keep:?}), Sum[(), ({give:?}, I64)])"
                 );
             }
         }
@@ -2474,9 +2480,9 @@ pub fn child_wait_sum() -> Type {
     ])
 }
 
-/// The v0.11 `Hand` result: `Sum[(), (Cap<give>, I64 err)]` (the shape of a close).
-pub fn hand_sum(give: ResourceId) -> Type {
-    Type::Sum(vec![vec![], vec![Type::Cap(give), Type::I64]])
+/// The v0.11 `Hand` result: `Sum[(), (give, I64 err)]` (the shape of a close).
+pub fn hand_sum(give: Type) -> Type {
+    Type::Sum(vec![vec![], vec![give, Type::I64]])
 }
 
 /// The v0.11 `chan_recv_F` result: `Sum[(Bytes, Cap<F>), (I64 err)]`.
@@ -3153,9 +3159,7 @@ impl Program {
     pub fn linear_multiset(types: &[Type]) -> BTreeMap<ResourceId, usize> {
         let mut counts = BTreeMap::new();
         for ty in types {
-            if let Type::Cap(res) = ty {
-                *counts.entry(res.clone()).or_insert(0) += 1;
-            }
+            add_to_linear_multiset(ty, &mut counts);
         }
         counts
     }
@@ -3235,5 +3239,23 @@ impl Program {
             }
         }
         out
+    }
+}
+
+/// Accumulates the capability multiset of a single type, descending into `Type::Sum`
+/// variants so a linear `Sum` message contributes the union of its arms (v0.13).
+fn add_to_linear_multiset(ty: &Type, counts: &mut BTreeMap<ResourceId, usize>) {
+    match ty {
+        Type::Cap(res) => {
+            *counts.entry(res.clone()).or_insert(0) += 1;
+        }
+        Type::Sum(variants) => {
+            for variant in variants {
+                for t in variant {
+                    add_to_linear_multiset(t, counts);
+                }
+            }
+        }
+        _ => {}
     }
 }

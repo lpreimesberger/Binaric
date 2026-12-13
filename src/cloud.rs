@@ -885,6 +885,29 @@ pub fn serve_http(
     known_names: Option<&BTreeMap<SubgraphHash, String>>,
     config: ServeConfig,
 ) -> Result<(), String> {
+    let listener = TcpListener::bind((config.host.as_str(), config.port))
+        .map_err(|e| format!("failed to bind {}:{}: {e}", config.host, config.port))?;
+    serve_http_on(
+        listener,
+        root,
+        root_name,
+        backing_resolver,
+        known_names,
+        config,
+    )
+}
+
+/// `serve_http` on an already-bound listener. Callers that reserve a port up front (so a
+/// client can connect to it without a bind/rebind race) bind the listener themselves and
+/// pass it here; the `host`/`port` in `config` are then unused for binding.
+pub fn serve_http_on(
+    listener: TcpListener,
+    root: CommittedProgram,
+    root_name: Option<&str>,
+    backing_resolver: &dyn SubgraphResolver,
+    known_names: Option<&BTreeMap<SubgraphHash, String>>,
+    config: ServeConfig,
+) -> Result<(), String> {
     let mut runtime = CloudRuntime::new(
         root,
         root_name,
@@ -897,8 +920,6 @@ pub fn serve_http(
 
     check_policy(runtime.cbom(), config.allow, config.deny)?;
 
-    let listener = TcpListener::bind((config.host.as_str(), config.port))
-        .map_err(|e| format!("failed to bind {}:{}: {e}", config.host, config.port))?;
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {e}"))?;
@@ -1127,9 +1148,10 @@ mod tests {
         let hashes = init_cloud_demo_store(&store).unwrap();
         let api_prog = store.get(hashes.api_handler).unwrap();
 
+        // Reserve the port once and hand the bound listener to the server thread, so there
+        // is no window where the port is free and could be taken by another process.
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
 
         let store_path = dir.path.clone();
         let handle = std::thread::spawn(move || {
@@ -1137,7 +1159,8 @@ mod tests {
             let prog = st.get(hashes.api_handler).unwrap();
             let mut secrets = BTreeMap::new();
             secrets.insert("API_KEY".to_string(), "tok42".to_string());
-            serve_http(
+            serve_http_on(
+                listener,
                 prog,
                 Some("api_handler"),
                 &st,

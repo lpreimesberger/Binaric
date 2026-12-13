@@ -2781,16 +2781,19 @@ impl HostEnv for OsHost {
         let Some(stdin) = c.stdin.as_mut() else {
             return Err(EPIPE);
         };
-        if data.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            match stdin.write(data) {
-                Ok(n) => return Ok(n as i64),
+        // A pipe `write` may return fewer bytes than asked (a signal can interrupt it after
+        // partial progress); keep going until everything is written, so a short write is
+        // never reported as the full count.
+        let mut written = 0usize;
+        while written < data.len() {
+            match stdin.write(&data[written..]) {
+                Ok(0) => return Err(EPIPE),
+                Ok(n) => written += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(errno_of(&e)),
             }
         }
+        Ok(written as i64)
     }
 
     /// Closing an already-closed stdin is a no-op success.

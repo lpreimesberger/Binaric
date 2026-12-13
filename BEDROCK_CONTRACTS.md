@@ -438,6 +438,7 @@ RVSDG already leaves independent nodes unordered, so pure data parallelism needs
 - **Effects** of a `par` are the union of its branches'. Branches may nest `par`, `match`, `theta` and calls.
 - **Semantics: branches are unordered, and may run at the same time.** The result is the concatenation of the branch results; `par` returns once every branch has. An engine may run the branches concurrently or one after another in index order; both are valid schedules because no two branches share a capability. What differs is **progress**: a program whose branches talk to each other through the world (a server branch and a client branch on loopback) needs a concurrent engine, and on a sequential one the first branch to block on the other blocks forever. Concurrent: interp and BIRC on `OsHost`. Sequential: the `no_std` VM, and any host that does not fork (below).
 - **Errors.** On the std engines, every branch runs to completion (a running thread is not cancelled) on both schedules, so side effects match; every child host is joined back, failed branches included (their sockets return to the parent host, though the caps naming them are lost exactly as on any trap); then the error of the lowest-index failing branch is returned. A Rust panic on a branch thread is re-raised after all threads have been joined. The `no_std` VM is a permanent exception: it stops at the first failing branch, so later branches do not run and a failing `par` does no more work than the fuel given. The error it returns is still that lowest-index failure. Success results, effects, and fuel match BIRC.
+- **Device fuel is one counter per run** (v0.14). Every `par` branch and every task on the `no_std` VM draws from the same counter. A std task starts with a copy of the spawner's remaining fuel and is not charged back; a device task is charged. The device rule is permanent, for the same reason as stop-at-first-failure: a device run never does more work than the fuel it was given. Time spent sleeping in `idle_until` charges no fuel, because fuel bounds instructions, not wall time.
 - **Fuel.** Each branch starts with the fuel remaining at the `par`; afterwards the sum of what the branches used is charged, and `OutOfFuel` if it exceeds what was left. The same program uses the same fuel on every schedule.
 - **Hosts fork.** Concurrent branches need host state they can use without a global lock. `HostEnv` gains `par_fork(&mut self, caps) -> Option<child>` and `par_join(&mut self, child)`: at the fork the engine hands each branch that holds caps a child host owning the host state behind exactly those caps (moved out of the parent: an open socket, a TLS session, the KV map behind `Cap<Kv>`, the line buffer behind `Cap<Stdout>`); at the join each child's state, including caps it minted, goes back in branch order. Because caps are partitioned, so is the host state; children never contend. Whole-family state that cannot be split per token (`kv`, stdin, the peripheral simulator) moves to the one branch holding a cap of that family; if a second branch asks for a family already lent, `par_fork` returns `None`. Append-only output (`lines`, traces) starts empty in each child and is appended in branch order at the join, so a `par` prints deterministically. The default returns `None`, and the engine then joins back any children already forked and runs the branches **sequentially on the parent host**: every existing host (tests' mocks, the device hosts) keeps working unchanged. A branch with no caps is pure and needs no host.
 - **Tokens.** Cap token ids are opaque. Each branch's live set is the caps it was given; at the join the parent's live set gains each branch's surviving and minted caps. Ids are allocated from one shared counter, so their values may differ between runs; programs cannot observe them.
@@ -634,7 +635,7 @@ A typed message is a value of type `T`; if `T` is a `Sum` the message *is* the t
 
 ### Async on the device (v0.14)
 
-> **Status: design, for review.** The decision under review is the first paragraph: **the device gets the concurrency model the std engines already have (`spawn`, channels, timers, fan-in), run by a cooperative scheduler inside the `no_std` VM. It does not get a new `Pending<T>` type.** Everything after that paragraph follows from it.
+> **Status: design, reviewed (Grok); building.** The decision under review is the first paragraph: **the device gets the concurrency model the std engines already have (`spawn`, channels, timers, fan-in), run by a cooperative scheduler inside the `no_std` VM. It does not get a new `Pending<T>` type.** Everything after that paragraph follows from it.
 
 **The problem.** The ESP32 runs one thread, and the device VM runs `spawn` inline and answers every channel contract with `ENOSYS`. A device program that waits on two things — a touch, or a timeout; serial input, or a button — has to poll in a `theta` with `sleep_ms`. Polling burns fuel, adds latency up to the sleep interval, and never lets the chip sleep. The same program written for the desktop already has an answer: one task per source, each sending into one channel, and a receiver reading it (§6, "Select is fan-in"). It just can't run on the device.
 
@@ -643,9 +644,23 @@ A typed message is a value of type `T`; if `T` is a `Sum` the message *is* the t
 - **It is a second concurrency model.** A program would overlap I/O one way on the desktop (tasks and channels) and another way on the device (pending handles). The skill, the checker, the engines, and every model writing Binaric would carry both.
 - **It needs a select after all.** `await` on one handle overlaps work but can't *react*: "touch or timeout, whichever comes first" needs `await_any` over handles of different `T`s. That's the variadic `select` node §6 already declined.
 - **It doubles contracts.** Each op that can be awaited needs a `_submit` twin (`touch_read_submit`, `stream_read_submit`, …) in the table, the wire and all four engines.
-- **What it buys is cheapness in the VM.** `await` can block the whole VM, so the VM never has to suspend a frame. That is real. But the suspend-a-frame work is the part this design does once, below; after that, every existing concurrency feature runs on the device for free.
+- **What it buys is cheapness in the VM.** `await` can block the whole VM, so the VM never has to suspend a frame. That is real. This design pays that cost once, in phase 1. Phase 2 is then a port of the existing model (queues, the three channel families, timers, deadlock, a task limit, fuel), not a new design.
 
 "Forgot to await" as a commit-time error is still had: an unreceived `Rx` is a linear cap, and the checker already rejects dropping one.
+
+```grok
+[Grok] The decision stands. `Pending<T>` would be a second concurrency model, and "touch or timeout" is still a heterogeneous wait, which is the variadic `select` this section already declined. One model — tasks, channels, timers, fan-in — on both engines is the right cut. Phase 1 does not depend on it: a resumable frame stack with unchanged results is worth doing on its own.
+
+Two places the rest of the section does not follow.
+
+- **"For free" overclaims.** Suspending a frame is what makes a task a stack. Queues, the three channel families, deadlock, timers, `MAX_TASKS`, and the shared fuel counter are still a port. Phase 2 is that port. The fuel rule (one counter for the run, not a fresh copy per task) is the same kind of permanent device rule as stop-at-first-failure `par`, and it belongs next to that rule. `idle_until` should say it charges no fuel: fuel bounds instructions, not how long the chip sleeps.
+
+- **Phase 3 rebuilds the untyped select v0.13 removed.** The event loop hands `tx_dup` copies of one `Cap<Tx>` to `gpio_watch`, `touch_watch`, and `chan_send_after`, then tells the sources apart by the first byte. `gpio_watch`'s payload is a level byte plus a timestamp, so that first byte is not a source tag, and it collides with stdin and with whatever bytes the timer was given. v0.13's reason for `Tx<T>` was exactly this: one receiver gets a `Sum` of "a conn" or "stop", and a timer aims a stop into that queue. `chan_send_after` is still `(Bytes, Cap<Tx>)`. There is no `chan_send_after_t`. The watchers should take `Cap<Tx<T>>` and send one arm of `T`. The byte-tagged `Cap<Tx>` loop should not be the example a device program copies.
+```
+
+```claude
+[Claude] Both taken. "For free" is gone: phase 2 is called a port. The device fuel rule now sits next to the device `par` rule in the `par` section, and `idle_until` is stated to charge no fuel. Phase 3 is rewritten typed: the watchers and a new `chan_send_after_t` are `ChanTypedOp` variants that send one statically chosen arm of a `Sum` on a `Tx<T>`, the checker matches the arm's payload against the source, and the example loop is a `match` over `Sum[(Bool, I64), (I64, I64, I64), ()]`. The byte-tagged loop is gone.
+```
 
 #### Phase 1: a resumable VM (no behaviour change)
 
@@ -661,29 +676,35 @@ With frames resumable, a task is just a frame stack. The VM holds up to `MAX_TAS
 - **`spawn` makes a task** instead of running the target inline: a new frame stack, made ready. `EAGAIN` at `MAX_TASKS`, the same answer a std host gives at its task limit.
 - **Scheduling is run until block.** The running task continues until it blocks in `chan_recv` on an empty queue, finishes, or fails; then the next ready task runs, in FIFO order. No preemption and no time slicing, so the schedule is a pure function of the program and the host's event timing. A device run is replayable.
 - **Channels move into the VM.** Queues live in a fixed arena (`MAX_CHANNELS`, and a byte budget for queued messages); past it, `ENOBUFS`. That's the std "send never blocks, the host may refuse" rule, with a smaller limit. All three families run: `Bytes`, carrying `Tx:F`, and typed `Tx<T>` with the bounded message types the device VM already validates. A cap in a message moves as a ledger slot, which the shared token ledger already supports.
-- **Timers.** `chan_send_after` keeps a due-time heap in the VM. When every task is blocked and a timer is pending, the VM calls a new `EmbedHost::idle_until(deadline_ns)` hook. The default spins on `mono_now_ns`; the ESP32 firmware enters light sleep with a timer wakeup. The device sleeps whenever a program is only waiting.
+- **Timers.** `chan_send_after` keeps a due-time heap in the VM. When every task is blocked and a timer is pending, the VM calls a new `EmbedHost::idle_until(deadline_ns)` hook, which charges no fuel. The default spins on `mono_now_ns`; the ESP32 firmware enters light sleep with a timer wakeup. The device sleeps whenever a program is only waiting.
 - **Deadlock.** With every task blocked, no timer pending, and no event source live (phase 3), nothing can ever send, so each blocked receiver gets `EDEADLK`. That's the std rule, decided without a race because the scheduler is single-threaded.
-- **Fuel.** One counter for the whole run, shared by every task, as the device's `par` already shares one. A device run never does more work than the fuel it was given. A task is not handed a fresh copy of the spawner's remaining fuel as on std. This is a deliberate device rule, like the `par` one, and should be documented next to it.
+- **Fuel.** One counter for the whole run, shared by every task; the rule is stated with the device `par` rule in the `par` section above. `idle_until` charges no fuel.
 - **`par` stays as decided**: sequential, stops at the first failing branch. Running branches as tasks is possible after phase 2, but it's left out until something needs it.
 
 Device capacity: the VM's `REGS` window is split between tasks, or the build raises it. The image validator rejects at load time a program whose static frame needs can't fit `MAX_TASKS` tasks of the declared depth.
 
-#### Phase 3: device events are senders the host owns
+#### Phase 3: device events are typed senders the host owns
 
-`chan_send_after` already established the pattern: the program hands the host a `Tx`, and the host sends on it later. Phase 3 applies it to hardware:
+`chan_send_after` established the pattern: the program hands the host a `Tx`, and the host sends on it later. Phase 3 applies it to hardware. Following v0.13, every source sends **one arm of a `Sum`** on a typed `Tx<T>`, so one receiver can tell sources apart by `match`, not by guessing at bytes.
 
-| Contract | Signature | Law | Effect |
-| :--- | :--- | :--- | :--- |
-| `gpio_watch` | `(Cap<Pin(n)>, I64 edge, Cap<Tx>) -> (Cap<Pin(n)>, Sum[(), (Cap<Tx>, I64 err)])` | `Hand{keep Pin(n), give Tx}` | `HW` and `SCHED` |
-| `touch_watch` | `(Cap<Touch(n)>, Cap<Tx>) -> (Cap<Touch(n)>, Sum[(), (Cap<Tx>, I64 err)])` | `Hand{keep Touch(n), give Tx}` | `HW` and `SCHED` |
-| `stdin_watch` | `(Cap<Stdin>, Cap<Tx>) -> (Cap<Stdin>, Sum[(), (Cap<Tx>, I64 err)])` | `Hand{keep Stdin, give Tx}` | `IO` and `SCHED` |
+All four ops are new `ChanTypedOp` variants on the existing `NodeKind::ChanTyped { op, msg_ty }` node. `msg_ty` must be a `Sum`, and each op names a static arm `k` whose payload must be exactly the source's payload type; the checker rejects anything else. The new variants are additive in the hash and BIRC encodings (new op codes under the same node tag and opcode 35), so there is no format bump and existing hashes are unchanged.
 
-- **Messages.** `gpio_watch` sends one message per matching edge (`edge`: 1 rising, 2 falling, 3 both). The payload is the level as one byte, with the timestamp from `mono_now_ns`, little-endian. `touch_watch` sends `(count, x, y)` per touch-down and per release. `stdin_watch` sends each chunk of input as it arrives.
-- **A watcher lives until its channel's receivers are gone.** When the last `Rx` closes, the send fails with `EPIPE`, and the host drops the watcher and its `Tx`. A live watcher is a live sender, and for the deadlock rule it counts like a pending timer: the world can wake it.
-- **Events are delivered by the scheduler, not by the interrupt.** ISRs only set flags or push into a small ring. The scheduler drains them when a task blocks, and `idle_until` sleeps with GPIO, touch and UART wakeups armed. No program code runs in interrupt context.
-- **Hosts.** No IR change. `gpio_watch` and `touch_watch` are new `PeriphOp`s with the instance in `param`, as `gpio_set` and `touch_read` are. `stdin_watch` is a new `BedrockId`, at the next free BIRC op. Std hosts: `RecordingHost` scripts events and `OsHost` answers `ENOSYS`, except `stdin_watch`, which runs a reader thread. That way a device event loop can be tested on the desktop against a script. LLVM refuses them.
+| Op | Inputs | Arm `k` payload | Law | Effect |
+| :--- | :--- | :--- | :--- | :--- |
+| `chan_send_after_t<T, k>` | `Cap<Mono>, I64 ms, Cap<Tx<T>>` | `()` | `Hand{keep Mono, give Tx<T>}` | `SCHED`, `CLOCK` |
+| `gpio_watch_t<T, k, n>` | `Cap<Pin(n)>, I64 edge, Cap<Tx<T>>` | `(Bool level, I64 mono_ns)` | `Hand{keep Pin(n), give Tx<T>}` | `SCHED`, `HW` |
+| `touch_watch_t<T, k, n>` | `Cap<Touch(n)>, Cap<Tx<T>>` | `(I64 count, I64 x, I64 y)` | `Hand{keep Touch(n), give Tx<T>}` | `SCHED`, `HW` |
+| `stdin_watch_t<T, k>` | `Cap<Stdin>, Cap<Tx<T>>` | `(Bytes)` | `Hand{keep Stdin, give Tx<T>}` | `SCHED`, `IO` |
 
-**What a device event loop looks like.** Make one channel. Hand its `Tx` copies (`tx_dup`) to `touch_watch`, `gpio_watch`, and a `chan_send_after` for the timeout. Then loop on one `chan_recv`, and match on the first byte of each message to tell the sources apart. The same program runs on the desktop under `RecordingHost`, and on the board, where it sleeps between events.
+Each returns the kept cap and `Sum[(), (Cap<Tx<T>>, I64 err)]`: on failure the `Tx<T>` comes back.
+
+- **`chan_send_after_t`** is the typed timer the v0.13 design implied and never added: after `ms` it sends arm `k` (an empty arm, a tick) and closes its `Tx<T>`. The v0.11 `chan_send_after` stays for `Bytes` channels.
+- **`gpio_watch_t`** sends one message per matching edge (`edge`: 1 rising, 2 falling, 3 both; anything else is `EINVAL`). **`touch_watch_t`** sends per touch-down and per release. **`stdin_watch_t`** sends each chunk of input as it arrives.
+- **A watcher lives until its channel's receivers are gone.** When the last `Rx<T>` closes, its next send fails with `EPIPE`, and the host drops the watcher and its `Tx<T>`. A live watcher is a live sender, and for the deadlock rule it counts like a pending timer: the world can wake it.
+- **Events are delivered by the scheduler, not by the interrupt.** ISRs only set flags or push into a small ring. The scheduler drains them when a task blocks, and `idle_until` sleeps with GPIO, touch and UART wakeups armed. No program code runs in interrupt context. If an event ring overflows, the oldest events are dropped and the next delivered gpio or touch message is unaffected: these are level and position reports, so the latest one is what counts.
+- **Hosts.** `RecordingHost` scripts events, so a device event loop can be tested on the desktop. `OsHost` implements `chan_send_after_t` and `stdin_watch_t` (a reader thread) and answers `ENOSYS` for the hardware watchers. LLVM refuses all four.
+
+**What a device event loop looks like.** Take `T = Sum[(Bool, I64), (I64, I64, I64), ()]`: a button edge, a touch, or a timeout. Make one typed channel. Hand `tx_dup_t` copies of its `Tx<T>` to `gpio_watch_t` (arm 0), `touch_watch_t` (arm 1) and `chan_send_after_t` (arm 2). Loop on one `chan_recv_t` and `match` the result: each arm is one source, with its fields already typed. The same program runs on the desktop under `RecordingHost`, and on the board, where it sleeps between events.
 
 #### Order of work
 
@@ -765,7 +786,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.10: env, processes** | `Cap<Env>` + `env_get` (allowlisted, snapshot); `Cap<Proc>`/`Cap<Child>` + `proc_spawn` (allowlisted absolute exe, no shell, explicit environment, stdin/stdout pipes, `child_wait` destroys) |
 | **v0.11: caps over channels, timers** | Carrying channels `Tx:F`/`Rx:F` move one cap per message (`conn listener file child tx rx`) under the new `Hand` law; `chan_send_after` timers; `select` is fan-in, not a primitive |
 | **v0.12-v0.13** | `rx_dup` shared receive queues; typed channels `Tx<T>`/`Rx<T>` (recursive `ResourceId`, hash format 3) |
-| **v0.14: async on the device** *(design)* | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device with light sleep when idle; hardware events as host-owned senders (`gpio_watch`, `touch_watch`, `stdin_watch`). No `Pending<T>` |
+| **v0.14: async on the device** *(design)* | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device with light sleep when idle; hardware events as typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, plus the typed timer `chan_send_after_t`). No `Pending<T>` |
 | **later** | more `_watch` sources, GPU |
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.

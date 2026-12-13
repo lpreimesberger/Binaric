@@ -41,7 +41,7 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspac
 
 ## Open, smallest first
 
-1. **v0.14 async on the device: design up for review** (`BEDROCK_CONTRACTS.md` §6, "Async on the device (v0.14)"). Proposes no `Pending<T>`. Instead the device VM gets a cooperative scheduler, so `spawn`, channels, timers and fan-in run on the ESP32 as they do on the desktop. Hardware events become host-owned senders (`gpio_watch`, `touch_watch`, `stdin_watch`). Three phases: resumable VM (explicit frame stack, no behaviour change), then tasks, channels and timers with light sleep, then `_watch` contracts. Needs the professor's review of the "why not `Pending<T>`" decision before phase 1 starts.
+1. **v0.14 async on the device: reviewed (Grok), building** (`BEDROCK_CONTRACTS.md` §6, "Async on the device (v0.14)"). No `Pending<T>`. The device VM gets a cooperative scheduler, so `spawn`, channels, timers and fan-in run on the ESP32 as they do on the desktop. Hardware events become typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, and the typed timer `chan_send_after_t`). Three phases: resumable VM (explicit frame stack, no behaviour change), then tasks, channels and timers with light sleep, then the typed watchers.
 
 ## Plans under review (untracked)
 

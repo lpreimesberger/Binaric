@@ -716,6 +716,37 @@ Each returns the kept cap and `Sum[(), (Cap<Tx<T>>, I64 err)]`: on failure the `
 
 Phase 1 alone is a VM refactor with a stack win and no surface change, and it can ship and soak on the board by itself. Phase 2 makes v0.9b–v0.13 programs run on the device. Phase 3 is the part a device user notices. Each phase is its own release, with docs updated and the gates (including the firmware build and flash size) green before the next starts. Watching more devices (I2C interrupts, audio completion, display vsync) follows phase 3 the same way, one `_watch` contract at a time, as boards need them.
 
+#### Interrupt wakeup (v0.14.1, FNK0104 firmware)
+
+**Status: design.** This changes only the firmware. The language, the VM, `EmbedHost` and BIRC stay the same, and so do the results programs see. Today `idle_until` busy-spins and polls. Instead, the core halts until an interrupt arrives.
+
+- **Sources.**
+  - **BOOT button:** a GPIO0 `AnyEdge` interrupt.
+  - **Serial input:** the USB-Serial-JTAG RX-packet interrupt.
+  - **Deadline:** a SYSTIMER `alarm0` one-shot. It is set relative to the deadline, because esp-hal has no absolute target. It only compares against unit 0 and never writes it, so `Instant::now()` is unaffected.
+- **Interrupt handlers only record.**
+  - The GPIO handler pushes `Gpio { level, mono_ns }` into the ring, stamped in the handler. A press shorter than the old poll gap is no longer lost, and timestamps become edge-accurate.
+  - The RX handler drains the FIFO into `Stdin` chunks.
+  - Each handler clears its source before it returns, and none of them print.
+  - The ring moves into a `static` behind `critical_section`, together with the `Input` and the RX half. The overflow rule does not change: when the ring is full, the oldest event goes.
+- **Sleeping without a lost wakeup.**
+  1. `rsil 15` masks every interrupt.
+  2. Re-check the ring and the deadline. If either is ready, restore `PS` and return.
+  3. Otherwise run `waiti 0`. It lowers the interrupt level and halts in one step, so an interrupt that arrived after the check fires immediately.
+  4. After the wake, restore `PS` and check again.
+  - `xtensa_lx::interrupt::disable` cannot be used here. It clears INTENABLE, and `waiti` would then never wake. `waiti` must not run inside `critical_section::with` either, because that holds the level at 5.
+- **Touch stays polled.** Nothing in the repo says which pin carries the FT6336G's INT. While a touch watcher is live, the alarm is set to `min(deadline, next 10 ms touch sample)`, and the core halts between samples instead of spinning. Once the INT pin is confirmed on the board, it becomes a falling-edge interrupt that triggers the I2C read. That read happens in `idle_until`, not in the handler, because the handler must not use I2C.
+- **Measured, not assumed.** The firmware counts wakeups and halts per run, and the `events run` log line reports them. The current spin would show millions of poll iterations. The halt version should show about one wakeup per event, per 10 ms touch sample and per deadline.
+- **Fuel and the rules.** Nothing changes. Idling stays free, `poll_event` keeps its contract, and the `phase24b` and `phase25` tests do not move.
+
+**Light sleep, later and opt-in.** Light sleep drops the USB-Serial-JTAG console, and RX cannot wake the chip from it, because S3 has no USB wake source. So `idle_until` may light-sleep only when all of these hold:
+- the build sets a firmware switch (`LIGHT_SLEEP`, off by default, so a console stays usable);
+- no stdin watcher is live;
+- no touch watcher is live, unless the touch INT pin is known;
+- the wait is longer than a threshold.
+
+The wake sources are GPIO0 (low level) and the timer (`set_wakeup_deadline`). This waits until a battery-powered use needs it.
+
 ### Next
 
 - **Typed messages `Tx<T>`** (shipped in v0.13).

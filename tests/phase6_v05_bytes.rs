@@ -235,6 +235,9 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::Touch(n) => ResourceId::Touch(u16::from(n)),
         EmbedResourceId::Display(n) => ResourceId::Display(u16::from(n)),
         EmbedResourceId::Dir(n) => ResourceId::Dir(u16::from(n)),
+        EmbedResourceId::TxT(_) | EmbedResourceId::RxT(_) => {
+            unreachable!("typed channel ends cannot be converted without an XipImage")
+        }
     }
 }
 
@@ -1032,7 +1035,7 @@ fn v05_backwards_compat_hello_loop_and_flag_bytes_pool() {
     let (_ed, hello_prog) = Editor::replay_trace(&hello_loop_trace()).unwrap();
     assert_eq!(
         binaric::ir::SubgraphHash(hello_prog.hash).to_hex(),
-        "d667dd966a89e13a4a5427f5e319dc4d2f4ee642c126839da185b76592efa813"
+        "a78475f00a4f3c3c60001a0310b92c5079c813d8bba8d4ec29a908d203d4671e"
     );
 
     let hello_bc = compile_to_bytecode(&hello_prog);

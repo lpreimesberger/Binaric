@@ -585,15 +585,15 @@ fn v11_earlier_hashes_and_images_are_unchanged() {
     for (src, hash, img_sha, exec_sha) in [
         (
             V09B_CHAN_SRC,
-            "626c9bf489fb0e8bfad0188e9a262ac196de41626428b2c570ff452158fd92b4",
-            "7aced33394a6cab068e9f8a4b76e36ba77bdc1b89be481cecc024dda0508bef5",
-            "0eaf66658b926aaad3a6b99f8fcb5fc5c40d58ff4fc8ee23392de6bd6b324f84",
+            "bc6e58231426609987f718872908ac63c85f1e27a082551891402225ca890a82",
+            "6d8836990e8d0cbbd01b830a5ef390de2cc11db38f5de05d678e6d84b7884431",
+            "abfd9cdca5cc9f0bc3a674f3345aecf0a09ed4ec73f8153b4ebaf59967e5b8b9",
         ),
         (
             V10_PROC_SRC,
-            "b4d29559fca5b8e41baa0c1e70ef7b3ef57d8f08f68f796bea676ac8e0ab308c",
-            "53489da4ec49dece5c443e48aa4565553373764880dc6af23088b542564aa124",
-            "44fac601b12807f55286c582c81bec2373cce53d37e8fd04926def9b91a5a521",
+            "972c246f1957ba825485515486181816c0f3f214003cb1ae992717d5bc8b1c51",
+            "efd8ba2cf1f3f853de7f83992c0fcb727e8a96103027efa72f07386257c1765b",
+            "3d8f04e23b70339bd50da4fa6157bd7a715d9541cbf82c02314714c1fd6e7a45",
         ),
     ] {
         let committed = commit(src);

@@ -100,7 +100,7 @@ commit
     let apply_stdout = String::from_utf8_lossy(&apply_out.stdout);
     assert_eq!(
         apply_stdout.trim(),
-        "ok committed hash=ce2424ab92f2c98522e6fb5762f333a0728baba7969eaf1fbe6368a3e4dcc970 ops=19/19 rejects=0"
+        "ok committed hash=3ed4b2ba32756654bb35588702ffb04eda9c28e2aae671edeaea6b92bca7900c ops=19/19 rejects=0"
     );
 
     for (n, want) in [("0", "I64(0)"), ("3", "I64(6)"), ("10", "I64(55)")] {
@@ -151,7 +151,7 @@ commit
     );
     assert_eq!(
         String::from_utf8_lossy(&h_apply.stdout).trim(),
-        "ok committed hash=f683af229c93c667e71b36276dda2166f757092104c318325e2cf9f8cb8e4126 ops=3/3 rejects=0"
+        "ok committed hash=7895880fad10b9fe0aeab8a41f31ac5819abcb3e070a088283a2c16885994e1b ops=3/3 rejects=0"
     );
 
     let r0 = Command::new(bin_path())

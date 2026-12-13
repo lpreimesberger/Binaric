@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const LEGACY_V05_HELLO_HASH: &str =
     "053c8b8aea29e395032fa96745a5ad1052aa9cf9206ec720a1d607a89c0f908c";
-const V06_HELLO_HASH: &str = "d667dd966a89e13a4a5427f5e319dc4d2f4ee642c126839da185b76592efa813";
+const V06_HELLO_HASH: &str = "a78475f00a4f3c3c60001a0310b92c5079c813d8bba8d4ec29a908d203d4671e";
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_binaric")
@@ -407,8 +407,8 @@ fn write_legacy_v1_store(
 
 #[test]
 fn v06a_hash_flag_day_and_store_migration() {
-    assert_eq!(HASH_FORMAT_VERSION, 2);
-    assert_eq!(HASH_DOMAIN_TAG, b"binaric-rvsdg-v0.6");
+    assert_eq!(HASH_FORMAT_VERSION, 3);
+    assert_eq!(HASH_DOMAIN_TAG, b"binaric-rvsdg-v0.13");
 
     // Replay hello_loop trace and verify deterministic v0.6 hash distinct from legacy v0.5.
     let (_, hello_committed) = Editor::replay_trace(&hello_loop_trace()).unwrap();
@@ -432,21 +432,21 @@ fn v06a_hash_flag_day_and_store_migration() {
         store.load_manifest(),
         Err(StoreError::UnsupportedHashVersion {
             found: 1,
-            expected: 2
+            expected: 3
         })
     ));
     assert!(matches!(
         store.get(old_caller),
         Err(StoreError::UnsupportedHashVersion {
             found: 1,
-            expected: 2
+            expected: 3
         })
     ));
     assert!(matches!(
         store.resolve_name("caller"),
         Err(StoreError::UnsupportedHashVersion {
             found: 1,
-            expected: 2
+            expected: 3
         })
     ));
 
@@ -493,10 +493,10 @@ fn v06a_hash_flag_day_and_store_migration() {
     // Migrate store_api and execute migrated caller(32) == 42 across Interp, BIRC, LLVM.
     let report = store.migrate().unwrap();
     assert_eq!(report.from_version, 1);
-    assert_eq!(report.to_version, 2);
+    assert_eq!(report.to_version, 3);
     assert_eq!(report.objects_migrated, 2);
     assert_eq!(report.names_updated, 2);
-    assert_eq!(store.load_manifest().unwrap().hash_version, 2);
+    assert_eq!(store.load_manifest().unwrap().hash_version, 3);
 
     let new_callee = store.resolve_name("callee").unwrap();
     let new_caller = store.resolve_name("caller").unwrap();

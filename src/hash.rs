@@ -5,8 +5,8 @@ use crate::ir::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub const HASH_FORMAT_VERSION: u32 = 2;
-pub const HASH_DOMAIN_TAG: &[u8] = b"binaric-rvsdg-v0.6";
+pub const HASH_FORMAT_VERSION: u32 = 3;
+pub const HASH_DOMAIN_TAG: &[u8] = b"binaric-rvsdg-v0.13";
 pub const MAX_DECODE_TYPE_DEPTH: usize = 64;
 pub const MAX_DECODE_REGION_DEPTH: usize = 64;
 pub const MAX_DECODE_NODES: usize = 100_000;

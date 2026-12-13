@@ -1,14 +1,15 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    eval_carry_bedrock, host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target,
-    run_par, run_spawn, HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver,
-    TaskState, TokenTracker, TraceRecord, Value,
+    eval_carry_bedrock, eval_chan_typed, host_unit, make_chan_sum, make_child_wait_sum,
+    resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult, InterpError, RunCx,
+    SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
-    BedrockId, CapWire, Carry, ChanCarryOp, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind,
-    PeriphOp, PrimOp, Program, RegionId, ResourceId, SrcPort, SubgraphHash, Type,
-    BIRC_OP_CHAN_CARRY_BASE, BIRC_OP_RX_DUP_CARRY_BASE,
+    chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
+    ChanTypedOp, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
+    RegionId, ResourceId, SrcPort, SubgraphHash, Type, BIRC_OP_CHAN_CARRY_BASE,
+    BIRC_OP_RX_DUP_CARRY_BASE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -679,6 +680,28 @@ pub enum Instr {
         sched_dst: u16,
         sum_dst: u16,
     },
+    /// v0.13 typed channel (`NodeKind::ChanTyped`). Opcode 35.
+    ///
+    /// Carries the message type `ty` inline (rather than a closed [`BedrockId`]), because the
+    /// op's input/output types and capability law are chosen by `ty`. The compiler interns any
+    /// `Sum` in `ty` (and in the op's input/output types) into `sum_defs` before emitting.
+    ///
+    /// Encoding (all integers little-endian):
+    ///
+    /// ```text
+    /// u8   opcode = 35
+    /// u8   op                      ChanTypedOp::index() (0..=6)
+    /// Type ty                      message type (encoded like a sum field; a Sum is a
+    ///                              u16 index into sum_defs)
+    /// u16  inputs_len, then inputs_len  x u16   registers
+    /// u16  outputs_len, then outputs_len x u16  registers
+    /// ```
+    ChanTyped {
+        op: ChanTypedOp,
+        ty: Type,
+        inputs: Vec<u16>,
+        outputs: Vec<u16>,
+    },
 }
 
 /// One branch of `Instr::Par`; see its encoding.
@@ -694,6 +717,8 @@ pub struct ParBranch {
 pub const OP_PAR: u8 = 33;
 /// Opcode of `Instr::Spawn` (v0.9b).
 pub const OP_SPAWN: u8 = 34;
+/// Opcode of `Instr::ChanTyped` (v0.13).
+pub const OP_CHAN_TYPED: u8 = 35;
 /// Most branches a `par` may have (`NodeKind::Par`, checked by the front end too).
 pub const PAR_MAX_BRANCHES: usize = 64;
 
@@ -815,8 +840,16 @@ impl<'a> Compiler<'a> {
     }
 
     fn intern_type(&mut self, ty: &Type) {
-        if let Type::Sum(variants) = ty {
-            let _ = self.intern_sum(variants);
+        match ty {
+            Type::Sum(variants) => {
+                let _ = self.intern_sum(variants);
+            }
+            // v0.13 typed caps carry a message `Type` payload that itself may be a `Sum`;
+            // intern it so `encode_type` can reference it by index.
+            Type::Cap(ResourceId::TxT(inner) | ResourceId::RxT(inner)) => {
+                self.intern_type(inner);
+            }
+            _ => {}
         }
     }
 
@@ -1626,9 +1659,30 @@ impl<'a> Compiler<'a> {
                     self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), r);
                 }
             }
-            // v0.13 typed channels are not yet lowered (they ride the next flag day).
-            NodeKind::ChanTyped { .. } => {
-                unimplemented!("typed channels (v0.13) are not yet lowered to bytecode")
+            NodeKind::ChanTyped { op, msg_ty } => {
+                // Intern the message type (and any nested sums it references) so the inline
+                // `ty` payload encodes as a sum index when it is a Sum. The op's output sums
+                // are interned too: they are referenced by downstream `Match`/`Inject` and by
+                // region result types.
+                self.intern_type(msg_ty);
+                let out_tys = chan_typed_output_types(*op, msg_ty);
+                for ty in &out_tys {
+                    self.intern_type(ty);
+                }
+                let dsts = self.alloc_regs(out_tys.len());
+                self.emit(
+                    Instr::ChanTyped {
+                        op: *op,
+                        ty: msg_ty.clone(),
+                        inputs: in_regs,
+                        outputs: dsts.clone(),
+                    },
+                    region_id,
+                    Some(nid),
+                );
+                for (i, &r) in dsts.iter().enumerate() {
+                    self.port_regs.insert(SrcPort::NodeOut(nid, i as u16), r);
+                }
             }
         }
     }
@@ -1936,6 +1990,10 @@ fn for_each_reg(instr: &mut Instr, f: &mut impl FnMut(&mut u16, bool)) {
                 b.dsts.iter_mut().for_each(|r| f(r, true));
             }
         }
+        Instr::ChanTyped { inputs, outputs, .. } => {
+            inputs.iter_mut().for_each(|r| f(r, false));
+            outputs.iter_mut().for_each(|r| f(r, true));
+        }
     }
 }
 
@@ -2082,11 +2140,12 @@ const FLAG_PARAM_CAPS: u8 = 1 << 3;
 
 fn type_uses_param_caps(ty: &Type) -> bool {
     match ty {
-        Type::Cap(res) => match res.wire_repr() {
-            CapWire::Parameterized { .. } => true,
-            CapWire::Typed { ty, .. } => type_uses_param_caps(&ty),
-            _ => false,
-        },
+        // Both parameterized (tag 6) and typed (tag 8) cap encodings require FLAG_PARAM_CAPS,
+        // regardless of the (possibly simple) payload type.
+        Type::Cap(res) => matches!(
+            res.wire_repr(),
+            CapWire::Parameterized { .. } | CapWire::Typed { .. }
+        ),
         Type::Sum(variants) => variants
             .iter()
             .any(|fields| fields.iter().any(type_uses_param_caps)),
@@ -2152,7 +2211,11 @@ fn decode_prim_op(tag: u8) -> Result<PrimOp, BytecodeError> {
         .ok_or_else(|| BytecodeError::Malformed(format!("unknown PrimOp tag {t}", t = tag)))
 }
 
-fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
+fn encode_instr(
+    out: &mut Vec<u8>,
+    instr: &Instr,
+    sum_index: &HashMap<&[Vec<Type>], u16>,
+) {
     match instr {
         Instr::ConstI64 { dst, val } => {
             out.push(0);
@@ -2478,6 +2541,18 @@ fn encode_instr(out: &mut Vec<u8>, instr: &Instr) {
                 encode_u16_list(out, &b.dsts);
             }
         }
+        Instr::ChanTyped {
+            op,
+            ty,
+            inputs,
+            outputs,
+        } => {
+            out.push(OP_CHAN_TYPED);
+            out.push(op.index() as u8);
+            encode_type(out, ty, sum_index);
+            encode_u16_list(out, inputs);
+            encode_u16_list(out, outputs);
+        }
     }
 }
 
@@ -2505,6 +2580,10 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
         || image.call_targets.iter().any(|ct| {
             ct.arg_types.iter().any(type_uses_param_caps)
                 || ct.result_types.iter().any(type_uses_param_caps)
+        })
+        || image.code.iter().any(|instr| match instr {
+            Instr::ChanTyped { ty, .. } => type_uses_param_caps(ty),
+            _ => false,
         });
     if uses_param_caps {
         flags |= FLAG_PARAM_CAPS;
@@ -2566,7 +2645,7 @@ fn encode_image(image: &BytecodeImage, include_source_map: bool) -> (Vec<u8>, Ve
     for instr in &image.code {
         let offset = u32::try_from(out.len()).expect("bytecode stream exceeded u32::MAX");
         instr_offsets.push(offset);
-        encode_instr(&mut out, instr);
+        encode_instr(&mut out, instr, &sum_index);
     }
 
     if include_source_map {
@@ -2757,6 +2836,7 @@ impl<'a> Reader<'a> {
         num_bytes: usize,
         num_calls: usize,
         sum_defs: &[Vec<Vec<Type>>],
+        allow_param_caps: bool,
     ) -> Result<Instr, BytecodeError> {
         match self.read_u8("opcode")? {
             0 => Ok(Instr::ConstI64 {
@@ -3107,6 +3187,36 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Instr::Par { branches })
             }
+            OP_CHAN_TYPED => {
+                let op_byte = self.read_u8("ChanTyped.op")?;
+                let op = ChanTypedOp::ALL
+                    .get(op_byte as usize)
+                    .copied()
+                    .ok_or_else(|| {
+                        BytecodeError::Malformed(format!("unknown ChanTyped op {op_byte}"))
+                    })?;
+                let ty = self.read_type(sum_defs, allow_param_caps)?;
+                let inputs = self.read_reg_list(num_regs, "ChanTyped.inputs")?;
+                let outputs = self.read_reg_list(num_regs, "ChanTyped.outputs")?;
+                let exp_ins = chan_typed_input_types(op, &ty);
+                let exp_outs = chan_typed_output_types(op, &ty);
+                if inputs.len() != exp_ins.len() || outputs.len() != exp_outs.len() {
+                    return Err(BytecodeError::Malformed(format!(
+                        "ChanTyped {op:?} arity mismatch (ty {ty:?}): got {} in / {} out, \
+                         expected {} in / {} out",
+                        inputs.len(),
+                        outputs.len(),
+                        exp_ins.len(),
+                        exp_outs.len()
+                    )));
+                }
+                Ok(Instr::ChanTyped {
+                    op,
+                    ty,
+                    inputs,
+                    outputs,
+                })
+            }
             op => Err(BytecodeError::Malformed(format!("unknown opcode {op}"))),
         }
     }
@@ -3239,6 +3349,7 @@ impl BytecodeImage {
                 const_bytes.len(),
                 call_targets.len(),
                 &sum_defs,
+                allow_param_caps,
             )?);
         }
 
@@ -5926,6 +6037,35 @@ fn vm_run_code<'s, 'e>(
                 exec_vm_bedrock_ext(
                     *op, inputs, outputs, *meta_a, *meta_b, &mut regs, image, pc, host, tracker,
                 )?;
+                pc += 1;
+            }
+            Instr::ChanTyped {
+                op,
+                ty,
+                inputs,
+                outputs,
+            } => {
+                let args = inputs
+                    .iter()
+                    .map(|&r| read_reg(&regs, r, image, pc))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let outs = eval_chan_typed(*op, ty, &args, host, tracker)
+                    .map_err(|e| vm_err_from_interp(image, pc, e))?;
+                if outs.len() != outputs.len() {
+                    return Err(vm_err(
+                        image,
+                        pc,
+                        format!(
+                            "ChanTyped {:?} returned {} value(s), expected {}",
+                            op,
+                            outs.len(),
+                            outputs.len()
+                        ),
+                    ));
+                }
+                for (&dst, val) in outputs.iter().zip(outs) {
+                    write_reg(&mut regs, dst, val, image, pc)?;
+                }
                 pc += 1;
             }
             Instr::Periph {

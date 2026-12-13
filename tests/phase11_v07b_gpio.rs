@@ -5,7 +5,9 @@ use binaric::bundle::Bundle;
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::check::{check_commit, CheckError};
 use binaric::embed_demo::embed_outputs_to_host;
-use binaric::hash::{canonicalize_and_hash, decode_and_verify_canonical, CommittedProgram};
+use binaric::hash::{
+    canonicalize_and_hash, decode_and_verify_canonical, CommittedProgram, HASH_FORMAT_VERSION,
+};
 use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost};
 use binaric::ir::{EffectMask, ResourceId};
 use binaric::llvm::{emit_llvm_module, LlvmError};
@@ -91,7 +93,7 @@ fn v07b_pin_cap_canonical_roundtrip_and_hw_effect() {
     assert!(!committed.program.declared_effects.contains(EffectMask::RAW));
 
     // Canonical bytes decode to the same hash.
-    let decoded = decode_and_verify_canonical(2, &committed.canonical_bytes).unwrap();
+    let decoded = decode_and_verify_canonical(HASH_FORMAT_VERSION, &committed.canonical_bytes).unwrap();
     assert_eq!(decoded.hash_hex(), committed.hash_hex());
 
     // S-expr print/reparse is a fixed point.

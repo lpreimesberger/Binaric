@@ -30,8 +30,8 @@ On `cloud invoke` and `cloud serve`, the host supplies each capability from its 
 The marked regions below are generated from the compiler. `binaric skill --write` refreshes them. `binaric skill --check` fails when they drift. `hash_version` in the inventory is the canonical-byte format. The stamp is the BLAKE3 of the full unfiltered inventory.
 
 <!-- binaric:inventory -->
-hash_version: 2
-hash_domain: binaric-rvsdg-v0.6
+hash_version: 3
+hash_domain: binaric-rvsdg-v0.13
 inventory_stamp: caedcf2da0e43a7fcb8e6987d1b6d289fda2041a7eeee7b11b07e9dc912579ea
 filter: all
 

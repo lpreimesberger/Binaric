@@ -984,7 +984,7 @@ mod tests {
         let committed = report.committed.expect("final op was commit");
         assert_eq!(
             committed.hash_hex(),
-            "ce2424ab92f2c98522e6fb5762f333a0728baba7969eaf1fbe6368a3e4dcc970"
+            "3ed4b2ba32756654bb35588702ffb04eda9c28e2aae671edeaea6b92bca7900c"
         );
 
         for (n, want) in [(0, 0), (3, 6), (10, 55), (-4, 0)] {
@@ -1017,7 +1017,7 @@ mod tests {
         let committed = report.committed.expect("committed");
         assert_eq!(
             committed.hash_hex(),
-            "f683af229c93c667e71b36276dda2166f757092104c318325e2cf9f8cb8e4126"
+            "7895880fad10b9fe0aeab8a41f31ac5819abcb3e070a088283a2c16885994e1b"
         );
 
         let mut host = RecordingHost::default();

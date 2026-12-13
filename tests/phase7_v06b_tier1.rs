@@ -192,6 +192,9 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::Touch(n) => ResourceId::Touch(u16::from(n)),
         EmbedResourceId::Display(n) => ResourceId::Display(u16::from(n)),
         EmbedResourceId::Dir(n) => ResourceId::Dir(u16::from(n)),
+        EmbedResourceId::TxT(_) | EmbedResourceId::RxT(_) => {
+            unreachable!("typed channel ends cannot be converted without an XipImage")
+        }
     }
 }
 

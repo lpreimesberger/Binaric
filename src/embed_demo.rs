@@ -259,7 +259,7 @@ pub fn to_host_arg(arg: EmbedHostArg<'_>) -> HostArg {
         EmbedHostArg::Bool(b) => HostArg::Bool(b),
         EmbedHostArg::Str(s) => HostArg::Str(s.to_string()),
         EmbedHostArg::Bytes(b) => HostArg::Bytes(b.to_vec()),
-        EmbedHostArg::Cap(r) => HostArg::Cap(embed_res_to_std(r)),
+        EmbedHostArg::Cap(r) => HostArg::Cap(embed_res_to_std_shallow(r)),
         EmbedHostArg::Sum { tag, fields, .. } => HostArg::Sum {
             variants: Vec::new(),
             tag,
@@ -268,7 +268,10 @@ pub fn to_host_arg(arg: EmbedHostArg<'_>) -> HostArg {
     }
 }
 
-fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
+/// Converts an embed resource to the host crate's resource *without* resolving a typed
+/// channel end's message type (no image is available). Typed ends never reach the shallow
+/// demo converters; the image-aware [`embed_res_to_std`] handles those.
+fn embed_res_to_std_shallow(r: binaric_embed::ResourceId) -> ResourceId {
     match r {
         binaric_embed::ResourceId::Stdout => ResourceId::Stdout,
         binaric_embed::ResourceId::Kv => ResourceId::Kv,
@@ -314,6 +317,26 @@ fn embed_res_to_std(r: binaric_embed::ResourceId) -> ResourceId {
         binaric_embed::ResourceId::Spi(n) => ResourceId::Spi(u16::from(n)),
         binaric_embed::ResourceId::TxOf(c) => ResourceId::TxOf(embed_carry_to_std(c)),
         binaric_embed::ResourceId::RxOf(c) => ResourceId::RxOf(embed_carry_to_std(c)),
+        binaric_embed::ResourceId::TxT(_) | binaric_embed::ResourceId::RxT(_) => {
+            unreachable!("typed channel end cannot be converted without an XipImage")
+        }
+    }
+}
+
+/// Converts an embed resource to the host crate's resource, resolving a v0.13 typed channel
+/// end's message type through the image's type arena.
+fn embed_res_to_std(
+    img: &XipImage<'_>,
+    r: binaric_embed::ResourceId,
+) -> Result<ResourceId, binaric_embed::EmbedError> {
+    match r {
+        binaric_embed::ResourceId::TxT(idx) => Ok(ResourceId::TxT(Box::new(
+            embed_val_type_to_std(img, img.type_node(idx)?)?,
+        ))),
+        binaric_embed::ResourceId::RxT(idx) => Ok(ResourceId::RxT(Box::new(
+            embed_val_type_to_std(img, img.type_node(idx)?)?,
+        ))),
+        other => Ok(embed_res_to_std_shallow(other)),
     }
 }
 
@@ -338,7 +361,7 @@ fn embed_val_type_to_std(
         binaric_embed::ValType::Str => Ok(crate::ir::Type::Str),
         binaric_embed::ValType::Bytes => Ok(crate::ir::Type::Bytes),
         binaric_embed::ValType::Buf => Ok(crate::ir::Type::Buf),
-        binaric_embed::ValType::Cap(r) => Ok(crate::ir::Type::Cap(embed_res_to_std(r))),
+        binaric_embed::ValType::Cap(r) => Ok(crate::ir::Type::Cap(embed_res_to_std(img, r)?)),
         binaric_embed::ValType::Sum(idx) => {
             let def = img.sum_def(idx as u16)?;
             let mut variants = Vec::with_capacity(def.variant_len as usize);
@@ -364,7 +387,7 @@ pub fn embed_res_to_host_in(
         EmbedHostResult::Bool(b) => Ok(HostResult::Bool(b)),
         EmbedHostResult::Str(s) => Ok(HostResult::Str(s.to_string())),
         EmbedHostResult::Bytes(b) => Ok(HostResult::Bytes(b.to_vec())),
-        EmbedHostResult::Cap(r) => Ok(HostResult::Cap(embed_res_to_std(r))),
+        EmbedHostResult::Cap(r) => Ok(HostResult::Cap(embed_res_to_std(image, r)?)),
         EmbedHostResult::Sum {
             sum_idx,
             tag,
@@ -408,7 +431,7 @@ pub fn embed_res_to_host(res: EmbedHostResult<'_>) -> HostResult {
         EmbedHostResult::Bool(b) => HostResult::Bool(b),
         EmbedHostResult::Str(s) => HostResult::Str(s.to_string()),
         EmbedHostResult::Bytes(b) => HostResult::Bytes(b.to_vec()),
-        EmbedHostResult::Cap(r) => HostResult::Cap(embed_res_to_std(r)),
+        EmbedHostResult::Cap(r) => HostResult::Cap(embed_res_to_std_shallow(r)),
         EmbedHostResult::Sum { tag, .. } => HostResult::Sum {
             variants: Vec::new(),
             tag,

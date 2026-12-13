@@ -40,6 +40,10 @@ pub const OP_PAR: u8 = 33;
 /// BIRC opcode for v0.9b `spawn` (detached task). This VM runs the task inline, to
 /// completion, before `spawn` returns (the sequential schedule); see `exec_spawn`.
 pub const OP_SPAWN: u8 = 34;
+/// BIRC opcode for v0.13 typed channels (`chan_new_t`/`tx_dup_t`/`rx_dup_t`/`chan_send_t`/
+/// `chan_recv_t`/`tx_close_t`/`rx_close_t`): `op u8, msg_ty, in-regs, out-regs`. This VM
+/// validates the op and answers `ENOSYS` (its default host has no scheduler).
+pub const OP_CHAN_TYPED: u8 = 35;
 /// Most branches one `par` may have.
 pub const PAR_MAX_BRANCHES: usize = 64;
 pub const PERIPH_GPIO_SET: u8 = 0;
@@ -224,7 +228,23 @@ pub const OP_RX_DUP: u8 = 103;
 pub const OP_RX_DUP_CARRY_BASE: u8 = 104;
 /// Last v0.12 carrying `rx_dup_F` op (inclusive).
 pub const OP_RX_DUP_CARRY_LAST: u8 = 109;
+/// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
+pub const CAP_FAMILY_TX_T: u8 = 13;
+/// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
+pub const CAP_FAMILY_RX_T: u8 = 14;
 const ERRNO_ENOSYS: i64 = 38;
+
+/// Number of distinct message types a validated image may intern in its type arena (v0.13).
+/// The compiler interns every typed-cap payload (and the message type of each typed-channel
+/// op) into a bounded, topologically-ordered table so `no_std` can name them by index.
+pub const MAX_TYPES: usize = 32;
+
+/// Index of a message `Type` inside an image's [`TypeArena`]. v0.13 typed channel ends
+/// (`Cap<Tx:T>` / `Cap<Rx:T>`) name their payload by this index instead of inlining the type,
+/// which keeps `ResourceId` small on `no_std` (still 2 bytes: the existing `TxOf`/`RxOf`
+/// carrying ends already use a `Carry` index the same way).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeIdx(pub u8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceId {
@@ -288,6 +308,10 @@ pub enum ResourceId {
     TxOf(Carry),
     /// Receiving end of a carrying channel (v0.11; family 12).
     RxOf(Carry),
+    /// Sending end of a typed channel (v0.13; family 13, payload is a full message `Type`).
+    TxT(TypeIdx),
+    /// Receiving end of a typed channel (v0.13; family 14).
+    RxT(TypeIdx),
 }
 
 impl ResourceId {
@@ -363,6 +387,103 @@ pub enum ValType {
 
 /// Largest `Buf`; `buf_new` refuses anything longer (same as the host engines).
 pub const BUF_MAX_LEN: i64 = 65535;
+
+/// Bounded, deduplicated table of message types (v0.13). Typed-cap payloads are interned in
+/// topological order (a typed cap's payload always precedes the cap itself, because the wire
+/// encoding nests the payload *inside* the cap), so a typed-cap index always points strictly
+/// backwards and structural recursion terminates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeArena {
+    nodes: [ValType; MAX_TYPES],
+    len: u8,
+}
+
+impl TypeArena {
+    pub const fn new() -> Self {
+        Self {
+            nodes: [ValType::I64; MAX_TYPES],
+            len: 0,
+        }
+    }
+
+    pub const fn len(&self) -> u8 {
+        self.len
+    }
+
+    pub fn get(&self, idx: TypeIdx) -> Option<ValType> {
+        if (idx.0 as usize) < self.len as usize {
+            Some(self.nodes[idx.0 as usize])
+        } else {
+            None
+        }
+    }
+
+    /// First index whose node is structurally equal to `ty` (same arena). Typed caps are
+    /// compared by resolving their payload indices, so two caps over structurally-equal
+    /// payloads dedup to one entry.
+    pub fn find(&self, ty: ValType) -> Option<TypeIdx> {
+        for i in 0..self.len {
+            let idx = TypeIdx(i);
+            if val_type_eq_same(self, ty, self.nodes[i as usize]) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Interns `ty`, returning its existing index if an equal node is already present.
+    pub fn intern(&mut self, ty: ValType) -> Result<TypeIdx, EmbedError> {
+        if let Some(idx) = self.find(ty) {
+            return Ok(idx);
+        }
+        if self.len as usize >= MAX_TYPES {
+            return Err(EmbedError::CapacityExceeded("type_arena"));
+        }
+        let idx = TypeIdx(self.len);
+        self.nodes[self.len as usize] = ty;
+        self.len += 1;
+        Ok(idx)
+    }
+}
+
+impl Default for TypeArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Structural equality of two types within the same arena: typed caps (`TxT`/`RxT`) are
+/// compared by resolving their payload indices and recursing, rather than by index equality.
+fn val_type_eq_same(arena: &TypeArena, a: ValType, b: ValType) -> bool {
+    match (a, b) {
+        (ValType::I64, ValType::I64)
+        | (ValType::Bool, ValType::Bool)
+        | (ValType::Str, ValType::Str)
+        | (ValType::Bytes, ValType::Bytes)
+        | (ValType::Buf, ValType::Buf) => true,
+        (ValType::Cap(ra), ValType::Cap(rb)) => resource_eq_same(arena, ra, rb),
+        (ValType::Sum(ia), ValType::Sum(ib)) => ia == ib,
+        _ => false,
+    }
+}
+
+fn resource_eq_same(arena: &TypeArena, a: ResourceId, b: ResourceId) -> bool {
+    match (a, b) {
+        (ResourceId::TxT(x), ResourceId::TxT(y)) => type_idx_eq_same(arena, x, y),
+        (ResourceId::RxT(x), ResourceId::RxT(y)) => type_idx_eq_same(arena, x, y),
+        _ => a == b,
+    }
+}
+
+fn type_idx_eq_same(arena: &TypeArena, x: TypeIdx, y: TypeIdx) -> bool {
+    if x == y {
+        return true;
+    }
+    match (arena.get(x), arena.get(y)) {
+        (Some(a), Some(b)) => val_type_eq_same(arena, a, b),
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -463,6 +584,7 @@ pub enum EmbedError {
     CallIdxOutOfBounds,
     JumpOutOfBounds,
     SumIdxOutOfBounds,
+    TypeIdxOutOfBounds,
     BadSumTag,
     InvalidUtf8,
     TrailingBytes,
@@ -698,8 +820,10 @@ impl<'a> Reader<'a> {
 
     fn read_type(
         &mut self,
+        arena: &mut TypeArena,
         max_sum_idx: usize,
         allow_param_caps: bool,
+        intern: bool,
     ) -> Result<ValType, EmbedError> {
         match self.read_u8()? {
             0 => Ok(ValType::I64),
@@ -723,6 +847,27 @@ impl<'a> Reader<'a> {
                 let param = self.read_u16()?;
                 Ok(ValType::Cap(ResourceId::from_param_wire(family, param)?))
             }
+            8 => {
+                if !allow_param_caps {
+                    return Err(EmbedError::BadTypeTag(8));
+                }
+                let family = self.read_u8()?;
+                // The payload is nested *inside* the cap on the wire, so it is decoded (and
+                // interned) before the cap itself: typed-cap indices strictly decrease, which
+                // is what keeps structural equality and linearity recursion terminating.
+                let nested = self.read_type(arena, max_sum_idx, allow_param_caps, intern)?;
+                let payload_idx = if intern {
+                    arena.intern(nested)?
+                } else {
+                    arena.find(nested).ok_or(EmbedError::TypeIdxOutOfBounds)?
+                };
+                let res = match family {
+                    CAP_FAMILY_TX_T => ResourceId::TxT(payload_idx),
+                    CAP_FAMILY_RX_T => ResourceId::RxT(payload_idx),
+                    _ => return Err(EmbedError::BadParamResource(family, 0)),
+                };
+                Ok(ValType::Cap(res))
+            }
             t => Err(EmbedError::BadTypeTag(t)),
         }
     }
@@ -731,15 +876,17 @@ impl<'a> Reader<'a> {
         &mut self,
         dst: &mut [ValType; N],
         cap_name: &'static str,
+        arena: &mut TypeArena,
         max_sum_idx: usize,
         allow_param_caps: bool,
+        intern: bool,
     ) -> Result<u8, EmbedError> {
         let len = self.read_u16()? as usize;
         if len > N {
             return Err(EmbedError::CapacityExceeded(cap_name));
         }
         for slot in dst.iter_mut().take(len) {
-            *slot = self.read_type(max_sum_idx, allow_param_caps)?;
+            *slot = self.read_type(arena, max_sum_idx, allow_param_caps, intern)?;
         }
         Ok(len as u8)
     }
@@ -782,6 +929,8 @@ fn decode_sum_def_at(
     off: u16,
     max_sum_idx: usize,
     allow_param_caps: bool,
+    arena: &mut TypeArena,
+    intern: bool,
 ) -> Result<SumDefMeta, EmbedError> {
     let mut r = Reader {
         bytes,
@@ -800,8 +949,10 @@ fn decode_sum_def_at(
         v.len = r.read_type_list_into(
             &mut v.fields,
             "sum_variant_fields",
+            arena,
             max_sum_idx,
             allow_param_caps,
+            intern,
         )?;
     }
     Ok(def)
@@ -901,6 +1052,7 @@ pub struct XipImage<'a> {
     allow_param_caps: bool,
     sum_def_offsets: [u16; MAX_SUMS],
     sum_len: u8,
+    type_arena: TypeArena,
     pub arg_types: [ValType; MAX_ARGS],
     pub arg_len: u8,
     pub result_types: [ValType; MAX_ARGS],
@@ -945,11 +1097,35 @@ impl<'a> XipImage<'a> {
         if (idx as usize) >= (self.sum_len as usize) {
             return Err(EmbedError::SumIdxOutOfBounds);
         }
+        // Lookup mode: the type arena is already populated by `validate`, so typed-cap
+        // payloads are resolved by index, never interned here.
+        let mut arena = self.type_arena;
         decode_sum_def_at(
             self.bytes,
             self.sum_def_offsets[idx as usize],
             idx as usize,
             self.allow_param_caps,
+            &mut arena,
+            false,
+        )
+    }
+
+    /// Resolves a v0.13 type-arena index to the message `ValType` it names.
+    pub fn type_node(&self, idx: TypeIdx) -> Result<ValType, EmbedError> {
+        self.type_arena
+            .get(idx)
+            .ok_or(EmbedError::TypeIdxOutOfBounds)
+    }
+
+    /// Whether a `ValType` is linear (a cap, a `Buf`, or a sum with any linear field).
+    pub fn val_type_is_linear(&self, ty: ValType) -> Result<bool, EmbedError> {
+        let mut arena = self.type_arena;
+        val_type_is_linear(
+            self.bytes,
+            &self.sum_def_offsets,
+            self.allow_param_caps,
+            &mut arena,
+            ty,
         )
     }
 
@@ -1029,6 +1205,7 @@ impl<'a> XipImage<'a> {
 
         let num_regs = r.read_u16()?;
 
+        let mut type_arena = TypeArena::new();
         let mut sum_def_offsets = [0u16; MAX_SUMS];
         let sum_count = if (flags & FLAG_SUM_TYPES) != 0 {
             let count = r.read_u16()? as usize;
@@ -1054,7 +1231,9 @@ impl<'a> XipImage<'a> {
                     }
                     for _ in 0..flen {
                         // Buf cannot be a sum field (v0.8a).
-                        if r.read_type(sidx, allow_param_caps)? == ValType::Buf {
+                        if r.read_type(&mut type_arena, sidx, allow_param_caps, true)?
+                            == ValType::Buf
+                        {
                             return Err(EmbedError::BadTypeTag(7));
                         }
                     }
@@ -1066,15 +1245,23 @@ impl<'a> XipImage<'a> {
         };
 
         let mut arg_types = [ValType::I64; MAX_ARGS];
-        let arg_len =
-            r.read_type_list_into(&mut arg_types, "arg_types", sum_count, allow_param_caps)?;
+        let arg_len = r.read_type_list_into(
+            &mut arg_types,
+            "arg_types",
+            &mut type_arena,
+            sum_count,
+            allow_param_caps,
+            true,
+        )?;
 
         let mut result_types = [ValType::I64; MAX_ARGS];
         let result_len = r.read_type_list_into(
             &mut result_types,
             "result_types",
+            &mut type_arena,
             sum_count,
             allow_param_caps,
+            true,
         )?;
 
         if (arg_len as usize) > (num_regs as usize) {
@@ -1119,14 +1306,22 @@ impl<'a> XipImage<'a> {
         for slot in call_targets.iter_mut().take(call_count) {
             let target = r.read_hash()?;
             let mut ct_args = [ValType::I64; MAX_CALL_ARGS];
-            let ct_arg_len =
-                r.read_type_list_into(&mut ct_args, "call_arg_types", sum_count, allow_param_caps)?;
+            let ct_arg_len = r.read_type_list_into(
+                &mut ct_args,
+                "call_arg_types",
+                &mut type_arena,
+                sum_count,
+                allow_param_caps,
+                true,
+            )?;
             let mut ct_results = [ValType::I64; MAX_CALL_ARGS];
             let ct_result_len = r.read_type_list_into(
                 &mut ct_results,
                 "call_result_types",
+                &mut type_arena,
                 sum_count,
                 allow_param_caps,
+                true,
             )?;
             let effects = r.read_u64()?;
             if (effects & !allowed_effects) != 0 {
@@ -1285,8 +1480,14 @@ impl<'a> XipImage<'a> {
                         return Err(EmbedError::SumIdxOutOfBounds);
                     }
                     let tag = r.read_u16()? as usize;
-                    let sdef =
-                        decode_sum_def_at(bytes, sum_def_offsets[sidx], sidx, allow_param_caps)?;
+                    let sdef = decode_sum_def_at(
+                        bytes,
+                        sum_def_offsets[sidx],
+                        sidx,
+                        allow_param_caps,
+                        &mut type_arena,
+                        false,
+                    )?;
                     if tag >= sdef.variant_len as usize {
                         return Err(EmbedError::BadSumTag);
                     }
@@ -1326,6 +1527,7 @@ impl<'a> XipImage<'a> {
                         num_regs,
                         declared_effects,
                         allow_param_caps,
+                        &mut type_arena,
                     )?;
                 }
                 OP_PERIPH => {
@@ -1345,8 +1547,14 @@ impl<'a> XipImage<'a> {
                     }
                     // The target's results are not checked: a task may return anything.
                     let argc = call_targets[tidx].arg_len as usize;
-                    let sdef =
-                        decode_sum_def_at(bytes, sum_def_offsets[sidx], sidx, allow_param_caps)?;
+                    let sdef = decode_sum_def_at(
+                        bytes,
+                        sum_def_offsets[sidx],
+                        sidx,
+                        allow_param_caps,
+                        &mut type_arena,
+                        false,
+                    )?;
                     if sdef.variant_len != 2
                         || sdef.variants[0].len != 0
                         || sdef.variants[1].len as usize != argc + 1
@@ -1358,6 +1566,9 @@ impl<'a> XipImage<'a> {
                     for _ in 0..argc + 3 {
                         let _ = r.read_reg(num_regs)?;
                     }
+                }
+                OP_CHAN_TYPED => {
+                    validate_chan_typed(&mut r, &mut type_arena, bytes, &sum_def_offsets[..sum_count], num_regs, allow_param_caps)?;
                 }
                 other => return Err(EmbedError::BadOpcode(other)),
             }
@@ -1395,6 +1606,7 @@ impl<'a> XipImage<'a> {
             allow_param_caps,
             sum_def_offsets,
             sum_len: sum_count as u8,
+            type_arena,
             arg_types,
             arg_len,
             result_types,
@@ -2292,7 +2504,7 @@ fn val_types_equal(img_a: &XipImage<'_>, a: ValType, img_b: &XipImage<'_>, b: Va
         | (ValType::Str, ValType::Str)
         | (ValType::Bytes, ValType::Bytes)
         | (ValType::Buf, ValType::Buf) => true,
-        (ValType::Cap(ra), ValType::Cap(rb)) => ra == rb,
+        (ValType::Cap(ra), ValType::Cap(rb)) => resource_eq_cross(img_a, ra, img_b, rb),
         (ValType::Sum(ia), ValType::Sum(ib)) => {
             let Ok(da) = img_a.sum_def(ia as u16) else {
                 return false;
@@ -2311,6 +2523,61 @@ fn val_types_equal(img_a: &XipImage<'_>, a: ValType, img_b: &XipImage<'_>, b: Va
             true
         }
         _ => false,
+    }
+}
+
+fn resource_eq_cross(
+    img_a: &XipImage<'_>,
+    ra: ResourceId,
+    img_b: &XipImage<'_>,
+    rb: ResourceId,
+) -> bool {
+    match (ra, rb) {
+        (ResourceId::TxT(x), ResourceId::TxT(y)) => type_idx_eq_cross(img_a, x, img_b, y),
+        (ResourceId::RxT(x), ResourceId::RxT(y)) => type_idx_eq_cross(img_a, x, img_b, y),
+        _ => ra == rb,
+    }
+}
+
+fn type_idx_eq_cross(
+    img_a: &XipImage<'_>,
+    x: TypeIdx,
+    img_b: &XipImage<'_>,
+    y: TypeIdx,
+) -> bool {
+    match (img_a.type_node(x), img_b.type_node(y)) {
+        (Ok(a), Ok(b)) => val_types_equal(img_a, a, img_b, b),
+        _ => false,
+    }
+}
+
+/// `is_linear` on an embed `ValType`: caps and `Buf`s are linear, a sum is linear iff any
+/// field is. Sum fields reference strictly-smaller sum indices (topological order), so the
+/// recursion terminates.
+fn val_type_is_linear(
+    bytes: &[u8],
+    sum_def_offsets: &[u16],
+    allow_param_caps: bool,
+    arena: &mut TypeArena,
+    ty: ValType,
+) -> Result<bool, EmbedError> {
+    match ty {
+        ValType::Cap(_) | ValType::Buf => Ok(true),
+        ValType::Sum(idx) => {
+            let off = *sum_def_offsets
+                .get(idx as usize)
+                .ok_or(EmbedError::SumIdxOutOfBounds)?;
+            let def = decode_sum_def_at(bytes, off, idx as usize, allow_param_caps, arena, false)?;
+            for v in def.variant_slice() {
+                for f in v.fields_slice() {
+                    if val_type_is_linear(bytes, sum_def_offsets, allow_param_caps, arena, *f)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -3817,6 +4084,20 @@ fn run_frame<const REGS: usize, const STR_BUF: usize>(
                 )?;
                 pc += 1;
             }
+            OP_CHAN_TYPED => {
+                exec_chan_typed_enosys(
+                    &mut r,
+                    image,
+                    scratch,
+                    FrameWindow {
+                        reg_base,
+                        nregs,
+                        pc_u32,
+                    },
+                    ledger,
+                )?;
+                pc += 1;
+            }
             other => return Err(EmbedError::BadOpcode(other)),
         }
     }
@@ -4901,6 +5182,7 @@ fn validate_bedrock_ext(
     num_regs: u16,
     declared_effects: u64,
     allow_param_caps: bool,
+    type_arena: &mut TypeArena,
 ) -> Result<(), EmbedError> {
     let op_byte = r.read_u8()?;
     let spec = bedrock_ext_spec(op_byte)?;
@@ -4923,7 +5205,7 @@ fn validate_bedrock_ext(
         let off = *sum_def_offsets
             .get(sidx)
             .ok_or(EmbedError::SumIdxOutOfBounds)?;
-        let sdef = decode_sum_def_at(bytes, off, sidx, allow_param_caps)?;
+        let sdef = decode_sum_def_at(bytes, off, sidx, allow_param_caps, type_arena, false)?;
         let vs = sdef.variant_slice();
         if vs.len() != 2 {
             return Err(EmbedError::SignatureMismatch);
@@ -5093,6 +5375,107 @@ fn make_ext_mint_pk_sum<const REGS: usize, const STR_BUF: usize>(
     }
 }
 
+/// v0.13 typed-channel op arity, chosen by whether the message type is linear.
+fn chan_typed_arity(op_byte: u8, linear: bool) -> (usize, usize) {
+    match op_byte {
+        0 => (1, 2), // chan_new_t
+        1 => (1, 2), // tx_dup_t
+        2 => (1, 2), // rx_dup_t
+        3 => {
+            if linear {
+                (2, 2)
+            } else {
+                (2, 3)
+            }
+        } // chan_send_t
+        4 => {
+            if linear {
+                (1, 2)
+            } else {
+                (1, 4)
+            }
+        } // chan_recv_t
+        5 => (1, 1), // tx_close_t
+        _ => (1, 1), // rx_close_t
+    }
+}
+
+/// Finds the sum-definition index of the two-variant sum `[v0, v1]` inside `image`. The
+/// compiler interns every typed-channel output sum, so a well-formed image always has it.
+fn find_sum2(image: &XipImage<'_>, v0: &[ValType], v1: &[ValType]) -> Result<u16, EmbedError> {
+    for idx in 0..image.sum_len as u16 {
+        let def = image.sum_def(idx)?;
+        if def.variant_len == 2
+            && val_slices_equal(image, def.variants[0].fields_slice(), image, v0)
+            && val_slices_equal(image, def.variants[1].fields_slice(), image, v1)
+        {
+            return Ok(idx);
+        }
+    }
+    Err(EmbedError::SignatureMismatch)
+}
+
+/// Placeholder value of type `ty` for the `ok = false` arm of a copy-message `chan_recv_t`.
+/// Copy types never contain caps or `Buf`s, so every leaf is scalar and a `Sum` picks tag 0.
+fn default_slot<const REGS: usize, const STR_BUF: usize>(
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    image: &XipImage<'_>,
+    ty: ValType,
+    pc: u32,
+) -> Result<SlotVal, EmbedError> {
+    match ty {
+        ValType::I64 => Ok(SlotVal::I64(0)),
+        ValType::Bool => Ok(SlotVal::Bool(false)),
+        ValType::Str => Ok(SlotVal::ArenaStr { off: 0, len: 0 }),
+        ValType::Bytes => Ok(SlotVal::ArenaBytes { off: 0, len: 0 }),
+        ValType::Buf => Ok(SlotVal::ArenaBuf { off: 0, len: 0 }),
+        ValType::Sum(idx) => {
+            let def = image.sum_def(idx as u16)?;
+            let v0 = &def.variants[0];
+            let mut fields = [SlotVal::Empty; MAX_SUM_FIELDS];
+            for (i, ft) in v0.fields_slice().iter().enumerate() {
+                fields[i] = default_slot(scratch, image, *ft, pc)?;
+            }
+            let field_off = scratch.alloc_sum_fields(&fields[..v0.len as usize], pc)?;
+            Ok(SlotVal::Sum {
+                sum_idx: idx as u16,
+                tag: 0,
+                field_off,
+                field_len: v0.len,
+            })
+        }
+        ValType::Cap(_) => Err(EmbedError::TypeMismatch { pc }),
+    }
+}
+
+/// Validates a v0.13 `ChanTyped` instruction during image load. The message type is interned
+/// into the type arena so the exec side can name `Tx<T>`/`Rx<T>` by index.
+fn validate_chan_typed(
+    r: &mut Reader<'_>,
+    type_arena: &mut TypeArena,
+    bytes: &[u8],
+    sum_def_offsets: &[u16],
+    num_regs: u16,
+    allow_param_caps: bool,
+) -> Result<(), EmbedError> {
+    let op_byte = r.read_u8()?;
+    if op_byte > 6 {
+        return Err(EmbedError::BadOpcode(op_byte));
+    }
+    let msg_ty = r.read_type(type_arena, sum_def_offsets.len(), allow_param_caps, true)?;
+    type_arena.intern(msg_ty)?;
+    let mut tmp = [0u16; MAX_CALL_ARGS];
+    let argc = r.read_reg_list_into(&mut tmp, num_regs, "ChanTyped.in")?;
+    let outc = r.read_reg_list_into(&mut tmp, num_regs, "ChanTyped.out")?;
+    let linear =
+        val_type_is_linear(bytes, sum_def_offsets, allow_param_caps, type_arena, msg_ty)?;
+    let (exp_in, exp_out) = chan_typed_arity(op_byte, linear);
+    if argc != exp_in || outc != exp_out {
+        return Err(EmbedError::ArgMismatch);
+    }
+    Ok(())
+}
+
 /// v0.11 carrying channels and timers. This VM has no scheduler, so each op answers `ENOSYS`
 /// the way its contract fails: the first cap comes back, a minting op's sum is the errno, and
 /// a hand-off or close hands its cap back with the errno.
@@ -5179,6 +5562,278 @@ fn exec_carry_enosys<const REGS: usize, const STR_BUF: usize>(
         },
     )?;
     write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
+}
+
+/// v0.13 typed channels. This VM has no scheduler, so each op answers `ENOSYS` the way its
+/// contract fails: the channel end cap always comes back, and the op's result sum (or the
+/// `(ok, err)` pair for a copy message) reports the errno. `ChanNewT` reports the errno with
+/// no minted caps; the close ops hand their end cap back *inside* their result sum.
+#[inline(never)]
+fn exec_chan_typed_enosys<const REGS: usize, const STR_BUF: usize>(
+    r: &mut Reader<'_>,
+    image: &XipImage<'_>,
+    scratch: &mut VmScratch<REGS, STR_BUF>,
+    fw: FrameWindow,
+    ledger: &mut TokenLedger<'_>,
+) -> Result<(), EmbedError> {
+    let FrameWindow {
+        reg_base,
+        nregs,
+        pc_u32,
+    } = fw;
+    let op_byte = r.read_u8()?;
+    if op_byte > 6 {
+        return Err(EmbedError::BadOpcode(op_byte));
+    }
+    let mut arena = image.type_arena;
+    let msg_ty = r.read_type(
+        &mut arena,
+        image.sum_len as usize,
+        image.allow_param_caps,
+        false,
+    )?;
+    let msg_idx = arena.find(msg_ty).ok_or(EmbedError::TypeIdxOutOfBounds)?;
+    let tx_res = ResourceId::TxT(msg_idx);
+    let rx_res = ResourceId::RxT(msg_idx);
+    let linear = image.val_type_is_linear(msg_ty)?;
+    let mut in_regs = [0u16; MAX_CALL_ARGS];
+    let mut out_regs = [0u16; MAX_CALL_ARGS];
+    let argc = r.read_reg_list_into(&mut in_regs, nregs, "ChanTyped.in")?;
+    let outc = r.read_reg_list_into(&mut out_regs, nregs, "ChanTyped.out")?;
+    let (exp_in, exp_out) = chan_typed_arity(op_byte, linear);
+    if argc != exp_in || outc != exp_out {
+        return Err(EmbedError::ArgMismatch);
+    }
+    let err = ERRNO_ENOSYS;
+
+    match op_byte {
+        0 => {
+            // chan_new_t: `Sum[(Tx<T>, Rx<T>), (I64)]`; ENOSYS mints nothing and reports.
+            let tok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Sched,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Sched, tok)?;
+            let sum_idx = find_sum2(
+                image,
+                &[ValType::Cap(tx_res), ValType::Cap(rx_res)],
+                &[ValType::I64],
+            )?;
+            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Sched,
+                    token_id: tok,
+                },
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[1],
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 1,
+                    field_off,
+                    field_len: 1,
+                },
+            )
+        }
+        1 => {
+            // tx_dup_t: mint a second `Tx<T>`; ENOSYS reports and mints nothing.
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx_res, pc_u32)?;
+            ledger.require_live(tx_res, tok)?;
+            let sum_idx = find_sum2(image, &[ValType::Cap(tx_res)], &[ValType::I64])?;
+            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: tx_res,
+                    token_id: tok,
+                },
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[1],
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 1,
+                    field_off,
+                    field_len: 1,
+                },
+            )
+        }
+        2 => {
+            // rx_dup_t: mint a second `Rx<T>`; ENOSYS reports and mints nothing.
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
+            ledger.require_live(rx_res, tok)?;
+            let sum_idx = find_sum2(image, &[ValType::Cap(rx_res)], &[ValType::I64])?;
+            let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: rx_res,
+                    token_id: tok,
+                },
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[1],
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 1,
+                    field_off,
+                    field_len: 1,
+                },
+            )
+        }
+        3 => {
+            // chan_send_t: `Hand { keep Tx<T>, give T }` (linear) or `(Tx<T>, ok, err)`.
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx_res, pc_u32)?;
+            ledger.require_live(tx_res, tok)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: tx_res,
+                    token_id: tok,
+                },
+            )?;
+            if linear {
+                let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                let sum_idx = find_sum2(image, &[], &[msg_ty, ValType::I64])?;
+                let field_off =
+                    scratch.alloc_sum_fields(&[msg_slot, SlotVal::I64(err)], pc_u32)?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[1],
+                    SlotVal::Sum {
+                        sum_idx,
+                        tag: 1,
+                        field_off,
+                        field_len: 2,
+                    },
+                )
+            } else {
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))
+            }
+        }
+        4 => {
+            // chan_recv_t: `MintDerived { Rx<T> -> T }` (linear) or `(Rx<T>, ok, T, err)`.
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
+            ledger.require_live(rx_res, tok)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: rx_res,
+                    token_id: tok,
+                },
+            )?;
+            if linear {
+                let sum_idx = find_sum2(image, &[msg_ty], &[ValType::I64])?;
+                let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(err)], pc_u32)?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[1],
+                    SlotVal::Sum {
+                        sum_idx,
+                        tag: 1,
+                        field_off,
+                        field_len: 1,
+                    },
+                )
+            } else {
+                let def = default_slot(scratch, image, msg_ty, pc_u32)?;
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                write_slot(scratch, reg_base, nregs, out_regs[2], def)?;
+                write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))
+            }
+        }
+        5 => {
+            // tx_close_t: `Hand { give Tx<T> }`; ENOSYS hands the cap back with the errno.
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx_res, pc_u32)?;
+            ledger.require_live(tx_res, tok)?;
+            let sum_idx = find_sum2(image, &[], &[ValType::Cap(tx_res), ValType::I64])?;
+            let field_off = scratch.alloc_sum_fields(
+                &[
+                    SlotVal::Cap {
+                        resource: tx_res,
+                        token_id: tok,
+                    },
+                    SlotVal::I64(err),
+                ],
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 1,
+                    field_off,
+                    field_len: 2,
+                },
+            )
+        }
+        _ => {
+            // rx_close_t: `Hand { give Rx<T> }`; ENOSYS hands the cap back with the errno.
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
+            ledger.require_live(rx_res, tok)?;
+            let sum_idx = find_sum2(image, &[], &[ValType::Cap(rx_res), ValType::I64])?;
+            let field_off = scratch.alloc_sum_fields(
+                &[
+                    SlotVal::Cap {
+                        resource: rx_res,
+                        token_id: tok,
+                    },
+                    SlotVal::I64(err),
+                ],
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Sum {
+                    sum_idx,
+                    tag: 1,
+                    field_off,
+                    field_len: 2,
+                },
+            )
+        }
+    }
 }
 
 #[inline(never)]

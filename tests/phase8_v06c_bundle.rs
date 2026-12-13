@@ -243,14 +243,14 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
         decode_canonical_bytes(1, &corpus[0].canonical_bytes),
         Err(DecodeError::UnsupportedHashVersion {
             found: 1,
-            expected: 2
+            expected: 3
         })
     ));
     assert!(matches!(
-        decode_canonical_bytes(3, &corpus[0].canonical_bytes),
+        decode_canonical_bytes(4, &corpus[0].canonical_bytes),
         Err(DecodeError::UnsupportedHashVersion {
-            found: 3,
-            expected: 2
+            found: 4,
+            expected: 3
         })
     ));
 
@@ -258,7 +258,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     let mut bad_tag = corpus[0].canonical_bytes.clone();
     bad_tag[0] ^= 1;
     assert_eq!(
-        decode_canonical_bytes(2, &bad_tag),
+        decode_canonical_bytes(HASH_FORMAT_VERSION, &bad_tag),
         Err(DecodeError::InvalidDomainTag)
     );
 
@@ -266,13 +266,13 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     let mut with_trail = corpus[0].canonical_bytes.clone();
     with_trail.push(0);
     assert_eq!(
-        decode_canonical_bytes(2, &with_trail),
+        decode_canonical_bytes(HASH_FORMAT_VERSION, &with_trail),
         Err(DecodeError::TrailingBytes { remaining: 1 })
     );
 
     // Truncations
     for cut in [0, 5, 18, 30, corpus[0].canonical_bytes.len() - 1] {
-        assert!(decode_canonical_bytes(2, &corpus[0].canonical_bytes[..cut]).is_err());
+        assert!(decode_canonical_bytes(HASH_FORMAT_VERSION, &corpus[0].canonical_bytes[..cut]).is_err());
     }
 
     // Malicious huge u32::MAX lengths must reject immediately without OOM
@@ -287,7 +287,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     huge_str.push(2u8); // Lit::Str
     huge_str.extend_from_slice(&u32::MAX.to_le_bytes()); // malicious huge len!
     assert_eq!(
-        decode_canonical_bytes(2, &huge_str),
+        decode_canonical_bytes(HASH_FORMAT_VERSION, &huge_str),
         Err(DecodeError::UnexpectedEof)
     );
 
@@ -303,7 +303,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     }
     deep_type.push(0u8); // I64
     assert!(matches!(
-        decode_canonical_bytes(2, &deep_type),
+        decode_canonical_bytes(HASH_FORMAT_VERSION, &deep_type),
         Err(DecodeError::NestingLimitExceeded { kind: "type", .. })
     ));
 
@@ -319,7 +319,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
         deep_reg.extend_from_slice(&0u32.to_le_bytes()); // loop_types
     }
     assert!(matches!(
-        decode_canonical_bytes(2, &deep_reg),
+        decode_canonical_bytes(HASH_FORMAT_VERSION, &deep_reg),
         Err(DecodeError::NestingLimitExceeded { kind: "region", .. })
     ));
 
@@ -335,7 +335,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     hole_bytes.push(0u8); // Hole type: I64
     hole_bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 inputs
     assert_eq!(
-        decode_canonical_bytes(2, &hole_bytes),
+        decode_canonical_bytes(HASH_FORMAT_VERSION, &hole_bytes),
         Err(DecodeError::ForbiddenHole)
     );
 
@@ -351,7 +351,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     future_cid.extend_from_slice(&(cid.len() as u32).to_le_bytes());
     future_cid.extend_from_slice(cid);
     assert_eq!(
-        decode_canonical_bytes(2, &future_cid),
+        decode_canonical_bytes(HASH_FORMAT_VERSION, &future_cid),
         Err(DecodeError::UnknownContractId(
             "binaric.crypto.aead_seal/1".to_string()
         ))
@@ -384,7 +384,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
     dead_bytes.extend_from_slice(&0u32.to_le_bytes());
     dead_bytes.extend_from_slice(&0u16.to_le_bytes());
     assert!(matches!(
-        decode_and_verify_canonical(2, &dead_bytes),
+        decode_and_verify_canonical(HASH_FORMAT_VERSION, &dead_bytes),
         Err(DecodeError::NonCanonical(_))
     ));
 
@@ -421,7 +421,7 @@ fn v06c_decoder_roundtrip_bounds_and_fuzz() {
                 }
             }
         }
-        let _ = decode_and_verify_canonical(2, &mut_b);
+        let _ = decode_and_verify_canonical(HASH_FORMAT_VERSION, &mut_b);
         let _ = Bundle::from_bytes(&mut_b);
     }
 }
@@ -695,12 +695,12 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
         })
     ));
 
-    // 3. Unsupported hash_version (v1 and v3)
-    for bad_hv in [1u32, 3u32] {
+    // 3. Unsupported hash_version (v1 and v4)
+    for bad_hv in [1u32, 4u32] {
         let b = repack_bundle(BUNDLE_MAGIC, bv, bad_hv, &base_secs);
         assert!(matches!(
             Bundle::from_bytes(&b),
-            Err(BundleError::UnsupportedHashVersion { found, expected: 2 }) if found == bad_hv
+            Err(BundleError::UnsupportedHashVersion { found, expected: 3 }) if found == bad_hv
         ));
     }
 
@@ -893,7 +893,7 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
     let dead_bnr = repack_bundle(
         BUNDLE_MAGIC,
         1,
-        2,
+        3,
         &[
             (SEC_ROOTS, r_dead),
             (SEC_INDEX, i_dead),
@@ -958,7 +958,7 @@ fn v06c_bundle_roundtrip_determinism_and_hygiene_negatives() {
     fmt_secs[1].1 = two_idx;
     fmt_secs[2].1 = two_obj_bytes;
     assert!(matches!(
-        Bundle::from_bytes(&repack_bundle(BUNDLE_MAGIC, 1, 2, &fmt_secs)),
+        Bundle::from_bytes(&repack_bundle(BUNDLE_MAGIC, 1, 3, &fmt_secs)),
         Err(BundleError::UnreachableObject(_))
     ));
 

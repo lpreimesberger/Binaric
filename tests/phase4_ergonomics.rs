@@ -526,6 +526,6 @@ fn v06_hello_loop_hash_pinned() {
     let (_ed, committed) = Editor::replay_trace(&hello_loop_trace()).unwrap();
     assert_eq!(
         committed.hash_hex(),
-        "d667dd966a89e13a4a5427f5e319dc4d2f4ee642c126839da185b76592efa813"
+        "a78475f00a4f3c3c60001a0310b92c5079c813d8bba8d4ec29a908d203d4671e"
     );
 }

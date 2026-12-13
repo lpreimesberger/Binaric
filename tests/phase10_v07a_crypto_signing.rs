@@ -4,7 +4,9 @@ use binaric::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use binaric::check::{check_commit, CheckError};
 use binaric::edit::Editor;
 use binaric::embed_demo::embed_outputs_to_host;
-use binaric::hash::{canonicalize_and_hash, decode_and_verify_canonical, CommittedProgram};
+use binaric::hash::{
+    canonicalize_and_hash, decode_and_verify_canonical, CommittedProgram, HASH_FORMAT_VERSION,
+};
 use binaric::hello_loop_trace;
 use binaric::interp::{
     exec_with_resolver, EmptyResolver, HostArg, HostResult, InterpError, RecordingHost,
@@ -28,7 +30,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HELLO_LOOP_PINNED_HASH: &str =
-    "d667dd966a89e13a4a5427f5e319dc4d2f4ee642c126839da185b76592efa813";
+    "a78475f00a4f3c3c60001a0310b92c5079c813d8bba8d4ec29a908d203d4671e";
 const ALL_EMBED_EFFECTS: u64 = 0xFF;
 
 struct TempDir {
@@ -913,7 +915,7 @@ fn v07a_widened_caps_linearity_soundness_and_backwards_compat() {
   ((%k1 %ok %sig %err) (bedrock sign_mldsa87 %k %msg))
   (results %k1 %ok %sig %err))"#;
     let committed = compile_src(key_roundtrip_src);
-    let decoded = decode_and_verify_canonical(2, &committed.canonical_bytes).unwrap();
+    let decoded = decode_and_verify_canonical(HASH_FORMAT_VERSION, &committed.canonical_bytes).unwrap();
     assert_eq!(decoded.hash_hex(), committed.hash_hex());
 
     let printed = print_program(&committed.program);

@@ -30,6 +30,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check formatting (ESP32-S3 firmware, outside the workspace)
+        run: cargo fmt --manifest-path firmware/esp32s3/Cargo.toml -- --check
+
       - name: Clippy (warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings
 

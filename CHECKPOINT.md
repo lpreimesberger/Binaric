@@ -22,7 +22,7 @@ Fixes made along the way:
 - `host_api_edges_reclaim_and_par_moves` (phase21b) was flaky: it killed `cat` after end of stdout but before the process had exited, getting 137 instead of 0 about one run in six. It now waits for the exit. One unexplained failure in 40 runs was seen right after the fix; 160 runs since were clean.
 - Completed `v0.13` integration & bit-rot cleanup: added `TypeArena::is_empty`, canonical decode tag `13` (`ChanTyped`), `NodeKind::ChanTyped` in `derive_root_imports`/`derive_root_imports_from_map`/`audit_cloud_function`, recursive `check_type_well_formed` on `TxT`/`RxT` (rejecting empty sums and `Buf`), S-expr `(cap (tx_t T))`/`(cap (rx_t T))`/`(typed ...)`, `skill` generator & `tools/skill/SKILL.md` typed-channel table, `Editor::legal_ops` (`PrimOp::ALL`) + `NodeBlueprint::Seq` + `Editor::open_linear_types` + `batch` catch-up, and `interp`/`llvm` clippy cleanup.
 
-Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (379 passed, 0 failed), `cargo check -p binaric-embed --no-default-features`, and `cargo run -- skill --check` all pass.
+Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo fmt --manifest-path firmware/esp32s3/Cargo.toml -- --check` (also in CI), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (379 passed, 0 failed), `cargo check -p binaric-embed --no-default-features`, and `cargo run -- skill --check` all pass.
 
 ## Engine support
 

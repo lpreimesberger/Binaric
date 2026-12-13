@@ -38,37 +38,36 @@
 mod sd;
 
 use binaric_embed::{
-    bota_target, text_runs, vm_exec, DeviceEvent, EmbedError, EmbedHost, HostArg, HostResult,
-    HwGrants,
-    OtaApplyOutcome, OtaSlotManager, OtaTrust, PinSet, ResourceId, SliceResolver, TextStyle,
-    TrustedKey, VmScratch, EFFECT_CLOCK, EFFECT_HW, EFFECT_IO, EFFECT_SCHED, SIG_ALG_ED25519, SIG_ALG_MLDSA87, STDIN_EVENT_BYTES,
-    TEXT_MAX_BYTES,
+    DeviceEvent, EFFECT_CLOCK, EFFECT_HW, EFFECT_IO, EFFECT_SCHED, EmbedError, EmbedHost, HostArg,
+    HostResult, HwGrants, OtaApplyOutcome, OtaSlotManager, OtaTrust, PinSet, ResourceId,
+    SIG_ALG_ED25519, SIG_ALG_MLDSA87, STDIN_EVENT_BYTES, SliceResolver, TEXT_MAX_BYTES, TextStyle,
+    TrustedKey, VmScratch, bota_target, text_runs, vm_exec,
 };
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+use critical_section::Mutex;
 use embedded_sdmmc::{Mode, RawDirectory, VolumeIdx, VolumeManager};
 use esp_backtrace as _;
 use esp_hal::{
+    Blocking,
     clock::CpuClock,
     delay::Delay,
     dma::DmaTxStreamBuf,
     dma_tx_stream_buffer,
     gpio::{Event, Input, InputConfig, Io, Level, Output, OutputConfig, Pull},
-    spi::{
-        master::{Config as SpiConfig, Spi},
-        Mode as SpiMode,
-    },
     i2c::master::{Config as I2cConfig, I2c},
     i2s::master::{Channels, DataFormat, I2s, I2sTxDmaTransfer, TdmConfig},
     main,
-    sdmmc::{Config as SdConfig, SdHostController, SlotConfig},
     rmt::{Channel, PulseCode, Rmt, Tx, TxChannelConfig, TxChannelCreator},
+    sdmmc::{Config as SdConfig, SdHostController, SlotConfig},
+    spi::{
+        Mode as SpiMode,
+        master::{Config as SpiConfig, Spi},
+    },
     time::{Duration, Instant, Rate},
-    timer::{systimer::SystemTimer, OneShotTimer},
+    timer::{OneShotTimer, systimer::SystemTimer},
     usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx},
-    Blocking,
 };
-use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, Ordering};
-use critical_section::Mutex;
 use esp_println::println;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -91,8 +90,14 @@ static CANVAS_V2_STRANGER: &[u8] = include_bytes!("../../apps/canvas_v2_stranger
 
 /// The keys this board trusts for updates (public halves; the secrets are not in the repo).
 static TRUSTED_KEYS: [TrustedKey; 2] = [
-    TrustedKey { alg: SIG_ALG_MLDSA87, public_key: include_bytes!("../../../../devices/keys/fnk0104-mldsa87.pub") },
-    TrustedKey { alg: SIG_ALG_ED25519, public_key: include_bytes!("../../../../devices/keys/fnk0104-ed25519.pub") },
+    TrustedKey {
+        alg: SIG_ALG_MLDSA87,
+        public_key: include_bytes!("../../../../devices/keys/fnk0104-mldsa87.pub"),
+    },
+    TrustedKey {
+        alg: SIG_ALG_ED25519,
+        public_key: include_bytes!("../../../../devices/keys/fnk0104-ed25519.pub"),
+    },
 ];
 const BOARD_ID: [u8; 8] = bota_target("fnk0104");
 
@@ -110,7 +115,10 @@ const BOTA_MAX: usize = 32 + 2048 + 4627;
 const SEED_UPDATE: bool = true;
 
 /// What the board runs after the boot checks.
-#[allow(dead_code, reason = "one mode is compiled in; the others stay buildable")]
+#[allow(
+    dead_code,
+    reason = "one mode is compiled in; the others stay buildable"
+)]
 #[derive(PartialEq, Eq)]
 enum BootApp {
     /// The boot jukebox, then the keys piano with the two-finger OTA swap.
@@ -150,7 +158,11 @@ const ALLOWED_EFFECTS: u64 = if IS_EVENTS {
 };
 const GRANTS: HwGrants = HwGrants {
     // Events mode grants pin 0 (the BOOT button) for `gpio_watch_t`; every other mode no pins.
-    pins: if IS_EVENTS { PinSet::NONE.with(BOOT_BUTTON_PIN as u8) } else { PinSet::NONE },
+    pins: if IS_EVENTS {
+        PinSet::NONE.with(BOOT_BUTTON_PIN as u8)
+    } else {
+        PinSet::NONE
+    },
     pwm: 0,
     i2c: 0,
     spi: 0,
@@ -200,14 +212,11 @@ const EVENTS_FUEL: u64 = 5_000_000;
 
 /// One period of a sine, 64 steps, full scale.
 const SINE: [i16; 64] = [
-    0, 3212, 6393, 9512, 12539, 15446, 18204, 20787,
-    23170, 25329, 27245, 28898, 30273, 31356, 32137, 32609,
-    32767, 32609, 32137, 31356, 30273, 28898, 27245, 25329,
-    23170, 20787, 18204, 15446, 12539, 9512, 6393, 3212,
-    0, -3212, -6393, -9512, -12539, -15446, -18204, -20787,
-    -23170, -25329, -27245, -28898, -30273, -31356, -32137, -32609,
-    -32767, -32609, -32137, -31356, -30273, -28898, -27245, -25329,
-    -23170, -20787, -18204, -15446, -12539, -9512, -6393, -3212,
+    0, 3212, 6393, 9512, 12539, 15446, 18204, 20787, 23170, 25329, 27245, 28898, 30273, 31356,
+    32137, 32609, 32767, 32609, 32137, 31356, 30273, 28898, 27245, 25329, 23170, 20787, 18204,
+    15446, 12539, 9512, 6393, 3212, 0, -3212, -6393, -9512, -12539, -15446, -18204, -20787, -23170,
+    -25329, -27245, -28898, -30273, -31356, -32137, -32609, -32767, -32609, -32137, -31356, -30273,
+    -28898, -27245, -25329, -23170, -20787, -18204, -15446, -12539, -9512, -6393, -3212,
 ];
 
 type TxTransfer<'d> = I2sTxDmaTransfer<'d, Blocking, DmaTxStreamBuf>;
@@ -229,7 +238,11 @@ impl Lcd<'_> {
         self.dc.set_low();
         let r = self.spi.write(&[cmd]).and_then(|()| {
             self.dc.set_high();
-            if data.is_empty() { Ok(()) } else { self.spi.write(data) }
+            if data.is_empty() {
+                Ok(())
+            } else {
+                self.spi.write(data)
+            }
         });
         self.cs.set_high();
         r
@@ -248,10 +261,23 @@ impl Lcd<'_> {
     }
 
     /// Fills the already-clipped, non-empty rectangle `[x0, x1) x [y0, y1)`.
-    fn fill(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, rgb565: u16) -> Result<(), esp_hal::spi::Error> {
+    fn fill(
+        &mut self,
+        x0: u16,
+        y0: u16,
+        x1: u16,
+        y1: u16,
+        rgb565: u16,
+    ) -> Result<(), esp_hal::spi::Error> {
         let (xe, ye) = (x1 - 1, y1 - 1);
-        self.cmd(0x2A, &[(x0 >> 8) as u8, x0 as u8, (xe >> 8) as u8, xe as u8])?;
-        self.cmd(0x2B, &[(y0 >> 8) as u8, y0 as u8, (ye >> 8) as u8, ye as u8])?;
+        self.cmd(
+            0x2A,
+            &[(x0 >> 8) as u8, x0 as u8, (xe >> 8) as u8, xe as u8],
+        )?;
+        self.cmd(
+            0x2B,
+            &[(y0 >> 8) as u8, y0 as u8, (ye >> 8) as u8, ye as u8],
+        )?;
         let mut line = [0u8; 480];
         for px in line.as_chunks_mut::<2>().0 {
             *px = rgb565.to_be_bytes();
@@ -272,7 +298,14 @@ impl Lcd<'_> {
 }
 
 /// Clips `[x, x + w) x [y, y + h)` to the panel and fills what is left (nothing is fine).
-fn clip_fill(lcd: &mut Lcd<'_>, x: i64, y: i64, w: i64, h: i64, rgb565: u16) -> Result<bool, esp_hal::spi::Error> {
+fn clip_fill(
+    lcd: &mut Lcd<'_>,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    rgb565: u16,
+) -> Result<bool, esp_hal::spi::Error> {
     let (x0, x1) = (x.clamp(0, LCD_W), x.saturating_add(w).clamp(0, LCD_W));
     let (y0, y1) = (y.clamp(0, LCD_H), y.saturating_add(h).clamp(0, LCD_H));
     if x0 == x1 || y0 == y1 {
@@ -291,11 +324,20 @@ struct Fs<'d> {
 }
 
 impl Fs<'_> {
-    fn read(&self, name: &str, offset: i64, out: &mut [u8]) -> Result<usize, embedded_sdmmc::Error<sd::SdError>> {
-        let f = self.volumes.open_file_in_dir(self.dir, name, Mode::ReadOnly)?;
+    fn read(
+        &self,
+        name: &str,
+        offset: i64,
+        out: &mut [u8],
+    ) -> Result<usize, embedded_sdmmc::Error<sd::SdError>> {
+        let f = self
+            .volumes
+            .open_file_in_dir(self.dir, name, Mode::ReadOnly)?;
         let res = (|| {
             let len = self.volumes.file_length(f)?;
-            let Ok(offset) = u32::try_from(offset) else { return Ok(0) };
+            let Ok(offset) = u32::try_from(offset) else {
+                return Ok(0);
+            };
             if offset >= len {
                 return Ok(0);
             }
@@ -311,7 +353,9 @@ impl Fs<'_> {
     }
 
     fn write(&self, name: &str, data: &[u8]) -> Result<(), embedded_sdmmc::Error<sd::SdError>> {
-        let f = self.volumes.open_file_in_dir(self.dir, name, Mode::ReadWriteCreateOrTruncate)?;
+        let f = self
+            .volumes
+            .open_file_in_dir(self.dir, name, Mode::ReadWriteCreateOrTruncate)?;
         let res = self.volumes.write(f, data);
         self.volumes.close_file(f)?;
         res
@@ -379,14 +423,20 @@ struct Shared {
 }
 
 impl Shared {
-    #[allow(clippy::large_stack_frames, reason = "const-evaluated into a static; never runs")]
+    #[allow(
+        clippy::large_stack_frames,
+        reason = "const-evaluated into a static; never runs"
+    )]
     const fn new() -> Self {
         Self {
             gpio_live: false,
             gpio_last: true,
             stdin_live: false,
             mono_hw_us: 0,
-            ring: [DeviceEvent::Stdin { len: 0, data: [0; STDIN_EVENT_BYTES] }; EVENT_RING],
+            ring: [DeviceEvent::Stdin {
+                len: 0,
+                data: [0; STDIN_EVENT_BYTES],
+            }; EVENT_RING],
             head: 0,
             len: 0,
         }
@@ -444,7 +494,9 @@ fn gpio_isr() {
             TOUCH_PENDING.store(true, Ordering::Release);
         }
         let mut button = BUTTON.borrow_ref_mut(cs);
-        let Some(button) = button.as_mut() else { return };
+        let Some(button) = button.as_mut() else {
+            return;
+        };
         if !button.is_interrupt_set() {
             return;
         }
@@ -454,7 +506,11 @@ fn gpio_isr() {
         if sh.gpio_live && level != sh.gpio_last {
             sh.gpio_last = level;
             let mono_ns = sh.now_us() * 1_000;
-            sh.push(DeviceEvent::Gpio { pin: BOOT_BUTTON_PIN, level, mono_ns });
+            sh.push(DeviceEvent::Gpio {
+                pin: BOOT_BUTTON_PIN,
+                level,
+                mono_ns,
+            });
         }
     });
 }
@@ -587,7 +643,9 @@ impl<'d> Esp32S3Host<'d, '_> {
     }
 
     fn tx(&mut self) -> &mut TxTransfer<'d> {
-        self.tx.as_mut().expect("audio stream is only taken inside restart_audio")
+        self.tx
+            .as_mut()
+            .expect("audio stream is only taken inside restart_audio")
     }
 
     /// The DMA ran dry and stopped: take the stream back, refill it with silence, restart.
@@ -599,7 +657,11 @@ impl<'d> Esp32S3Host<'d, '_> {
     /// Boot (codec, display, touch and card bring-up) can outlast the pre-filled silence, so
     /// the stream is re-armed once before the first app runs; that is not an underrun.
     fn rearm_audio(&mut self) -> Result<(), ()> {
-        if self.tx().is_done() { self.restart_stream() } else { Ok(()) }
+        if self.tx().is_done() {
+            self.restart_stream()
+        } else {
+            Ok(())
+        }
     }
 
     fn restart_stream(&mut self) -> Result<(), ()> {
@@ -809,7 +871,13 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
         }
         Some(ev)
     }
-    fn file_read(&mut self, dir: u16, name: &str, offset: i64, out: &mut [u8]) -> (bool, usize, i64) {
+    fn file_read(
+        &mut self,
+        dir: u16,
+        name: &str,
+        offset: i64,
+        out: &mut [u8],
+    ) -> (bool, usize, i64) {
         if dir != u16::from(SONGS) {
             return (false, 0, ERRNO_ENXIO);
         }
@@ -845,7 +913,15 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             }
         }
     }
-    fn fill_rect(&mut self, display: u16, x: i64, y: i64, w: i64, h: i64, rgb565: i64) -> (bool, i64) {
+    fn fill_rect(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        rgb565: i64,
+    ) -> (bool, i64) {
         if display != u16::from(DISPLAY) {
             return (false, ERRNO_ENXIO);
         }
@@ -860,7 +936,14 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             Err(_) => (false, ERRNO_EIO),
         }
     }
-    fn draw_text(&mut self, display: u16, x: i64, y: i64, text: &str, style: TextStyle) -> (bool, i64) {
+    fn draw_text(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: TextStyle,
+    ) -> (bool, i64) {
         if display != u16::from(DISPLAY) {
             return (false, ERRNO_ENXIO);
         }
@@ -910,7 +993,11 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
         let mut codes = [PulseCode::end_marker(); 25];
         for (i, byte) in [px[1], px[0], px[2]].into_iter().enumerate() {
             for bit in 0..8 {
-                codes[i * 8 + bit] = if byte & (0x80 >> bit) != 0 { WS_BIT1 } else { WS_BIT0 };
+                codes[i * 8 + bit] = if byte & (0x80 >> bit) != 0 {
+                    WS_BIT1
+                } else {
+                    WS_BIT0
+                };
             }
         }
         let Some(ch) = self.led.take() else {
@@ -931,7 +1018,13 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             (false, ERRNO_EIO)
         }
     }
-    fn tone_play(&mut self, out: u16, freq_hz: i64, duration_ms: i64, volume_bp: i64) -> (bool, i64) {
+    fn tone_play(
+        &mut self,
+        out: u16,
+        freq_hz: i64,
+        duration_ms: i64,
+        volume_bp: i64,
+    ) -> (bool, i64) {
         if out != u16::from(SPEAKER) {
             return (false, ERRNO_ENXIO);
         }
@@ -942,7 +1035,11 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
             return (false, ERRNO_EINVAL);
         }
         // Above Nyquist is silence, not aliasing.
-        let freq = if freq_hz as u32 >= SAMPLE_RATE / 2 { 0 } else { freq_hz as u32 };
+        let freq = if freq_hz as u32 >= SAMPLE_RATE / 2 {
+            0
+        } else {
+            freq_hz as u32
+        };
         let frames = (duration_ms as u32) * SAMPLE_RATE / 1000;
         match self.synth(freq, frames, volume_bp as i32) {
             Ok(()) => {
@@ -957,7 +1054,10 @@ impl EmbedHost for Esp32S3Host<'_, '_> {
 /// ES8311 bring-up as slave, MCLK = 256 * fs from the MCLK pin, 16-bit I2S in/out, DAC on.
 /// Register sequence after Espressif's es8311 driver (as used by Freenove's FNK0104 sketch);
 /// read-modify-write steps keep the reset defaults of the bits they do not own.
-fn es8311_init(i2c: &mut I2c<'_, Blocking>, delay: &Delay) -> Result<(), esp_hal::i2c::master::Error> {
+fn es8311_init(
+    i2c: &mut I2c<'_, Blocking>,
+    delay: &Delay,
+) -> Result<(), esp_hal::i2c::master::Error> {
     let rd = |i2c: &mut I2c<'_, Blocking>, reg: u8| -> Result<u8, esp_hal::i2c::master::Error> {
         let mut b = [0u8];
         i2c.write_read(ES8311_ADDR, &[reg], &mut b)?;
@@ -1084,7 +1184,9 @@ fn run_tick(
                 HostResult::Bool(ok),
                 HostResult::I64(err),
                 HostResult::I64(key),
-            ] if *p == TOUCH && *a == SPEAKER && *l == RGB_LED && *d == DISPLAY => Ok((*ok, *err, *key)),
+            ] if *p == TOUCH && *a == SPEAKER && *l == RGB_LED && *d == DISPLAY => {
+                Ok((*ok, *err, *key))
+            }
             _ => Err(EmbedError::ArgMismatch),
         },
         Err(e) => Err(e),
@@ -1109,8 +1211,14 @@ fn main() -> ! {
     // `Instant::now` keeps working). Handlers only record; see `gpio_isr`, `usb_isr`, `alarm_isr`.
     let mut io = Io::new(peripherals.IO_MUX);
     io.set_interrupt_handler(gpio_isr);
-    let button = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
-    let touch_int = Input::new(peripherals.GPIO17, InputConfig::default().with_pull(Pull::Up));
+    let button = Input::new(
+        peripherals.GPIO0,
+        InputConfig::default().with_pull(Pull::Up),
+    );
+    let touch_int = Input::new(
+        peripherals.GPIO17,
+        InputConfig::default().with_pull(Pull::Up),
+    );
     let mut usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
     usb.set_interrupt_handler(usb_isr);
     let (mut usb_rx, _usb_tx) = usb.split();
@@ -1202,7 +1310,9 @@ fn main() -> ! {
     // ILI9341 on SPI2 at 40 MHz; backlight (GPIO45) on once the panel is initialised.
     let spi = match Spi::new(
         peripherals.SPI2,
-        SpiConfig::default().with_frequency(Rate::from_mhz(40)).with_mode(SpiMode::_0),
+        SpiConfig::default()
+            .with_frequency(Rate::from_mhz(40))
+            .with_mode(SpiMode::_0),
     ) {
         Ok(s) => s
             .with_sck(peripherals.GPIO12)
@@ -1292,7 +1402,10 @@ fn main() -> ! {
     }
     // Touch + audio + LED is within policy (a subset of the grants), so the plain piano loads...
     match mgr.install_initial(PIANO_V1) {
-        Ok(_) => println!("install piano_tick (touch + audio + led): OK ({} B)", PIANO_V1.len()),
+        Ok(_) => println!(
+            "install piano_tick (touch + audio + led): OK ({} B)",
+            PIANO_V1.len()
+        ),
         Err(e) => halt("install piano_tick", e),
     }
     match mgr.apply_ota(ROGUE_PIN) {
@@ -1316,7 +1429,10 @@ fn main() -> ! {
     // The jukebox: one pass of SONG.BIN from the card (its own unit: a different signature).
     let mut juke: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     match juke.install_initial(JUKEBOX) {
-        Ok(_) => println!("install jukebox_tick: OK ({} B) - playing {SONGS_FOLDER}/SONG.BIN", JUKEBOX.len()),
+        Ok(_) => println!(
+            "install jukebox_tick: OK ({} B) - playing {SONGS_FOLDER}/SONG.BIN",
+            JUKEBOX.len()
+        ),
         Err(e) => halt("install jukebox_tick", e),
     }
     for t in 0..SONG_TICKS {
@@ -1340,7 +1456,10 @@ fn main() -> ! {
     // ...but its signature differs from the keys app's, so this unit starts fresh with that.
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     match mgr.install_initial(KEYS_V1) {
-        Ok(_) => println!("install keys_tick v1: OK ({} B) - touch the keys", KEYS_V1.len()),
+        Ok(_) => println!(
+            "install keys_tick v1: OK ({} B) - touch the keys",
+            KEYS_V1.len()
+        ),
         Err(e) => halt("install keys_tick v1", e),
     }
 
@@ -1365,7 +1484,11 @@ fn main() -> ! {
         // A two-finger tap swaps the app between v1 and v2 (the host decides when; the app
         // draws and plays whichever version is active).
         if host.last_touch == 2 && prev_touch != 2 {
-            let (next, name) = if on_v2 { (KEYS_V1, "v1") } else { (KEYS_V2, "v2") };
+            let (next, name) = if on_v2 {
+                (KEYS_V1, "v1")
+            } else {
+                (KEYS_V2, "v2")
+            };
             match mgr.apply_ota(next) {
                 Ok(OtaApplyOutcome::SwappedImmediately(_)) => {
                     on_v2 = !on_v2;
@@ -1395,7 +1518,10 @@ fn main() -> ! {
 fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) -> ! {
     let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     match mgr.install_initial(SKETCH) {
-        Ok(_) => println!("install sketch_tick: OK ({} B) - quiet mode, draw on the screen", SKETCH.len()),
+        Ok(_) => println!(
+            "install sketch_tick: OK ({} B) - quiet mode, draw on the screen",
+            SKETCH.len()
+        ),
         Err(e) => halt("install sketch_tick", e),
     }
     let delay = Delay::new();
@@ -1414,7 +1540,10 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
                 scratch,
                 FUEL,
             ) {
-                Ok(o) => matches!(o.as_slice(), [_, _, HostResult::Bool(true), HostResult::I64(0)]),
+                Ok(o) => matches!(
+                    o.as_slice(),
+                    [_, _, HostResult::Bool(true), HostResult::I64(0)]
+                ),
                 Err(e) => {
                     println!("tick {tick}: exec error {e:?}");
                     false
@@ -1430,7 +1559,10 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
             println!("tick {tick}: sketch step failed");
         }
         if tick % 500 == 0 {
-            println!("tick {tick:>5}: texts={} rects={} touch_errors={}", host.texts, host.rects, host.touch_errors);
+            println!(
+                "tick {tick:>5}: texts={} rects={} touch_errors={}",
+                host.texts, host.rects, host.touch_errors
+            );
         }
         tick += 1;
         delay.delay_millis(10);
@@ -1446,8 +1578,14 @@ fn run_sketch(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
     reason = "the slot manager and a copy of one update live here; ML-DSA-87 verify needs its own stack too"
 )]
 fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) {
-    let trust = OtaTrust { target: BOARD_ID, keys: &TRUSTED_KEYS, last_seq: 0 };
-    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS).with_trust(trust);
+    let trust = OtaTrust {
+        target: BOARD_ID,
+        keys: &TRUSTED_KEYS,
+        last_seq: 0,
+    };
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS)
+        .with_hw(GRANTS)
+        .with_trust(trust);
     if let Err(e) = mgr.install_initial(CANVAS) {
         halt("install canvas_tick", e);
     }
@@ -1460,7 +1598,11 @@ fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) {
     retarget[..n].copy_from_slice(&CANVAS_V2_MLDSA[..n]);
     retarget[24..32].copy_from_slice(&bota_target("esp32c3"));
 
-    let white = TextStyle { scale: 2, fg: 0xFFFF, bg: 0 };
+    let white = TextStyle {
+        scale: 2,
+        fg: 0xFFFF,
+        bg: 0,
+    };
     let _ = host.fill_rect(u16::from(DISPLAY), 0, 0, 240, 320, 0);
     let _ = host.draw_text(u16::from(DISPLAY), 4, 6, "signed updates", white);
     let cases: [(&str, &[u8], bool, bool); 7] = [
@@ -1475,11 +1617,18 @@ fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) {
     let mut all_ok = true;
     for (i, (name, bytes, signed, want_ok)) in cases.into_iter().enumerate() {
         let start = Instant::now();
-        let res = if signed { mgr.apply_ota_signed(bytes) } else { mgr.apply_ota(bytes) };
+        let res = if signed {
+            mgr.apply_ota_signed(bytes)
+        } else {
+            mgr.apply_ota(bytes)
+        };
         let us = start.elapsed().as_micros();
         let ok = res.is_ok();
         all_ok &= ok == want_ok;
-        println!("ota {name:>9}: {res:?} in {us} us (last_seq {:?})", mgr.last_seq());
+        println!(
+            "ota {name:>9}: {res:?} in {us} us (last_seq {:?})",
+            mgr.last_seq()
+        );
         let mut line = [b' '; 20];
         let verdict = match (&res, want_ok == ok) {
             (Ok(_), true) => "OK",
@@ -1517,8 +1666,24 @@ fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) {
             }
         }
         let text = core::str::from_utf8(&line[..w]).unwrap_or("?");
-        let fg = if verdict == "WRONG" { 0xF800 } else if ok { 0x07E0 } else { 0xFD20 };
-        let _ = host.draw_text(u16::from(DISPLAY), 4, 40 + 28 * i as i64, text, TextStyle { scale: 2, fg, bg: 0 });
+        let fg = if verdict == "WRONG" {
+            0xF800
+        } else if ok {
+            0x07E0
+        } else {
+            0xFD20
+        };
+        let _ = host.draw_text(
+            u16::from(DISPLAY),
+            4,
+            40 + 28 * i as i64,
+            text,
+            TextStyle {
+                scale: 2,
+                fg,
+                bg: 0,
+            },
+        );
     }
     println!(
         "ota self-test: {} (swaps={} rejected={} last_seq={:?})",
@@ -1531,7 +1696,11 @@ fn ota_self_test(host: &mut Esp32S3Host<'_, '_>) {
 }
 
 /// Reads a whole small file from the card into `buf`; `None` if it is missing or too big.
-fn card_file<'b>(host: &mut Esp32S3Host<'_, '_>, name: &str, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+fn card_file<'b>(
+    host: &mut Esp32S3Host<'_, '_>,
+    name: &str,
+    buf: &'b mut [u8],
+) -> Option<&'b [u8]> {
     let (ok, n, _) = host.file_read(u16::from(SONGS), name, 0, buf);
     // A file that fills the buffer may be longer than it: treat it as too big.
     (ok && n < buf.len()).then(|| &buf[..n])
@@ -1550,24 +1719,46 @@ fn canvas_from_card(host: &mut Esp32S3Host<'_, '_>) -> OtaSlotManager<2048> {
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map_or(0, u32::from_le_bytes);
     let has_active = card_file(host, ACTIVE_FILE, &mut buf).is_some();
-    if SEED_UPDATE && stored == 0 && !has_active && card_file(host, UPDATE_FILE, &mut buf).is_none() {
+    if SEED_UPDATE && stored == 0 && !has_active && card_file(host, UPDATE_FILE, &mut buf).is_none()
+    {
         let (ok, _) = host.file_write(u16::from(SONGS), UPDATE_FILE, CANVAS_V2_MLDSA);
         println!("ota channel: seeded {UPDATE_FILE} with canvas v2 (ok={ok})");
     }
     // ACTIVE.BOT carries the stored sequence number itself, so trust starts one below it.
-    let start = if has_active { stored.saturating_sub(1) } else { stored };
-    let trust = OtaTrust { target: BOARD_ID, keys: &TRUSTED_KEYS, last_seq: start };
-    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS).with_trust(trust);
+    let start = if has_active {
+        stored.saturating_sub(1)
+    } else {
+        stored
+    };
+    let trust = OtaTrust {
+        target: BOARD_ID,
+        keys: &TRUSTED_KEYS,
+        last_seq: start,
+    };
+    let mut mgr: OtaSlotManager<2048> = OtaSlotManager::new(ALLOWED_EFFECTS)
+        .with_hw(GRANTS)
+        .with_trust(trust);
     match mgr.install_initial(CANVAS) {
-        Ok(_) => println!("install canvas_tick: OK ({} B) - quiet mode, draws to {SONGS_FOLDER}/SKETCH.BIN", CANVAS.len()),
+        Ok(_) => println!(
+            "install canvas_tick: OK ({} B) - quiet mode, draws to {SONGS_FOLDER}/SKETCH.BIN",
+            CANVAS.len()
+        ),
         Err(e) => halt("install canvas_tick", e),
     }
     println!("ota channel: last accepted seq {stored}");
-    if let Some(active) = has_active.then(|| card_file(host, ACTIVE_FILE, &mut buf)).flatten() {
+    if let Some(active) = has_active
+        .then(|| card_file(host, ACTIVE_FILE, &mut buf))
+        .flatten()
+    {
         let t = Instant::now();
         match mgr.apply_ota_signed(active) {
-            Ok(_) => println!("ota channel: {ACTIVE_FILE} re-verified in {} ms, running seq {stored}", t.elapsed().as_millis()),
-            Err(e) => println!("ota channel: {ACTIVE_FILE} REFUSED ({e:?}); running the built-in canvas"),
+            Ok(_) => println!(
+                "ota channel: {ACTIVE_FILE} re-verified in {} ms, running seq {stored}",
+                t.elapsed().as_millis()
+            ),
+            Err(e) => {
+                println!("ota channel: {ACTIVE_FILE} REFUSED ({e:?}); running the built-in canvas")
+            }
         }
     }
     if let Some(update) = card_file(host, UPDATE_FILE, &mut buf) {
@@ -1578,14 +1769,26 @@ fn canvas_from_card(host: &mut Esp32S3Host<'_, '_>) -> OtaSlotManager<2048> {
             Ok(_) => {
                 let seq = mgr.last_seq().unwrap_or(0);
                 let saved = host.file_write(u16::from(SONGS), ACTIVE_FILE, update).0
-                    && host.file_write(u16::from(SONGS), SEQ_FILE, &seq.to_le_bytes()).0;
-                let removed = host.fs.as_ref().is_some_and(|fs| fs.remove(UPDATE_FILE).is_ok());
-                println!("ota channel: {UPDATE_FILE} accepted in {ms} ms: seq {seq} (saved={saved}, removed={removed})");
+                    && host
+                        .file_write(u16::from(SONGS), SEQ_FILE, &seq.to_le_bytes())
+                        .0;
+                let removed = host
+                    .fs
+                    .as_ref()
+                    .is_some_and(|fs| fs.remove(UPDATE_FILE).is_ok());
+                println!(
+                    "ota channel: {UPDATE_FILE} accepted in {ms} ms: seq {seq} (saved={saved}, removed={removed})"
+                );
             }
             Err(e) => {
                 // A refused update is discarded like a bad download; the log says why.
-                let removed = host.fs.as_ref().is_some_and(|fs| fs.remove(UPDATE_FILE).is_ok());
-                println!("ota channel: {UPDATE_FILE} REFUSED in {ms} ms ({e:?}); removed={removed}");
+                let removed = host
+                    .fs
+                    .as_ref()
+                    .is_some_and(|fs| fs.remove(UPDATE_FILE).is_ok());
+                println!(
+                    "ota channel: {UPDATE_FILE} REFUSED in {ms} ms ({e:?}); removed={removed}"
+                );
             }
         }
     }
@@ -1599,7 +1802,11 @@ fn canvas_from_card(host: &mut Esp32S3Host<'_, '_>) -> OtaSlotManager<2048> {
     clippy::large_stack_frames,
     reason = "XipImage is a ~2 KB by-value view; the VM's peak stack is measured (~27 KB on RV32)"
 )]
-fn run_canvas(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>, mgr: &mut OtaSlotManager<2048>) -> ! {
+fn run_canvas(
+    host: &mut Esp32S3Host<'_, '_>,
+    scratch: &mut VmScratch<160, 1024>,
+    mgr: &mut OtaSlotManager<2048>,
+) -> ! {
     const BITMAP: usize = 139;
     let delay = Delay::new();
     let (mut tick, mut state): (i64, i64) = (0, 0);
@@ -1623,9 +1830,13 @@ fn run_canvas(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
                 FUEL * 10,
             ) {
                 Ok(o) => match o.as_slice() {
-                    [.., HostResult::Bool(ok), HostResult::I64(err), HostResult::Bytes(bm), HostResult::I64(s)]
-                        if bm.len() == BITMAP =>
-                    {
+                    [
+                        ..,
+                        HostResult::Bool(ok),
+                        HostResult::I64(err),
+                        HostResult::Bytes(bm),
+                        HostResult::I64(s),
+                    ] if bm.len() == BITMAP => {
                         bitmap.copy_from_slice(bm);
                         state = *s;
                         if !ok {
@@ -1675,7 +1886,10 @@ fn run_canvas(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
 fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) -> ! {
     let mut mgr: OtaSlotManager<4096> = OtaSlotManager::new(ALLOWED_EFFECTS).with_hw(GRANTS);
     match mgr.install_initial(ECHO) {
-        Ok(_) => println!("install echo_tick: OK ({} B) - tap a pad to start", ECHO.len()),
+        Ok(_) => println!(
+            "install echo_tick: OK ({} B) - tap a pad to start",
+            ECHO.len()
+        ),
         Err(e) => halt("install echo_tick", e),
     }
     let (mut tick, mut seed, mut state): (i64, i64, i64) = (0, 0, 0);
@@ -1699,7 +1913,13 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) 
                 FUEL,
             ) {
                 Ok(o) => match o.as_slice() {
-                    [.., HostResult::Bool(ok), HostResult::I64(err), HostResult::I64(s0), HostResult::I64(s1)] => {
+                    [
+                        ..,
+                        HostResult::Bool(ok),
+                        HostResult::I64(err),
+                        HostResult::I64(s0),
+                        HostResult::I64(s1),
+                    ] => {
                         if !ok {
                             println!("tick {tick}: echo step failed (errno {err})");
                         }
@@ -1725,7 +1945,11 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) 
                     1 if was == 0 => println!("tick {tick}: new game (seed {s0:#x})"),
                     1 => println!("tick {tick}: round {len}"),
                     3 => {
-                        println!("tick {tick}: miss - score {} (best {})", len - 1, (s1 >> 24) & 255);
+                        println!(
+                            "tick {tick}: miss - score {} (best {})",
+                            len - 1,
+                            (s1 >> 24) & 255
+                        );
                     }
                     _ => {}
                 }
@@ -1735,7 +1959,12 @@ fn run_echo(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>) 
         if tick % 1000 == 0 {
             println!(
                 "tick {tick:>6}: notes={} rects={} texts={} underruns={} touch_errors={} regs={}",
-                host.notes, host.rects, host.texts, host.underruns, host.touch_errors, scratch.peak_regs_used
+                host.notes,
+                host.rects,
+                host.texts,
+                host.underruns,
+                host.touch_errors,
+                scratch.peak_regs_used
             );
         }
         tick += 1;
@@ -1760,7 +1989,9 @@ fn run_events(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
         ),
         Err(e) => halt("install events_loop", e),
     }
-    println!("events policy: effects=HW|SCHED|CLOCK|IO caps=[touch:{TOUCH}, display:{DISPLAY}, sched, mono, stdin] pins=[{BOOT_BUTTON_PIN}]");
+    println!(
+        "events policy: effects=HW|SCHED|CLOCK|IO caps=[touch:{TOUCH}, display:{DISPLAY}, sched, mono, stdin] pins=[{BOOT_BUTTON_PIN}]"
+    );
     let mut run: u32 = 0;
     loop {
         run += 1;
@@ -1785,9 +2016,20 @@ fn run_events(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
                     EVENTS_FUEL,
                 )
                 .map(|o| match o.as_slice() {
-                    [_, _, _, _, _, _, HostResult::I64(g), HostResult::I64(t), HostResult::I64(s), HostResult::I64(o), HostResult::I64(err), ..] => {
-                        Some([*g, *t, *s, *o, *err])
-                    }
+                    [
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                        HostResult::I64(g),
+                        HostResult::I64(t),
+                        HostResult::I64(s),
+                        HostResult::I64(o),
+                        HostResult::I64(err),
+                        ..,
+                    ] => Some([*g, *t, *s, *o, *err]),
                     _ => None,
                 }),
                 Err(e) => Err(e),
@@ -1811,7 +2053,10 @@ fn run_events(host: &mut Esp32S3Host<'_, '_>, scratch: &mut VmScratch<160, 1024>
     clippy::large_stack_frames,
     reason = "runs once at boot; the volume manager moves into main's frame"
 )]
-fn mount_songs<'d>(slot: esp_hal::sdmmc::Slot<'d, 0, esp_hal::Blocking>, delay: &Delay) -> Option<Fs<'d>> {
+fn mount_songs<'d>(
+    slot: esp_hal::sdmmc::Slot<'d, 0, esp_hal::Blocking>,
+    delay: &Delay,
+) -> Option<Fs<'d>> {
     let card = match sd::SdCard::init(slot, delay) {
         Ok(c) => c,
         Err(e) => {
@@ -1822,7 +2067,11 @@ fn mount_songs<'d>(slot: esp_hal::sdmmc::Slot<'d, 0, esp_hal::Blocking>, delay: 
     println!(
         "sd: card ready ({} MB, {})",
         card.megabytes(),
-        if card.high_capacity() { "SDHC/SDXC" } else { "SDSC" }
+        if card.high_capacity() {
+            "SDHC/SDXC"
+        } else {
+            "SDSC"
+        }
     );
     let volumes: Volumes<'d> = VolumeManager::new_with_limits(card, sd::FixedClock, 0);
     let opened = (|| {

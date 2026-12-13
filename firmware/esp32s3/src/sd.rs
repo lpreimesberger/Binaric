@@ -7,10 +7,10 @@ use core::cell::RefCell;
 
 use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx, TimeSource, Timestamp};
 use esp_hal::{
+    Blocking,
     delay::Delay,
     dma::aligned::InternalMemory,
     sdmmc::{BlockingError, BusWidth, CommandFlags, ResponseLen, Slot},
-    Blocking,
 };
 
 /// Default-speed clock after identification (the spec allows 25 MHz).
@@ -18,7 +18,10 @@ const DATA_HZ: u32 = 20_000_000;
 const IDENT_HZ: u32 = 400_000;
 
 #[derive(Debug)]
-#[allow(dead_code, reason = "the payload is read through Debug, in the boot log")]
+#[allow(
+    dead_code,
+    reason = "the payload is read through Debug, in the boot log"
+)]
 pub enum SdError {
     /// The host reported an error (timeouts here usually mean no card).
     Bus(BlockingError),
@@ -77,7 +80,8 @@ impl<'d> SdCard<'d> {
         reason = "runs once at boot; the card (with its 512 B DMA buffer) moves into main's frame"
     )]
     pub fn init(mut slot: Slot<'d, 0, Blocking>, delay: &Delay) -> Result<Self, SdError> {
-        slot.set_bus_low_level(BusWidth::Bit1, IDENT_HZ).map_err(|e| SdError::Bus(BlockingError::Op(e)))?;
+        slot.set_bus_low_level(BusWidth::Bit1, IDENT_HZ)
+            .map_err(|e| SdError::Bus(BlockingError::Op(e)))?;
         slot.send_init_sequence()?;
         cmd(&mut slot, 0, 0, ResponseLen::None, false, false)?; // GO_IDLE_STATE
         delay.delay_millis(2);
@@ -92,7 +96,14 @@ impl<'d> SdCard<'d> {
         let mut ocr = 0;
         for _ in 0..100 {
             cmd(&mut slot, 55, 0, ResponseLen::Short, true, false)?;
-            ocr = cmd(&mut slot, 41, hcs | 0x00FF_8000, ResponseLen::Short, false, false)?[0];
+            ocr = cmd(
+                &mut slot,
+                41,
+                hcs | 0x00FF_8000,
+                ResponseLen::Short,
+                false,
+                false,
+            )?[0];
             if ocr & (1 << 31) != 0 {
                 break;
             }
@@ -109,7 +120,8 @@ impl<'d> SdCard<'d> {
         cmd(&mut slot, 7, rca_arg, ResponseLen::Short, true, true)?; // SELECT_CARD (R1b)
         cmd(&mut slot, 55, rca_arg, ResponseLen::Short, true, false)?;
         cmd(&mut slot, 6, 2, ResponseLen::Short, true, false)?; // SET_BUS_WIDTH: 4-bit
-        slot.set_bus_low_level(BusWidth::Bit4, DATA_HZ).map_err(|e| SdError::Bus(BlockingError::Op(e)))?;
+        slot.set_bus_low_level(BusWidth::Bit4, DATA_HZ)
+            .map_err(|e| SdError::Bus(BlockingError::Op(e)))?;
         cmd(&mut slot, 16, 512, ResponseLen::Short, true, false)?; // SET_BLOCKLEN
         Ok(Self {
             slot: RefCell::new(slot),
@@ -150,7 +162,10 @@ impl<'d> SdCard<'d> {
 /// Card capacity in 512-byte blocks from the CSD (resp[0] = bits 31..0 of the 128-bit CSD).
 fn csd_blocks(r: &[u32; 4]) -> Option<u32> {
     let bits = |lo: u32, n: u32| -> u32 {
-        let v = (u128::from(r[3]) << 96) | (u128::from(r[2]) << 64) | (u128::from(r[1]) << 32) | u128::from(r[0]);
+        let v = (u128::from(r[3]) << 96)
+            | (u128::from(r[2]) << 64)
+            | (u128::from(r[1]) << 32)
+            | u128::from(r[0]);
         ((v >> lo) & ((1u128 << n) - 1)) as u32
     };
     match bits(126, 2) {

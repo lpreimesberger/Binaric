@@ -1,0 +1,2885 @@
+//! Binaric package & catalog format (v0.1 spec: `PACKAGE_FORMAT_v0.1.md`).
+//!
+//! This module implements the canonical signed preimages, the on-disk JSON schemas, the
+//! local client state under `.binaric/`, and the `binaric pkg ...` CLI. It does NOT touch
+//! the IR, `HASH_FORMAT_VERSION`, the `.bnr` container, the BIRC VM, or the effect lattice.
+
+use crate::bundle::{
+    decode_hex_bytes, encode_hex_bytes, load_key_file, load_pubkey_file, Bundle, RootImports,
+    TrustedPubKey,
+};
+use crate::cloud::format_effect_names;
+use crate::hash::HASH_FORMAT_VERSION;
+use crate::ir::EffectMask;
+use crate::sexpr::format_type;
+use crate::store::{decode_history_name, encode_history_name, Store};
+use binaric_crypto_rt::{
+    alg_name, sha256_digest, sign_domain_digest, verify_domain_digest, PKG_RECORD_CTX,
+    PKG_SNAPSHOT_CTX,
+};
+use serde::de::Deserializer;
+use serde::ser::Serializer;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// Internal BLAKE3 hash domain for the sorted snapshot record list (see §3.2).
+pub const PKG_RECORDS_LIST_CTX: &[u8] = b"binaric-pkg-records-v1";
+
+const PKG_RECORD_CTX_STR: &str = "binaric-pkg-record-v1";
+const PKG_SNAPSHOT_CTX_STR: &str = "binaric-pkg-snapshot-v1";
+
+const PKG_RECORD_FORMAT: &str = "binaric-pkg-record/1";
+const PKG_HEAD_FORMAT: &str = "binaric-pkg-head/1";
+const PKG_SNAPSHOT_FORMAT: &str = "binaric-pkg-snapshot/1";
+const PKG_PROVENANCE_FORMAT: &str = "binaric-pkg-provenance/1";
+const PKG_MIRRORS_FORMAT: &str = "binaric-pkg-mirrors/1";
+const PKG_HEADS_FORMAT: &str = "binaric-pkg-heads/1";
+const PKG_CONFIG_FORMAT: &str = "binaric-pkg-config/1";
+
+const MAX_NAME_BYTES: usize = 128;
+const MAX_SUMMARY_BYTES: usize = 4096;
+const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEAD_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PkgError {
+    #[error("{0}")]
+    Msg(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("bundle error: {0}")]
+    Bundle(#[from] crate::bundle::BundleError),
+    #[error("store error: {0}")]
+    Store(#[from] crate::store::StoreError),
+}
+
+impl PkgError {
+    fn msg(m: impl Into<String>) -> Self {
+        PkgError::Msg(m.into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical binary encoders (little-endian, matching `src/hash.rs`).
+// ---------------------------------------------------------------------------
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_bytes_lp(out: &mut Vec<u8>, b: &[u8]) {
+    push_u32(out, b.len() as u32);
+    out.extend_from_slice(b);
+}
+fn push_str_lp(out: &mut Vec<u8>, s: &str) {
+    push_bytes_lp(out, s.as_bytes());
+}
+fn push_hash32(out: &mut Vec<u8>, h: &[u8; 32]) {
+    out.extend_from_slice(h);
+}
+fn push_opt_hash32(out: &mut Vec<u8>, opt: &Option<[u8; 32]>) {
+    match opt {
+        None => out.push(0),
+        Some(h) => {
+            out.push(1);
+            push_hash32(out, h);
+        }
+    }
+}
+
+/// Strict lowercase 64-hex parse (uppercase or wrong length is a parse error, per §2).
+fn parse_hex32_lower(s: &str) -> Result<[u8; 32], String> {
+    if s.len() != 64 {
+        return Err(format!("expected 64 lowercase hex chars, got {}", s.len()));
+    }
+    let bytes = s.as_bytes();
+    if !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("hex string must be strictly lowercase".to_string());
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks(2)) {
+        let hi = (pair[0] as char).to_digit(16).unwrap();
+        let lo = (pair[1] as char).to_digit(16).unwrap();
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn hex32_lower(h: &[u8; 32]) -> String {
+    encode_hex_bytes(h)
+}
+
+fn parse_lower_hex(s: &str) -> Result<Vec<u8>, String> {
+    if s.is_empty() || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("hex string must be non-empty and strictly lowercase".to_string());
+    }
+    decode_hex_bytes(s)
+}
+
+fn validate_package_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return Err(format!(
+            "package name must be 1..={MAX_NAME_BYTES} bytes, got {}",
+            name.len()
+        ));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_ascii_whitespace() || c.is_control())
+    {
+        return Err("package name must not contain whitespace or control characters".to_string());
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Err("package name must not have leading/trailing '/'".to_string());
+    }
+    if name
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err("package name must not contain empty, '.', or '..' path segments".to_string());
+    }
+    if encode_history_name(name).len() + 5 > 255 {
+        return Err("encoded package name exceeds the 255-byte filename cap".to_string());
+    }
+    Ok(())
+}
+
+fn effect_name_bit(name: &str) -> Option<u64> {
+    Some(match name {
+        "io" => EffectMask::IO.0,
+        "kv" => EffectMask::KV.0,
+        "secret" => EffectMask::SECRET.0,
+        "clock" => EffectMask::CLOCK.0,
+        "http" => EffectMask::HTTP.0,
+        "fs" => EffectMask::FS.0,
+        "net" => EffectMask::NET.0,
+        "crypto" => EffectMask::CRYPTO.0,
+        "hw" => EffectMask::HW.0,
+        "raw" => EffectMask::RAW.0,
+        "sched" => EffectMask::SCHED.0,
+        "proc" => EffectMask::PROC.0,
+        "env" => EffectMask::ENV.0,
+        _ => return None,
+    })
+}
+
+fn effect_names_to_mask(names: &[String]) -> Result<EffectMask, String> {
+    let mut bits = 0u64;
+    for n in names {
+        let bit = effect_name_bit(n).ok_or_else(|| format!("unknown effect name '{n}'"))?;
+        if bits & bit != 0 {
+            return Err(format!("duplicate effect name '{n}'"));
+        }
+        bits |= bit;
+    }
+    Ok(EffectMask(bits))
+}
+
+fn alg_name_strict(alg_id: u16) -> Result<&'static str, String> {
+    alg_name(alg_id).ok_or_else(|| format!("unsupported algorithm id {alg_id}"))
+}
+
+// ---------------------------------------------------------------------------
+// Canonical (in-memory) model.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorKey {
+    pub alg_id: u16,
+    pub pubkey: Vec<u8>,
+}
+
+impl AuthorKey {
+    pub fn pubkey_sha256(&self) -> String {
+        encode_hex_bytes(&sha256_digest(&self.pubkey))
+    }
+    pub fn alg_name(&self) -> String {
+        alg_name_strict(self.alg_id)
+            .unwrap_or("unknown")
+            .to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkgSignature {
+    pub alg_id: u16,
+    pub sig: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootSignature {
+    pub args: Vec<String>,
+    pub results: Vec<String>,
+    pub declared_effects: EffectMask,
+    pub derived_effects: EffectMask,
+    pub entry_caps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPackageRecord {
+    pub author: AuthorKey,
+    pub name: String,
+    pub seq: u64,
+    pub bundle_id: [u8; 32],
+    pub hash_version: u32,
+    pub root_hashes: BTreeMap<String, [u8; 32]>,
+    pub effects: EffectMask,
+    pub entry_caps: Vec<String>,
+    pub root_signatures: BTreeMap<String, RootSignature>,
+    pub summary: String,
+    pub signature: PkgSignature,
+    pub mirrors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogHead {
+    pub seq: u64,
+    pub prev_snapshot: Option<[u8; 32]>,
+    pub records_digest: [u8; 32],
+    pub record_count: u32,
+    pub snapshot_hash: [u8; 32],
+    pub signer: AuthorKey,
+    pub signature: PkgSignature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSnapshot {
+    pub head: CatalogHead,
+    pub records: Vec<SignedPackageRecord>,
+}
+
+// ---------------------------------------------------------------------------
+// Raw JSON DTOs (validate on conversion, never sign pretty-printed JSON).
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct RawAuthor {
+    alg: String,
+    alg_id: u16,
+    pubkey_hex: String,
+    pubkey_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawPkgSignature {
+    alg: String,
+    alg_id: u16,
+    domain: String,
+    sig_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct RawRootSignature {
+    args: Vec<String>,
+    results: Vec<String>,
+    #[serde(default)]
+    declared_effects: Vec<String>,
+    #[serde(default)]
+    derived_effects: Vec<String>,
+    #[serde(default)]
+    entry_caps: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawSignedPackageRecord {
+    format: String,
+    author: RawAuthor,
+    name: String,
+    seq: u64,
+    bundle_id: String,
+    hash_version: u32,
+    root_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    effects: Vec<String>,
+    #[serde(default)]
+    entry_caps: Vec<String>,
+    root_signatures: BTreeMap<String, RawRootSignature>,
+    #[serde(default)]
+    summary: String,
+    signature: RawPkgSignature,
+    #[serde(default)]
+    mirrors: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawCatalogHead {
+    format: String,
+    seq: u64,
+    prev_snapshot: Option<String>,
+    records_digest: String,
+    record_count: u32,
+    snapshot_hash: String,
+    signer: RawAuthor,
+    signature: RawPkgSignature,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawCatalogSnapshot {
+    format: String,
+    head: RawCatalogHead,
+    records: Vec<RawSignedPackageRecord>,
+}
+
+fn raw_author(a: &AuthorKey) -> RawAuthor {
+    RawAuthor {
+        alg: a.alg_name(),
+        alg_id: a.alg_id,
+        pubkey_hex: encode_hex_bytes(&a.pubkey),
+        pubkey_sha256: a.pubkey_sha256(),
+    }
+}
+
+fn try_author(raw: RawAuthor) -> Result<AuthorKey, String> {
+    let expected_alg = alg_name_strict(raw.alg_id)?;
+    if raw.alg != expected_alg {
+        return Err(format!(
+            "author alg '{}' disagrees with alg_id {} (expected '{}')",
+            raw.alg, raw.alg_id, expected_alg
+        ));
+    }
+    let pubkey = parse_lower_hex(&raw.pubkey_hex)?;
+    let fp = encode_hex_bytes(&sha256_digest(&pubkey));
+    if raw.pubkey_sha256 != fp {
+        return Err(format!(
+            "author pubkey_sha256 '{}' disagrees with embedded public key bytes ('{fp}')",
+            raw.pubkey_sha256
+        ));
+    }
+    Ok(AuthorKey {
+        alg_id: raw.alg_id,
+        pubkey,
+    })
+}
+
+fn raw_signature(sig: &PkgSignature, domain: &'static str) -> RawPkgSignature {
+    RawPkgSignature {
+        alg: alg_name_strict(sig.alg_id).unwrap_or("unknown").to_string(),
+        alg_id: sig.alg_id,
+        domain: domain.to_string(),
+        sig_hex: encode_hex_bytes(&sig.sig),
+    }
+}
+
+fn try_signature(raw: RawPkgSignature, domain: &'static str) -> Result<PkgSignature, String> {
+    let expected_alg = alg_name_strict(raw.alg_id)?;
+    if raw.alg != expected_alg {
+        return Err(format!(
+            "signature alg '{}' disagrees with alg_id {} (expected '{}')",
+            raw.alg, raw.alg_id, expected_alg
+        ));
+    }
+    if raw.domain != domain {
+        return Err(format!(
+            "signature domain '{}' does not match required '{domain}'",
+            raw.domain
+        ));
+    }
+    let sig = parse_lower_hex(&raw.sig_hex)?;
+    Ok(PkgSignature {
+        alg_id: raw.alg_id,
+        sig,
+    })
+}
+
+fn raw_root_signature(sig: &RootSignature) -> RawRootSignature {
+    RawRootSignature {
+        args: sig.args.clone(),
+        results: sig.results.clone(),
+        declared_effects: format_effect_names(sig.declared_effects),
+        derived_effects: format_effect_names(sig.derived_effects),
+        entry_caps: sig.entry_caps.clone(),
+    }
+}
+
+fn try_root_signature(raw: RawRootSignature) -> Result<RootSignature, String> {
+    Ok(RootSignature {
+        args: raw.args,
+        results: raw.results,
+        declared_effects: effect_names_to_mask(&raw.declared_effects)?,
+        derived_effects: effect_names_to_mask(&raw.derived_effects)?,
+        entry_caps: raw.entry_caps,
+    })
+}
+
+impl SignedPackageRecord {
+    fn to_raw(&self) -> RawSignedPackageRecord {
+        let root_hashes = self
+            .root_hashes
+            .iter()
+            .map(|(k, v)| (k.clone(), hex32_lower(v)))
+            .collect();
+        let root_signatures = self
+            .root_signatures
+            .iter()
+            .map(|(k, v)| (k.clone(), raw_root_signature(v)))
+            .collect();
+        RawSignedPackageRecord {
+            format: PKG_RECORD_FORMAT.to_string(),
+            author: raw_author(&self.author),
+            name: self.name.clone(),
+            seq: self.seq,
+            bundle_id: hex32_lower(&self.bundle_id),
+            hash_version: self.hash_version,
+            root_hashes,
+            effects: format_effect_names(self.effects),
+            entry_caps: self.entry_caps.clone(),
+            root_signatures,
+            summary: self.summary.clone(),
+            signature: raw_signature(&self.signature, PKG_RECORD_CTX_STR),
+            mirrors: self.mirrors.clone(),
+        }
+    }
+
+    fn try_from_raw(raw: RawSignedPackageRecord) -> Result<Self, String> {
+        if raw.format != PKG_RECORD_FORMAT {
+            return Err(format!(
+                "unexpected record format '{}' (expected '{PKG_RECORD_FORMAT}')",
+                raw.format
+            ));
+        }
+        let author = try_author(raw.author)?;
+        validate_package_name(&raw.name)?;
+        if raw.seq == 0 {
+            return Err("package record seq must be >= 1".to_string());
+        }
+        if raw.summary.len() > MAX_SUMMARY_BYTES {
+            return Err(format!(
+                "summary exceeds {MAX_SUMMARY_BYTES} bytes ({} bytes)",
+                raw.summary.len()
+            ));
+        }
+        let bundle_id = parse_hex32_lower(&raw.bundle_id)?;
+        let mut root_hashes = BTreeMap::new();
+        for (k, v) in &raw.root_hashes {
+            root_hashes.insert(k.clone(), parse_hex32_lower(v)?);
+        }
+        if root_hashes.is_empty() {
+            return Err("record must expose at least one root".to_string());
+        }
+        let mut root_signatures = BTreeMap::new();
+        for (k, v) in &raw.root_signatures {
+            root_signatures.insert(k.clone(), try_root_signature(v.clone())?);
+        }
+        if root_hashes.keys().collect::<BTreeSet<_>>()
+            != root_signatures.keys().collect::<BTreeSet<_>>()
+        {
+            return Err("root_hashes and root_signatures must have identical key sets".to_string());
+        }
+        let signature = try_signature(raw.signature, PKG_RECORD_CTX_STR)?;
+        if signature.alg_id != author.alg_id {
+            return Err("record signature alg_id must match author alg_id".to_string());
+        }
+        Ok(SignedPackageRecord {
+            author,
+            name: raw.name,
+            seq: raw.seq,
+            bundle_id,
+            hash_version: raw.hash_version,
+            root_hashes,
+            effects: effect_names_to_mask(&raw.effects)?,
+            entry_caps: raw.entry_caps,
+            root_signatures,
+            summary: raw.summary,
+            signature,
+            mirrors: raw.mirrors,
+        })
+    }
+}
+
+impl Serialize for SignedPackageRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_raw().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignedPackageRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawSignedPackageRecord::deserialize(deserializer)?;
+        Self::try_from_raw(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl CatalogHead {
+    fn to_raw(&self) -> RawCatalogHead {
+        RawCatalogHead {
+            format: PKG_HEAD_FORMAT.to_string(),
+            seq: self.seq,
+            prev_snapshot: self.prev_snapshot.as_ref().map(hex32_lower),
+            records_digest: hex32_lower(&self.records_digest),
+            record_count: self.record_count,
+            snapshot_hash: hex32_lower(&self.snapshot_hash),
+            signer: raw_author(&self.signer),
+            signature: raw_signature(&self.signature, PKG_SNAPSHOT_CTX_STR),
+        }
+    }
+
+    fn try_from_raw(raw: RawCatalogHead) -> Result<Self, String> {
+        if raw.format != PKG_HEAD_FORMAT {
+            return Err(format!(
+                "unexpected head format '{}' (expected '{PKG_HEAD_FORMAT}')",
+                raw.format
+            ));
+        }
+        if raw.seq == 0 {
+            return Err("catalog head seq must be >= 1".to_string());
+        }
+        let prev_snapshot = raw
+            .prev_snapshot
+            .as_deref()
+            .map(parse_hex32_lower)
+            .transpose()?;
+        if (raw.seq == 1) != prev_snapshot.is_none() {
+            return Err(
+                "prev_snapshot must be None iff seq == 1 (and Some(hash) when seq > 1)".to_string(),
+            );
+        }
+        let signer = try_author(raw.signer)?;
+        let signature = try_signature(raw.signature, PKG_SNAPSHOT_CTX_STR)?;
+        if signature.alg_id != signer.alg_id {
+            return Err("head signature alg_id must match signer alg_id".to_string());
+        }
+        Ok(CatalogHead {
+            seq: raw.seq,
+            prev_snapshot,
+            records_digest: parse_hex32_lower(&raw.records_digest)?,
+            record_count: raw.record_count,
+            snapshot_hash: parse_hex32_lower(&raw.snapshot_hash)?,
+            signer,
+            signature,
+        })
+    }
+}
+
+impl Serialize for CatalogHead {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_raw().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CatalogHead {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawCatalogHead::deserialize(deserializer)?;
+        Self::try_from_raw(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl CatalogSnapshot {
+    fn to_raw(&self) -> RawCatalogSnapshot {
+        RawCatalogSnapshot {
+            format: PKG_SNAPSHOT_FORMAT.to_string(),
+            head: self.head.to_raw(),
+            records: self.records.iter().map(|r| r.to_raw()).collect(),
+        }
+    }
+
+    fn try_from_raw(raw: RawCatalogSnapshot) -> Result<Self, String> {
+        if raw.format != PKG_SNAPSHOT_FORMAT {
+            return Err(format!(
+                "unexpected snapshot format '{}' (expected '{PKG_SNAPSHOT_FORMAT}')",
+                raw.format
+            ));
+        }
+        let head = CatalogHead::try_from_raw(raw.head)?;
+        let records = raw
+            .records
+            .into_iter()
+            .map(SignedPackageRecord::try_from_raw)
+            .collect::<Result<Vec<_>, _>>()?;
+        let snapshot = CatalogSnapshot { head, records };
+        snapshot.verify_self().map_err(|e| e.to_string())?;
+        Ok(snapshot)
+    }
+}
+
+impl Serialize for CatalogSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_raw().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CatalogSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawCatalogSnapshot::deserialize(deserializer)?;
+        Self::try_from_raw(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical signed preimages (§3).
+// ---------------------------------------------------------------------------
+
+/// Validate structural invariants that the canonical encoding relies on.
+fn validate_record_claims(rec: &SignedPackageRecord) -> Result<(), PkgError> {
+    validate_package_name(&rec.name).map_err(PkgError::msg)?;
+    if rec.seq == 0 {
+        return Err(PkgError::msg("package record seq must be >= 1"));
+    }
+    if rec.summary.len() > MAX_SUMMARY_BYTES {
+        return Err(PkgError::msg(format!(
+            "summary exceeds {MAX_SUMMARY_BYTES} bytes"
+        )));
+    }
+    if rec.root_hashes.is_empty() {
+        return Err(PkgError::msg("record must expose at least one root"));
+    }
+    if rec.root_hashes.keys().collect::<BTreeSet<_>>()
+        != rec.root_signatures.keys().collect::<BTreeSet<_>>()
+    {
+        return Err(PkgError::msg(
+            "root_hashes and root_signatures must have identical key sets",
+        ));
+    }
+    Ok(())
+}
+
+pub fn canonical_record_bytes(rec: &SignedPackageRecord) -> Result<Vec<u8>, PkgError> {
+    validate_record_claims(rec)?;
+    let mut out = Vec::new();
+    push_u16(&mut out, rec.author.alg_id);
+    push_bytes_lp(&mut out, &rec.author.pubkey);
+    push_str_lp(&mut out, &rec.name);
+    push_u64(&mut out, rec.seq);
+    push_hash32(&mut out, &rec.bundle_id);
+    push_u32(&mut out, rec.hash_version);
+
+    push_u32(&mut out, rec.root_hashes.len() as u32);
+    for (name, hash) in &rec.root_hashes {
+        push_str_lp(&mut out, name);
+        push_hash32(&mut out, hash);
+    }
+
+    push_u64(&mut out, rec.effects.bits());
+
+    push_u32(&mut out, rec.entry_caps.len() as u32);
+    for cap in &rec.entry_caps {
+        push_str_lp(&mut out, cap);
+    }
+
+    push_u32(&mut out, rec.root_signatures.len() as u32);
+    for (name, sig) in &rec.root_signatures {
+        push_str_lp(&mut out, name);
+        push_u32(&mut out, sig.args.len() as u32);
+        for ty in &sig.args {
+            push_str_lp(&mut out, ty);
+        }
+        push_u32(&mut out, sig.results.len() as u32);
+        for ty in &sig.results {
+            push_str_lp(&mut out, ty);
+        }
+        push_u64(&mut out, sig.declared_effects.bits());
+        push_u64(&mut out, sig.derived_effects.bits());
+        push_u32(&mut out, sig.entry_caps.len() as u32);
+        for cap in &sig.entry_caps {
+            push_str_lp(&mut out, cap);
+        }
+    }
+
+    push_str_lp(&mut out, &rec.summary);
+    Ok(out)
+}
+
+pub fn record_digest(rec: &SignedPackageRecord) -> Result<[u8; 32], PkgError> {
+    let bytes = canonical_record_bytes(rec)?;
+    let mut pre = Vec::with_capacity(PKG_RECORD_CTX.len() + 1 + bytes.len());
+    pre.extend_from_slice(PKG_RECORD_CTX);
+    pre.push(0);
+    pre.extend_from_slice(&bytes);
+    Ok(*blake3::hash(&pre).as_bytes())
+}
+
+/// Sorts records strictly by `(author_pubkey_sha256, name, seq, bundle_id)` and rejects
+/// duplicate `(author_pubkey_sha256, name, seq)` tuples within a single snapshot (§3.2).
+fn sort_records(records: &[SignedPackageRecord]) -> Result<Vec<&SignedPackageRecord>, PkgError> {
+    let mut seen: BTreeSet<(String, String, u64)> = BTreeSet::new();
+    for r in records {
+        let key = (r.author.pubkey_sha256(), r.name.clone(), r.seq);
+        if !seen.insert(key) {
+            return Err(PkgError::msg(format!(
+                "duplicate (author, name, seq) tuple for '{}' seq {} inside snapshot",
+                r.name, r.seq
+            )));
+        }
+    }
+    let mut sorted: Vec<&SignedPackageRecord> = records.iter().collect();
+    sorted.sort_by(|a, b| {
+        (
+            a.author.pubkey_sha256(),
+            a.name.as_str(),
+            a.seq,
+            a.bundle_id,
+        )
+            .cmp(&(
+                b.author.pubkey_sha256(),
+                b.name.as_str(),
+                b.seq,
+                b.bundle_id,
+            ))
+    });
+    Ok(sorted)
+}
+
+pub fn records_digest(records: &[SignedPackageRecord]) -> Result<[u8; 32], PkgError> {
+    let sorted = sort_records(records)?;
+    let mut pre = Vec::new();
+    pre.extend_from_slice(PKG_RECORDS_LIST_CTX);
+    pre.push(0);
+    push_u32(&mut pre, sorted.len() as u32);
+    for rec in sorted {
+        pre.extend_from_slice(&record_digest(rec)?);
+        push_u16(&mut pre, rec.author.alg_id);
+        push_bytes_lp(&mut pre, &rec.signature.sig);
+    }
+    Ok(*blake3::hash(&pre).as_bytes())
+}
+
+pub fn canonical_snapshot_header_bytes(head: &CatalogHead) -> Result<Vec<u8>, PkgError> {
+    if head.seq == 0 {
+        return Err(PkgError::msg("catalog head seq must be >= 1"));
+    }
+    if (head.seq == 1) != head.prev_snapshot.is_none() {
+        return Err(PkgError::msg("prev_snapshot must be None iff seq == 1"));
+    }
+    let mut out = Vec::new();
+    push_u64(&mut out, head.seq);
+    push_opt_hash32(&mut out, &head.prev_snapshot);
+    push_hash32(&mut out, &head.records_digest);
+    push_u32(&mut out, head.record_count);
+    Ok(out)
+}
+
+pub fn snapshot_hash(head: &CatalogHead) -> Result<[u8; 32], PkgError> {
+    let header = canonical_snapshot_header_bytes(head)?;
+    let mut pre = Vec::with_capacity(PKG_SNAPSHOT_CTX.len() + 1 + header.len());
+    pre.extend_from_slice(PKG_SNAPSHOT_CTX);
+    pre.push(0);
+    pre.extend_from_slice(&header);
+    Ok(*blake3::hash(&pre).as_bytes())
+}
+
+impl CatalogSnapshot {
+    /// Recomputes and cross-checks `records_digest`, `record_count`, and `snapshot_hash`
+    /// against `head`; then verifies the catalog signature over `PKG_SNAPSHOT_CTX`.
+    pub fn verify_self(&self) -> Result<(), PkgError> {
+        let digest = records_digest(&self.records)?;
+        if digest != self.head.records_digest {
+            return Err(PkgError::msg("records_digest mismatch in catalog snapshot"));
+        }
+        if self.records.len() as u32 != self.head.record_count {
+            return Err(PkgError::msg("record_count mismatch in catalog snapshot"));
+        }
+        let recomputed = snapshot_hash(&self.head)?;
+        if recomputed != self.head.snapshot_hash {
+            return Err(PkgError::msg("snapshot_hash mismatch in catalog head"));
+        }
+        if verify_domain_digest(
+            self.head.signature.alg_id,
+            &self.head.signer.pubkey,
+            PKG_SNAPSHOT_CTX,
+            &self.head.snapshot_hash,
+            &self.head.signature.sig,
+        ) != Some(true)
+        {
+            return Err(PkgError::msg("catalog snapshot signature is invalid"));
+        }
+        for rec in &self.records {
+            if !verify_record(rec)? {
+                return Err(PkgError::msg(format!(
+                    "record for '{}' seq {} has an invalid author signature",
+                    rec.name, rec.seq
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Verifies the author signature over `record_digest` under `PKG_RECORD_CTX`.
+pub fn verify_record(rec: &SignedPackageRecord) -> Result<bool, PkgError> {
+    if rec.signature.alg_id != rec.author.alg_id {
+        return Err(PkgError::msg(
+            "record signature alg_id must match author alg_id",
+        ));
+    }
+    let digest = record_digest(rec)?;
+    Ok(verify_domain_digest(
+        rec.signature.alg_id,
+        &rec.author.pubkey,
+        PKG_RECORD_CTX,
+        &digest,
+        &rec.signature.sig,
+    ) == Some(true))
+}
+
+// ---------------------------------------------------------------------------
+// Deriving a record from a decoded bundle (producer side, §6.1).
+// ---------------------------------------------------------------------------
+
+fn root_imports_for<'a>(bundle: &'a Bundle, root_name: &str) -> Option<&'a RootImports> {
+    bundle
+        .imports
+        .iter()
+        .find(|(n, _)| n == root_name)
+        .map(|(_, i)| i)
+}
+
+fn derive_record(
+    bundle: &Bundle,
+    author: &AuthorKey,
+    name: &str,
+    seq: u64,
+    summary: &str,
+    mirrors: &[String],
+    signature: PkgSignature,
+) -> Result<SignedPackageRecord, PkgError> {
+    if bundle.roots.is_empty() {
+        return Err(PkgError::msg("bundle has no roots to package"));
+    }
+    let mut root_hashes = BTreeMap::new();
+    let mut root_signatures = BTreeMap::new();
+    let mut effects = EffectMask::PURE;
+    let mut entry_caps = Vec::new();
+
+    for root in &bundle.roots {
+        let prog = bundle
+            .objects
+            .get(&root.hash)
+            .ok_or_else(|| PkgError::msg(format!("missing root object #{}", root.hash.to_hex())))?;
+        let imports = root_imports_for(bundle, &root.name)
+            .ok_or_else(|| PkgError::msg(format!("missing imports for root '{}'", root.name)))?;
+        let body = &prog.program.regions[&prog.program.body];
+        let args: Vec<String> = body.args.iter().map(format_type).collect();
+        let results: Vec<String> = body.results.iter().map(format_type).collect();
+        let sig = RootSignature {
+            args,
+            results,
+            declared_effects: prog.program.declared_effects,
+            derived_effects: imports.effects,
+            entry_caps: imports.entry_caps.clone(),
+        };
+        effects = effects.union(imports.effects);
+        entry_caps.extend(imports.entry_caps.clone());
+        root_hashes.insert(root.name.clone(), root.hash.0);
+        root_signatures.insert(root.name.clone(), sig);
+    }
+
+    Ok(SignedPackageRecord {
+        author: author.clone(),
+        name: name.to_string(),
+        seq,
+        bundle_id: bundle.bundle_id,
+        hash_version: bundle.hash_version,
+        root_hashes,
+        effects,
+        entry_caps,
+        root_signatures,
+        summary: summary.to_string(),
+        signature,
+        mirrors: mirrors.to_vec(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local client state (§5).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceConflict {
+    pub bundle_id: String,
+    pub snapshot_hash: String,
+    pub catalog_fingerprint: String,
+    pub mirror_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceEntry {
+    pub format: String,
+    pub local_name: String,
+    pub author_fingerprint: String,
+    pub package_name: String,
+    pub seq: u64,
+    pub bundle_id: String,
+    #[serde(default)]
+    pub snapshot_hash: Option<String>,
+    pub mirror_url: String,
+    pub root_hashes: BTreeMap<String, String>,
+    pub imported_root: String,
+    pub target_hash: String,
+    #[serde(default)]
+    pub conflicts: Vec<ProvenanceConflict>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorCounters {
+    #[serde(default)]
+    pub verified: u64,
+    #[serde(default)]
+    pub missing: u64,
+    #[serde(default)]
+    pub bad_bytes: u64,
+    #[serde(default)]
+    pub stale_head: u64,
+    #[serde(default)]
+    pub signer_mismatch: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_seen_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MirrorsState {
+    pub format: String,
+    #[serde(default)]
+    pub mirrors: BTreeMap<String, MirrorCounters>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptedCatalogHead {
+    pub seq: u64,
+    pub snapshot_hash: String,
+    pub records_digest: String,
+    pub record_count: u32,
+    pub prev_snapshot: Option<String>,
+    pub signer_fp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EquivocationCandidate {
+    pub bundle_id: String,
+    pub snapshot_hash: String,
+    pub catalog_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EquivocationRecord {
+    pub author_fingerprint: String,
+    pub package_name: String,
+    pub seq: u64,
+    pub candidates: Vec<EquivocationCandidate>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HeadsState {
+    pub format: String,
+    #[serde(default)]
+    pub catalog_heads: BTreeMap<String, Vec<AcceptedCatalogHead>>,
+    #[serde(default)]
+    pub equivocations: Vec<EquivocationRecord>,
+    #[serde(default)]
+    pub accepted_seq: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PkgConfig {
+    pub format: String,
+    #[serde(default)]
+    pub indexes: Vec<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub catalog_trust: Vec<String>,
+    #[serde(default)]
+    pub author_trust: Vec<String>,
+}
+
+fn store_state_dir(store: &Store) -> PathBuf {
+    store.root().join("provenance")
+}
+
+fn provenance_path(store: &Store, local_name: &str) -> PathBuf {
+    store_state_dir(store).join(format!("{}.json", encode_history_name(local_name)))
+}
+
+fn mirrors_path(store: &Store) -> PathBuf {
+    store.root().join("mirrors.json")
+}
+
+fn heads_path(store: &Store) -> PathBuf {
+    store.root().join("pkg-heads.json")
+}
+
+fn load_mirrors(store: &Store) -> Result<MirrorsState, PkgError> {
+    let path = mirrors_path(store);
+    if !path.exists() {
+        return Ok(MirrorsState {
+            format: PKG_MIRRORS_FORMAT.to_string(),
+            mirrors: BTreeMap::new(),
+        });
+    }
+    let raw = std::fs::read(&path)?;
+    let state: MirrorsState = serde_json::from_slice(&raw)?;
+    if state.format != PKG_MIRRORS_FORMAT {
+        return Err(PkgError::msg("unexpected mirrors.json format"));
+    }
+    Ok(state)
+}
+
+fn save_mirrors(store: &Store, state: &MirrorsState) -> Result<(), PkgError> {
+    let path = mirrors_path(store);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(state)?;
+    std::fs::write(&path, json)?;
+    Ok(())
+}
+
+fn load_heads(store: &Store) -> Result<HeadsState, PkgError> {
+    let path = heads_path(store);
+    if !path.exists() {
+        return Ok(HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        });
+    }
+    let raw = std::fs::read(&path)?;
+    let state: HeadsState = serde_json::from_slice(&raw)?;
+    if state.format != PKG_HEADS_FORMAT {
+        return Err(PkgError::msg("unexpected pkg-heads.json format"));
+    }
+    Ok(state)
+}
+
+fn save_heads(store: &Store, state: &HeadsState) -> Result<(), PkgError> {
+    let path = heads_path(store);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(state)?;
+    std::fs::write(&path, json)?;
+    Ok(())
+}
+
+fn load_provenance(store: &Store, local_name: &str) -> Result<Option<ProvenanceEntry>, PkgError> {
+    let path = provenance_path(store, local_name);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read(&path)?;
+    let entry: ProvenanceEntry = serde_json::from_slice(&raw)?;
+    if entry.format != PKG_PROVENANCE_FORMAT {
+        return Err(PkgError::msg("unexpected provenance file format"));
+    }
+    Ok(Some(entry))
+}
+
+fn save_provenance(store: &Store, entry: &ProvenanceEntry) -> Result<(), PkgError> {
+    let path = provenance_path(store, &entry.local_name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(entry)?;
+    std::fs::write(&path, json)?;
+    Ok(())
+}
+
+fn load_trusted_keys(paths: &[PathBuf]) -> Result<Vec<TrustedPubKey>, String> {
+    let mut out = Vec::new();
+    for p in paths {
+        let pk = load_pubkey_file(p).map_err(|e| e.to_string())?;
+        out.push(pk.to_trusted().map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn load_config(path: &Path) -> Result<PkgConfig, PkgError> {
+    if !path.exists() {
+        return Ok(PkgConfig {
+            format: PKG_CONFIG_FORMAT.to_string(),
+            ..Default::default()
+        });
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let cfg: PkgConfig = serde_json::from_str(&raw)?;
+    if cfg.format != PKG_CONFIG_FORMAT {
+        return Err(PkgError::msg("unexpected pkg-config.json format"));
+    }
+    Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Author / catalog key helpers.
+// ---------------------------------------------------------------------------
+
+fn load_author_secret(key_path: &Path) -> Result<(AuthorKey, Zeroizing<Vec<u8>>), PkgError> {
+    let kf = load_key_file(key_path)?;
+    let (alg_id, pubkey, seckey) = kf.decoded_keys()?;
+    let author = AuthorKey { alg_id, pubkey };
+    let fp = author.pubkey_sha256();
+    if kf.pubkey_sha256 != fp {
+        return Err(PkgError::msg(format!(
+            "key file pubkey_sha256 '{}' disagrees with embedded key ('{fp}')",
+            kf.pubkey_sha256
+        )));
+    }
+    Ok((author, seckey))
+}
+
+fn sign_record_with(
+    rec: &SignedPackageRecord,
+    seckey: &[u8],
+) -> Result<SignedPackageRecord, PkgError> {
+    let digest = record_digest(rec)?;
+    let sig = sign_domain_digest(rec.author.alg_id, seckey, PKG_RECORD_CTX, &digest)
+        .map_err(PkgError::msg)?;
+    let mut signed = rec.clone();
+    signed.signature = PkgSignature {
+        alg_id: rec.author.alg_id,
+        sig,
+    };
+    Ok(signed)
+}
+
+fn sign_head_with(head: &CatalogHead, seckey: &[u8]) -> Result<CatalogHead, PkgError> {
+    let sh = snapshot_hash(head)?;
+    let sig = sign_domain_digest(head.signer.alg_id, seckey, PKG_SNAPSHOT_CTX, &sh)
+        .map_err(PkgError::msg)?;
+    let mut signed = head.clone();
+    signed.signature = PkgSignature {
+        alg_id: head.signer.alg_id,
+        sig,
+    };
+    Ok(signed)
+}
+
+// ---------------------------------------------------------------------------
+// Producer: `pkg record` (§6.1.1).
+// ---------------------------------------------------------------------------
+
+fn cmd_record(args: &[String]) -> Result<(), String> {
+    let mut bundle_path: Option<String> = None;
+    let mut key_path: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut seq: Option<u64> = None;
+    let mut summary = String::new();
+    let mut mirrors: Vec<String> = Vec::new();
+    let mut out_path: Option<String> = None;
+    let mut allow_unsigned = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--key" => {
+                key_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--key requires a .bkey.json path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--name" => {
+                name = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--name requires a package name".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--seq" => {
+                seq = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--seq requires an integer >= 1".to_string())?
+                        .parse()
+                        .map_err(|e| format!("invalid --seq: {e}"))?,
+                );
+                i += 2;
+            }
+            "--summary" => {
+                summary = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--summary requires text".to_string())?
+                    .clone();
+                i += 2;
+            }
+            "--mirror" => {
+                mirrors.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--mirror requires a URL".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "-o" | "--out" => {
+                out_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "-o requires an output path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--allow-unsigned-bundle" => {
+                allow_unsigned = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg record"));
+            }
+            pos if bundle_path.is_none() => {
+                bundle_path = Some(pos.to_string());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for pkg record")),
+        }
+    }
+
+    let bundle_path = bundle_path.ok_or("usage: binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <pkg> --seq <n> -o <record.pkg.json>")?;
+    let key_path = key_path.ok_or("pkg record requires --key <author.bkey.json>")?;
+    let name = name.ok_or("pkg record requires --name <pkg>")?;
+    let seq = seq.ok_or("pkg record requires --seq <n>")?;
+    let out_path = out_path.ok_or("pkg record requires -o <record.pkg.json>")?;
+
+    validate_package_name(&name)?;
+    if seq == 0 {
+        return Err("--seq must be >= 1".to_string());
+    }
+    if summary.len() > MAX_SUMMARY_BYTES {
+        return Err(format!("summary exceeds {MAX_SUMMARY_BYTES} bytes"));
+    }
+
+    let raw =
+        std::fs::read(&bundle_path).map_err(|e| format!("failed to read '{bundle_path}': {e}"))?;
+    let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+
+    let (author, seckey) = load_author_secret(Path::new(&key_path)).map_err(|e| e.to_string())?;
+
+    if !allow_unsigned {
+        let trusted = vec![TrustedPubKey {
+            alg: author.alg_id,
+            pubkey: author.pubkey.clone(),
+        }];
+        bundle
+            .verify_against_trusted(&trusted)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let unsigned = derive_record(
+        &bundle,
+        &author,
+        &name,
+        seq,
+        &summary,
+        &mirrors,
+        PkgSignature {
+            alg_id: author.alg_id,
+            sig: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let signed = sign_record_with(&unsigned, &seckey).map_err(|e| e.to_string())?;
+    if !verify_record(&signed).map_err(|e| e.to_string())? {
+        return Err("newly signed record failed self-verification".to_string());
+    }
+
+    let json = serde_json::to_string_pretty(&signed).map_err(|e| e.to_string())?;
+    std::fs::write(&out_path, json).map_err(|e| format!("failed to write '{out_path}': {e}"))?;
+
+    #[derive(Serialize)]
+    struct RecordOut {
+        status: &'static str,
+        bundle_id: String,
+        author_fingerprint: String,
+        name: String,
+        seq: u64,
+        record_digest: String,
+        output_path: String,
+    }
+    let out = RecordOut {
+        status: "SIGNED",
+        bundle_id: hex32_lower(&signed.bundle_id),
+        author_fingerprint: author.pubkey_sha256(),
+        name,
+        seq,
+        record_digest: hex32_lower(&record_digest(&signed).map_err(|e| e.to_string())?),
+        output_path: out_path,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Consumer: `pkg import-local` (§6.3, without a mirror).
+// ---------------------------------------------------------------------------
+
+fn cmd_import_local(args: &[String]) -> Result<(), String> {
+    let mut bundle_path: Option<String> = None;
+    let mut record_path: Option<String> = None;
+    let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut store_dir = PathBuf::from(".binaric");
+    let mut namespace: Option<String> = None;
+    let mut allow_unsigned = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle" => {
+                bundle_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--bundle requires a path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--record" => {
+                record_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--record requires a path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--trust" => {
+                trust_paths.push(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--trust requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--store" => {
+                store_dir = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--store requires a directory".to_string())?,
+                );
+                i += 2;
+            }
+            "--namespace" => {
+                namespace = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--namespace requires a value".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--allow-unsigned" => {
+                allow_unsigned = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg import-local"));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for pkg import-local"
+                ))
+            }
+        }
+    }
+
+    let bundle_path = bundle_path.ok_or("pkg import-local requires --bundle <bundle.bnr>")?;
+    let record_path = record_path.ok_or("pkg import-local requires --record <record.pkg.json>")?;
+
+    let raw =
+        std::fs::read(&bundle_path).map_err(|e| format!("failed to read '{bundle_path}': {e}"))?;
+    let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
+    let record_json = std::fs::read_to_string(&record_path)
+        .map_err(|e| format!("failed to read '{record_path}': {e}"))?;
+    let record: SignedPackageRecord =
+        serde_json::from_str(&record_json).map_err(|e| e.to_string())?;
+
+    import_bundle_with_record(
+        &bundle,
+        &record,
+        &trust_paths,
+        &store_dir,
+        namespace.as_deref(),
+        allow_unsigned,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "status": "IMPORTED",
+            "bundle_id": hex32_lower(&record.bundle_id),
+            "package": record.name,
+            "seq": record.seq,
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+/// Shared verify-and-import choke point (§6.3) used by `import-local` and `pkg get`.
+fn import_bundle_with_record(
+    bundle: &Bundle,
+    record: &SignedPackageRecord,
+    trust_paths: &[PathBuf],
+    store_dir: &Path,
+    namespace: Option<&str>,
+    allow_unsigned: bool,
+) -> Result<(), String> {
+    // 1. Record signature must be valid and match the declared author key.
+    if !verify_record(record).map_err(|e| e.to_string())? {
+        return Err("record author signature is invalid".to_string());
+    }
+    if record.hash_version != HASH_FORMAT_VERSION {
+        return Err(format!(
+            "record hash_version {} does not match HASH_FORMAT_VERSION {HASH_FORMAT_VERSION}",
+            record.hash_version
+        ));
+    }
+    // 2. Bundle identity must match the record.
+    if bundle.bundle_id != record.bundle_id {
+        return Err("bundle_id does not match the signed record".to_string());
+    }
+    if bundle.hash_version != record.hash_version {
+        return Err("bundle hash_version does not match the signed record".to_string());
+    }
+    // 3. Recomputed root hashes must match the record.
+    let mut recomputed_roots = BTreeMap::new();
+    for root in &bundle.roots {
+        recomputed_roots.insert(root.name.clone(), root.hash.0);
+    }
+    if recomputed_roots != record.root_hashes {
+        return Err("bundle root hashes do not match the signed record".to_string());
+    }
+    // 4. Recomputed derived summary must match (signer-fault distinction).
+    let mut effects = EffectMask::PURE;
+    let mut entry_caps = Vec::new();
+    for (root_name, sig) in &record.root_signatures {
+        let root = bundle
+            .roots
+            .iter()
+            .find(|r| &r.name == root_name)
+            .ok_or_else(|| format!("record root '{root_name}' missing from bundle"))?;
+        let prog = bundle
+            .objects
+            .get(&root.hash)
+            .ok_or_else(|| format!("missing root object #{}", root.hash.to_hex()))?;
+        let imports = root_imports_for(bundle, root_name)
+            .ok_or_else(|| format!("missing imports for root '{root_name}'"))?;
+        let body = &prog.program.regions[&prog.program.body];
+        let args: Vec<String> = body.args.iter().map(format_type).collect();
+        let results: Vec<String> = body.results.iter().map(format_type).collect();
+        if args != sig.args {
+            return Err(format!(
+                "record signer fault: root '{root_name}' args disagree with bundle"
+            ));
+        }
+        if results != sig.results {
+            return Err(format!(
+                "record signer fault: root '{root_name}' results disagree with bundle"
+            ));
+        }
+        if prog.program.declared_effects != sig.declared_effects {
+            return Err(format!(
+                "record signer fault: root '{root_name}' declared_effects disagree with bundle"
+            ));
+        }
+        if imports.effects != sig.derived_effects {
+            return Err(format!(
+                "record signer fault: root '{root_name}' derived_effects disagree with bundle"
+            ));
+        }
+        if imports.entry_caps != sig.entry_caps {
+            return Err(format!(
+                "record signer fault: root '{root_name}' entry_caps disagree with bundle"
+            ));
+        }
+        effects = effects.union(imports.effects);
+        entry_caps.extend(imports.entry_caps.clone());
+    }
+    if effects != record.effects {
+        return Err("record signer fault: bundle-wide effects disagree with bundle".to_string());
+    }
+    if entry_caps != record.entry_caps {
+        return Err("record signer fault: bundle-wide entry_caps disagree with bundle".to_string());
+    }
+    // 5. Author trust check.
+    if !allow_unsigned {
+        let trusted = load_trusted_keys(trust_paths)?;
+        let mut matched = false;
+        for t in &trusted {
+            if t.alg == record.author.alg_id && t.pubkey == record.author.pubkey {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(format!(
+                "record author {} is not trusted",
+                record.author.pubkey_sha256()
+            ));
+        }
+        bundle
+            .verify_against_trusted(&trusted)
+            .map_err(|e| e.to_string())?;
+    }
+    // 6. Atomic import + provenance.
+    let store = Store::open(store_dir).map_err(|e| e.to_string())?;
+    let report = bundle
+        .import_into_store(&store, namespace)
+        .map_err(|e| e.to_string())?;
+
+    let first_root = bundle.roots.first().expect("bundle has at least one root");
+    let imported_root = first_root.name.clone();
+    let target_hash = report
+        .roots_mapped
+        .get(&imported_root)
+        .copied()
+        .unwrap_or(first_root.hash);
+    let root_hashes = record
+        .root_hashes
+        .iter()
+        .map(|(k, v)| (k.clone(), hex32_lower(v)))
+        .collect();
+    let entry = ProvenanceEntry {
+        format: PKG_PROVENANCE_FORMAT.to_string(),
+        local_name: imported_root.clone(),
+        author_fingerprint: record.author.pubkey_sha256(),
+        package_name: record.name.clone(),
+        seq: record.seq,
+        bundle_id: hex32_lower(&record.bundle_id),
+        snapshot_hash: None,
+        mirror_url: "local".to_string(),
+        root_hashes,
+        imported_root,
+        target_hash: target_hash.to_hex(),
+        conflicts: Vec::new(),
+    };
+    save_provenance(&store, &entry).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Producer: `pkg catalog-add` (§6.1.2).
+// ---------------------------------------------------------------------------
+
+fn cmd_catalog_add(args: &[String]) -> Result<(), String> {
+    let mut catalog_dir: Option<String> = None;
+    let mut record_path: Option<String> = None;
+    let mut bundle_path: Option<String> = None;
+    let mut catalog_key_path: Option<String> = None;
+    let mut author_trust_paths: Vec<PathBuf> = Vec::new();
+    let mut seq: Option<u64> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--record" => {
+                record_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--record requires a path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--bundle" => {
+                bundle_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--bundle requires a path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--catalog-key" => {
+                catalog_key_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--catalog-key requires a path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--author-trust" => {
+                author_trust_paths
+                    .push(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        "--author-trust requires a path".to_string()
+                    })?));
+                i += 2;
+            }
+            "--seq" => {
+                seq = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--seq requires an integer".to_string())?
+                        .parse()
+                        .map_err(|e| format!("invalid --seq: {e}"))?,
+                );
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg catalog-add"));
+            }
+            pos if catalog_dir.is_none() => {
+                catalog_dir = Some(pos.to_string());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for pkg catalog-add")),
+        }
+    }
+
+    let catalog_dir = catalog_dir.ok_or("pkg catalog-add requires a <catalog_dir>")?;
+    let record_path = record_path.ok_or("pkg catalog-add requires --record <record.pkg.json>")?;
+    let bundle_path = bundle_path.ok_or("pkg catalog-add requires --bundle <bundle.bnr>")?;
+    let catalog_key_path =
+        catalog_key_path.ok_or("pkg catalog-add requires --catalog-key <catalog.bkey.json>")?;
+
+    let catalog_dir = Path::new(&catalog_dir);
+    std::fs::create_dir_all(catalog_dir.join("catalog"))
+        .map_err(|e| format!("failed to create catalog dir: {e}"))?;
+    std::fs::create_dir_all(catalog_dir.join("bundles"))
+        .map_err(|e| format!("failed to create bundles dir: {e}"))?;
+    std::fs::create_dir_all(catalog_dir.join("by-name"))
+        .map_err(|e| format!("failed to create by-name dir: {e}"))?;
+
+    let record_json = std::fs::read_to_string(&record_path)
+        .map_err(|e| format!("failed to read '{record_path}': {e}"))?;
+    let new_record: SignedPackageRecord =
+        serde_json::from_str(&record_json).map_err(|e| e.to_string())?;
+
+    if !verify_record(&new_record).map_err(|e| e.to_string())? {
+        return Err("record author signature is invalid".to_string());
+    }
+
+    let (catalog_key, catalog_seckey) =
+        load_author_secret(Path::new(&catalog_key_path)).map_err(|e| e.to_string())?;
+    let author_trust = load_trusted_keys(&author_trust_paths)?;
+    let author_fp = new_record.author.pubkey_sha256();
+    let author_trusted = author_trust
+        .iter()
+        .any(|t| t.alg == new_record.author.alg_id && t.pubkey == new_record.author.pubkey);
+    if !author_trusted {
+        return Err(format!("new record author {author_fp} is not trusted"));
+    }
+
+    // Load existing head and snapshot (if any).
+    let head_path = catalog_dir.join("catalog/head.json");
+    let mut records: Vec<SignedPackageRecord> = Vec::new();
+    let mut prev_seq: u64 = 0;
+    let mut prev_hash: Option<[u8; 32]> = None;
+    if head_path.exists() {
+        let head_json = std::fs::read_to_string(&head_path)
+            .map_err(|e| format!("failed to read '{}': {e}", head_path.display()))?;
+        let head: CatalogHead = serde_json::from_str(&head_json).map_err(|e| e.to_string())?;
+        if head.signer != catalog_key {
+            return Err("catalog head was signed by a different catalog key".to_string());
+        }
+        let snap_path =
+            catalog_dir.join(format!("catalog/{}.json", hex32_lower(&head.snapshot_hash)));
+        let snap_json = std::fs::read_to_string(&snap_path)
+            .map_err(|e| format!("failed to read '{}': {e}", snap_path.display()))?;
+        let snapshot: CatalogSnapshot =
+            serde_json::from_str(&snap_json).map_err(|e| e.to_string())?;
+        records = snapshot.records;
+        prev_seq = head.seq;
+        prev_hash = Some(head.snapshot_hash);
+    }
+
+    // Reject (author_fp, name, seq) collision with a different bundle_id.
+    for existing in &records {
+        if existing.author.pubkey_sha256() == author_fp
+            && existing.name == new_record.name
+            && existing.seq == new_record.seq
+        {
+            if existing.bundle_id != new_record.bundle_id {
+                return Err(format!(
+                    "equivocation: '{}' seq {} already present with a different bundle_id",
+                    new_record.name, new_record.seq
+                ));
+            }
+            return Err(format!(
+                "'{}' seq {} already present in catalog",
+                new_record.name, new_record.seq
+            ));
+        }
+    }
+    // A new (author, name) must start at seq 1; otherwise it must be > the existing high-water mark.
+    let high = records
+        .iter()
+        .filter(|r| r.author.pubkey_sha256() == author_fp && r.name == new_record.name)
+        .map(|r| r.seq)
+        .max()
+        .unwrap_or(0);
+    if high == 0 {
+        if new_record.seq != 1 {
+            return Err("first package for an (author, name) must be seq 1".to_string());
+        }
+    } else if new_record.seq <= high {
+        return Err(format!(
+            "sequence must increase: existing seq {high}, got {}",
+            new_record.seq
+        ));
+    }
+
+    records.push(new_record.clone());
+    let next_seq = seq.unwrap_or(prev_seq + 1);
+    if next_seq <= prev_seq {
+        return Err(format!(
+            "--seq {next_seq} must be greater than existing head seq {prev_seq}"
+        ));
+    }
+
+    let records_digest = records_digest(&records).map_err(|e| e.to_string())?;
+    let head = CatalogHead {
+        seq: next_seq,
+        prev_snapshot: prev_hash,
+        records_digest,
+        record_count: records.len() as u32,
+        snapshot_hash: [0u8; 32],
+        signer: catalog_key.clone(),
+        signature: PkgSignature {
+            alg_id: catalog_key.alg_id,
+            sig: Vec::new(),
+        },
+    };
+    let head = sign_head_with(&head, &catalog_seckey).map_err(|e| e.to_string())?;
+    let snapshot = CatalogSnapshot {
+        head: head.clone(),
+        records,
+    };
+    snapshot.verify_self().map_err(|e| e.to_string())?;
+
+    // Write bundle + by-name pointer.
+    let bundle_bytes =
+        std::fs::read(&bundle_path).map_err(|e| format!("failed to read '{bundle_path}': {e}"))?;
+    let bundle = Bundle::from_bytes(&bundle_bytes).map_err(|e| e.to_string())?;
+    if bundle.bundle_id != new_record.bundle_id {
+        return Err("bundle_id does not match the new record".to_string());
+    }
+    std::fs::write(
+        catalog_dir.join(format!(
+            "bundles/{}.bnr",
+            hex32_lower(&new_record.bundle_id)
+        )),
+        &bundle_bytes,
+    )
+    .map_err(|e| format!("failed to write bundle: {e}"))?;
+
+    let by_name_dir = catalog_dir.join(format!(
+        "by-name/{}/{}",
+        author_fp,
+        encode_history_name(&new_record.name)
+    ));
+    std::fs::create_dir_all(&by_name_dir)
+        .map_err(|e| format!("failed to create by-name dir: {e}"))?;
+    std::fs::write(
+        by_name_dir.join(new_record.seq.to_string()),
+        format!("{}\n", hex32_lower(&new_record.bundle_id)),
+    )
+    .map_err(|e| format!("failed to write by-name pointer: {e}"))?;
+
+    // Write snapshot and head atomically.
+    let snap_path = catalog_dir.join(format!("catalog/{}.json", hex32_lower(&head.snapshot_hash)));
+    let snap_json = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
+    std::fs::write(&snap_path, snap_json).map_err(|e| format!("failed to write snapshot: {e}"))?;
+    let head_json = serde_json::to_string_pretty(&head).map_err(|e| e.to_string())?;
+    std::fs::write(&head_path, head_json).map_err(|e| format!("failed to write head: {e}"))?;
+
+    #[derive(Serialize)]
+    struct AddOut {
+        status: &'static str,
+        seq: u64,
+        snapshot_hash: String,
+        record_count: u32,
+    }
+    let out = AddOut {
+        status: "ADDED",
+        seq: head.seq,
+        snapshot_hash: hex32_lower(&head.snapshot_hash),
+        record_count: head.record_count,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Consumer: search / get / status / check-update (§6.2, §6.3, §6.4).
+// ---------------------------------------------------------------------------
+
+/// A candidate record matched during search, carrying the source snapshot for provenance.
+#[derive(Debug, Clone)]
+struct MatchedRecord {
+    record: SignedPackageRecord,
+    snapshot_hash: Option<[u8; 32]>,
+    catalog_fp: Option<String>,
+    mirror_url: String,
+}
+
+fn is_equivocated(heads: &HeadsState, author_fp: &str, name: &str, seq: u64) -> bool {
+    heads
+        .equivocations
+        .iter()
+        .any(|e| e.author_fingerprint == author_fp && e.package_name == name && e.seq == seq)
+}
+
+fn cmd_search(args: &[String]) -> Result<(), String> {
+    let mut query: Option<String> = None;
+    let mut indexes: Vec<String> = Vec::new();
+    let mut catalog_trust_paths: Vec<PathBuf> = Vec::new();
+    let mut args_filter: Option<String> = None;
+    let mut results_filter: Option<String> = None;
+    let mut effects_filter: Vec<String> = Vec::new();
+    let mut caps_filter: Vec<String> = Vec::new();
+    let mut author_filter: Option<String> = None;
+    let mut name_filter: Option<String> = None;
+    let mut json_out = false;
+    let mut config_path = PathBuf::from(".binaric/pkg-config.json");
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                config_path = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--config requires a path".to_string())?,
+                );
+                i += 2;
+            }
+            "--index" => {
+                indexes.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--index requires a URL".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--trust" => {
+                catalog_trust_paths.push(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--trust requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--args" => {
+                args_filter = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--args requires a CSV".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--results" => {
+                results_filter = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--results requires a CSV".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--effect" => {
+                effects_filter.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--effect requires a name".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--cap" => {
+                caps_filter.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--cap requires a name".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--author" => {
+                author_filter = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--author requires a fingerprint".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--name" => {
+                name_filter = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--name requires a package name".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg search"));
+            }
+            pos if query.is_none() => {
+                query = Some(pos.to_string());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for pkg search")),
+        }
+    }
+
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    if indexes.is_empty() {
+        indexes = config.indexes;
+    }
+    if catalog_trust_paths.is_empty() {
+        catalog_trust_paths = config.catalog_trust.iter().map(PathBuf::from).collect();
+    }
+
+    let catalog_trust = load_trusted_keys(&catalog_trust_paths)?;
+    let matches = search_records(&indexes, &catalog_trust, |rec| {
+        if let Some(a) = &author_filter {
+            if &rec.record.author.pubkey_sha256() != a {
+                return false;
+            }
+        }
+        if let Some(n) = &name_filter {
+            if &rec.record.name != n {
+                return false;
+            }
+        }
+        if let Some(csv) = &args_filter {
+            if !types_csv_match(&rec.record.root_signatures, true, csv) {
+                return false;
+            }
+        }
+        if let Some(csv) = &results_filter {
+            if !types_csv_match(&rec.record.root_signatures, false, csv) {
+                return false;
+            }
+        }
+        if !effects_filter.is_empty() {
+            let mask = effect_names_to_mask(&effects_filter).unwrap_or(EffectMask::PURE);
+            if !rec.record.effects.contains(mask) {
+                return false;
+            }
+        }
+        if !caps_filter.is_empty()
+            && !caps_filter
+                .iter()
+                .all(|c| rec.record.entry_caps.iter().any(|e| e == c))
+        {
+            return false;
+        }
+        if let Some(q) = &query {
+            let q = q.to_lowercase();
+            let hay = format!(
+                "{} {} {}",
+                rec.record.name,
+                rec.record.summary,
+                rec.record.author.pubkey_sha256()
+            )
+            .to_lowercase();
+            if !hay.contains(&q) {
+                return false;
+            }
+        }
+        true
+    })?;
+
+    if json_out {
+        #[derive(Serialize)]
+        struct Match {
+            author: String,
+            name: String,
+            seq: u64,
+            bundle_id: String,
+            summary: String,
+            effects: Vec<String>,
+            entry_caps: Vec<String>,
+            snapshot_hash: Option<String>,
+            catalog_fp: Option<String>,
+            mirror_url: String,
+        }
+        let out: Vec<Match> = matches
+            .iter()
+            .map(|m| Match {
+                author: m.record.author.pubkey_sha256(),
+                name: m.record.name.clone(),
+                seq: m.record.seq,
+                bundle_id: hex32_lower(&m.record.bundle_id),
+                summary: m.record.summary.clone(),
+                effects: format_effect_names(m.record.effects),
+                entry_caps: m.record.entry_caps.clone(),
+                snapshot_hash: m.snapshot_hash.map(|h| hex32_lower(&h)),
+                catalog_fp: m.catalog_fp.clone(),
+                mirror_url: m.mirror_url.clone(),
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        for m in &matches {
+            println!(
+                "{}/{}@{}  bundle={}  effects=[{}]  {}",
+                m.record.author.pubkey_sha256(),
+                m.record.name,
+                m.record.seq,
+                hex32_lower(&m.record.bundle_id),
+                format_effect_names(m.record.effects).join(","),
+                m.record.summary
+            );
+        }
+    }
+    Ok(())
+}
+
+fn types_csv_match(sigs: &BTreeMap<String, RootSignature>, is_args: bool, csv: &str) -> bool {
+    let wanted: Vec<&str> = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    sigs.values().any(|sig| {
+        let ty = if is_args { &sig.args } else { &sig.results };
+        ty.len() == wanted.len() && ty.iter().zip(&wanted).all(|(a, b)| a == b)
+    })
+}
+
+fn cmd_get(args: &[String]) -> Result<(), String> {
+    let mut selector: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut indexes: Vec<String> = Vec::new();
+    let mut mirrors: Vec<String> = Vec::new();
+    let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut catalog_trust_paths: Vec<PathBuf> = Vec::new();
+    let mut store_dir = PathBuf::from(".binaric");
+    let mut namespace: Option<String> = None;
+    let mut allow_unsigned = false;
+    let mut config_path = PathBuf::from(".binaric/pkg-config.json");
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--id" => {
+                id = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--id requires a bundle_id".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--index" => {
+                indexes.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--index requires a URL".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--mirror" => {
+                mirrors.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--mirror requires a URL".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--trust" => {
+                trust_paths.push(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--trust requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--catalog-trust" => {
+                catalog_trust_paths
+                    .push(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        "--catalog-trust requires a path".to_string()
+                    })?));
+                i += 2;
+            }
+            "--store" => {
+                store_dir = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--store requires a directory".to_string())?,
+                );
+                i += 2;
+            }
+            "--namespace" => {
+                namespace = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--namespace requires a value".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--allow-unsigned" => {
+                allow_unsigned = true;
+                i += 1;
+            }
+            "--config" => {
+                config_path = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--config requires a path".to_string())?,
+                );
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg get"));
+            }
+            pos if selector.is_none() => {
+                selector = Some(pos.to_string());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for pkg get")),
+        }
+    }
+
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    if indexes.is_empty() {
+        indexes = config.indexes;
+    }
+    if mirrors.is_empty() {
+        mirrors = config.mirrors;
+    }
+    if catalog_trust_paths.is_empty() {
+        catalog_trust_paths = config.catalog_trust.iter().map(PathBuf::from).collect();
+    }
+    if trust_paths.is_empty() {
+        trust_paths = config.author_trust.iter().map(PathBuf::from).collect();
+    }
+
+    let catalog_trust = load_trusted_keys(&catalog_trust_paths)?;
+
+    // Resolve the candidate(s).
+    let candidates: Vec<MatchedRecord> = if let Some(id) = &id {
+        let bid = parse_hex32_lower(id)?;
+        search_records(&indexes, &catalog_trust, |rec| rec.record.bundle_id == bid)?
+    } else {
+        let sel =
+            selector.ok_or("pkg get requires <author_fp>/<name>[@<seq>] or --id <bundle_id>")?;
+        let (author_fp, name, seq) = parse_selector(&sel)?;
+        search_records(&indexes, &catalog_trust, |rec| {
+            rec.record.author.pubkey_sha256() == author_fp
+                && rec.record.name == name
+                && seq.is_none_or(|s| rec.record.seq == s)
+        })?
+    };
+
+    if candidates.is_empty() {
+        return Err("no matching package record found".to_string());
+    }
+
+    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+    let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
+
+    // Pick the highest seq (or the single --id match), refusing equivocations.
+    let mut chosen: Option<MatchedRecord> = None;
+    for cand in candidates {
+        let fp = cand.record.author.pubkey_sha256();
+        if is_equivocated(&heads, &fp, &cand.record.name, cand.record.seq) {
+            continue;
+        }
+        let better = match &chosen {
+            None => true,
+            Some(c) => cand.record.seq > c.record.seq,
+        };
+        if better {
+            chosen = Some(cand);
+        }
+    }
+    let chosen =
+        chosen.ok_or("candidate is equivocated; resolve explicitly with --id <bundle_id>")?;
+
+    // Mirror fan-out: download the bundle bytes.
+    let mut origins = mirrors.clone();
+    if origins.is_empty() {
+        origins = indexes.clone();
+    }
+    if origins.is_empty() {
+        return Err("no --mirror or --index configured to fetch the bundle".to_string());
+    }
+    let mut mirrors_state = load_mirrors(&store).map_err(|e| e.to_string())?;
+    let mut bundle_bytes: Option<Vec<u8>> = None;
+    for origin in &origins {
+        let rel = format!("bundles/{}.bnr", hex32_lower(&chosen.record.bundle_id));
+        let entry = mirrors_state
+            .mirrors
+            .entry(origin.clone())
+            .or_insert(MirrorCounters {
+                verified: 0,
+                missing: 0,
+                bad_bytes: 0,
+                stale_head: 0,
+                signer_mismatch: 0,
+                last_error: None,
+                last_seen_seq: None,
+            });
+        match crate::pkg_http::fetch_bytes(origin, &rel, MAX_BUNDLE_BYTES, None) {
+            Ok(bytes) => {
+                match Bundle::from_bytes(&bytes) {
+                    Ok(b) if b.bundle_id == chosen.record.bundle_id => {}
+                    _ => {
+                        entry.bad_bytes += 1;
+                        entry.last_error =
+                            Some("bundle bytes failed hygiene or bundle_id mismatch".to_string());
+                        continue;
+                    }
+                }
+                bundle_bytes = Some(bytes);
+                entry.verified += 1;
+                entry.last_error = None;
+                break;
+            }
+            Err(e) => {
+                entry.missing += 1;
+                entry.last_error = Some(e.to_string());
+            }
+        }
+    }
+    save_mirrors(&store, &mirrors_state).map_err(|e| e.to_string())?;
+    let bytes = bundle_bytes.ok_or("all mirrors failed to serve a valid bundle")?;
+    let bundle = Bundle::from_bytes(&bytes).map_err(|e| e.to_string())?;
+
+    import_bundle_with_record(
+        &bundle,
+        &chosen.record,
+        &trust_paths,
+        &store_dir,
+        namespace.as_deref(),
+        allow_unsigned,
+    )?;
+
+    // Record accepted seq high-water mark.
+    let key = format!(
+        "{}/{}",
+        chosen.record.author.pubkey_sha256(),
+        chosen.record.name
+    );
+    let cur = heads.accepted_seq.get(&key).copied().unwrap_or(0);
+    if chosen.record.seq > cur {
+        heads.accepted_seq.insert(key, chosen.record.seq);
+        save_heads(&store, &heads).map_err(|e| e.to_string())?;
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "status": "IMPORTED",
+            "bundle_id": hex32_lower(&chosen.record.bundle_id),
+            "package": chosen.record.name,
+            "seq": chosen.record.seq,
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn parse_selector(sel: &str) -> Result<(String, String, Option<u64>), String> {
+    let (left, seq) = match sel.rsplit_once('@') {
+        Some((l, s)) => (
+            l,
+            Some(s.parse::<u64>().map_err(|e| format!("invalid @seq: {e}"))?),
+        ),
+        None => (sel, None),
+    };
+    let (fp, name) = left
+        .split_once('/')
+        .ok_or_else(|| format!("selector '{sel}' must be <author_fp>/<name>[@<seq>]"))?;
+    if fp.len() != 64 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!(
+            "selector author fingerprint '{fp}' must be 64 lowercase hex chars"
+        ));
+    }
+    if name.is_empty() {
+        return Err("selector package name must not be empty".to_string());
+    }
+    Ok((fp.to_string(), name.to_string(), seq))
+}
+
+fn cmd_status(args: &[String]) -> Result<(), String> {
+    let mut store_dir = PathBuf::from(".binaric");
+    let mut json_out = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                store_dir = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--store requires a directory".to_string())?,
+                );
+                i += 2;
+            }
+            "--refresh" | "--config" => {
+                // --refresh and --config are accepted for forward-compat; refresh is a no-op
+                // without network (use `pkg search` to refresh heads).
+                let _ = args.get(i + 1);
+                i += if args[i] == "--config" { 2 } else { 1 };
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg status"));
+            }
+            other => return Err(format!("unexpected argument '{other}' for pkg status")),
+        }
+    }
+
+    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+    let heads = load_heads(&store).map_err(|e| e.to_string())?;
+    let mirrors = load_mirrors(&store).map_err(|e| e.to_string())?;
+
+    let prov_dir = store_state_dir(&store);
+    let mut provenance = Vec::new();
+    if prov_dir.exists() {
+        for entry in std::fs::read_dir(&prov_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if let Some(local_name) = decode_history_name(stem) {
+                if let Ok(Some(p)) = load_provenance(&store, &local_name) {
+                    provenance.push(p);
+                }
+            }
+        }
+    }
+
+    if json_out {
+        #[derive(Serialize)]
+        struct StatusOut {
+            provenance: Vec<ProvenanceEntry>,
+            heads: HeadsState,
+            mirrors: MirrorsState,
+        }
+        let out = StatusOut {
+            provenance,
+            heads,
+            mirrors,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("provenance ({}):", provenance.len());
+        for p in &provenance {
+            println!(
+                "  {} <- {}/{}@{} (bundle {})",
+                p.local_name, p.author_fingerprint, p.package_name, p.seq, p.bundle_id
+            );
+        }
+        println!("catalog heads:");
+        for (fp, hs) in &heads.catalog_heads {
+            for h in hs {
+                println!("  {fp} seq={} snapshot={}", h.seq, h.snapshot_hash);
+            }
+        }
+        println!("equivocations ({}):", heads.equivocations.len());
+        for e in &heads.equivocations {
+            println!("  {}/{}@{}", e.author_fingerprint, e.package_name, e.seq);
+        }
+        println!("mirrors:");
+        for (url, c) in &mirrors.mirrors {
+            println!(
+                "  {url}: verified={} missing={} bad_bytes={} stale_head={} signer_mismatch={}",
+                c.verified, c.missing, c.bad_bytes, c.stale_head, c.signer_mismatch
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_check_update(args: &[String]) -> Result<(), String> {
+    let mut selector: Option<String> = None;
+    let mut store_dir = PathBuf::from(".binaric");
+    let mut json_out = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                store_dir = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--store requires a directory".to_string())?,
+                );
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg check-update"));
+            }
+            pos if selector.is_none() => {
+                selector = Some(pos.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for pkg check-update"
+                ))
+            }
+        }
+    }
+    let sel = selector.ok_or("pkg check-update requires <author_fp>/<name>[@<seq>]")?;
+    let (author_fp, name, _seq) = parse_selector(&sel)?;
+
+    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+    let heads = load_heads(&store).map_err(|e| e.to_string())?;
+    let key = format!("{author_fp}/{name}");
+    let accepted = heads.accepted_seq.get(&key).copied().unwrap_or(0);
+
+    #[derive(Serialize)]
+    struct UpdateOut {
+        author_fingerprint: String,
+        package_name: String,
+        accepted_seq: u64,
+        equivocated: bool,
+    }
+    let out = UpdateOut {
+        author_fingerprint: author_fp.clone(),
+        package_name: name.clone(),
+        accepted_seq: accepted,
+        equivocated: heads
+            .equivocations
+            .iter()
+            .any(|e| e.author_fingerprint == author_fp && e.package_name == name),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "{}/{} accepted_seq={} equivocated={}",
+            out.author_fingerprint, out.package_name, out.accepted_seq, out.equivocated
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared search over configured indexes (§6.2).
+// ---------------------------------------------------------------------------
+
+fn search_records(
+    indexes: &[String],
+    catalog_trust: &[TrustedPubKey],
+    mut pred: impl FnMut(&MatchedRecord) -> bool,
+) -> Result<Vec<MatchedRecord>, String> {
+    let mut out = Vec::new();
+    for index in indexes {
+        let head_rel = "catalog/head.json";
+        let head_bytes = match crate::pkg_http::fetch_bytes(index, head_rel, MAX_HEAD_BYTES, None) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let head: CatalogHead =
+            serde_json::from_slice(&head_bytes).map_err(|e| format!("bad head.json: {e}"))?;
+        // Verify catalog signature over the head.
+        let trusted_signer = catalog_trust
+            .iter()
+            .any(|t| t.alg == head.signer.alg_id && t.pubkey == head.signer.pubkey);
+        if !trusted_signer {
+            continue;
+        }
+        if verify_domain_digest(
+            head.signature.alg_id,
+            &head.signer.pubkey,
+            PKG_SNAPSHOT_CTX,
+            &head.snapshot_hash,
+            &head.signature.sig,
+        ) != Some(true)
+        {
+            continue;
+        }
+        let snap_rel = format!("catalog/{}.json", hex32_lower(&head.snapshot_hash));
+        let snap_bytes =
+            match crate::pkg_http::fetch_bytes(index, &snap_rel, MAX_BUNDLE_BYTES, None) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+        let snapshot: CatalogSnapshot =
+            serde_json::from_slice(&snap_bytes).map_err(|e| format!("bad snapshot: {e}"))?;
+        // verify_self runs on Deserialize already, but re-check defensively.
+        snapshot.verify_self().map_err(|e| e.to_string())?;
+        for rec in snapshot.records {
+            let m = MatchedRecord {
+                record: rec,
+                snapshot_hash: Some(head.snapshot_hash),
+                catalog_fp: Some(head.signer.pubkey_sha256()),
+                mirror_url: index.clone(),
+            };
+            if pred(&m) {
+                out.push(m);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// CLI dispatch.
+// ---------------------------------------------------------------------------
+
+pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", pkg_help());
+            Ok(())
+        }
+        Some("record") => cmd_record(&args[1..]),
+        Some("catalog-add") => cmd_catalog_add(&args[1..]),
+        Some("catalog-export") => cmd_catalog_export(&args[1..]),
+        Some("import-local") => cmd_import_local(&args[1..]),
+        Some("search") => cmd_search(&args[1..]),
+        Some("get") => cmd_get(&args[1..]),
+        Some("status") => cmd_status(&args[1..]),
+        Some("check-update") => cmd_check_update(&args[1..]),
+        Some(other) => Err(format!("unknown pkg subcommand '{other}'\n{}", pkg_help())),
+    }
+}
+
+fn pkg_help() -> String {
+    [
+        "binaric pkg commands:",
+        "  binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <pkg> --seq <n> [--summary <text>] [--mirror <url>]... -o <record.pkg.json>",
+        "  binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>... [--seq <n>]",
+        "  binaric pkg catalog-export <catalog_dir> -o <static_dir>",
+        "  binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
+        "  binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--cap <cap>]... [--author <fp>] [--name <pkg>] [--json]",
+        "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
+        "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
+        "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--policy <device.json>] [--json]",
+    ]
+    .join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Producer: `pkg catalog-export` (§4.4).
+// ---------------------------------------------------------------------------
+
+fn cmd_catalog_export(args: &[String]) -> Result<(), String> {
+    let mut catalog_dir: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => {
+                out_dir = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "-o requires an output directory".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg catalog-export"));
+            }
+            pos if catalog_dir.is_none() => {
+                catalog_dir = Some(pos.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' for pkg catalog-export"
+                ))
+            }
+        }
+    }
+    let catalog_dir = catalog_dir.ok_or("pkg catalog-export requires a <catalog_dir>")?;
+    let out_dir = out_dir.ok_or("pkg catalog-export requires -o <static_dir>")?;
+    let src = Path::new(&catalog_dir);
+    let dst = Path::new(&out_dir);
+    copy_dir_tree(src.join("catalog"), dst.join("catalog"))?;
+    copy_dir_tree(src.join("bundles"), dst.join("bundles"))?;
+    copy_dir_tree(src.join("by-name"), dst.join("by-name"))?;
+    println!("exported catalog to {out_dir}");
+    Ok(())
+}
+
+fn copy_dir_tree(src: PathBuf, dst: PathBuf) -> Result<(), String> {
+    if !src.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dst)
+        .map_err(|e| format!("failed to create '{}': {e}", dst.display()))?;
+    for entry in std::fs::read_dir(&src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_tree(from, to)?;
+        } else {
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("failed to copy '{}': {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+impl SignedPackageRecord {
+    #[cfg(test)]
+    fn record_digest_for_test(&self) -> [u8; 32] {
+        record_digest(self).expect("digest")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::{write_keypair_files, Bundle};
+    use crate::hash::canonicalize_and_hash;
+    use crate::ir::{
+        EffectMask, Node, NodeId, NodeKind, PrimOp, Program, SrcPort, SubgraphHash, Type,
+    };
+    use binaric_crypto_rt::{ed25519_keygen, mldsa87_keygen, ALG_ED25519, ALG_ML_DSA_87};
+
+    fn make_bundle(alg: u16, sign: bool) -> (Vec<u8>, Bundle, AuthorKey, Vec<u8>) {
+        // Build a valid, commit-able pure "add" root: `i64, i64 -> i64` (%0 = %a0 + %a1).
+        let declared = EffectMask::PURE;
+        let mut prog =
+            Program::new_with_holes(declared, vec![Type::I64, Type::I64], vec![Type::I64]);
+        let body = prog.body;
+        prog.nodes.clear();
+        let add_id = NodeId(0);
+        prog.nodes.insert(
+            add_id,
+            Node {
+                id: add_id,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![add_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(add_id, 0)];
+        let committed = canonicalize_and_hash(&prog).expect("commit pure add program");
+
+        let root_hash = SubgraphHash(committed.hash);
+        let mut objects = BTreeMap::new();
+        objects.insert(root_hash, committed);
+        let raw = Bundle::serialize(&[("add".to_string(), root_hash)], &objects, None, None)
+            .expect("serialize");
+
+        let (pubkey, seckey) = match alg {
+            ALG_ML_DSA_87 => mldsa87_keygen().expect("keygen"),
+            _ => ed25519_keygen(),
+        };
+        let author = AuthorKey {
+            alg_id: alg,
+            pubkey: pubkey.clone(),
+        };
+        let raw = if sign {
+            Bundle::sign_bundle_bytes(&raw, alg, &pubkey, &seckey)
+                .expect("sign")
+                .0
+        } else {
+            raw
+        };
+        let bundle = Bundle::from_bytes(&raw).expect("parse");
+        (raw, bundle, author, seckey.to_vec())
+    }
+
+    #[test]
+    fn record_roundtrip_json_and_signature() {
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = derive_record(
+            &bundle,
+            &author,
+            "std/math",
+            1,
+            "pure add",
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        let signed = sign_record_with(&rec, &seckey).expect("sign");
+        assert!(verify_record(&signed).expect("verify"));
+
+        let json = serde_json::to_string_pretty(&signed).expect("json");
+        let parsed: SignedPackageRecord = serde_json::from_str(&json).expect("parse");
+        assert_eq!(parsed, signed);
+    }
+
+    #[test]
+    fn record_rejects_uppercase_hex() {
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = derive_record(
+            &bundle,
+            &author,
+            "pkg",
+            1,
+            "",
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        let signed = sign_record_with(&rec, &seckey).expect("sign");
+        let json = serde_json::to_string_pretty(&signed).expect("json");
+        // Corrupt bundle_id to uppercase.
+        let bad = json.replace(
+            &hex32_lower(&signed.bundle_id),
+            &hex32_lower(&signed.bundle_id).to_uppercase(),
+        );
+        assert!(serde_json::from_str::<SignedPackageRecord>(&bad).is_err());
+    }
+
+    #[test]
+    fn record_rejects_fingerprint_mismatch() {
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = derive_record(
+            &bundle,
+            &author,
+            "pkg",
+            1,
+            "",
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        let signed = sign_record_with(&rec, &seckey).expect("sign");
+        let mut raw = signed.to_raw();
+        raw.author.pubkey_sha256 = "0".repeat(64);
+        assert!(SignedPackageRecord::try_from_raw(raw).is_err());
+    }
+
+    #[test]
+    fn record_rejects_seq_zero() {
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = derive_record(
+            &bundle,
+            &author,
+            "pkg",
+            1,
+            "",
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        let signed = sign_record_with(&rec, &seckey).expect("sign");
+        let mut raw = signed.to_raw();
+        raw.seq = 0;
+        assert!(SignedPackageRecord::try_from_raw(raw).is_err());
+    }
+
+    #[test]
+    fn cross_domain_replay_rejected() {
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = derive_record(
+            &bundle,
+            &author,
+            "pkg",
+            1,
+            "",
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        let signed = sign_record_with(&rec, &seckey).expect("sign");
+
+        // Reuse the record signature as a snapshot signature (wrong domain).
+        let digest = signed.record_digest_for_test();
+        let mut head = CatalogHead {
+            seq: 1,
+            prev_snapshot: None,
+            records_digest: digest,
+            record_count: 1,
+            snapshot_hash: [0u8; 32],
+            signer: author.clone(),
+            signature: signed.signature.clone(),
+        };
+        head.snapshot_hash = snapshot_hash(&head).expect("snapshot hash");
+        let snap = CatalogSnapshot {
+            head: head.clone(),
+            records: vec![signed.clone()],
+        };
+        // Signature was produced over PKG_RECORD_CTX, so snapshot verification must fail.
+        assert!(snap.verify_self().is_err());
+    }
+
+    #[test]
+    fn snapshot_digest_and_hash_roundtrip() {
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ML_DSA_87, true);
+        let rec = derive_record(
+            &bundle,
+            &author,
+            "pkg",
+            1,
+            "",
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        let signed = sign_record_with(&rec, &seckey).expect("sign");
+        let digest = records_digest(std::slice::from_ref(&signed)).expect("digest");
+        let mut head = CatalogHead {
+            seq: 1,
+            prev_snapshot: None,
+            records_digest: digest,
+            record_count: 1,
+            snapshot_hash: [0u8; 32],
+            signer: author.clone(),
+            signature: PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        };
+        head.snapshot_hash = snapshot_hash(&head).expect("snapshot hash");
+        let head = sign_head_with(&head, &seckey).expect("sign head");
+        let snap = CatalogSnapshot {
+            head,
+            records: vec![signed],
+        };
+        assert!(snap.verify_self().is_ok());
+    }
+
+    #[test]
+    fn package_name_validation() {
+        assert!(validate_package_name("std/math").is_ok());
+        assert!(validate_package_name("").is_err());
+        assert!(validate_package_name("a b").is_err());
+        assert!(validate_package_name("a//b").is_err());
+        assert!(validate_package_name("/a").is_err());
+        assert!(validate_package_name("a/..").is_err());
+    }
+
+    #[test]
+    fn effect_names_roundtrip() {
+        let mask = EffectMask::IO.union(EffectMask::KV);
+        let names = format_effect_names(mask);
+        assert_eq!(effect_names_to_mask(&names).unwrap(), mask);
+        assert!(effect_names_to_mask(&["io".to_string(), "io".to_string()]).is_err());
+        assert!(effect_names_to_mask(&["bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn keypair_files_have_matching_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("binaric-pkg-keygen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("author");
+        let (_sk, pk) = write_keypair_files(&prefix, ALG_ED25519).unwrap();
+        let trusted = pk.to_trusted().unwrap();
+        let fp = encode_hex_bytes(&sha256_digest(&trusted.pubkey));
+        assert_eq!(pk.pubkey_sha256, fp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

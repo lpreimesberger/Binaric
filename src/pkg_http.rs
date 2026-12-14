@@ -1,0 +1,610 @@
+//! Minimal HTTPS mirror transport (§7 of `PACKAGE_FORMAT_v0.1.md`).
+//!
+//! `fetch_bytes` fetches a relative path from a host-only origin over a plain filesystem
+//! path, `file://`, `https://`, or loopback-only `http://`. It uses `std::net::TcpStream`
+//! wrapped in `binaric_crypto_rt::tls::{TlsConfig, TlsSession}` for TLS, with connect and
+//! read/write timeouts, strict path/redirect hygiene, and a hard `max_bytes` ceiling over
+//! headers and body. Zero new crate dependencies.
+
+use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REDIRECTS: usize = 3;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("invalid origin '{0}': {1}")]
+    BadOrigin(String, String),
+    #[error("invalid relative path '{0}': {1}")]
+    BadPath(String, String),
+    #[error("plaintext http:// to non-loopback host is refused")]
+    InsecureHttp,
+    #[error("https:// to http:// redirect downgrade refused")]
+    RedirectDowngrade,
+    #[error("too many redirects (max {MAX_REDIRECTS})")]
+    TooManyRedirects,
+    #[error("unsupported redirect location '{0}'")]
+    BadRedirect(String),
+    #[error("TLS error: {0}")]
+    Tls(String),
+    #[error("HTTP protocol error: {0}")]
+    Http(String),
+    #[error("response exceeds {0} bytes")]
+    TooLarge(usize),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+fn errno_to_io(e: i64) -> io::Error {
+    io::Error::from_raw_os_error(e as i32)
+}
+
+/// A byte budget over the whole response (headers + body). Every byte pulled off the wire is
+/// charged against `remaining`; exceeding it is a hard `TooLarge` error.
+struct Limit {
+    max: usize,
+    remaining: usize,
+}
+
+impl Limit {
+    fn new(max: usize) -> Self {
+        Limit {
+            max,
+            remaining: max,
+        }
+    }
+
+    fn consume(&mut self, n: usize) -> Result<(), FetchError> {
+        if n > self.remaining {
+            return Err(FetchError::TooLarge(self.max));
+        }
+        self.remaining -= n;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Origin parsing.
+// ---------------------------------------------------------------------------
+
+enum Origin {
+    File(PathBuf),
+    Http {
+        host: String,
+        port: u16,
+        prefix: String,
+        tls: bool,
+    },
+}
+
+/// Reject any `rel_path` that could escape the mirror root or smuggle query/fragment/control
+/// bytes. Per §7: no leading `/`, no `..` components, no `?`, `#`, or `\`.
+fn validate_rel_path(rel: &str) -> Result<(), FetchError> {
+    let bad = |m: &str| FetchError::BadPath(rel.to_string(), m.to_string());
+    if rel.is_empty() {
+        return Err(bad("empty path"));
+    }
+    if rel.starts_with('/') {
+        return Err(bad("must be relative (no leading '/')"));
+    }
+    if rel.contains('?') || rel.contains('#') || rel.contains('\\') {
+        return Err(bad("must not contain '?', '#', or '\\'"));
+    }
+    for comp in rel.split('/') {
+        if comp == ".." || comp == "." {
+            return Err(bad("must not contain '.' or '..' components"));
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0:0:0:0:0:0:0:1"
+}
+
+/// Split `host[:port]` (or `[v6]:port`) into host name and optional port.
+fn parse_authority(auth: &str) -> Result<(String, Option<u16>), FetchError> {
+    if auth.is_empty() {
+        return Err(FetchError::BadOrigin(
+            auth.to_string(),
+            "empty authority".to_string(),
+        ));
+    }
+    if auth.contains('@') {
+        return Err(FetchError::BadOrigin(
+            auth.to_string(),
+            "userinfo not supported".to_string(),
+        ));
+    }
+    if let Some(rest) = auth.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| FetchError::BadOrigin(auth.to_string(), "unclosed '['".to_string()))?;
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Ok((host.to_string(), None));
+        }
+        if let Some(port) = after.strip_prefix(':') {
+            let port: u16 = port
+                .parse()
+                .map_err(|_| FetchError::BadOrigin(auth.to_string(), "bad port".to_string()))?;
+            return Ok((host.to_string(), Some(port)));
+        }
+        return Err(FetchError::BadOrigin(
+            auth.to_string(),
+            "bad authority suffix".to_string(),
+        ));
+    }
+    match auth.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            let port: u16 = port
+                .parse()
+                .map_err(|_| FetchError::BadOrigin(auth.to_string(), "bad port".to_string()))?;
+            Ok((host.to_string(), Some(port)))
+        }
+        _ => Ok((auth.to_string(), None)),
+    }
+}
+
+fn parse_http_origin(rest: &str, tls: bool) -> Result<Origin, FetchError> {
+    let (authority, prefix) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = parse_authority(authority)?;
+    if !tls && !is_loopback_host(&host) {
+        return Err(FetchError::InsecureHttp);
+    }
+    let port = port.unwrap_or(if tls { 443 } else { 80 });
+    Ok(Origin::Http {
+        host,
+        port,
+        prefix: prefix.to_string(),
+        tls,
+    })
+}
+
+fn parse_origin(origin: &str) -> Result<Origin, FetchError> {
+    if let Some(rest) = origin.strip_prefix("file://") {
+        if rest.is_empty() {
+            return Err(FetchError::BadOrigin(
+                origin.to_string(),
+                "empty file path".to_string(),
+            ));
+        }
+        return Ok(Origin::File(PathBuf::from(rest)));
+    }
+    if let Some(rest) = origin.strip_prefix("https://") {
+        return parse_http_origin(rest, true);
+    }
+    if let Some(rest) = origin.strip_prefix("http://") {
+        return parse_http_origin(rest, false);
+    }
+    if origin.contains("://") {
+        return Err(FetchError::BadOrigin(
+            origin.to_string(),
+            "unsupported scheme".to_string(),
+        ));
+    }
+    // Plain filesystem path.
+    Ok(Origin::File(PathBuf::from(origin)))
+}
+
+fn scheme_of(origin: &str) -> &str {
+    if origin.starts_with("https://") {
+        "https"
+    } else if origin.starts_with("http://") {
+        "http"
+    } else {
+        "other"
+    }
+}
+
+/// Resolve a redirect `Location` against the current origin string. Absolute URLs and
+/// absolute-path (`/...`) locations are supported; anything else is rejected.
+fn resolve_redirect(current: &str, location: &str) -> Result<String, FetchError> {
+    if location.starts_with("http://")
+        || location.starts_with("https://")
+        || location.starts_with("file://")
+    {
+        return Ok(location.to_string());
+    }
+    if location.starts_with('/') {
+        let scheme = scheme_of(current);
+        if scheme == "other" {
+            return Err(FetchError::BadRedirect(location.to_string()));
+        }
+        let rest = current
+            .split_once("://")
+            .map(|(_, r)| r)
+            .ok_or_else(|| FetchError::BadRedirect(location.to_string()))?;
+        let authority = rest.split('/').next().unwrap_or("");
+        return Ok(format!("{scheme}://{authority}{location}"));
+    }
+    Err(FetchError::BadRedirect(location.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Plain / TLS socket wrapper.
+// ---------------------------------------------------------------------------
+
+enum Io {
+    Plain(TcpStream),
+    Tls {
+        stream: TcpStream,
+        session: Box<TlsSession>,
+    },
+}
+
+impl Read for Io {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Io::Plain(s) => s.read(buf),
+            Io::Tls { stream, session } => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let out = session.read(stream, buf.len()).map_err(errno_to_io)?;
+                let n = out.len().min(buf.len());
+                buf[..n].copy_from_slice(&out[..n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl Write for Io {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Io::Plain(s) => s.write(buf),
+            Io::Tls { stream, session } => session.write(stream, buf).map_err(errno_to_io),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Io::Plain(s) => s.flush(),
+            Io::Tls { stream, .. } => stream.flush(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded read helpers.
+// ---------------------------------------------------------------------------
+
+fn read_bounded<R: Read>(r: &mut R, lim: &mut Limit, buf: &mut [u8]) -> Result<usize, FetchError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let max = buf.len().min(lim.remaining);
+    if max == 0 {
+        return Err(FetchError::TooLarge(lim.max));
+    }
+    let n = r.read(&mut buf[..max])?;
+    lim.consume(n)?;
+    Ok(n)
+}
+
+fn read_exact_bounded<R: Read>(
+    r: &mut R,
+    lim: &mut Limit,
+    n: usize,
+) -> Result<Vec<u8>, FetchError> {
+    if n > lim.remaining {
+        return Err(FetchError::TooLarge(lim.max));
+    }
+    let mut out = vec![0u8; n];
+    let mut filled = 0;
+    while filled < n {
+        let k = read_bounded(r, lim, &mut out[filled..])?;
+        if k == 0 {
+            return Err(FetchError::Http("unexpected EOF".to_string()));
+        }
+        filled += k;
+    }
+    Ok(out)
+}
+
+fn read_line_bounded<R: Read>(r: &mut R, lim: &mut Limit) -> Result<Vec<u8>, FetchError> {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        let n = read_bounded(r, lim, &mut byte)?;
+        if n == 0 {
+            return Err(FetchError::Http("unexpected EOF in headers".to_string()));
+        }
+        if byte[0] == b'\n' {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(line);
+        }
+        if line.len() >= 8192 {
+            return Err(FetchError::Http("header line too long".to_string()));
+        }
+        line.push(byte[0]);
+    }
+}
+
+fn read_to_end_bounded<R: Read>(r: &mut R, lim: &mut Limit) -> Result<Vec<u8>, FetchError> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        if lim.remaining == 0 {
+            // Peek one byte (not charged) to distinguish clean EOF from an over-limit body.
+            let mut one = [0u8; 1];
+            match r.read(&mut one) {
+                Ok(0) => return Ok(out),
+                Ok(_) => return Err(FetchError::TooLarge(lim.max)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let max = tmp.len().min(lim.remaining);
+        let n = r.read(&mut tmp[..max])?;
+        if n == 0 {
+            return Ok(out);
+        }
+        lim.consume(n)?;
+        out.extend_from_slice(&tmp[..n]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 request/response.
+// ---------------------------------------------------------------------------
+
+fn connect(host: &str, port: u16) -> Result<TcpStream, FetchError> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(FetchError::Io)?
+        .collect();
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                s.set_read_timeout(Some(IO_TIMEOUT))?;
+                s.set_write_timeout(Some(IO_TIMEOUT))?;
+                s.set_nodelay(true)?;
+                return Ok(s);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(FetchError::Io(last.unwrap_or_else(|| {
+        io::Error::other("no addresses for host")
+    })))
+}
+
+fn host_header(host: &str, port: u16, tls: bool) -> String {
+    let default = if tls { 443 } else { 80 };
+    let bracketed = host.contains(':');
+    let h = if bracketed {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default {
+        h
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 307 | 308)
+}
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn http_get(
+    host: &str,
+    port: u16,
+    target: &str,
+    tls: bool,
+    tls_cfg: Option<&TlsConfig>,
+    max_bytes: usize,
+) -> Result<HttpResponse, FetchError> {
+    let mut stream = connect(host, port)?;
+    let mut io = if tls {
+        let client_cfg = match tls_cfg {
+            Some(c) => c.client_config().map_err(FetchError::Tls)?,
+            None => TlsConfig::new().client_config().map_err(FetchError::Tls)?,
+        };
+        let mut session = TlsSession::client(&client_cfg, host.as_bytes()).map_err(errno_to_io)?;
+        session.handshake(&mut stream).map_err(errno_to_io)?;
+        Io::Tls {
+            stream,
+            session: Box::new(session),
+        }
+    } else {
+        Io::Plain(stream)
+    };
+
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
+        host_header(host, port, tls)
+    );
+    io.write_all(request.as_bytes())?;
+
+    let mut lim = Limit::new(max_bytes);
+
+    let status_line = read_line_bounded(&mut io, &mut lim)?;
+    let status = parse_status_line(&status_line)?;
+
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line_bounded(&mut io, &mut lim)?;
+        if line.is_empty() {
+            break;
+        }
+        headers.push(parse_header(&line)?);
+    }
+
+    let body = if header_value(&headers, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        read_chunked(&mut io, &mut lim)?
+    } else if let Some(cl) = header_value(&headers, "content-length") {
+        let n: usize = cl
+            .trim()
+            .parse()
+            .map_err(|_| FetchError::Http(format!("bad Content-Length '{cl}'")))?;
+        read_exact_bounded(&mut io, &mut lim, n)?
+    } else {
+        read_to_end_bounded(&mut io, &mut lim)?
+    };
+
+    if tls {
+        if let Io::Tls { stream, session } = &mut io {
+            session.close(stream);
+        }
+    }
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn parse_status_line(line: &[u8]) -> Result<u16, FetchError> {
+    let s = std::str::from_utf8(line)
+        .map_err(|_| FetchError::Http("non-UTF8 status line".to_string()))?;
+    let mut parts = s.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| FetchError::Http("empty status line".to_string()))?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(FetchError::Http(format!("bad HTTP version '{version}'")));
+    }
+    let code: u16 = parts
+        .next()
+        .ok_or_else(|| FetchError::Http("missing status code".to_string()))?
+        .parse()
+        .map_err(|_| FetchError::Http("bad status code".to_string()))?;
+    Ok(code)
+}
+
+fn parse_header(line: &[u8]) -> Result<(String, String), FetchError> {
+    let s =
+        std::str::from_utf8(line).map_err(|_| FetchError::Http("non-UTF8 header".to_string()))?;
+    let (name, value) = s
+        .split_once(':')
+        .ok_or_else(|| FetchError::Http("malformed header line".to_string()))?;
+    Ok((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+}
+
+fn read_chunked<R: Read>(r: &mut R, lim: &mut Limit) -> Result<Vec<u8>, FetchError> {
+    let mut out = Vec::new();
+    loop {
+        let line = read_line_bounded(r, lim)?;
+        let size_str = line.split(|b| *b == b';').next().unwrap_or_default();
+        let size_str = std::str::from_utf8(size_str)
+            .map_err(|_| FetchError::Http("non-UTF8 chunk size".to_string()))?
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| FetchError::Http(format!("bad chunk size '{size_str}'")))?;
+        if size == 0 {
+            // Drain trailers up to the terminating blank line.
+            loop {
+                let l = read_line_bounded(r, lim)?;
+                if l.is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        let chunk = read_exact_bounded(r, lim, size)?;
+        out.extend_from_slice(&chunk);
+        // Chunk data is followed by CRLF.
+        let crlf = read_exact_bounded(r, lim, 2)?;
+        if crlf != *b"\r\n" {
+            return Err(FetchError::Http("bad chunk terminator".to_string()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point.
+// ---------------------------------------------------------------------------
+
+/// Fetch `rel_path` from a host-only `origin`, returning the raw bytes.
+///
+/// `origin` may be a plain filesystem directory, `file://<abs>`, `https://host[:port][/prefix]`,
+/// or loopback-only `http://host[:port][/prefix]`. `tls_cfg` supplies extra trust roots (tests,
+/// private CAs); `None` uses the system Mozilla roots. `max_bytes` is a hard ceiling over the
+/// entire response (headers + body).
+pub fn fetch_bytes(
+    origin: &str,
+    rel_path: &str,
+    max_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+) -> Result<Vec<u8>, FetchError> {
+    validate_rel_path(rel_path)?;
+
+    let mut current = origin.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let parsed = parse_origin(&current)?;
+        match parsed {
+            Origin::File(base) => {
+                let path = base.join(rel_path);
+                return read_file(&path, max_bytes);
+            }
+            Origin::Http {
+                host,
+                port,
+                prefix,
+                tls,
+            } => {
+                let target = if prefix.ends_with('/') {
+                    format!("{prefix}{rel_path}")
+                } else {
+                    format!("{prefix}/{rel_path}")
+                };
+                let resp = http_get(&host, port, &target, tls, tls_cfg, max_bytes)?;
+                if is_redirect(resp.status) {
+                    let location = header_value(&resp.headers, "location")
+                        .ok_or_else(|| FetchError::Http("redirect without Location".to_string()))?;
+                    let next = resolve_redirect(&current, location)?;
+                    if scheme_of(&current) == "https" && scheme_of(&next) == "http" {
+                        return Err(FetchError::RedirectDowngrade);
+                    }
+                    current = next;
+                    continue;
+                }
+                if resp.status != 200 {
+                    return Err(FetchError::Http(format!("HTTP status {}", resp.status)));
+                }
+                return Ok(resp.body);
+            }
+        }
+    }
+    Err(FetchError::TooManyRedirects)
+}
+
+fn read_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
+    let meta = std::fs::metadata(path).map_err(FetchError::Io)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(FetchError::TooLarge(max_bytes));
+    }
+    std::fs::read(path).map_err(FetchError::Io)
+}

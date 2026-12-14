@@ -100,6 +100,7 @@ fn run_cli() -> Result<(), String> {
         Some("git") => cmd_git(&args[2..]),
         Some("project") => cmd_project(&args[2..]),
         Some("bundle") => cmd_bundle(&args[2..]),
+        Some("pkg") => binaric::pkg::cmd_pkg(&args[2..]),
         Some("device") => cmd_device(&args[2..]),
         Some("ota") => cmd_ota(&args[2..]),
         Some("bytecode") => cmd_bytecode(&args[2..]),
@@ -131,6 +132,7 @@ fn usage() -> String {
         "  binaric git <init|textconv|help> ...",
         "  binaric project <check|test|build|import-dir|export-sexpr|help> ...",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
+        "  binaric pkg <record|catalog-add|catalog-export|import-local|search|get|status|check-update|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
         "  binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -380,6 +382,9 @@ fn cmd_git_init(args: &[String]) -> Result<(), String> {
         format!("{store_str}/objects/*.sexpr"),
         format!("{store_str}/history/"),
         "target/binaric/".to_string(),
+        ".binaric/provenance/".to_string(),
+        ".binaric/mirrors.json".to_string(),
+        ".binaric/pkg-heads.json".to_string(),
     ];
     let gitignore_lines: Vec<&str> = gitignore_entries.iter().map(String::as_str).collect();
     let gi_added = ensure_gitignore_lines(Path::new(".gitignore"), &gitignore_lines)?;
@@ -4827,10 +4832,13 @@ mod tests {
         std::env::set_current_dir(&cwd).unwrap();
 
         let gi = fs::read_to_string(dir.join(".gitignore")).unwrap();
-        assert_eq!(gi.lines().count(), 3, ".gitignore: {gi}");
+        assert_eq!(gi.lines().count(), 6, ".gitignore: {gi}");
         assert!(gi.contains(".binaric/objects/*.sexpr"));
         assert!(gi.contains(".binaric/history/"));
         assert!(gi.contains("target/binaric/"));
+        assert!(gi.contains(".binaric/provenance/"));
+        assert!(gi.contains(".binaric/mirrors.json"));
+        assert!(gi.contains(".binaric/pkg-heads.json"));
 
         let ga = fs::read_to_string(dir.join(".gitattributes")).unwrap();
         assert_eq!(ga.lines().count(), 3, ".gitattributes: {ga}");

@@ -1,6 +1,34 @@
 # Binaric
 
-The program is a graph of nodes. An edit is accepted or rejected.
+Binaric is an **S-expression RVSDG graph language** written in `.sexpr` source files. **Write Binaric `.sexpr` only — NEVER write JavaScript, Python, Rust, or hand-written `.binaric` source files** (`.binaric/` is the binary object store directory, not a source file extension). The program is a graph of nodes, and edits are accepted or rejected by the compiler.
+
+## Quickstart (read this first)
+
+Minimal IO program (`write_hi.sexpr` — takes linear stdout cap, writes `"hi"`, returns stdout cap):
+
+```sexpr
+(program [io] ((%out (cap stdout))) -> ((cap stdout))
+  (%msg (const str "hi"))
+  (%out2 (bedrock stdout_write %out %msg))
+  (results %out2))
+```
+
+Minimal pure function (`double.sexpr` — returns `x * 2`):
+
+```sexpr
+(program [] ((%x i64)) -> (i64)
+  (%two (const i64 2))
+  (%d (prim mul %x %two))
+  (results %d))
+```
+
+Workflow:
+1. Author `<name>.sexpr` using one of the two shapes above (never JavaScript/Python/Rust; run `binaric skill --effects io` or `--effects pure` for a shorter filtered inventory).
+2. Validate: `binaric check <name>.sexpr` (or pass `--store .binaric` when calling `@name` callees). On rejection, inspect `{reason, legal_ops, legal_sources}` and fix the graph — do not rewrite from scratch or switch languages.
+3. Store & run: `binaric store put <name>.sexpr --name <name>`, then `binaric store run <name> stdout` (for `(cap stdout)`) or `binaric store run <name> 21` (matching parameter order).
+4. Multi-subgraph projects: `binaric git init`, `binaric project import-dir|check|test|build`, and `binaric diff`.
+
+## Laws
 
 1. A rejection carries `reason`, `legal_ops`, and `legal_sources`. The next edit is one of those ops.
 2. A capability is linear: it enters a node and leaves it. The host mints root caps at entry. `CapLaw` is the only mint and the only destroy.
@@ -23,9 +51,28 @@ Commands, with `--store .binaric` when the graphs are in a store:
 - `binaric session show <file.json> --graph-json`
 - `binaric session apply-batch` lines: `splice-hole <hole> <blueprint> -> $name`, `splice-edge <dst> <blueprint> in <u> out <u> -> $name`, `wire <src> <dst>`, `capture <src> <region>`, `commit`. Regions: `r0`, `$name.false`, `$name.true`, `$name.body`. Sources: `r0.a0`, `$name`. Destinations: `r0.res0`, `$name.in0`.
 - `binaric store put|list|show|run|propagate`
+- `binaric project import-dir|check|test|build|export-sexpr`
+- `binaric git init`, `binaric diff <old> <new>`
 - `binaric cloud audit|invoke|serve`
 
 On `cloud invoke` and `cloud serve`, the host supplies each capability from its type, wherever it sits in the argument list. Non-cap `str` arguments follow in order: path, query `key` (default `default`), api key, then the body.
+
+## Packages
+
+Packages distribute a signed bundle plus its record through a catalog, resolved by `<author_fp>/<name>` at a monotonic `<seq>`. Trust is anchored in author and catalog public keys, never in the mirror.
+
+Produce (author + catalog owner):
+1. Sign the record for a bundle: `binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <name> --seq <n> -o <record.pkg.json>`.
+2. Add it to the catalog and countersign the head: `binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>...`.
+3. Export a static mirror tree: `binaric pkg catalog-export <catalog_dir> -o <static_dir>`, then serve it over `file://`, `http://`, or `https://`.
+
+Consume (device):
+1. Import a fetched record + bundle: `binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>...`.
+2. Search an index: `binaric pkg search [<query>] [--index <url>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--author <fp>]`.
+3. Verify, fetch, and install: `binaric pkg get <author_fp>/<name>[@<seq>] [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]...`.
+4. Inspect local state and updates: `binaric pkg status`, `binaric pkg check-update <author_fp>/<name>[@<seq>]`.
+
+Local state lives under `.binaric/` (`provenance/`, `mirrors.json`, `pkg-heads.json`, `pkg-config.json`); `binaric git init` already ignores the first three.
 
 The marked regions below are generated from the compiler. `binaric skill --write` refreshes them. `binaric skill --check` fails when they drift. `hash_version` in the inventory is the canonical-byte format. The stamp is the BLAKE3 of the full unfiltered inventory.
 

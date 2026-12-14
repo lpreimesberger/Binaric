@@ -23,10 +23,14 @@ FROM rust:1.89-bookworm AS builder
 WORKDIR /app
 
 # The runtime crate depends only on the root `binaric` lib and its two in-repo
-# support crates; nothing else in the repo is needed to build it.
+# support crates; besides those, it embeds the skill subtree at compile time.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src
+
+# `src/skill.rs` embeds the skill inventory and its fixtures at compile time
+# (include_str!), so the builder needs the skill subtree too.
+COPY tools/skill ./tools/skill
 
 RUN cargo build --release -p binaric-runtime
 

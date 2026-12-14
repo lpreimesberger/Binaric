@@ -1550,25 +1550,25 @@ fn import_bundle_with_record(
     }
     // 4. Recomputed derived summary must match (signer-fault distinction).
     verify_summary_matches_record(bundle, record)?;
-    // 5. Author trust check.
+    // 5. Author trust check: the bundle must be signed by record.author specifically.
     if !allow_unsigned {
         let trusted = load_trusted_keys(trust_paths)?;
-        let mut matched = false;
-        for t in &trusted {
-            if t.alg == record.author.alg_id && t.pubkey == record.author.pubkey {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
+        let author_trusted = trusted
+            .iter()
+            .any(|t| t.alg == record.author.alg_id && t.pubkey == record.author.pubkey);
+        if !author_trusted {
             return Err(format!(
                 "record author {} is not trusted",
                 record.author.pubkey_sha256()
             ));
         }
+        let author_only = [TrustedPubKey {
+            alg: record.author.alg_id,
+            pubkey: record.author.pubkey.clone(),
+        }];
         bundle
-            .verify_against_trusted(&trusted)
-            .map_err(|e| e.to_string())?;
+            .verify_against_trusted(&author_only)
+            .map_err(|e| format!("bundle is not signed by record author: {e}"))?;
     }
     // 6. Atomic import + provenance.
     let store = Store::open(store_dir).map_err(|e| e.to_string())?;
@@ -1610,6 +1610,16 @@ fn import_bundle_with_record(
 // ---------------------------------------------------------------------------
 // Producer: `pkg catalog-add` (§6.1.2).
 // ---------------------------------------------------------------------------
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
 
 fn cmd_catalog_add(args: &[String]) -> Result<(), String> {
     let mut catalog_dir: Option<String> = None;
@@ -1802,6 +1812,24 @@ fn cmd_catalog_add(args: &[String]) -> Result<(), String> {
     if bundle.bundle_id != new_record.bundle_id {
         return Err("bundle_id does not match the new record".to_string());
     }
+    if bundle.hash_version != new_record.hash_version {
+        return Err("bundle hash_version does not match the new record".to_string());
+    }
+    let mut recomputed_roots = BTreeMap::new();
+    for root in &bundle.roots {
+        recomputed_roots.insert(root.name.clone(), root.hash.0);
+    }
+    if recomputed_roots != new_record.root_hashes {
+        return Err("bundle root hashes do not match the new record".to_string());
+    }
+    verify_summary_matches_record(&bundle, &new_record)?;
+    let author_only = [TrustedPubKey {
+        alg: new_record.author.alg_id,
+        pubkey: new_record.author.pubkey.clone(),
+    }];
+    bundle
+        .verify_against_trusted(&author_only)
+        .map_err(|e| format!("bundle is not signed by record author: {e}"))?;
     std::fs::write(
         catalog_dir.join(format!(
             "bundles/{}.bnr",
@@ -1827,9 +1855,12 @@ fn cmd_catalog_add(args: &[String]) -> Result<(), String> {
     // Write snapshot and head atomically.
     let snap_path = catalog_dir.join(format!("catalog/{}.json", hex32_lower(&head.snapshot_hash)));
     let snap_json = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
-    std::fs::write(&snap_path, snap_json).map_err(|e| format!("failed to write snapshot: {e}"))?;
     let head_json = serde_json::to_string_pretty(&head).map_err(|e| e.to_string())?;
-    std::fs::write(&head_path, head_json).map_err(|e| format!("failed to write head: {e}"))?;
+    // Snapshot first (temp + rename), then head, so a reader never sees a head without its snapshot.
+    write_atomic(&snap_path, snap_json.as_bytes())
+        .map_err(|e| format!("failed to write snapshot: {e}"))?;
+    write_atomic(&head_path, head_json.as_bytes())
+        .map_err(|e| format!("failed to write head: {e}"))?;
 
     #[derive(Serialize)]
     struct AddOut {
@@ -2921,6 +2952,46 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
 // Shared search over configured indexes (§6.2).
 // ---------------------------------------------------------------------------
 
+/// Verify a fetched head against operator catalog trust (§6.2 step 2): the signer must be in
+/// `catalog_trust`, `snapshot_hash` must be the recomputed hash of the head's own fields, and the
+/// head signature must verify over it under `PKG_SNAPSHOT_CTX`.
+fn verify_trusted_head(head: &CatalogHead, catalog_trust: &[TrustedPubKey]) -> Result<(), String> {
+    if !catalog_trust
+        .iter()
+        .any(|t| t.alg == head.signer.alg_id && t.pubkey == head.signer.pubkey)
+    {
+        return Err("catalog head signer is not in catalog trust".to_string());
+    }
+    if head.signature.alg_id != head.signer.alg_id {
+        return Err("catalog head signature alg_id must match signer alg_id".to_string());
+    }
+    let recomputed = snapshot_hash(head).map_err(|e| e.to_string())?;
+    if recomputed != head.snapshot_hash {
+        return Err("catalog head snapshot_hash does not match its fields".to_string());
+    }
+    if verify_domain_digest(
+        head.signature.alg_id,
+        &head.signer.pubkey,
+        PKG_SNAPSHOT_CTX,
+        &head.snapshot_hash,
+        &head.signature.sig,
+    ) != Some(true)
+    {
+        return Err("catalog head signature is invalid".to_string());
+    }
+    Ok(())
+}
+
+fn fault_index(mirrors: &mut MirrorsState, index: &str, bad_bytes: bool, msg: String) {
+    let c = mirrors.mirrors.entry(index.to_string()).or_default();
+    if bad_bytes {
+        c.bad_bytes += 1;
+    } else {
+        c.missing += 1;
+    }
+    c.last_error = Some(msg);
+}
+
 fn search_records(
     indexes: &[String],
     catalog_trust: &[TrustedPubKey],
@@ -2930,47 +3001,88 @@ fn search_records(
 ) -> Result<Vec<MatchedRecord>, String> {
     let mut out = Vec::new();
     for index in indexes {
-        let head_rel = "catalog/head.json";
-        let head_bytes = match crate::pkg_http::fetch_bytes(index, head_rel, MAX_HEAD_BYTES, None) {
-            Ok(b) => b,
-            Err(_) => continue,
+        // 1. Fetch + parse the head. A broken index is faulted; the search moves on.
+        let head_bytes =
+            match crate::pkg_http::fetch_bytes(index, "catalog/head.json", MAX_HEAD_BYTES, None) {
+                Ok(b) => b,
+                Err(e) => {
+                    fault_index(mirrors, index, false, format!("head fetch failed: {e}"));
+                    continue;
+                }
+            };
+        let head: CatalogHead = match serde_json::from_slice(&head_bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                fault_index(mirrors, index, true, format!("bad head.json: {e}"));
+                continue;
+            }
         };
-        let head: CatalogHead =
-            serde_json::from_slice(&head_bytes).map_err(|e| format!("bad head.json: {e}"))?;
-        // Verify catalog signature over the head.
-        let trusted_signer = catalog_trust
-            .iter()
-            .any(|t| t.alg == head.signer.alg_id && t.pubkey == head.signer.pubkey);
-        if !trusted_signer {
+        // 2. Trusted signer + self-hash + signature.
+        if let Err(e) = verify_trusted_head(&head, catalog_trust) {
+            fault_index(mirrors, index, true, e);
             continue;
         }
-        if verify_domain_digest(
-            head.signature.alg_id,
-            &head.signer.pubkey,
-            PKG_SNAPSHOT_CTX,
-            &head.snapshot_hash,
-            &head.signature.sig,
-        ) != Some(true)
+        // 3. Stale check BEFORE downloading the snapshot: below the highest retained seq for
+        //    this catalog signer contributes nothing.
+        let signer_fp = head.signer.pubkey_sha256();
+        if let Some(highest) = heads
+            .catalog_heads
+            .get(&signer_fp)
+            .and_then(|hs| hs.iter().map(|h| h.seq).max())
         {
-            continue;
+            if head.seq < highest {
+                let c = mirrors.mirrors.entry(index.clone()).or_default();
+                c.stale_head += 1;
+                c.last_error = Some(format!(
+                    "stale head seq {} < highest retained seq {highest}",
+                    head.seq
+                ));
+                continue;
+            }
         }
+        // 4. Fetch the snapshot (needed for records even on a cache hit: heads state keeps only
+        //    fingerprints) and bind it to the trusted head.
         let snap_rel = format!("catalog/{}.json", hex32_lower(&head.snapshot_hash));
         let snap_bytes =
             match crate::pkg_http::fetch_bytes(index, &snap_rel, MAX_BUNDLE_BYTES, None) {
                 Ok(b) => b,
-                Err(_) => continue,
+                Err(e) => {
+                    fault_index(mirrors, index, false, format!("snapshot fetch failed: {e}"));
+                    continue;
+                }
             };
-        let snapshot: CatalogSnapshot =
-            serde_json::from_slice(&snap_bytes).map_err(|e| format!("bad snapshot: {e}"))?;
-        // verify_self runs on Deserialize already, but re-check defensively.
-        snapshot.verify_self().map_err(|e| e.to_string())?;
+        let snapshot: CatalogSnapshot = match serde_json::from_slice(&snap_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                fault_index(mirrors, index, true, format!("bad snapshot: {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = snapshot.verify_self() {
+            fault_index(mirrors, index, true, format!("bad snapshot: {e}"));
+            continue;
+        }
+        // The snapshot's embedded head must be exactly the trusted head (same signer, hash,
+        // seq, and signature), and its signer must be trusted.
+        if snapshot.head != head || verify_trusted_head(&snapshot.head, catalog_trust).is_err() {
+            fault_index(
+                mirrors,
+                index,
+                true,
+                "bad snapshot: embedded head does not match trusted head".to_string(),
+            );
+            continue;
+        }
         // §6.2: ingest the verified head/snapshot into multi-head state.
-        ingest_catalog_snapshot(heads, mirrors, index, &head, &snapshot)?;
+        if let Err(e) = ingest_catalog_snapshot(heads, mirrors, index, &head, &snapshot) {
+            fault_index(mirrors, index, true, e);
+            continue;
+        }
         for rec in snapshot.records {
             let m = MatchedRecord {
                 record: rec,
                 snapshot_hash: Some(head.snapshot_hash),
-                catalog_fp: Some(head.signer.pubkey_sha256()),
+                catalog_fp: Some(signer_fp.clone()),
                 mirror_url: index.clone(),
             };
             if pred(&m) {
@@ -3677,7 +3789,8 @@ mod tests {
         .unwrap();
         assert!(got.is_empty());
 
-        // Bad snapshot signature (corrupt the snapshot file's head signature) → hard error.
+        // Bad snapshot signature (corrupt the snapshot file's head signature) → index faulted,
+        // no records, no hard error.
         let snap_path = dir.join(format!("catalog/{}.json", hex32_lower(&head.snapshot_hash)));
         let mut snap: CatalogSnapshot =
             serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
@@ -3685,15 +3798,21 @@ mod tests {
         std::fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
         let mut heads = empty_heads();
         let mut mirrors = empty_mirrors();
-        let err = search_records(
+        let got = search_records(
             std::slice::from_ref(&idx),
             &[trusted(&catalog_author)],
             &mut heads,
             &mut mirrors,
             |_| true,
         )
-        .unwrap_err();
-        assert!(err.contains("bad snapshot"), "{err}");
+        .unwrap();
+        assert!(got.is_empty());
+        assert_eq!(mirrors.mirrors[&idx].bad_bytes, 1);
+        assert!(mirrors.mirrors[&idx]
+            .last_error
+            .as_ref()
+            .unwrap()
+            .contains("bad snapshot"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4165,5 +4284,236 @@ mod tests {
         );
         let err = check_package_update(&old, &new, &heads, &author_trust, None, None).unwrap_err();
         assert!(err.contains("must exceed accepted seq 5"), "{err}");
+    }
+
+    fn empty_state() -> (HeadsState, MirrorsState) {
+        (
+            HeadsState {
+                format: PKG_HEADS_FORMAT.to_string(),
+                ..Default::default()
+            },
+            MirrorsState {
+                format: PKG_MIRRORS_FORMAT.to_string(),
+                ..Default::default()
+            },
+        )
+    }
+
+    // Bug 1b: trusted head.json + attacker-signed (self-consistent) snapshot.json is rejected.
+    #[test]
+    fn search_rejects_attacker_snapshot_under_trusted_head() {
+        let good = temp_dir("srch-good");
+        let evil = temp_dir("srch-evil");
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let (cat, cat_sk) = make_author(ALG_ED25519);
+        let (atk, atk_sk) = make_author(ALG_ED25519);
+        let good_head = write_catalog(
+            &good,
+            &cat,
+            &cat_sk,
+            1,
+            None,
+            std::slice::from_ref(&rec),
+            &[],
+        );
+        let evil_head = write_catalog(&evil, &atk, &atk_sk, 1, None, &[rec], &[]);
+        // Mirror serves the real trusted head but the attacker's snapshot at that filename.
+        let evil_snap = std::fs::read(evil.join(format!(
+            "catalog/{}.json",
+            hex32_lower(&evil_head.snapshot_hash)
+        )))
+        .unwrap();
+        std::fs::write(
+            good.join(format!(
+                "catalog/{}.json",
+                hex32_lower(&good_head.snapshot_hash)
+            )),
+            evil_snap,
+        )
+        .unwrap();
+        let idx = good.to_str().unwrap().to_string();
+        let (mut heads, mut mirrors) = empty_state();
+        let got = search_records(
+            std::slice::from_ref(&idx),
+            &[trusted(&cat)],
+            &mut heads,
+            &mut mirrors,
+            |_| true,
+        )
+        .unwrap();
+        assert!(got.is_empty());
+        assert!(heads.catalog_heads.is_empty());
+        assert_eq!(mirrors.mirrors[&idx].bad_bytes, 1);
+        let _ = std::fs::remove_dir_all(&good);
+        let _ = std::fs::remove_dir_all(&evil);
+    }
+
+    // Bug 1a: head whose snapshot_hash does not match its fields is rejected.
+    #[test]
+    fn search_rejects_head_with_bad_self_hash() {
+        let dir = temp_dir("srch-selfhash");
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let (cat, cat_sk) = make_author(ALG_ED25519);
+        let head = write_catalog(&dir, &cat, &cat_sk, 1, None, &[rec], &[]);
+        // Tamper with record_count, leaving the (validly signed) snapshot_hash untouched.
+        let mut bad = head.clone();
+        bad.record_count += 1;
+        assert!(verify_trusted_head(&head, &[trusted(&cat)]).is_ok());
+        assert!(verify_trusted_head(&bad, &[trusted(&cat)]).is_err());
+        std::fs::write(
+            dir.join("catalog/head.json"),
+            serde_json::to_string(&bad).unwrap(),
+        )
+        .unwrap();
+        let idx = dir.to_str().unwrap().to_string();
+        let (mut heads, mut mirrors) = empty_state();
+        let got = search_records(
+            std::slice::from_ref(&idx),
+            &[trusted(&cat)],
+            &mut heads,
+            &mut mirrors,
+            |_| true,
+        )
+        .unwrap();
+        assert!(got.is_empty());
+        assert_eq!(mirrors.mirrors[&idx].bad_bytes, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Bug 1c: stale heads contribute no records; a broken index does not abort the search.
+    #[test]
+    fn search_stale_head_yields_nothing_and_broken_index_falls_back() {
+        let ok = temp_dir("srch-ok");
+        let stale = temp_dir("srch-stale");
+        let broken = temp_dir("srch-broken");
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let (cat, cat_sk) = make_author(ALG_ED25519);
+        let h1 = write_catalog(
+            &stale,
+            &cat,
+            &cat_sk,
+            1,
+            None,
+            std::slice::from_ref(&rec),
+            &[],
+        );
+        let h2 = write_catalog(&ok, &cat, &cat_sk, 2, Some(h1.snapshot_hash), &[rec], &[]);
+        std::fs::create_dir_all(broken.join("catalog")).unwrap();
+        std::fs::write(broken.join("catalog/head.json"), b"not json").unwrap();
+        let (ok_i, stale_i, broken_i) = (
+            ok.to_str().unwrap().to_string(),
+            stale.to_str().unwrap().to_string(),
+            broken.to_str().unwrap().to_string(),
+        );
+        let (mut heads, mut mirrors) = empty_state();
+        let got = search_records(
+            &[broken_i.clone(), ok_i.clone(), stale_i.clone()],
+            &[trusted(&cat)],
+            &mut heads,
+            &mut mirrors,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].mirror_url, ok_i);
+        assert_eq!(got[0].snapshot_hash, Some(h2.snapshot_hash));
+        assert_eq!(mirrors.mirrors[&broken_i].bad_bytes, 1);
+        assert_eq!(mirrors.mirrors[&stale_i].stale_head, 1);
+        assert_eq!(heads.catalog_heads[&cat.pubkey_sha256()].len(), 1);
+        let _ = std::fs::remove_dir_all(&ok);
+        let _ = std::fs::remove_dir_all(&stale);
+        let _ = std::fs::remove_dir_all(&broken);
+    }
+
+    // Bug 2: bundle must be signed by record.author, not merely by any trusted key.
+    #[test]
+    fn import_requires_bundle_signed_by_record_author() {
+        let dir = temp_dir("author-confusion");
+        let (_ra, bundle_a, alice, alice_sk) = make_bundle(ALG_ED25519, true);
+        let (_rb, bundle_b, bob, bob_sk) = make_bundle(ALG_ED25519, true);
+        // Same content => same bundle_id; difference is only who signed the bundle bytes.
+        assert_eq!(bundle_a.bundle_id, bundle_b.bundle_id);
+        let ta = write_author_pub(&dir.join("alice.bpub.json"), &alice);
+        let tb = write_author_pub(&dir.join("bob.bpub.json"), &bob);
+        let trust = [ta, tb];
+        let store_a = dir.join("store-a");
+        let store_b = dir.join("store-b");
+        let rec_alice = make_signed_record(&bundle_b, &alice, &alice_sk, "pkg", 1);
+        let rec_bob = make_signed_record(&bundle_a, &bob, &bob_sk, "pkg", 1);
+        // Alice authored the record; bundle is signed only by Bob.
+        let err = import_bundle_with_record(&bundle_b, &rec_alice, &trust, &store_a, None, false)
+            .unwrap_err();
+        assert!(err.contains("not signed by record author"), "{err}");
+        // And vice versa.
+        let err = import_bundle_with_record(&bundle_a, &rec_bob, &trust, &store_b, None, false)
+            .unwrap_err();
+        assert!(err.contains("not signed by record author"), "{err}");
+        // Matching author succeeds.
+        let rec_ok = make_signed_record(&bundle_a, &alice, &alice_sk, "pkg", 1);
+        import_bundle_with_record(&bundle_a, &rec_ok, &trust, &store_a, None, false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Bug 3: catalog-add refuses a bundle not signed by the record author; a correctly signed
+    // one succeeds atomically (no temp files left behind).
+    #[test]
+    fn catalog_add_requires_bundle_signed_by_record_author() {
+        let dir = temp_dir("catadd");
+        let (unsigned_raw, _b, _a, _s) = make_bundle(ALG_ED25519, false);
+        let (_sk, alice_pk) = write_keypair_files(&dir.join("alice"), ALG_ED25519).unwrap();
+        let (alice, alice_secret) = load_author_secret(&dir.join("alice.bkey.json")).unwrap();
+        let _ = alice_pk;
+        write_keypair_files(&dir.join("cat"), ALG_ED25519).unwrap();
+        write_keypair_files(&dir.join("bob"), ALG_ED25519).unwrap();
+        let (bob, bob_secret) = load_author_secret(&dir.join("bob.bkey.json")).unwrap();
+
+        let by_bob =
+            Bundle::sign_bundle_bytes(&unsigned_raw, ALG_ED25519, &bob.pubkey, &bob_secret)
+                .unwrap()
+                .0;
+        let by_alice =
+            Bundle::sign_bundle_bytes(&unsigned_raw, ALG_ED25519, &alice.pubkey, &alice_secret)
+                .unwrap()
+                .0;
+        let bundle = Bundle::from_bytes(&by_bob).unwrap();
+        let rec = make_signed_record(&bundle, &alice, &alice_secret, "pkg", 1);
+        std::fs::write(dir.join("rec.json"), serde_json::to_string(&rec).unwrap()).unwrap();
+        let cat_dir = dir.join("catalog-root");
+        let args = || -> Vec<String> {
+            vec![
+                cat_dir.to_str().unwrap().into(),
+                "--record".into(),
+                dir.join("rec.json").to_str().unwrap().into(),
+                "--bundle".into(),
+                dir.join("b.bnr").to_str().unwrap().into(),
+                "--catalog-key".into(),
+                dir.join("cat.bkey.json").to_str().unwrap().into(),
+                "--author-trust".into(),
+                dir.join("alice.bpub.json").to_str().unwrap().into(),
+            ]
+        };
+        std::fs::write(dir.join("b.bnr"), &by_bob).unwrap();
+        let err = cmd_catalog_add(&args()).unwrap_err();
+        assert!(err.contains("not signed by record author"), "{err}");
+        assert!(!cat_dir.join("catalog/head.json").exists());
+
+        std::fs::write(dir.join("b.bnr"), &by_alice).unwrap();
+        cmd_catalog_add(&args()).unwrap();
+        assert!(cat_dir.join("catalog/head.json").exists());
+        let leftovers = std::fs::read_dir(cat_dir.join("catalog"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

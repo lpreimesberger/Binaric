@@ -17,7 +17,7 @@ use crate::bundle::{derive_root_imports_from_map, Bundle};
 use crate::hash::{decode_and_verify_canonical, CommittedProgram, HASH_FORMAT_VERSION};
 use crate::ir::{EffectMask, NodeKind, SubgraphHash, Type};
 use crate::sexpr::print_program;
-use crate::store::{decode_history_name, Manifest, Store};
+use crate::store::{decode_history_name, encode_history_name, Manifest, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -85,13 +85,11 @@ pub fn snapshot_from_bundle(path: &Path, label: impl Into<String>) -> Result<Sna
         .map_err(|e| format!("failed to read bundle '{}': {e}", path.display()))?;
     let bundle = Bundle::from_bytes(&bytes).map_err(|e| e.to_string())?;
     let mut names = BTreeMap::new();
+    for root in &bundle.roots {
+        names.entry(root.name.clone()).or_insert(root.hash);
+    }
     for entry in &bundle.names {
         names.entry(entry.name.clone()).or_insert(entry.hash);
-    }
-    if names.is_empty() {
-        for root in &bundle.roots {
-            names.entry(root.name.clone()).or_insert(root.hash);
-        }
     }
     Ok(Snapshot {
         names,
@@ -135,6 +133,27 @@ fn git_blob(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// Reads a blob at `rev:path` if that path exists in `rev`'s tree, or `Ok(None)` if absent.
+fn git_blob_opt(repo: &Path, rev: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let spec = format!("{rev}:{path}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &spec])
+        .output()
+        .map_err(|e| format!("failed to run git cat-file: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    git_blob(repo, rev, path).map(Some)
+}
+
+#[derive(Deserialize)]
+struct GitStoreFormat {
+    store_layout: u32,
+    hash_version: u32,
+}
+
 /// Reads `names/*.ref` (or falls back to v1 `manifest.json`) and the reachable object closure
 /// for `rev`, straight from Git's object database. `store_prefix` is the store's path inside
 /// the repo (e.g. `.binaric`, or `examples/dogfood/.binaric` for a subdirectory store).
@@ -143,46 +162,102 @@ pub fn snapshot_from_git_ref(
     rev: &str,
     store_prefix: &str,
 ) -> Result<Snapshot, String> {
+    if rev.is_empty() || rev.starts_with('-') {
+        return Err(format!("invalid git ref '{rev}'"));
+    }
+    let store_prefix = store_prefix.trim_end_matches('/');
+    if store_prefix.is_empty() || store_prefix.starts_with('-') {
+        return Err(format!("invalid git store path '{store_prefix}'"));
+    }
+
+    // Fail loudly if `rev` is not a valid commit/tree in `repo`.
+    git_text(repo, &["rev-parse", "--verify", &format!("{rev}^{{tree}}")])?;
+
     let mut names: BTreeMap<String, SubgraphHash> = BTreeMap::new();
     let names_dir = format!("{store_prefix}/names/");
 
-    // Layout v2: one names/<encoded>.ref per name.
-    let ls = git_text(repo, &["ls-tree", "-r", "--name-only", rev, &names_dir]);
-    if let Ok(listing) = ls {
-        for line in listing.lines() {
+    let format_bytes = git_blob_opt(repo, rev, &format!("{store_prefix}/format.json"))?;
+    let manifest_bytes = git_blob_opt(repo, rev, &format!("{store_prefix}/manifest.json"))?;
+    let names_listing = git_text(
+        repo,
+        &["ls-tree", "-r", "--name-only", rev, "--", &names_dir],
+    )?;
+    let has_names = names_listing.lines().any(|l| l.trim().ends_with(".ref"));
+
+    if manifest_bytes.is_some() && (format_bytes.is_some() || has_names) {
+        return Err(format!(
+            "mixed store layout at '{rev}' in '{store_prefix}' (both manifest.json and v2 files present)"
+        ));
+    }
+    if has_names && format_bytes.is_none() && manifest_bytes.is_none() {
+        return Err(format!(
+            "incomplete v2 store layout at '{rev}' in '{store_prefix}' (names/*.ref without format.json)"
+        ));
+    }
+
+    if let Some(fmt_bytes) = format_bytes {
+        let fmt: GitStoreFormat = serde_json::from_slice(&fmt_bytes)
+            .map_err(|e| format!("failed to parse format.json at '{rev}': {e}"))?;
+        if fmt.store_layout != 2 {
+            return Err(format!(
+                "unsupported store_layout {} at '{rev}' (expected 2)",
+                fmt.store_layout
+            ));
+        }
+        if fmt.hash_version != HASH_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported store hash_version {} at '{rev}' (expected {HASH_FORMAT_VERSION})",
+                fmt.hash_version
+            ));
+        }
+
+        // Layout v2: one names/<encoded>.ref per name.
+        for line in names_listing.lines() {
             let line = line.trim();
-            let Some(stem) = line.strip_suffix(".ref") else {
+            let Some(rel) = line.strip_prefix(&names_dir) else {
                 continue;
             };
-            let Some(filename) = stem.rsplit('/').next() else {
+            let Some(filename) = rel.strip_suffix(".ref") else {
                 continue;
             };
             let Some(name) = decode_history_name(filename) else {
                 return Err(format!("invalid name filename in git tree: '{line}'"));
             };
+            if encode_history_name(&name) != filename {
+                return Err(format!("non-canonical name filename in git tree: '{line}'"));
+            }
             let bytes = git_blob(repo, rev, line)?;
-            if bytes.len() != 65 || bytes[64] != b'\n' {
+            if bytes.len() != 65
+                || bytes[64] != b'\n'
+                || !bytes[..64]
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
                 return Err(format!("invalid .ref content at '{rev}:{line}'"));
             }
             let hex = std::str::from_utf8(&bytes[..64])
                 .map_err(|_| format!("invalid .ref hash at '{rev}:{line}'"))?;
             let hash = SubgraphHash::from_hex(hex).map_err(|e| e.to_string())?;
-            names.insert(name, hash);
+            if names.insert(name.clone(), hash).is_some() {
+                return Err(format!("duplicate name '{name}' at '{rev}'"));
+            }
         }
+    } else if let Some(mf_bytes) = manifest_bytes {
+        // Layout v1 fallback.
+        let text = String::from_utf8(mf_bytes)
+            .map_err(|_| format!("manifest.json at '{rev}' is not UTF-8"))?;
+        let manifest: Manifest = serde_json::from_str(&text)
+            .map_err(|e| format!("failed to parse manifest.json at '{rev}': {e}"))?;
+        if manifest.hash_version != HASH_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported store hash_version {} in manifest.json at '{rev}' (expected {HASH_FORMAT_VERSION})",
+                manifest.hash_version
+            ));
+        }
+        names = manifest.names;
     }
 
-    // Layout v1 fallback.
-    if names.is_empty() {
-        if let Ok(bytes) = git_blob(repo, rev, &format!("{store_prefix}/manifest.json")) {
-            let text = String::from_utf8(bytes)
-                .map_err(|_| format!("manifest.json at '{rev}' is not UTF-8"))?;
-            let manifest: Manifest = serde_json::from_str(&text)
-                .map_err(|e| format!("failed to parse manifest.json at '{rev}': {e}"))?;
-            names = manifest.names;
-        }
-    }
-
-    // Transitive object closure, decoded straight from git blobs.
+    // Transitive object closure, decoded and hash-verified straight from git blobs.
     let mut objects = BTreeMap::new();
     let mut queue: VecDeque<SubgraphHash> = names.values().copied().collect();
     let mut visited = BTreeSet::new();
@@ -192,8 +267,18 @@ pub fn snapshot_from_git_ref(
         }
         let path = format!("{store_prefix}/objects/{}.bin", hash.to_hex());
         let bytes = git_blob(repo, rev, &path)?;
+        if *blake3::hash(&bytes).as_bytes() != hash.0 {
+            return Err(format!(
+                "tampered object at '{rev}:{path}': blake3 digest mismatch"
+            ));
+        }
         let committed = decode_and_verify_canonical(HASH_FORMAT_VERSION, &bytes)
             .map_err(|e| format!("failed to decode '{rev}:{path}': {e}"))?;
+        if committed.hash != hash.0 {
+            return Err(format!(
+                "tampered object at '{rev}:{path}': canonical hash mismatch"
+            ));
+        }
         for dep in committed.program.call_targets() {
             queue.push_back(dep);
         }
@@ -249,6 +334,10 @@ pub struct EffectDelta {
     pub new_derived: Vec<String>,
     pub old_caps: Option<Vec<String>>,
     pub new_caps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts_added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts_removed: Vec<String>,
     pub declared_widened: bool,
     pub derived_widened: bool,
     pub caps_widened: bool,
@@ -402,19 +491,10 @@ fn hex(hash: &SubgraphHash) -> String {
     hash.to_hex()
 }
 
-/// The transitive derived effect mask and entry caps for a root, from an in-memory object map.
-fn root_imports(
-    hash: SubgraphHash,
-    objects: &BTreeMap<SubgraphHash, CommittedProgram>,
-) -> Result<(EffectMask, Vec<String>), String> {
-    let imports = derive_root_imports_from_map(hash, objects)?;
-    Ok((imports.effects, imports.entry_caps))
-}
-
 pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffReport, String> {
     // ---- 1. Name-level changes -------------------------------------------
     let mut name_changes = Vec::new();
-    let mut modified: BTreeMap<SubgraphHash, SubgraphHash> = BTreeMap::new();
+    let mut modified: BTreeMap<SubgraphHash, BTreeSet<SubgraphHash>> = BTreeMap::new();
     let mut removed_hashes: BTreeSet<SubgraphHash> = BTreeSet::new();
 
     let old_by_hash: BTreeMap<SubgraphHash, BTreeSet<String>> = {
@@ -436,7 +516,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffRe
     for (name, &new_hash) in &new.names {
         if let Some(&old_hash) = old.names.get(name) {
             if old_hash != new_hash {
-                modified.insert(old_hash, new_hash);
+                modified.entry(old_hash).or_default().insert(new_hash);
                 name_changes.push(NameChange {
                     kind: NameChangeKind::Modified,
                     name: name.clone(),
@@ -539,13 +619,32 @@ pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffRe
 
         let old_declared_mask = old_c.map(|c| c.program.declared_effects);
         let new_declared_mask = new_c.program.declared_effects;
-        let old_derived_mask = old_c
-            .map(|_| derive_root_imports_from_map(old_hash, &old.objects).map(|r| r.effects))
+        let old_imports = old_c
+            .map(|_| derive_root_imports_from_map(old_hash, &old.objects))
             .transpose()?;
-        let new_derived_mask =
-            derive_root_imports_from_map(new_hash, &new.objects).map(|r| r.effects)?;
+        let new_imports = derive_root_imports_from_map(new_hash, &new.objects)?;
+        let old_derived_mask = old_imports.as_ref().map(|r| r.effects);
+        let new_derived_mask = new_imports.effects;
         let old_caps = old_c.map(entry_caps);
         let new_caps = entry_caps(new_c);
+        let (contracts_added, contracts_removed) = match old_imports {
+            Some(ref old_imp) => {
+                let old_set: BTreeSet<&str> =
+                    old_imp.contracts.iter().map(String::as_str).collect();
+                let new_set: BTreeSet<&str> =
+                    new_imports.contracts.iter().map(String::as_str).collect();
+                let added = new_set
+                    .difference(&old_set)
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let removed = old_set
+                    .difference(&new_set)
+                    .map(|s| (*s).to_string())
+                    .collect();
+                (added, removed)
+            }
+            None => (new_imports.contracts.clone(), Vec::new()),
+        };
 
         let declared_widened = old_declared_mask
             .map(|m| effect_widened(m, new_declared_mask))
@@ -571,6 +670,8 @@ pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffRe
             new_derived: effect_names(new_derived_mask),
             old_caps,
             new_caps,
+            contracts_added,
+            contracts_removed,
             declared_widened,
             derived_widened,
             caps_widened,
@@ -586,7 +687,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffRe
         let Some(c) = new.objects.get(&hash) else {
             return Err(format!("missing new object #{} for '{name}'", hex(&hash)));
         };
-        let (derived, caps) = root_imports(hash, &new.objects)?;
+        let imports = derive_root_imports_from_map(hash, &new.objects)?;
         effect_deltas.push(EffectDelta {
             name: name.clone(),
             old_hash: None,
@@ -594,9 +695,11 @@ pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffRe
             old_declared: None,
             new_declared: effect_names(c.program.declared_effects),
             old_derived: None,
-            new_derived: effect_names(derived),
+            new_derived: effect_names(imports.effects),
             old_caps: None,
-            new_caps: caps,
+            new_caps: imports.entry_caps,
+            contracts_added: imports.contracts,
+            contracts_removed: Vec::new(),
             declared_widened: false,
             derived_widened: false,
             caps_widened: false,
@@ -648,8 +751,8 @@ pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffRe
 
     // ---- 4. Caller blast radius ------------------------------------------
     let mut blast_radius = Vec::new();
-    let new_hashes: BTreeSet<SubgraphHash> = modified.values().copied().collect();
-    let old_hashes: BTreeSet<SubgraphHash> = modified.keys().copied().collect();
+    let new_hashes: BTreeSet<SubgraphHash> =
+        modified.values().flat_map(|s| s.iter().copied()).collect();
 
     // caller_name lookup from the new snapshot's names (first name wins).
     let caller_name_map: BTreeMap<SubgraphHash, String> = {
@@ -665,22 +768,31 @@ pub fn diff(old: &Snapshot, new: &Snapshot, opts: &DiffOptions) -> Result<DiffRe
             let Some(target) = node.kind.subgraph_target() else {
                 continue;
             };
-            if old_hashes.contains(&target) {
-                let expected = modified.get(&target).copied();
-                let reason = match expected {
-                    Some(new_h) => format!(
-                        "still calls/spawns #{}; should be #{}",
-                        short(&target),
-                        short(&new_h)
-                    ),
-                    None => format!("calls/spawns removed subgraph #{}", short(&target)),
-                };
+            if let Some(expected_set) = modified.get(&target) {
+                let targets_str = expected_set
+                    .iter()
+                    .map(|h| format!("#{}", short(h)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 blast_radius.push(BlastFinding {
                     kind: BlastKind::Unpropagated,
                     caller_hash: hex(&caller_hash),
                     caller_name: caller_name_map.get(&caller_hash).cloned(),
                     target_hash: hex(&target),
-                    reason,
+                    reason: format!(
+                        "still calls/spawns #{}; should be {targets_str}",
+                        short(&target)
+                    ),
+                });
+                continue;
+            }
+            if removed_hashes.contains(&target) {
+                blast_radius.push(BlastFinding {
+                    kind: BlastKind::Unpropagated,
+                    caller_hash: hex(&caller_hash),
+                    caller_name: caller_name_map.get(&caller_hash).cloned(),
+                    target_hash: hex(&target),
+                    reason: format!("calls/spawns removed subgraph #{}", short(&target)),
                 });
                 continue;
             }
@@ -813,8 +925,9 @@ fn annotate_sexpr(sexpr: &str, names: &BTreeMap<SubgraphHash, String>) -> String
                 }
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        let ch = sexpr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1079,6 +1192,19 @@ fn effects_display(report: &DiffReport) -> String {
                 fmt_mask(&Some(d.new_caps.clone())),
             ),
         );
+        if !d.contracts_added.is_empty() || !d.contracts_removed.is_empty() {
+            let mut parts = Vec::new();
+            for c in &d.contracts_added {
+                parts.push(format!("+{c}"));
+            }
+            for c in &d.contracts_removed {
+                parts.push(format!("-{c}"));
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("    contracts: {}\n", parts.join(", ")),
+            );
+        }
     }
     out
 }
@@ -1222,7 +1348,7 @@ fn render_markdown(report: &DiffReport) -> String {
     if report.effect_deltas.is_empty() {
         out.push_str("_No effect changes._\n\n");
     } else {
-        out.push_str("| root | declared | derived | caps | widening |\n|---|---|---|---|---|\n");
+        out.push_str("| root | declared | derived | caps | contracts | widening |\n|---|---|---|---|---|---|\n");
         for d in &report.effect_deltas {
             let fmt_mask = |names: &Option<Vec<String>>| match names {
                 Some(ns) if !ns.is_empty() => ns.join(","),
@@ -1244,11 +1370,23 @@ fn render_markdown(report: &DiffReport) -> String {
                 fmt_mask(&d.old_caps),
                 fmt_mask(&Some(d.new_caps.clone()))
             );
+            let mut contract_parts = Vec::new();
+            for c in &d.contracts_added {
+                contract_parts.push(format!("+{c}"));
+            }
+            for c in &d.contracts_removed {
+                contract_parts.push(format!("-{c}"));
+            }
+            let contracts = if contract_parts.is_empty() {
+                "-".to_string()
+            } else {
+                contract_parts.join(", ")
+            };
             let widening = if d.widened { "⚠ widened" } else { "ok" };
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
                 format_args!(
-                    "| `{}` | {declared} | {derived} | {caps} | {widening} |\n",
+                    "| `{}` | {declared} | {derived} | {caps} | {contracts} | {widening} |\n",
                     d.name
                 ),
             );
@@ -1686,6 +1824,269 @@ mod tests {
         assert_eq!(report.name_changes.len(), 1);
         assert_eq!(report.name_changes[0].kind, NameChangeKind::Modified);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_from_bundle_includes_both_roots_and_names() {
+        let old_callee = pure_i64_root(1);
+        let h_callee_old = SubgraphHash(old_callee.hash);
+        let old_caller = make_caller(
+            EffectMask::PURE,
+            h_callee_old,
+            vec![Type::I64],
+            vec![Type::I64],
+            EffectMask::PURE,
+        );
+        let h_caller_old = SubgraphHash(old_caller.hash);
+        let old_bytes = crate::bundle::Bundle::build_with_ancillary_for_test(
+            &[("caller".to_string(), h_caller_old)],
+            &BTreeMap::from([(h_callee_old, old_callee), (h_caller_old, old_caller)]),
+            Some(&[("callee".to_string(), h_callee_old)]),
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let new_callee = io_root();
+        let h_callee_new = SubgraphHash(new_callee.hash);
+        let new_caller = make_caller(
+            EffectMask::IO,
+            h_callee_new,
+            vec![Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+            EffectMask::IO,
+        );
+        let h_caller_new = SubgraphHash(new_caller.hash);
+        let new_bytes = crate::bundle::Bundle::build_with_ancillary_for_test(
+            &[("caller".to_string(), h_caller_new)],
+            &BTreeMap::from([(h_callee_new, new_callee), (h_caller_new, new_caller)]),
+            Some(&[("callee".to_string(), h_callee_new)]),
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let dir = tempdir("bundle_roots_names");
+        let old_path = dir.join("old.bnr");
+        let new_path = dir.join("new.bnr");
+        std::fs::write(&old_path, old_bytes).unwrap();
+        std::fs::write(&new_path, new_bytes).unwrap();
+
+        let old = snapshot_from_bundle(&old_path, "old").unwrap();
+        let new = snapshot_from_bundle(&new_path, "new").unwrap();
+        assert!(old.names.contains_key("caller"));
+        assert!(old.names.contains_key("callee"));
+        assert!(new.names.contains_key("caller"));
+        assert!(new.names.contains_key("callee"));
+
+        let report = diff(&old, &new, &DiffOptions::default()).unwrap();
+        assert!(report.widening);
+        assert!(
+            report
+                .effect_deltas
+                .iter()
+                .any(|d| d.name == "caller" && d.widened),
+            "deltas: {:?}",
+            report.effect_deltas
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_from_git_ref_rejects_tampered_object_hash() {
+        let dir = tempdir("git_tamper");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        git(&dir, &["config", "user.name", "Binaric Test"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+
+        let store = crate::store::Store::open(dir.join(".binaric")).unwrap();
+        store.init_v2().unwrap();
+        let c1 = pure_i64_root(1);
+        let h1 = store.put(&c1).unwrap();
+        store.bind_name("root", h1).unwrap();
+
+        // Replace objects/<h1.bin> with valid canonical bytes of a *different* object.
+        let spoofed = io_root();
+        std::fs::write(
+            dir.join(".binaric/objects")
+                .join(format!("{}.bin", h1.to_hex())),
+            &spoofed.canonical_bytes,
+        )
+        .unwrap();
+        git(&dir, &["add", ".binaric"]);
+        git(&dir, &["commit", "-q", "-m", "tampered"]);
+
+        let err = snapshot_from_git_ref(&dir, "HEAD", ".binaric").unwrap_err();
+        assert!(err.contains("tampered object"), "got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_from_git_ref_rejects_bad_ref_and_invalid_layouts() {
+        let dir = tempdir("git_bad_ref");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        git(&dir, &["config", "user.name", "Binaric Test"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+
+        let store = crate::store::Store::open(dir.join(".binaric")).unwrap();
+        store.init_v2().unwrap();
+        let c1 = pure_i64_root(1);
+        let h1 = store.put(&c1).unwrap();
+        store.bind_name("root", h1).unwrap();
+        git(&dir, &["add", ".binaric"]);
+        git(&dir, &["commit", "-q", "-m", "v1"]);
+
+        // Nonexistent ref and flag-like ref fail loudly.
+        assert!(snapshot_from_git_ref(&dir, "refs/heads/nonexistent", ".binaric").is_err());
+        assert!(snapshot_from_git_ref(&dir, "--all", ".binaric").is_err());
+
+        // Mixed layout (both manifest.json and format.json) refused.
+        let mf_path = dir.join(".binaric/manifest.json");
+        std::fs::write(&mf_path, br#"{"hash_version":3,"names":{}}"#).unwrap();
+        git(&dir, &["add", ".binaric"]);
+        git(&dir, &["commit", "-q", "-m", "mixed"]);
+        let err = snapshot_from_git_ref(&dir, "HEAD", ".binaric").unwrap_err();
+        assert!(err.contains("mixed store layout"), "got: {err}");
+        std::fs::remove_file(&mf_path).unwrap();
+
+        // Uppercase hex in .ref refused.
+        let ref_path = dir.join(".binaric/names/root.ref");
+        std::fs::write(&ref_path, format!("{}\n", h1.to_hex().to_ascii_uppercase())).unwrap();
+        git(&dir, &["add", "-A", ".binaric"]);
+        git(&dir, &["commit", "-q", "-m", "uppercase_ref"]);
+        let err = snapshot_from_git_ref(&dir, "HEAD", ".binaric").unwrap_err();
+        assert!(err.contains("invalid .ref content"), "got: {err}");
+
+        // Restore valid .ref, write unsupported hash_version in format.json -> refused.
+        std::fs::write(&ref_path, format!("{}\n", h1.to_hex())).unwrap();
+        std::fs::write(
+            dir.join(".binaric/format.json"),
+            br#"{"store_layout":2,"hash_version":999}"#,
+        )
+        .unwrap();
+        git(&dir, &["add", "-A", ".binaric"]);
+        git(&dir, &["commit", "-q", "-m", "bad_version"]);
+        let err = snapshot_from_git_ref(&dir, "HEAD", ".binaric").unwrap_err();
+        assert!(err.contains("hash_version 999"), "got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn annotate_sexpr_preserves_utf8_literals() {
+        let c = pure_i64_root(7);
+        let h = SubgraphHash(c.hash);
+        let names = BTreeMap::from([(h, "helper".to_string())]);
+        let input = format!("(call #{} \"héllo 🚀\")", h.to_hex());
+        let out = annotate_sexpr(&input, &names);
+        assert_eq!(out, "(call @helper \"héllo 🚀\")");
+    }
+
+    #[test]
+    fn blast_radius_flags_removed_callee_and_diverged_aliases() {
+        // Case A: caller references a removed subgraph hash.
+        let c_rem = pure_i64_root(1);
+        let h_rem = SubgraphHash(c_rem.hash);
+        let caller_orphaned = make_caller(
+            EffectMask::PURE,
+            h_rem,
+            vec![Type::I64],
+            vec![Type::I64],
+            EffectMask::PURE,
+        );
+        let h_caller = SubgraphHash(caller_orphaned.hash);
+        let old_rem = snap(
+            BTreeMap::from([("rem".to_string(), h_rem), ("caller".to_string(), h_caller)]),
+            BTreeMap::from([(h_rem, c_rem), (h_caller, caller_orphaned.clone())]),
+        );
+        let new_rem = snap(
+            BTreeMap::from([("caller".to_string(), h_caller)]),
+            BTreeMap::from([(h_caller, caller_orphaned)]),
+        );
+        let rep_rem = diff(&old_rem, &new_rem, &DiffOptions::default()).unwrap();
+        assert!(
+            rep_rem.blast_radius.iter().any(|b| {
+                b.kind == BlastKind::Unpropagated && b.reason.contains("removed subgraph")
+            }),
+            "blast_radius: {:?}",
+            rep_rem.blast_radius
+        );
+
+        // Case B: two aliases diverge from the same old hash (`a` -> h_new1, `b` -> h_new2).
+        let c_old = pure_i64_root(10);
+        let h_old = SubgraphHash(c_old.hash);
+        let c_new1 = pure_i64_root(11);
+        let h_new1 = SubgraphHash(c_new1.hash);
+        let c_new2 = pure_i64_root(12);
+        let h_new2 = SubgraphHash(c_new2.hash);
+        let stale_caller = make_caller(
+            EffectMask::PURE,
+            h_old,
+            vec![Type::I64],
+            vec![Type::I64],
+            EffectMask::PURE,
+        );
+        let mismatched_1 = make_caller(
+            EffectMask::IO,
+            h_new1,
+            vec![Type::I64],
+            vec![Type::I64],
+            EffectMask::IO,
+        );
+
+        let old_div = snap(
+            BTreeMap::from([("a".to_string(), h_old), ("b".to_string(), h_old)]),
+            BTreeMap::from([(h_old, c_old)]),
+        );
+        let new_div = snap(
+            BTreeMap::from([("a".to_string(), h_new1), ("b".to_string(), h_new2)]),
+            BTreeMap::from([
+                (h_new1, c_new1),
+                (h_new2, c_new2),
+                (SubgraphHash(stale_caller.hash), stale_caller),
+                (SubgraphHash(mismatched_1.hash), mismatched_1),
+            ]),
+        );
+        let rep_div = diff(&old_div, &new_div, &DiffOptions::default()).unwrap();
+        let unprop = rep_div
+            .blast_radius
+            .iter()
+            .find(|b| b.kind == BlastKind::Unpropagated)
+            .expect("expected unpropagated finding");
+        assert!(
+            unprop.reason.contains(&hex(&h_new1)[..12])
+                && unprop.reason.contains(&hex(&h_new2)[..12]),
+            "expected both diverged hashes in reason, got: {}",
+            unprop.reason
+        );
+        assert!(
+            rep_div
+                .blast_radius
+                .iter()
+                .any(|b| b.kind == BlastKind::AnnotationMismatch),
+            "expected mismatch on h_new1 not overwritten by h_new2: {:?}",
+            rep_div.blast_radius
+        );
+    }
+
+    #[test]
+    fn effect_delta_reports_added_and_removed_contracts() {
+        let old = single_name("root", &pure_i64_root(1));
+        let new = single_name("root", &io_root());
+
+        let rep_add = diff(&old, &new, &DiffOptions::default()).unwrap();
+        let d_add = &rep_add.effect_deltas[0];
+        assert!(
+            !d_add.contracts_added.is_empty(),
+            "expected contracts_added: {d_add:?}"
+        );
+        assert!(d_add.contracts_removed.is_empty());
+
+        let rep_rem = diff(&new, &old, &DiffOptions::default()).unwrap();
+        let d_rem = &rep_rem.effect_deltas[0];
+        assert!(d_rem.contracts_added.is_empty());
+        assert_eq!(d_rem.contracts_removed, d_add.contracts_added);
     }
 
     fn tempdir(label: &str) -> PathBuf {

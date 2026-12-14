@@ -205,6 +205,8 @@ struct ProjectCheckReport {
     store: String,
     targets: Vec<TargetCheckResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    root_errors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     strict_findings: Vec<StrictFinding>,
 }
 
@@ -232,7 +234,27 @@ pub fn project_check(
         .collect();
 
     let mut targets = Vec::new();
+    let mut root_errors = Vec::new();
     let mut failed = 0usize;
+
+    for (proj_key, store_name) in &manifest.roots {
+        if let Err(msg) = validate_root_link(&store, store_name) {
+            failed += 1;
+            root_errors.push(format!(
+                "root '{proj_key}' -> store name '{store_name}': {msg}"
+            ));
+        }
+    }
+    for test in &manifest.tests {
+        let store_name = manifest.roots.get(&test.root).unwrap_or(&test.root);
+        if let Err(msg) = validate_root_link(&store, store_name) {
+            failed += 1;
+            root_errors.push(format!(
+                "test '{}' root '{}' (store name '{store_name}'): {msg}",
+                test.name, test.root
+            ));
+        }
+    }
 
     for (target_name, target) in &manifest.targets {
         let result = check_one_target(
@@ -274,6 +296,7 @@ pub fn project_check(
         name: manifest.name.clone(),
         store: manifest.store.clone(),
         targets,
+        root_errors,
         strict_findings,
     };
     println!(
@@ -284,6 +307,13 @@ pub fn project_check(
     if failed > 0 {
         return Err(format!("project check failed: {failed} violation(s)"));
     }
+    Ok(())
+}
+
+fn validate_root_link(store: &Store, store_name: &str) -> Result<(), String> {
+    let hash = store.resolve_name(store_name).map_err(|e| e.to_string())?;
+    let committed = store.get(hash).map_err(|e| e.to_string())?;
+    let _ = derive_root_imports(&committed, store).map_err(|e| format!("broken callee: {e}"))?;
     Ok(())
 }
 
@@ -335,8 +365,11 @@ fn check_one_target(
                 format!("target '{target_name}' (birc) requires a \"policy\" path")
             })?;
             let policy_path = base_dir.join(policy_rel);
-            let policy = DevicePolicy::load(&policy_path)
+            let mut policy = DevicePolicy::load(&policy_path)
                 .map_err(|e| format!("policy '{policy_rel}': {e}"))?;
+            // `project check` validates the unsigned store closure's effects/caps/pins;
+            // signatures are checked separately on signed `.bota`/`.bnr` artifacts.
+            policy.require_signed = false;
             let store_names: Vec<String> = committed_roots.iter().map(|(n, _)| n.clone()).collect();
             let (_raw, bundle) = Bundle::export_from_store(store, &store_names, false, None)
                 .map_err(|e| e.to_string())?;
@@ -388,7 +421,7 @@ fn strict_check(manifest: &ProjectManifest, store: &Store) -> Result<Vec<StrictF
         }
     }
 
-    // Collect the reachable object set from every target root.
+    // Collect the reachable object set from every target root, standalone root, and test root.
     let mut queue: Vec<SubgraphHash> = Vec::new();
     for target in manifest.targets.values() {
         let roots = match target.kind {
@@ -403,6 +436,17 @@ fn strict_check(manifest: &ProjectManifest, store: &Store) -> Result<Vec<StrictF
                     queue.push(hash);
                 }
             }
+        }
+    }
+    for store_name in manifest.roots.values() {
+        if let Ok(hash) = store.resolve_name(store_name) {
+            queue.push(hash);
+        }
+    }
+    for test in &manifest.tests {
+        let store_name = manifest.roots.get(&test.root).unwrap_or(&test.root);
+        if let Ok(hash) = store.resolve_name(store_name) {
+            queue.push(hash);
         }
     }
 
@@ -856,20 +900,31 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
         if path.extension().and_then(|e| e.to_str()) != Some("sexpr") {
             continue;
         }
-        let name = path
+        let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("non-UTF-8 filename '{}'", path.display()))?
-            .to_string();
+            .ok_or_else(|| format!("non-UTF-8 filename '{}'", path.display()))?;
+        let name = crate::store::decode_history_name(stem).ok_or_else(|| {
+            format!(
+                "invalid encoded filename stem '{stem}' in '{}'",
+                path.display()
+            )
+        })?;
         let contents = std::fs::read_to_string(&path)
             .map_err(|e| format!("read '{}': {e}", path.display()))?;
         files.push((name, contents));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Seed resolution from names already bound in the store.
+    let incoming_names: BTreeSet<String> = files.iter().map(|(n, _)| n.clone()).collect();
+
+    // Seed resolution from names already bound in the store, excluding incoming files so
+    // callers wait for the freshly imported versions of any callees in this batch.
     let mut resolved: BTreeMap<String, ResolvedCallTarget> = BTreeMap::new();
     for (name, hash) in store.list_names().map_err(|e| e.to_string())? {
+        if incoming_names.contains(&name) {
+            continue;
+        }
         let committed = store.get(hash).map_err(|e| e.to_string())?;
         let body = committed
             .program
@@ -888,6 +943,7 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
     }
 
     let mut remaining: BTreeSet<usize> = (0..files.len()).collect();
+    let mut last_errors: BTreeMap<usize, String> = BTreeMap::new();
     let mut imported = 0usize;
     while !remaining.is_empty() {
         let mut progress = false;
@@ -897,10 +953,14 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
             let resolver = ImportResolver {
                 store,
                 resolved: &resolved,
+                incoming_names: &incoming_names,
             };
             let prog = match parse_program_with_resolver(contents, Some(&resolver)) {
                 Ok(p) => p,
-                Err(_) => continue, // missing @name callee not yet imported
+                Err(e) => {
+                    last_errors.insert(idx, e.to_string());
+                    continue; // missing @name callee not yet imported, or parse error
+                }
             };
             let committed =
                 canonicalize_and_hash(&prog).map_err(|e| format!("'{name}.sexpr': {e}"))?;
@@ -908,7 +968,10 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
             // fails here, so we only import complete, well-linked subgraphs.
             let hash = match store.put(&committed) {
                 Ok(h) => h,
-                Err(_) => continue,
+                Err(e) => {
+                    last_errors.insert(idx, e.to_string());
+                    continue;
+                }
             };
             store
                 .bind_name(name, hash)
@@ -928,15 +991,25 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
                 },
             );
             remaining.remove(&idx);
+            last_errors.remove(&idx);
             imported += 1;
             progress = true;
         }
         if !progress {
-            let stuck: Vec<&str> = remaining.iter().map(|&i| files[i].0.as_str()).collect();
+            let details: Vec<String> = remaining
+                .iter()
+                .map(|&i| {
+                    let name = files[i].0.as_str();
+                    match last_errors.get(&i) {
+                        Some(err) => format!("{name}.sexpr ({err})"),
+                        None => format!("{name}.sexpr"),
+                    }
+                })
+                .collect();
             return Err(format!(
                 "import-dir failed to link {} file(s) (cycle or missing @name callee): {}",
-                stuck.len(),
-                stuck.join(", ")
+                details.len(),
+                details.join("; ")
             ));
         }
     }
@@ -978,12 +1051,16 @@ pub fn project_export_sexpr(dir: &Path, store: &Store) -> Result<(), String> {
 struct ImportResolver<'a> {
     store: &'a Store,
     resolved: &'a BTreeMap<String, ResolvedCallTarget>,
+    incoming_names: &'a BTreeSet<String>,
 }
 
 impl CallTargetResolver for ImportResolver<'_> {
     fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String> {
         if let Some(rt) = self.resolved.get(spec) {
             return Ok(rt.clone());
+        }
+        if self.incoming_names.contains(spec) {
+            return Err(format!("pending import '{spec}'"));
         }
         let hash = self.store.resolve_name(spec).map_err(|e| e.to_string())?;
         let committed = self.store.get(hash).map_err(|e| e.to_string())?;
@@ -1363,5 +1440,240 @@ mod tests {
         let store = Store::open(&store_dir).unwrap();
         let err = project_import_dir(&dir, &store).unwrap_err();
         assert!(err.contains("cycle or missing"), "got: {err}");
+    }
+
+    #[test]
+    fn import_dir_reimport_updates_alphabetically_earlier_caller() {
+        let base = tempdir("reimport_caller");
+        let src = base.join("src");
+        let store_dir = base.join(".binaric");
+        std::fs::create_dir_all(&src).unwrap();
+        let store = Store::open(&store_dir).unwrap();
+
+        std::fs::write(
+            src.join("z_callee.sexpr"),
+            "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 1))\n  (%r (prim add %x %k))\n  (results %r))",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("a_caller.sexpr"),
+            "(program [] ((%x i64)) -> (i64)\n  (%r (call @z_callee [] (i64) -> (i64) %x))\n  (results %r))",
+        )
+        .unwrap();
+
+        project_import_dir(&src, &store).unwrap();
+        let z_h1 = store.resolve_name("z_callee").unwrap();
+
+        // Update z_callee.sexpr; a_caller sorts earlier alphabetically, so it must wait for the
+        // new z_callee rather than re-binding to z_h1.
+        std::fs::write(
+            src.join("z_callee.sexpr"),
+            "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 2))\n  (%r (prim add %x %k))\n  (results %r))",
+        )
+        .unwrap();
+        project_import_dir(&src, &store).unwrap();
+        let z_h2 = store.resolve_name("z_callee").unwrap();
+        assert_ne!(z_h1, z_h2);
+
+        let caller_h = store.resolve_name("a_caller").unwrap();
+        let caller = store.get(caller_h).unwrap();
+        assert!(caller.program.call_targets().contains(&z_h2));
+        assert!(!caller.program.call_targets().contains(&z_h1));
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "reimport".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("a".to_string(), "a_caller".to_string())]),
+            targets: BTreeMap::from([(
+                "bundle".to_string(),
+                ProjectTarget {
+                    kind: ProjectTargetKind::Bundle,
+                    roots: vec!["a".to_string()],
+                    root: None,
+                    out: Some("out.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+        };
+        project_check(&manifest, &base, true).unwrap();
+    }
+
+    #[test]
+    fn export_sexpr_import_dir_roundtrip_preserves_namespaced_names() {
+        let base = tempdir("ns_roundtrip");
+        let store1 = Store::open(base.join("s1")).unwrap();
+        let helper = pure_i64_root(3);
+        let h_helper = store1.put(&helper).unwrap();
+        store1.bind_name("pkg/helper", h_helper).unwrap();
+
+        let mut app = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let body = app.body;
+        app.nodes.clear();
+        let cid = NodeId(0);
+        app.nodes.insert(
+            cid,
+            Node {
+                id: cid,
+                region: body,
+                kind: NodeKind::Call {
+                    target: h_helper,
+                    arg_types: vec![Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(body, 0)],
+            },
+        );
+        let reg = app.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![cid];
+        reg.result_srcs = vec![SrcPort::NodeOut(cid, 0)];
+        let app_committed = canonicalize_and_hash(&app).unwrap();
+        let h_app = store1.put(&app_committed).unwrap();
+        store1.bind_name("app", h_app).unwrap();
+
+        let exported_dir = base.join("exported");
+        project_export_sexpr(&exported_dir, &store1).unwrap();
+        // Verify export wrote encoded filename, and convert `#<hash>` to `@pkg/helper` for import-dir.
+        assert!(exported_dir.join("pkg%2fhelper.sexpr").exists());
+        let app_text = std::fs::read_to_string(exported_dir.join("app.sexpr")).unwrap();
+        let symbolic = app_text.replace(&format!("#{}", h_helper.to_hex()), "@pkg/helper");
+        std::fs::write(exported_dir.join("app.sexpr"), symbolic).unwrap();
+
+        let store2 = Store::open(base.join("s2")).unwrap();
+        project_import_dir(&exported_dir, &store2).unwrap();
+        assert_eq!(store2.resolve_name("pkg/helper").unwrap(), h_helper);
+        assert_eq!(store2.resolve_name("app").unwrap(), h_app);
+    }
+
+    #[test]
+    fn import_dir_surfaces_syntax_error_detail() {
+        let dir = tempdir("syntax_err");
+        std::fs::write(dir.join("broken.sexpr"), "(program not-valid-syntax").unwrap();
+        let store_dir = tempdir("syntax_store");
+        let store = Store::open(&store_dir).unwrap();
+        let err = project_import_dir(&dir, &store).unwrap_err();
+        assert!(err.contains("broken.sexpr ("), "got: {err}");
+    }
+
+    #[test]
+    fn project_check_rejects_broken_standalone_root_and_test_root() {
+        let base = tempdir("standalone_roots");
+        let store = Store::open(base.join(".binaric")).unwrap();
+        let good = pure_i64_root(1);
+        let h_good = store.put(&good).unwrap();
+        store.bind_name("good", h_good).unwrap();
+
+        // Broken standalone entry in manifest.roots (not referenced by any target).
+        let bad_roots = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([
+                ("good".to_string(), "good".to_string()),
+                ("orphan".to_string(), "missing_in_store".to_string()),
+            ]),
+            targets: BTreeMap::from([(
+                "elf".to_string(),
+                ProjectTarget {
+                    kind: ProjectTargetKind::Elf,
+                    roots: vec![],
+                    root: Some("good".to_string()),
+                    out: Some("build/good".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+        };
+        assert!(project_check(&bad_roots, &base, false).is_err());
+
+        // Broken test root.
+        let bad_test_root = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("good".to_string(), "good".to_string())]),
+            targets: bad_roots.targets.clone(),
+            tests: vec![ProjectTest {
+                name: "broken_t".to_string(),
+                root: "no_such_test_root".to_string(),
+                args: vec![],
+                expect_bool: None,
+                expect_i64: Some(1),
+            }],
+        };
+        assert!(project_check(&bad_test_root, &base, false).is_err());
+    }
+
+    #[test]
+    fn project_check_birc_allows_require_signed_policy_for_unsigned_store() {
+        let base = tempdir("birc_req_signed");
+        let (_sk, _pk) = crate::bundle::write_keypair_files(
+            &base.join("policy/trusted"),
+            crate::bundle::SIG_ALG_ED25519,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("policy/device.json"),
+            r#"{
+  "format": "binaric-device-policy/1",
+  "device": "test-device",
+  "allow_effects": ["io"],
+  "caps": ["stdout"],
+  "pins": [],
+  "require_signed": true,
+  "trust": ["trusted.bpub.json"]
+}"#,
+        )
+        .unwrap();
+
+        let store = Store::open(base.join(".binaric")).unwrap();
+        let io = io_root();
+        let h_io = store.put(&io).unwrap();
+        store.bind_name("io_fn", h_io).unwrap();
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("io_fn".to_string(), "io_fn".to_string())]),
+            targets: BTreeMap::from([(
+                "board".to_string(),
+                ProjectTarget {
+                    kind: ProjectTargetKind::Birc,
+                    roots: vec![],
+                    root: Some("io_fn".to_string()),
+                    out: Some("build/io.birc".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: Some("policy/device.json".to_string()),
+                },
+            )]),
+            tests: vec![],
+        };
+        // Valid unsigned closure under a require_signed: true policy passes project check.
+        project_check(&manifest, &base, false).unwrap();
+
+        // Effect violation under that same require_signed: true policy still rejects.
+        std::fs::write(
+            base.join("policy/device.json"),
+            r#"{
+  "format": "binaric-device-policy/1",
+  "device": "test-device",
+  "allow_effects": [],
+  "caps": ["stdout"],
+  "pins": [],
+  "require_signed": true,
+  "trust": ["trusted.bpub.json"]
+}"#,
+        )
+        .unwrap();
+        let err = project_check(&manifest, &base, false).unwrap_err();
+        assert!(err.contains("project check failed"), "got: {err}");
     }
 }

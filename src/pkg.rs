@@ -3095,39 +3095,112 @@ impl SignedPackageRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::{write_keypair_files, Bundle};
+    use crate::bundle::{write_keypair_files, Bundle, BundlePubKeyFile};
     use crate::hash::canonicalize_and_hash;
     use crate::ir::{
-        EffectMask, Node, NodeId, NodeKind, PrimOp, Program, SrcPort, SubgraphHash, Type,
+        BedrockId, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, ResourceId, SrcPort,
+        SubgraphHash, Type,
     };
+    use crate::store::Store;
     use binaric_crypto_rt::{ed25519_keygen, mldsa87_keygen, ALG_ED25519, ALG_ML_DSA_87};
+    use std::path::{Path, PathBuf};
 
-    fn make_bundle(alg: u16, sign: bool) -> (Vec<u8>, Bundle, AuthorKey, Vec<u8>) {
-        // Build a valid, commit-able pure "add" root: `i64, i64 -> i64` (%0 = %a0 + %a1).
-        let declared = EffectMask::PURE;
-        let mut prog =
-            Program::new_with_holes(declared, vec![Type::I64, Type::I64], vec![Type::I64]);
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "binaric-pkg-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_author(alg: u16) -> (AuthorKey, Vec<u8>) {
+        let (pubkey, seckey) = match alg {
+            ALG_ML_DSA_87 => mldsa87_keygen().expect("keygen"),
+            _ => ed25519_keygen(),
+        };
+        (
+            AuthorKey {
+                alg_id: alg,
+                pubkey,
+            },
+            seckey.to_vec(),
+        )
+    }
+
+    /// A commit-able pure binary-arithmetic root: `i64, i64 -> i64` (%0 = %a0 `op` %a1).
+    fn pure_arith_program(op: PrimOp) -> Program {
+        let mut prog = Program::new_with_holes(
+            EffectMask::PURE,
+            vec![Type::I64, Type::I64],
+            vec![Type::I64],
+        );
         let body = prog.body;
         prog.nodes.clear();
-        let add_id = NodeId(0);
+        let id = NodeId(0);
         prog.nodes.insert(
-            add_id,
+            id,
             Node {
-                id: add_id,
+                id,
                 region: body,
-                kind: NodeKind::PrimOp(PrimOp::Add),
+                kind: NodeKind::PrimOp(op),
                 inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::RegionArg(body, 1)],
             },
         );
         let reg = prog.regions.get_mut(&body).unwrap();
-        reg.nodes = vec![add_id];
-        reg.result_srcs = vec![SrcPort::NodeOut(add_id, 0)];
-        let committed = canonicalize_and_hash(&prog).expect("commit pure add program");
+        reg.nodes = vec![id];
+        reg.result_srcs = vec![SrcPort::NodeOut(id, 0)];
+        prog
+    }
 
+    /// A commit-able IO root writing a string to stdout (`stdout -> stdout`).
+    fn io_program() -> Program {
+        let mut prog = Program::new_with_holes(
+            EffectMask::IO,
+            vec![Type::Cap(ResourceId::Stdout)],
+            vec![Type::Cap(ResourceId::Stdout)],
+        );
+        let body = prog.body;
+        prog.nodes.clear();
+        let s = NodeId(1);
+        let w = NodeId(2);
+        prog.nodes.insert(
+            s,
+            Node {
+                id: s,
+                region: body,
+                kind: NodeKind::Const(Lit::Str("hello".into())),
+                inputs: vec![],
+            },
+        );
+        prog.nodes.insert(
+            w,
+            Node {
+                id: w,
+                region: body,
+                kind: NodeKind::BedrockCall(BedrockId::StdoutWrite),
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(s, 0)],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![w, s];
+        reg.result_srcs = vec![SrcPort::NodeOut(w, 0)];
+        prog
+    }
+
+    /// Serialize + (optionally) sign a single-root bundle from a committed program.
+    fn make_bundle_from_program(
+        alg: u16,
+        sign: bool,
+        root_name: &str,
+        prog: &Program,
+    ) -> (Vec<u8>, Bundle, AuthorKey, Vec<u8>) {
+        let committed = canonicalize_and_hash(prog).expect("commit program");
         let root_hash = SubgraphHash(committed.hash);
         let mut objects = BTreeMap::new();
         objects.insert(root_hash, committed);
-        let raw = Bundle::serialize(&[("add".to_string(), root_hash)], &objects, None, None)
+        let raw = Bundle::serialize(&[(root_name.to_string(), root_hash)], &objects, None, None)
             .expect("serialize");
 
         let (pubkey, seckey) = match alg {
@@ -3147,6 +3220,155 @@ mod tests {
         };
         let bundle = Bundle::from_bytes(&raw).expect("parse");
         (raw, bundle, author, seckey.to_vec())
+    }
+
+    fn make_bundle(alg: u16, sign: bool) -> (Vec<u8>, Bundle, AuthorKey, Vec<u8>) {
+        make_bundle_from_program(alg, sign, "add", &pure_arith_program(PrimOp::Add))
+    }
+
+    fn trusted(author: &AuthorKey) -> TrustedPubKey {
+        TrustedPubKey {
+            alg: author.alg_id,
+            pubkey: author.pubkey.clone(),
+        }
+    }
+
+    /// Derive + author-sign a record from a decoded bundle.
+    fn make_signed_record(
+        bundle: &Bundle,
+        author: &AuthorKey,
+        seckey: &[u8],
+        name: &str,
+        seq: u64,
+    ) -> SignedPackageRecord {
+        let rec = derive_record(
+            bundle,
+            author,
+            name,
+            seq,
+            "",
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        sign_record_with(&rec, seckey).expect("sign")
+    }
+
+    /// Build + catalog-sign a head for `records`.
+    fn make_signed_head(
+        catalog_author: &AuthorKey,
+        catalog_seckey: &[u8],
+        seq: u64,
+        prev: Option<[u8; 32]>,
+        records: &[SignedPackageRecord],
+    ) -> CatalogHead {
+        let mut head = CatalogHead {
+            seq,
+            prev_snapshot: prev,
+            records_digest: records_digest(records).expect("digest"),
+            record_count: records.len() as u32,
+            snapshot_hash: [0u8; 32],
+            signer: catalog_author.clone(),
+            signature: PkgSignature {
+                alg_id: catalog_author.alg_id,
+                sig: Vec::new(),
+            },
+        };
+        head.snapshot_hash = snapshot_hash(&head).expect("snapshot hash");
+        sign_head_with(&head, catalog_seckey).expect("sign head")
+    }
+
+    /// Write a minimal on-disk catalog (head.json + snapshot.json + bundle bytes), mirroring the
+    /// layout `pkg catalog-add` produces. Returns the signed head.
+    fn write_catalog(
+        dir: &Path,
+        catalog_author: &AuthorKey,
+        catalog_seckey: &[u8],
+        seq: u64,
+        prev: Option<[u8; 32]>,
+        records: &[SignedPackageRecord],
+        bundles: &[(&str, &[u8])], // (bundle_id_hex, bytes)
+    ) -> CatalogHead {
+        std::fs::create_dir_all(dir.join("catalog")).unwrap();
+        std::fs::create_dir_all(dir.join("bundles")).unwrap();
+        let head = make_signed_head(catalog_author, catalog_seckey, seq, prev, records);
+        let snapshot = CatalogSnapshot {
+            head: head.clone(),
+            records: records.to_vec(),
+        };
+        snapshot.verify_self().unwrap();
+        std::fs::write(
+            dir.join(format!("catalog/{}.json", hex32_lower(&head.snapshot_hash))),
+            serde_json::to_string_pretty(&snapshot).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("catalog/head.json"),
+            serde_json::to_string_pretty(&head).unwrap(),
+        )
+        .unwrap();
+        for (id_hex, bytes) in bundles {
+            std::fs::write(dir.join(format!("bundles/{id_hex}.bnr")), bytes).unwrap();
+        }
+        head
+    }
+
+    fn write_author_pub(path: &Path, author: &AuthorKey) -> PathBuf {
+        let pk = BundlePubKeyFile {
+            format: "binaric-pubkey-v1".to_string(),
+            alg: author.alg_name(),
+            alg_id: author.alg_id,
+            pubkey_hex: encode_hex_bytes(&author.pubkey),
+            pubkey_sha256: author.pubkey_sha256(),
+        };
+        std::fs::write(path, serde_json::to_string_pretty(&pk).unwrap()).unwrap();
+        path.to_path_buf()
+    }
+
+    /// Build a record directly (no bundle) for the per-root update gate tests, where signatures
+    /// are never verified. `roots` maps root name -> (declared, derived, entry_caps).
+    fn make_record_direct(
+        author: &AuthorKey,
+        name: &str,
+        seq: u64,
+        bundle_id: [u8; 32],
+        roots: &[(&str, EffectMask, EffectMask, Vec<String>)],
+    ) -> SignedPackageRecord {
+        let mut root_hashes = BTreeMap::new();
+        let mut root_signatures = BTreeMap::new();
+        for (i, (root_name, declared, derived, caps)) in roots.iter().enumerate() {
+            root_hashes.insert(root_name.to_string(), [i as u8 + 1; 32]);
+            root_signatures.insert(
+                root_name.to_string(),
+                RootSignature {
+                    args: vec!["i64".to_string()],
+                    results: vec!["i64".to_string()],
+                    declared_effects: *declared,
+                    derived_effects: *derived,
+                    entry_caps: caps.clone(),
+                },
+            );
+        }
+        SignedPackageRecord {
+            author: author.clone(),
+            name: name.to_string(),
+            seq,
+            bundle_id,
+            hash_version: HASH_FORMAT_VERSION,
+            root_hashes,
+            effects: EffectMask::PURE,
+            entry_caps: Vec::new(),
+            root_signatures,
+            summary: String::new(),
+            signature: PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+            mirrors: Vec::new(),
+        }
     }
 
     #[test]
@@ -3349,5 +3571,599 @@ mod tests {
         let fp = encode_hex_bytes(&sha256_digest(&trusted.pubkey));
         assert_eq!(pk.pubkey_sha256, fp);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // §9 checklist #1: export → import → invoke by hash → namespace-on-conflict → second
+    // collision refused.
+    #[test]
+    fn import_namespace_on_conflict_and_invoke_by_hash() {
+        let dir = temp_dir("ns");
+        let store = Store::open(&dir).unwrap();
+
+        let (_r1, bundle1, _a1, _s1) =
+            make_bundle_from_program(ALG_ED25519, false, "add", &pure_arith_program(PrimOp::Add));
+        let (_r2, bundle2, _a2, _s2) =
+            make_bundle_from_program(ALG_ED25519, false, "add", &pure_arith_program(PrimOp::Sub));
+        let (_r3, bundle3, _a3, _s3) =
+            make_bundle_from_program(ALG_ED25519, false, "add", &pure_arith_program(PrimOp::Mul));
+
+        let root1 = bundle1.roots[0].hash;
+        let report1 = bundle1.import_into_store(&store, None).unwrap();
+        assert_eq!(report1.roots_mapped["add"], root1);
+
+        // Caller invokes the imported root by its 64-hex hash and by its bound name.
+        assert_eq!(store.resolve_name(&root1.to_hex()).unwrap(), root1);
+        assert_eq!(store.resolve_name("add").unwrap(), root1);
+
+        // Second distinct "add" root collides → namespaced under "<root0>/<name>".
+        let root2 = bundle2.roots[0].hash;
+        let report2 = bundle2.import_into_store(&store, None).unwrap();
+        assert_eq!(
+            report2.namespaced,
+            vec![("add".to_string(), "add/add".to_string())]
+        );
+        assert_eq!(store.resolve_name("add/add").unwrap(), root2);
+
+        // Third distinct "add" root collides with both "add" and "add/add" → refused.
+        let err = bundle3.import_into_store(&store, None).unwrap_err();
+        assert!(err.to_string().contains("import conflict"), "{err}");
+        assert!(err.to_string().contains("add/add"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // §9 checklist #2: bundle_id / root_hashes mismatch refused before import.
+    #[test]
+    fn mismatched_bundle_id_and_root_hashes_refused() {
+        let dir = temp_dir("mismatch");
+        let (_ra, bundle_a, author, seckey) = make_bundle(ALG_ED25519, true);
+        let (_rb, bundle_b, _, _) =
+            make_bundle_from_program(ALG_ED25519, true, "add", &pure_arith_program(PrimOp::Sub));
+        let rec_a = make_signed_record(&bundle_a, &author, &seckey, "pkg", 1);
+
+        // bundle_id mismatch: record A applied to a different bundle.
+        let err = import_bundle_with_record(&bundle_b, &rec_a, &[], &dir, None, false).unwrap_err();
+        assert!(err.contains("bundle_id does not match"), "{err}");
+
+        // root_hashes mismatch: tamper + re-sign so the author signature stays valid.
+        let mut tampered = rec_a.clone();
+        tampered.root_hashes.insert("add".to_string(), [0x99; 32]);
+        let tampered = sign_record_with(&tampered, &seckey).unwrap();
+        let err =
+            import_bundle_with_record(&bundle_a, &tampered, &[], &dir, None, false).unwrap_err();
+        assert!(err.contains("bundle root hashes do not match"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // §9 checklist #5: search/get rejects untrusted catalog key, bad snapshot signature, wrong
+    // records_digest, duplicate (author,name,seq), prev_snapshot mismatch, untrusted author key.
+    #[test]
+    fn search_rejects_untrusted_catalog_and_bad_snapshot() {
+        let dir = temp_dir("search-neg");
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let bid_hex = hex32_lower(&bundle.bundle_id);
+        let head = write_catalog(
+            &dir,
+            &catalog_author,
+            &catalog_seckey,
+            1,
+            None,
+            &[rec],
+            &[(bid_hex.as_str(), &_raw[..])],
+        );
+        let idx = dir.to_str().unwrap().to_string();
+        let empty_heads = || HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let empty_mirrors = || MirrorsState {
+            format: PKG_MIRRORS_FORMAT.to_string(),
+            ..Default::default()
+        };
+
+        // Untrusted catalog key → no matches (not an error).
+        let mut heads = empty_heads();
+        let mut mirrors = empty_mirrors();
+        let got = search_records(
+            std::slice::from_ref(&idx),
+            &[],
+            &mut heads,
+            &mut mirrors,
+            |_| true,
+        )
+        .unwrap();
+        assert!(got.is_empty());
+
+        // Bad snapshot signature (corrupt the snapshot file's head signature) → hard error.
+        let snap_path = dir.join(format!("catalog/{}.json", hex32_lower(&head.snapshot_hash)));
+        let mut snap: CatalogSnapshot =
+            serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
+        snap.head.signature.sig[0] ^= 0xFF;
+        std::fs::write(&snap_path, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+        let mut heads = empty_heads();
+        let mut mirrors = empty_mirrors();
+        let err = search_records(
+            std::slice::from_ref(&idx),
+            &[trusted(&catalog_author)],
+            &mut heads,
+            &mut mirrors,
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(err.contains("bad snapshot"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_verify_rejects_bad_digest_duplicate_and_prev_mismatch() {
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let (author, author_seckey) = make_author(ALG_ED25519);
+
+        // A properly signed record + head (the "good" baseline).
+        let rec = make_record_direct(
+            &author,
+            "pkg",
+            1,
+            [0x11; 32],
+            &[("add", EffectMask::PURE, EffectMask::PURE, vec![])],
+        );
+        let rec = sign_record_with(&rec, &author_seckey).unwrap();
+        let mut head = CatalogHead {
+            seq: 1,
+            prev_snapshot: None,
+            records_digest: records_digest(std::slice::from_ref(&rec)).unwrap(),
+            record_count: 1,
+            snapshot_hash: [0u8; 32],
+            signer: catalog_author.clone(),
+            signature: PkgSignature {
+                alg_id: catalog_author.alg_id,
+                sig: Vec::new(),
+            },
+        };
+        head.snapshot_hash = snapshot_hash(&head).unwrap();
+        let head = sign_head_with(&head, &catalog_seckey).unwrap();
+        let good = CatalogSnapshot {
+            head: head.clone(),
+            records: vec![rec.clone()],
+        };
+        assert!(good.verify_self().is_ok());
+
+        // Wrong records_digest: the digest check fires before the (now-stale) signature.
+        let mut bad = good.clone();
+        bad.head.records_digest = [0xAA; 32];
+        assert!(bad
+            .verify_self()
+            .unwrap_err()
+            .to_string()
+            .contains("records_digest"));
+
+        // Duplicate (author, name, seq) inside one snapshot.
+        let rec2 = make_record_direct(
+            &author,
+            "pkg",
+            1,
+            [0x22; 32],
+            &[("add", EffectMask::PURE, EffectMask::PURE, vec![])],
+        );
+        let rec2 = sign_record_with(&rec2, &author_seckey).unwrap();
+        let dup = CatalogSnapshot {
+            head: head.clone(),
+            records: vec![rec.clone(), rec2],
+        };
+        assert!(dup
+            .verify_self()
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+
+        // prev_snapshot mismatch: seq == 1 must have prev_snapshot == None.
+        let mut bad_head = head.clone();
+        bad_head.prev_snapshot = Some([0xAB; 32]);
+        let json = serde_json::to_string(&bad_head).unwrap();
+        assert!(serde_json::from_str::<CatalogHead>(&json).is_err());
+    }
+
+    #[test]
+    fn import_refuses_untrusted_author() {
+        let dir = temp_dir("untrusted-author");
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let err = import_bundle_with_record(&bundle, &rec, &[], &dir, None, false).unwrap_err();
+        assert!(err.contains("is not trusted"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // §9 checklist #6: mirror fan-out counts missing / bad_bytes / verified and fails over.
+    #[test]
+    fn cmd_get_mirror_fanout_counts_missing_bad_and_verified() {
+        let dir = temp_dir("get-fanout");
+        let store_dir = dir.join("store");
+        let catalog_dir = dir.join("catalog");
+        let down_dir = dir.join("down");
+        let bad_dir = dir.join("bad");
+        let valid_dir = dir.join("valid");
+
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let (raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let bid_hex = hex32_lower(&bundle.bundle_id);
+        write_catalog(
+            &catalog_dir,
+            &catalog_author,
+            &catalog_seckey,
+            1,
+            None,
+            &[rec],
+            &[(bid_hex.as_str(), &raw[..])],
+        );
+
+        // down: no bundle; bad: garbage bytes; valid: correct bytes.
+        std::fs::create_dir_all(bad_dir.join("bundles")).unwrap();
+        std::fs::write(bad_dir.join(format!("bundles/{bid_hex}.bnr")), b"garbage").unwrap();
+        std::fs::create_dir_all(valid_dir.join("bundles")).unwrap();
+        std::fs::write(valid_dir.join(format!("bundles/{bid_hex}.bnr")), &raw).unwrap();
+
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &catalog_author);
+        let author_pub = write_author_pub(&dir.join("author.bpub.json"), &author);
+        let down_s = down_dir.to_str().unwrap().to_string();
+        let bad_s = bad_dir.to_str().unwrap().to_string();
+        let valid_s = valid_dir.to_str().unwrap().to_string();
+
+        let args = vec![
+            "--id".to_string(),
+            bid_hex.clone(),
+            "--index".to_string(),
+            catalog_dir.to_str().unwrap().to_string(),
+            "--mirror".to_string(),
+            down_s.clone(),
+            "--mirror".to_string(),
+            bad_s.clone(),
+            "--mirror".to_string(),
+            valid_s.clone(),
+            "--catalog-trust".to_string(),
+            cat_pub.to_str().unwrap().to_string(),
+            "--trust".to_string(),
+            author_pub.to_str().unwrap().to_string(),
+            "--store".to_string(),
+            store_dir.to_str().unwrap().to_string(),
+        ];
+        cmd_get(&args).unwrap();
+
+        let store = Store::open(&store_dir).unwrap();
+        let mirrors = load_mirrors(&store).unwrap();
+        assert_eq!(mirrors.mirrors[&down_s].missing, 1);
+        assert_eq!(mirrors.mirrors[&bad_s].bad_bytes, 1);
+        assert_eq!(mirrors.mirrors[&valid_s].verified, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // §9 checklist #7: signer-fault distinction — valid bytes, lying record → refuse import,
+    // count signer_mismatch, and do NOT count bad_bytes.
+    #[test]
+    fn cmd_get_signer_fault_does_not_count_bad_bytes() {
+        let dir = temp_dir("get-signer-fault");
+        let store_dir = dir.join("store");
+        let catalog_dir = dir.join("catalog");
+        let mirror_dir = dir.join("mirror");
+
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let (raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let mut rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        // The record now claims derived_effects=IO while the bundle is actually PURE; re-sign so
+        // the catalog accepts the (lying) record.
+        rec.root_signatures.get_mut("add").unwrap().derived_effects = EffectMask::IO;
+        let rec = sign_record_with(&rec, &seckey).unwrap();
+
+        let bid_hex = hex32_lower(&bundle.bundle_id);
+        write_catalog(
+            &catalog_dir,
+            &catalog_author,
+            &catalog_seckey,
+            1,
+            None,
+            &[rec],
+            &[(bid_hex.as_str(), &raw[..])],
+        );
+        // Mirror serves the correct, valid bundle bytes.
+        std::fs::create_dir_all(mirror_dir.join("bundles")).unwrap();
+        std::fs::write(mirror_dir.join(format!("bundles/{bid_hex}.bnr")), &raw).unwrap();
+
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &catalog_author);
+        let author_pub = write_author_pub(&dir.join("author.bpub.json"), &author);
+        let mirror_s = mirror_dir.to_str().unwrap().to_string();
+
+        let args = vec![
+            "--id".to_string(),
+            bid_hex.clone(),
+            "--index".to_string(),
+            catalog_dir.to_str().unwrap().to_string(),
+            "--mirror".to_string(),
+            mirror_s.clone(),
+            "--catalog-trust".to_string(),
+            cat_pub.to_str().unwrap().to_string(),
+            "--trust".to_string(),
+            author_pub.to_str().unwrap().to_string(),
+            "--store".to_string(),
+            store_dir.to_str().unwrap().to_string(),
+        ];
+        let err = cmd_get(&args).unwrap_err();
+        assert!(err.contains("record signer fault"), "{err}");
+
+        let store = Store::open(&store_dir).unwrap();
+        let mirrors = load_mirrors(&store).unwrap();
+        let m = &mirrors.mirrors[&mirror_s];
+        assert_eq!(m.signer_mismatch, 1);
+        assert_eq!(m.bad_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // §9 checklist #8: no union hiding — widening a single surviving root is refused even though
+    // the bundle-wide union stays unchanged.
+    #[test]
+    fn check_update_refuses_union_hiding() {
+        let (author, _seckey) = make_author(ALG_ED25519);
+        let heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let author_trust = [trusted(&author)];
+
+        let v1 = make_record_direct(
+            &author,
+            "pkg",
+            1,
+            [0x11; 32],
+            &[
+                ("pure_sort", EffectMask::PURE, EffectMask::PURE, vec![]),
+                ("debug_dump", EffectMask::IO, EffectMask::IO, vec![]),
+            ],
+        );
+
+        // Case A: declared_effects widens on pure_sort (bundle-wide union still IO via debug_dump).
+        let v2 = make_record_direct(
+            &author,
+            "pkg",
+            2,
+            [0x22; 32],
+            &[
+                ("pure_sort", EffectMask::IO, EffectMask::PURE, vec![]),
+                ("debug_dump", EffectMask::IO, EffectMask::IO, vec![]),
+            ],
+        );
+        let err = check_package_update(&v1, &v2, &heads, &author_trust, None, None).unwrap_err();
+        assert!(err.contains("pure_sort (declared)"), "{err}");
+        assert!(err.contains("widened"), "{err}");
+
+        // Case B: derived_effects-only widening on pure_sort.
+        let v3 = make_record_direct(
+            &author,
+            "pkg",
+            2,
+            [0x33; 32],
+            &[
+                ("pure_sort", EffectMask::PURE, EffectMask::IO, vec![]),
+                ("debug_dump", EffectMask::IO, EffectMask::IO, vec![]),
+            ],
+        );
+        let err = check_package_update(&v1, &v3, &heads, &author_trust, None, None).unwrap_err();
+        assert!(err.contains("pure_sort (derived)"), "{err}");
+    }
+
+    // §9 checklist #9: widened entry_caps multiset and DevicePolicy violation both refuse apply.
+    #[test]
+    fn check_update_refuses_caps_widening_and_policy_violation() {
+        let (author, _seckey) = make_author(ALG_ED25519);
+        let heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let author_trust = [trusted(&author)];
+
+        // entry_caps multiset: ["stdout"] -> ["stdout", "stdout"].
+        let v1 = make_record_direct(
+            &author,
+            "pkg",
+            1,
+            [0x11; 32],
+            &[(
+                "add",
+                EffectMask::PURE,
+                EffectMask::PURE,
+                vec!["stdout".to_string()],
+            )],
+        );
+        let v2 = make_record_direct(
+            &author,
+            "pkg",
+            2,
+            [0x22; 32],
+            &[(
+                "add",
+                EffectMask::PURE,
+                EffectMask::PURE,
+                vec!["stdout".to_string(), "stdout".to_string()],
+            )],
+        );
+        let err = check_package_update(&v1, &v2, &heads, &author_trust, None, None).unwrap_err();
+        assert!(err.contains("entry capability multiset widened"), "{err}");
+
+        // DevicePolicy violation: policy allows PURE only, candidate bundle is IO.
+        let (_raw, io_bundle, _io_author, _io_seckey) =
+            make_bundle_from_program(ALG_ED25519, true, "io", &io_program());
+        let policy = crate::device::DevicePolicy {
+            device: "test".to_string(),
+            allow_effects: EffectMask::PURE,
+            caps: BTreeSet::new(),
+            pins: BTreeSet::new(),
+            require_signed: false,
+            trust: vec![],
+            board: None,
+            target: None,
+        };
+        // v3 swaps "add" for "io" (no surviving root), so the widening gate passes; the device
+        // policy then rejects the candidate bundle.
+        let v3 = make_record_direct(
+            &author,
+            "pkg",
+            2,
+            [0x33; 32],
+            &[("io", EffectMask::IO, EffectMask::IO, vec![])],
+        );
+        let err = check_package_update(
+            &v1,
+            &v3,
+            &heads,
+            &author_trust,
+            Some(&io_bundle),
+            Some(&policy),
+        )
+        .unwrap_err();
+        assert!(err.contains("device policy"), "{err}");
+    }
+
+    // §9 checklist #10: stale head records stale_head and never rolls back.
+    #[test]
+    fn ingest_stale_head_records_stale_and_never_rolls_back() {
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+
+        let head5 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            5,
+            Some([0x01; 32]),
+            std::slice::from_ref(&rec),
+        );
+        let snap5 = CatalogSnapshot {
+            head: head5.clone(),
+            records: vec![rec.clone()],
+        };
+        let head4 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            4,
+            Some([0x02; 32]),
+            std::slice::from_ref(&rec),
+        );
+        let snap4 = CatalogSnapshot {
+            head: head4.clone(),
+            records: vec![rec],
+        };
+
+        let mut heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let mut mirrors = MirrorsState {
+            format: PKG_MIRRORS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let idx = "file:///catalog".to_string();
+
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &head5, &snap5).unwrap();
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &head4, &snap4).unwrap();
+
+        let signer_fp = catalog_author.pubkey_sha256();
+        assert_eq!(heads.catalog_heads[&signer_fp].len(), 1);
+        assert_eq!(heads.catalog_heads[&signer_fp][0].seq, 5);
+        assert_eq!(mirrors.mirrors[&idx].stale_head, 1);
+    }
+
+    // §9 checklist #11: conflicting heads (same seq, different snapshot_hash) retain BOTH and
+    // record cross-head equivocation.
+    #[test]
+    fn ingest_conflicting_heads_retains_both_and_records_equivocation() {
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let (author, seckey) = make_author(ALG_ED25519);
+        let (_ra, bundle_a, _, _) =
+            make_bundle_from_program(ALG_ED25519, true, "add", &pure_arith_program(PrimOp::Add));
+        let (_rb, bundle_b, _, _) =
+            make_bundle_from_program(ALG_ED25519, true, "add", &pure_arith_program(PrimOp::Sub));
+        let rec_a = make_signed_record(&bundle_a, &author, &seckey, "pkg", 1);
+        let rec_b = make_signed_record(&bundle_b, &author, &seckey, "pkg", 1);
+
+        let head1 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            1,
+            None,
+            std::slice::from_ref(&rec_a),
+        );
+        let snap1 = CatalogSnapshot {
+            head: head1.clone(),
+            records: vec![rec_a],
+        };
+        let head2 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            1,
+            None,
+            std::slice::from_ref(&rec_b),
+        );
+        let snap2 = CatalogSnapshot {
+            head: head2.clone(),
+            records: vec![rec_b],
+        };
+
+        let mut heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let mut mirrors = MirrorsState {
+            format: PKG_MIRRORS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let idx = "file:///catalog".to_string();
+
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &head1, &snap1).unwrap();
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &head2, &snap2).unwrap();
+
+        let signer_fp = catalog_author.pubkey_sha256();
+        assert_eq!(heads.catalog_heads[&signer_fp].len(), 2);
+        assert_eq!(heads.equivocations.len(), 1);
+        let eq = &heads.equivocations[0];
+        assert_eq!(eq.author_fingerprint, author.pubkey_sha256());
+        assert_eq!(eq.package_name, "pkg");
+        assert_eq!(eq.seq, 1);
+        assert_eq!(eq.candidates.len(), 2);
+    }
+
+    // §9 checklist #12: monotonic accepted_seq refuses rollback below the high-water mark.
+    #[test]
+    fn check_update_refuses_accepted_seq_rollback() {
+        let (author, _seckey) = make_author(ALG_ED25519);
+        let author_trust = [trusted(&author)];
+        let mut heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        heads
+            .accepted_seq
+            .insert(format!("{}/pkg", author.pubkey_sha256()), 5);
+
+        let old = make_record_direct(
+            &author,
+            "pkg",
+            1,
+            [0x11; 32],
+            &[("add", EffectMask::PURE, EffectMask::PURE, vec![])],
+        );
+        // Candidate seq 3 is below the accepted high-water mark of 5.
+        let new = make_record_direct(
+            &author,
+            "pkg",
+            3,
+            [0x22; 32],
+            &[("add", EffectMask::PURE, EffectMask::PURE, vec![])],
+        );
+        let err = check_package_update(&old, &new, &heads, &author_trust, None, None).unwrap_err();
+        assert!(err.contains("must exceed accepted seq 5"), "{err}");
     }
 }

@@ -608,3 +608,175 @@ fn read_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
     }
     std::fs::read(path).map_err(FetchError::Io)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    struct Pki {
+        ca_pem: String,
+        cert_pem: String,
+        key_pem: String,
+    }
+
+    fn pki(name: &str) -> Pki {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "test ca");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        Pki {
+            ca_pem: ca.pem(),
+            cert_pem: leaf.pem(),
+            key_pem: leaf_key.serialize_pem(),
+        }
+    }
+
+    fn client_cfg(p: &Pki) -> TlsConfig {
+        let mut c = TlsConfig::new();
+        c.add_ca_pem(p.ca_pem.as_bytes()).unwrap();
+        c
+    }
+
+    /// Spawn a loopback HTTPS server that handshakes one client, drains its request headers,
+    /// and replies with `status`, `extra_headers`, and `body`. Returns the bound port.
+    fn spawn_https_server(
+        p: &Pki,
+        status: u16,
+        extra_headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let mut sc = TlsConfig::new();
+        sc.set_identity_pem(p.cert_pem.as_bytes(), p.key_pem.as_bytes())
+            .unwrap();
+        let cfg = sc.server_config().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let extra = extra_headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect::<String>();
+        let reason = match status {
+            200 => "OK",
+            302 => "Found",
+            _ => "OK",
+        };
+        let h = thread::spawn(move || {
+            let (mut s, _) = match l.accept() {
+                Ok(x) => x,
+                Err(_) => return,
+            };
+            let mut sess = match TlsSession::server(&cfg) {
+                Ok(x) => x,
+                Err(_) => return,
+            };
+            if sess.handshake(&mut s).is_err() {
+                return;
+            }
+            let mut req = Vec::new();
+            loop {
+                match sess.read(&mut s, 4096) {
+                    Ok(data) => {
+                        if data.is_empty() {
+                            break;
+                        }
+                        req.extend_from_slice(&data);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sess.write(&mut s, head.as_bytes());
+            let _ = sess.write(&mut s, &body);
+            sess.close(&mut s);
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn http_origin_allows_loopback_only() {
+        assert!(matches!(
+            parse_origin("http://example.com/mirror"),
+            Err(FetchError::InsecureHttp)
+        ));
+        assert!(matches!(
+            parse_origin("http://evil.example:8080/"),
+            Err(FetchError::InsecureHttp)
+        ));
+
+        match parse_origin("http://127.0.0.1:8080/mirror").unwrap() {
+            Origin::Http {
+                host,
+                port,
+                prefix,
+                tls,
+            } => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 8080);
+                assert_eq!(prefix, "/mirror");
+                assert!(!tls);
+            }
+            Origin::File(_) => panic!("expected http origin"),
+        }
+
+        match parse_origin("http://localhost").unwrap() {
+            Origin::Http { host, tls, .. } => {
+                assert_eq!(host, "localhost");
+                assert!(!tls);
+            }
+            Origin::File(_) => panic!("expected http origin"),
+        }
+    }
+
+    #[test]
+    fn https_fetch_loopback_with_custom_ca() {
+        let p = pki("localhost");
+        let body = b"hello pkg mirror".to_vec();
+        let (port, h) = spawn_https_server(&p, 200, &[], body.clone());
+        let cfg = client_cfg(&p);
+        let origin = format!("https://localhost:{port}");
+        let got = fetch_bytes(&origin, "bundles/abc.bnr", 1 << 20, Some(&cfg)).unwrap();
+        assert_eq!(got, body);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn max_bytes_cap_is_enforced() {
+        let p = pki("localhost");
+        let body = vec![0x5au8; 4096];
+        let (port, h) = spawn_https_server(&p, 200, &[], body);
+        let cfg = client_cfg(&p);
+        let origin = format!("https://localhost:{port}");
+        let err = fetch_bytes(&origin, "bundles/big.bnr", 512, Some(&cfg)).unwrap_err();
+        assert!(matches!(err, FetchError::TooLarge(_)));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn https_to_http_redirect_is_refused() {
+        let p = pki("localhost");
+        let (port, h) =
+            spawn_https_server(&p, 302, &[("location", "http://127.0.0.1:9/")], Vec::new());
+        let cfg = client_cfg(&p);
+        let origin = format!("https://localhost:{port}");
+        let err = fetch_bytes(&origin, "bundles/x.bnr", 1 << 20, Some(&cfg)).unwrap_err();
+        assert!(matches!(err, FetchError::RedirectDowngrade));
+        h.join().unwrap();
+    }
+}

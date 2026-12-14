@@ -153,7 +153,19 @@ fn parse_authority(auth: &str) -> Result<(String, Option<u16>), FetchError> {
     }
 }
 
+/// True if `s` contains any ASCII control char (incl. CR, LF, NUL, DEL), space, or backslash.
+fn has_bad_url_byte(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_ascii_control() || c == ' ' || c == '\\' || c.is_control())
+}
+
 fn parse_http_origin(rest: &str, tls: bool) -> Result<Origin, FetchError> {
+    if has_bad_url_byte(rest) {
+        return Err(FetchError::BadOrigin(
+            rest.escape_debug().to_string(),
+            "control characters, spaces or backslashes are not allowed".to_string(),
+        ));
+    }
     let (authority, prefix) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -207,28 +219,33 @@ fn scheme_of(origin: &str) -> &str {
     }
 }
 
-/// Resolve a redirect `Location` against the current origin string. Absolute URLs and
-/// absolute-path (`/...`) locations are supported; anything else is rejected.
+/// Resolve a redirect `Location` against the current origin string. Only absolute
+/// `http://` / `https://` URLs and absolute-path (`/...`) locations are accepted, and only
+/// when `current` is itself http(s). `file://`, `data:`, relative, protocol-relative and any
+/// location containing control characters / spaces are rejected, as is an `https://` ->
+/// `http://` downgrade.
 fn resolve_redirect(current: &str, location: &str) -> Result<String, FetchError> {
-    if location.starts_with("http://")
-        || location.starts_with("https://")
-        || location.starts_with("file://")
-    {
-        return Ok(location.to_string());
+    let bad = || FetchError::BadRedirect(location.escape_debug().to_string());
+    if has_bad_url_byte(location) {
+        return Err(bad());
     }
-    if location.starts_with('/') {
-        let scheme = scheme_of(current);
-        if scheme == "other" {
-            return Err(FetchError::BadRedirect(location.to_string()));
-        }
-        let rest = current
-            .split_once("://")
-            .map(|(_, r)| r)
-            .ok_or_else(|| FetchError::BadRedirect(location.to_string()))?;
+    let cur = scheme_of(current);
+    if cur == "other" {
+        return Err(bad());
+    }
+    let next = if location.starts_with("https://") || location.starts_with("http://") {
+        location.to_string()
+    } else if location.starts_with('/') && !location.starts_with("//") {
+        let rest = current.split_once("://").map(|(_, r)| r).ok_or_else(bad)?;
         let authority = rest.split('/').next().unwrap_or("");
-        return Ok(format!("{scheme}://{authority}{location}"));
+        format!("{cur}://{authority}{location}")
+    } else {
+        return Err(bad());
+    };
+    if cur == "https" && scheme_of(&next) == "http" {
+        return Err(FetchError::RedirectDowngrade);
     }
-    Err(FetchError::BadRedirect(location.to_string()))
+    Ok(next)
 }
 
 // ---------------------------------------------------------------------------
@@ -562,9 +579,14 @@ pub fn fetch_bytes(
     validate_rel_path(rel_path)?;
 
     let mut current = origin.to_string();
+    let mut redirected = false;
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_origin(&current)?;
         match parsed {
+            Origin::File(_) if redirected => {
+                // Defense in depth: a redirect may never land on the local filesystem.
+                return Err(FetchError::BadRedirect(current));
+            }
             Origin::File(base) => {
                 let path = base.join(rel_path);
                 return read_file(&path, max_bytes);
@@ -575,7 +597,10 @@ pub fn fetch_bytes(
                 prefix,
                 tls,
             } => {
-                let target = if prefix.ends_with('/') {
+                let target = if redirected {
+                    // Redirect target is a full URL: fetch its path as-is.
+                    prefix
+                } else if prefix.ends_with('/') {
                     format!("{prefix}{rel_path}")
                 } else {
                     format!("{prefix}/{rel_path}")
@@ -585,10 +610,8 @@ pub fn fetch_bytes(
                     let location = header_value(&resp.headers, "location")
                         .ok_or_else(|| FetchError::Http("redirect without Location".to_string()))?;
                     let next = resolve_redirect(&current, location)?;
-                    if scheme_of(&current) == "https" && scheme_of(&next) == "http" {
-                        return Err(FetchError::RedirectDowngrade);
-                    }
                     current = next;
+                    redirected = true;
                     continue;
                 }
                 if resp.status != 200 {
@@ -778,5 +801,152 @@ mod tests {
         let err = fetch_bytes(&origin, "bundles/x.bnr", 1 << 20, Some(&cfg)).unwrap_err();
         assert!(matches!(err, FetchError::RedirectDowngrade));
         h.join().unwrap();
+    }
+
+    /// Plain-HTTP loopback server answering each connection from `routes`
+    /// (request path -> (status, location, body)); records request lines.
+    fn spawn_plain_server(
+        routes: Vec<(&'static str, u16, Option<String>, Vec<u8>)>,
+        conns: usize,
+    ) -> (u16, thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read as _, Write as _};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..conns {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = Vec::new();
+                let mut b = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut b).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&b[..n]);
+                }
+                let line = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                seen.push(path.clone());
+                let (st, loc, body) = routes
+                    .iter()
+                    .find(|r| r.0 == path)
+                    .map(|r| (r.1, r.2.clone(), r.3.clone()))
+                    .unwrap_or((404, None, Vec::new()));
+                let loc = loc
+                    .map(|l| format!("Location: {l}\r\n"))
+                    .unwrap_or_default();
+                let head = format!(
+                    "HTTP/1.1 {st} X\r\n{loc}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+            }
+            seen
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn redirect_to_file_scheme_is_refused() {
+        for loc in [
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "data:text/plain,hi",
+            "relative/path",
+            "//evil.example/x",
+            "ftp://x/y",
+        ] {
+            assert!(
+                resolve_redirect("https://localhost:1/m", loc).is_err(),
+                "{loc}"
+            );
+            assert!(
+                resolve_redirect("http://127.0.0.1:1/m", loc).is_err(),
+                "{loc}"
+            );
+        }
+        assert!(resolve_redirect("/some/dir", "/x").is_err());
+        assert!(resolve_redirect("file:///some/dir", "https://a/b").is_err());
+
+        let (port, h) = spawn_plain_server(
+            vec![(
+                "/m/bundles/x.bnr",
+                302,
+                Some("file:///etc/passwd".to_string()),
+                Vec::new(),
+            )],
+            1,
+        );
+        let origin = format!("http://127.0.0.1:{port}/m");
+        let err = fetch_bytes(&origin, "bundles/x.bnr", 1 << 20, None).unwrap_err();
+        assert!(matches!(err, FetchError::BadRedirect(_)), "{err:?}");
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_target_is_fetched_as_is() {
+        let (port, h) = spawn_plain_server(
+            vec![
+                (
+                    "/bundles/x.bnr",
+                    302,
+                    Some("/other/x.bnr".to_string()),
+                    vec![],
+                ),
+                ("/other/x.bnr", 200, None, b"payload".to_vec()),
+            ],
+            2,
+        );
+        let origin = format!("http://127.0.0.1:{port}");
+        let got = fetch_bytes(&origin, "bundles/x.bnr", 1 << 20, None).unwrap();
+        assert_eq!(got, b"payload");
+        assert_eq!(h.join().unwrap(), vec!["/bundles/x.bnr", "/other/x.bnr"]);
+    }
+
+    #[test]
+    fn redirect_loop_is_capped() {
+        let (port, h) = spawn_plain_server(
+            vec![("/a/x", 302, Some("/a/x".to_string()), vec![])],
+            MAX_REDIRECTS + 1,
+        );
+        let origin = format!("http://127.0.0.1:{port}/a");
+        let err = fetch_bytes(&origin, "x", 1 << 20, None).unwrap_err();
+        assert!(matches!(err, FetchError::TooManyRedirects), "{err:?}");
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn crlf_and_control_chars_are_rejected() {
+        for o in [
+            "https://host\r\nX-Evil: 1/",
+            "https://host:44\n3/",
+            "https://host/pre\r\nfix",
+            "https://host/pre fix",
+            "https://ho\0st/",
+            "http://127.0.0.1/a\nb",
+            "https://host\x7f/",
+        ] {
+            assert!(parse_origin(o).is_err(), "{o:?}");
+        }
+        for loc in [
+            "/a\r\nX: y",
+            "https://h/a\nb",
+            "/a b",
+            "https://h\0/",
+            "/a\x7f",
+        ] {
+            assert!(resolve_redirect("https://h/m", loc).is_err(), "{loc:?}");
+        }
+        assert!(matches!(
+            fetch_bytes("https://host\r\nX: 1/", "a", 10, None),
+            Err(FetchError::BadOrigin(..))
+        ));
+        assert!(parse_origin("https://example.com:8443/mirror/v1").is_ok());
     }
 }

@@ -915,9 +915,13 @@ pub struct ProvenanceEntry {
     pub target_hash: String,
     #[serde(default)]
     pub conflicts: Vec<ProvenanceConflict>,
+    /// The full signed record that was applied, retained so `pkg check-update` can evaluate the
+    /// per-root update gate (§6.4) against the exact record that was previously accepted.
+    #[serde(default)]
+    pub record: Option<SignedPackageRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MirrorCounters {
     #[serde(default)]
     pub verified: u64,
@@ -943,6 +947,14 @@ pub struct MirrorsState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordFingerprint {
+    pub author_fingerprint: String,
+    pub package_name: String,
+    pub seq: u64,
+    pub bundle_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcceptedCatalogHead {
     pub seq: u64,
     pub snapshot_hash: String,
@@ -950,6 +962,10 @@ pub struct AcceptedCatalogHead {
     pub record_count: u32,
     pub prev_snapshot: Option<String>,
     pub signer_fp: String,
+    /// Fingerprints of every record in this head's snapshot, retained so cross-head
+    /// equivocation can be detected against persisted state (never re-fetched).
+    #[serde(default)]
+    pub records: Vec<RecordFingerprint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1080,6 +1096,34 @@ fn save_provenance(store: &Store, entry: &ProvenanceEntry) -> Result<(), PkgErro
     let json = serde_json::to_string_pretty(entry)?;
     std::fs::write(&path, json)?;
     Ok(())
+}
+
+fn load_provenance_by_package(
+    store: &Store,
+    author_fingerprint: &str,
+    package_name: &str,
+) -> Result<Option<ProvenanceEntry>, String> {
+    let prov_dir = store_state_dir(store);
+    if !prov_dir.exists() {
+        return Ok(None);
+    }
+    for entry in std::fs::read_dir(&prov_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let Some(local_name) = decode_history_name(stem) else {
+            continue;
+        };
+        if let Some(p) = load_provenance(store, &local_name).map_err(|e| e.to_string())? {
+            if p.author_fingerprint == author_fingerprint && p.package_name == package_name {
+                return Ok(Some(p));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn load_trusted_keys(paths: &[PathBuf]) -> Result<Vec<TrustedPubKey>, String> {
@@ -1408,41 +1452,14 @@ fn cmd_import_local(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Shared verify-and-import choke point (§6.3) used by `import-local` and `pkg get`.
-fn import_bundle_with_record(
+/// Recompute the derived summary from a decoded bundle and compare against the signed record
+/// (§6.3 step 4). Returns `Err(record signer fault: ...)` on any per-root or bundle-wide
+/// mismatch. This is distinct from mirror `bad_bytes`: the bytes themselves are valid, but the
+/// signed record's summary does not match what the bytes actually declare.
+fn verify_summary_matches_record(
     bundle: &Bundle,
     record: &SignedPackageRecord,
-    trust_paths: &[PathBuf],
-    store_dir: &Path,
-    namespace: Option<&str>,
-    allow_unsigned: bool,
 ) -> Result<(), String> {
-    // 1. Record signature must be valid and match the declared author key.
-    if !verify_record(record).map_err(|e| e.to_string())? {
-        return Err("record author signature is invalid".to_string());
-    }
-    if record.hash_version != HASH_FORMAT_VERSION {
-        return Err(format!(
-            "record hash_version {} does not match HASH_FORMAT_VERSION {HASH_FORMAT_VERSION}",
-            record.hash_version
-        ));
-    }
-    // 2. Bundle identity must match the record.
-    if bundle.bundle_id != record.bundle_id {
-        return Err("bundle_id does not match the signed record".to_string());
-    }
-    if bundle.hash_version != record.hash_version {
-        return Err("bundle hash_version does not match the signed record".to_string());
-    }
-    // 3. Recomputed root hashes must match the record.
-    let mut recomputed_roots = BTreeMap::new();
-    for root in &bundle.roots {
-        recomputed_roots.insert(root.name.clone(), root.hash.0);
-    }
-    if recomputed_roots != record.root_hashes {
-        return Err("bundle root hashes do not match the signed record".to_string());
-    }
-    // 4. Recomputed derived summary must match (signer-fault distinction).
     let mut effects = EffectMask::PURE;
     let mut entry_caps = Vec::new();
     for (root_name, sig) in &record.root_signatures {
@@ -1494,6 +1511,45 @@ fn import_bundle_with_record(
     if entry_caps != record.entry_caps {
         return Err("record signer fault: bundle-wide entry_caps disagree with bundle".to_string());
     }
+    Ok(())
+}
+
+/// Shared verify-and-import choke point (§6.3) used by `import-local` and `pkg get`.
+fn import_bundle_with_record(
+    bundle: &Bundle,
+    record: &SignedPackageRecord,
+    trust_paths: &[PathBuf],
+    store_dir: &Path,
+    namespace: Option<&str>,
+    allow_unsigned: bool,
+) -> Result<(), String> {
+    // 1. Record signature must be valid and match the declared author key.
+    if !verify_record(record).map_err(|e| e.to_string())? {
+        return Err("record author signature is invalid".to_string());
+    }
+    if record.hash_version != HASH_FORMAT_VERSION {
+        return Err(format!(
+            "record hash_version {} does not match HASH_FORMAT_VERSION {HASH_FORMAT_VERSION}",
+            record.hash_version
+        ));
+    }
+    // 2. Bundle identity must match the record.
+    if bundle.bundle_id != record.bundle_id {
+        return Err("bundle_id does not match the signed record".to_string());
+    }
+    if bundle.hash_version != record.hash_version {
+        return Err("bundle hash_version does not match the signed record".to_string());
+    }
+    // 3. Recomputed root hashes must match the record.
+    let mut recomputed_roots = BTreeMap::new();
+    for root in &bundle.roots {
+        recomputed_roots.insert(root.name.clone(), root.hash.0);
+    }
+    if recomputed_roots != record.root_hashes {
+        return Err("bundle root hashes do not match the signed record".to_string());
+    }
+    // 4. Recomputed derived summary must match (signer-fault distinction).
+    verify_summary_matches_record(bundle, record)?;
     // 5. Author trust check.
     if !allow_unsigned {
         let trusted = load_trusted_keys(trust_paths)?;
@@ -1545,6 +1601,7 @@ fn import_bundle_with_record(
         imported_root,
         target_hash: target_hash.to_hex(),
         conflicts: Vec::new(),
+        record: Some(record.clone()),
     };
     save_provenance(&store, &entry).map_err(|e| e.to_string())?;
     Ok(())
@@ -1718,7 +1775,7 @@ fn cmd_catalog_add(args: &[String]) -> Result<(), String> {
     }
 
     let records_digest = records_digest(&records).map_err(|e| e.to_string())?;
-    let head = CatalogHead {
+    let mut head = CatalogHead {
         seq: next_seq,
         prev_snapshot: prev_hash,
         records_digest,
@@ -1730,6 +1787,7 @@ fn cmd_catalog_add(args: &[String]) -> Result<(), String> {
             sig: Vec::new(),
         },
     };
+    head.snapshot_hash = snapshot_hash(&head).map_err(|e| e.to_string())?;
     let head = sign_head_with(&head, &catalog_seckey).map_err(|e| e.to_string())?;
     let snapshot = CatalogSnapshot {
         head: head.clone(),
@@ -1813,6 +1871,240 @@ fn is_equivocated(heads: &HeadsState, author_fp: &str, name: &str, seq: u64) -> 
         .any(|e| e.author_fingerprint == author_fp && e.package_name == name && e.seq == seq)
 }
 
+/// Extract the per-record equivocation fingerprint set from a verified snapshot (§6.2).
+fn record_fingerprints(snapshot: &CatalogSnapshot) -> Vec<RecordFingerprint> {
+    snapshot
+        .records
+        .iter()
+        .map(|r| RecordFingerprint {
+            author_fingerprint: r.author.pubkey_sha256(),
+            package_name: r.name.clone(),
+            seq: r.seq,
+            bundle_id: hex32_lower(&r.bundle_id),
+        })
+        .collect()
+}
+
+/// Record a `(author_fp, name, seq)` equivocation candidate into `pkg-heads.json`, de-duplicating
+/// identical `(bundle_id, snapshot_hash, catalog_fingerprint)` candidates (§5.3).
+fn record_equivocation(
+    heads: &mut HeadsState,
+    author_fp: &str,
+    name: &str,
+    seq: u64,
+    bundle_id: &str,
+    snapshot_hash: &str,
+    catalog_fp: &str,
+) {
+    let entry = heads
+        .equivocations
+        .iter_mut()
+        .find(|e| e.author_fingerprint == author_fp && e.package_name == name && e.seq == seq);
+    let candidate = EquivocationCandidate {
+        bundle_id: bundle_id.to_string(),
+        snapshot_hash: snapshot_hash.to_string(),
+        catalog_fingerprint: catalog_fp.to_string(),
+    };
+    match entry {
+        Some(e) => {
+            if !e.candidates.iter().any(|c| {
+                c.bundle_id == candidate.bundle_id
+                    && c.snapshot_hash == candidate.snapshot_hash
+                    && c.catalog_fingerprint == candidate.catalog_fingerprint
+            }) {
+                e.candidates.push(candidate);
+            }
+        }
+        None => heads.equivocations.push(EquivocationRecord {
+            author_fingerprint: author_fp.to_string(),
+            package_name: name.to_string(),
+            seq,
+            candidates: vec![candidate],
+        }),
+    }
+}
+
+/// Ingest one verified catalog snapshot into multi-head state (§6.2). On a stale head it only
+/// increments `stale_head`; on a fork or advance it retains the new head alongside existing heads
+/// and records any cross-head `(author, name, seq)` equivocation. Returns `Ok(())` even for stale
+/// and cache-hit heads (they are not errors); the caller persists `heads`/`mirrors` afterward.
+fn ingest_catalog_snapshot(
+    heads: &mut HeadsState,
+    mirrors: &mut MirrorsState,
+    index_url: &str,
+    head: &CatalogHead,
+    snapshot: &CatalogSnapshot,
+) -> Result<(), String> {
+    let signer_fp = head.signer.pubkey_sha256();
+    let snap_hash = hex32_lower(&head.snapshot_hash);
+    let fingerprints = record_fingerprints(snapshot);
+
+    // Cache hit / stale check against the currently-retained heads for this catalog signer.
+    let retained = heads.catalog_heads.get(&signer_fp);
+    if retained.is_some_and(|hs| {
+        hs.iter()
+            .any(|h| h.seq == head.seq && h.snapshot_hash == snap_hash)
+    }) {
+        let counters = mirrors.mirrors.entry(index_url.to_string()).or_default();
+        counters.last_seen_seq = Some(counters.last_seen_seq.map_or(head.seq, |s| s.max(head.seq)));
+        return Ok(());
+    }
+    if let Some(highest) = retained.and_then(|hs| hs.iter().map(|h| h.seq).max()) {
+        if head.seq < highest {
+            let counters = mirrors.mirrors.entry(index_url.to_string()).or_default();
+            counters.stale_head += 1;
+            counters.last_error = Some(format!(
+                "stale head seq {} < highest retained seq {highest}",
+                head.seq
+            ));
+            return Ok(());
+        }
+    }
+
+    // Cross-head equivocation detection: same (author, name, seq) -> different bundle_id. Collect
+    // first (immutable pass), then mutate heads once so the borrows stay disjoint.
+    let mut seen: BTreeMap<(String, String, u64), String> = BTreeMap::new();
+    for h in heads.catalog_heads.values().flatten() {
+        for f in &h.records {
+            seen.insert(
+                (f.author_fingerprint.clone(), f.package_name.clone(), f.seq),
+                f.bundle_id.clone(),
+            );
+        }
+    }
+    let mut equivocations: Vec<(String, String, u64, String, String)> = Vec::new();
+    for f in &fingerprints {
+        let key = (f.author_fingerprint.clone(), f.package_name.clone(), f.seq);
+        if let Some(existing) = seen.get(&key) {
+            if existing != &f.bundle_id {
+                equivocations.push((
+                    f.author_fingerprint.clone(),
+                    f.package_name.clone(),
+                    f.seq,
+                    f.bundle_id.clone(),
+                    existing.clone(),
+                ));
+            }
+        }
+        seen.insert(key, f.bundle_id.clone());
+    }
+    for (author_fp, pkg, seq, new_bid, old_bid) in &equivocations {
+        record_equivocation(heads, author_fp, pkg, *seq, new_bid, &snap_hash, &signer_fp);
+        record_equivocation(heads, author_fp, pkg, *seq, old_bid, &snap_hash, &signer_fp);
+    }
+
+    // Retain the new head alongside any existing heads (forks are never dropped).
+    heads
+        .catalog_heads
+        .entry(signer_fp.clone())
+        .or_default()
+        .push(AcceptedCatalogHead {
+            seq: head.seq,
+            snapshot_hash: snap_hash,
+            records_digest: hex32_lower(&head.records_digest),
+            record_count: head.record_count,
+            prev_snapshot: head.prev_snapshot.as_ref().map(hex32_lower),
+            signer_fp: signer_fp.clone(),
+            records: fingerprints,
+        });
+
+    let counters = mirrors.mirrors.entry(index_url.to_string()).or_default();
+    counters.last_seen_seq = Some(counters.last_seen_seq.map_or(head.seq, |s| s.max(head.seq)));
+    Ok(())
+}
+
+/// Per-root update gate (§6.4). Compares an already-applied `old_record` against a candidate
+/// `new_record` without trusting the candidate's signatures (callers verify those separately).
+/// `new_bundle`/`policy` are optional: when both are present the candidate bundle is checked
+/// against the device policy as well.
+fn check_package_update(
+    old_record: &SignedPackageRecord,
+    new_record: &SignedPackageRecord,
+    heads: &HeadsState,
+    author_trust: &[TrustedPubKey],
+    new_bundle: Option<&Bundle>,
+    policy: Option<&crate::device::DevicePolicy>,
+) -> Result<(), String> {
+    // 1. Same author, and the author key is trusted.
+    let author_fp = new_record.author.pubkey_sha256();
+    if author_fp != old_record.author.pubkey_sha256() {
+        return Err(format!(
+            "update author fingerprint changed from {} to {author_fp}",
+            old_record.author.pubkey_sha256()
+        ));
+    }
+    let author_trusted = author_trust
+        .iter()
+        .any(|t| t.alg == new_record.author.alg_id && t.pubkey == new_record.author.pubkey);
+    if !author_trusted {
+        return Err(format!("update author {author_fp} is not trusted"));
+    }
+
+    // 2. Refuse if (author, name) is equivocated.
+    if heads
+        .equivocations
+        .iter()
+        .any(|e| e.author_fingerprint == author_fp && e.package_name == new_record.name)
+    {
+        return Err(format!("{author_fp}/{} is equivocated", new_record.name));
+    }
+
+    // 3. Sequence must strictly increase past the old record AND the accepted high-water mark.
+    let key = format!("{author_fp}/{}", new_record.name);
+    let accepted_seq = heads.accepted_seq.get(&key).copied().unwrap_or(0);
+    if new_record.seq <= old_record.seq {
+        return Err(format!(
+            "update seq {} must exceed old seq {}",
+            new_record.seq, old_record.seq
+        ));
+    }
+    if new_record.seq <= accepted_seq {
+        return Err(format!(
+            "update seq {} must exceed accepted seq {accepted_seq}",
+            new_record.seq
+        ));
+    }
+
+    // 4. Per-root subset gate (no bundle-union hiding).
+    for (root_name, old_sig) in &old_record.root_signatures {
+        let Some(new_sig) = new_record.root_signatures.get(root_name) else {
+            continue;
+        };
+        crate::diff::check_no_widening(
+            &format!("{root_name} (declared)"),
+            old_sig.declared_effects,
+            new_sig.declared_effects,
+            &old_sig.entry_caps,
+            &new_sig.entry_caps,
+        )?;
+        crate::diff::check_no_widening(
+            &format!("{root_name} (derived)"),
+            old_sig.derived_effects,
+            new_sig.derived_effects,
+            &old_sig.entry_caps,
+            &new_sig.entry_caps,
+        )?;
+    }
+
+    // 6. Optional device policy check over the candidate bundle.
+    if let (Some(bundle), Some(policy)) = (new_bundle, policy) {
+        let report = policy.check_bundle(bundle);
+        if !report.accepted() {
+            return Err(format!(
+                "update bundle rejected by device policy (code {}): {}",
+                report.code(),
+                report
+                    .violations
+                    .first()
+                    .map(|v| format!("{v:?}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut query: Option<String> = None;
     let mut indexes: Vec<String> = Vec::new();
@@ -1824,6 +2116,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut author_filter: Option<String> = None;
     let mut name_filter: Option<String> = None;
     let mut json_out = false;
+    let mut store_dir = PathBuf::from(".binaric");
     let mut config_path = PathBuf::from(".binaric/pkg-config.json");
 
     let mut i = 0usize;
@@ -1899,6 +2192,13 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
+            "--store" => {
+                store_dir = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--store requires a directory".to_string())?,
+                );
+                i += 2;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -1923,7 +2223,10 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     }
 
     let catalog_trust = load_trusted_keys(&catalog_trust_paths)?;
-    let matches = search_records(&indexes, &catalog_trust, |rec| {
+    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+    let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
+    let mut mirrors = load_mirrors(&store).map_err(|e| e.to_string())?;
+    let matches = search_records(&indexes, &catalog_trust, &mut heads, &mut mirrors, |rec| {
         if let Some(a) = &author_filter {
             if &rec.record.author.pubkey_sha256() != a {
                 return false;
@@ -1972,6 +2275,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         }
         true
     })?;
+    save_heads(&store, &heads).map_err(|e| e.to_string())?;
+    save_mirrors(&store, &mirrors).map_err(|e| e.to_string())?;
 
     if json_out {
         #[derive(Serialize)]
@@ -2044,6 +2349,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     let mut store_dir = PathBuf::from(".binaric");
     let mut namespace: Option<String> = None;
     let mut allow_unsigned = false;
+    let mut policy_path: Option<PathBuf> = None;
     let mut config_path = PathBuf::from(".binaric/pkg-config.json");
 
     let mut i = 0usize;
@@ -2106,6 +2412,13 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
                 allow_unsigned = true;
                 i += 1;
             }
+            "--policy" => {
+                policy_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--policy requires a path".to_string())?,
+                ));
+                i += 2;
+            }
             "--config" => {
                 config_path = PathBuf::from(
                     args.get(i + 1)
@@ -2140,27 +2453,42 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
 
     let catalog_trust = load_trusted_keys(&catalog_trust_paths)?;
 
+    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+    let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
+    let mut mirrors_state = load_mirrors(&store).map_err(|e| e.to_string())?;
+
     // Resolve the candidate(s).
     let candidates: Vec<MatchedRecord> = if let Some(id) = &id {
         let bid = parse_hex32_lower(id)?;
-        search_records(&indexes, &catalog_trust, |rec| rec.record.bundle_id == bid)?
+        search_records(
+            &indexes,
+            &catalog_trust,
+            &mut heads,
+            &mut mirrors_state,
+            |rec| rec.record.bundle_id == bid,
+        )?
     } else {
         let sel =
             selector.ok_or("pkg get requires <author_fp>/<name>[@<seq>] or --id <bundle_id>")?;
         let (author_fp, name, seq) = parse_selector(&sel)?;
-        search_records(&indexes, &catalog_trust, |rec| {
-            rec.record.author.pubkey_sha256() == author_fp
-                && rec.record.name == name
-                && seq.is_none_or(|s| rec.record.seq == s)
-        })?
+        search_records(
+            &indexes,
+            &catalog_trust,
+            &mut heads,
+            &mut mirrors_state,
+            |rec| {
+                rec.record.author.pubkey_sha256() == author_fp
+                    && rec.record.name == name
+                    && seq.is_none_or(|s| rec.record.seq == s)
+            },
+        )?
     };
+    save_heads(&store, &heads).map_err(|e| e.to_string())?;
+    save_mirrors(&store, &mirrors_state).map_err(|e| e.to_string())?;
 
     if candidates.is_empty() {
         return Err("no matching package record found".to_string());
     }
-
-    let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-    let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
 
     // Pick the highest seq (or the single --id match), refusing equivocations.
     let mut chosen: Option<MatchedRecord> = None;
@@ -2188,8 +2516,8 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     if origins.is_empty() {
         return Err("no --mirror or --index configured to fetch the bundle".to_string());
     }
-    let mut mirrors_state = load_mirrors(&store).map_err(|e| e.to_string())?;
     let mut bundle_bytes: Option<Vec<u8>> = None;
+    let mut served_by: Option<String> = None;
     for origin in &origins {
         let rel = format!("bundles/{}.bnr", hex32_lower(&chosen.record.bundle_id));
         let entry = mirrors_state
@@ -2216,6 +2544,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
                     }
                 }
                 bundle_bytes = Some(bytes);
+                served_by = Some(origin.clone());
                 entry.verified += 1;
                 entry.last_error = None;
                 break;
@@ -2229,6 +2558,46 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     save_mirrors(&store, &mirrors_state).map_err(|e| e.to_string())?;
     let bytes = bundle_bytes.ok_or("all mirrors failed to serve a valid bundle")?;
     let bundle = Bundle::from_bytes(&bytes).map_err(|e| e.to_string())?;
+
+    // §6.3 step 4: a valid bundle whose recomputed summary disagrees with the signed record is a
+    // record-signer fault, NOT bad mirror bytes.
+    if let Err(fault) = verify_summary_matches_record(&bundle, &chosen.record) {
+        if let Some(origin) = served_by {
+            let entry = mirrors_state
+                .mirrors
+                .entry(origin)
+                .or_insert(MirrorCounters {
+                    verified: 0,
+                    missing: 0,
+                    bad_bytes: 0,
+                    stale_head: 0,
+                    signer_mismatch: 0,
+                    last_error: None,
+                    last_seen_seq: None,
+                });
+            entry.signer_mismatch += 1;
+            entry.last_error = Some(fault.clone());
+            save_mirrors(&store, &mirrors_state).map_err(|e| e.to_string())?;
+        }
+        return Err(fault);
+    }
+
+    // §6.3 step 5: optional device policy gate.
+    if let Some(policy_path) = &policy_path {
+        let policy = crate::device::DevicePolicy::load(policy_path).map_err(|e| e.to_string())?;
+        let report = policy.check_bundle(&bundle);
+        if !report.accepted() {
+            return Err(format!(
+                "bundle rejected by device policy (code {}): {}",
+                report.code(),
+                report
+                    .violations
+                    .first()
+                    .map(|v| format!("{v:?}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
 
     import_bundle_with_record(
         &bundle,
@@ -2386,6 +2755,8 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
 fn cmd_check_update(args: &[String]) -> Result<(), String> {
     let mut selector: Option<String> = None;
     let mut store_dir = PathBuf::from(".binaric");
+    let mut config_path = PathBuf::from(".binaric/pkg-config.json");
+    let mut policy_path: Option<PathBuf> = None;
     let mut json_out = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -2395,6 +2766,20 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
                     args.get(i + 1)
                         .ok_or_else(|| "--store requires a directory".to_string())?,
                 );
+                i += 2;
+            }
+            "--config" => {
+                config_path = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--config requires a path".to_string())?,
+                );
+                i += 2;
+            }
+            "--policy" => {
+                policy_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--policy requires a path".to_string())?,
+                ));
                 i += 2;
             }
             "--json" => {
@@ -2418,10 +2803,72 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
     let sel = selector.ok_or("pkg check-update requires <author_fp>/<name>[@<seq>]")?;
     let (author_fp, name, _seq) = parse_selector(&sel)?;
 
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let catalog_trust_paths: Vec<PathBuf> =
+        config.catalog_trust.iter().map(PathBuf::from).collect();
+    let catalog_trust = load_trusted_keys(&catalog_trust_paths)?;
+    let author_trust_paths: Vec<PathBuf> = config.author_trust.iter().map(PathBuf::from).collect();
+    let author_trust = load_trusted_keys(&author_trust_paths)?;
+    if config.indexes.is_empty() {
+        return Err("no configured --index to check for updates".to_string());
+    }
+
     let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-    let heads = load_heads(&store).map_err(|e| e.to_string())?;
+    let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
+    let mut mirrors = load_mirrors(&store).map_err(|e| e.to_string())?;
+
+    let old = load_provenance_by_package(&store, &author_fp, &name)?;
+
+    let matches = search_records(
+        &config.indexes,
+        &catalog_trust,
+        &mut heads,
+        &mut mirrors,
+        |rec| rec.record.author.pubkey_sha256() == author_fp && rec.record.name == name,
+    )?;
+    save_heads(&store, &heads).map_err(|e| e.to_string())?;
+    save_mirrors(&store, &mirrors).map_err(|e| e.to_string())?;
+
     let key = format!("{author_fp}/{name}");
     let accepted = heads.accepted_seq.get(&key).copied().unwrap_or(0);
+    let old_seq = old.as_ref().map(|p| p.seq).unwrap_or(0);
+
+    // Pick the highest candidate that advances past both the accepted high-water mark and the
+    // currently-installed record.
+    let mut candidate: Option<SignedPackageRecord> = None;
+    for m in &matches {
+        if m.record.seq <= accepted || m.record.seq <= old_seq {
+            continue;
+        }
+        let better = match &candidate {
+            None => true,
+            Some(c) => m.record.seq > c.seq,
+        };
+        if better {
+            candidate = Some(m.record.clone());
+        }
+    }
+
+    // Run the §6.4 gate only when we have both an installed record and a newer candidate.
+    let mut refused: Option<String> = None;
+    if let (Some(old_entry), Some(new_record)) = (&old, &candidate) {
+        if let Some(old_record) = &old_entry.record {
+            let policy = match &policy_path {
+                Some(p) => Some(crate::device::DevicePolicy::load(p).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            if let Err(e) = check_package_update(
+                old_record,
+                new_record,
+                &heads,
+                &author_trust,
+                None,
+                policy.as_ref(),
+            ) {
+                refused = Some(e);
+            }
+        }
+    }
 
     #[derive(Serialize)]
     struct UpdateOut {
@@ -2429,15 +2876,22 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
         package_name: String,
         accepted_seq: u64,
         equivocated: bool,
+        candidate_seq: Option<u64>,
+        update_available: bool,
+        refused: Option<String>,
     }
+    let equivocated = heads
+        .equivocations
+        .iter()
+        .any(|e| e.author_fingerprint == author_fp && e.package_name == name);
     let out = UpdateOut {
         author_fingerprint: author_fp.clone(),
         package_name: name.clone(),
         accepted_seq: accepted,
-        equivocated: heads
-            .equivocations
-            .iter()
-            .any(|e| e.author_fingerprint == author_fp && e.package_name == name),
+        equivocated,
+        candidate_seq: candidate.as_ref().map(|r| r.seq),
+        update_available: candidate.is_some() && refused.is_none(),
+        refused,
     };
     if json_out {
         println!(
@@ -2445,10 +2899,20 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
         );
     } else {
-        println!(
-            "{}/{} accepted_seq={} equivocated={}",
-            out.author_fingerprint, out.package_name, out.accepted_seq, out.equivocated
-        );
+        match (&out.candidate_seq, &out.refused) {
+            (None, _) => println!(
+                "{}/{} accepted_seq={} equivocated={} up-to-date",
+                out.author_fingerprint, out.package_name, out.accepted_seq, out.equivocated
+            ),
+            (Some(seq), Some(err)) => println!(
+                "{}/{} accepted_seq={} equivocated={} candidate={} refused: {err}",
+                out.author_fingerprint, out.package_name, out.accepted_seq, out.equivocated, seq
+            ),
+            (Some(seq), None) => println!(
+                "{}/{} accepted_seq={} equivocated={} candidate={} update-available",
+                out.author_fingerprint, out.package_name, out.accepted_seq, out.equivocated, seq
+            ),
+        }
     }
     Ok(())
 }
@@ -2460,6 +2924,8 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
 fn search_records(
     indexes: &[String],
     catalog_trust: &[TrustedPubKey],
+    heads: &mut HeadsState,
+    mirrors: &mut MirrorsState,
     mut pred: impl FnMut(&MatchedRecord) -> bool,
 ) -> Result<Vec<MatchedRecord>, String> {
     let mut out = Vec::new();
@@ -2498,6 +2964,8 @@ fn search_records(
             serde_json::from_slice(&snap_bytes).map_err(|e| format!("bad snapshot: {e}"))?;
         // verify_self runs on Deserialize already, but re-check defensively.
         snapshot.verify_self().map_err(|e| e.to_string())?;
+        // §6.2: ingest the verified head/snapshot into multi-head state.
+        ingest_catalog_snapshot(heads, mirrors, index, &head, &snapshot)?;
         for rec in snapshot.records {
             let m = MatchedRecord {
                 record: rec,
@@ -2542,10 +3010,10 @@ fn pkg_help() -> String {
         "  binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>... [--seq <n>]",
         "  binaric pkg catalog-export <catalog_dir> -o <static_dir>",
         "  binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
-        "  binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--cap <cap>]... [--author <fp>] [--name <pkg>] [--json]",
+        "  binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--cap <cap>]... [--author <fp>] [--name <pkg>] [--store <dir>] [--json]",
         "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
-        "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--policy <device.json>] [--json]",
+        "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
     ]
     .join("\n")
 }

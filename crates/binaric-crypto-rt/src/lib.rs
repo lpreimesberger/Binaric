@@ -24,6 +24,8 @@ pub const KEY_ALG_HMAC_SHA256: u16 = 3;
 
 pub const BUNDLE_SIG_CTX: &[u8] = b"binaric-bundle-v1";
 pub const RUNTIME_CRYPTO_CTX: &[u8] = b"binaric-crypto-v1";
+pub const PKG_RECORD_CTX: &[u8] = b"binaric-pkg-record-v1";
+pub const PKG_SNAPSHOT_CTX: &[u8] = b"binaric-pkg-snapshot-v1";
 
 pub fn alg_name(alg: u16) -> Option<&'static str> {
     match alg {
@@ -118,23 +120,60 @@ pub fn ed25519_verify(pk_bytes: &[u8], msg: &[u8], sig_bytes: &[u8]) -> bool {
     pk.verify_strict(msg, &sig).is_ok()
 }
 
-fn ed25519_bundle_domain_msg(bundle_id: &[u8; 32]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(BUNDLE_SIG_CTX.len() + 1 + 32);
-    msg.extend_from_slice(BUNDLE_SIG_CTX);
+fn ed25519_domain_msg(ctx: &[u8], digest: &[u8; 32]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(ctx.len() + 1 + 32);
+    msg.extend_from_slice(ctx);
     msg.push(0);
-    msg.extend_from_slice(bundle_id);
+    msg.extend_from_slice(digest);
     msg
 }
 
-pub fn sign_bundle_id(alg: u16, sk_bytes: &[u8], bundle_id: &[u8; 32]) -> Result<Vec<u8>, String> {
+/// Domain-parameterized digest signer. `ctx` MUST be `<= 255` bytes (FIPS 204 caps ML-DSA-87
+/// context strings at 255 bytes); longer contexts are rejected outright so that every signer
+/// agrees on the bound regardless of algorithm.
+pub fn sign_domain_digest(
+    alg: u16,
+    sk_bytes: &[u8],
+    ctx: &[u8],
+    digest: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    if ctx.len() > 255 {
+        return Err("signature domain context exceeds 255 bytes".to_string());
+    }
     match alg {
-        ALG_ML_DSA_87 => mldsa87_sign(sk_bytes, bundle_id, BUNDLE_SIG_CTX),
+        ALG_ML_DSA_87 => mldsa87_sign(sk_bytes, digest, ctx),
         ALG_ED25519 => {
-            let msg = ed25519_bundle_domain_msg(bundle_id);
+            let msg = ed25519_domain_msg(ctx, digest);
             ed25519_sign(sk_bytes, &msg)
         }
         other => Err(format!("unsupported signing algorithm id 0x{other:04x}")),
     }
+}
+
+/// Returns `Some(true)` for valid signatures, `Some(false)` for invalid signatures using a
+/// known algorithm, or `None` for unrecognized future algorithm IDs or oversized contexts.
+pub fn verify_domain_digest(
+    alg: u16,
+    pk_bytes: &[u8],
+    ctx: &[u8],
+    digest: &[u8; 32],
+    sig_bytes: &[u8],
+) -> Option<bool> {
+    if ctx.len() > 255 {
+        return None;
+    }
+    match alg {
+        ALG_ML_DSA_87 => Some(mldsa87_verify(pk_bytes, digest, sig_bytes, ctx)),
+        ALG_ED25519 => {
+            let msg = ed25519_domain_msg(ctx, digest);
+            Some(ed25519_verify(pk_bytes, &msg, sig_bytes))
+        }
+        _ => None,
+    }
+}
+
+pub fn sign_bundle_id(alg: u16, sk_bytes: &[u8], bundle_id: &[u8; 32]) -> Result<Vec<u8>, String> {
+    sign_domain_digest(alg, sk_bytes, BUNDLE_SIG_CTX, bundle_id)
 }
 
 /// Returns `Some(true)` for valid signatures, `Some(false)` for invalid signatures using a
@@ -145,19 +184,7 @@ pub fn verify_bundle_id(
     bundle_id: &[u8; 32],
     sig_bytes: &[u8],
 ) -> Option<bool> {
-    match alg {
-        ALG_ML_DSA_87 => Some(mldsa87_verify(
-            pk_bytes,
-            bundle_id,
-            sig_bytes,
-            BUNDLE_SIG_CTX,
-        )),
-        ALG_ED25519 => {
-            let msg = ed25519_bundle_domain_msg(bundle_id);
-            Some(ed25519_verify(pk_bytes, &msg, sig_bytes))
-        }
-        _ => None,
-    }
+    verify_domain_digest(alg, pk_bytes, BUNDLE_SIG_CTX, bundle_id, sig_bytes)
 }
 
 pub fn sha256_digest(msg: &[u8]) -> [u8; 32] {

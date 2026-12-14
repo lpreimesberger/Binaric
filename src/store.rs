@@ -37,7 +37,7 @@ pub enum StoreError {
     AmbiguousPrefix { prefix: String, count: usize },
     #[error("unsupported store hash format version {found} (expected {expected}); run `binaric store migrate`")]
     UnsupportedHashVersion { found: u32, expected: u32 },
-    #[error("store has both manifest.json and format.json (interrupted layout upgrade); re-run `binaric store upgrade-layout`")]
+    #[error("store has mixed or incomplete layout (manifest.json alongside format.json/names/, or orphaned names/ without format.json); run `binaric store upgrade-layout` or restore format.json")]
     MixedLayout,
     #[error("unsupported store layout {found} (expected 2)")]
     UnsupportedLayout { found: u32 },
@@ -174,13 +174,32 @@ impl Store {
         self.objects_dir().join(format!("{}.sexpr", hash.to_hex()))
     }
 
+    fn check_layout_consistency(&self) -> Result<(), StoreError> {
+        let has_format = self.format_path().exists();
+        let has_manifest = self.manifest_path().exists();
+        let has_names = self.names_dir().exists();
+        if has_manifest && (has_format || has_names) {
+            return Err(StoreError::MixedLayout);
+        }
+        if has_names && !has_format {
+            return Err(StoreError::MixedLayout);
+        }
+        Ok(())
+    }
+
     /// Reads `format.json`'s `write_sexpr_cache` flag (default true when the flag
     /// is absent, or when the store is v1 and has no `format.json`). Controls
     /// whether `put`/`migrate` write derived `.sexpr` sidecars beside `.bin`.
     fn write_sexpr_cache_enabled(&self) -> Result<bool, StoreError> {
+        self.check_layout_consistency()?;
         if self.format_path().exists() {
             let bytes = std::fs::read(self.format_path())?;
             let fmt: StoreFormat = serde_json::from_slice(&bytes)?;
+            if fmt.store_layout != STORE_LAYOUT_V2 {
+                return Err(StoreError::UnsupportedLayout {
+                    found: fmt.store_layout,
+                });
+            }
             Ok(fmt.write_sexpr_cache)
         } else {
             Ok(true)
@@ -350,7 +369,8 @@ impl Store {
     }
 
     pub fn get(&self, hash: SubgraphHash) -> Result<CommittedProgram, StoreError> {
-        if self.manifest_path().exists() || self.format_path().exists() {
+        if self.manifest_path().exists() || self.format_path().exists() || self.names_dir().exists()
+        {
             let _ = self.load_manifest()?;
         }
         let bin_path = self.bin_path(hash);
@@ -490,11 +510,9 @@ impl Store {
     }
 
     fn load_manifest_raw(&self) -> Result<Manifest, StoreError> {
+        self.check_layout_consistency()?;
         let has_format = self.format_path().exists();
         let has_manifest = self.manifest_path().exists();
-        if has_format && has_manifest {
-            return Err(StoreError::MixedLayout);
-        }
 
         let mut manifest = if has_format {
             let bytes = std::fs::read(self.format_path())?;
@@ -622,6 +640,9 @@ impl Store {
         if self.manifest_path().exists() {
             return Err(StoreError::AlreadyV1);
         }
+        if !self.format_path().exists() && self.names_dir().exists() {
+            return Err(StoreError::MixedLayout);
+        }
         if self.format_path().exists() {
             return Ok(());
         }
@@ -676,8 +697,19 @@ impl Store {
         }
 
         if has_format {
+            let bytes = std::fs::read(self.format_path())?;
+            let fmt: StoreFormat = serde_json::from_slice(&bytes)?;
+            if fmt.store_layout != STORE_LAYOUT_V2 {
+                return Err(StoreError::UnsupportedLayout {
+                    found: fmt.store_layout,
+                });
+            }
             // Already v2.
             return Ok(());
+        }
+
+        if self.names_dir().exists() {
+            return Err(StoreError::MixedLayout);
         }
 
         // Empty store: initialize v2 directly.
@@ -2011,5 +2043,58 @@ mod tests {
         assert_eq!(report.removed, vec![h1]);
         assert!(store.bin_path(h2).exists());
         assert!(!store.bin_path(h1).exists());
+    }
+
+    #[test]
+    fn mixed_layout_manifest_and_names_dir_rejected_and_recoverable() {
+        let tmp = TempStoreDir::new("mixed_manifest_names");
+        let store = Store::open(&tmp.path).unwrap();
+        let c = make_const_add_committed(11);
+        let h = store.put(&c).unwrap();
+        store.bind_name("fn_a", h).unwrap();
+
+        // Simulate an interrupted upgrade that created names/ before format.json.
+        std::fs::create_dir_all(store.names_dir()).unwrap();
+        std::fs::write(
+            store.names_dir().join("fn_a.ref"),
+            format!("{}\n", h.to_hex()),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.load_manifest(),
+            Err(StoreError::MixedLayout)
+        ));
+        assert!(matches!(store.get(h), Err(StoreError::MixedLayout)));
+        assert!(matches!(store.put(&c), Err(StoreError::MixedLayout)));
+
+        // upgrade_layout completes cleanly and removes manifest.json.
+        store.upgrade_layout().unwrap();
+        assert!(!store.manifest_path().exists());
+        assert!(store.format_path().exists());
+        assert_eq!(store.resolve_name("fn_a").unwrap(), h);
+    }
+
+    #[test]
+    fn orphaned_names_dir_without_format_rejected() {
+        let tmp = TempStoreDir::new("orphaned_names");
+        let store = Store::open(&tmp.path).unwrap();
+        let c = make_const_add_committed(12);
+        let h = store.put(&c).unwrap();
+
+        std::fs::create_dir_all(store.names_dir()).unwrap();
+        std::fs::write(
+            store.names_dir().join("fn_b.ref"),
+            format!("{}\n", h.to_hex()),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.load_manifest(),
+            Err(StoreError::MixedLayout)
+        ));
+        assert!(matches!(store.get(h), Err(StoreError::MixedLayout)));
+        assert!(matches!(store.put(&c), Err(StoreError::MixedLayout)));
+        assert!(matches!(store.init_v2(), Err(StoreError::MixedLayout)));
     }
 }

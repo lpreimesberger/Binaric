@@ -219,28 +219,35 @@ jobs:
           fetch-depth: 0
 
       - name: Fetch base ref
-        run: git fetch --no-tags origin "${{ github.base_ref }}"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git fetch --no-tags origin "$BASE_REF"
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Build trusted binaric from base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           set -euo pipefail
           rm -rf /tmp/binaric-base
           mkdir -p /tmp/binaric-base
-          git archive "origin/${{ github.base_ref }}" | tar -x -C /tmp/binaric-base
+          git archive "origin/$BASE_REF" | tar -x -C /tmp/binaric-base
           cd /tmp/binaric-base
           cargo build --release -p binaric
 
       - name: Semantic diff (markdown)
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          /tmp/binaric-base/target/release/binaric diff \
+          "$GITHUB_WORKSPACE/target/release/binaric" diff \
             --git-store examples/dogfood/.binaric \
             --format markdown \
-            "origin/${{ github.base_ref }}" HEAD > pr-diff.md
+            "origin/$BASE_REF" HEAD > pr-diff.md
           cat pr-diff.md
 
       - name: Upload pr-diff.md

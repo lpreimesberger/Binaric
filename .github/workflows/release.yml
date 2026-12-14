@@ -47,10 +47,11 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          base="${{ inputs.base }}"
-          base="${base:-0.1}"
+          base="${INPUT_BASE:-0.1}"
 
           # Largest existing `<base>+<N>` release name (N a plain integer).
           max=0
@@ -72,7 +73,7 @@ jobs:
           tag="$base+$((max + 1))"
 
           args=(release create "$tag" --target "$GITHUB_SHA" --generate-notes)
-          [ "${{ inputs.prerelease }}" = "true" ] && args+=(--prerelease)
+          [ "$INPUT_PRERELEASE" = "true" ] && args+=(--prerelease)
           gh "${args[@]}"
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -110,7 +111,7 @@ jobs:
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: aarch64-pc-windows-msvc

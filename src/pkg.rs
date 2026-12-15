@@ -13,6 +13,7 @@ use crate::hash::HASH_FORMAT_VERSION;
 use crate::ir::EffectMask;
 use crate::sexpr::format_type;
 use crate::store::{decode_history_name, encode_history_name, Store};
+use binaric_crypto_rt::tls::TlsConfig;
 use binaric_crypto_rt::{
     alg_name, sha256_digest, sign_domain_digest, verify_domain_digest, PKG_RECORD_CTX,
     PKG_SNAPSHOT_CTX,
@@ -2375,58 +2376,65 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
     let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
     let mut mirrors = load_mirrors(&store).map_err(|e| e.to_string())?;
-    let matches = search_records(&indexes, &catalog_trust, &mut heads, &mut mirrors, |rec| {
-        if let Some(a) = &author_filter {
-            if &rec.record.author.pubkey_sha256() != a {
-                return false;
-            }
-        }
-        if let Some(n) = &name_filter {
-            if &rec.record.name != n {
-                return false;
-            }
-        }
-        if let Some(csv) = &args_filter {
-            if !types_csv_match(&rec.record.root_signatures, true, csv) {
-                return false;
-            }
-        }
-        if let Some(csv) = &results_filter {
-            if !types_csv_match(&rec.record.root_signatures, false, csv) {
-                return false;
-            }
-        }
-        if !effects_filter.is_empty() {
-            if effect_pure_only {
-                if rec.record.effects != EffectMask::PURE {
+    let matches = search_records(
+        &indexes,
+        &catalog_trust,
+        &mut heads,
+        &mut mirrors,
+        None,
+        |rec| {
+            if let Some(a) = &author_filter {
+                if &rec.record.author.pubkey_sha256() != a {
                     return false;
                 }
-            } else if !rec.record.effects.contains(effect_mask) {
+            }
+            if let Some(n) = &name_filter {
+                if &rec.record.name != n {
+                    return false;
+                }
+            }
+            if let Some(csv) = &args_filter {
+                if !types_csv_match(&rec.record.root_signatures, true, csv) {
+                    return false;
+                }
+            }
+            if let Some(csv) = &results_filter {
+                if !types_csv_match(&rec.record.root_signatures, false, csv) {
+                    return false;
+                }
+            }
+            if !effects_filter.is_empty() {
+                if effect_pure_only {
+                    if rec.record.effects != EffectMask::PURE {
+                        return false;
+                    }
+                } else if !rec.record.effects.contains(effect_mask) {
+                    return false;
+                }
+            }
+            if !caps_filter.is_empty()
+                && !caps_filter
+                    .iter()
+                    .all(|c| rec.record.entry_caps.iter().any(|e| e == c))
+            {
                 return false;
             }
-        }
-        if !caps_filter.is_empty()
-            && !caps_filter
-                .iter()
-                .all(|c| rec.record.entry_caps.iter().any(|e| e == c))
-        {
-            return false;
-        }
-        if let Some(q) = &query {
-            let q = q.to_lowercase();
-            let hay = format!(
-                "{} {} {}",
-                rec.record.name,
-                rec.record.summary,
-                rec.record.author.pubkey_sha256()
-            )
-            .to_lowercase();
-            if !hay.contains(&q) {
-                return false;
+            if let Some(q) = &query {
+                let q = q.to_lowercase();
+                let hay = format!(
+                    "{} {} {}",
+                    rec.record.name,
+                    rec.record.summary,
+                    rec.record.author.pubkey_sha256()
+                )
+                .to_lowercase();
+                if !hay.contains(&q) {
+                    return false;
+                }
             }
-        }
-        true
-    })?;
+            true
+        },
+    )?;
     save_heads(&store, &heads).map_err(|e| e.to_string())?;
     save_mirrors(&store, &mirrors).map_err(|e| e.to_string())?;
 
@@ -2498,11 +2506,12 @@ fn fetch_bundle_from_origins(
     origins: &[String],
     record: &SignedPackageRecord,
     mirrors_state: &mut MirrorsState,
+    tls_cfg: Option<&TlsConfig>,
 ) -> Result<(Vec<u8>, String), String> {
     let rel = format!("bundles/{}.bnr", hex32_lower(&record.bundle_id));
     for origin in origins {
         let entry = mirrors_state.mirrors.entry(origin.clone()).or_default();
-        match crate::pkg_http::fetch_bytes(origin, &rel, MAX_BUNDLE_BYTES, None) {
+        match crate::pkg_http::fetch_bytes(origin, &rel, MAX_BUNDLE_BYTES, tls_cfg) {
             Ok(bytes) => match Bundle::from_bytes(&bytes) {
                 Ok(b) if b.bundle_id == record.bundle_id => {
                     entry.last_error = None;
@@ -2534,6 +2543,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     let mut namespace: Option<String> = None;
     let mut allow_unsigned = false;
     let mut policy_path: Option<PathBuf> = None;
+    let mut tls_ca_path: Option<PathBuf> = None;
     let mut config_path = PathBuf::from(".binaric/pkg-config.json");
 
     let mut i = 0usize;
@@ -2603,6 +2613,13 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
                 ));
                 i += 2;
             }
+            "--tls-ca" => {
+                tls_ca_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--tls-ca requires a PEM path".to_string())?,
+                ));
+                i += 2;
+            }
             "--config" => {
                 config_path = PathBuf::from(
                     args.get(i + 1)
@@ -2647,6 +2664,18 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
 
     let catalog_trust = load_trusted_keys(&catalog_trust_paths)?;
 
+    // Extra TLS trust root for a private CA (tests, self-hosted mirrors). `--tls-ca` supplies a
+    // PEM; `None` keeps the system Mozilla roots.
+    let tls_cfg = match &tls_ca_path {
+        Some(path) => {
+            let mut cfg = TlsConfig::new();
+            cfg.add_ca_pem_file(&path.to_string_lossy())
+                .map_err(|e| format!("--tls-ca: {e}"))?;
+            Some(cfg)
+        }
+        None => None,
+    };
+
     let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
     let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
     let mut mirrors_state = load_mirrors(&store).map_err(|e| e.to_string())?;
@@ -2659,6 +2688,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
             &catalog_trust,
             &mut heads,
             &mut mirrors_state,
+            tls_cfg.as_ref(),
             |rec| rec.record.bundle_id == bid,
         )?
     } else {
@@ -2670,6 +2700,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
             &catalog_trust,
             &mut heads,
             &mut mirrors_state,
+            tls_cfg.as_ref(),
             |rec| {
                 rec.record.author.pubkey_sha256() == author_fp
                     && rec.record.name == name
@@ -2719,7 +2750,12 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     if origins.is_empty() {
         return Err("no --mirror or --index configured to fetch the bundle".to_string());
     }
-    let fetched = fetch_bundle_from_origins(&origins, &chosen.record, &mut mirrors_state);
+    let fetched = fetch_bundle_from_origins(
+        &origins,
+        &chosen.record,
+        &mut mirrors_state,
+        tls_cfg.as_ref(),
+    );
     save_mirrors(&store, &mirrors_state).map_err(|e| e.to_string())?;
     let (bytes, served_by) = fetched?;
     let served_by = Some(served_by);
@@ -2885,6 +2921,7 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
             &catalog_trust,
             &mut heads,
             &mut mirrors,
+            None,
             |_| false,
         )?;
         save_heads(&store, &heads).map_err(|e| e.to_string())?;
@@ -3026,6 +3063,7 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
         &catalog_trust,
         &mut heads,
         &mut mirrors,
+        None,
         |rec| rec.record.author.pubkey_sha256() == author_fp && rec.record.name == name,
     )?;
     save_heads(&store, &heads).map_err(|e| e.to_string())?;
@@ -3076,7 +3114,8 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
                     if origins.is_empty() {
                         origins = config.indexes.clone();
                     }
-                    let fetched = fetch_bundle_from_origins(&origins, &m.record, &mut mirrors);
+                    let fetched =
+                        fetch_bundle_from_origins(&origins, &m.record, &mut mirrors, None);
                     save_mirrors(&store, &mirrors).map_err(|e| e.to_string())?;
                     match fetched.and_then(|(bytes, _)| {
                         let b = Bundle::from_bytes(&bytes).map_err(|e| e.to_string())?;
@@ -3199,13 +3238,15 @@ fn search_records(
     catalog_trust: &[TrustedPubKey],
     heads: &mut HeadsState,
     mirrors: &mut MirrorsState,
+    tls_cfg: Option<&TlsConfig>,
     mut pred: impl FnMut(&MatchedRecord) -> bool,
 ) -> Result<Vec<MatchedRecord>, String> {
     let mut out = Vec::new();
     for index in indexes {
         // 1. Fetch + parse the head. A broken index is faulted; the search moves on.
         let head_bytes =
-            match crate::pkg_http::fetch_bytes(index, "catalog/head.json", MAX_HEAD_BYTES, None) {
+            match crate::pkg_http::fetch_bytes(index, "catalog/head.json", MAX_HEAD_BYTES, tls_cfg)
+            {
                 Ok(b) => b,
                 Err(e) => {
                     fault_index(mirrors, index, false, format!("head fetch failed: {e}"));
@@ -3246,7 +3287,7 @@ fn search_records(
         //    fingerprints) and bind it to the trusted head.
         let snap_rel = format!("catalog/{}.json", hex32_lower(&head.snapshot_hash));
         let snap_bytes =
-            match crate::pkg_http::fetch_bytes(index, &snap_rel, MAX_BUNDLE_BYTES, None) {
+            match crate::pkg_http::fetch_bytes(index, &snap_rel, MAX_BUNDLE_BYTES, tls_cfg) {
                 Ok(b) => b,
                 Err(e) => {
                     fault_index(mirrors, index, false, format!("snapshot fetch failed: {e}"));
@@ -3325,7 +3366,7 @@ fn pkg_help() -> String {
         "  binaric pkg catalog-export <catalog_dir> -o <static_dir>",
         "  binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--cap <cap>]... [--author <fp>] [--name <pkg>] [--store <dir>] [--json]",
-        "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
+        "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--tls-ca <ca.pem>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
         "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
     ]
@@ -3416,8 +3457,12 @@ mod tests {
         SubgraphHash, Type,
     };
     use crate::store::Store;
+    use binaric_crypto_rt::tls::TlsSession;
     use binaric_crypto_rt::{ed25519_keygen, mldsa87_keygen, ALG_ED25519, ALG_ML_DSA_87};
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::thread;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3986,6 +4031,7 @@ mod tests {
             &[],
             &mut heads,
             &mut mirrors,
+            None,
             |_| true,
         )
         .unwrap();
@@ -4005,6 +4051,7 @@ mod tests {
             &[trusted(&catalog_author)],
             &mut heads,
             &mut mirrors,
+            None,
             |_| true,
         )
         .unwrap();
@@ -4710,6 +4757,7 @@ mod tests {
             &[trusted(&cat)],
             &mut heads,
             &mut mirrors,
+            None,
             |_| true,
         )
         .unwrap();
@@ -4745,6 +4793,7 @@ mod tests {
             &[trusted(&cat)],
             &mut heads,
             &mut mirrors,
+            None,
             |_| true,
         )
         .unwrap();
@@ -4785,6 +4834,7 @@ mod tests {
             &[trusted(&cat)],
             &mut heads,
             &mut mirrors,
+            None,
             |_| true,
         )
         .unwrap();
@@ -5389,6 +5439,363 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = (catalog_sk_file, catalog_pk_file);
+    }
+
+    fn clang_available() -> bool {
+        Command::new("clang").arg("--version").output().is_ok()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    struct Pki {
+        ca_pem: String,
+        cert_pem: String,
+        key_pem: String,
+    }
+
+    /// Mint a throwaway CA + leaf cert for `name` (loopback TLS test mirror).
+    fn pki(name: &str) -> Pki {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "test ca");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        Pki {
+            ca_pem: ca.pem(),
+            cert_pem: leaf.pem(),
+            key_pem: leaf_key.serialize_pem(),
+        }
+    }
+
+    /// Loopback HTTPS server serving `routes` (exact request path -> body) over `conns`
+    /// connections. Returns the bound port and a handle that records the request paths seen.
+    fn spawn_https_router(
+        p: &Pki,
+        routes: Vec<(String, Vec<u8>)>,
+        conns: usize,
+    ) -> (u16, thread::JoinHandle<Vec<String>>) {
+        let mut sc = TlsConfig::new();
+        sc.set_identity_pem(p.cert_pem.as_bytes(), p.key_pem.as_bytes())
+            .unwrap();
+        let cfg = sc.server_config().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..conns {
+                let (mut s, _) = match l.accept() {
+                    Ok(x) => x,
+                    Err(_) => return seen,
+                };
+                let mut sess = match TlsSession::server(&cfg) {
+                    Ok(x) => x,
+                    Err(_) => return seen,
+                };
+                if sess.handshake(&mut s).is_err() {
+                    return seen;
+                }
+                let mut req = Vec::new();
+                loop {
+                    match sess.read(&mut s, 4096) {
+                        Ok(data) => {
+                            if data.is_empty() {
+                                break;
+                            }
+                            req.extend_from_slice(&data);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return seen,
+                    }
+                }
+                let line = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                seen.push(path.clone());
+                let body = routes
+                    .iter()
+                    .find(|r| r.0 == path)
+                    .map(|r| r.1.clone())
+                    .unwrap_or_default();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sess.write(&mut s, head.as_bytes());
+                let _ = sess.write(&mut s, &body);
+                sess.close(&mut s);
+            }
+            seen
+        });
+        (port, h)
+    }
+
+    /// End-to-end pkg pipeline over loopback **HTTPS**, then a caller compiled to a native ELF
+    /// that invokes the imported package function (a `bytes -> bytes` `Buf`-primop library fn,
+    /// exercising Claude's LLVM lowering together with Deep's pkg code path).
+    #[test]
+    fn pkg_end_to_end_https_native_elf_buf_lowering() {
+        let dir = temp_dir("e2e-https-native");
+
+        // 1. Producer keypairs (author signs bundle + record; catalog signs head).
+        let (author_sk_file, author_pk_file) =
+            write_keypair_files(&dir.join("author"), ALG_ED25519).unwrap();
+        let _ = write_keypair_files(&dir.join("catalog"), ALG_ED25519).unwrap();
+        let (alg, pubkey, seckey) = author_sk_file.decoded_keys().unwrap();
+
+        // 2. Project build: a `bytes -> bytes` uppercase library fn built on `Buf` primops.
+        let upper_src = r#"(program [] ((%in bytes)) -> (bytes)
+  (%n (prim bytes_len %in))
+  (%k0 (const i64 0))
+  (%b0 (prim buf_of_bytes %in))
+  (%has (prim lt %k0 %n))
+  (%res
+    (gamma %has ((%g_b buf %b0) (%g_in bytes %in) (%g_n i64 %n)) -> (bytes)
+      (branch false ((%f_b buf) (%f_in bytes) (%f_n i64)) -> (bytes)
+        (%f_out (prim buf_freeze %f_b))
+        (results %f_out))
+      (branch true ((%t_b buf) (%t_in bytes) (%t_n i64)) -> (bytes)
+        (%z (const i64 0))
+        ((%l_b %l_in %l_n %l_i)
+          (theta ((%b buf %t_b) (%in_v bytes %t_in) (%n_v i64 %t_n) (%i_v i64 %z))
+            (%k1 (const i64 1))
+            (%k32 (const i64 32))
+            (%k96 (const i64 96))
+            (%k123 (const i64 123))
+            ((%b_g %ok %x) (prim buf_get %b %i_v))
+            (%gt (prim lt %k96 %x))
+            (%lt (prim lt %x %k123))
+            (%is (prim and %gt %lt))
+            (%y
+              (if %is
+                (then (%u (prim sub %x %k32)) (results %u))
+                (else (results %x))))
+            ((%b_s %ok2) (prim buf_set %b_g %i_v %y))
+            (%next (prim add %i_v %k1))
+            (%cont (prim lt %next %n_v))
+            (results %cont %b_s %in_v %n_v %next)))
+        (%t_out (prim buf_freeze %l_b))
+        (results %t_out))))
+  (results %res))"#;
+        let project = dir.join("project");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("upper.sexpr"), upper_src).unwrap();
+        let store1 = Store::open(project.join(".binaric")).unwrap();
+        crate::project::project_import_dir(&src, &store1).unwrap();
+
+        let manifest = crate::project::ProjectManifest {
+            schema_version: 1,
+            name: "producer".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("upper".to_string(), "upper".to_string())]),
+            targets: BTreeMap::from([(
+                "bundle".to_string(),
+                crate::project::ProjectTarget {
+                    kind: crate::project::ProjectTargetKind::Bundle,
+                    roots: vec!["upper".to_string()],
+                    root: None,
+                    out: Some("out.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+        };
+        crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
+        let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
+
+        // 3. Bundle sign + 4. pkg record + 5. catalog-add + 6. catalog-export.
+        let (signed_bnr, _) =
+            Bundle::sign_bundle_bytes(&unsigned_bnr, alg, &pubkey, &seckey).unwrap();
+        let bnr_path = dir.join("signed.bnr");
+        std::fs::write(&bnr_path, &signed_bnr).unwrap();
+
+        let rec_path = dir.join("pkg.pkg.json");
+        cmd_pkg(&args_of(&[
+            "record",
+            &s(&bnr_path),
+            "--key",
+            &s(&dir.join("author.bkey.json")),
+            "--name",
+            "pkg",
+            "--seq",
+            "1",
+            "-o",
+            &s(&rec_path),
+        ]))
+        .unwrap();
+
+        let catalog = dir.join("catalog");
+        cmd_pkg(&args_of(&[
+            "catalog-add",
+            &s(&catalog),
+            "--record",
+            &s(&rec_path),
+            "--bundle",
+            &s(&bnr_path),
+            "--catalog-key",
+            &s(&dir.join("catalog.bkey.json")),
+            "--author-trust",
+            &s(&dir.join("author.bpub.json")),
+        ]))
+        .unwrap();
+
+        let mirror = dir.join("mirror");
+        cmd_pkg(&args_of(&[
+            "catalog-export",
+            &s(&catalog),
+            "-o",
+            &s(&mirror),
+        ]))
+        .unwrap();
+
+        // Serve the exported static layout over loopback HTTPS with a private CA.
+        let p = pki("localhost");
+        let mut routes = Vec::new();
+        for entry in std::fs::read_dir(mirror.join("catalog")).unwrap() {
+            let entry = entry.unwrap();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            routes.push((
+                format!("/catalog/{fname}"),
+                std::fs::read(entry.path()).unwrap(),
+            ));
+        }
+        for entry in std::fs::read_dir(mirror.join("bundles")).unwrap() {
+            let entry = entry.unwrap();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            routes.push((
+                format!("/bundles/{fname}"),
+                std::fs::read(entry.path()).unwrap(),
+            ));
+        }
+        let conns = routes.len();
+        let (port, server) = spawn_https_router(&p, routes, conns);
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, &p.ca_pem).unwrap();
+        let origin = format!("https://localhost:{port}");
+
+        // 7. pkg get into a fresh store over HTTPS, trusting only the private CA.
+        let store2_dir = dir.join("consumer-store");
+        let author_fp = author_pk_file.pubkey_sha256.clone();
+        cmd_pkg(&args_of(&[
+            "get",
+            &format!("{author_fp}/pkg"),
+            "--index",
+            &origin,
+            "--catalog-trust",
+            &s(&dir.join("catalog.bpub.json")),
+            "--trust",
+            &s(&dir.join("author.bpub.json")),
+            "--tls-ca",
+            &s(&ca_path),
+            "--namespace",
+            "pkg",
+            "--store",
+            &s(&store2_dir),
+        ]))
+        .unwrap();
+
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen.len(),
+            conns,
+            "server should serve exactly {conns} requests"
+        );
+        assert!(seen.iter().any(|p| p == "/catalog/head.json"));
+        assert!(seen
+            .iter()
+            .any(|p| p.starts_with("/catalog/") && p.ends_with(".json")));
+        assert!(seen.iter().any(|p| p.starts_with("/bundles/")));
+
+        // 8. Caller invokes the imported `pkg/upper` (bytes -> bytes) and the result matches the
+        //    interpreter, then again as a native ELF compiled with the Buf LLVM lowering.
+        let store2 = Store::open(&store2_dir).unwrap();
+        let upper_h = store2.resolve_name("pkg/upper").unwrap();
+
+        let mut caller =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::Bytes], vec![Type::Bytes]);
+        let body = caller.body;
+        caller.nodes.clear();
+        let call_id = NodeId(0);
+        caller.nodes.insert(
+            call_id,
+            Node {
+                id: call_id,
+                region: body,
+                kind: NodeKind::Call {
+                    target: upper_h,
+                    arg_types: vec![Type::Bytes],
+                    result_types: vec![Type::Bytes],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(body, 0)],
+            },
+        );
+        let reg = caller.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![call_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(call_id, 0)];
+        let caller_committed = canonicalize_and_hash(&caller).unwrap();
+        store2.put(&caller_committed).unwrap();
+
+        let input: Vec<u8> = b"hello, binaric!".to_vec();
+        let expected: Vec<u8> = b"HELLO, BINARIC!".to_vec();
+        let results = crate::interp::exec_with_resolver(
+            &caller_committed,
+            vec![crate::interp::HostArg::Bytes(input.clone())],
+            &mut crate::interp::RecordingHost::default(),
+            &store2,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(
+            results,
+            vec![crate::interp::HostResult::Bytes(expected.clone())]
+        );
+
+        if !clang_available() {
+            eprintln!("skipping native ELF in pkg e2e: clang not found");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let elf = dir.join("caller.elf");
+        crate::llvm::compile_to_native(&caller_committed, &store2, &elf)
+            .unwrap_or_else(|e| panic!("native compile of pkg caller: {e}"));
+        let cli = format!("#x\"{}\"", hex(&input));
+        let out = Command::new(&elf).arg(&cli).output().unwrap();
+        assert!(
+            out.status.success(),
+            "native caller stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let got = stdout
+            .trim()
+            .strip_prefix("#x\"")
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap();
+        let got_bytes: Vec<u8> = (0..got.len() / 2)
+            .map(|i| u8::from_str_radix(&got[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        assert_eq!(got_bytes, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Fixture: installed seq 1 ("add", pure) in `store`, plus a catalog serving `recs`.

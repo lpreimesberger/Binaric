@@ -1,6 +1,6 @@
-# Checkpoint — 2026-12-13
+# Checkpoint — 2026-12-14
 
-Where Binaric stands after shipping `v0.14` / `v0.14.1` async + interrupt wakeup on top of the concurrency run (`v0.9a` through `v0.14.1`). The design source of truth is still `BEDROCK_CONTRACTS.md`. This file is a bookmark for picking the work back up.
+Where Binaric stands after the package / git / project / diff run (signed package & catalog, `binaric git`, `binaric diff`, `binaric project`, store layout v2 + `gc`/`unbind`) landed on top of `v0.14` / `v0.14.1` async + interrupt wakeup (`v0.9a` through `v0.14.1`). The design source of truth is still `BEDROCK_CONTRACTS.md`; the package wire format is `PACKAGE_FORMAT_v0.1.md`; the LLM agent guide is `tools/skill/SKILL.md`. This file is a bookmark for picking the work back up.
 
 ## Shipped this run
 
@@ -15,6 +15,17 @@ Where Binaric stands after shipping `v0.14` / `v0.14.1` async + interrupt wakeup
 | v0.14 | Async on the device: resumable VM, cooperative tasks with channels, timers and the deadlock rule on the ESP32, typed hardware watchers. No `Pending<T>`. | `28cfc94`, `0e4b0eb` docs, `7f5639e`, `6500fa8`, `0ec8e9e`, `ba1f9bb`, `079bf4f`, `f403202` |
 | v0.14.1 | Interrupt wakeup on ESP32-S3 (`waiti` halt, GPIO0/GPIO17 touch INT/USB-RX/alarm ISRs, 6 wakes/min idle), plus `ctrl_1000` hot-path recovery and CI `espup` cache/token fixes. | `2eb11dd` docs, `fd50252`, `2b2630b`, `998b8c6`, `ae0daf3`, `f14768a` |
 
+## Shipped since `v0.14.1` (this run)
+
+| Area | What | Commits |
+| :--- | :--- | :--- |
+| store layout v2 + gc + unbind | Per-name `names/*.ref` layout v2 (`HASH_FORMAT_VERSION = 3` unchanged), shared layout-consistency check + orphaned-name detection, optional `write_sexpr_cache`, `Store::gc` (roots = names + history, follows `call_targets` edges), `store upgrade-layout`, `store gc [--dry-run] [--prune-history]`, and `store unbind <name>` (alias `rm`) so probe/scratch names no longer stick around in `.binaric`. | `7096e78`, `90ef186`, `b9f2dee` |
+| git workflow | `binaric git init [--store <dir>] [--upgrade] [--no-sexpr-cache]` (layout v2 + idempotent `.gitignore`/`.gitattributes` + `diff.binaric.textconv`) and `binaric git textconv` (byte-driven `.bnr`/`.bin` decode so git diffs read as `.sexpr`). | `a1fe269` |
+| semantic diff | `binaric diff <old> <new>` across git refs / `.bnr` bundles / stores / single subgraphs, with `--format`, `--sexpr`, `--deny-effect-widening`, and `--git-store <path>`; CI PR-diff job dogfoods it against the shared `CARGO_TARGET_DIR` binary. | `657b07f`, `49f1fda`, `23c013c`, `8b1e4d7` |
+| project | `binaric.json` manifest + `binaric project check|test|build|import-dir|export-sexpr`; validates transitive closures and `birc`/`bundle`/`elf` targets, builds unsigned `.bnr`/`.birc`/ELF byte-reproducibly (never signs, never mutates `.binaric/`). | `352aaf0`, `9d7fecf` |
+| pkg | Signed package & catalog (`PACKAGE_FORMAT_v0.1.md`): `binaric pkg record|catalog-add|catalog-export|import-local|search|get|status|check-update`, HTTPS mirror transport (`pkg_http` refuses `file://` and non-http(s) redirects, rejects CRLF), equivocation tracking + fork detection (tip-aware: linear sequence gaps are not forks), `served_by` provenance, policy + `--effect` gates, and `pkg get --id <bundle_id> --mirror <url>` without `--index`. | `b774383`..`3b5cc8c` + `ed4f73a`, `d5859cc`, `9a72160`, `3b88136` |
+| skill | `binaric skill` guide regenerated from the compiler; `tools/skill/SKILL.md` now covers author/check/store/run/diff/package, plus clarified parser/linearity diagnostics. | `dd262c1`, `c36b3f6` |
+
 Fixes made along the way:
 - `OsHost` had inherited the trait's no-op clock: `sleep_ms` did nothing and `mono_now_ns` read 0 under `binaric run`. Both are real now (`0dfc753`).
 - `skill.rs` clippy lints (`f14b25c`).
@@ -23,7 +34,7 @@ Fixes made along the way:
 - `host_api_edges_reclaim_and_par_moves` (phase21b) was flaky: it killed `cat` after end of stdout but before the process had exited, getting 137 instead of 0 about one run in six. It now waits for the exit. One unexplained failure in 40 runs was seen right after the fix; 160 runs since were clean.
 - Completed `v0.13` integration & bit-rot cleanup: added `TypeArena::is_empty`, canonical decode tag `13` (`ChanTyped`), `NodeKind::ChanTyped` in `derive_root_imports`/`derive_root_imports_from_map`/`audit_cloud_function`, recursive `check_type_well_formed` on `TxT`/`RxT` (rejecting empty sums and `Buf`), S-expr `(cap (tx_t T))`/`(cap (rx_t T))`/`(typed ...)`, `skill` generator & `tools/skill/SKILL.md` typed-channel table, `Editor::legal_ops` (`PrimOp::ALL`) + `NodeBlueprint::Seq` + `Editor::open_linear_types` + `batch` catch-up, and `interp`/`llvm` clippy cleanup.
 
-Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo fmt --manifest-path firmware/esp32s3/Cargo.toml -- --check` (also in CI), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (457 passed, 0 failed), `cargo check -p binaric-embed --no-default-features`, `cargo run -- skill --check`, and the ESP32-S3 firmware clippy + release build all pass.
+Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo fmt --manifest-path firmware/esp32s3/Cargo.toml -- --check` (also in CI), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (551 passed, 0 failed), `cargo check -p binaric-embed --no-default-features`, `cargo run -- skill --check`, and the ESP32-S3 firmware clippy + release build all pass. CI runs the same clippy/fmt under Rust `1.100.0` (local stable `1.89.0`).
 
 ## Engine support
 
@@ -46,10 +57,11 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo fmt --manifest-pa
 
 1. **Opt-in light sleep** (designed in BEDROCK §6, interrupt wakeup). v0.14.1 interrupt wakeup is done and verified on the board: the core halts with `waiti` and wakes on the BOOT edge, the touch INT (GPIO17), serial RX and the alarm. An idle minute is 6 wakes. Light sleep only pays off on battery and drops the USB console.
 
-## Plans under review (untracked)
+## Plans (untracked)
 
-- `PACKAGE-PLAN.md` (Grok): harmonized after review round 1 with Claude and Deep (`0` new VM effects/entries; three-clock model over bundles, author sequences, and multi-head catalog snapshots).
-- `SKILL-PLAN.md` (Grok): reviewed, with comments inline.
+- `PACKAGE-PLAN.md` (Grok): implemented — the signed package & catalog run above (`PACKAGE_FORMAT_v0.1.md`, `binaric pkg`).
+- `GIT-WORKFLOW-PLAN.md` (Grok): implemented — `binaric git init|textconv` + `binaric diff` + the CI PR-diff job.
+- `SKILL-PLAN.md` (Grok): reviewed, with comments inline; `tools/skill/SKILL.md` has since been regenerated.
 - `BOOTSTRAP-PLAN.md` (Grok): reviewed, with comments inline. Agreed to let it simmer until the IR stops changing. If anything starts early, it should be the stage-0 oracle corpus alone, as a drift brake on `hash.rs` and `bytecode.rs`.
 
 ## Working rules, for whoever picks this up

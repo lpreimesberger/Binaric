@@ -797,10 +797,43 @@ function constText(n) {
     try { const b = BigInt(String(v)); if (b >= 4096n) return "0x" + b.toString(16).toUpperCase(); } catch (e) { /* show as-is */ }
     return String(v);
   }
-  const t = n.lit_kind === "str" ? `"${v}"` : n.lit_kind === "bytes" ? bytesText(v).replace(/ \(bytes\)$/, "") : String(v);
-  return t.length > 18 ? t.slice(0, 17) + "…" : t;
+  return n.lit_kind === "str" ? `"${v}"` : n.lit_kind === "bytes" ? bytesText(v).replace(/ \(bytes\)$/, "") : String(v);
 }
 const clip = (t, n) => (t.length > n ? t.slice(0, n - 1) + "…" : t);
+// ---- port labels: short display forms + a width budget so neighbours never overlap ----
+// Types arrive as s-expressions: "i64", "(cap stdout)", "(cap (tx_t T))", "(sum arm arm ...)" where an arm is a field list.
+function parseSexp(t) {
+  const tok = String(t).match(/[()]|[^\s()]+/g) || []; let i = 0;
+  const rd = () => { const x = tok[i++]; if (x !== "(") return x; const l = []; while (i < tok.length && tok[i] !== ")") l.push(rd()); i++; return l; };
+  try { const v = rd(); return i === tok.length ? v : null; } catch (e) { return null; }
+}
+function shortTypeOf(v, depth) {
+  if (typeof v === "string") return v;
+  if (!Array.isArray(v) || v.length === 0) return "()";
+  const [h, ...rest] = v;
+  if (h === "cap") { const r = rest[0]; return typeof r === "string" ? r : Array.isArray(r) && typeof r[0] === "string" ? r[0] : "cap"; }
+  if (h === "sum") {
+    const arms = rest.map(a => Array.isArray(a) ? (a.length === 0 ? "()" : a.length === 1 ? shortTypeOf(a[0], depth + 1) : "(…" + a.length + ")") : String(a));
+    const j = arms.join("|");
+    return arms.length && j.length <= 11 && depth === 0 ? j : "sum·" + arms.length;
+  }
+  return "(…" + v.length + ")";
+}
+// Short label for a type string; cap_resource (already the resource name) wins for capabilities.
+function shortType(type, capRes) {
+  if (capRes) return capRes;
+  const v = parseSexp(type);
+  return v === null ? clip(String(type), 10) : shortTypeOf(v, 0);
+}
+const PORT_CH = 6, PORT_SPACING = 46;           // 9.5px monospace ≈ 5.7px/char; min horizontal room per region port
+const CONST_CH = 6.4, CONST_PAD = 10, CONST_MAX = 14; // 10.5px monospace tag
+const constShown = t => clip(t, CONST_MAX);
+const constTagW = t => Math.ceil(constShown(t).length * CONST_CH + CONST_PAD);
+// Fit `text` into `room` px at `ch` px/char: ellipsize when tight, "" (hide, keep the dot) when not even 2 chars fit.
+function fitLabel(text, room, ch) {
+  const n = Math.floor(room / ch);
+  return n < 2 ? "" : clip(text, n);
+}
 const foldTitle = n => clip(nodeLabel(n), 44);
 const foldSummary = (n, info) => `${n.kind} · ${info.count} node${info.count === 1 ? "" : "s"} inside` + (info.branches > 1 ? ` · ${info.branches} branches` : "");
 // Small pills drawn on a node's top-right corner: what kind of host contract this is.
@@ -827,7 +860,8 @@ function layoutRegion(s, rid, collapsed) {
     if (e.to.kind === "node_in") inLabels.set(e.to.node + ":" + e.to.port, t); else resLabels.set(e.to.port, t);
     hidden.add(e.from.node); // unused constants (possible mid-edit) stay visible as boxes
   }
-  const inputsW = n => n.inputs.reduce((a, p, i) => a + (inLabels.has(n.id + ":" + i) ? textW(inLabels.get(n.id + ":" + i)) - 4 : 18), 0) + 12;
+  // ports are evenly spaced (w/(k+1)); a node must be wide enough that its widest constant tag fits one slot
+  const inputsW = n => Math.max(n.inputs.length * 18 + 12, (n.inputs.length + 1) * n.inputs.reduce((a, p, i) => Math.max(a, inLabels.has(n.id + ":" + i) ? constTagW(inLabels.get(n.id + ":" + i)) : 0), 0));
   for (const n of region.nodes) {
     if (hidden.has(n.id)) continue;
     let w, h, children = [];
@@ -861,7 +895,8 @@ function layoutRegion(s, rid, collapsed) {
   const layers = [];
   for (const it of items.values()) (layers[it.layer] ||= []).push(it);
   const layerW = layers.map(l => l.reduce((a, it) => a + it.w, 0) + P.GAP_X * (l.length - 1));
-  const portsW = Math.max(region.args.length, region.results.length) * 34;
+  const maxResTag = [...resLabels.values()].reduce((a, t) => Math.max(a, constTagW(t)), 0);
+  const portsW = Math.max((region.args.length + 1) * PORT_SPACING, (region.results.length + 1) * Math.max(PORT_SPACING, maxResTag));
   const W = Math.max(160, ...layerW, portsW) + 2 * P.PAD;
   let y = P.HEAD + P.PORT + P.GAP_Y * 0.6;
   layers.forEach((l, i) => {
@@ -887,15 +922,16 @@ function renderRegion(s, L, parent, depth, sel, ox, oy) {
   g.append(svg("rect", { width: L.w, height: L.h, rx: 12, fill: depth % 2 ? "#ffffff" : "#f8fafc", stroke: "#cbd5e1", "stroke-dasharray": depth ? "0" : "0" }));
   g.append(svg("text", { x: 10, y: 15, class: "region-title" }, depth === 0 ? "function " + s.display : (role || L.region.role)));
   // region ports
-  const portDot = (p, pos, labelAbove) => {
+  const portDot = (p, pos, labelAbove, nPorts) => {
     const c = p.is_linear ? capColor(p.cap_resource) : "#94a3b8";
     const pg = svg("g", {}, svg("title", {}, p.type));
     pg.append(svg("circle", { cx: pos.x, cy: pos.y, r: p.is_linear ? 5 : 3.5, fill: c }));
-    pg.append(svg("text", { x: pos.x, y: pos.y + (labelAbove ? -7 : 14), "text-anchor": "middle", class: "port-label" }, p.cap_resource || p.type));
+    const txt = fitLabel(shortType(p.type, p.cap_resource), L.w / (nPorts + 1) - 4, PORT_CH);
+    if (txt) pg.append(svg("text", { x: pos.x, y: pos.y + (labelAbove ? -7 : 14), "text-anchor": "middle", class: "port-label" }, txt));
     g.append(pg);
   };
-  L.region.args.forEach((p, i) => portDot(p, L.argPos(i), false));
-  L.region.results.forEach((p, i) => portDot(p, L.resPos(i), true));
+  L.region.args.forEach((p, i) => portDot(p, L.argPos(i), false, L.region.args.length));
+  L.region.results.forEach((p, i) => portDot(p, L.resPos(i), true, L.region.results.length));
   // edges (under nodes)
   const inPos = (id, port) => { const it = L.items.get(id); const k = it.node.inputs.length; return { x: it.x + it.w * (port + 1) / (k + 1), y: it.y }; };
   const outPos = (id, port) => { const it = L.items.get(id); const k = it.node.outputs.length; return { x: it.x + it.w * (port + 1) / (k + 1), y: it.y + it.h }; };
@@ -972,14 +1008,14 @@ function renderRegion(s, L, parent, depth, sel, ox, oy) {
   }
   // inlined constants: a small tag sitting on the port it feeds
   const constTag = (pos, text, dy) => {
-    const w = textW(text) - 8;
+    const shown = constShown(text), w = constTagW(text);
     g.append(svg("g", { transform: `translate(${pos.x - w / 2},${pos.y + dy})` },
       svg("title", {}, "constant " + text),
       svg("rect", { width: w, height: 16, rx: 4, fill: "#fff7ed", stroke: "#fdba74" }),
-      svg("text", { x: w / 2, y: 11.5, "text-anchor": "middle", "font-size": 10.5, fill: "#9a3412", class: "mono" }, text)));
+      svg("text", { x: w / 2, y: 11.5, "text-anchor": "middle", "font-size": 10.5, fill: "#9a3412", class: "mono" }, shown)));
   };
   for (const [k, text] of L.inLabels) { const [id, port] = k.split(":").map(Number); if (L.items.has(id)) constTag(inPos(id, port), text, -19); }
-  for (const [port, text] of L.resLabels) constTag(L.resPos(port), text, -34);
+  for (const [port, text] of L.resLabels) constTag(L.resPos(port), text, -38);
   return g;
 }
 function renderPlanet(route) {

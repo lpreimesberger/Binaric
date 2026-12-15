@@ -2091,14 +2091,34 @@ fn ingest_catalog_snapshot(
         record_equivocation(heads, author_fp, pkg, *seq, old_bid, old_snap, old_signer);
     }
 
-    // Chain continuity (§6.2): an advancing head must name a retained head as prev_snapshot;
-    // otherwise it forks the history. It is still retained (never dropped), but faulted.
+    // Chain continuity (§6.2): an advancing head must chain to the highest retained head (tip).
+    // A gapped advance (e.g. seq 1 -> 5) whose prev_snapshot is not a retained head is a linear
+    // sequence gap (skipped intermediates), NOT a fork. A fork is: (a) same-seq divergence,
+    // (b) a contiguous advance that fails to name the tip as prev_snapshot, or (c) a gapped
+    // advance that names a *different* retained head (building on an older fork branch). Faulted
+    // heads are still retained (never dropped).
     let forked = heads.catalog_heads.get(&signer_fp).is_some_and(|hs| {
-        !hs.is_empty()
-            && head.seq > 1
-            && !hs.iter().any(|h| {
-                Some(&h.snapshot_hash) == head.prev_snapshot.as_ref().map(hex32_lower).as_ref()
-            })
+        if hs.is_empty() || head.seq <= 1 {
+            return false;
+        }
+        let tip = match hs.iter().max_by_key(|h| h.seq) {
+            Some(t) => t,
+            None => return false,
+        };
+        let tip_hash = tip.snapshot_hash.clone();
+        let prev = head.prev_snapshot.as_ref().map(hex32_lower);
+        // (a) same-seq divergence is a fork.
+        if head.seq == tip.seq && hex32_lower(&head.snapshot_hash) != tip_hash {
+            return true;
+        }
+        // (b) a contiguous advance must name the tip as prev_snapshot.
+        if head.seq == tip.seq + 1 {
+            return prev.as_deref() != Some(tip_hash.as_str());
+        }
+        // (c) a gapped advance naming a *different* retained head forks; an unknown prev_snapshot
+        // during a gapped advance is a linear gap, not a fork.
+        prev.as_deref()
+            .is_some_and(|p| hs.iter().any(|r| r.snapshot_hash == p && r.seq != tip.seq))
     });
     if forked {
         let counters = mirrors.mirrors.entry(index_url.to_string()).or_default();
@@ -2612,6 +2632,12 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     if mirrors.is_empty() {
         mirrors = config.mirrors;
     }
+    // A mirror serves the same static layout as an index (catalog/head.json + bundles/), so a
+    // `--mirror` can also back a catalog lookup (e.g. `pkg get --id <bundle_id> --mirror <url>`)
+    // when no `--index` is configured.
+    if indexes.is_empty() {
+        indexes = mirrors.clone();
+    }
     if catalog_trust_paths.is_empty() {
         catalog_trust_paths = config.catalog_trust.iter().map(PathBuf::from).collect();
     }
@@ -2748,7 +2774,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
         namespace.as_deref(),
         allow_unsigned,
         chosen.snapshot_hash,
-        &chosen.mirror_url,
+        served_by.as_deref().unwrap_or(chosen.mirror_url.as_str()),
     )?;
 
     // §6.3 step 6: only now, after every check passed and the import landed, credit the mirror.
@@ -4500,6 +4526,55 @@ mod tests {
     }
 
     #[test]
+    fn ingest_linear_sequence_gap_is_not_a_fork() {
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let (author, seckey) = make_author(ALG_ED25519);
+        let (_r, bundle, _, _) =
+            make_bundle_from_program(ALG_ED25519, true, "add", &pure_arith_program(PrimOp::Add));
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let head1 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            1,
+            None,
+            std::slice::from_ref(&rec),
+        );
+        let snap1 = CatalogSnapshot {
+            head: head1.clone(),
+            records: vec![rec.clone()],
+        };
+        // A client that skipped intermediates (seq 2..=4) sees seq 5 whose prev_snapshot names an
+        // unknown (unretained) head. That is a linear gap, not a fork.
+        let head5 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            5,
+            Some([0x44; 32]),
+            std::slice::from_ref(&rec),
+        );
+        let mut heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let mut mirrors = MirrorsState {
+            format: PKG_MIRRORS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let idx = "file:///catalog".to_string();
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &head1, &snap1).unwrap();
+        let s5 = CatalogSnapshot {
+            head: head5.clone(),
+            records: vec![rec],
+        };
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &head5, &s5).unwrap();
+        assert_eq!(mirrors.mirrors[&idx].fork_detected, 0);
+        assert_eq!(
+            heads.catalog_heads[&catalog_author.pubkey_sha256()].len(),
+            2
+        );
+    }
+
+    #[test]
     fn load_config_resolves_relative_paths_against_config_dir() {
         let dir = temp_dir("cfg_rel");
         let cfg = dir.join("sub").join("pkg-config.json");
@@ -5063,6 +5138,257 @@ mod tests {
             assert_eq!(p.mirror_url, s(&catalog));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_get_id_with_mirror_needs_no_index() {
+        let dir = temp_dir("get-id-mirror-no-index");
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (raw, bundle, author, sk) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &sk, "pkg", 1);
+        let bid_hex = hex32_lower(&bundle.bundle_id);
+        // The mirror serves both the catalog and the bundle bytes; no --index is given.
+        let mirror = dir.join("mirror");
+        write_catalog(
+            &mirror,
+            &cat_author,
+            &cat_sk,
+            1,
+            None,
+            &[rec],
+            &[(bid_hex.as_str(), &raw[..])],
+        );
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let store_dir = dir.join("store");
+        cmd_get(&args_of(&[
+            "--id",
+            &bid_hex,
+            "--mirror",
+            &s(&mirror),
+            "--catalog-trust",
+            &s(&cat_pub),
+            "--trust",
+            &s(&auth_pub),
+            "--store",
+            &s(&store_dir),
+        ]))
+        .unwrap();
+        let store = Store::open(&store_dir).unwrap();
+        let p = load_provenance(&store, "add")
+            .unwrap()
+            .expect("add provenance");
+        assert_eq!(p.mirror_url, s(&mirror));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_get_records_served_by_mirror_in_provenance() {
+        let dir = temp_dir("get-served-by");
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (raw, bundle, author, sk) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &sk, "pkg", 1);
+        let bid_hex = hex32_lower(&bundle.bundle_id);
+        // The index serves only the catalog; the bundle bytes live only on the mirror.
+        let index = dir.join("index");
+        write_catalog(&index, &cat_author, &cat_sk, 1, None, &[rec], &[]);
+        let mirror = dir.join("mirror");
+        put_bundle(&mirror, &bundle.bundle_id, &raw);
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let store_dir = dir.join("store");
+        cmd_get(&args_of(&[
+            "--id",
+            &bid_hex,
+            "--index",
+            &s(&index),
+            "--mirror",
+            &s(&mirror),
+            "--catalog-trust",
+            &s(&cat_pub),
+            "--trust",
+            &s(&auth_pub),
+            "--store",
+            &s(&store_dir),
+        ]))
+        .unwrap();
+        let store = Store::open(&store_dir).unwrap();
+        let p = load_provenance(&store, "add")
+            .unwrap()
+            .expect("add provenance");
+        assert_eq!(
+            p.mirror_url,
+            s(&mirror),
+            "provenance should record the mirror that served the bundle, not the index"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Full producer→consumer library loop: project build → bundle sign → pkg record →
+    /// catalog-add → catalog-export → pkg get into a second store → caller invokes `@pkg/fn`.
+    #[test]
+    fn pkg_end_to_end_producer_consumer_library_loop() {
+        let dir = temp_dir("e2e-loop");
+
+        // 1. Producer keypairs (author signs the bundle + record; catalog signs the head).
+        let (author_sk_file, author_pk_file) =
+            write_keypair_files(&dir.join("author"), ALG_ED25519).unwrap();
+        let (catalog_sk_file, catalog_pk_file) =
+            write_keypair_files(&dir.join("catalog"), ALG_ED25519).unwrap();
+        let (alg, pubkey, seckey) = author_sk_file.decoded_keys().unwrap();
+
+        // 2. Project build: source .sexpr -> store1 -> unsigned .bnr bundle.
+        let project = dir.join("project");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("helper.sexpr"),
+            "(program [] ((%x i64) (%y i64)) -> (i64)\n  (%r (prim add %x %y))\n  (results %r))",
+        )
+        .unwrap();
+        let store1 = Store::open(project.join(".binaric")).unwrap();
+        crate::project::project_import_dir(&src, &store1).unwrap();
+
+        let manifest = crate::project::ProjectManifest {
+            schema_version: 1,
+            name: "producer".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("helper".to_string(), "helper".to_string())]),
+            targets: BTreeMap::from([(
+                "bundle".to_string(),
+                crate::project::ProjectTarget {
+                    kind: crate::project::ProjectTargetKind::Bundle,
+                    roots: vec!["helper".to_string()],
+                    root: None,
+                    out: Some("out.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+        };
+        crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
+        let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
+
+        // 3. Bundle sign.
+        let (signed_bnr, _) =
+            Bundle::sign_bundle_bytes(&unsigned_bnr, alg, &pubkey, &seckey).unwrap();
+        let bnr_path = dir.join("signed.bnr");
+        std::fs::write(&bnr_path, &signed_bnr).unwrap();
+
+        // 4. pkg record.
+        let rec_path = dir.join("pkg.pkg.json");
+        cmd_pkg(&args_of(&[
+            "record",
+            &s(&bnr_path),
+            "--key",
+            &s(&dir.join("author.bkey.json")),
+            "--name",
+            "pkg",
+            "--seq",
+            "1",
+            "-o",
+            &s(&rec_path),
+        ]))
+        .unwrap();
+
+        // 5. catalog-add.
+        let catalog = dir.join("catalog");
+        cmd_pkg(&args_of(&[
+            "catalog-add",
+            &s(&catalog),
+            "--record",
+            &s(&rec_path),
+            "--bundle",
+            &s(&bnr_path),
+            "--catalog-key",
+            &s(&dir.join("catalog.bkey.json")),
+            "--author-trust",
+            &s(&dir.join("author.bpub.json")),
+        ]))
+        .unwrap();
+
+        // 6. catalog-export to a static mirror layout.
+        let mirror = dir.join("mirror");
+        cmd_pkg(&args_of(&[
+            "catalog-export",
+            &s(&catalog),
+            "-o",
+            &s(&mirror),
+        ]))
+        .unwrap();
+
+        // 7. pkg get into a second store (consumer), namespaced as `pkg/helper`.
+        let store2_dir = dir.join("consumer-store");
+        let author_fp = author_pk_file.pubkey_sha256.clone();
+        cmd_pkg(&args_of(&[
+            "get",
+            &format!("{author_fp}/pkg"),
+            "--index",
+            &s(&mirror),
+            "--catalog-trust",
+            &s(&dir.join("catalog.bpub.json")),
+            "--trust",
+            &s(&dir.join("author.bpub.json")),
+            "--namespace",
+            "pkg",
+            "--store",
+            &s(&store2_dir),
+        ]))
+        .unwrap();
+
+        // 8. Caller invokes the imported function by its namespaced name.
+        let store2 = Store::open(&store2_dir).unwrap();
+        let helper_h = store2.resolve_name("pkg/helper").unwrap();
+
+        let mut caller =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let body = caller.body;
+        caller.nodes.clear();
+        let k_id = NodeId(0);
+        let call_id = NodeId(1);
+        caller.nodes.insert(
+            k_id,
+            Node {
+                id: k_id,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(40)),
+                inputs: vec![],
+            },
+        );
+        caller.nodes.insert(
+            call_id,
+            Node {
+                id: call_id,
+                region: body,
+                kind: NodeKind::Call {
+                    target: helper_h,
+                    arg_types: vec![Type::I64, Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(body, 0), SrcPort::NodeOut(k_id, 0)],
+            },
+        );
+        let reg = caller.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![k_id, call_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(call_id, 0)];
+        let caller_committed = canonicalize_and_hash(&caller).unwrap();
+        store2.put(&caller_committed).unwrap();
+
+        let results = crate::interp::exec_with_resolver(
+            &caller_committed,
+            vec![crate::interp::HostArg::I64(2)],
+            &mut crate::interp::RecordingHost::default(),
+            &store2,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(results, vec![crate::interp::HostResult::I64(42)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = (catalog_sk_file, catalog_pk_file);
     }
 
     /// Fixture: installed seq 1 ("add", pure) in `store`, plus a catalog serving `recs`.

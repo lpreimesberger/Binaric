@@ -931,6 +931,9 @@ pub struct MirrorCounters {
     pub bad_bytes: u64,
     #[serde(default)]
     pub stale_head: u64,
+    /// Heads whose `prev_snapshot` chain does not reach any retained head (§6.2 fork).
+    #[serde(default)]
+    pub fork_detected: u64,
     #[serde(default)]
     pub signer_mismatch: u64,
     #[serde(default)]
@@ -1147,6 +1150,22 @@ fn load_config(path: &Path) -> Result<PkgConfig, PkgError> {
     if cfg.format != PKG_CONFIG_FORMAT {
         return Err(PkgError::msg("unexpected pkg-config.json format"));
     }
+    // Relative key/trust paths resolve against the config file's directory, not the CWD.
+    let base = path.parent().unwrap_or_else(|| Path::new(""));
+    let resolve = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .map(|p| {
+                if Path::new(&p).is_absolute() {
+                    p
+                } else {
+                    base.join(&p).to_string_lossy().into_owned()
+                }
+            })
+            .collect()
+    };
+    let mut cfg = cfg;
+    cfg.catalog_trust = resolve(cfg.catalog_trust);
+    cfg.author_trust = resolve(cfg.author_trust);
     Ok(cfg)
 }
 
@@ -2033,20 +2052,26 @@ fn ingest_catalog_snapshot(
 
     // Cross-head equivocation detection: same (author, name, seq) -> different bundle_id. Collect
     // first (immutable pass), then mutate heads once so the borrows stay disjoint.
-    let mut seen: BTreeMap<(String, String, u64), String> = BTreeMap::new();
+    // value: (bundle_id, snapshot_hash, signer_fp) of the head that carried the record.
+    type Seen = (String, String, String);
+    let mut seen: BTreeMap<(String, String, u64), Seen> = BTreeMap::new();
     for h in heads.catalog_heads.values().flatten() {
         for f in &h.records {
             seen.insert(
                 (f.author_fingerprint.clone(), f.package_name.clone(), f.seq),
-                f.bundle_id.clone(),
+                (
+                    f.bundle_id.clone(),
+                    h.snapshot_hash.clone(),
+                    h.signer_fp.clone(),
+                ),
             );
         }
     }
-    let mut equivocations: Vec<(String, String, u64, String, String)> = Vec::new();
+    let mut equivocations: Vec<(String, String, u64, String, Seen)> = Vec::new();
     for f in &fingerprints {
         let key = (f.author_fingerprint.clone(), f.package_name.clone(), f.seq);
         if let Some(existing) = seen.get(&key) {
-            if existing != &f.bundle_id {
+            if existing.0 != f.bundle_id {
                 equivocations.push((
                     f.author_fingerprint.clone(),
                     f.package_name.clone(),
@@ -2056,11 +2081,32 @@ fn ingest_catalog_snapshot(
                 ));
             }
         }
-        seen.insert(key, f.bundle_id.clone());
+        seen.insert(
+            key,
+            (f.bundle_id.clone(), snap_hash.clone(), signer_fp.clone()),
+        );
     }
-    for (author_fp, pkg, seq, new_bid, old_bid) in &equivocations {
+    for (author_fp, pkg, seq, new_bid, (old_bid, old_snap, old_signer)) in &equivocations {
         record_equivocation(heads, author_fp, pkg, *seq, new_bid, &snap_hash, &signer_fp);
-        record_equivocation(heads, author_fp, pkg, *seq, old_bid, &snap_hash, &signer_fp);
+        record_equivocation(heads, author_fp, pkg, *seq, old_bid, old_snap, old_signer);
+    }
+
+    // Chain continuity (§6.2): an advancing head must name a retained head as prev_snapshot;
+    // otherwise it forks the history. It is still retained (never dropped), but faulted.
+    let forked = heads.catalog_heads.get(&signer_fp).is_some_and(|hs| {
+        !hs.is_empty()
+            && head.seq > 1
+            && !hs.iter().any(|h| {
+                Some(&h.snapshot_hash) == head.prev_snapshot.as_ref().map(hex32_lower).as_ref()
+            })
+    });
+    if forked {
+        let counters = mirrors.mirrors.entry(index_url.to_string()).or_default();
+        counters.fork_detected += 1;
+        counters.last_error = Some(format!(
+            "fork: head seq {} prev_snapshot does not chain to a retained head",
+            head.seq
+        ));
     }
 
     // Retain the new head alongside any existing heads (forks are never dropped).
@@ -2284,6 +2330,19 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         }
     }
 
+    // `pure` means "no effects at all"; it cannot be combined with other effect names.
+    let effect_pure_only = effects_filter.iter().any(|e| e == "pure");
+    let effect_mask = if effect_pure_only {
+        if effects_filter.len() != 1 {
+            return Err("--effect pure cannot be combined with other effects".to_string());
+        }
+        EffectMask::PURE
+    } else if effects_filter.is_empty() {
+        EffectMask::PURE
+    } else {
+        effect_names_to_mask(&effects_filter).map_err(|e| format!("--effect: {e}"))?
+    };
+
     let config = load_config(&config_path).map_err(|e| e.to_string())?;
     if indexes.is_empty() {
         indexes = config.indexes;
@@ -2318,8 +2377,11 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             }
         }
         if !effects_filter.is_empty() {
-            let mask = effect_names_to_mask(&effects_filter).unwrap_or(EffectMask::PURE);
-            if !rec.record.effects.contains(mask) {
+            if effect_pure_only {
+                if rec.record.effects != EffectMask::PURE {
+                    return false;
+                }
+            } else if !rec.record.effects.contains(effect_mask) {
                 return false;
             }
         }
@@ -2649,6 +2711,7 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
                     missing: 0,
                     bad_bytes: 0,
                     stale_head: 0,
+                    fork_detected: 0,
                     signer_mismatch: 0,
                     last_error: None,
                     last_seen_seq: None,
@@ -2745,6 +2808,8 @@ fn parse_selector(sel: &str) -> Result<(String, String, Option<u64>), String> {
 
 fn cmd_status(args: &[String]) -> Result<(), String> {
     let mut store_dir = PathBuf::from(".binaric");
+    let mut config_path: Option<PathBuf> = None;
+    let mut refresh = false;
     let mut json_out = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -2756,11 +2821,16 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
-            "--refresh" | "--config" => {
-                // --refresh and --config are accepted for forward-compat; refresh is a no-op
-                // without network (use `pkg search` to refresh heads).
-                let _ = args.get(i + 1);
-                i += if args[i] == "--config" { 2 } else { 1 };
+            "--config" => {
+                config_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--config requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--refresh" => {
+                refresh = true;
+                i += 1;
             }
             "--json" => {
                 json_out = true;
@@ -2774,8 +2844,26 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     }
 
     let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-    let heads = load_heads(&store).map_err(|e| e.to_string())?;
-    let mirrors = load_mirrors(&store).map_err(|e| e.to_string())?;
+    let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
+    let mut mirrors = load_mirrors(&store).map_err(|e| e.to_string())?;
+
+    if refresh {
+        // Re-run the head/snapshot ingest for every configured index (§6.2), matching nothing.
+        let config_path = config_path.unwrap_or_else(|| store_dir.join("pkg-config.json"));
+        let config = load_config(&config_path).map_err(|e| e.to_string())?;
+        let catalog_trust_paths: Vec<PathBuf> =
+            config.catalog_trust.iter().map(PathBuf::from).collect();
+        let catalog_trust = load_trusted_keys(&catalog_trust_paths)?;
+        search_records(
+            &config.indexes,
+            &catalog_trust,
+            &mut heads,
+            &mut mirrors,
+            |_| false,
+        )?;
+        save_heads(&store, &heads).map_err(|e| e.to_string())?;
+        save_mirrors(&store, &mirrors).map_err(|e| e.to_string())?;
+    }
 
     let prov_dir = store_state_dir(&store);
     let mut provenance = Vec::new();
@@ -2832,8 +2920,8 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         println!("mirrors:");
         for (url, c) in &mirrors.mirrors {
             println!(
-                "  {url}: verified={} missing={} bad_bytes={} stale_head={} signer_mismatch={}",
-                c.verified, c.missing, c.bad_bytes, c.stale_head, c.signer_mismatch
+                "  {url}: verified={} missing={} bad_bytes={} stale_head={} fork_detected={} signer_mismatch={}",
+                c.verified, c.missing, c.bad_bytes, c.stale_head, c.fork_detected, c.signer_mismatch
             );
         }
     }
@@ -4340,6 +4428,126 @@ mod tests {
         assert_eq!(eq.package_name, "pkg");
         assert_eq!(eq.seq, 1);
         assert_eq!(eq.candidates.len(), 2);
+        // Each candidate carries its own head's snapshot hash (not the newer one for both).
+        let hashes: std::collections::BTreeSet<&str> = eq
+            .candidates
+            .iter()
+            .map(|c| c.snapshot_hash.as_str())
+            .collect();
+        assert_eq!(hashes.len(), 2, "{eq:?}");
+        assert!(hashes.contains(hex32_lower(&head1.snapshot_hash).as_str()));
+        assert!(hashes.contains(hex32_lower(&head2.snapshot_hash).as_str()));
+    }
+
+    #[test]
+    fn ingest_broken_prev_snapshot_chain_is_faulted_but_retained() {
+        let (catalog_author, catalog_seckey) = make_author(ALG_ED25519);
+        let (author, seckey) = make_author(ALG_ED25519);
+        let (_r, bundle, _, _) =
+            make_bundle_from_program(ALG_ED25519, true, "add", &pure_arith_program(PrimOp::Add));
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        let head1 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            1,
+            None,
+            std::slice::from_ref(&rec),
+        );
+        let snap1 = CatalogSnapshot {
+            head: head1.clone(),
+            records: vec![rec.clone()],
+        };
+        let good2 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            2,
+            Some(head1.snapshot_hash),
+            std::slice::from_ref(&rec),
+        );
+        let bad3 = make_signed_head(
+            &catalog_author,
+            &catalog_seckey,
+            3,
+            Some([0x77; 32]),
+            std::slice::from_ref(&rec),
+        );
+        let mut heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let mut mirrors = MirrorsState {
+            format: PKG_MIRRORS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        let idx = "file:///catalog".to_string();
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &head1, &snap1).unwrap();
+        let s2 = CatalogSnapshot {
+            head: good2.clone(),
+            records: vec![rec.clone()],
+        };
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &good2, &s2).unwrap();
+        assert_eq!(mirrors.mirrors[&idx].fork_detected, 0);
+        let s3 = CatalogSnapshot {
+            head: bad3.clone(),
+            records: vec![rec],
+        };
+        ingest_catalog_snapshot(&mut heads, &mut mirrors, &idx, &bad3, &s3).unwrap();
+        assert_eq!(mirrors.mirrors[&idx].fork_detected, 1);
+        assert_eq!(
+            heads.catalog_heads[&catalog_author.pubkey_sha256()].len(),
+            3
+        );
+    }
+
+    #[test]
+    fn load_config_resolves_relative_paths_against_config_dir() {
+        let dir = temp_dir("cfg_rel");
+        let cfg = dir.join("sub").join("pkg-config.json");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"{{"format":"{PKG_CONFIG_FORMAT}","catalog_trust":["k/cat.json","/abs/a.json"],"author_trust":["b.json"]}}"#
+            ),
+        )
+        .unwrap();
+        let c = load_config(&cfg).unwrap();
+        assert_eq!(
+            c.catalog_trust,
+            vec![
+                dir.join("sub")
+                    .join("k/cat.json")
+                    .to_string_lossy()
+                    .into_owned(),
+                "/abs/a.json".to_string()
+            ]
+        );
+        assert_eq!(
+            c.author_trust,
+            vec![dir
+                .join("sub")
+                .join("b.json")
+                .to_string_lossy()
+                .into_owned()]
+        );
+    }
+
+    #[test]
+    fn cmd_search_rejects_unknown_effect_and_pure_combo() {
+        let dir = temp_dir("search_eff");
+        let store = dir.join("s");
+        let args = |e: &[&str]| -> Vec<String> {
+            let mut v = vec!["--store".to_string(), store.to_string_lossy().into_owned()];
+            for x in e {
+                v.push("--effect".into());
+                v.push((*x).into());
+            }
+            v
+        };
+        let err = cmd_search(&args(&["bogus"])).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        let err = cmd_search(&args(&["pure", "io"])).unwrap_err();
+        assert!(err.contains("pure"), "{err}");
     }
 
     // §9 checklist #12: monotonic accepted_seq refuses rollback below the high-water mark.

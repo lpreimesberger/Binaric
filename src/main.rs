@@ -382,9 +382,9 @@ fn cmd_git_init(args: &[String]) -> Result<(), String> {
         format!("{store_str}/objects/*.sexpr"),
         format!("{store_str}/history/"),
         "target/binaric/".to_string(),
-        ".binaric/provenance/".to_string(),
-        ".binaric/mirrors.json".to_string(),
-        ".binaric/pkg-heads.json".to_string(),
+        format!("{store_str}/provenance/"),
+        format!("{store_str}/mirrors.json"),
+        format!("{store_str}/pkg-heads.json"),
     ];
     let gitignore_lines: Vec<&str> = gitignore_entries.iter().map(String::as_str).collect();
     let gi_added = ensure_gitignore_lines(Path::new(".gitignore"), &gitignore_lines)?;

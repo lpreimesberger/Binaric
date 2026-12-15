@@ -137,6 +137,7 @@
                 "node": 0
               },
               "bedrock": "chan_new_t",
+              "contract_id": "binaric.chan.new_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
               "cap_law": "mint_derived(sched->tx_t,rx_t)",
               "effect": "sched"
             },
@@ -542,6 +543,7 @@
                 "node": 5
               },
               "bedrock": "chan_recv_t",
+              "contract_id": "binaric.chan.recv_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
               "cap_law": "preserve",
               "effect": "sched"
             },
@@ -573,6 +575,7 @@
                 "node": 6
               },
               "bedrock": "rx_close_t",
+              "contract_id": "binaric.chan.rx_close_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
               "cap_law": "destroy(rx_t)",
               "effect": "sched"
             }
@@ -1074,6 +1077,7 @@
                 "node": 0
               },
               "bedrock": "chan_send_t",
+              "contract_id": "binaric.chan.send_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
               "cap_law": "preserve",
               "effect": "sched"
             },
@@ -1105,6 +1109,7 @@
                 "node": 1
               },
               "bedrock": "tx_close_t",
+              "contract_id": "binaric.chan.tx_close_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
               "cap_law": "destroy(tx_t)",
               "effect": "sched"
             }

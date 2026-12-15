@@ -1,7 +1,7 @@
 use crate::bundle::{Bundle, BundleInspectRoot, BundleNameEntry};
 use crate::cloud::format_effect_names;
 use crate::edit::{Editor, LegalSources};
-use crate::hash::CommittedProgram;
+use crate::hash::{chan_typed_contract_id, CommittedProgram};
 use crate::interp::SubgraphResolver;
 use crate::ir::{
     chan_typed_cap_law, CapLaw, DstPort, EffectMask, Lit, Node, NodeKind, Program, RegionId,
@@ -429,6 +429,7 @@ fn build_node_json(
                 .collect();
             out.label = format!("bedrock {}<{}{statics}>", op.name(), format_type(msg_ty));
             out.bedrock = Some(op.name().to_string());
+            out.contract_id = Some(chan_typed_contract_id(*op, msg_ty));
             out.cap_law = Some(format_cap_law(chan_typed_cap_law(*op, msg_ty)));
             out.effect = effect_label_single(op.effect());
         }

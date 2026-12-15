@@ -14,7 +14,7 @@ use binaric::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use binaric::cloud::{audit_cloud_function, check_policy, MemoryResolver};
 use binaric::edit::{EditOp, EditOutcome, Editor};
 use binaric::embed_demo::embed_outputs_to_host;
-use binaric::graph_json::from_editor;
+use binaric::graph_json::{from_bundle, from_editor};
 use binaric::hash::{
     canonicalize_and_hash, chan_typed_contract_id, decode_and_verify_canonical, CommittedProgram,
     HASH_FORMAT_VERSION,
@@ -1066,4 +1066,36 @@ fn v13_editor_seq_legal_ops_linear_types_and_batch() {
         doc.open_linear_obligations[1].resource,
         "(sum ((cap stdout)) (i64))"
     );
+}
+
+/// The graph JSON `contract_id` on a typed-channel bedrock node is the same string that the
+/// bundle derives into `roots[].imports.contracts` for that node.
+#[test]
+fn graph_json_typed_chan_contract_id_matches_root_imports() {
+    let prog = single_chan_typed(ChanTypedOp::ChanSendT, &Type::I64);
+    let committed = commit(&prog);
+    let h = SubgraphHash(committed.hash);
+    let objects = BTreeMap::from([(h, committed)]);
+    let bytes = Bundle::serialize(&[("send_i64".to_string(), h)], &objects, None, None).unwrap();
+    let bundle = Bundle::from_bytes(&bytes).unwrap();
+
+    let doc = from_bundle(&bundle);
+    let meta = doc.bundle.as_ref().expect("bundle meta");
+    let imports = &meta.roots[0].imports.contracts;
+
+    let node = doc
+        .subgraphs
+        .iter()
+        .flat_map(|sg| sg.regions.iter())
+        .flat_map(|r| r.nodes.iter())
+        .find(|n| n.bedrock.as_deref() == Some("chan_send_t"))
+        .expect("chan_send_t node");
+    let cid = node.contract_id.as_deref().expect("contract_id emitted");
+    assert!(cid.starts_with("binaric.chan.send_t/1#"), "{cid}");
+    assert_eq!(cid.len(), "binaric.chan.send_t/1#".len() + 64);
+    assert_eq!(
+        cid,
+        chan_typed_contract_id(ChanTypedOp::ChanSendT, &Type::I64)
+    );
+    assert!(imports.iter().any(|c| c == cid), "{cid} not in {imports:?}");
 }

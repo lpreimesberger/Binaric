@@ -2846,6 +2846,91 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Pull every `pkg-deps` entry from a `binaric.json` manifest in one shot (§6.7). Each entry is a
+/// pinned `<author_fp>/<name>[@<seq>]` plus trust/mirror/TLS fields, forwarded verbatim to
+/// `pkg get`. Relative `--store`, trust, and `--tls-ca` paths resolve against the manifest dir.
+fn cmd_pkg_sync(args: &[String]) -> Result<(), String> {
+    let mut manifest_path = PathBuf::from("binaric.json");
+    let mut store_override: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                manifest_path = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--manifest requires a path".to_string())?,
+                );
+                i += 2;
+            }
+            "--store" => {
+                store_override = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--store requires a directory".to_string())?,
+                ));
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg sync"));
+            }
+            other => return Err(format!("unexpected argument '{other}' for pkg sync")),
+        }
+    }
+
+    let manifest = crate::project::load_manifest(&manifest_path)?;
+    let base = crate::project::project_base_dir(&manifest_path);
+    let store = store_override.unwrap_or_else(|| base.join(&manifest.store));
+
+    for dep in &manifest.pkg_deps {
+        let pkg_name = dep
+            .package
+            .split('/')
+            .nth(1)
+            .and_then(|s| s.split('@').next())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "pkg-deps entry '{}' is not <author_fp>/<name>[@<seq>]",
+                    dep.package
+                )
+            })?;
+        let namespace = dep
+            .namespace
+            .clone()
+            .unwrap_or_else(|| pkg_name.to_string());
+
+        let mut get_args = vec![
+            dep.package.clone(),
+            "--namespace".to_string(),
+            namespace,
+            "--store".to_string(),
+            store.to_string_lossy().to_string(),
+        ];
+        for index in &dep.indexes {
+            get_args.push("--index".to_string());
+            get_args.push(index.clone());
+        }
+        for mirror in &dep.mirrors {
+            get_args.push("--mirror".to_string());
+            get_args.push(mirror.clone());
+        }
+        for ct in &dep.catalog_trust {
+            get_args.push("--catalog-trust".to_string());
+            get_args.push(base.join(ct).to_string_lossy().to_string());
+        }
+        for at in &dep.author_trust {
+            get_args.push("--trust".to_string());
+            get_args.push(base.join(at).to_string_lossy().to_string());
+        }
+        if let Some(ca) = &dep.tls_ca {
+            get_args.push("--tls-ca".to_string());
+            get_args.push(base.join(ca).to_string_lossy().to_string());
+        }
+        cmd_get(&get_args)?;
+    }
+    Ok(())
+}
+
 fn parse_selector(sel: &str) -> Result<(String, String, Option<u64>), String> {
     let (left, seq) = match sel.rsplit_once('@') {
         Some((l, s)) => (
@@ -3352,6 +3437,7 @@ pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
         Some("import-local") => cmd_import_local(&args[1..]),
         Some("search") => cmd_search(&args[1..]),
         Some("get") => cmd_get(&args[1..]),
+        Some("sync") => cmd_pkg_sync(&args[1..]),
         Some("status") => cmd_status(&args[1..]),
         Some("check-update") => cmd_check_update(&args[1..]),
         Some(other) => Err(format!("unknown pkg subcommand '{other}'\n{}", pkg_help())),
@@ -3369,6 +3455,7 @@ fn pkg_help() -> String {
         "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--tls-ca <ca.pem>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
         "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
+        "  binaric pkg sync [--manifest <binaric.json>] [--store <dir>]  (pulls every `pkg-deps` entry)",
     ]
     .join("\n")
 }
@@ -5317,6 +5404,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
         crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
         let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
@@ -5616,6 +5704,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
         crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
         let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
@@ -5794,6 +5883,146 @@ mod tests {
             .map(|i| u8::from_str_radix(&got[i * 2..i * 2 + 2], 16).unwrap())
             .collect();
         assert_eq!(got_bytes, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `binaric pkg sync` pulls every `pkg-deps` entry from a manifest in one shot: it parses
+    /// the pinned selector, defaults the namespace to the package name, forwards trust/TLS args
+    /// (resolving relative trust paths against the manifest dir), and lands the dependency in the
+    /// manifest store.
+    #[test]
+    fn pkg_sync_pulls_pkg_deps_from_manifest() {
+        let dir = temp_dir("sync");
+
+        // Produce a package `author/pkg` whose single root `inc` is `i64 -> i64` (add 1).
+        let (author_sk_file, author_pk_file) =
+            write_keypair_files(&dir.join("author"), ALG_ED25519).unwrap();
+        let _ = write_keypair_files(&dir.join("catalog"), ALG_ED25519).unwrap();
+        let (alg, pubkey, seckey) = author_sk_file.decoded_keys().unwrap();
+
+        let inc_src = "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 1))\n  (%r (prim add %x %k))\n  (results %r))";
+        let project = dir.join("producer");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("inc.sexpr"), inc_src).unwrap();
+        let store1 = Store::open(project.join(".binaric")).unwrap();
+        crate::project::project_import_dir(&src, &store1).unwrap();
+        let manifest = crate::project::ProjectManifest {
+            schema_version: 1,
+            name: "producer".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("inc".to_string(), "inc".to_string())]),
+            targets: BTreeMap::from([(
+                "bundle".to_string(),
+                crate::project::ProjectTarget {
+                    kind: crate::project::ProjectTargetKind::Bundle,
+                    roots: vec!["inc".to_string()],
+                    root: None,
+                    out: Some("out.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+            pkg_deps: vec![],
+        };
+        crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
+        let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
+        let (signed_bnr, _) =
+            Bundle::sign_bundle_bytes(&unsigned_bnr, alg, &pubkey, &seckey).unwrap();
+        let bnr_path = dir.join("signed.bnr");
+        std::fs::write(&bnr_path, &signed_bnr).unwrap();
+
+        let rec_path = dir.join("pkg.pkg.json");
+        cmd_pkg(&args_of(&[
+            "record",
+            &s(&bnr_path),
+            "--key",
+            &s(&dir.join("author.bkey.json")),
+            "--name",
+            "pkg",
+            "--seq",
+            "1",
+            "-o",
+            &s(&rec_path),
+        ]))
+        .unwrap();
+
+        let catalog = dir.join("catalog-dir");
+        cmd_pkg(&args_of(&[
+            "catalog-add",
+            &s(&catalog),
+            "--record",
+            &s(&rec_path),
+            "--bundle",
+            &s(&bnr_path),
+            "--catalog-key",
+            &s(&dir.join("catalog.bkey.json")),
+            "--author-trust",
+            &s(&dir.join("author.bpub.json")),
+        ]))
+        .unwrap();
+
+        let mirror = dir.join("mirror");
+        cmd_pkg(&args_of(&[
+            "catalog-export",
+            &s(&catalog),
+            "-o",
+            &s(&mirror),
+        ]))
+        .unwrap();
+
+        // Consumer project: copy trust files in, then declare the dep relative to the manifest.
+        let consumer = dir.join("consumer");
+        std::fs::create_dir_all(&consumer).unwrap();
+        std::fs::copy(
+            dir.join("catalog.bpub.json"),
+            consumer.join("catalog.bpub.json"),
+        )
+        .unwrap();
+        std::fs::copy(
+            dir.join("author.bpub.json"),
+            consumer.join("author.bpub.json"),
+        )
+        .unwrap();
+
+        let author_fp = author_pk_file.pubkey_sha256.clone();
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "name": "consumer",
+            "store": ".binaric",
+            "roots": {},
+            "pkg-deps": [{
+                "package": format!("{author_fp}/pkg"),
+                "indexes": [s(&mirror)],
+                "catalog_trust": ["catalog.bpub.json"],
+                "author_trust": ["author.bpub.json"]
+            }]
+        });
+        let manifest_path = consumer.join("binaric.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        cmd_pkg(&args_of(&["sync", "--manifest", &s(&manifest_path)])).unwrap();
+
+        // The dep landed in the manifest store under the default namespace (the package name).
+        let store2 = Store::open(consumer.join(".binaric")).unwrap();
+        let h = store2.resolve_name("pkg/inc").unwrap();
+        let prog = store2.get(h).unwrap();
+        let results = crate::interp::exec_with_resolver(
+            &prog,
+            vec![crate::interp::HostArg::I64(41)],
+            &mut crate::interp::RecordingHost::default(),
+            &store2,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(results, vec![crate::interp::HostResult::I64(42)]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -75,6 +75,25 @@ pub struct ProjectTest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ProjectDep {
+    /// Pinned selector `<author_fp>/<name>[@<seq>]`.
+    pub package: String,
+    /// Import namespace; defaults to the package name.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub indexes: Vec<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub catalog_trust: Vec<String>,
+    #[serde(default)]
+    pub author_trust: Vec<String>,
+    #[serde(default)]
+    pub tls_ca: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ProjectManifest {
     pub schema_version: u32,
     pub name: String,
@@ -85,6 +104,8 @@ pub struct ProjectManifest {
     pub targets: BTreeMap<String, ProjectTarget>,
     #[serde(default)]
     pub tests: Vec<ProjectTest>,
+    #[serde(default, rename = "pkg-deps")]
+    pub pkg_deps: Vec<ProjectDep>,
 }
 
 /// Reads and validates a `binaric.json` manifest.
@@ -1224,6 +1245,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
         let err =
             target_root_store_names(&manifest, &manifest.targets["cloud"], "cloud").unwrap_err();
@@ -1255,6 +1277,7 @@ mod tests {
                 expect_bool: None,
                 expect_i64: Some(42),
             }],
+            pkg_deps: vec![],
         };
 
         // Passing assertion.
@@ -1286,6 +1309,7 @@ mod tests {
                 expect_bool: Some(true),
                 expect_i64: None,
             }],
+            pkg_deps: vec![],
         };
 
         // Passing bool assertion.
@@ -1319,6 +1343,7 @@ mod tests {
                 expect_bool: None,
                 expect_i64: None,
             }],
+            pkg_deps: vec![],
         };
         let err = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap_err();
         assert!(err.contains("not grantable"), "got: {err}");
@@ -1348,6 +1373,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
 
         let _ = build_one_target(
@@ -1418,6 +1444,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
 
         let err = build_one_target(
@@ -1505,6 +1532,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
         project_check(&manifest, &base, true).unwrap();
     }
@@ -1596,6 +1624,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
         assert!(project_check(&bad_roots, &base, false).is_err());
 
@@ -1613,6 +1642,7 @@ mod tests {
                 expect_bool: None,
                 expect_i64: Some(1),
             }],
+            pkg_deps: vec![],
         };
         assert!(project_check(&bad_test_root, &base, false).is_err());
     }
@@ -1662,6 +1692,7 @@ mod tests {
                 },
             )]),
             tests: vec![],
+            pkg_deps: vec![],
         };
         // Valid unsigned closure under a require_signed: true policy passes project check.
         project_check(&manifest, &base, false).unwrap();

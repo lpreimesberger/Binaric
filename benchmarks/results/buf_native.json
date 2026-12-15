@@ -1,0 +1,99 @@
+{
+ "methodology": {
+  "pillar": 7,
+  "description": "Buf (linear byte-buffer) primops -> native LLVM 18 ELF; 3-way equivalence + throughput",
+  "rustc": "rustc",
+  "python": "/usr/bin/python3.12",
+  "small_input_bytes": 256,
+  "large_input_bytes": 32768,
+  "fuel_note": "interpreter/BIRC VM use DEFAULT_FUEL=10_000; native ELF has no fuel bound",
+  "runs": {
+   "throughput_warmup": 2,
+   "throughput_runs": 10
+  }
+ },
+ "workloads": {
+  "upper": {
+   "equivalence_small_input": "54484520515549434b2042524f574e20464f58204a554d5053204f56455220544845204c415a5920444f47203132333435363738393021402324255e262a28290a54484520515549434b2042524f574e20464f58204a554d5053204f56455220544845204c415a5920444f47203132333435363738393021402324255e262a28290a54484520515549434b2042524f574e20464f58204a554d5053204f56455220544845204c415a5920444f47203132333435363738393021402324255e262a28290a54484520515549434b2042524f574e20464f58204a554d5053204f56455220544845204c415a5920444f47203132333435363738393021402324255e26",
+   "birc_exec_bytes": 356,
+   "birc_full_bytes": 2365,
+   "elf_bytes": 72168,
+   "elf_stripped_bytes": 64216,
+   "num_instrs": 41,
+   "num_regs": 11,
+   "throughput_large_input_ms": {
+    "binaric_elf": {
+     "median_ms": 1.948,
+     "p95_ms": 2.038,
+     "min_ms": 1.856,
+     "max_ms": 2.038
+    },
+    "rust_opt": {
+     "median_ms": 1.037,
+     "p95_ms": 1.185,
+     "min_ms": 0.923,
+     "max_ms": 1.185
+    },
+    "python_3_12": {
+     "median_ms": 16.22,
+     "p95_ms": 17.944,
+     "min_ms": 15.824,
+     "max_ms": 17.944
+    }
+   },
+   "small_input_birc_cli_ms": {
+    "median_ms": 3.271,
+    "p95_ms": 3.715,
+    "min_ms": 3.027,
+    "max_ms": 3.715
+   },
+   "small_input_interp_cli_ms": {
+    "median_ms": 2.616,
+    "p95_ms": 2.806,
+    "min_ms": 2.423,
+    "max_ms": 2.806
+   }
+  },
+  "reverse": {
+   "equivalence_small_input": "265e25242340213039383736353433323120676f6420797a616c20656874207265766f2073706d756a20786f66206e776f7262206b63697571206568540a29282a265e25242340213039383736353433323120676f6420797a616c20656874207265766f2073706d756a20786f66206e776f7262206b63697571206568540a29282a265e25242340213039383736353433323120676f6420797a616c20656874207265766f2073706d756a20786f66206e776f7262206b63697571206568540a29282a265e25242340213039383736353433323120676f6420797a616c20656874207265766f2073706d756a20786f66206e776f7262206b6369757120656854",
+   "birc_exec_bytes": 291,
+   "birc_full_bytes": 1859,
+   "elf_bytes": 72168,
+   "elf_stripped_bytes": 64216,
+   "num_instrs": 32,
+   "num_regs": 9,
+   "throughput_large_input_ms": {
+    "binaric_elf": {
+     "median_ms": 1.933,
+     "p95_ms": 2.031,
+     "min_ms": 1.713,
+     "max_ms": 2.031
+    },
+    "rust_opt": {
+     "median_ms": 1.038,
+     "p95_ms": 1.108,
+     "min_ms": 0.897,
+     "max_ms": 1.108
+    },
+    "python_3_12": {
+     "median_ms": 14.924,
+     "p95_ms": 16.554,
+     "min_ms": 13.864,
+     "max_ms": 16.554
+    }
+   },
+   "small_input_birc_cli_ms": {
+    "median_ms": 3.369,
+    "p95_ms": 4.363,
+    "min_ms": 3.221,
+    "max_ms": 4.363
+   },
+   "small_input_interp_cli_ms": {
+    "median_ms": 2.215,
+    "p95_ms": 2.315,
+    "min_ms": 1.998,
+    "max_ms": 2.315
+   }
+  }
+ }
+}

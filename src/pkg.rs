@@ -1514,7 +1514,7 @@ fn verify_summary_matches_record(
     Ok(())
 }
 
-/// Shared verify-and-import choke point (§6.3) used by `import-local` and `pkg get`.
+/// Shared verify-and-import choke point (§6.3) for local-only imports (`import-local`).
 fn import_bundle_with_record(
     bundle: &Bundle,
     record: &SignedPackageRecord,
@@ -1522,6 +1522,31 @@ fn import_bundle_with_record(
     store_dir: &Path,
     namespace: Option<&str>,
     allow_unsigned: bool,
+) -> Result<(), String> {
+    import_bundle_with_record_from(
+        bundle,
+        record,
+        trust_paths,
+        store_dir,
+        namespace,
+        allow_unsigned,
+        None,
+        "local",
+    )
+}
+
+/// Same as [`import_bundle_with_record`] but records the catalog snapshot and mirror the record
+/// came from in the provenance files (§5.1).
+#[allow(clippy::too_many_arguments)]
+fn import_bundle_with_record_from(
+    bundle: &Bundle,
+    record: &SignedPackageRecord,
+    trust_paths: &[PathBuf],
+    store_dir: &Path,
+    namespace: Option<&str>,
+    allow_unsigned: bool,
+    snapshot_hash: Option<[u8; 32]>,
+    mirror_url: &str,
 ) -> Result<(), String> {
     // 1. Record signature must be valid and match the declared author key.
     if !verify_record(record).map_err(|e| e.to_string())? {
@@ -1576,34 +1601,48 @@ fn import_bundle_with_record(
         .import_into_store(&store, namespace)
         .map_err(|e| e.to_string())?;
 
-    let first_root = bundle.roots.first().expect("bundle has at least one root");
-    let imported_root = first_root.name.clone();
-    let target_hash = report
-        .roots_mapped
-        .get(&imported_root)
-        .copied()
-        .unwrap_or(first_root.hash);
-    let root_hashes = record
+    // One provenance file per local name bound by this import (§5.1), using the namespaced
+    // local name and the hash the name actually maps to.
+    let default_ns = bundle.roots[0].name.as_str();
+    let root_hashes: BTreeMap<String, String> = record
         .root_hashes
         .iter()
         .map(|(k, v)| (k.clone(), hex32_lower(v)))
         .collect();
-    let entry = ProvenanceEntry {
-        format: PKG_PROVENANCE_FORMAT.to_string(),
-        local_name: imported_root.clone(),
-        author_fingerprint: record.author.pubkey_sha256(),
-        package_name: record.name.clone(),
-        seq: record.seq,
-        bundle_id: hex32_lower(&record.bundle_id),
-        snapshot_hash: None,
-        mirror_url: "local".to_string(),
-        root_hashes,
-        imported_root,
-        target_hash: target_hash.to_hex(),
-        conflicts: Vec::new(),
-        record: Some(record.clone()),
-    };
-    save_provenance(&store, &entry).map_err(|e| e.to_string())?;
+    for root in &bundle.roots {
+        let orig = root.name.as_str();
+        let local_name = if let Some(ns) = namespace {
+            format!("{ns}/{orig}")
+        } else if let Some((_, cand)) = report.namespaced.iter().find(|(o, _)| o == orig) {
+            cand.clone()
+        } else {
+            let fallback = format!("{default_ns}/{orig}");
+            if report.skipped_identical.iter().any(|n| n == orig) {
+                orig.to_string()
+            } else if report.skipped_identical.contains(&fallback) {
+                fallback
+            } else {
+                orig.to_string()
+            }
+        };
+        let target_hash = report.roots_mapped.get(orig).copied().unwrap_or(root.hash);
+        let entry = ProvenanceEntry {
+            format: PKG_PROVENANCE_FORMAT.to_string(),
+            local_name,
+            author_fingerprint: record.author.pubkey_sha256(),
+            package_name: record.name.clone(),
+            seq: record.seq,
+            bundle_id: hex32_lower(&record.bundle_id),
+            snapshot_hash: snapshot_hash.as_ref().map(hex32_lower),
+            mirror_url: mirror_url.to_string(),
+            root_hashes: root_hashes.clone(),
+            imported_root: orig.to_string(),
+            target_hash: target_hash.to_hex(),
+            conflicts: Vec::new(),
+            record: Some(record.clone()),
+        };
+        save_provenance(&store, &entry).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -2370,6 +2409,38 @@ fn types_csv_match(sigs: &BTreeMap<String, RootSignature>, is_args: bool, csv: &
     })
 }
 
+/// Mirror fan-out (§6.3 step 2): fetch `bundles/<bundle_id>.bnr` from each origin in turn,
+/// counting `missing` / `bad_bytes` per origin. Returns the bytes and the serving origin. The
+/// caller credits `verified` only after every later check passes.
+fn fetch_bundle_from_origins(
+    origins: &[String],
+    record: &SignedPackageRecord,
+    mirrors_state: &mut MirrorsState,
+) -> Result<(Vec<u8>, String), String> {
+    let rel = format!("bundles/{}.bnr", hex32_lower(&record.bundle_id));
+    for origin in origins {
+        let entry = mirrors_state.mirrors.entry(origin.clone()).or_default();
+        match crate::pkg_http::fetch_bytes(origin, &rel, MAX_BUNDLE_BYTES, None) {
+            Ok(bytes) => match Bundle::from_bytes(&bytes) {
+                Ok(b) if b.bundle_id == record.bundle_id => {
+                    entry.last_error = None;
+                    return Ok((bytes, origin.clone()));
+                }
+                _ => {
+                    entry.bad_bytes += 1;
+                    entry.last_error =
+                        Some("bundle bytes failed hygiene or bundle_id mismatch".to_string());
+                }
+            },
+            Err(e) => {
+                entry.missing += 1;
+                entry.last_error = Some(e.to_string());
+            }
+        }
+    }
+    Err("all mirrors failed to serve a valid bundle".to_string())
+}
+
 fn cmd_get(args: &[String]) -> Result<(), String> {
     let mut selector: Option<String> = None;
     let mut id: Option<String> = None;
@@ -2468,6 +2539,10 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if allow_unsigned && policy_path.is_some() {
+        return Err("--allow-unsigned cannot be combined with --policy (§6.3)".to_string());
+    }
+
     let config = load_config(&config_path).map_err(|e| e.to_string())?;
     if indexes.is_empty() {
         indexes = config.indexes;
@@ -2521,11 +2596,10 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
         return Err("no matching package record found".to_string());
     }
 
-    // Pick the highest seq (or the single --id match), refusing equivocations.
+    // Pick the highest seq among records with a supported hash_version (§6.3 step 1).
     let mut chosen: Option<MatchedRecord> = None;
     for cand in candidates {
-        let fp = cand.record.author.pubkey_sha256();
-        if is_equivocated(&heads, &fp, &cand.record.name, cand.record.seq) {
+        if cand.record.hash_version != HASH_FORMAT_VERSION {
             continue;
         }
         let better = match &chosen {
@@ -2536,8 +2610,18 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
             chosen = Some(cand);
         }
     }
-    let chosen =
-        chosen.ok_or("candidate is equivocated; resolve explicitly with --id <bundle_id>")?;
+    let chosen = chosen.ok_or_else(|| {
+        format!("no candidate record has hash_version {HASH_FORMAT_VERSION}; refusing")
+    })?;
+    // An equivocated (author, name, seq) is refused outright - never fall back to an older
+    // seq. An explicit `--id <bundle_id>` is the operator's way to resolve it.
+    let chosen_fp = chosen.record.author.pubkey_sha256();
+    if id.is_none() && is_equivocated(&heads, &chosen_fp, &chosen.record.name, chosen.record.seq) {
+        return Err(format!(
+            "{chosen_fp}/{} seq {} is equivocated; resolve explicitly with --id <bundle_id>",
+            chosen.record.name, chosen.record.seq
+        ));
+    }
 
     // Mirror fan-out: download the bundle bytes.
     let mut origins = mirrors.clone();
@@ -2547,47 +2631,10 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     if origins.is_empty() {
         return Err("no --mirror or --index configured to fetch the bundle".to_string());
     }
-    let mut bundle_bytes: Option<Vec<u8>> = None;
-    let mut served_by: Option<String> = None;
-    for origin in &origins {
-        let rel = format!("bundles/{}.bnr", hex32_lower(&chosen.record.bundle_id));
-        let entry = mirrors_state
-            .mirrors
-            .entry(origin.clone())
-            .or_insert(MirrorCounters {
-                verified: 0,
-                missing: 0,
-                bad_bytes: 0,
-                stale_head: 0,
-                signer_mismatch: 0,
-                last_error: None,
-                last_seen_seq: None,
-            });
-        match crate::pkg_http::fetch_bytes(origin, &rel, MAX_BUNDLE_BYTES, None) {
-            Ok(bytes) => {
-                match Bundle::from_bytes(&bytes) {
-                    Ok(b) if b.bundle_id == chosen.record.bundle_id => {}
-                    _ => {
-                        entry.bad_bytes += 1;
-                        entry.last_error =
-                            Some("bundle bytes failed hygiene or bundle_id mismatch".to_string());
-                        continue;
-                    }
-                }
-                bundle_bytes = Some(bytes);
-                served_by = Some(origin.clone());
-                entry.verified += 1;
-                entry.last_error = None;
-                break;
-            }
-            Err(e) => {
-                entry.missing += 1;
-                entry.last_error = Some(e.to_string());
-            }
-        }
-    }
+    let fetched = fetch_bundle_from_origins(&origins, &chosen.record, &mut mirrors_state);
     save_mirrors(&store, &mirrors_state).map_err(|e| e.to_string())?;
-    let bytes = bundle_bytes.ok_or("all mirrors failed to serve a valid bundle")?;
+    let (bytes, served_by) = fetched?;
+    let served_by = Some(served_by);
     let bundle = Bundle::from_bytes(&bytes).map_err(|e| e.to_string())?;
 
     // §6.3 step 4: a valid bundle whose recomputed summary disagrees with the signed record is a
@@ -2630,14 +2677,24 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
         }
     }
 
-    import_bundle_with_record(
+    import_bundle_with_record_from(
         &bundle,
         &chosen.record,
         &trust_paths,
         &store_dir,
         namespace.as_deref(),
         allow_unsigned,
+        chosen.snapshot_hash,
+        &chosen.mirror_url,
     )?;
+
+    // §6.3 step 6: only now, after every check passed and the import landed, credit the mirror.
+    if let Some(origin) = &served_by {
+        if let Some(entry) = mirrors_state.mirrors.get_mut(origin) {
+            entry.verified += 1;
+        }
+        save_mirrors(&store, &mirrors_state).map_err(|e| e.to_string())?;
+    }
 
     // Record accepted seq high-water mark.
     let key = format!(
@@ -2832,7 +2889,7 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
         }
     }
     let sel = selector.ok_or("pkg check-update requires <author_fp>/<name>[@<seq>]")?;
-    let (author_fp, name, _seq) = parse_selector(&sel)?;
+    let (author_fp, name, want_seq) = parse_selector(&sel)?;
 
     let config = load_config(&config_path).map_err(|e| e.to_string())?;
     let catalog_trust_paths: Vec<PathBuf> =
@@ -2862,41 +2919,72 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
 
     let key = format!("{author_fp}/{name}");
     let accepted = heads.accepted_seq.get(&key).copied().unwrap_or(0);
-    let old_seq = old.as_ref().map(|p| p.seq).unwrap_or(0);
 
-    // Pick the highest candidate that advances past both the accepted high-water mark and the
-    // currently-installed record.
-    let mut candidate: Option<SignedPackageRecord> = None;
+    // Newest available record (honouring an explicit @seq) with a supported hash_version.
+    let mut newest: Option<&MatchedRecord> = None;
     for m in &matches {
-        if m.record.seq <= accepted || m.record.seq <= old_seq {
+        if m.record.hash_version != HASH_FORMAT_VERSION
+            || want_seq.is_some_and(|s| m.record.seq != s)
+        {
             continue;
         }
-        let better = match &candidate {
-            None => true,
-            Some(c) => m.record.seq > c.seq,
-        };
-        if better {
-            candidate = Some(m.record.clone());
+        if newest.is_none_or(|c| m.record.seq > c.record.seq) {
+            newest = Some(m);
         }
     }
 
-    // Run the §6.4 gate only when we have both an installed record and a newer candidate.
+    let policy = match &policy_path {
+        Some(p) => Some(crate::device::DevicePolicy::load(p).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let equivocated_pkg = heads
+        .equivocations
+        .iter()
+        .any(|e| e.author_fingerprint == author_fp && e.package_name == name);
+
+    // "Up to date" only when the newest available record IS the installed one. Anything else
+    // (older, equal-seq-different-bundle, newer) goes through the §6.4 gate so rollback and
+    // equivocation are reported rather than hidden.
+    let mut candidate: Option<SignedPackageRecord> = None;
     let mut refused: Option<String> = None;
-    if let (Some(old_entry), Some(new_record)) = (&old, &candidate) {
-        if let Some(old_record) = &old_entry.record {
-            let policy = match &policy_path {
-                Some(p) => Some(crate::device::DevicePolicy::load(p).map_err(|e| e.to_string())?),
-                None => None,
-            };
-            if let Err(e) = check_package_update(
-                old_record,
-                new_record,
-                &heads,
-                &author_trust,
-                None,
-                policy.as_ref(),
-            ) {
-                refused = Some(e);
+    if let Some(m) = newest {
+        let installed = old.as_ref().and_then(|o| o.record.as_ref());
+        let same_as_installed = installed
+            .is_some_and(|r| r.seq == m.record.seq && r.bundle_id == m.record.bundle_id)
+            && !equivocated_pkg;
+        if !same_as_installed {
+            candidate = Some(m.record.clone());
+            if let Some(old_record) = installed {
+                // With a policy, fetch + verify the candidate bundle so the gate can enforce it.
+                let mut bundle: Option<Bundle> = None;
+                if policy.is_some() {
+                    let mut origins = config.mirrors.clone();
+                    if origins.is_empty() {
+                        origins = config.indexes.clone();
+                    }
+                    let fetched = fetch_bundle_from_origins(&origins, &m.record, &mut mirrors);
+                    save_mirrors(&store, &mirrors).map_err(|e| e.to_string())?;
+                    match fetched.and_then(|(bytes, _)| {
+                        let b = Bundle::from_bytes(&bytes).map_err(|e| e.to_string())?;
+                        verify_summary_matches_record(&b, &m.record)?;
+                        Ok(b)
+                    }) {
+                        Ok(b) => bundle = Some(b),
+                        Err(e) => refused = Some(format!("cannot verify candidate bundle: {e}")),
+                    }
+                }
+                if refused.is_none() {
+                    if let Err(e) = check_package_update(
+                        old_record,
+                        &m.record,
+                        &heads,
+                        &author_trust,
+                        bundle.as_ref(),
+                        policy.as_ref(),
+                    ) {
+                        refused = Some(e);
+                    }
+                }
             }
         }
     }
@@ -2911,10 +2999,7 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
         update_available: bool,
         refused: Option<String>,
     }
-    let equivocated = heads
-        .equivocations
-        .iter()
-        .any(|e| e.author_fingerprint == author_fp && e.package_name == name);
+    let equivocated = equivocated_pkg;
     let out = UpdateOut {
         author_fingerprint: author_fp.clone(),
         package_name: name.clone(),
@@ -2945,7 +3030,10 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
             ),
         }
     }
-    Ok(())
+    match &out.refused {
+        Some(e) => Err(format!("update refused: {e}")),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4515,5 +4603,374 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- cmd_get / cmd_check_update regression tests ----
+
+    /// Serialize + author-sign a bundle with the given roots under an existing author key.
+    fn bundle_for(
+        author: &AuthorKey,
+        seckey: &[u8],
+        roots: &[(&str, &Program)],
+    ) -> (Vec<u8>, Bundle) {
+        let mut objects = BTreeMap::new();
+        let mut root_list = Vec::new();
+        for (name, prog) in roots {
+            let committed = canonicalize_and_hash(prog).expect("commit program");
+            let h = SubgraphHash(committed.hash);
+            objects.insert(h, committed);
+            root_list.push((name.to_string(), h));
+        }
+        let raw = Bundle::serialize(&root_list, &objects, None, None).expect("serialize");
+        let raw = Bundle::sign_bundle_bytes(&raw, author.alg_id, &author.pubkey, seckey)
+            .expect("sign")
+            .0;
+        let bundle = Bundle::from_bytes(&raw).expect("parse");
+        (raw, bundle)
+    }
+
+    fn put_bundle(dir: &Path, bundle_id: &[u8; 32], raw: &[u8]) {
+        std::fs::create_dir_all(dir.join("bundles")).unwrap();
+        std::fs::write(
+            dir.join(format!("bundles/{}.bnr", hex32_lower(bundle_id))),
+            raw,
+        )
+        .unwrap();
+    }
+
+    fn s(p: &Path) -> String {
+        p.to_str().unwrap().to_string()
+    }
+
+    fn args_of(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn write_config(path: &Path, indexes: &[&Path], mirrors: &[&Path], cat: &Path, auth: &Path) {
+        let cfg = PkgConfig {
+            format: PKG_CONFIG_FORMAT.to_string(),
+            indexes: indexes.iter().map(|p| s(p)).collect(),
+            mirrors: mirrors.iter().map(|p| s(p)).collect(),
+            catalog_trust: vec![s(cat)],
+            author_trust: vec![s(auth)],
+        };
+        std::fs::write(path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    }
+
+    fn deny_all_policy(path: &Path) {
+        std::fs::write(
+            path,
+            r#"{"format":"binaric-device-policy/1","device":"t","allow_effects":[]}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cmd_get_rejects_allow_unsigned_with_policy() {
+        let err =
+            cmd_get(&args_of(&["--allow-unsigned", "--policy", "p.json", "x/y"])).unwrap_err();
+        assert!(
+            err.contains("--allow-unsigned") && err.contains("--policy"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cmd_get_refuses_equivocated_seq_without_falling_back() {
+        let dir = temp_dir("get-equiv");
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (raw, bundle, author, sk) = make_bundle(ALG_ED25519, true);
+        let r1 = make_signed_record(&bundle, &author, &sk, "pkg", 1);
+        let r2 = make_signed_record(&bundle, &author, &sk, "pkg", 2);
+        let catalog = dir.join("catalog");
+        write_catalog(&catalog, &cat_author, &cat_sk, 1, None, &[r1, r2], &[]);
+        put_bundle(&catalog, &bundle.bundle_id, &raw);
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let store_dir = dir.join("store");
+        let store = Store::open(&store_dir).unwrap();
+        let fp = author.pubkey_sha256();
+        let mut heads = HeadsState {
+            format: PKG_HEADS_FORMAT.to_string(),
+            ..Default::default()
+        };
+        heads.equivocations.push(EquivocationRecord {
+            author_fingerprint: fp.clone(),
+            package_name: "pkg".to_string(),
+            seq: 2,
+            candidates: vec![],
+        });
+        save_heads(&store, &heads).unwrap();
+
+        let sel = format!("{fp}/pkg");
+        let err = cmd_get(&args_of(&[
+            &sel,
+            "--index",
+            &s(&catalog),
+            "--catalog-trust",
+            &s(&cat_pub),
+            "--trust",
+            &s(&auth_pub),
+            "--store",
+            &s(&store_dir),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("equivocated"), "{err}");
+        // Nothing was installed (no silent fallback to seq 1).
+        assert!(load_provenance(&store, "add").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_get_skips_unsupported_hash_version_records() {
+        let dir = temp_dir("get-hashver");
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (raw, bundle, author, sk) = make_bundle(ALG_ED25519, true);
+        let r1 = make_signed_record(&bundle, &author, &sk, "pkg", 1);
+        let mut r2 = make_signed_record(&bundle, &author, &sk, "pkg", 2);
+        r2.hash_version = HASH_FORMAT_VERSION + 1;
+        let r2 = sign_record_with(&r2, &sk).unwrap();
+        let catalog = dir.join("catalog");
+        write_catalog(&catalog, &cat_author, &cat_sk, 1, None, &[r1, r2], &[]);
+        put_bundle(&catalog, &bundle.bundle_id, &raw);
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let store_dir = dir.join("store");
+        let sel = format!("{}/pkg", author.pubkey_sha256());
+        cmd_get(&args_of(&[
+            &sel,
+            "--index",
+            &s(&catalog),
+            "--catalog-trust",
+            &s(&cat_pub),
+            "--trust",
+            &s(&auth_pub),
+            "--store",
+            &s(&store_dir),
+        ]))
+        .unwrap();
+        let store = Store::open(&store_dir).unwrap();
+        assert_eq!(load_provenance(&store, "add").unwrap().unwrap().seq, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_get_policy_rejection_does_not_count_verified() {
+        let dir = temp_dir("get-policy-nocount");
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (author, sk) = make_author(ALG_ED25519);
+        let (raw, bundle) = bundle_for(&author, &sk, &[("io", &io_program())]);
+        let rec = make_signed_record(&bundle, &author, &sk, "pkg", 1);
+        let catalog = dir.join("catalog");
+        write_catalog(&catalog, &cat_author, &cat_sk, 1, None, &[rec], &[]);
+        put_bundle(&catalog, &bundle.bundle_id, &raw);
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let policy = dir.join("policy.json");
+        deny_all_policy(&policy);
+        let store_dir = dir.join("store");
+        let sel = format!("{}/pkg", author.pubkey_sha256());
+        let err = cmd_get(&args_of(&[
+            &sel,
+            "--index",
+            &s(&catalog),
+            "--catalog-trust",
+            &s(&cat_pub),
+            "--trust",
+            &s(&auth_pub),
+            "--policy",
+            &s(&policy),
+            "--store",
+            &s(&store_dir),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("device policy"), "{err}");
+        let store = Store::open(&store_dir).unwrap();
+        let m = &load_mirrors(&store).unwrap().mirrors[&s(&catalog)];
+        assert_eq!(m.verified, 0);
+        assert_eq!(m.bad_bytes, 0);
+
+        // Untrusted author is likewise not credited.
+        let (other, _o) = make_author(ALG_ED25519);
+        let other_pub = write_author_pub(&dir.join("o.bpub.json"), &other);
+        let err = cmd_get(&args_of(&[
+            &sel,
+            "--index",
+            &s(&catalog),
+            "--catalog-trust",
+            &s(&cat_pub),
+            "--trust",
+            &s(&other_pub),
+            "--store",
+            &s(&store_dir),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("not trusted"), "{err}");
+        let m = &load_mirrors(&store).unwrap().mirrors[&s(&catalog)];
+        assert_eq!(m.verified, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_get_writes_provenance_for_every_root_with_namespace_and_source() {
+        let dir = temp_dir("get-prov");
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (author, sk) = make_author(ALG_ED25519);
+        let add = pure_arith_program(PrimOp::Add);
+        let sub = pure_arith_program(PrimOp::Sub);
+        let (raw, bundle) = bundle_for(&author, &sk, &[("add", &add), ("sub", &sub)]);
+        assert_eq!(bundle.roots.len(), 2);
+        let rec = make_signed_record(&bundle, &author, &sk, "pkg", 1);
+        let catalog = dir.join("catalog");
+        let head = write_catalog(&catalog, &cat_author, &cat_sk, 1, None, &[rec], &[]);
+        put_bundle(&catalog, &bundle.bundle_id, &raw);
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let store_dir = dir.join("store");
+        let sel = format!("{}/pkg", author.pubkey_sha256());
+        cmd_get(&args_of(&[
+            &sel,
+            "--index",
+            &s(&catalog),
+            "--catalog-trust",
+            &s(&cat_pub),
+            "--trust",
+            &s(&auth_pub),
+            "--namespace",
+            "ns",
+            "--store",
+            &s(&store_dir),
+        ]))
+        .unwrap();
+        let store = Store::open(&store_dir).unwrap();
+        let manifest = store.load_manifest().unwrap();
+        assert!(load_provenance(&store, "add").unwrap().is_none());
+        for r in &bundle.roots {
+            let local = format!("ns/{}", r.name);
+            let p = load_provenance(&store, &local).unwrap().expect(&local);
+            assert_eq!(p.local_name, local);
+            assert_eq!(p.imported_root, r.name);
+            assert_eq!(p.target_hash, manifest.names[&local].to_hex());
+            assert_eq!(p.snapshot_hash, Some(hex32_lower(&head.snapshot_hash)));
+            assert_eq!(p.mirror_url, s(&catalog));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fixture: installed seq 1 ("add", pure) in `store`, plus a catalog serving `recs`.
+    struct UpdEnv {
+        dir: PathBuf,
+        store_dir: PathBuf,
+        config: PathBuf,
+        fp: String,
+    }
+
+    fn upd_env(
+        name: &str,
+        installed_seq: u64,
+        catalog: &[(u64, &str, &Program)],
+        accepted: Option<u64>,
+    ) -> UpdEnv {
+        let dir = temp_dir(name);
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (author, sk) = make_author(ALG_ED25519);
+        let fp = author.pubkey_sha256();
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let base = pure_arith_program(PrimOp::Add);
+        let (_raw0, b0) = bundle_for(&author, &sk, &[("add", &base)]);
+        let installed = make_signed_record(&b0, &author, &sk, "pkg", installed_seq);
+        let store_dir = dir.join("store");
+        import_bundle_with_record(
+            &b0,
+            &installed,
+            std::slice::from_ref(&auth_pub),
+            &store_dir,
+            None,
+            false,
+        )
+        .unwrap();
+        let store = Store::open(&store_dir).unwrap();
+        if let Some(a) = accepted {
+            let mut heads = HeadsState {
+                format: PKG_HEADS_FORMAT.to_string(),
+                ..Default::default()
+            };
+            heads.accepted_seq.insert(format!("{fp}/pkg"), a);
+            save_heads(&store, &heads).unwrap();
+        }
+        let catalog_dir = dir.join("catalog");
+        let mut recs = Vec::new();
+        for (seq, root, prog) in catalog {
+            let (raw, b) = bundle_for(&author, &sk, &[(root, prog)]);
+            recs.push(make_signed_record(&b, &author, &sk, "pkg", *seq));
+            put_bundle(&catalog_dir, &b.bundle_id, &raw);
+        }
+        write_catalog(&catalog_dir, &cat_author, &cat_sk, 1, None, &recs, &[]);
+        let config = dir.join("cfg.json");
+        write_config(&config, &[&catalog_dir], &[], &cat_pub, &auth_pub);
+        UpdEnv {
+            dir,
+            store_dir,
+            config,
+            fp,
+        }
+    }
+
+    fn run_check(env: &UpdEnv, sel_suffix: &str, extra: &[&str]) -> Result<(), String> {
+        let sel = format!("{}/pkg{sel_suffix}", env.fp);
+        let mut a = vec![
+            sel,
+            "--store".to_string(),
+            s(&env.store_dir),
+            "--config".to_string(),
+            s(&env.config),
+        ];
+        a.extend(extra.iter().map(|x| x.to_string()));
+        cmd_check_update(&a)
+    }
+
+    #[test]
+    fn check_update_enforces_policy_on_candidate_bundle() {
+        let io = io_program();
+        let env = upd_env("upd-policy", 1, &[(2, "io", &io)], None);
+        run_check(&env, "", &[]).unwrap();
+        let policy = env.dir.join("policy.json");
+        deny_all_policy(&policy);
+        let err = run_check(&env, "", &["--policy", &s(&policy)]).unwrap_err();
+        assert!(err.contains("device policy"), "{err}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn check_update_honors_at_seq_and_errors_on_refusal() {
+        let sub = pure_arith_program(PrimOp::Sub);
+        let io = io_program();
+        // seq 2 is fine; seq 3 widens "add" to IO.
+        let env = upd_env("upd-atseq", 1, &[(2, "add", &sub), (3, "add", &io)], None);
+        // Newest (3) is refused -> non-zero.
+        let err = run_check(&env, "", &[]).unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        // Pinning @2 skips the widening candidate.
+        run_check(&env, "@2", &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn check_update_reports_rollback_and_up_to_date() {
+        let sub = pure_arith_program(PrimOp::Sub);
+        // Installed seq 2, accepted 2, catalog only offers seq 1 -> rollback is flagged.
+        let env = upd_env("upd-rollback", 2, &[(1, "add", &sub)], Some(2));
+        let err = run_check(&env, "", &[]).unwrap_err();
+        assert!(err.contains("must exceed"), "{err}");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn check_update_up_to_date_when_newest_is_installed() {
+        let add = pure_arith_program(PrimOp::Add);
+        let env = upd_env("upd-uptodate", 1, &[(1, "add", &add)], None);
+        run_check(&env, "", &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

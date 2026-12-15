@@ -424,6 +424,18 @@ impl Store {
         Ok(())
     }
 
+    /// Drop a bound name and its history entry so `gc` can reclaim the objects it was keeping
+    /// alive (e.g. probe/scratch names). Errors with `NotFound` if the name is not bound.
+    pub fn unbind_name(&self, name: &str) -> Result<(), StoreError> {
+        let mut manifest = self.load_manifest()?;
+        if manifest.names.remove(name).is_none() {
+            return Err(StoreError::NotFound(name.to_string()));
+        }
+        manifest.history.remove(name);
+        self.save_manifest(&manifest)?;
+        Ok(())
+    }
+
     pub fn resolve_name(&self, name_or_hash: &str) -> Result<SubgraphHash, StoreError> {
         let manifest = self.load_manifest()?;
         if let Some(base) = name_or_hash.strip_suffix("@prev") {
@@ -2043,6 +2055,39 @@ mod tests {
         assert_eq!(report.removed, vec![h1]);
         assert!(store.bin_path(h2).exists());
         assert!(!store.bin_path(h1).exists());
+    }
+
+    #[test]
+    fn store_unbind_name_releases_objects_for_gc() {
+        let tmp = TempStoreDir::new("unbind");
+        let store = Store::open(&tmp.path).unwrap();
+
+        let probe = make_const_add_committed(101);
+        let probe_h = store.put(&probe).unwrap();
+        store.bind_name("probe", probe_h).unwrap();
+
+        let keep = make_const_add_committed(202);
+        let keep_h = store.put(&keep).unwrap();
+        store.bind_name("keep", keep_h).unwrap();
+
+        // Unbinding drops the name and its history entry so gc can reclaim the object.
+        store.unbind_name("probe").unwrap();
+        assert!(matches!(
+            store.resolve_name("probe"),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(!store.list_names().unwrap().contains_key("probe"));
+
+        let report = store.gc(false, false).unwrap();
+        assert_eq!(report.removed, vec![probe_h]);
+        assert!(!store.bin_path(probe_h).exists());
+        assert!(store.bin_path(keep_h).exists());
+
+        // Unbinding a name that is not bound is a NotFound error.
+        assert!(matches!(
+            store.unbind_name("probe"),
+            Err(StoreError::NotFound(_))
+        ));
     }
 
     #[test]

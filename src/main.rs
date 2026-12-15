@@ -127,7 +127,7 @@ fn usage() -> String {
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
-        "  binaric store <put|list|show|run|propagate|migrate|upgrade-layout|gc|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
+        "  binaric store <put|list|unbind|rm|show|run|propagate|migrate|upgrade-layout|gc|export|import|init-blake3|demo-cloud|help> [--store <dir>] ...",
         "  binaric diff <old> <new> [--format text|markdown|json] [--sexpr] [--deny-effect-widening] [--store <dir>]",
         "  binaric git <init|textconv|help> ...",
         "  binaric project <check|test|build|import-dir|export-sexpr|help> ...",
@@ -150,6 +150,7 @@ fn store_help() -> String {
         "binaric store commands (optional --store <dir>, default .binaric):",
         "  binaric store put <file.sexpr|-> [--name <name>] [--store <dir>] [--compact]",
         "  binaric store list [--store <dir>] [--compact]",
+        "  binaric store unbind <name> (alias: rm) [--store <dir>]",
         "  binaric store show <name_or_hash_or_prefix> [--store <dir>] [--graph-json]",
         "  binaric store run <name_or_hash_or_prefix> [args...] [--store <dir>]",
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
@@ -2330,6 +2331,23 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
                 );
             }
+            Ok(())
+        }
+        Some("unbind") | Some("rm") => {
+            if pos.len() != 2 {
+                return Err(store_help());
+            }
+            let name = &pos[1];
+            let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            store.unbind_name(name).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "status": "UNBOUND",
+                    "name": name,
+                }))
+                .map_err(|e| e.to_string())?
+            );
             Ok(())
         }
         Some("show") => {

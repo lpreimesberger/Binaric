@@ -2,12 +2,12 @@
 //! the interpreter, BIRC and the `#![no_std]` VM: every primop's results and
 //! edge cases, in-place mutation inside a `theta` loop, `buf_read` returning a copy,
 //! CSE keeping two equal `buf_new` apart, the linearity rules, the
-//! program-boundary refusal, the sum-field ban and LLVM's refusal.
+//! program-boundary refusal, the sum-field ban and LLVM emission.
 
 use binaric::bytecode::{compile_to_bytecode, vm_exec as birc_exec};
 use binaric::hash::canonicalize_and_hash;
 use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, HostEnv, HostResult};
-use binaric::llvm::{emit_llvm_module, LlvmError};
+use binaric::llvm::emit_llvm_module;
 use binaric::sexpr::{parse_program, print_program};
 use binaric_embed::{
     vm_exec as embed_exec, EmbedHost, HostArg as EArg, HostResult as ERes, SliceResolver,
@@ -327,10 +327,8 @@ fn buf_cannot_be_a_sum_field() {
 }
 
 #[test]
-fn llvm_refuses_buf() {
+fn llvm_lowers_buf() {
+    // Native lowering lives in phase26_buf_native; here the module just has to emit.
     let committed = canonicalize_and_hash(&parse_program(TRIPLE).unwrap()).unwrap();
-    match emit_llvm_module(&committed, &EmptyResolver) {
-        Err(LlvmError::Unsupported(msg)) => assert!(msg.contains("Buf"), "{msg}"),
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
+    emit_llvm_module(&committed, &EmptyResolver).expect("buf lowers to LLVM IR");
 }

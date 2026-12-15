@@ -316,18 +316,93 @@ fn lower_region(
                 }
                 let reg = format!("%n{id}_0");
                 match op {
-                    PrimOp::BufNew
-                    | PrimOp::BufOfBytes
-                    | PrimOp::BufLen
-                    | PrimOp::BufGet
-                    | PrimOp::BufSet
-                    | PrimOp::BufWrite
-                    | PrimOp::BufRead
-                    | PrimOp::BufFreeze => {
-                        return Err(LlvmError::Unsupported(format!(
-                            "{} (Buf) has no native lowering yet",
-                            op.name()
-                        )));
+                    PrimOp::BufNew => {
+                        let ok_reg = format!("%n{id}_0");
+                        let buf_reg = format!("%n{id}_1");
+                        let ok_raw = format!("%bn_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @binaric_buf_new(i64 {}, i64 {}, ptr %bn{id}_out)",
+                            inputs[0], inputs[1]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        let _ = writeln!(out, "  {buf_reg} = load ptr, ptr %bn{id}_out");
+                        vec![ok_reg, buf_reg]
+                    }
+                    PrimOp::BufOfBytes => {
+                        let _ = writeln!(
+                            out,
+                            "  {reg} = call ptr @binaric_buf_of_bytes(ptr {})",
+                            inputs[0]
+                        );
+                        vec![reg]
+                    }
+                    PrimOp::BufLen => {
+                        let len_ptr = format!("%bufl_ptr_{id}");
+                        let len_reg = format!("%n{id}_1");
+                        let _ = writeln!(
+                            out,
+                            "  {len_ptr} = getelementptr inbounds %BinaricBytes, ptr {}, i32 0, i32 0",
+                            inputs[0]
+                        );
+                        let _ = writeln!(out, "  {len_reg} = load i64, ptr {len_ptr}");
+                        vec![inputs[0].clone(), len_reg]
+                    }
+                    PrimOp::BufGet => {
+                        let ok_reg = format!("%n{id}_1");
+                        let val_reg = format!("%n{id}_2");
+                        let ok_raw = format!("%bg_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @binaric_bytes_at(ptr {}, i64 {}, ptr %bg{id}_out)",
+                            inputs[0], inputs[1]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        let _ = writeln!(out, "  {val_reg} = load i64, ptr %bg{id}_out");
+                        vec![inputs[0].clone(), ok_reg, val_reg]
+                    }
+                    PrimOp::BufSet => {
+                        let ok_reg = format!("%n{id}_1");
+                        let ok_raw = format!("%bset_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @binaric_buf_set(ptr {}, i64 {}, i64 {})",
+                            inputs[0], inputs[1], inputs[2]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        vec![inputs[0].clone(), ok_reg]
+                    }
+                    PrimOp::BufWrite => {
+                        let ok_reg = format!("%n{id}_1");
+                        let ok_raw = format!("%bw_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @binaric_buf_write(ptr {}, i64 {}, ptr {})",
+                            inputs[0], inputs[1], inputs[2]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        vec![inputs[0].clone(), ok_reg]
+                    }
+                    PrimOp::BufRead => {
+                        let ok_reg = format!("%n{id}_1");
+                        let data_reg = format!("%n{id}_2");
+                        let ok_raw = format!("%br_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @binaric_buf_read(ptr {}, i64 {}, i64 {}, ptr %br{id}_out)",
+                            inputs[0], inputs[1], inputs[2]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        let _ = writeln!(out, "  {data_reg} = load ptr, ptr %br{id}_out");
+                        vec![inputs[0].clone(), ok_reg, data_reg]
+                    }
+                    PrimOp::BufFreeze => {
+                        let _ = writeln!(
+                            out,
+                            "  {reg} = call ptr @binaric_buf_freeze(ptr {})",
+                            inputs[0]
+                        );
+                        vec![reg]
                     }
                     PrimOp::Add
                     | PrimOp::Sub
@@ -2085,6 +2160,15 @@ fn lower_function(
             NodeKind::PrimOp(PrimOp::StrFromBytes) => {
                 let _ = writeln!(out, "  %sfb{id}_out = alloca ptr");
             }
+            NodeKind::PrimOp(PrimOp::BufNew) => {
+                let _ = writeln!(out, "  %bn{id}_out = alloca ptr");
+            }
+            NodeKind::PrimOp(PrimOp::BufGet) => {
+                let _ = writeln!(out, "  %bg{id}_out = alloca i64");
+            }
+            NodeKind::PrimOp(PrimOp::BufRead) => {
+                let _ = writeln!(out, "  %br{id}_out = alloca ptr");
+            }
             _ => {}
         }
     }
@@ -2314,6 +2398,21 @@ pub fn emit_llvm_module_with_options(
             res.name()
         )));
     }
+    if root
+        .program
+        .regions
+        .get(&root.program.body)
+        .is_some_and(|r| {
+            r.args
+                .iter()
+                .chain(r.results.iter())
+                .any(|t| *t == Type::Buf)
+        })
+    {
+        return Err(LlvmError::Unsupported(
+            "Buf cannot cross the program boundary (freeze it or build it inside)".to_string(),
+        ));
+    }
     if !root.program.regions.contains_key(&root.program.body) {
         return Err(InterpError::RuntimeError(format!(
             "missing root region {:?}",
@@ -2376,15 +2475,6 @@ pub fn emit_llvm_module_with_options(
             return Err(LlvmError::Unsupported(format!(
                 "Cap<{}> (environment and processes) has no native lowering; use the interpreter or BIRC",
                 res.name()
-            )));
-        }
-        if let Some(op) = curr_prog.nodes.values().find_map(|n| match &n.kind {
-            NodeKind::PrimOp(op) if op.name().starts_with("buf_") => Some(*op),
-            _ => None,
-        }) {
-            return Err(LlvmError::Unsupported(format!(
-                "{} (Buf) has no native lowering yet; use the interpreter or BIRC",
-                op.name()
             )));
         }
         type CallSiteSpec = (
@@ -2529,6 +2619,12 @@ pub fn emit_llvm_module_with_options(
         "declare i64 @binaric_bytes_slice(ptr, i64, i64, ptr)"
     );
     let _ = writeln!(ir_text, "declare ptr @binaric_bytes_of_u8(i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_buf_new(i64, i64, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_buf_of_bytes(ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_buf_set(ptr, i64, i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_buf_write(ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_buf_read(ptr, i64, i64, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_buf_freeze(ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_str_as_bytes(ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_str_from_bytes(ptr, ptr)");
     let _ = writeln!(
@@ -2968,7 +3064,7 @@ fn emit_c_print_sum(
                             res_name(r.clone())
                         );
                     }
-                    Type::Buf => unreachable!("Buf is refused before native codegen"),
+                    Type::Buf => unreachable!("Buf is never a program value or sum field"),
                     Type::Sum(inner_variants) => {
                         let inner_expr = format!("(const BinaricSum *)(uintptr_t){raw}");
                         emit_c_print_sum(c, &inner_expr, inner_variants, indent + 16, var_id);

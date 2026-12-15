@@ -100,7 +100,7 @@ Plus a literal: `(const bytes #x"deadbeef")`. Out-of-range is a **value**, so CS
   | `buf_read` | `(Buf, off, len) -> (Buf, ok, Bytes)` | a **copy** (a view would change under a later write); empty when out of range |
   | `buf_freeze` | `(Buf) -> Bytes` | consumes the buffer; free (the bytes stay where they are) |
 
-  A `Buf` must be consumed: frozen, or threaded on. **Program arguments and results cannot be `Buf`** (freeze at the boundary, `buf_of_bytes` on the way in); calls between subgraphs may pass one; every engine refuses a `Buf` at the entry boundary. A `Buf` cannot be a sum field (v0.8a; the checker and the `no_std` loader both refuse it). Canonicalization never merges two `Buf`-producing nodes (CSE skips primops with linear outputs), so two `buf_new(8, 0)` stay two buffers, ordered by where their outputs go (SPEC §3, consumer tie-break). Engines: interp and BIRC hold a `Vec<u8>`; the `no_std` VM keeps the bytes in its arena and mutates them in place; LLVM refuses `Buf` for now.
+  A `Buf` must be consumed: frozen, or threaded on. **Program arguments and results cannot be `Buf`** (freeze at the boundary, `buf_of_bytes` on the way in); calls between subgraphs may pass one; every engine refuses a `Buf` at the entry boundary. A `Buf` cannot be a sum field (v0.8a; the checker and the `no_std` loader both refuse it). Canonicalization never merges two `Buf`-producing nodes (CSE skips primops with linear outputs), so two `buf_new(8, 0)` stay two buffers, ordered by where their outputs go (SPEC §3, consumer tie-break). Engines: interp and BIRC hold a `Vec<u8>`; the `no_std` VM keeps the bytes in its arena and mutates them in place; LLVM mutates arena bytes in place (`binaric_buf_*` in `src/llvm_shim.c`; `Buf` never crosses the program boundary, and `compile` refuses a root `Buf` arg/result).
 
 ### IR work this implies *(Ge)*
 
@@ -816,7 +816,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.6: Sums, Minting, Reference Graphs** | Tagged `Gamma`/`Match` sum types, `MintDerived`/`Destroy` laws, `stream_close`, rooted `fs_*`, `net_*`, BLAKE3 reference graph + hash-pinned fast-path table, versioned contract IDs, `trace_emit` wired to `CrashProvenance` |
 | **v0.7a: Sealed (shipped)** | Sealed crypto, `Cap<Key<_>>`, `Cap<NonceCounter>`, `Cap<PublicRng>`/`KeyRng`, `random_bytes`, ML-DSA-87/Ed25519 signed `.bnr`, BIRC `(family, param)` cap encoding |
 | **v0.7b: Hardware** | `HW`/`RAW` effect tiers, `PeriphCall`, `Cap<Pin(n)>` + GPIO first, then PWM/I2C/SPI, device policy + board file, `ota_apply`, then ESP32-S3 silicon; TLS sealed library |
-| **v0.8a: Buf** | Linear mutable byte buffer: 8 primops, in place in the `no_std` arena, consumer tie-break in canonicalization; LLVM refuses it for now |
+| **v0.8a: Buf** | Linear mutable byte buffer: 8 primops, in place in the `no_std` arena, consumer tie-break in canonicalization; LLVM lowers it natively (arena bytes, in place) |
 | **v0.8b: TLS** | Sealed `tls_connect`/`tls_accept`/`tls_read`/`tls_write`/`tls_close` over `Cap<Conn>` (rustls, hybrid PQ key exchange); host-configured trust and identity |
 | **v0.9a: par** | Structured fork-join `par` node; cap partitioning is the race checker; concurrent on interp/BIRC via host `par_fork`/`par_join`, sequential elsewhere |
 | **v0.9b: channels, tasks** | `Cap<Sched>`; `Bytes` channels with linear `Tx`/`Rx` ends; detached `spawn` of a subgraph that consumes its caps; deadlock is `EDEADLK`, not a hang |

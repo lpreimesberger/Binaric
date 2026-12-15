@@ -811,6 +811,101 @@ static const BinaricBytes *binaric_bytes_alloc_copy(const void *data, size_t len
     return res;
 }
 
+/* Buf (v0.8a): a linear mutable byte buffer. Same {len, data} layout as BinaricBytes so
+ * buf_len / buf_get reuse the bytes helpers. Linearity means exactly one live handle, so
+ * every op mutates in place and hands the same pointer back (the interpreter threads a
+ * Vec<u8> by value; the two are observationally identical). The data lives in the arena
+ * like every other value; nothing is freed before exit. Failures leave the buffer as is. */
+static int binaric_buf_range(int64_t off, int64_t len, int64_t cap) {
+    if (off < 0 || len < 0 || cap < 0) { return 0; }
+    if ((uint64_t)off > (uint64_t)cap || (uint64_t)len > (uint64_t)cap - (uint64_t)off) { return 0; }
+    return 1;
+}
+
+static BinaricBytes *binaric_buf_alloc(int64_t len) {
+    BinaricBytes *res = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));
+    if (!res) { return NULL; }
+    if (len <= 0) {
+        res->len = 0;
+        res->data = g_empty_bytes.data;
+        return res;
+    }
+    uint8_t *buf = (uint8_t *)binaric_arena_alloc((size_t)len);
+    if (!buf) { return NULL; }
+    res->len = len;
+    res->data = buf;
+    return res;
+}
+
+int64_t binaric_buf_new(int64_t len, int64_t fill, const BinaricBytes **out_buf) {
+    if (len < 0 || len > 65535) {
+        BinaricBytes *e = binaric_buf_alloc(0);
+        if (out_buf) { *out_buf = e ? e : &g_empty_bytes; }
+        return 0;
+    }
+    BinaricBytes *b = binaric_buf_alloc(len);
+    if (!b) {
+        fprintf(stderr, "binaric: out of memory in buf_new\n");
+        exit(1);
+    }
+    if (len > 0) { memset((uint8_t *)b->data, (int)(fill & 0xff), (size_t)len); }
+    if (out_buf) { *out_buf = b; }
+    return 1;
+}
+
+const BinaricBytes *binaric_buf_of_bytes(const BinaricBytes *src) {
+    const BinaricBytes *s = src ? src : &g_empty_bytes;
+    int64_t n = s->len > 0 ? s->len : 0;
+    BinaricBytes *b = binaric_buf_alloc(n);
+    if (!b) {
+        fprintf(stderr, "binaric: out of memory in buf_of_bytes\n");
+        exit(1);
+    }
+    if (n > 0) { memcpy((uint8_t *)b->data, s->data, (size_t)n); }
+    return b;
+}
+
+int64_t binaric_buf_set(const BinaricBytes *buf, int64_t idx, int64_t byte) {
+    const BinaricBytes *b = buf ? buf : &g_empty_bytes;
+    if (!binaric_buf_range(idx, 1, b->len) || byte < 0 || byte > 255) { return 0; }
+    ((uint8_t *)b->data)[(size_t)idx] = (uint8_t)byte;
+    return 1;
+}
+
+int64_t binaric_buf_write(const BinaricBytes *buf, int64_t off, const BinaricBytes *data) {
+    const BinaricBytes *b = buf ? buf : &g_empty_bytes;
+    const BinaricBytes *d = data ? data : &g_empty_bytes;
+    if (!binaric_buf_range(off, d->len, b->len)) { return 0; }
+    if (d->len > 0) { memmove((uint8_t *)b->data + (size_t)off, d->data, (size_t)d->len); }
+    return 1;
+}
+
+int64_t binaric_buf_read(const BinaricBytes *buf, int64_t off, int64_t len, const BinaricBytes **out_bytes) {
+    const BinaricBytes *b = buf ? buf : &g_empty_bytes;
+    if (!binaric_buf_range(off, len, b->len)) {
+        if (out_bytes) { *out_bytes = &g_empty_bytes; }
+        return 0;
+    }
+    /* A copy: the buffer may be mutated later. */
+    const BinaricBytes *res = binaric_bytes_alloc_copy(b->data + (size_t)off, (size_t)len);
+    if (!res) {
+        fprintf(stderr, "binaric: out of memory in buf_read\n");
+        exit(1);
+    }
+    if (out_bytes) { *out_bytes = res; }
+    return 1;
+}
+
+const BinaricBytes *binaric_buf_freeze(const BinaricBytes *buf) {
+    const BinaricBytes *b = buf ? buf : &g_empty_bytes;
+    const BinaricBytes *res = binaric_bytes_alloc_copy(b->data, b->len > 0 ? (size_t)b->len : 0u);
+    if (!res) {
+        fprintf(stderr, "binaric: out of memory in buf_freeze\n");
+        exit(1);
+    }
+    return res;
+}
+
 static char *binaric_cstr_from_bytes(const BinaricBytes *b, size_t *out_len, int *out_err) {
     const BinaricBytes *src = b ? b : &g_empty_bytes;
     if (src->len < 0) { *out_err = 22; return NULL; }

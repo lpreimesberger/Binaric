@@ -337,13 +337,14 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
     out.push('\n');
 
     out.push_str("## Primops\n\n");
-    out.push_str("| name | in | out |\n| --- | --- | --- |\n");
+    out.push_str("| name | in | out | notes |\n| --- | --- | --- | --- |\n");
     for op in PrimOp::ALL {
         out.push_str(&format!(
-            "| `{}` | {} | {} |\n",
+            "| `{}` | {} | {} | {} |\n",
             op.name(),
             tys(op.input_types()),
-            tys(op.output_types())
+            tys(op.output_types()),
+            primop_note(*op),
         ));
     }
     out.push('\n');
@@ -472,6 +473,47 @@ fn filter_label(filter: Option<EffectMask>) -> String {
         None => "all".to_string(),
         Some(mask) if mask == EffectMask::PURE => "pure".to_string(),
         Some(mask) => format_effect_names(mask).join(" "),
+    }
+}
+
+fn primop_note(op: PrimOp) -> &'static str {
+    match op {
+        PrimOp::Add => "wrapping `a + b`",
+        PrimOp::Sub => "wrapping `a - b`",
+        PrimOp::Mul => "wrapping `a * b`",
+        PrimOp::BitAnd => "`a & b`",
+        PrimOp::BitOr => "`a \\| b`",
+        PrimOp::BitXor => "`a ^ b`",
+        PrimOp::BitNot => "`!a`",
+        PrimOp::Shl => "`(val, shift)` masked by `shift & 63`",
+        PrimOp::ShrU => "unsigned `(val, shift)` masked by `shift & 63`",
+        PrimOp::ShrS => "signed `(val, shift)` masked by `shift & 63`",
+        PrimOp::Eq => "`a == b`",
+        PrimOp::Lt => "`a < b` (signed)",
+        PrimOp::Not => "`!b`",
+        PrimOp::And => "`a && b`",
+        PrimOp::Or => "`a \\|\\| b`",
+        PrimOp::StrEq => "`a == b`",
+        PrimOp::StrConcat => "`a + b`",
+        PrimOp::I64ToStr => "decimal string",
+        PrimOp::BytesLen => "byte length",
+        PrimOp::BytesEq => "`a == b`",
+        PrimOp::BytesConcat => "`a + b`",
+        PrimOp::BytesAt => "`(b, idx)` -> `(in_range, byte)`; `false, 0` if `idx < 0` or `>= len`",
+        PrimOp::BytesSlice => {
+            "`(b, start, count)` -> `(ok, slice)`; `count` is length (not end), requires `start >= 0`, `count >= 0`, `start + count <= len`"
+        }
+        PrimOp::BytesOfU8 => "1-byte slice `(v & 0xff)`",
+        PrimOp::StrAsBytes => "UTF-8 bytes of `str`",
+        PrimOp::StrFromBytes => "`(ok, str)`; `false, \"\"` on invalid UTF-8",
+        PrimOp::BufNew => "`(len, fill)` -> `(ok, buf)` (`ok` first, unlike `buf_get`/`buf_set`/`buf_write`/`buf_read` which return `(buf, ok, ...)`); `0 <= len <= 65535`, `fill & 0xff`, `buf` is linear — even if `!ok`, consume or return it",
+        PrimOp::BufOfBytes => "mutable linear `buf` copy of `bytes`",
+        PrimOp::BufLen => "`(buf)` -> `(buf, len)`",
+        PrimOp::BufGet => "`(buf, idx)` -> `(buf, ok, byte)`; `false, 0` if OOB",
+        PrimOp::BufSet => "`(buf, idx, byte)` -> `(buf, ok)`; requires `0 <= byte <= 255`",
+        PrimOp::BufWrite => "`(buf, offset, data)` -> `(buf, ok)`; requires `offset + len <= buf_len`",
+        PrimOp::BufRead => "`(buf, offset, count)` -> `(buf, ok, bytes)`; `count` is length (not end)",
+        PrimOp::BufFreeze => "consumes `buf`, returns immutable `bytes`",
     }
 }
 

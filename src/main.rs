@@ -645,7 +645,10 @@ fn cmd_check(path: &str, store_dir: Option<&Path>, graph_json_mode: bool) -> Res
         store_opt.as_ref().map(|s| s as &dyn CallTargetResolver),
     )
     .map_err(|e| e.to_string())?;
-    let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
+    let committed = canonicalize_and_hash(&prog).map_err(|e| match e {
+        binaric::hash::HashError::Check(ref ce) => binaric::check::format_check_error(&prog, ce),
+        other => other.to_string(),
+    })?;
     if graph_json_mode {
         let doc = if let Some(ref store) = store_opt {
             if !committed.program.call_targets().is_empty() {
@@ -688,7 +691,10 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
     let src = std::str::from_utf8(&raw)
         .map_err(|e| format!("failed to read '{path}' as UTF-8 S-expression: {e}"))?;
     let prog = parse_program(src).map_err(|e| e.to_string())?;
-    let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
+    let committed = canonicalize_and_hash(&prog).map_err(|e| match e {
+        binaric::hash::HashError::Check(ref ce) => binaric::check::format_check_error(&prog, ce),
+        other => other.to_string(),
+    })?;
 
     let mut host = RecordingHost::default();
     let results = exec(
@@ -2254,7 +2260,12 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
             let prog =
                 parse_program_with_resolver(&src, Some(&store)).map_err(|e| e.to_string())?;
-            let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
+            let committed = canonicalize_and_hash(&prog).map_err(|e| match e {
+                binaric::hash::HashError::Check(ref ce) => {
+                    binaric::check::format_check_error(&prog, ce)
+                }
+                other => other.to_string(),
+            })?;
             let hash = store.put(&committed).map_err(|e| e.to_string())?;
             if let Some(name_str) = name {
                 store.bind_name(name_str, hash).map_err(|e| e.to_string())?;
@@ -3544,7 +3555,12 @@ fn load_target_and_resolver(
         let prog =
             parse_program_with_resolver(src, store.as_ref().map(|s| s as &dyn CallTargetResolver))
                 .map_err(|e| e.to_string())?;
-        let committed = canonicalize_and_hash(&prog).map_err(|e| e.to_string())?;
+        let committed = canonicalize_and_hash(&prog).map_err(|e| match e {
+            binaric::hash::HashError::Check(ref ce) => {
+                binaric::check::format_check_error(&prog, ce)
+            }
+            other => other.to_string(),
+        })?;
         let resolver = match store {
             Some(st) => CliResolver::Store(st),
             None => CliResolver::Empty,

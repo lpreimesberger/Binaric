@@ -25,9 +25,9 @@ pub enum CheckError {
     },
     #[error("cycle detected in region {0:?}")]
     CycleDetected(RegionId),
-    #[error("linear capability {src:?} used {uses} times (affine violation)")]
+    #[error("linear value {src:?} used {uses} times (affine violation)")]
     UseAfterMove { src: SrcPort, uses: usize },
-    #[error("unconsumed linear capability {src:?} in region {region:?}")]
+    #[error("unconsumed linear value {src:?} in region {region:?}")]
     UnconsumedLinear { src: SrcPort, region: RegionId },
     #[error("hole {0:?} must have out-degree == 1, got {1}")]
     InvalidHoleOutDegree(NodeId, usize),
@@ -649,6 +649,135 @@ pub fn check_commit(prog: &Program) -> Result<EffectMask, CheckError> {
     }
 
     Ok(derived)
+}
+
+fn describe_region(prog: &Program, rid: RegionId) -> String {
+    let Some(reg) = prog.regions.get(&rid) else {
+        return format!("region r{}", rid.0);
+    };
+    let Some(parent_nid) = reg.parent else {
+        return if rid == prog.body {
+            format!("program body (r{})", rid.0)
+        } else {
+            format!("detached region (r{})", rid.0)
+        };
+    };
+    let Some(parent_node) = prog.nodes.get(&parent_nid) else {
+        return format!("region r{}", rid.0);
+    };
+    match &parent_node.kind {
+        NodeKind::Gamma { branches, .. } => {
+            if branches[0] == rid {
+                format!("if/gamma false/else branch (r{})", rid.0)
+            } else if branches[1] == rid {
+                format!("if/gamma true/then branch (r{})", rid.0)
+            } else {
+                format!("if/gamma branch (r{})", rid.0)
+            }
+        }
+        NodeKind::Theta { .. } => format!("theta loop body (r{})", rid.0),
+        NodeKind::Match { arms, .. } => match arms.iter().position(|&a| a == rid) {
+            Some(k) => format!("match arm {k} (r{})", rid.0),
+            None => format!("match arm (r{})", rid.0),
+        },
+        NodeKind::Par { branches, .. } => match branches.iter().position(|&b| b == rid) {
+            Some(k) => format!("par branch {k} (r{})", rid.0),
+            None => format!("par branch (r{})", rid.0),
+        },
+        _ => format!("region r{}", rid.0),
+    }
+}
+
+fn node_kind_label(kind: &NodeKind) -> String {
+    match kind {
+        NodeKind::Const(_) => "const".to_string(),
+        NodeKind::PrimOp(op) => format!("prim {}", op.name()),
+        NodeKind::BedrockCall(id) => format!("bedrock {}", id.name()),
+        NodeKind::PeriphCall { op, .. } => format!("periph {}", op.name()),
+        NodeKind::Call { .. } => "call".to_string(),
+        NodeKind::Gamma { .. } => "if/gamma".to_string(),
+        NodeKind::Theta { .. } => "theta".to_string(),
+        NodeKind::Inject { tag, .. } => format!("inject {tag}"),
+        NodeKind::Match { .. } => "match".to_string(),
+        NodeKind::Par { .. } => "par".to_string(),
+        NodeKind::Spawn { .. } => "spawn".to_string(),
+        NodeKind::Hole(_) => "hole".to_string(),
+        NodeKind::Seq { .. } => "seq".to_string(),
+        NodeKind::ChanTyped { op, .. } => format!("typed {}", op.name()),
+    }
+}
+
+fn describe_src(prog: &Program, src: SrcPort) -> String {
+    match src {
+        SrcPort::RegionArg(sr, idx) => {
+            let ty = prog
+                .regions
+                .get(&sr)
+                .and_then(|r| r.args.get(idx as usize))
+                .map(crate::sexpr::format_type)
+                .unwrap_or_else(|| "?".to_string());
+            format!("arg {idx} (`{ty}`) of {}", describe_region(prog, sr))
+        }
+        SrcPort::NodeOut(nid, idx) => {
+            let Some(node) = prog.nodes.get(&nid) else {
+                return format!("{src:?}");
+            };
+            let ty = node
+                .output_types()
+                .get(idx as usize)
+                .map(crate::sexpr::format_type)
+                .unwrap_or_else(|| "?".to_string());
+            format!(
+                "output {idx} (`{ty}`) of `{}` (n{}) in {}",
+                node_kind_label(&node.kind),
+                nid.0,
+                describe_region(prog, node.region)
+            )
+        }
+    }
+}
+
+/// Formats a `CheckError` with region, parent-node, and type context from `prog`.
+pub fn format_check_error(prog: &Program, err: &CheckError) -> String {
+    match err {
+        CheckError::UnconsumedLinear { src, region } => {
+            let parent_kind = prog
+                .regions
+                .get(region)
+                .and_then(|r| r.parent)
+                .and_then(|nid| prog.nodes.get(&nid))
+                .map(|n| &n.kind);
+            let hint = match parent_kind {
+                Some(NodeKind::Gamma { .. }) => {
+                    "a linear value (cap or buf) captured by one branch of if/gamma is forwarded into both branches — both branches must consume or return it"
+                }
+                Some(NodeKind::Theta { .. }) => {
+                    "linear loop state vars in theta must be consumed once and returned in the matching (results %cont ...) slot"
+                }
+                Some(NodeKind::Match { .. }) => {
+                    "every match arm must consume or return linear payload and captured values"
+                }
+                Some(NodeKind::Par { .. }) => {
+                    "every par branch must consume or return any linear value it captures"
+                }
+                _ => {
+                    "return the linear value in (results ...) or consume it (e.g. buf_freeze for buf, close/destroy for caps)"
+                }
+            };
+            format!(
+                "unconsumed linear value ({}; {src:?}) in {} — hint: {hint}",
+                describe_src(prog, *src),
+                describe_region(prog, *region)
+            )
+        }
+        CheckError::UseAfterMove { src, uses } => {
+            format!(
+                "linear value ({}; {src:?}) used {uses} times (affine violation) — hint: linear values (caps and buf) can only be used once — thread the updated output (including out of if/gamma or theta) instead of reusing the original binding",
+                describe_src(prog, *src)
+            )
+        }
+        other => other.to_string(),
+    }
 }
 
 fn check_edge(
@@ -1298,5 +1427,54 @@ mod tests {
             *result_types = vec![Type::I64];
         }
         assert!(matches!(check_edit(&prog), Err(CheckError::Structural(_))));
+    }
+
+    #[test]
+    fn format_check_error_adds_context_for_if_capture_unconsumed_buf() {
+        let src = r#"(program [] ((%flag bool) (%b buf)) -> (buf)
+  (%res
+    (if %flag
+      (then
+        ((%b2 %len) (prim buf_len %b))
+        (results %b2))
+      (else
+        (%zero (const i64 0))
+        ((%ok %fresh) (prim buf_new %zero %zero))
+        (results %fresh))))
+  (results %res))"#;
+        let prog = crate::sexpr::parse_program(src).expect("if program parses");
+        let err = check_commit(&prog).unwrap_err();
+        assert!(
+            matches!(err, CheckError::UnconsumedLinear { .. }),
+            "{err:?}"
+        );
+        let formatted = format_check_error(&prog, &err);
+        assert!(formatted.contains("buf"), "{formatted}");
+        assert!(
+            formatted.contains("if/gamma false/else branch"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("both branches"), "{formatted}");
+    }
+
+    #[test]
+    fn format_check_error_adds_context_for_theta_reused_outer_buf() {
+        let src = r#"(program [] ((%b buf)) -> (bytes bytes)
+  (%b_after
+    (theta ((%lb buf %b))
+      (%stop (const bool false))
+      (results %stop %lb)))
+  (%x1 (prim buf_freeze %b_after))
+  (%x2 (prim buf_freeze %b))
+  (results %x1 %x2))"#;
+        let prog = crate::sexpr::parse_program(src).expect("theta program parses");
+        let err = check_commit(&prog).unwrap_err();
+        assert!(
+            matches!(err, CheckError::UseAfterMove { uses: 2, .. }),
+            "{err:?}"
+        );
+        let formatted = format_check_error(&prog, &err);
+        assert!(formatted.contains("buf"), "{formatted}");
+        assert!(formatted.contains("used 2 times"), "{formatted}");
     }
 }

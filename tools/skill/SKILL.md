@@ -1,3 +1,8 @@
+---
+name: binaric
+description: Author, check, store, run, diff, and package Binaric S-expression RVSDG programs (.sexpr) using the binaric CLI. Use whenever writing, editing, testing, or debugging Binaric code.
+---
+
 # Binaric
 
 Binaric is an **S-expression RVSDG graph language** written in `.sexpr` source files. **Write Binaric `.sexpr` only — NEVER write JavaScript, Python, Rust, or hand-written `.binaric` source files** (`.binaric/` is the binary object store directory, not a source file extension). The program is a graph of nodes, and edits are accepted or rejected by the compiler.
@@ -22,26 +27,30 @@ Minimal pure function (`double.sexpr` — returns `x * 2`):
   (results %d))
 ```
 
+Syntax rules:
+- **Every value/operand position** (`prim`/`bedrock`/`call` args, `if` condition, `gamma`/`theta` inits, `(results ...)`) takes a **bare `%var` or `?hole` only** — never nest sub-expressions like `(const ...)` or inline literals inside another expression; bind every literal and intermediate to a `%var` first.
+- **Every region** (`program`, `if` `then`/`else`, `gamma` `branch`, `theta`, `match` `arm`, `par` `branch`) **must end with `(results ...)`**.
+
 Workflow:
 1. Author `<name>.sexpr` using one of the two shapes above (never JavaScript/Python/Rust; run `binaric skill --effects io` or `--effects pure` for a shorter filtered inventory).
-2. Validate: `binaric check <name>.sexpr` (or pass `--store .binaric` when calling `@name` callees). On rejection, inspect `{reason, legal_ops, legal_sources}` and fix the graph — do not rewrite from scratch or switch languages.
-3. Store & run: `binaric store put <name>.sexpr --name <name>`, then `binaric store run <name> stdout` (for `(cap stdout)`) or `binaric store run <name> 21` (matching parameter order).
+2. Validate: `binaric check <name>.sexpr` (auto-reads `.binaric` if present, or pass `--store <dir>`). `@name` callees resolve from the store at check/put time, so file-by-file authoring must `binaric store put` callees **before** checking or storing callers (bottom-up), or place `.sexpr` files in a directory and use `binaric project import-dir <dir>` to resolve the call DAG automatically. On rejection, inspect `{reason, legal_ops, legal_sources}` and fix the graph — do not rewrite from scratch or switch languages.
+3. Store & run: `binaric store put <name>.sexpr --name <name>` (store callees before callers), then `binaric store run <name> stdout` (for `(cap stdout)`) or `binaric store run <name> 21` (matching parameter order; `str` args pass through raw with no quote stripping, so shell strings like `$'\t foo \n'` test real control bytes).
 4. Multi-subgraph projects: `binaric git init`, `binaric project import-dir|check|test|build`, and `binaric diff`.
 
 ## Laws
 
 1. A rejection carries `reason`, `legal_ops`, and `legal_sources`. The next edit is one of those ops.
-2. A capability is linear: it enters a node and leaves it. The host mints root caps at entry. `CapLaw` is the only mint and the only destroy.
+2. **Capabilities `(cap ...)` and mutable buffers `buf` are both linear**: every linear value must be used **exactly once** (threaded through ops, consumed via `buf_freeze` or a `CapLaw::Destroy` op, or returned in `(results ...)` — including an empty `buf` returned by `buf_new` even when `ok` is `false`). The host mints root caps at entry; `CapLaw` is the only mint and the only destroy. `if` auto-captures any outer var referenced in **either** `then` or `else` into **both** branches, so both branches must consume or return a captured linear value. Passing a linear var in `theta` init moves it into the loop: return the updated value in `results[1..]` and use `theta`'s output after the loop, never the original outer var.
 3. A hole (`?h`) is an unfinished edit. `session show --graph-json` lists `open_holes` and `legal_sources`.
 4. The effect list on `program` covers the body, including every callee.
-5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once, and result 0 is the bool that continues the loop.
-6. `call` names a callee with `@name` or `#` plus 64 hex digits. Caps go in and come back. The callee body stays in the store. `store propagate` rewrites callers from an old hash to a new one; `--only-compatible` skips an effect mismatch. `@prev` is the previous hash of the name being edited.
+5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once and its body is **scope-isolated** (it cannot see outer bindings — thread outer values through `theta` state vars or define `const`s inside the body). Inside `theta`, `(results %cont %state0 ...)` must list `1 + N` values (`%cont` bool first: `true` repeats, `false` exits; followed by `N` updated state vars), while the `theta` expression outputs only the `N` final state vars (without `%cont`), returning the **final iteration's** updated state.
+6. `call` names a callee with `@name` or `#` plus 64 hex digits. Caps go in and come back. The callee body stays in the store; store `@name` callees bottom-up before checking/putting callers, or bulk-import with `binaric project import-dir <dir>`. `store propagate` rewrites callers from an old hash to a new one; `--only-compatible` skips an effect mismatch. `@prev` is the previous hash of the name being edited.
 7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. An arm that captures a linear value consumes it. A failure arm builds a missing success with `(inject <sum> 0)`. A hand-off (`chan_send_<kind>`, `chan_send_after`) returns the same shape: tag 0 means the given cap is gone, tag 1 hands it back.
 8. `par` branches take disjoint inputs. A linear value is in one branch. Independent caps stay unordered until a data dependency or a `seq` node orders them. `seq` returns the values it receives.
 9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
 10. Errors are `bool`, `i64`, or a `sum`.
 
-Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`. A typed channel end is `(cap (tx_t <T>))` or `(cap (rx_t <T>))`; its ops use `(typed <op> <T> <args...>)`. The event sources `chan_send_after_t`, `gpio_watch_t`, `touch_watch_t` and `stdin_watch_t` send one arm of a sum `T` and take the arm index (and the pin or panel) after `T`: `(typed gpio_watch_t <T> <k> <n> %pin %edge %tx)`.
+Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. For mutable buffers (`buf`), `buf_new` has no input `buf` and (like `bytes_slice`/`str_from_bytes`) returns `(ok, buf)`, whereas every op that takes a `buf` (`buf_len`, `buf_get`, `buf_set`, `buf_write`, `buf_read`) threads `buf` first: `(buf, ok, ...)`. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`. A typed channel end is `(cap (tx_t <T>))` or `(cap (rx_t <T>))`; its ops use `(typed <op> <T> <args...>)`. The event sources `chan_send_after_t`, `gpio_watch_t`, `touch_watch_t` and `stdin_watch_t` send one arm of a sum `T` and take the arm index (and the pin or panel) after `T`: `(typed gpio_watch_t <T> <k> <n> %pin %edge %tx)`.
 
 Node heads: `const`, `prim`, `bedrock`, `periph`, `typed`, `call`, `gamma`, `theta`, `match`, `inject`, `par`, `spawn`, `seq`, `if`.
 
@@ -79,7 +88,7 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 65975906858a3b07a77732c1c7cfbe8623fc2a4ccbe5cc872b2b32208d42e7e6
+inventory_stamp: 560c118bcac7d58f6d8a52abfa0cb74ae72614d30eced3bdc257ec2140c857d5
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
@@ -179,42 +188,42 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 
 ## Primops
 
-| name | in | out |
-| --- | --- | --- |
-| `add` | `i64 i64` | `i64` |
-| `sub` | `i64 i64` | `i64` |
-| `mul` | `i64 i64` | `i64` |
-| `bitand` | `i64 i64` | `i64` |
-| `eq` | `i64 i64` | `bool` |
-| `lt` | `i64 i64` | `bool` |
-| `str_eq` | `str str` | `bool` |
-| `str_concat` | `str str` | `str` |
-| `i64_to_str` | `i64` | `str` |
-| `not` | `bool` | `bool` |
-| `and` | `bool bool` | `bool` |
-| `or` | `bool bool` | `bool` |
-| `bytes_len` | `bytes` | `i64` |
-| `bytes_eq` | `bytes bytes` | `bool` |
-| `bytes_concat` | `bytes bytes` | `bytes` |
-| `bytes_at` | `bytes i64` | `bool i64` |
-| `bytes_slice` | `bytes i64 i64` | `bool bytes` |
-| `bytes_of_u8` | `i64` | `bytes` |
-| `str_as_bytes` | `str` | `bytes` |
-| `str_from_bytes` | `bytes` | `bool str` |
-| `bitor` | `i64 i64` | `i64` |
-| `bitxor` | `i64 i64` | `i64` |
-| `bitnot` | `i64` | `i64` |
-| `shl` | `i64 i64` | `i64` |
-| `shr_u` | `i64 i64` | `i64` |
-| `shr_s` | `i64 i64` | `i64` |
-| `buf_new` | `i64 i64` | `bool buf` |
-| `buf_of_bytes` | `bytes` | `buf` |
-| `buf_len` | `buf` | `buf i64` |
-| `buf_get` | `buf i64` | `buf bool i64` |
-| `buf_set` | `buf i64 i64` | `buf bool` |
-| `buf_write` | `buf i64 bytes` | `buf bool` |
-| `buf_read` | `buf i64 i64` | `buf bool bytes` |
-| `buf_freeze` | `buf` | `bytes` |
+| name | in | out | notes |
+| --- | --- | --- | --- |
+| `add` | `i64 i64` | `i64` | wrapping `a + b` |
+| `sub` | `i64 i64` | `i64` | wrapping `a - b` |
+| `mul` | `i64 i64` | `i64` | wrapping `a * b` |
+| `bitand` | `i64 i64` | `i64` | `a & b` |
+| `eq` | `i64 i64` | `bool` | `a == b` |
+| `lt` | `i64 i64` | `bool` | `a < b` (signed) |
+| `str_eq` | `str str` | `bool` | `a == b` |
+| `str_concat` | `str str` | `str` | `a + b` |
+| `i64_to_str` | `i64` | `str` | decimal string |
+| `not` | `bool` | `bool` | `!b` |
+| `and` | `bool bool` | `bool` | `a && b` |
+| `or` | `bool bool` | `bool` | `a \|\| b` |
+| `bytes_len` | `bytes` | `i64` | byte length |
+| `bytes_eq` | `bytes bytes` | `bool` | `a == b` |
+| `bytes_concat` | `bytes bytes` | `bytes` | `a + b` |
+| `bytes_at` | `bytes i64` | `bool i64` | `(b, idx)` -> `(in_range, byte)`; `false, 0` if `idx < 0` or `>= len` |
+| `bytes_slice` | `bytes i64 i64` | `bool bytes` | `(b, start, count)` -> `(ok, slice)`; `count` is length (not end), requires `start >= 0`, `count >= 0`, `start + count <= len` |
+| `bytes_of_u8` | `i64` | `bytes` | 1-byte slice `(v & 0xff)` |
+| `str_as_bytes` | `str` | `bytes` | UTF-8 bytes of `str` |
+| `str_from_bytes` | `bytes` | `bool str` | `(ok, str)`; `false, ""` on invalid UTF-8 |
+| `bitor` | `i64 i64` | `i64` | `a \| b` |
+| `bitxor` | `i64 i64` | `i64` | `a ^ b` |
+| `bitnot` | `i64` | `i64` | `!a` |
+| `shl` | `i64 i64` | `i64` | `(val, shift)` masked by `shift & 63` |
+| `shr_u` | `i64 i64` | `i64` | unsigned `(val, shift)` masked by `shift & 63` |
+| `shr_s` | `i64 i64` | `i64` | signed `(val, shift)` masked by `shift & 63` |
+| `buf_new` | `i64 i64` | `bool buf` | `(len, fill)` -> `(ok, buf)` (`ok` first, unlike `buf_get`/`buf_set`/`buf_write`/`buf_read` which return `(buf, ok, ...)`); `0 <= len <= 65535`, `fill & 0xff`, `buf` is linear — even if `!ok`, consume or return it |
+| `buf_of_bytes` | `bytes` | `buf` | mutable linear `buf` copy of `bytes` |
+| `buf_len` | `buf` | `buf i64` | `(buf)` -> `(buf, len)` |
+| `buf_get` | `buf i64` | `buf bool i64` | `(buf, idx)` -> `(buf, ok, byte)`; `false, 0` if OOB |
+| `buf_set` | `buf i64 i64` | `buf bool` | `(buf, idx, byte)` -> `(buf, ok)`; requires `0 <= byte <= 255` |
+| `buf_write` | `buf i64 bytes` | `buf bool` | `(buf, offset, data)` -> `(buf, ok)`; requires `offset + len <= buf_len` |
+| `buf_read` | `buf i64 i64` | `buf bool bytes` | `(buf, offset, count)` -> `(buf, ok, bytes)`; `count` is length (not end) |
+| `buf_freeze` | `buf` | `bytes` | consumes `buf`, returns immutable `bytes` |
 
 ## Bedrock
 

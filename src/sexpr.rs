@@ -857,6 +857,33 @@ struct IfCaptureFrame {
     active_payload_offset: usize,
 }
 
+/// Region kind passed into `parse_region_contents` for clearer parse diagnostics.
+#[derive(Clone, Copy)]
+enum RegionCtx {
+    Program,
+    IfThen,
+    IfElse,
+    GammaBranch(bool),
+    ThetaBody { state_count: usize },
+    MatchArm(usize),
+    ParBranch,
+}
+
+impl RegionCtx {
+    fn label(self) -> String {
+        match self {
+            RegionCtx::Program => "program body".to_string(),
+            RegionCtx::IfThen => "if then branch".to_string(),
+            RegionCtx::IfElse => "if else branch".to_string(),
+            RegionCtx::GammaBranch(false) => "gamma false branch".to_string(),
+            RegionCtx::GammaBranch(true) => "gamma true branch".to_string(),
+            RegionCtx::ThetaBody { .. } => "theta body".to_string(),
+            RegionCtx::MatchArm(idx) => format!("match arm {idx}"),
+            RegionCtx::ParBranch => "par branch".to_string(),
+        }
+    }
+}
+
 struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
@@ -1091,15 +1118,35 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_val(&mut self) -> Result<(String, usize, usize), ParseError> {
-        let (s, line, col) = self.expect_atom("value (%var or ?hole)")?;
-        if is_valid_var(&s) || is_valid_hole_id(&s) {
-            Ok((s, line, col))
-        } else {
-            Err(ParseError::at(
-                line,
-                col,
-                format!("invalid value '{s}' (expected %var or ?hole)"),
-            ))
+        let tok = self.next("value (%var or ?hole)")?;
+        match tok.kind {
+            TokenKind::Atom(s) if is_valid_var(&s) || is_valid_hole_id(&s) => {
+                Ok((s, tok.line, tok.col))
+            }
+            TokenKind::Atom(s) => Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!(
+                    "invalid value '{s}': expected bare %var or ?hole (bind literals/expressions to a %var first, e.g. (%k (const ...)))"
+                ),
+            )),
+            TokenKind::LParen => Err(ParseError::at(
+                tok.line,
+                tok.col,
+                "expected bare %var or ?hole, found '(' (expressions cannot be nested in value position — bind to a %var first)"
+                    .to_string(),
+            )),
+            TokenKind::Str(_) | TokenKind::HexBytes(_) => Err(ParseError::at(
+                tok.line,
+                tok.col,
+                "expected bare %var or ?hole, found literal (bind literals with (%tmp (const ...)) first)"
+                    .to_string(),
+            )),
+            other => Err(ParseError::at(
+                tok.line,
+                tok.col,
+                format!("expected bare %var or ?hole, found {other:?}"),
+            )),
         }
     }
 
@@ -1361,8 +1408,12 @@ impl<'a> Parser<'a> {
         let result_types = self.parse_type_list()?;
 
         let body_id = self.alloc_region_id();
-        let (region_nodes, result_srcs, _) =
-            self.parse_region_contents(body_id, &bindings, Some(&result_types))?;
+        let (region_nodes, result_srcs, _) = self.parse_region_contents(
+            body_id,
+            &bindings,
+            Some(&result_types),
+            RegionCtx::Program,
+        )?;
         self.expect_rparen()?;
 
         if let Some(extra) = self.peek() {
@@ -1401,6 +1452,7 @@ impl<'a> Parser<'a> {
         region_id: RegionId,
         bindings: &[(String, Type, usize, usize)],
         expected_results: Option<&[Type]>,
+        ctx: RegionCtx,
     ) -> Result<ParsedRegion, ParseError> {
         let mut scope: Scope = HashMap::new();
         for (i, (var, ty, line, col)) in bindings.iter().enumerate() {
@@ -1424,6 +1476,18 @@ impl<'a> Parser<'a> {
         let mut inferred_types = Vec::new();
 
         loop {
+            if let Some(tok) = self.peek() {
+                if tok.kind == TokenKind::RParen {
+                    return Err(ParseError::at(
+                        tok.line,
+                        tok.col,
+                        format!(
+                            "{} ended with ')' before '(results ...)' (every region must end with (results ...))",
+                            ctx.label()
+                        ),
+                    ));
+                }
+            }
             let open = self.expect_lparen()?;
             let next_tok = self
                 .peek()
@@ -1443,24 +1507,35 @@ impl<'a> Parser<'a> {
                         let idx = srcs.len();
                         if let Some(exp) = expected_results {
                             let expected_ty = exp.get(idx).ok_or_else(|| {
-                                ParseError::at(
-                                    vline,
-                                    vcol,
-                                    format!(
+                                let msg = match ctx {
+                                    RegionCtx::ThetaBody { state_count } => format!(
+                                        "theta body has too many results: expected {} (1 continue-loop bool + {} loop state var(s)), got at least {}",
+                                        exp.len(),
+                                        state_count,
+                                        idx + 1
+                                    ),
+                                    _ => format!(
                                         "too many results: expected {}, got at least {}",
                                         exp.len(),
                                         idx + 1
                                     ),
-                                )
+                                };
+                                ParseError::at(vline, vcol, msg)
                             })?;
                             if actual_ty != *expected_ty {
-                                return Err(ParseError::at(
-                                    vline,
-                                    vcol,
-                                    format!(
+                                let msg = match ctx {
+                                    RegionCtx::ThetaBody { state_count } if idx == 0 => format!(
+                                        "theta body result 0 (the continue-loop bool; true=repeat, false=exit) type mismatch: expected Bool, got {actual_ty:?} — theta (results ...) must start with the continue bool followed by the {state_count} loop state var(s)"
+                                    ),
+                                    RegionCtx::ThetaBody { .. } => format!(
+                                        "theta body result {idx} (loop state var {}, after leading continue-loop bool) type mismatch: expected {expected_ty:?}, got {actual_ty:?}",
+                                        idx - 1
+                                    ),
+                                    _ => format!(
                                         "result {idx} type mismatch: expected {expected_ty:?}, got {actual_ty:?}"
                                     ),
-                                ));
+                                };
+                                return Err(ParseError::at(vline, vcol, msg));
                             }
                         } else {
                             inferred_types.push(actual_ty);
@@ -1469,15 +1544,20 @@ impl<'a> Parser<'a> {
                     }
                     if let Some(exp) = expected_results {
                         if srcs.len() != exp.len() {
-                            return Err(ParseError::at(
-                                open.line,
-                                open.col,
-                                format!(
+                            let msg = match ctx {
+                                RegionCtx::ThetaBody { state_count } => format!(
+                                    "theta body results arity mismatch: expected {} (1 continue-loop bool + {} loop state var(s)), got {}",
+                                    exp.len(),
+                                    state_count,
+                                    srcs.len()
+                                ),
+                                _ => format!(
                                     "results arity mismatch: expected {}, got {}",
                                     exp.len(),
                                     srcs.len()
                                 ),
-                            ));
+                            };
+                            return Err(ParseError::at(open.line, open.col, msg));
                         }
                         inferred_types = exp.to_vec();
                     }
@@ -1577,13 +1657,21 @@ impl<'a> Parser<'a> {
                 .first()
                 .map(|(_, l, c)| (*l, *c))
                 .unwrap_or((stmt_line, stmt_col));
+            let theta_note = if matches!(self.nodes[&nid].kind, NodeKind::Theta { .. })
+                && lhs_vars.len() == out_types.len() + 1
+            {
+                " (note: theta returns only its loop state vars, not the continue-loop bool)"
+            } else {
+                ""
+            };
             return Err(ParseError::at(
                 line,
                 col,
                 format!(
-                    "statement binds {} output(s), but expression produces {}",
+                    "statement binds {} output(s), but expression produces {}{}",
                     lhs_vars.len(),
-                    out_types.len()
+                    out_types.len(),
+                    theta_note
                 ),
             ));
         }
@@ -2175,7 +2263,8 @@ impl<'a> Parser<'a> {
 
                 self.expect_lparen()?;
                 self.expect_keyword("then")?;
-                let then_res = self.parse_region_contents(then_reg_id, &[], None);
+                let then_res =
+                    self.parse_region_contents(then_reg_id, &[], None, RegionCtx::IfThen);
                 if let Err(err) = then_res {
                     self.if_captures.pop();
                     return Err(err);
@@ -2197,7 +2286,12 @@ impl<'a> Parser<'a> {
                     self.if_captures.pop();
                     return Err(err);
                 }
-                let else_res = self.parse_region_contents(else_reg_id, &[], Some(&output_types));
+                let else_res = self.parse_region_contents(
+                    else_reg_id,
+                    &[],
+                    Some(&output_types),
+                    RegionCtx::IfElse,
+                );
                 if let Err(err) = else_res {
                     self.if_captures.pop();
                     return Err(err);
@@ -2275,6 +2369,9 @@ impl<'a> Parser<'a> {
                     body_id,
                     &body_bindings,
                     Some(&body_expected_results),
+                    RegionCtx::ThetaBody {
+                        state_count: loop_types.len(),
+                    },
                 );
                 self.if_captures.pop();
                 let (body_nodes, body_result_srcs, _) = body_res?;
@@ -2428,6 +2525,7 @@ impl<'a> Parser<'a> {
                                     arm_reg_id,
                                     &payload_bindings,
                                     inferred_outputs.as_deref(),
+                                    RegionCtx::MatchArm(tag_idx),
                                 )?;
                             if inferred_outputs.is_none() {
                                 inferred_outputs = Some(arm_out_tys);
@@ -2661,7 +2759,8 @@ impl<'a> Parser<'a> {
             self.expect_arrow()?;
             let out_tys = self.parse_type_list()?;
             self.if_captures.push(None);
-            let res = self.parse_region_contents(reg_id, &bindings, Some(&out_tys));
+            let res =
+                self.parse_region_contents(reg_id, &bindings, Some(&out_tys), RegionCtx::ParBranch);
             self.if_captures.pop();
             let (nodes, result_srcs, _) = res?;
             (in_tys, out_tys, srcs, nodes, result_srcs)
@@ -2673,7 +2772,7 @@ impl<'a> Parser<'a> {
                 active_branch: reg_id,
                 active_payload_offset: 0,
             }));
-            let res = self.parse_region_contents(reg_id, &[], None);
+            let res = self.parse_region_contents(reg_id, &[], None, RegionCtx::ParBranch);
             let frame = self
                 .if_captures
                 .pop()
@@ -2751,7 +2850,12 @@ impl<'a> Parser<'a> {
 
         let reg_id = self.alloc_region_id();
         self.if_captures.push(None);
-        let reg_res = self.parse_region_contents(reg_id, &bindings, Some(expected_results));
+        let reg_res = self.parse_region_contents(
+            reg_id,
+            &bindings,
+            Some(expected_results),
+            RegionCtx::GammaBranch(label),
+        );
         self.if_captures.pop();
         let (nodes, result_srcs, _) = reg_res?;
         self.expect_rparen()?;
@@ -2811,7 +2915,12 @@ impl<'a> Parser<'a> {
 
         let reg_id = self.alloc_region_id();
         self.if_captures.push(None);
-        let reg_res = self.parse_region_contents(reg_id, &bindings, Some(expected_results));
+        let reg_res = self.parse_region_contents(
+            reg_id,
+            &bindings,
+            Some(expected_results),
+            RegionCtx::MatchArm(tag_idx),
+        );
         self.if_captures.pop();
         let (nodes, result_srcs, _) = reg_res?;
         self.expect_rparen()?;
@@ -3174,5 +3283,83 @@ mod tests {
   (%r (call #abcd [] (i64) -> (i64) %x))
   (results %r))"#;
         assert!(parse_program(short_hash).is_err());
+    }
+
+    #[test]
+    fn nested_expr_and_literal_in_value_position_explain_bare_var_rule() {
+        let nested = r#"(program [] ((%x i64)) -> (i64)
+  (%r (prim add %x (const i64 1)))
+  (results %r))"#;
+        let err = parse_program(nested).unwrap_err().to_string();
+        assert!(err.contains("bare %var"), "{err}");
+        assert!(err.contains("bind"), "{err}");
+
+        let int_lit = r#"(program [] ((%x i64)) -> (i64)
+  (%r (prim add %x 1))
+  (results %r))"#;
+        let err = parse_program(int_lit).unwrap_err().to_string();
+        assert!(err.contains("bare %var"), "{err}");
+        assert!(err.contains("bind"), "{err}");
+
+        let str_lit = r#"(program [] ((%s str)) -> (bool)
+  (%r (prim str_eq %s "hi"))
+  (results %r))"#;
+        let err = parse_program(str_lit).unwrap_err().to_string();
+        assert!(err.contains("bare %var"), "{err}");
+        assert!(err.contains("bind"), "{err}");
+    }
+
+    #[test]
+    fn if_missing_results_names_region_and_rule() {
+        let missing_then = r#"(program [] ((%f bool) (%a i64) (%b i64)) -> (i64)
+  (%r
+    (if %f
+      (then (%c (prim add %a %b)))
+      (else (results %b))))
+  (results %r))"#;
+        let err = parse_program(missing_then).unwrap_err().to_string();
+        assert!(err.contains("if then branch"), "{err}");
+        assert!(err.contains("(results ...)"), "{err}");
+
+        let missing_else = r#"(program [] ((%f bool) (%a i64) (%b i64)) -> (i64)
+  (%r
+    (if %f
+      (then (results %a))
+      (else (%c (prim add %a %b)))))
+  (results %r))"#;
+        let err = parse_program(missing_else).unwrap_err().to_string();
+        assert!(err.contains("if else branch"), "{err}");
+        assert!(err.contains("(results ...)"), "{err}");
+    }
+
+    #[test]
+    fn theta_result_0_and_lhs_errors_mention_continue_bool() {
+        // Forgot %cont in (results %lx) when %lx is i64 -> slot 0 type mismatch.
+        let missing_cont_type = r#"(program [] ((%n i64)) -> (i64)
+  (%out
+    (theta ((%lx i64 %n))
+      (results %lx)))
+  (results %out))"#;
+        let err = parse_program(missing_cont_type).unwrap_err().to_string();
+        assert!(err.contains("continue-loop bool"), "{err}");
+
+        // Fewer results than 1 + loop_types.len() -> arity mismatch naming continue-loop bool.
+        let missing_cont_arity = r#"(program [] ((%n i64)) -> (i64)
+  (%out
+    (theta ((%lx i64 %n))
+      (results)))
+  (results %out))"#;
+        let err = parse_program(missing_cont_arity).unwrap_err().to_string();
+        assert!(err.contains("continue-loop bool"), "{err}");
+
+        // Binding N + 1 LHS outputs on theta notes that %cont is not returned by theta.
+        let extra_lhs = r#"(program [] ((%n i64)) -> (i64)
+  ((%cont %out)
+    (theta ((%lx i64 %n))
+      (%stop (const bool false))
+      (results %stop %lx)))
+  (results %out))"#;
+        let err = parse_program(extra_lhs).unwrap_err().to_string();
+        assert!(err.contains("not the continue-loop bool"), "{err}");
     }
 }

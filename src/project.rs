@@ -962,8 +962,15 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
                     continue; // missing @name callee not yet imported, or parse error
                 }
             };
-            let committed =
-                canonicalize_and_hash(&prog).map_err(|e| format!("'{name}.sexpr': {e}"))?;
+            let committed = canonicalize_and_hash(&prog).map_err(|e| {
+                let msg = match e {
+                    crate::hash::HashError::Check(ref ce) => {
+                        crate::check::format_check_error(&prog, ce)
+                    }
+                    other => other.to_string(),
+                };
+                format!("'{name}.sexpr': {msg}")
+            })?;
             // `put` re-validates the closure: a missing callee (cycle) or a mismatched link
             // fails here, so we only import complete, well-linked subgraphs.
             let hash = match store.put(&committed) {

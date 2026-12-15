@@ -59,7 +59,7 @@ Commands, with `--store .binaric` when the graphs are in a store:
 - `binaric check <file.sexpr>`
 - `binaric session show <file.json> --graph-json`
 - `binaric session apply-batch` lines: `splice-hole <hole> <blueprint> -> $name`, `splice-edge <dst> <blueprint> in <u> out <u> -> $name`, `wire <src> <dst>`, `capture <src> <region>`, `commit`. Regions: `r0`, `$name.false`, `$name.true`, `$name.body`. Sources: `r0.a0`, `$name`. Destinations: `r0.res0`, `$name.in0`.
-- `binaric store put|list|show|run|propagate`
+- `binaric store put|list|show|run|propagate|unbind|rm`
 - `binaric project import-dir|check|test|build|export-sexpr`
 - `binaric git init`, `binaric diff <old> <new>`
 - `binaric cloud audit|invoke|serve`

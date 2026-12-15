@@ -10,3 +10,4 @@
 examples/dogfood/.binaric/objects/*.sexpr
 examples/dogfood/.binaric/history/
 target/binaric/
+/dist/

@@ -2846,9 +2846,21 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve a manifest-declared origin (an `--index` or `--mirror`) against the manifest dir.
+/// URLs and absolute filesystem paths are kept verbatim; a bare relative path is anchored to
+/// `base` so the manifest stays self-contained.
+fn resolve_origin(base: &Path, origin: &str) -> String {
+    if origin.contains("://") || Path::new(origin).is_absolute() {
+        origin.to_string()
+    } else {
+        base.join(origin).to_string_lossy().to_string()
+    }
+}
+
 /// Pull every `pkg-deps` entry from a `binaric.json` manifest in one shot (§6.7). Each entry is a
-/// pinned `<author_fp>/<name>[@<seq>]` plus trust/mirror/TLS fields, forwarded verbatim to
-/// `pkg get`. Relative `--store`, trust, and `--tls-ca` paths resolve against the manifest dir.
+/// pinned `<author_fp>/<name>[@<seq>]` plus trust/mirror/TLS fields, forwarded to `pkg get`.
+/// Relative `--store`, trust, `--tls-ca`, and (non-URL) index/mirror paths resolve against the
+/// manifest dir.
 fn cmd_pkg_sync(args: &[String]) -> Result<(), String> {
     let mut manifest_path = PathBuf::from("binaric.json");
     let mut store_override: Option<PathBuf> = None;
@@ -2908,11 +2920,11 @@ fn cmd_pkg_sync(args: &[String]) -> Result<(), String> {
         ];
         for index in &dep.indexes {
             get_args.push("--index".to_string());
-            get_args.push(index.clone());
+            get_args.push(resolve_origin(&base, index));
         }
         for mirror in &dep.mirrors {
             get_args.push("--mirror".to_string());
-            get_args.push(mirror.clone());
+            get_args.push(resolve_origin(&base, mirror));
         }
         for ct in &dep.catalog_trust {
             get_args.push("--catalog-trust".to_string());
@@ -5996,7 +6008,7 @@ mod tests {
             "roots": {},
             "pkg-deps": [{
                 "package": format!("{author_fp}/pkg"),
-                "indexes": [s(&mirror)],
+                "indexes": ["../mirror"],
                 "catalog_trust": ["catalog.bpub.json"],
                 "author_trust": ["author.bpub.json"]
             }]

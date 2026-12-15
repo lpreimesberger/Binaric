@@ -71,6 +71,11 @@
   .node { cursor: pointer; }
   .node text { font-size: 12px; pointer-events: none; }
   .region-title { font-size: 11px; fill: var(--muted); font-weight: 600; letter-spacing: .03em; }
+  button[hidden] { display: none; }
+  .tgl { cursor: pointer; }
+  .tgl rect { fill: rgba(255,255,255,.01); }
+  .tgl:hover rect { fill: #e0e7ff; }
+  .tgl text { font-size: 12px; fill: #475569; pointer-events: none; }
   .port-label { font-size: 9.5px; fill: var(--muted); font-family: ui-monospace, Menlo, monospace; }
 </style>
 </head>
@@ -81,6 +86,8 @@
     <div class="crumbs" id="crumbs"></div>
     <div class="spacer"></div>
     <div id="header-badges" class="chips"></div>
+    <button id="btn-expand" title="Expand every collapsed block (E)" hidden>Expand all</button>
+    <button id="btn-collapse" title="Collapse every block (C)" hidden>Collapse all</button>
     <button id="btn-fit" title="Fit to screen (F)">Fit</button>
     <button id="btn-open" title="Open a .graph.json file">Open…</button>
     <input type="file" id="file" accept=".json" hidden>
@@ -367,11 +374,25 @@ function buildModel(doc) {
 // #/g/<key>             galaxy with a planet selected
 // #/p/<key>             planet surface
 // #/p/<key>/r<R>/n<N>   planet surface with a node selected
+// ...[/x/<ids>]         structured nodes (loops, if/else, match, par) shown EXPANDED; every other one collapsed
+// ...[/c/<ids>]         structured nodes shown COLLAPSED; every other one expanded
+//                       <ids> is a comma list of node ids, or * for all. No x/c part = the automatic default
+//                       (big functions start with their big blocks collapsed). A deep link to a node always
+//                       expands the blocks that contain it.
 function parseRoute() {
   const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (parts[0] === "p" && parts[1]) {
-    const r = parts[2] && /^r(\d+)$/.exec(parts[2]); const n = parts[3] && /^n(\d+)$/.exec(parts[3]);
-    return { view: "planet", key: parts[1], region: r ? +r[1] : null, node: n ? +n[1] : null };
+    const out = { view: "planet", key: parts[1], region: null, node: null, fold: null };
+    for (let i = 2; i < parts.length; i++) {
+      let m;
+      if ((m = /^r(\d+)$/.exec(parts[i]))) out.region = +m[1];
+      else if ((m = /^n(\d+)$/.exec(parts[i]))) out.node = +m[1];
+      else if ((parts[i] === "x" || parts[i] === "c") && i + 1 < parts.length) {
+        const v = parts[++i], all = v === "*";
+        out.fold = { mode: parts[i - 1], all, ids: new Set(all ? [] : v.split(",").filter(q => /^\d+$/.test(q)).map(Number)) };
+      }
+    }
+    return out;
   }
   if (parts[0] === "g" && parts[1]) return { view: "galaxy", key: parts[1] };
   return { view: "galaxy", key: null };
@@ -416,13 +437,19 @@ window.addEventListener("mousemove", e => {
 window.addEventListener("mouseup", () => { canvas.classList.remove("dragging"); setTimeout(() => { drag = null; }, 0); });
 canvas.addEventListener("click", e => {
   if (drag && drag.moved) return;
-  if (e.target === canvas) { const r = parseRoute(); go(r.view === "planet" ? "#/p/" + r.key : "#/"); }
+  if (e.target === canvas) { const r = parseRoute(); go(r.view === "planet" && CUR ? planetHash(CUR.s, null, null, CUR.collapsed) : "#/"); }
 });
 document.getElementById("btn-fit").onclick = fit;
+document.getElementById("btn-expand").onclick = () => expandAll();
+document.getElementById("btn-collapse").onclick = () => collapseAll();
 window.addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT") return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "f" || e.key === "F") fit();
-  if (e.key === "Escape") { const r = parseRoute(); go(r.view === "planet" && r.node !== null ? "#/p/" + r.key : "#/"); }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "e" || e.key === "E") expandAll();
+  if (e.key === "c" || e.key === "C") collapseAll();
+  if (e.key === "Escape") { const r = parseRoute(); go(r.view === "planet" && r.node !== null && CUR ? planetHash(CUR.s, null, null, CUR.collapsed) : "#/"); }
 });
 const wasDrag = () => drag && drag.moved;
 
@@ -432,7 +459,7 @@ function renderHeader(route) {
   crumbs.append(link("Galaxy", "#/"));
   if (route.view === "planet") {
     const s = M.byKey.get(route.key);
-    crumbs.append(el("span", {}, "›"), link(s ? s.display : route.key, "#/p/" + route.key));
+    crumbs.append(el("span", {}, "›"), link(s ? s.display : route.key, s && CUR ? planetHash(s, null, null, CUR.collapsed) : "#/p/" + route.key));
     if (route.node !== null) crumbs.append(el("span", {}, "›"), el("span", { class: "mono" }, `region ${route.region} · node ${route.node}`));
   }
   const b = document.getElementById("header-badges"); b.replaceChildren();
@@ -459,7 +486,7 @@ function renderLegend(view) {
   if (view === "planet" && hasPar) lg.append(el("span", { class: "chip", style: "color:var(--sched)" }, "∥ par = branches run concurrently"));
   document.getElementById("hint").textContent = view === "galaxy"
     ? "Click a function to inspect · double-click to open · scroll to zoom · F to fit"
-    : "Thick colored wires carry capabilities · click a node · Esc to go back · F to fit";
+    : "Thick colored wires carry capabilities · click a node · ▸/▾ or double-click a block to collapse/expand · E / C all · Esc back · F fit";
 }
 
 // ---------- GALAXY ----------------------------------------------------
@@ -628,6 +655,97 @@ function lawBadge(law) {
   return el("span", { class: "law", title: law }, law);
 }
 
+// ---------- collapse / expand model -------------------------------------
+// A "structured" node owns child regions (theta, gamma, match, par). Each can be collapsed into one compact box.
+// The collapsed set is a pure function of the URL hash (plus the graph), so an address reproduces a view.
+const FOLD = { BIG_TOTAL: 60, BIG_BLOCK: 25 }; // auto-collapse: planet has > BIG_TOTAL nodes; collapse blocks with > BIG_BLOCK nodes inside
+const isStructured = n => !!(n.child_regions && n.child_regions.length);
+function indexNodes(s) {
+  if (s.nodeIndex) return;
+  s.nodeIndex = new Map(); s.structIds = new Set(); s.infoMemo = new Map();
+  for (const r of s.regions) for (const n of r.nodes) { s.nodeIndex.set(n.id, { node: n, region: r.id }); if (isStructured(n)) s.structIds.add(n.id); }
+}
+// What is inside a structured node: total node count and the union of effects its nodes touch.
+function subtreeInfo(s, n) {
+  indexNodes(s);
+  let info = s.infoMemo.get(n.id); if (info) return info;
+  info = { count: 0, effects: new Set(), branches: n.child_regions.length };
+  for (const rid of n.child_regions) {
+    const r = s.regionById.get(rid); if (!r) continue;
+    for (const m of r.nodes) {
+      info.count++;
+      for (const e of effectList(m.effect)) if (e !== "pure") info.effects.add(e);
+      if (isStructured(m)) { const sub = subtreeInfo(s, m); info.count += sub.count; sub.effects.forEach(e => info.effects.add(e)); }
+    }
+  }
+  s.infoMemo.set(n.id, info); return info;
+}
+function defaultCollapsed(s) {
+  indexNodes(s);
+  const out = new Set();
+  if (s.nodeCount <= FOLD.BIG_TOTAL) return out;
+  for (const id of s.structIds) if (subtreeInfo(s, s.nodeIndex.get(id).node).count > FOLD.BIG_BLOCK) out.add(id);
+  return out;
+}
+// Every block that contains this region/node must be open, or the target would be invisible.
+function expandAncestors(s, collapsed, region, node) {
+  indexNodes(s);
+  let rid = region;
+  if (node !== null && node !== undefined) { const e = s.nodeIndex.get(node); if (e) rid = e.region; }
+  const seen = new Set();
+  while (rid !== null && rid !== undefined && !seen.has(rid)) {
+    seen.add(rid);
+    const r = s.regionById.get(rid); if (!r || r.parent_node === null || r.parent_node === undefined) break;
+    collapsed.delete(r.parent_node);
+    const pe = s.nodeIndex.get(r.parent_node); rid = pe ? pe.region : null;
+  }
+}
+function foldFor(s, route) {
+  indexNodes(s);
+  const f = route.fold; let c;
+  if (!f) c = defaultCollapsed(s);
+  else if (f.mode === "x") c = new Set([...s.structIds].filter(id => !f.all && !f.ids.has(id)));
+  else c = f.all ? new Set(s.structIds) : new Set([...f.ids].filter(id => s.structIds.has(id)));
+  expandAncestors(s, c, route.region, route.node);
+  return c;
+}
+const sameSet = (a, b) => a.size === b.size && [...a].every(x => b.has(x));
+// The address of a planet view, including collapse state (only when it differs from the default).
+function planetHash(s, region, node, collapsed) {
+  indexNodes(s);
+  let h = "#/p/" + s.key + (node !== null && node !== undefined ? `/r${region}/n${node}` : "");
+  if (sameSet(collapsed, foldFor(s, { fold: null, region, node }))) return h;
+  const big = s.nodeCount > FOLD.BIG_TOTAL, sorted = a => [...a].sort((p, q) => p - q).join(",");
+  if (collapsed.size === s.structIds.size) return h + "/c/*";
+  if (collapsed.size === 0) return h + "/x/*";
+  return big ? h + "/x/" + sorted([...s.structIds].filter(id => !collapsed.has(id))) : h + "/c/" + sorted(collapsed);
+}
+const ABS = new Map(); // node id -> absolute position of the planet on screen (for keeping the view anchored)
+let CUR = null; // { s, collapsed, anchor } for the planet on screen
+function setFold(collapsed, anchorId) {
+  if (!CUR) return;
+  const route = parseRoute(), s = CUR.s;
+  let node = route.node, region = route.region;
+  // a selection hidden by the new state is dropped
+  if (node !== null) { const probe = new Set(collapsed); const e = s.nodeIndex.get(node); expandAncestors(s, probe, region, node); if (e && !sameSet(probe, collapsed)) { node = null; region = null; } }
+  CUR.anchor = anchorId === undefined ? null : { id: anchorId, pos: ABS.get(anchorId) || null };
+  go(planetHash(s, region, node, collapsed));
+}
+// Struct node ids inside a block (all depths).
+function descendantBlocks(s, id) {
+  const out = [], walk = n => { for (const rid of n.child_regions) { const r = s.regionById.get(rid); if (r) for (const m of r.nodes) if (isStructured(m)) { out.push(m.id); walk(m); } } };
+  walk(s.nodeIndex.get(id).node); return out;
+}
+// Shift held: apply to the whole block (everything inside it too), so a nested chain opens in one step.
+function toggleNode(id, deep) {
+  const c = new Set(CUR.collapsed), open = c.has(id);
+  const ids = deep ? [id, ...descendantBlocks(CUR.s, id)] : [id];
+  for (const x of ids) { if (open) c.delete(x); else c.add(x); }
+  setFold(c, id);
+}
+function expandAll() { if (CUR) setFold(new Set(), undefined); }
+function collapseAll() { if (CUR) setFold(new Set(CUR.s.structIds), undefined); }
+
 // ---------- PLANET (one subgraph's regions) ----------------------------
 const P = { NODE_H: 34, GAP_X: 22, GAP_Y: 46, PAD: 16, HEAD: 22, PORT: 20, CHILD_TOP: 28 };
 const textW = t => Math.ceil(String(t).length * 7) + 22;
@@ -682,6 +800,9 @@ function constText(n) {
   const t = n.lit_kind === "str" ? `"${v}"` : n.lit_kind === "bytes" ? bytesText(v).replace(/ \(bytes\)$/, "") : String(v);
   return t.length > 18 ? t.slice(0, 17) + "…" : t;
 }
+const clip = (t, n) => (t.length > n ? t.slice(0, n - 1) + "…" : t);
+const foldTitle = n => clip(nodeLabel(n), 44);
+const foldSummary = (n, info) => `${n.kind} · ${info.count} node${info.count === 1 ? "" : "s"} inside` + (info.branches > 1 ? ` · ${info.branches} branches` : "");
 // Small pills drawn on a node's top-right corner: what kind of host contract this is.
 function nodeBadges(n) {
   const out = [];
@@ -695,7 +816,7 @@ function nodeBadges(n) {
   return out;
 }
 const badgesW = n => nodeBadges(n).reduce((a, b) => a + b.text.length * 6 + 14, 0);
-function layoutRegion(s, rid) {
+function layoutRegion(s, rid, collapsed) {
   const region = s.regionById.get(rid);
   const items = new Map();
   const consts = new Map(region.nodes.filter(n => n.kind === "const").map(n => [n.id, n]));
@@ -710,17 +831,23 @@ function layoutRegion(s, rid) {
   for (const n of region.nodes) {
     if (hidden.has(n.id)) continue;
     let w, h, children = [];
-    if (n.child_regions && n.child_regions.length) {
-      children = n.child_regions.map(c => layoutRegion(s, c));
+    let folded = false;
+    if (isStructured(n) && collapsed.has(n.id)) {
+      folded = true; children = [];
+      const info = subtreeInfo(s, n), eff = [...info.effects];
+      w = Math.max(200, textW(foldTitle(n)) + 24, textW(foldSummary(n, info)) + 12, 12 + 54 + eff.reduce((a, e) => a + e.length * 6 + 16, 0), n.outputs.length * 16 + 16, inputsW(n));
+      h = 62;
+    } else if (isStructured(n)) {
+      children = n.child_regions.map(c => layoutRegion(s, c, collapsed));
       w = children.reduce((a, c) => a + c.w, 0) + P.GAP_X * (children.length - 1) + 2 * P.PAD;
       h = Math.max(...children.map(c => c.h)) + P.CHILD_TOP + P.PAD;
-      w = Math.max(w, textW(nodeLabel(n)) + 2 * P.PAD, inputsW(n));
+      w = Math.max(w, textW(nodeLabel(n)) + 2 * P.PAD + 20, inputsW(n));
     } else {
       const label = nodeLabel(n).length > 38 ? nodeLabel(n).slice(0, 36) + "…" : nodeLabel(n);
       w = Math.max(90, textW(label) + badgesW(n), n.outputs.length * 16 + 16, inputsW(n));
       h = P.NODE_H;
     }
-    items.set(n.id, { node: n, w, h, children, layer: 0 });
+    items.set(n.id, { node: n, w, h, children, folded, layer: 0 });
   }
   // layer = longest path from region args (nodes arrive in topological order)
   for (const n of region.nodes) {
@@ -751,7 +878,7 @@ function layoutRegion(s, rid) {
     resPos: i => ({ x: portX(i, region.results.length), y: Hh - 8 }),
   };
 }
-function renderRegion(s, L, parent, depth, sel) {
+function renderRegion(s, L, parent, depth, sel, ox, oy) {
   const g = svg("g");
   parent.append(g);
   const role = L.region.role === "match_arm" ? "arm " + L.region.arm_index
@@ -789,14 +916,41 @@ function renderRegion(s, L, parent, depth, sel) {
     const isSel = sel && sel.region === L.region.id && sel.node === n.id;
     const ng = svg("g", { class: "node", transform: `translate(${it.x},${it.y})` });
     ng.append(svg("title", {}, n.label + (nodeContract(n) ? "\n" + nodeContract(n) : "") + (n.kind === "par" ? "\nBranches run concurrently and join when all have finished." : "") + (n.kind === "spawn" ? "\nDetached task: runs on its own, the caller does not wait." : "")));
-    ng.append(svg("rect", { width: it.w, height: it.h, rx: it.children.length ? 10 : 8, fill: st.fill, stroke: isSel ? "#2563eb" : st.stroke,
-      "stroke-width": isSel ? 3.5 : (st.sw || 1.5), "stroke-dasharray": st.dash || null }));
-    const label = nodeLabel(n).length > 38 && !it.children.length ? nodeLabel(n).slice(0, 36) + "…" : nodeLabel(n);
-    const bw0 = it.children.length ? 0 : badgesW(n);
-    ng.append(svg("text", { x: it.children.length ? 12 : bw0 + (it.w - bw0) / 2, y: it.children.length ? 18 : it.h / 2 + 4,
-      "text-anchor": it.children.length ? "start" : "middle", fill: st.ink || "#334155", "font-weight": it.children.length || n.kind === "call" || n.kind === "spawn" ? 650 : 400 }, label));
+    ABS.set(n.id, { x: ox + it.x, y: oy + it.y, w: it.w, h: it.h });
+    const struct = it.folded || it.children.length > 0;
+    ng.append(svg("rect", { width: it.w, height: it.h, rx: struct ? 10 : 8, fill: it.folded ? "#ffffff" : st.fill, stroke: isSel ? "#2563eb" : st.stroke,
+      "stroke-width": isSel ? 3.5 : (it.folded ? 2 : st.sw || 1.5), "stroke-dasharray": st.dash || null }));
+    const label = nodeLabel(n).length > 38 && !struct ? nodeLabel(n).slice(0, 36) + "…" : nodeLabel(n);
+    const bw0 = struct ? 0 : badgesW(n);
+    ng.append(svg("text", { x: struct ? 26 : bw0 + (it.w - bw0) / 2, y: struct ? 18 : it.h / 2 + 4,
+      "text-anchor": struct ? "start" : "middle", fill: st.ink || "#334155", "font-weight": struct || n.kind === "call" || n.kind === "spawn" ? 650 : 400 }, it.folded ? foldTitle(n) : label));
+    if (struct) {
+      const tg = svg("g", { class: "tgl", transform: "translate(5,4)" }, svg("title", {}, it.folded ? "Expand (double-click the box too; Shift = everything inside)" : "Collapse (Shift = everything inside)"),
+        svg("rect", { width: 18, height: 18, rx: 4 }), svg("text", { x: 9, y: 13.5, "text-anchor": "middle" }, it.folded ? "▸" : "▾"));
+      tg.addEventListener("click", e => { e.stopPropagation(); toggleNode(n.id, e.shiftKey); });
+      tg.addEventListener("mousedown", e => e.stopPropagation());
+      ng.append(tg);
+    }
+    if (it.folded) {
+      const info = subtreeInfo(s, n);
+      ng.append(svg("text", { x: 12, y: 36, fill: "#475569", style: "font-size:11px" }, foldSummary(n, info)));
+      let ex = 12;
+      const effs = [...info.effects].sort((a, b) => (EFFECTS.indexOf(a) + 1 || 99) - (EFFECTS.indexOf(b) + 1 || 99) || a.localeCompare(b));
+      if (!effs.length) ng.append(svg("text", { x: ex, y: 52, fill: "#94a3b8", style: "font-size:10.5px" }, "pure inside"));
+      else {
+        ng.append(svg("text", { x: ex, y: 52, fill: "#64748b", style: "font-size:10.5px" }, "touches"));
+        ex += 46;
+        for (const e of effs) {
+          const bw = e.length * 6 + 10;
+          ng.append(svg("g", { transform: `translate(${ex},41)` }, svg("title", {}, own(EFFECT_TEXT, e) || e),
+            svg("rect", { width: bw, height: 14, rx: 7, fill: effectColor(e) }),
+            svg("text", { x: bw / 2, y: 10.5, "text-anchor": "middle", style: "font-size:9.5px", fill: "#fff", "font-weight": 700 }, e)));
+          ex += bw + 4;
+        }
+      }
+    }
     let bx = 6;
-    for (const b of nodeBadges(n)) {
+    for (const b of it.folded ? [] : nodeBadges(n)) {
       const bw = b.text.length * 6 + 10;
       ng.append(svg("g", { transform: `translate(${bx},${it.h / 2 - 7})` }, svg("title", {}, b.title),
         svg("rect", { width: bw, height: 14, rx: 7, fill: b.color }),
@@ -805,14 +959,15 @@ function renderRegion(s, L, parent, depth, sel) {
     }
     n.inputs.forEach((p, i) => { const x = it.w * (i + 1) / (n.inputs.length + 1); ng.append(svg("circle", { cx: x, cy: 0, r: p.is_linear ? 4 : 2.8, fill: p.is_linear ? capColor(p.cap_resource) : "#94a3b8" })); });
     n.outputs.forEach((p, i) => { const x = it.w * (i + 1) / (n.outputs.length + 1); ng.append(svg("circle", { cx: x, cy: it.h, r: p.is_linear ? 4 : 2.8, fill: p.is_linear ? capColor(p.cap_resource) : "#94a3b8" })); });
-    ng.addEventListener("click", e => { e.stopPropagation(); if (!wasDrag()) go(`#/p/${s.key}/r${L.region.id}/n${n.id}`); });
+    ng.addEventListener("click", e => { e.stopPropagation(); if (!wasDrag()) go(planetHash(s, L.region.id, n.id, CUR.collapsed)); });
+    if (struct) ng.addEventListener("dblclick", e => { e.stopPropagation(); toggleNode(n.id, e.shiftKey); });
     if (n.kind === "call" || n.kind === "spawn") ng.addEventListener("dblclick", e => { e.stopPropagation(); const t = M.byHash.get(n.call_target); if (t) go("#/p/" + t.key); });
     g.append(ng);
     // child regions inside structured nodes
     let cx = it.x + P.PAD;
     for (const c of it.children) {
       const cg = svg("g", { transform: `translate(${cx},${it.y + P.CHILD_TOP})` }); g.append(cg);
-      renderRegion(s, c, cg, depth + 1, sel); cx += c.w + P.GAP_X;
+      renderRegion(s, c, cg, depth + 1, sel, ox + cx, oy + it.y + P.CHILD_TOP); cx += c.w + P.GAP_X;
     }
   }
   // inlined constants: a small tag sitting on the port it feeds
@@ -831,9 +986,11 @@ function renderPlanet(route) {
   viewport.replaceChildren(); addDefs();
   const s = M.byKey.get(route.key);
   if (!s) { renderSideMessage("No function " + route.key + " in this graph."); return; }
-  const L = layoutRegion(s, s.body_region);
+  const collapsed = CUR.collapsed;
+  const L = layoutRegion(s, s.body_region, collapsed);
   contentBox = { w: L.w, h: L.h };
-  renderRegion(s, L, viewport, 0, route.node !== null ? route : null);
+  ABS.clear();
+  renderRegion(s, L, viewport, 0, route.node !== null ? route : null, 0, 0);
   const side = document.getElementById("side"); side.replaceChildren();
   if (route.node !== null) side.append(...nodeDetails(s, route.region, route.node));
   else side.append(...subgraphSummary(s));
@@ -841,9 +998,15 @@ function renderPlanet(route) {
 function nodeDetails(s, rid, nid) {
   const r = s.regionById.get(rid); const n = r && r.nodes.find(x => x.id === nid);
   if (!n) return [el("p", {}, "Node not found.")];
-  const out = [el("p", {}, link("← " + s.display, "#/p/" + s.key))];
+  const out = [el("p", {}, link("← " + s.display, planetHash(s, null, null, CUR.collapsed)))];
   out.push(el("h2", {}, nodeLabel(n)));
   out.push(el("p", { class: "note" }, kindText(n)));
+  if (isStructured(n)) {
+    const info = subtreeInfo(s, n), eff = [...info.effects];
+    out.push(el("p", { class: "note" }, `${info.count} nodes inside · ${info.branches} region${info.branches === 1 ? "" : "s"}`));
+    out.push(el("div", { class: "chips" }, eff.length ? eff.map(effectChip) : el("span", { class: "note" }, "pure inside")));
+    out.push(el("p", {}, el("button", { onclick: e => toggleNode(n.id, e.shiftKey) }, CUR.collapsed.has(n.id) ? "Expand ▾" : "Collapse ▸")));
+  }
   if (n.kind === "bedrock") {
     out.push(el("p", {}, el("span", { class: "mono" }, nodeContract(n)), lawBadge(n.cap_law)));
     out.push(el("p", { class: "note mono", style: "word-break:break-all" }, n.label));
@@ -884,15 +1047,37 @@ function kindText(n) {
 function renderSideMessage(msg) { const side = document.getElementById("side"); side.replaceChildren(el("p", {}, msg)); }
 
 // ---------- main render ----------------------------------------------
-let lastView = null;
+let lastView = null, lastFold = null;
 function render() {
   if (!M) return;
   const route = parseRoute();
+  const ps = route.view === "planet" ? M.byKey.get(route.key) : null;
+  const prevAnchor = CUR && CUR.anchor;
+  CUR = ps ? { s: ps, collapsed: foldFor(ps, route), anchor: null } : null;
+  if (ps) indexNodes(ps);
   renderHeader(route);
   renderLegend(route.view);
   const viewKey = route.view + ":" + (route.view === "planet" ? route.key : "");
   if (route.view === "planet") renderPlanet(route); else renderGalaxy(route);
-  if (viewKey !== lastView) { fit(); lastView = viewKey; }
+  const hasStruct = !!(ps && ps.structIds && ps.structIds.size);
+  document.getElementById("btn-expand").hidden = document.getElementById("btn-collapse").hidden = !hasStruct;
+  const foldKey = CUR ? CUR.s.key + "|" + [...CUR.collapsed].sort((x, y) => x - y).join(",") : null;
+  if (viewKey !== lastView) {
+    fit(); lastView = viewKey;
+    // an address that points at a node opens centred on it at readable size, not fitted to a possibly huge function
+    const tp = CUR && route.node !== null ? ABS.get(route.node) : null;
+    if (tp) {
+      const r = canvas.getBoundingClientRect(), k = Math.max(T.k, Math.min(1, (r.width - 80) / tp.w));
+      T = { k, x: r.width / 2 - (tp.x + tp.w / 2) * k, y: r.height / 2 - (tp.y + tp.h / 2) * k }; applyT();
+    }
+  }
+  else if (CUR && foldKey !== lastFold) {
+    if (prevAnchor && prevAnchor.pos && ABS.has(prevAnchor.id)) {
+      // keep the toggled block where it was on screen: shift the view by how far it moved in the new layout
+      const np = ABS.get(prevAnchor.id); T.x += (prevAnchor.pos.x - np.x) * T.k; T.y += (prevAnchor.pos.y - np.y) * T.k; applyT();
+    } else fit();
+  }
+  lastFold = foldKey;
 }
 
 // ---------- loading ----------------------------------------------------
@@ -900,7 +1085,7 @@ function load(doc, name) {
   if (!doc || doc.schema_version !== 1 || !Array.isArray(doc.subgraphs)) {
     alertBox("This doesn't look like a Binaric graph JSON (schema_version 1)."); return;
   }
-  DOC = doc; SOURCE_NAME = name || ""; M = buildModel(doc); lastView = null;
+  DOC = doc; SOURCE_NAME = name || ""; M = buildModel(doc); lastView = null; lastFold = null; CUR = null;
   document.getElementById("drop").hidden = true;
   document.title = "Binaric Viewer · " + (name || doc.source_kind);
   render();

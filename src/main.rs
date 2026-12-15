@@ -76,7 +76,7 @@ fn run_cli() -> Result<(), String> {
         }
         Some("run") => {
             let path = args.get(2).ok_or_else(|| {
-                "usage: binaric run <file.sexpr> <n>  OR  binaric run <file.bnr> [--root <name>] [grants...] [args...]".to_string()
+                "usage: binaric run <file.sexpr> [--store <dir>] [args...]  OR  binaric run <file.bnr> [--root <name>] [grants...] [args...]".to_string()
             })?;
             cmd_run(path, &args[3..])
         }
@@ -120,7 +120,7 @@ fn usage() -> String {
         "usage:",
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
-        "  binaric run <file.sexpr> <n>",
+        "  binaric run <file.sexpr> [--store <dir>] [args...]",
         "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
         "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
@@ -683,27 +683,77 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         return cmd_run_bundle(&raw, rest);
     }
 
-    if rest.len() != 1 {
-        return Err("usage: binaric run <file.sexpr> <n>".to_string());
-    }
-    let n: i64 = rest[0]
-        .parse()
-        .map_err(|e| format!("invalid integer <n>: {e}"))?;
+    let (store_dir, pos_args) = split_optional_store(rest)?;
+    let effective_store = match store_dir {
+        Some(dir) => Some(dir),
+        None if Path::new(".binaric").exists() => Some(PathBuf::from(".binaric")),
+        None => None,
+    };
+    let store_opt = match effective_store {
+        Some(dir) => Some(Store::open(&dir).map_err(|e| e.to_string())?),
+        None => None,
+    };
     let src = std::str::from_utf8(&raw)
         .map_err(|e| format!("failed to read '{path}' as UTF-8 S-expression: {e}"))?;
-    let prog = parse_program(src).map_err(|e| e.to_string())?;
+    let prog = parse_program_with_resolver(
+        src,
+        store_opt.as_ref().map(|s| s as &dyn CallTargetResolver),
+    )
+    .map_err(|e| e.to_string())?;
     let committed = canonicalize_and_hash(&prog).map_err(|e| match e {
         binaric::hash::HashError::Check(ref ce) => binaric::check::format_check_error(&prog, ce),
         other => other.to_string(),
     })?;
+    let body = committed
+        .program
+        .regions
+        .get(&committed.program.body)
+        .ok_or_else(|| "missing body region".to_string())?;
+    let body_args = &body.args;
+    let non_cap_types: Vec<&Type> = body_args
+        .iter()
+        .filter(|t| !matches!(t, Type::Cap(_)))
+        .collect();
+    let host_args = if pos_args.len() == body_args.len() {
+        body_args
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| parse_host_arg(&pos_args[i], ty, i))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if pos_args.len() == non_cap_types.len() {
+        let mut built = Vec::with_capacity(body_args.len());
+        let mut cursor = 0usize;
+        for ty in body_args {
+            match ty {
+                Type::Cap(res) => built.push(HostArg::Cap(res.clone())),
+                other => {
+                    built.push(parse_host_arg(&pos_args[cursor], other, cursor)?);
+                    cursor += 1;
+                }
+            }
+        }
+        built
+    } else {
+        let expected_all: Vec<String> = body_args.iter().map(binaric::sexpr::format_type).collect();
+        let expected_non_cap: Vec<String> = non_cap_types
+            .iter()
+            .map(|t| binaric::sexpr::format_type(t))
+            .collect();
+        return Err(format!(
+            "argument count mismatch for '{path}': got {} arg(s); expected {} non-cap arg(s) [{}] or all {} arg(s) [{}]\nusage: binaric run <file.sexpr> [--store <dir>] [args...]",
+            pos_args.len(),
+            non_cap_types.len(),
+            expected_non_cap.join(" "),
+            body_args.len(),
+            expected_all.join(" "),
+        ));
+    };
 
     let mut host = RecordingHost::default();
-    let results = exec(
-        &committed,
-        vec![HostArg::I64(n), HostArg::Cap(ResourceId::Stdout)],
-        &mut host,
-        DEFAULT_FUEL,
-    )
+    let results = match &store_opt {
+        Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, DEFAULT_FUEL),
+        None => exec(&committed, host_args, &mut host, DEFAULT_FUEL),
+    }
     .map_err(|e| e.to_string())?;
 
     for line in &host.lines {
@@ -4079,7 +4129,7 @@ fn cloud_help() -> String {
         "  audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>]",
         "      Produce transitive CBOM attestation & enforce effect policies (.bnr bundle, store name, or .sexpr)",
         "  invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>]",
-        "      [--api-key <k>] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
+        "      [--body <text>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
         "  serve <target> [--root <name>] [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp]",
         "      [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]",
         "  demo",
@@ -4309,6 +4359,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             let mut path = "/".to_string();
             let mut query_raw = String::new();
             let mut api_key = String::new();
+            let mut body = String::new();
             let mut secrets = BTreeMap::new();
             let mut fixed_clock_ms: Option<i64> = None;
             let mut allow: Option<EffectMask> = None;
@@ -4342,6 +4393,13 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                         query_raw = rest
                             .get(i + 1)
                             .ok_or_else(|| "--query requires a query string".to_string())?
+                            .clone();
+                        i += 2;
+                    }
+                    "--body" => {
+                        body = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--body requires a string".to_string())?
                             .clone();
                         i += 2;
                     }
@@ -4401,7 +4459,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             }
 
             let target = target.ok_or_else(|| {
-                "usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"
+                "usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>] [--body <text>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"
                     .to_string()
             })?;
             let (committed, root_name, resolver, known_names) =
@@ -4422,7 +4480,8 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                 path,
                 query: parse_query_string(&query_raw),
                 api_key,
-                body: String::new(),
+                body,
+                raw_query: query_raw,
             };
             let result = runtime.invoke(&req)?;
             println!(
@@ -4617,7 +4676,7 @@ fn cmd_cloud_demo() -> Result<(), String> {
         path: "/hit".to_string(),
         query: [("key".to_string(), "home".to_string())].into(),
         api_key: "wrong".to_string(),
-        body: String::new(),
+        ..Default::default()
     })?;
     if r_deny.status != 401 {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -4629,7 +4688,7 @@ fn cmd_cloud_demo() -> Result<(), String> {
         path: "/hit".to_string(),
         query: [("key".to_string(), "home".to_string())].into(),
         api_key: "s3cr3t".to_string(),
-        body: String::new(),
+        ..Default::default()
     })?;
     if r_hit1.status != 200 || !r_hit1.body.contains("\"hits\":1") {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -4641,7 +4700,7 @@ fn cmd_cloud_demo() -> Result<(), String> {
         path: "/hit".to_string(),
         query: [("key".to_string(), "home".to_string())].into(),
         api_key: "s3cr3t".to_string(),
-        body: String::new(),
+        ..Default::default()
     })?;
     if r_hit2.status != 200 || !r_hit2.body.contains("\"hits\":2") {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -4890,6 +4949,39 @@ mod tests {
             String::from_utf8_lossy(&cfg.stdout).trim(),
             "binaric git textconv"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_run_sexpr_handles_pure_and_mismatched_args() {
+        let dir = tempdir("run_sexpr");
+        let double = dir.join("double.sexpr");
+        fs::write(
+            &double,
+            r#"(program [] ((%x i64)) -> (i64)
+  (%two (const i64 2))
+  (%d (prim mul %x %two))
+  (results %d))"#,
+        )
+        .unwrap();
+        let p = double.to_str().unwrap();
+        cmd_run(p, &["21".to_string()]).unwrap();
+
+        let err = cmd_run(p, &["1".to_string(), "2".to_string()]).unwrap_err();
+        assert!(err.contains("argument count mismatch"), "{err}");
+        assert!(err.contains("usage: binaric run"), "{err}");
+
+        let write_hi = dir.join("write_hi.sexpr");
+        fs::write(
+            &write_hi,
+            r#"(program [io] ((%out (cap stdout))) -> ((cap stdout))
+  (%msg (const str "hi"))
+  (%out2 (bedrock stdout_write %out %msg))
+  (results %out2))"#,
+        )
+        .unwrap();
+        cmd_run(write_hi.to_str().unwrap(), &[]).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

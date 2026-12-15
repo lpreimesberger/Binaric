@@ -22,7 +22,7 @@ pub const FIX_END: &str = "<!-- /binaric:fixtures -->";
 /// Node heads the stable page must name. Parser atoms that are not heads stay off this list.
 pub const FORM_HEADS: &[&str] = &[
     "const", "prim", "bedrock", "periph", "typed", "call", "gamma", "theta", "match", "inject",
-    "par", "spawn", "seq", "if",
+    "par", "spawn", "seq", "if", "select",
 ];
 
 const SKILL_TEMPLATE: &str = include_str!("../tools/skill/SKILL.md");

@@ -91,6 +91,8 @@ pub struct HttpRequest {
     pub query: BTreeMap<String, String>,
     pub api_key: String,
     pub body: String,
+    #[serde(default)]
+    pub raw_query: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,7 +717,8 @@ fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<Host
                     0 => req.path.clone(),
                     1 => key_val.clone(),
                     2 => api_key_val.clone(),
-                    _ => req.body.clone(),
+                    3 => req.body.clone(),
+                    _ => req.raw_query.clone(),
                 };
                 non_cap_idx += 1;
                 host_args.push(HostArg::Str(v));
@@ -739,7 +742,8 @@ fn bind_http_args(root: &CommittedProgram, req: &HttpRequest) -> Result<Vec<Host
                     0 => req.path.as_bytes().to_vec(),
                     1 => key_val.as_bytes().to_vec(),
                     2 => api_key_val.as_bytes().to_vec(),
-                    _ => req.body.as_bytes().to_vec(),
+                    3 => req.body.as_bytes().to_vec(),
+                    _ => req.raw_query.as_bytes().to_vec(),
                 };
                 non_cap_idx += 1;
                 host_args.push(HostArg::Bytes(v));
@@ -860,6 +864,7 @@ fn parse_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, Str
         query,
         api_key,
         body,
+        raw_query: raw_query.to_string(),
     }))
 }
 
@@ -1102,7 +1107,7 @@ mod tests {
                 path: "/hit".into(),
                 query: [("key".into(), "home".into())].into(),
                 api_key: "wrong".into(),
-                body: String::new(),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(r_unauth.status, 401);
@@ -1115,7 +1120,7 @@ mod tests {
                 path: "/hit".into(),
                 query: [("key".into(), "home".into())].into(),
                 api_key: "s3cr3t".into(),
-                body: String::new(),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(r_hit1.status, 200);
@@ -1131,7 +1136,7 @@ mod tests {
                 path: "/hit".into(),
                 query: [("key".into(), "home".into())].into(),
                 api_key: "s3cr3t".into(),
-                body: String::new(),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(r_hit2.status, 200);
@@ -1208,5 +1213,55 @@ mod tests {
 
         let _ = api_prog;
         handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn bind_http_args_passes_body_and_raw_query_to_str_and_bytes() {
+        let prog5 = parse_program(
+            r#"(program [] ((%p str) (%k str) (%ak str) (%b str) (%q str)) -> (str)
+  (results %q))"#,
+        )
+        .unwrap();
+        let committed5 = canonicalize_and_hash(&prog5).unwrap();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/q".to_string(),
+            query: [("key".to_string(), "k1".to_string())].into(),
+            api_key: "secret".to_string(),
+            body: "hello body".to_string(),
+            raw_query: "a=1&key=k1&b=2".to_string(),
+        };
+        let bound = bind_http_args(&committed5, &req).unwrap();
+        assert_eq!(
+            bound,
+            vec![
+                HostArg::Str("/q".to_string()),
+                HostArg::Str("k1".to_string()),
+                HostArg::Str("secret".to_string()),
+                HostArg::Str("hello body".to_string()),
+                HostArg::Str("a=1&key=k1&b=2".to_string()),
+            ]
+        );
+
+        let prog3 = parse_program(
+            r#"(program [] ((%p str) (%k str) (%ak str)) -> (str)
+  (results %k))"#,
+        )
+        .unwrap();
+        let committed3 = canonicalize_and_hash(&prog3).unwrap();
+        let req_default = HttpRequest {
+            path: "/x".to_string(),
+            api_key: "ak".to_string(),
+            raw_query: "name=Ada".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bind_http_args(&committed3, &req_default).unwrap(),
+            vec![
+                HostArg::Str("/x".to_string()),
+                HostArg::Str("default".to_string()),
+                HostArg::Str("ak".to_string()),
+            ]
+        );
     }
 }

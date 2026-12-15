@@ -28,13 +28,15 @@ Minimal pure function (`double.sexpr` — returns `x * 2`):
 ```
 
 Syntax rules:
-- **Every value/operand position** (`prim`/`bedrock`/`call` args, `if` condition, `gamma`/`theta` inits, `(results ...)`) takes a **bare `%var` or `?hole` only** — never nest sub-expressions like `(const ...)` or inline literals inside another expression; bind every literal and intermediate to a `%var` first.
+- **Every value/operand position** (`prim`/`bedrock`/`call` args, `if`/`select` condition, `gamma`/`theta` inits, `(results ...)`) takes a **bare `%var` or `?hole` only** — never nest sub-expressions like `(const ...)` or inline literals inside another expression; bind every literal and intermediate to a `%var` first.
+- **Literals:** `(const i64 42)`, `(const bool true)` / `(const bool false)`, `(const str "a\"b")` (`\"` escapes supported), `(const bytes #x"deadbeef")`.
 - **Every region** (`program`, `if` `then`/`else`, `gamma` `branch`, `theta`, `match` `arm`, `par` `branch`) **must end with `(results ...)`**.
+- **Conditional pure value:** `(select %cond %then_val %else_val)` chooses between two same-typed non-linear values (sugar over `gamma`, no region boilerplate needed).
 
 Workflow:
 1. Author `<name>.sexpr` using one of the two shapes above (never JavaScript/Python/Rust; run `binaric skill --effects io` or `--effects pure` for a shorter filtered inventory).
-2. Validate: `binaric check <name>.sexpr` (auto-reads `.binaric` if present, or pass `--store <dir>`). `@name` callees resolve from the store at check/put time, so file-by-file authoring must `binaric store put` callees **before** checking or storing callers (bottom-up), or place `.sexpr` files in a directory and use `binaric project import-dir <dir>` to resolve the call DAG automatically. On rejection, inspect `{reason, legal_ops, legal_sources}` and fix the graph — do not rewrite from scratch or switch languages.
-3. Store & run: `binaric store put <name>.sexpr --name <name>` (store callees before callers), then `binaric store run <name> stdout` (for `(cap stdout)`) or `binaric store run <name> 21` (matching parameter order; `str` args pass through raw with no quote stripping, so shell strings like `$'\t foo \n'` test real control bytes).
+2. Validate or run directly: `binaric check <name>.sexpr` and `binaric run <name>.sexpr [--store <dir>] [args...]` (both auto-read `.binaric` if present; non-cap args can be passed directly with caps auto-supplied). `@name` callees resolve from the store at check/put time, so file-by-file authoring must `binaric store put` callees **before** checking or storing callers (bottom-up), or place `.sexpr` files in a directory and use `binaric project import-dir <dir>` to resolve the call DAG automatically. On rejection, inspect `{reason, legal_ops, legal_sources}` and fix the graph — do not rewrite from scratch or switch languages.
+3. Store & run: `binaric store put <name>.sexpr --name <name>` (re-putting an existing name silently rebinds it; use `store propagate` to update callers), then `binaric store run <name> stdout` (for `(cap stdout)`) or `binaric store run <name> 21`. Positional CLI arg parsing: `i64`, `bool` (`true`/`false`), `str` (raw, no quote stripping — e.g. `$'\t foo \n'`), and `bytes` (`0x<hex>`, `#x"<hex>"`, or UTF-8). `store run` prints `Str(...)` results with Rust `Debug` escaping (`\u{1b}`, `\u{2028}`).
 4. Multi-subgraph projects: `binaric git init`, `binaric project import-dir|check|test|build`, and `binaric diff`.
 
 ## Laws
@@ -43,20 +45,20 @@ Workflow:
 2. **Capabilities `(cap ...)` and mutable buffers `buf` are both linear**: every linear value must be used **exactly once** (threaded through ops, consumed via `buf_freeze` or a `CapLaw::Destroy` op, or returned in `(results ...)` — including an empty `buf` returned by `buf_new` even when `ok` is `false`). The host mints root caps at entry; `CapLaw` is the only mint and the only destroy. `if` auto-captures any outer var referenced in **either** `then` or `else` into **both** branches, so both branches must consume or return a captured linear value. Passing a linear var in `theta` init moves it into the loop: return the updated value in `results[1..]` and use `theta`'s output after the loop, never the original outer var.
 3. A hole (`?h`) is an unfinished edit. `session show --graph-json` lists `open_holes` and `legal_sources`.
 4. The effect list on `program` covers the body, including every callee.
-5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once and its body is **scope-isolated** (it cannot see outer bindings — thread outer values through `theta` state vars or define `const`s inside the body). Inside `theta`, `(results %cont %state0 ...)` must list `1 + N` values (`%cont` bool first: `true` repeats, `false` exits; followed by `N` updated state vars), while the `theta` expression outputs only the `N` final state vars (without `%cont`), returning the **final iteration's** updated state.
+5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once: outer `(const ...)` bindings are cloned in, and outer non-linear bindings (`i64`, `bool`, `str`, `bytes`, pure `sum`) are auto-threaded as read-only loop invariants, while **linear values (`cap`, `buf`) must still be threaded explicitly in `theta`'s state list**. Inside `theta`, `(results %cont %state0 ...)` must list `1 + N` values (`%cont` bool first: `true` repeats, `false` exits; followed by `N` updated state vars), while the `theta` expression outputs only the `N` final state vars (without `%cont`), returning the **final iteration's** updated state.
 6. `call` names a callee with `@name` or `#` plus 64 hex digits. Caps go in and come back. The callee body stays in the store; store `@name` callees bottom-up before checking/putting callers, or bulk-import with `binaric project import-dir <dir>`. `store propagate` rewrites callers from an old hash to a new one; `--only-compatible` skips an effect mismatch. `@prev` is the previous hash of the name being edited.
 7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. An arm that captures a linear value consumes it. A failure arm builds a missing success with `(inject <sum> 0)`. A hand-off (`chan_send_<kind>`, `chan_send_after`) returns the same shape: tag 0 means the given cap is gone, tag 1 hands it back.
 8. `par` branches take disjoint inputs. A linear value is in one branch. Independent caps stay unordered until a data dependency or a `seq` node orders them. `seq` returns the values it receives.
 9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
 10. Errors are `bool`, `i64`, or a `sum`.
 
-Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. For mutable buffers (`buf`), `buf_new` has no input `buf` and (like `bytes_slice`/`str_from_bytes`) returns `(ok, buf)`, whereas every op that takes a `buf` (`buf_len`, `buf_get`, `buf_set`, `buf_write`, `buf_read`) threads `buf` first: `(buf, ok, ...)`. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`. A typed channel end is `(cap (tx_t <T>))` or `(cap (rx_t <T>))`; its ops use `(typed <op> <T> <args...>)`. The event sources `chan_send_after_t`, `gpio_watch_t`, `touch_watch_t` and `stdin_watch_t` send one arm of a sum `T` and take the arm index (and the pin or panel) after `T`: `(typed gpio_watch_t <T> <k> <n> %pin %edge %tx)`.
+Text leaves through `stdout_write` (or another stream write) with the cap threaded through every node. `env_get` reads an allowlisted variable. `i64_to_str` turns a number into text. For mutable buffers (`buf`), `buf_new` has no input `buf` and (like `bytes_slice`/`str_from_bytes`) returns `(ok, buf)`, whereas every op that takes a `buf` (`buf_len`, `buf_get`, `buf_set`, `buf_write`, `buf_read`) threads `buf` first: `(buf, ok, ...)`. `buf_new` is capped at 65535 bytes (matching the embedded VM's `u16` arena); for larger outputs, chunk across `buf_new` -> `buf_freeze` -> `bytes_concat`. A `periph` node is a hardware contract; its cap is a parameterized resource such as `(cap pin:<n>)`. A typed channel end is `(cap (tx_t <T>))` or `(cap (rx_t <T>))`; its ops use `(typed <op> <T> <args...>)`. The event sources `chan_send_after_t`, `gpio_watch_t`, `touch_watch_t` and `stdin_watch_t` send one arm of a sum `T` and take the arm index (and the pin or panel) after `T`: `(typed gpio_watch_t <T> <k> <n> %pin %edge %tx)`.
 
-Node heads: `const`, `prim`, `bedrock`, `periph`, `typed`, `call`, `gamma`, `theta`, `match`, `inject`, `par`, `spawn`, `seq`, `if`.
+Node heads: `const`, `prim`, `bedrock`, `periph`, `typed`, `call`, `gamma`, `theta`, `match`, `inject`, `par`, `spawn`, `seq`, `if`, `select`.
 
 Commands, with `--store .binaric` when the graphs are in a store:
 
-- `binaric check <file.sexpr>`
+- `binaric check <file.sexpr>`, `binaric run <file.sexpr> [args...]`
 - `binaric session show <file.json> --graph-json`
 - `binaric session apply-batch` lines: `splice-hole <hole> <blueprint> -> $name`, `splice-edge <dst> <blueprint> in <u> out <u> -> $name`, `wire <src> <dst>`, `capture <src> <region>`, `commit`. Regions: `r0`, `$name.false`, `$name.true`, `$name.body`. Sources: `r0.a0`, `$name`. Destinations: `r0.res0`, `$name.in0`.
 - `binaric store put|list|show|run|propagate|unbind|rm`
@@ -64,7 +66,25 @@ Commands, with `--store .binaric` when the graphs are in a store:
 - `binaric git init`, `binaric diff <old> <new>`
 - `binaric cloud audit|invoke|serve`
 
-On `cloud invoke` and `cloud serve`, the host supplies each capability from its type, wherever it sits in the argument list. Non-cap `str` arguments follow in order: path, query `key` (default `default`), api key, then the body.
+On `cloud invoke` (`--path`, `--query`, `--api-key`, `--body`) and `cloud serve`, the host supplies each capability from its type, wherever it sits in the argument list. Non-cap `str` arguments follow in order: `path`, `query["key"]` (default `"default"`), `api_key`, `body`, and raw query string (`"k1=v1&k2=v2"`).
+
+## Project Manifest (`binaric.json`)
+
+```json
+{
+  "schema_version": 1,
+  "name": "my_pkg",
+  "store": ".binaric",
+  "roots": { "main": "main" },
+  "targets": {},
+  "tests": [
+    { "name": "t1", "root": "fn_str", "args": ["hi", "0x6162"], "expect_str": "hi" },
+    { "name": "t2", "root": "fn_bytes", "args": ["#x\"61\""], "expect_bytes": "0x61" }
+  ]
+}
+```
+
+`roots` and `targets` are JSON objects (maps, not arrays). Each `tests` entry requires `name` and `root`, formats `bytes` args as `"0x<hex>"`, `"#x\"<hex>\""`, or UTF-8, and checks `results[0]` with `expect_bool`, `expect_i64`, `expect_str`, or `expect_bytes` (hex).
 
 ## Packages
 

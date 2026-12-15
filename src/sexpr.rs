@@ -857,6 +857,22 @@ struct IfCaptureFrame {
     active_payload_offset: usize,
 }
 
+struct ThetaCaptureFrame {
+    outer_scope: Scope,
+    body_id: RegionId,
+    explicit_state_count: usize,
+    cloned_consts: HashMap<String, (NodeId, Type)>,
+    cloned_const_nodes: Vec<NodeId>,
+    captured: Vec<(String, SrcPort, Type)>,
+    captured_idx: HashMap<String, usize>,
+}
+
+enum CaptureFrame {
+    Closed,
+    Auto(IfCaptureFrame),
+    Theta(ThetaCaptureFrame),
+}
+
 /// Region kind passed into `parse_region_contents` for clearer parse diagnostics.
 #[derive(Clone, Copy)]
 enum RegionCtx {
@@ -892,7 +908,8 @@ struct Parser<'a> {
     next_region_id: u32,
     next_node_id: u32,
     call_resolver: Option<&'a dyn CallTargetResolver>,
-    if_captures: Vec<Option<IfCaptureFrame>>,
+    capture_frames: Vec<CaptureFrame>,
+    theta_explicit_outputs: HashMap<NodeId, usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -905,7 +922,8 @@ impl<'a> Parser<'a> {
             next_region_id: 0,
             next_node_id: 0,
             call_resolver,
-            if_captures: Vec::new(),
+            capture_frames: Vec::new(),
+            theta_explicit_outputs: HashMap::new(),
         }
     }
 
@@ -916,41 +934,155 @@ impl<'a> Parser<'a> {
         line: usize,
         col: usize,
     ) -> Result<(SrcPort, Type), ParseError> {
-        let Some(frame_ref) = self.if_captures[depth].as_ref() else {
-            return Err(ParseError::at(line, col, format!("unbound value '{name}'")));
+        enum Lookup {
+            Hit((SrcPort, Type)),
+            CheckOuter(Option<(SrcPort, Type)>, bool),
+        }
+        let lookup = match &self.capture_frames[depth] {
+            CaptureFrame::Closed => {
+                return Err(ParseError::at(line, col, format!("unbound value '{name}'")));
+            }
+            CaptureFrame::Auto(frame) => {
+                if let Some(&idx) = frame.captured_idx.get(name) {
+                    let ty = frame.captured[idx].2.clone();
+                    Lookup::Hit((
+                        SrcPort::RegionArg(
+                            frame.active_branch,
+                            (frame.active_payload_offset + idx) as u16,
+                        ),
+                        ty,
+                    ))
+                } else {
+                    Lookup::CheckOuter(frame.outer_scope.get(name).cloned(), false)
+                }
+            }
+            CaptureFrame::Theta(frame) => {
+                if let Some(&(cnid, ref ty)) = frame.cloned_consts.get(name) {
+                    Lookup::Hit((SrcPort::NodeOut(cnid, 0), ty.clone()))
+                } else if let Some(&idx) = frame.captured_idx.get(name) {
+                    let ty = frame.captured[idx].2.clone();
+                    Lookup::Hit((
+                        SrcPort::RegionArg(
+                            frame.body_id,
+                            (frame.explicit_state_count + idx) as u16,
+                        ),
+                        ty,
+                    ))
+                } else {
+                    Lookup::CheckOuter(frame.outer_scope.get(name).cloned(), true)
+                }
+            }
         };
-        if let Some(&idx) = frame_ref.captured_idx.get(name) {
-            let ty = frame_ref.captured[idx].2.clone();
+
+        let (outer_hit, is_theta) = match lookup {
+            Lookup::Hit(res) => return Ok(res),
+            Lookup::CheckOuter(hit, is_theta) => (hit, is_theta),
+        };
+
+        let (outer_src, ty) = match outer_hit {
+            Some(hit) => hit,
+            None => {
+                if depth == 0 {
+                    let msg = if is_theta {
+                        format!(
+                            "unbound value '{name}' in theta body (not in loop state or any enclosing scope)"
+                        )
+                    } else {
+                        format!("unbound value '{name}'")
+                    };
+                    return Err(ParseError::at(line, col, msg));
+                }
+                match self.resolve_in_capture_stack(depth - 1, name, line, col) {
+                    Ok(hit) => hit,
+                    Err(err) => {
+                        if is_theta
+                            && matches!(&err, ParseError::Message(m) if m.contains("unbound value '"))
+                        {
+                            return Err(ParseError::at(
+                                line,
+                                col,
+                                format!(
+                                    "unbound value '{name}' in theta body (not in loop state or any enclosing scope)"
+                                ),
+                            ));
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        };
+
+        if !is_theta {
+            let CaptureFrame::Auto(frame) = &mut self.capture_frames[depth] else {
+                unreachable!("auto capture frame")
+            };
+            let idx = frame.captured.len();
+            frame
+                .captured
+                .push((name.to_string(), outer_src, ty.clone()));
+            frame.captured_idx.insert(name.to_string(), idx);
             return Ok((
                 SrcPort::RegionArg(
-                    frame_ref.active_branch,
-                    (frame_ref.active_payload_offset + idx) as u16,
+                    frame.active_branch,
+                    (frame.active_payload_offset + idx) as u16,
                 ),
                 ty,
             ));
         }
 
-        let (outer_src, ty) = match frame_ref.outer_scope.get(name).cloned() {
-            Some(hit) => hit,
-            None => {
-                if depth == 0 {
-                    return Err(ParseError::at(line, col, format!("unbound value '{name}'")));
-                }
-                self.resolve_in_capture_stack(depth - 1, name, line, col)?
-            }
-        };
+        if ty.is_linear() {
+            let ty_str = format_type(&ty);
+            return Err(ParseError::at(
+                line,
+                col,
+                format!(
+                    "cannot auto-capture linear value '{name}' (type '{ty_str}') into theta body — thread linear values explicitly in theta's state list ((%var {ty_str} {name}) ...)"
+                ),
+            ));
+        }
 
-        let frame = self.if_captures[depth].as_mut().unwrap();
+        let const_lit = match outer_src {
+            SrcPort::NodeOut(cnid, 0) => match self.nodes.get(&cnid).map(|n| &n.kind) {
+                Some(NodeKind::Const(lit)) => Some(lit.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(lit) = const_lit {
+            let body_id = match &self.capture_frames[depth] {
+                CaptureFrame::Theta(f) => f.body_id,
+                _ => unreachable!("theta capture frame"),
+            };
+            let new_cnid = self.alloc_node_id();
+            self.nodes.insert(
+                new_cnid,
+                Node {
+                    id: new_cnid,
+                    region: body_id,
+                    kind: NodeKind::Const(lit),
+                    inputs: Vec::new(),
+                },
+            );
+            let CaptureFrame::Theta(frame) = &mut self.capture_frames[depth] else {
+                unreachable!("theta capture frame")
+            };
+            frame
+                .cloned_consts
+                .insert(name.to_string(), (new_cnid, ty.clone()));
+            frame.cloned_const_nodes.push(new_cnid);
+            return Ok((SrcPort::NodeOut(new_cnid, 0), ty));
+        }
+
+        let CaptureFrame::Theta(frame) = &mut self.capture_frames[depth] else {
+            unreachable!("theta capture frame")
+        };
         let idx = frame.captured.len();
         frame
             .captured
             .push((name.to_string(), outer_src, ty.clone()));
         frame.captured_idx.insert(name.to_string(), idx);
         Ok((
-            SrcPort::RegionArg(
-                frame.active_branch,
-                (frame.active_payload_offset + idx) as u16,
-            ),
+            SrcPort::RegionArg(frame.body_id, (frame.explicit_state_count + idx) as u16),
             ty,
         ))
     }
@@ -965,8 +1097,8 @@ impl<'a> Parser<'a> {
         if let Some(hit) = scope.get(name).cloned() {
             return Ok(hit);
         }
-        if !self.if_captures.is_empty() {
-            let top = self.if_captures.len() - 1;
+        if !self.capture_frames.is_empty() {
+            let top = self.capture_frames.len() - 1;
             return self.resolve_in_capture_stack(top, name, line, col);
         }
         Err(ParseError::at(line, col, format!("unbound value '{name}'")))
@@ -1652,13 +1784,18 @@ impl<'a> Parser<'a> {
         region_nodes: &mut Vec<NodeId>,
     ) -> Result<(), ParseError> {
         let out_types = self.nodes[&nid].output_types();
-        if lhs_vars.len() != out_types.len() {
+        let expected_count = self
+            .theta_explicit_outputs
+            .get(&nid)
+            .copied()
+            .unwrap_or(out_types.len());
+        if lhs_vars.len() != expected_count {
             let (line, col) = lhs_vars
                 .first()
                 .map(|(_, l, c)| (*l, *c))
                 .unwrap_or((stmt_line, stmt_col));
             let theta_note = if matches!(self.nodes[&nid].kind, NodeKind::Theta { .. })
-                && lhs_vars.len() == out_types.len() + 1
+                && lhs_vars.len() == expected_count + 1
             {
                 " (note: theta returns only its loop state vars, not the continue-loop bool)"
             } else {
@@ -1670,12 +1807,16 @@ impl<'a> Parser<'a> {
                 format!(
                     "statement binds {} output(s), but expression produces {}{}",
                     lhs_vars.len(),
-                    out_types.len(),
+                    expected_count,
                     theta_note
                 ),
             ));
         }
-        for (port, ((var, line, col), ty)) in lhs_vars.iter().zip(out_types).enumerate() {
+        for (port, ((var, line, col), ty)) in lhs_vars
+            .iter()
+            .zip(out_types.into_iter().take(expected_count))
+            .enumerate()
+        {
             if scope
                 .insert(var.clone(), (SrcPort::NodeOut(nid, port as u16), ty))
                 .is_some()
@@ -1815,10 +1956,19 @@ impl<'a> Parser<'a> {
                     let (v, l, c) = self.expect_val()?;
                     let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
                     if actual_ty != *expected_ty {
+                        let buf_hint = if op_str.starts_with("buf_")
+                            && matches!(
+                                (expected_ty, &actual_ty),
+                                (Type::Buf, Type::Bool) | (Type::Bool, Type::Buf)
+                            ) {
+                            " (note: buf_new returns (ok, buf), whereas buf_len/buf_get/buf_set/buf_write/buf_read return (buf, ok, ...))"
+                        } else {
+                            ""
+                        };
                         return Err(ParseError::at(
                             l,
                             c,
-                            format!("prim '{op_str}' arg {idx} expects {expected_ty:?}, got {actual_ty:?}"),
+                            format!("prim '{op_str}' arg {idx} expects {expected_ty:?}, got {actual_ty:?}{buf_hint}"),
                         ));
                     }
                     inputs.push(src);
@@ -2253,7 +2403,7 @@ impl<'a> Parser<'a> {
 
                 let then_reg_id = self.alloc_region_id();
                 let else_reg_id = self.alloc_region_id();
-                self.if_captures.push(Some(IfCaptureFrame {
+                self.capture_frames.push(CaptureFrame::Auto(IfCaptureFrame {
                     outer_scope: scope.clone(),
                     captured: Vec::new(),
                     captured_idx: HashMap::new(),
@@ -2266,16 +2416,16 @@ impl<'a> Parser<'a> {
                 let then_res =
                     self.parse_region_contents(then_reg_id, &[], None, RegionCtx::IfThen);
                 if let Err(err) = then_res {
-                    self.if_captures.pop();
+                    self.capture_frames.pop();
                     return Err(err);
                 }
                 let (then_nodes, then_result_srcs, output_types) = then_res?;
                 if let Err(err) = self.expect_rparen() {
-                    self.if_captures.pop();
+                    self.capture_frames.pop();
                     return Err(err);
                 }
 
-                if let Some(Some(frame)) = self.if_captures.last_mut() {
+                if let Some(CaptureFrame::Auto(frame)) = self.capture_frames.last_mut() {
                     frame.active_branch = else_reg_id;
                 }
 
@@ -2283,7 +2433,7 @@ impl<'a> Parser<'a> {
                     .expect_lparen()
                     .and_then(|_| self.expect_keyword("else"))
                 {
-                    self.if_captures.pop();
+                    self.capture_frames.pop();
                     return Err(err);
                 }
                 let else_res = self.parse_region_contents(
@@ -2293,20 +2443,22 @@ impl<'a> Parser<'a> {
                     RegionCtx::IfElse,
                 );
                 if let Err(err) = else_res {
-                    self.if_captures.pop();
+                    self.capture_frames.pop();
                     return Err(err);
                 }
                 let (else_nodes, else_result_srcs, _) = else_res?;
                 if let Err(err) = self.expect_rparen().and_then(|_| self.expect_rparen()) {
-                    self.if_captures.pop();
+                    self.capture_frames.pop();
                     return Err(err);
                 }
 
-                let frame = self
-                    .if_captures
+                let CaptureFrame::Auto(frame) = self
+                    .capture_frames
                     .pop()
-                    .flatten()
-                    .expect("if capture frame must exist");
+                    .expect("if capture frame must exist")
+                else {
+                    unreachable!("expected auto capture frame")
+                };
                 let mut forwarded_types = Vec::with_capacity(frame.captured.len());
                 let mut inputs = Vec::with_capacity(1 + frame.captured.len());
                 inputs.push(pred_src);
@@ -2347,12 +2499,86 @@ impl<'a> Parser<'a> {
                     inputs,
                 )
             }
+            "select" => {
+                let (cond_name, cline, ccol) = self.expect_val()?;
+                let (cond_src, cond_ty) = self.resolve_val(scope, &cond_name, cline, ccol)?;
+                if cond_ty != Type::Bool {
+                    return Err(ParseError::at(
+                        cline,
+                        ccol,
+                        format!("select condition expects Bool, got {cond_ty:?}"),
+                    ));
+                }
+                let (then_name, tline, tcol) = self.expect_val()?;
+                let (then_src, then_ty) = self.resolve_val(scope, &then_name, tline, tcol)?;
+                let (else_name, eline, ecol) = self.expect_val()?;
+                let (else_src, else_ty) = self.resolve_val(scope, &else_name, eline, ecol)?;
+                self.expect_rparen()?;
+
+                if then_ty != else_ty {
+                    return Err(ParseError::at(
+                        eline,
+                        ecol,
+                        format!(
+                            "select branch value types must match: then value '{then_name}' is {}, else value '{else_name}' is {}",
+                            format_type(&then_ty),
+                            format_type(&else_ty)
+                        ),
+                    ));
+                }
+                if then_ty.is_linear() {
+                    return Err(ParseError::at(
+                        hline,
+                        hcol,
+                        format!(
+                            "select only supports non-linear values (type '{}' is linear; use 'if' so both branches consume it)",
+                            format_type(&then_ty)
+                        ),
+                    ));
+                }
+
+                let then_reg_id = self.alloc_region_id();
+                let else_reg_id = self.alloc_region_id();
+                let forwarded_types = vec![then_ty.clone(), else_ty];
+                let inputs = vec![cond_src, then_src, else_src];
+                self.regions.insert(
+                    else_reg_id,
+                    Region {
+                        id: else_reg_id,
+                        parent: Some(nid),
+                        args: forwarded_types.clone(),
+                        results: vec![then_ty.clone()],
+                        nodes: Vec::new(),
+                        result_srcs: vec![SrcPort::RegionArg(else_reg_id, 1)],
+                    },
+                );
+                self.regions.insert(
+                    then_reg_id,
+                    Region {
+                        id: then_reg_id,
+                        parent: Some(nid),
+                        args: forwarded_types.clone(),
+                        results: vec![then_ty.clone()],
+                        nodes: Vec::new(),
+                        result_srcs: vec![SrcPort::RegionArg(then_reg_id, 0)],
+                    },
+                );
+                (
+                    NodeKind::Gamma {
+                        branches: [else_reg_id, then_reg_id],
+                        forwarded_types,
+                        output_types: vec![then_ty],
+                    },
+                    inputs,
+                )
+            }
             "theta" => {
                 let cap_binds = self.parse_cap_binds(scope)?;
+                let explicit_count = cap_binds.len();
                 let body_id = self.alloc_region_id();
-                let mut loop_types = Vec::with_capacity(cap_binds.len());
-                let mut inputs = Vec::with_capacity(cap_binds.len());
-                let mut body_bindings = Vec::with_capacity(cap_binds.len());
+                let mut loop_types = Vec::with_capacity(explicit_count);
+                let mut inputs = Vec::with_capacity(explicit_count);
+                let mut body_bindings = Vec::with_capacity(explicit_count);
 
                 for (var, ty, src, vline, vcol) in cap_binds {
                     loop_types.push(ty.clone());
@@ -2364,18 +2590,44 @@ impl<'a> Parser<'a> {
                 body_expected_results.push(Type::Bool);
                 body_expected_results.extend_from_slice(&loop_types);
 
-                self.if_captures.push(None);
+                self.capture_frames
+                    .push(CaptureFrame::Theta(ThetaCaptureFrame {
+                        outer_scope: scope.clone(),
+                        body_id,
+                        explicit_state_count: explicit_count,
+                        cloned_consts: HashMap::new(),
+                        cloned_const_nodes: Vec::new(),
+                        captured: Vec::new(),
+                        captured_idx: HashMap::new(),
+                    }));
                 let body_res = self.parse_region_contents(
                     body_id,
                     &body_bindings,
                     Some(&body_expected_results),
                     RegionCtx::ThetaBody {
-                        state_count: loop_types.len(),
+                        state_count: explicit_count,
                     },
                 );
-                self.if_captures.pop();
-                let (body_nodes, body_result_srcs, _) = body_res?;
+                let CaptureFrame::Theta(frame) = self
+                    .capture_frames
+                    .pop()
+                    .expect("theta capture frame must exist")
+                else {
+                    unreachable!("expected theta capture frame")
+                };
+                let (body_nodes, mut body_result_srcs, _) = body_res?;
                 self.expect_rparen()?;
+
+                let mut final_nodes = frame.cloned_const_nodes;
+                final_nodes.extend(body_nodes);
+                for (idx, (_, outer_src, ty)) in frame.captured.into_iter().enumerate() {
+                    loop_types.push(ty.clone());
+                    inputs.push(outer_src);
+                    body_expected_results.push(ty);
+                    body_result_srcs
+                        .push(SrcPort::RegionArg(body_id, (explicit_count + idx) as u16));
+                }
+                self.theta_explicit_outputs.insert(nid, explicit_count);
 
                 self.regions.insert(
                     body_id,
@@ -2384,7 +2636,7 @@ impl<'a> Parser<'a> {
                         parent: Some(nid),
                         args: loop_types.clone(),
                         results: body_expected_results,
-                        nodes: body_nodes,
+                        nodes: final_nodes,
                         result_srcs: body_result_srcs,
                     },
                 );
@@ -2471,7 +2723,7 @@ impl<'a> Parser<'a> {
                         Some(TokenKind::Atom(s)) if s == "arm"
                     );
                 if is_sugar {
-                    self.if_captures.push(Some(IfCaptureFrame {
+                    self.capture_frames.push(CaptureFrame::Auto(IfCaptureFrame {
                         outer_scope: scope.clone(),
                         captured: Vec::new(),
                         captured_idx: HashMap::new(),
@@ -2516,7 +2768,8 @@ impl<'a> Parser<'a> {
                                 .map(|((v, l, c), ty)| (v, ty.clone(), l, c))
                                 .collect();
                             let arm_reg_id = self.alloc_region_id();
-                            if let Some(Some(frame)) = self.if_captures.last_mut() {
+                            if let Some(CaptureFrame::Auto(frame)) = self.capture_frames.last_mut()
+                            {
                                 frame.active_branch = arm_reg_id;
                                 frame.active_payload_offset = payload_tys.len();
                             }
@@ -2539,9 +2792,12 @@ impl<'a> Parser<'a> {
                         })?;
                         Ok((parsed_arms, output_types))
                     })();
-                    let frame = self.if_captures.pop().flatten();
+                    let popped = self.capture_frames.pop();
                     let (parsed_arms, output_types) = sugar_res?;
-                    let frame = frame.expect("match capture frame must exist");
+                    let CaptureFrame::Auto(frame) = popped.expect("match capture frame must exist")
+                    else {
+                        unreachable!("expected auto capture frame")
+                    };
 
                     let mut forwarded_types = Vec::with_capacity(frame.captured.len());
                     let mut inputs = Vec::with_capacity(1 + frame.captured.len());
@@ -2758,14 +3014,14 @@ impl<'a> Parser<'a> {
             }
             self.expect_arrow()?;
             let out_tys = self.parse_type_list()?;
-            self.if_captures.push(None);
+            self.capture_frames.push(CaptureFrame::Closed);
             let res =
                 self.parse_region_contents(reg_id, &bindings, Some(&out_tys), RegionCtx::ParBranch);
-            self.if_captures.pop();
+            self.capture_frames.pop();
             let (nodes, result_srcs, _) = res?;
             (in_tys, out_tys, srcs, nodes, result_srcs)
         } else {
-            self.if_captures.push(Some(IfCaptureFrame {
+            self.capture_frames.push(CaptureFrame::Auto(IfCaptureFrame {
                 outer_scope: scope.clone(),
                 captured: Vec::new(),
                 captured_idx: HashMap::new(),
@@ -2773,11 +3029,13 @@ impl<'a> Parser<'a> {
                 active_payload_offset: 0,
             }));
             let res = self.parse_region_contents(reg_id, &[], None, RegionCtx::ParBranch);
-            let frame = self
-                .if_captures
+            let CaptureFrame::Auto(frame) = self
+                .capture_frames
                 .pop()
-                .flatten()
-                .expect("par capture frame must exist");
+                .expect("par capture frame must exist")
+            else {
+                unreachable!("expected auto capture frame")
+            };
             let (nodes, result_srcs, out_tys) = res?;
             let mut in_tys = Vec::with_capacity(frame.captured.len());
             let mut srcs = Vec::with_capacity(frame.captured.len());
@@ -2849,14 +3107,14 @@ impl<'a> Parser<'a> {
         }
 
         let reg_id = self.alloc_region_id();
-        self.if_captures.push(None);
+        self.capture_frames.push(CaptureFrame::Closed);
         let reg_res = self.parse_region_contents(
             reg_id,
             &bindings,
             Some(expected_results),
             RegionCtx::GammaBranch(label),
         );
-        self.if_captures.pop();
+        self.capture_frames.pop();
         let (nodes, result_srcs, _) = reg_res?;
         self.expect_rparen()?;
 
@@ -2914,14 +3172,14 @@ impl<'a> Parser<'a> {
         }
 
         let reg_id = self.alloc_region_id();
-        self.if_captures.push(None);
+        self.capture_frames.push(CaptureFrame::Closed);
         let reg_res = self.parse_region_contents(
             reg_id,
             &bindings,
             Some(expected_results),
             RegionCtx::MatchArm(tag_idx),
         );
-        self.if_captures.pop();
+        self.capture_frames.pop();
         let (nodes, result_srcs, _) = reg_res?;
         self.expect_rparen()?;
 
@@ -2966,7 +3224,7 @@ pub fn parse_program(input: &str) -> Result<Program, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::CommittedProgram;
+    use crate::hash::{canonicalize_and_hash, CommittedProgram};
     use crate::interp::{exec, HostArg, HostResult, RecordingHost};
 
     const HELLO_LOOP_SEXPR: &str = r#"(program [io] ((%0 i64) (%1 (cap stdout))) -> ((cap stdout))
@@ -3361,5 +3619,139 @@ mod tests {
   (results %out))"#;
         let err = parse_program(extra_lhs).unwrap_err().to_string();
         assert!(err.contains("not the continue-loop bool"), "{err}");
+    }
+
+    #[test]
+    fn select_sugar_runs_and_rejects_linear() {
+        let src = r#"(program [] ((%c bool) (%a i64) (%b i64)) -> (i64)
+  (%r (select %c %a %b))
+  (results %r))"#;
+        let prog = parse_program(src).expect("select program parses");
+        let committed = canonicalize_and_hash(&prog).expect("select commits");
+
+        let mut host = RecordingHost::default();
+        let res_t = exec(
+            &committed,
+            vec![HostArg::Bool(true), HostArg::I64(10), HostArg::I64(20)],
+            &mut host,
+            100,
+        )
+        .unwrap();
+        assert_eq!(res_t, vec![HostResult::I64(10)]);
+
+        let res_f = exec(
+            &committed,
+            vec![HostArg::Bool(false), HostArg::I64(10), HostArg::I64(20)],
+            &mut host,
+            100,
+        )
+        .unwrap();
+        assert_eq!(res_f, vec![HostResult::I64(20)]);
+
+        let lin = r#"(program [] ((%c bool) (%b1 buf) (%b2 buf)) -> (buf)
+  (%r (select %c %b1 %b2))
+  (results %r))"#;
+        let err = parse_program(lin).unwrap_err().to_string();
+        assert!(
+            err.contains("select only supports non-linear values"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn theta_auto_captures_consts_and_non_linear_values() {
+        // Outer consts (%zero, %one) are cloned into theta (zero extra state slots);
+        // outer non-linear values (%table bytes, %n i64) are auto-threaded read-only,
+        // including through a nested `if` inside `theta`.
+        let src = r#"(program [] ((%table bytes) (%n i64)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  ((%out_i %out_acc)
+    (theta ((%i i64 %zero) (%acc i64 %zero))
+      ((%in_range %val) (prim bytes_at %table %i))
+      (%step
+        (if %in_range
+          (then (results %val))
+          (else (results %zero))))
+      (%next_acc (prim add %acc %step))
+      (%next_i (prim add %i %one))
+      (%cont (prim lt %next_i %n))
+      (results %cont %next_i %next_acc)))
+  (results %out_acc))"#;
+        let prog = parse_program(src).expect("theta with outer captures parses");
+        let committed = canonicalize_and_hash(&prog).expect("theta captures commit");
+
+        let args = vec![HostArg::Bytes(vec![3, 5, 7, 99]), HostArg::I64(3)];
+        let mut h_interp = RecordingHost::default();
+        let interp_res = exec(&committed, args.clone(), &mut h_interp, 500).unwrap();
+        assert_eq!(interp_res, vec![HostResult::I64(15)]);
+
+        let image = crate::bytecode::compile_to_bytecode(&committed);
+        let mut h_vm = RecordingHost::default();
+        let vm_res =
+            crate::bytecode::vm_exec(&image, args, &mut h_vm, &crate::interp::EmptyResolver, 500)
+                .unwrap();
+        assert_eq!(vm_res, vec![HostResult::I64(15)]);
+
+        // Also verify `theta` nested inside `if` capturing outer const and outer i64.
+        let nested_src = r#"(program [] ((%flag bool) (%lim i64) (%inc i64)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%res
+    (if %flag
+      (then
+        ((%fi %fsum)
+          (theta ((%i i64 %zero) (%sum i64 %zero))
+            (%nsum (prim add %sum %inc))
+            (%ni (prim add %i %one))
+            (%cont (prim lt %ni %lim))
+            (results %cont %ni %nsum)))
+        (results %fsum))
+      (else
+        (results %zero))))
+  (results %res))"#;
+        let nested_prog = parse_program(nested_src).expect("theta inside if parses");
+        let nested_committed = canonicalize_and_hash(&nested_prog).expect("nested commits");
+        let mut h = RecordingHost::default();
+        let out = exec(
+            &nested_committed,
+            vec![HostArg::Bool(true), HostArg::I64(4), HostArg::I64(10)],
+            &mut h,
+            500,
+        )
+        .unwrap();
+        assert_eq!(out, vec![HostResult::I64(40)]);
+    }
+
+    #[test]
+    fn theta_refuses_linear_auto_capture_and_buf_prim_gives_order_hint() {
+        let linear_src = r#"(program [] ((%b buf)) -> (buf)
+  (%r
+    (theta ()
+      ((%b2 %len) (prim buf_len %b))
+      (%done (const bool false))
+      (results %done)))
+  (results %b))"#;
+        let err = parse_program(linear_src).unwrap_err().to_string();
+        assert!(err.contains("cannot auto-capture linear value"), "{err}");
+
+        let unbound_src = r#"(program [] ((%n i64)) -> (i64)
+  (%out
+    (theta ((%lx i64 %n))
+      (%y (prim add %lx %nope))
+      (%done (const bool false))
+      (results %done %y)))
+  (results %out))"#;
+        let err = parse_program(unbound_src).unwrap_err().to_string();
+        assert!(err.contains("unbound value '%nope'"), "{err}");
+        assert!(err.contains("theta body"), "{err}");
+
+        let swapped_buf = r#"(program [] () -> (bytes)
+  (%z (const i64 0))
+  ((%b %ok) (prim buf_new %z %z))
+  (%res (prim buf_freeze %b))
+  (results %res))"#;
+        let err = parse_program(swapped_buf).unwrap_err().to_string();
+        assert!(err.contains("buf_new returns (ok, buf)"), "{err}");
     }
 }

@@ -72,6 +72,10 @@ pub struct ProjectTest {
     pub expect_bool: Option<bool>,
     #[serde(default)]
     pub expect_i64: Option<i64>,
+    #[serde(default)]
+    pub expect_str: Option<String>,
+    #[serde(default)]
+    pub expect_bytes: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,8 +116,20 @@ pub struct ProjectManifest {
 pub fn load_manifest(path: &Path) -> Result<ProjectManifest, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    let manifest: ProjectManifest = serde_json::from_str(&text)
-        .map_err(|e| format!("failed to parse '{}': {e}", path.display()))?;
+    let manifest: ProjectManifest = serde_json::from_str(&text).map_err(|e| {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            if matches!(map.get("roots"), Some(serde_json::Value::Array(_)))
+                || matches!(map.get("targets"), Some(serde_json::Value::Array(_)))
+            {
+                return format!(
+                    "failed to parse '{}': 'roots' and 'targets' must be JSON objects (maps), not arrays (e.g. \"roots\": {{\"main\": \"main\"}}, \"targets\": {{}})",
+                    path.display()
+                );
+            }
+        }
+        format!("failed to parse '{}': {e}", path.display())
+    })?;
     if manifest.schema_version != SCHEMA_VERSION {
         return Err(format!(
             "unsupported schema_version {} in '{}' (expected {SCHEMA_VERSION})",
@@ -695,8 +711,55 @@ fn run_one_test(
             }
         }
     }
+    if let Some(ref expected) = test.expect_str {
+        match interp_results.first() {
+            Some(HostResult::Str(v)) if v == expected => {}
+            other => {
+                return Err(format!(
+                    "expected first result Str({expected:?}), got {}",
+                    describe_first_result(other)
+                ));
+            }
+        }
+    }
+    if let Some(ref expected_hex) = test.expect_bytes {
+        let expected_bytes = decode_hex_bytes(expected_hex)
+            .map_err(|e| format!("invalid expect_bytes '{expected_hex}': {e}"))?;
+        match interp_results.first() {
+            Some(HostResult::Bytes(v)) if v == &expected_bytes => {}
+            other => {
+                return Err(format!(
+                    "expected first result Bytes(#x\"{expected_hex}\"), got {}",
+                    describe_first_result(other)
+                ));
+            }
+        }
+    }
 
     Ok(format_host_results(&interp_results))
+}
+
+fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    let hex = if let Some(rest) = raw.strip_prefix("#x\"") {
+        rest.strip_suffix('"')
+            .ok_or_else(|| format!("unterminated #x\"...\" bytes literal: '{raw}'"))?
+    } else if let Some(rest) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        rest
+    } else {
+        raw
+    };
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(format!("hex byte literal must have even length: '{raw}'"));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+        let b =
+            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{raw}'"))?;
+        out.push(b);
+    }
+    Ok(out)
 }
 
 fn describe_first_result(r: Option<&HostResult>) -> String {
@@ -722,8 +785,16 @@ fn parse_test_arg(json: &serde_json::Value, ty: &Type, idx: usize) -> Result<Hos
             .ok_or_else(|| format!("arg {idx}: expected string (JSON string), got {json}")),
         Type::Bytes => json
             .as_str()
-            .map(|s| HostArg::Bytes(s.as_bytes().to_vec()))
-            .ok_or_else(|| format!("arg {idx}: expected bytes (JSON string), got {json}")),
+            .ok_or_else(|| format!("arg {idx}: expected bytes (JSON string), got {json}"))
+            .and_then(|s| {
+                if s.starts_with("#x\"") || s.starts_with("0x") || s.starts_with("0X") {
+                    decode_hex_bytes(s)
+                        .map(HostArg::Bytes)
+                        .map_err(|e| format!("arg {idx}: {e}"))
+                } else {
+                    Ok(HostArg::Bytes(s.as_bytes().to_vec()))
+                }
+            }),
         Type::Buf => Err(format!("arg {idx}: Buf cannot be a test argument")),
         Type::Cap(_) => Err(format!(
             "arg {idx}: capability arguments are not grantable in project tests (schema_version 1 default-deny)"
@@ -1276,6 +1347,8 @@ mod tests {
                 args: vec![serde_json::json!(1)],
                 expect_bool: None,
                 expect_i64: Some(42),
+                expect_str: None,
+                expect_bytes: None,
             }],
             pkg_deps: vec![],
         };
@@ -1308,6 +1381,8 @@ mod tests {
                 args: vec![],
                 expect_bool: Some(true),
                 expect_i64: None,
+                expect_str: None,
+                expect_bytes: None,
             }],
             pkg_deps: vec![],
         };
@@ -1342,6 +1417,8 @@ mod tests {
                 args: vec![serde_json::json!("stdout")],
                 expect_bool: None,
                 expect_i64: None,
+                expect_str: None,
+                expect_bytes: None,
             }],
             pkg_deps: vec![],
         };
@@ -1641,6 +1718,8 @@ mod tests {
                 args: vec![],
                 expect_bool: None,
                 expect_i64: Some(1),
+                expect_str: None,
+                expect_bytes: None,
             }],
             pkg_deps: vec![],
         };
@@ -1713,5 +1792,97 @@ mod tests {
         .unwrap();
         let err = project_check(&manifest, &base, false).unwrap_err();
         assert!(err.contains("project check failed"), "got: {err}");
+    }
+
+    #[test]
+    fn load_manifest_rejects_array_roots_or_targets_clearly() {
+        let base = tempdir("manifest_arr");
+        let p1 = base.join("arr_targets.json");
+        std::fs::write(
+            &p1,
+            r#"{"schema_version":1,"name":"p","roots":{"main":"main"},"targets":[]}"#,
+        )
+        .unwrap();
+        let err = load_manifest(&p1).unwrap_err();
+        assert!(err.contains("JSON objects (maps), not arrays"), "{err}");
+
+        let p2 = base.join("arr_roots.json");
+        std::fs::write(
+            &p2,
+            r#"{"schema_version":1,"name":"p","roots":[],"targets":{}}"#,
+        )
+        .unwrap();
+        let err = load_manifest(&p2).unwrap_err();
+        assert!(err.contains("JSON objects (maps), not arrays"), "{err}");
+    }
+
+    #[test]
+    fn project_test_expect_str_and_expect_bytes_with_hex_args() {
+        let concat_bytes_prog = crate::sexpr::parse_program(
+            r#"(program [] ((%a bytes) (%b bytes)) -> (bytes)
+  (%c (prim bytes_concat %a %b))
+  (results %c))"#,
+        )
+        .unwrap();
+        let concat_bytes = canonicalize_and_hash(&concat_bytes_prog).unwrap();
+
+        let concat_str_prog = crate::sexpr::parse_program(
+            r#"(program [] ((%a str) (%b str)) -> (str)
+  (%c (prim str_concat %a %b))
+  (results %c))"#,
+        )
+        .unwrap();
+        let concat_str = canonicalize_and_hash(&concat_str_prog).unwrap();
+
+        let (_dir, store) = store_with("bcat", &concat_bytes);
+        let h_str = store.put(&concat_str).unwrap();
+        store.bind_name("scat", h_str).unwrap();
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            tests: vec![
+                ProjectTest {
+                    name: "bytes_ok".to_string(),
+                    root: "bcat".to_string(),
+                    args: vec![serde_json::json!("0x61"), serde_json::json!("#x\"62\"")],
+                    expect_bool: None,
+                    expect_i64: None,
+                    expect_str: None,
+                    expect_bytes: Some("6162".to_string()),
+                },
+                ProjectTest {
+                    name: "str_ok".to_string(),
+                    root: "scat".to_string(),
+                    args: vec![serde_json::json!("hi "), serde_json::json!("qwen")],
+                    expect_bool: None,
+                    expect_i64: None,
+                    expect_str: Some("hi qwen".to_string()),
+                    expect_bytes: None,
+                },
+            ],
+            pkg_deps: vec![],
+        };
+        assert_eq!(
+            run_one_test(&store, &manifest, &manifest.tests[0]).unwrap(),
+            vec!["Bytes(#x\"6162\")".to_string()]
+        );
+        assert_eq!(
+            run_one_test(&store, &manifest, &manifest.tests[1]).unwrap(),
+            vec!["Str(\"hi qwen\")".to_string()]
+        );
+
+        let mut bad_bytes = manifest.tests[0].clone();
+        bad_bytes.expect_bytes = Some("0x6163".to_string());
+        let err = run_one_test(&store, &manifest, &bad_bytes).unwrap_err();
+        assert!(err.contains("expected first result Bytes"), "{err}");
+
+        let mut bad_str = manifest.tests[1].clone();
+        bad_str.expect_str = Some("nope".to_string());
+        let err = run_one_test(&store, &manifest, &bad_str).unwrap_err();
+        assert!(err.contains("expected first result Str"), "{err}");
     }
 }

@@ -236,7 +236,7 @@ fn if_sugar_nested_linear_caps_and_soundness() {
             path: "/dispatch".into(),
             query: [("key".into(), "alpha".into())].into(),
             api_key: String::new(),
-            body: String::new(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(r_unauth.status, 401);
@@ -248,7 +248,7 @@ fn if_sugar_nested_linear_caps_and_soundness() {
             path: "/dispatch".into(),
             query: [("key".into(), "alpha".into())].into(),
             api_key: "tok99".into(),
-            body: String::new(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(r1.status, 200);
@@ -264,7 +264,7 @@ fn if_sugar_nested_linear_caps_and_soundness() {
             path: "/dispatch".into(),
             query: [("key".into(), "alpha".into())].into(),
             api_key: "tok99".into(),
-            body: String::new(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(r2.status, 200);
@@ -275,7 +275,7 @@ fn if_sugar_nested_linear_caps_and_soundness() {
             path: "/dispatch".into(),
             query: [("key".into(), "alpha".into())].into(),
             api_key: "tok99".into(),
-            body: String::new(),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(r3.status, 429);

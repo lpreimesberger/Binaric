@@ -1,0 +1,5 @@
+kind = reject
+stage = commit
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = 12b30001bd0cbbd84a77d86f041bd778bb9e84b6a09c1f9d02fdd41f6a4cdf0c
+variant_kind = CheckError::UseAfterMove

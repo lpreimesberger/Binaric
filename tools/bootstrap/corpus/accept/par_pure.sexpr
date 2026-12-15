@@ -1,0 +1,13 @@
+; teaches: par branches take disjoint inputs. n=6 returns 7, 36, 5 in branch order.
+(program [] ((%n i64)) -> (i64 i64 i64)
+  (%one (const i64 1))
+  ((%a %b %c)
+    (par
+      (branch
+        (%s (prim add %n %one))
+        (results %s))
+      (branch
+        (%d (prim mul %n %n))
+        (%e (prim sub %n %one))
+        (results %d %e))))
+  (results %a %b %c))

@@ -1,0 +1,28 @@
+; teaches: par, match, and inject. The producer sends 0x61 then 0x62 and closes Tx. The third recv is 32 (EPIPE). Both close sums are tag 0. The failure arm builds empty success with inject tag 0.
+(program [sched] ((%s (cap sched))) -> ((cap sched) bytes bytes i64 (sum () ((cap tx) i64)) (sum () ((cap rx) i64)))
+  ((%s1 %ch) (bedrock chan_new %s))
+  ((%d0 %d1 %e2 %tc %rc)
+    (match %ch
+      (arm 0 (%tx %rx)
+        ((%tc0 %a %b %e %rc0)
+          (par
+            (branch
+              (%ma (const bytes #x"61"))
+              ((%tx1 %ok1 %er1) (bedrock chan_send %tx %ma))
+              (%mb (const bytes #x"62"))
+              ((%tx2 %ok2 %er2) (bedrock chan_send %tx1 %mb))
+              (%c (bedrock tx_close %tx2))
+              (results %c))
+            (branch
+              ((%rx1 %k0 %g0 %x0) (bedrock chan_recv %rx))
+              ((%rx2 %k1 %g1 %x1) (bedrock chan_recv %rx1))
+              ((%rx3 %k2 %g2 %x2) (bedrock chan_recv %rx2))
+              (%r (bedrock rx_close %rx3))
+              (results %g0 %g1 %x2 %r))))
+        (results %a %b %e %tc0 %rc0))
+      (arm 1 (%err)
+        (%nb (const bytes #x""))
+        (%nt (inject (sum () ((cap tx) i64)) 0))
+        (%nr (inject (sum () ((cap rx) i64)) 0))
+        (results %nb %nb %err %nt %nr))))
+  (results %s1 %d0 %d1 %e2 %tc %rc))

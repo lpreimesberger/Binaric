@@ -1,0 +1,4 @@
+; teaches: caller passes the stdout cap into @write_hi and gets it back. The callee body stays in the store.
+(program [io] ((%out (cap stdout))) -> ((cap stdout))
+  (%out2 (call @write_hi %out))
+  (results %out2))

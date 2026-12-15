@@ -1,0 +1,4 @@
+; typed channel carrying a linear Cap<Tx>: send returns a linear sum (v0.13)
+(program [sched] ((%t (cap (tx_t (cap tx)))) (%m (cap tx))) -> ((cap (tx_t (cap tx))) (sum () ((cap tx) i64)))
+  ((%t1 %r) (typed chan_send_t (cap tx) %t %m))
+  (results %t1 %r))

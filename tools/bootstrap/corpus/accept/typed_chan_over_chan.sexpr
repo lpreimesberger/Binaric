@@ -1,0 +1,3 @@
+; recursive typed-channel type: Tx<Rx<i64>> passed through
+(program [sched] ((%t (cap (tx_t (cap (rx_t i64)))))) -> ((cap (tx_t (cap (rx_t i64)))))
+  (results %t))

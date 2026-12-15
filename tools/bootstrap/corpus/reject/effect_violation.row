@@ -1,0 +1,5 @@
+kind = reject
+stage = commit
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = e55f6c2624d34bd354248683613f691036e6a60a5242debaeca10c8a06c6ae8b
+variant_kind = CheckError::EffectViolation

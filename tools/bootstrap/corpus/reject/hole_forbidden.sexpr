@@ -1,0 +1,4 @@
+; an open hole cannot be committed
+(program [] ((%n i64)) -> (i64)
+  (?h0 (hole i64))
+  (results ?h0))

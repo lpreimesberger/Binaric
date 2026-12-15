@@ -1,0 +1,5 @@
+; declared pure, but the body writes stdout
+(program [] ((%out (cap stdout))) -> ((cap stdout))
+  (%s (const str "x"))
+  (%o (bedrock stdout_write %out %s))
+  (results %o))

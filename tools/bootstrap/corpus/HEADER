@@ -1,0 +1,7 @@
+# Bootstrap corpus header (BOOTSTRAP-PLAN.md section 4). Blessed; do not edit by hand.
+# A difference here is one of the two reasons BINARIC_BLESS=1 accepts a regeneration.
+corpus_format = 1
+hash_format_version = 3
+hash_domain_tag = binaric-rvsdg-v0.13
+birc_magic = BIRC
+birc_version = 1

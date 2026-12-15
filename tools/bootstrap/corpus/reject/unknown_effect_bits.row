@@ -1,0 +1,7 @@
+kind = reject
+base = write_hi
+stage = decode
+mutate = xor:26:01
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = 327f657ea8c6f6d775f4c39b46d6e9eed60e2b4ce8f8b10a752784f329e2e436
+variant_kind = DecodeError::InvalidEffectBits

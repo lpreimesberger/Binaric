@@ -1,0 +1,5 @@
+kind = reject
+stage = commit
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = 8436b49ed08eccb6738ccca6bb66caf3eaa2e79b67e1a5fcba6dfa6cef646cea
+variant_kind = CheckError::HoleForbidden

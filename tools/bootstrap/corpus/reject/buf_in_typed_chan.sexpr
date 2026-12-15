@@ -1,0 +1,4 @@
+; Buf cannot be a typed-channel message type
+(program [sched] ((%s (cap sched))) -> ((cap sched) (sum ((cap (tx_t buf)) (cap (rx_t buf))) (i64)))
+  ((%s1 %ch) (typed chan_new_t buf %s))
+  (results %s1 %ch))

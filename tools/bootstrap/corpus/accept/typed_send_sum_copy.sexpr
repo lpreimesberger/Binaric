@@ -1,0 +1,5 @@
+; typed channel carrying a copy sum
+(program [sched] ((%t (cap (tx_t (sum (i64) (str))))) (%a i64)) -> ((cap (tx_t (sum (i64) (str)))) bool i64)
+  (%v (inject (sum (i64) (str)) 0 %a))
+  ((%t1 %ok %err) (typed chan_send_t (sum (i64) (str)) %t %v))
+  (results %t1 %ok %err))

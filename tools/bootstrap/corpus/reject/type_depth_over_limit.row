@@ -1,0 +1,5 @@
+kind = reject
+stage = decode
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = 3d66c5dbf1f35198625d6e84c1092df1751b87c61b702e123a411ab93cf65315
+variant_kind = DecodeError::NestingLimitExceeded

@@ -1,0 +1,5 @@
+kind = reject
+stage = commit
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = 94f2836f59dc79427900820180bf2f2626c86948ebaab29a652dae6a4e58e24a
+variant_kind = CheckError::UnconsumedLinear

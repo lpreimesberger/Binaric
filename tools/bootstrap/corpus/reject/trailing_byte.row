@@ -1,0 +1,7 @@
+kind = reject
+base = write_hi
+stage = decode
+mutate = append:00
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = e0dd19a85060c521370dbd17776b747611310cce2d5058b28189daf9ef2c7bdb
+variant_kind = DecodeError::TrailingBytes

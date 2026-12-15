@@ -1,0 +1,5 @@
+; Buf cannot be a sum field
+(program [] ((%n i64)) -> (i64)
+  (%k (const i64 0))
+  (%s (inject (sum (buf) (i64)) 1 %k))
+  (results %n))

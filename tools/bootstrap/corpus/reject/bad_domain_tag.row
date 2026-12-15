@@ -1,0 +1,7 @@
+kind = reject
+base = write_hi
+stage = decode
+mutate = xor:0:ff
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = e99b96e65b1be722ee53d1248a09fd0085180b231cb02d0289d0158f2516cca8
+variant_kind = DecodeError::InvalidDomainTag

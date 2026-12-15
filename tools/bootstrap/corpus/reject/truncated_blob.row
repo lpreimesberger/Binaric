@@ -1,0 +1,7 @@
+kind = reject
+base = write_hi
+stage = decode
+mutate = truncate:3
+# --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
+source_blake3 = e40af4f5c1fe25d705e69302f89f1c7eba02d7c9e8c4aa91939ae97f435a8e6e
+variant_kind = DecodeError::UnexpectedEof

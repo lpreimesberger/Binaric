@@ -1,0 +1,7 @@
+; multi-result primop: bytes_at yields (ok, byte). CSE merges the duplicate.
+(program [] ((%b bytes) (%i i64)) -> (bool i64)
+  ((%ok1 %v1) (prim bytes_at %b %i))
+  ((%ok2 %v2) (prim bytes_at %b %i))
+  (%both_ok (prim and %ok1 %ok2))
+  (%sum_v (prim add %v1 %v2))
+  (results %both_ok %sum_v))

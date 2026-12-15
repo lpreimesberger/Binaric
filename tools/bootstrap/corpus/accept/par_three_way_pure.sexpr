@@ -1,0 +1,8 @@
+; pure par with three branches, one with two results
+(program [] ((%n i64) (%m i64)) -> (i64 i64 i64 i64)
+  ((%a %b %c %d)
+    (par
+      (branch (%s (prim add %n %m)) (results %s))
+      (branch (%p (prim mul %n %m)) (%q (prim sub %n %m)) (results %p %q))
+      (branch (%r (prim bitxor %n %m)) (results %r))))
+  (results %a %b %c %d))

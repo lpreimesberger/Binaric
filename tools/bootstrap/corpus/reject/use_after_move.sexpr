@@ -1,0 +1,6 @@
+; the stdout cap is used twice
+(program [io] ((%out (cap stdout))) -> ((cap stdout) (cap stdout))
+  (%s (const str "x"))
+  (%o1 (bedrock stdout_write %out %s))
+  (%o2 (bedrock stdout_write %out %s))
+  (results %o1 %o2))

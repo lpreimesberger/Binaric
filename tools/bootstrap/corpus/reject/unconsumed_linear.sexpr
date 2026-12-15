@@ -1,0 +1,4 @@
+; the stdout cap is linear and is dropped
+(program [] ((%out (cap stdout))) -> (i64)
+  (%k (const i64 0))
+  (results %k))

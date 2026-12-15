@@ -577,6 +577,16 @@ pub enum PrimOpTag {
     BufWrite = 31,
     BufRead = 32,
     BufFreeze = 33,
+    DivS = 34,
+    RemS = 35,
+    DivU = 36,
+    RemU = 37,
+    LtU = 38,
+    Rotl = 39,
+    Rotr = 40,
+    Clz = 41,
+    Ctz = 42,
+    Popcnt = 43,
 }
 
 impl PrimOpTag {
@@ -616,6 +626,16 @@ impl PrimOpTag {
             31 => Ok(Self::BufWrite),
             32 => Ok(Self::BufRead),
             33 => Ok(Self::BufFreeze),
+            34 => Ok(Self::DivS),
+            35 => Ok(Self::RemS),
+            36 => Ok(Self::DivU),
+            37 => Ok(Self::RemU),
+            38 => Ok(Self::LtU),
+            39 => Ok(Self::Rotl),
+            40 => Ok(Self::Rotr),
+            41 => Ok(Self::Clz),
+            42 => Ok(Self::Ctz),
+            43 => Ok(Self::Popcnt),
             other => Err(EmbedError::BadPrimOp(other)),
         }
     }
@@ -3709,7 +3729,10 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
         | PrimOpTag::BitXor
         | PrimOpTag::Shl
         | PrimOpTag::ShrU
-        | PrimOpTag::ShrS => {
+        | PrimOpTag::ShrS
+        | PrimOpTag::LtU
+        | PrimOpTag::Rotl
+        | PrimOpTag::Rotr => {
             if arg_regs.len() != 2 || dst_regs.len() != 1 {
                 return Err(EmbedError::ArgMismatch);
             }
@@ -3728,16 +3751,52 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
                 PrimOpTag::Shl => SlotVal::I64(a.wrapping_shl(sh)),
                 PrimOpTag::ShrU => SlotVal::I64(((a as u64).wrapping_shr(sh)) as i64),
                 PrimOpTag::ShrS => SlotVal::I64(a.wrapping_shr(sh)),
+                PrimOpTag::LtU => SlotVal::Bool((a as u64) < (b as u64)),
+                PrimOpTag::Rotl => SlotVal::I64((a as u64).rotate_left(sh) as i64),
+                PrimOpTag::Rotr => SlotVal::I64((a as u64).rotate_right(sh) as i64),
                 _ => unreachable!(),
             };
             write_slot(scratch, reg_base, nregs, dst_regs[0], out)?;
         }
-        PrimOpTag::BitNot => {
+        PrimOpTag::BitNot | PrimOpTag::Clz | PrimOpTag::Ctz | PrimOpTag::Popcnt => {
             if arg_regs.len() != 1 || dst_regs.len() != 1 {
                 return Err(EmbedError::ArgMismatch);
             }
             let a = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
-            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::I64(!a))?;
+            let out = match ptag {
+                PrimOpTag::BitNot => SlotVal::I64(!a),
+                PrimOpTag::Clz => SlotVal::I64((a as u64).leading_zeros() as i64),
+                PrimOpTag::Ctz => SlotVal::I64((a as u64).trailing_zeros() as i64),
+                PrimOpTag::Popcnt => SlotVal::I64((a as u64).count_ones() as i64),
+                _ => unreachable!(),
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], out)?;
+        }
+        PrimOpTag::DivS | PrimOpTag::RemS | PrimOpTag::DivU | PrimOpTag::RemU => {
+            if arg_regs.len() != 2 || dst_regs.len() != 2 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let a = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let b = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let ok = match ptag {
+                PrimOpTag::DivS | PrimOpTag::RemS => !(b == 0 || (a == i64::MIN && b == -1)),
+                PrimOpTag::DivU | PrimOpTag::RemU => b != 0,
+                _ => unreachable!(),
+            };
+            if !ok {
+                write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(false))?;
+                write_slot(scratch, reg_base, nregs, dst_regs[1], SlotVal::I64(0))?;
+                return Ok(());
+            }
+            let out = match ptag {
+                PrimOpTag::DivS => a / b,
+                PrimOpTag::RemS => a % b,
+                PrimOpTag::DivU => (a as u64 / b as u64) as i64,
+                PrimOpTag::RemU => (a as u64 % b as u64) as i64,
+                _ => unreachable!(),
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(true))?;
+            write_slot(scratch, reg_base, nregs, dst_regs[1], SlotVal::I64(out))?;
         }
         PrimOpTag::StrEq => {
             if arg_regs.len() != 2 || dst_regs.len() != 1 {

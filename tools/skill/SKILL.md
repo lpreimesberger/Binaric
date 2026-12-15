@@ -108,12 +108,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 560c118bcac7d58f6d8a52abfa0cb74ae72614d30eced3bdc257ec2140c857d5
+inventory_stamp: 6be79519449c6c91e0bcbf51b333c682fed9e51514142572eb000bc11dcccf86
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-34 primops, 123 bedrock contracts, 12 peripheral ops, 11 typed-channel ops.
+44 primops, 123 bedrock contracts, 12 peripheral ops, 11 typed-channel ops.
 
 ## Types
 
@@ -244,6 +244,16 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `buf_write` | `buf i64 bytes` | `buf bool` | `(buf, offset, data)` -> `(buf, ok)`; requires `offset + len <= buf_len` |
 | `buf_read` | `buf i64 i64` | `buf bool bytes` | `(buf, offset, count)` -> `(buf, ok, bytes)`; `count` is length (not end) |
 | `buf_freeze` | `buf` | `bytes` | consumes `buf`, returns immutable `bytes` |
+| `div_s` | `i64 i64` | `bool i64` | `(a, b)` -> `(ok, a / b)` (signed); `false, 0` on `b == 0` or `i64::MIN / -1` |
+| `rem_s` | `i64 i64` | `bool i64` | `(a, b)` -> `(ok, a % b)` (signed); `false, 0` on `b == 0` or `i64::MIN % -1` |
+| `div_u` | `i64 i64` | `bool i64` | `(a, b)` -> `(ok, a / b)` (unsigned); `false, 0` on `b == 0` |
+| `rem_u` | `i64 i64` | `bool i64` | `(a, b)` -> `(ok, a % b)` (unsigned); `false, 0` on `b == 0` |
+| `lt_u` | `i64 i64` | `bool` | `a < b` (unsigned) |
+| `rotl` | `i64 i64` | `i64` | `a.rotate_left(shift & 63)` (unsigned) |
+| `rotr` | `i64 i64` | `i64` | `a.rotate_right(shift & 63)` (unsigned) |
+| `clz` | `i64` | `i64` | count leading zero bits (64 for `0`) |
+| `ctz` | `i64` | `i64` | count trailing zero bits (64 for `0`) |
+| `popcnt` | `i64` | `i64` | count set bits |
 
 ## Bedrock
 

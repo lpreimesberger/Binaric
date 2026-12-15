@@ -411,7 +411,8 @@ fn lower_region(
                     | PrimOp::BitOr
                     | PrimOp::BitXor
                     | PrimOp::Eq
-                    | PrimOp::Lt => {
+                    | PrimOp::Lt
+                    | PrimOp::LtU => {
                         let instr = match op {
                             PrimOp::Add => "add",
                             PrimOp::Sub => "sub",
@@ -421,6 +422,7 @@ fn lower_region(
                             PrimOp::BitXor => "xor",
                             PrimOp::Eq => "icmp eq",
                             PrimOp::Lt => "icmp slt",
+                            PrimOp::LtU => "icmp ult",
                             _ => unreachable!(),
                         };
                         let _ = writeln!(out, "  {reg} = {instr} i64 {}, {}", inputs[0], inputs[1]);
@@ -441,6 +443,49 @@ fn lower_region(
                         let _ = writeln!(out, "  {sh_reg} = and i64 {}, 63", inputs[1]);
                         let _ = writeln!(out, "  {reg} = {instr} i64 {}, {sh_reg}", inputs[0]);
                         vec![reg]
+                    }
+                    PrimOp::Rotl | PrimOp::Rotr => {
+                        let helper = match op {
+                            PrimOp::Rotl => "binaric_rotl",
+                            PrimOp::Rotr => "binaric_rotr",
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {reg} = call i64 @{helper}(i64 {}, i64 {})",
+                            inputs[0], inputs[1]
+                        );
+                        vec![reg]
+                    }
+                    PrimOp::Clz | PrimOp::Ctz | PrimOp::Popcnt => {
+                        let helper = match op {
+                            PrimOp::Clz => "binaric_clz",
+                            PrimOp::Ctz => "binaric_ctz",
+                            PrimOp::Popcnt => "binaric_popcnt",
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(out, "  {reg} = call i64 @{helper}(i64 {})", inputs[0]);
+                        vec![reg]
+                    }
+                    PrimOp::DivS | PrimOp::RemS | PrimOp::DivU | PrimOp::RemU => {
+                        let ok_reg = format!("%n{id}_0");
+                        let val_reg = format!("%n{id}_1");
+                        let ok_raw = format!("%dv_ok_{id}");
+                        let helper = match op {
+                            PrimOp::DivS => "binaric_div_s",
+                            PrimOp::RemS => "binaric_rem_s",
+                            PrimOp::DivU => "binaric_div_u",
+                            PrimOp::RemU => "binaric_rem_u",
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @{helper}(i64 {}, i64 {}, ptr %dv{id}_out)",
+                            inputs[0], inputs[1]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        let _ = writeln!(out, "  {val_reg} = load i64, ptr %dv{id}_out");
+                        vec![ok_reg, val_reg]
                     }
                     PrimOp::StrEq => {
                         let raw = format!("%streq_{id}_i64");
@@ -2169,6 +2214,9 @@ fn lower_function(
             NodeKind::PrimOp(PrimOp::BufRead) => {
                 let _ = writeln!(out, "  %br{id}_out = alloca ptr");
             }
+            NodeKind::PrimOp(PrimOp::DivS | PrimOp::RemS | PrimOp::DivU | PrimOp::RemU) => {
+                let _ = writeln!(out, "  %dv{id}_out = alloca i64");
+            }
             _ => {}
         }
     }
@@ -2627,6 +2675,15 @@ pub fn emit_llvm_module_with_options(
     let _ = writeln!(ir_text, "declare ptr @binaric_buf_freeze(ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_str_as_bytes(ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_str_from_bytes(ptr, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_rotl(i64, i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_rotr(i64, i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_clz(i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_ctz(i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_popcnt(i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_div_s(i64, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_rem_s(i64, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_div_u(i64, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_rem_u(i64, i64, ptr)");
     let _ = writeln!(
         ir_text,
         "declare i64 @binaric_kv_lookup(i64, ptr, ptr, ptr)"

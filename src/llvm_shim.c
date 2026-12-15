@@ -368,6 +368,70 @@ const BinaricBytes *binaric_bytes_of_u8(int64_t v) {
     return res;
 }
 
+int64_t binaric_rotl(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a;
+    uint32_t sh = (uint32_t)(((uint64_t)b) & 63u);
+    return (int64_t)((u << sh) | (u >> ((64u - sh) & 63u)));
+}
+
+int64_t binaric_rotr(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a;
+    uint32_t sh = (uint32_t)(((uint64_t)b) & 63u);
+    return (int64_t)((u >> sh) | (u << ((64u - sh) & 63u)));
+}
+
+int64_t binaric_clz(int64_t a) {
+    uint64_t u = (uint64_t)a;
+    if (u == 0) { return 64; }
+    return (int64_t)__builtin_clzll(u);
+}
+
+int64_t binaric_ctz(int64_t a) {
+    uint64_t u = (uint64_t)a;
+    if (u == 0) { return 64; }
+    return (int64_t)__builtin_ctzll(u);
+}
+
+int64_t binaric_popcnt(int64_t a) {
+    return (int64_t)__builtin_popcountll((uint64_t)a);
+}
+
+int64_t binaric_div_s(int64_t a, int64_t b, int64_t *out_val) {
+    if (b == 0 || (a == INT64_MIN && b == -1)) {
+        if (out_val) { *out_val = 0; }
+        return 0;
+    }
+    if (out_val) { *out_val = a / b; }
+    return 1;
+}
+
+int64_t binaric_rem_s(int64_t a, int64_t b, int64_t *out_val) {
+    if (b == 0 || (a == INT64_MIN && b == -1)) {
+        if (out_val) { *out_val = 0; }
+        return 0;
+    }
+    if (out_val) { *out_val = a % b; }
+    return 1;
+}
+
+int64_t binaric_div_u(int64_t a, int64_t b, int64_t *out_val) {
+    if (b == 0) {
+        if (out_val) { *out_val = 0; }
+        return 0;
+    }
+    if (out_val) { *out_val = (int64_t)((uint64_t)a / (uint64_t)b); }
+    return 1;
+}
+
+int64_t binaric_rem_u(int64_t a, int64_t b, int64_t *out_val) {
+    if (b == 0) {
+        if (out_val) { *out_val = 0; }
+        return 0;
+    }
+    if (out_val) { *out_val = (int64_t)((uint64_t)a % (uint64_t)b); }
+    return 1;
+}
+
 const BinaricBytes *binaric_str_as_bytes(const char *s) {
     const char *sa = s ? s : "";
     size_t len = strlen(sa);

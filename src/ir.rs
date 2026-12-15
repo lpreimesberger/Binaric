@@ -811,6 +811,16 @@ pub enum PrimOp {
     BufWrite,
     BufRead,
     BufFreeze,
+    DivS,
+    RemS,
+    DivU,
+    RemU,
+    LtU,
+    Rotl,
+    Rotr,
+    Clz,
+    Ctz,
+    Popcnt,
 }
 
 /// Largest `Buf` `buf_new` makes (the `no_std` VM addresses its arena with `u16`).
@@ -829,9 +839,21 @@ impl PrimOp {
             | PrimOp::BitXor
             | PrimOp::Shl
             | PrimOp::ShrU
-            | PrimOp::ShrS => &[Type::I64, Type::I64],
+            | PrimOp::ShrS
+            | PrimOp::DivS
+            | PrimOp::RemS
+            | PrimOp::DivU
+            | PrimOp::RemU
+            | PrimOp::LtU
+            | PrimOp::Rotl
+            | PrimOp::Rotr => &[Type::I64, Type::I64],
             PrimOp::StrEq | PrimOp::StrConcat => &[Type::Str, Type::Str],
-            PrimOp::I64ToStr | PrimOp::BytesOfU8 | PrimOp::BitNot => &[Type::I64],
+            PrimOp::I64ToStr
+            | PrimOp::BytesOfU8
+            | PrimOp::BitNot
+            | PrimOp::Clz
+            | PrimOp::Ctz
+            | PrimOp::Popcnt => &[Type::I64],
             PrimOp::Not => &[Type::Bool],
             PrimOp::And | PrimOp::Or => &[Type::Bool, Type::Bool],
             PrimOp::BytesLen | PrimOp::StrFromBytes => &[Type::Bytes],
@@ -861,9 +883,15 @@ impl PrimOp {
             | PrimOp::BitNot
             | PrimOp::Shl
             | PrimOp::ShrU
-            | PrimOp::ShrS => &[Type::I64],
+            | PrimOp::ShrS
+            | PrimOp::Rotl
+            | PrimOp::Rotr
+            | PrimOp::Clz
+            | PrimOp::Ctz
+            | PrimOp::Popcnt => &[Type::I64],
             PrimOp::Eq
             | PrimOp::Lt
+            | PrimOp::LtU
             | PrimOp::StrEq
             | PrimOp::Not
             | PrimOp::And
@@ -872,6 +900,7 @@ impl PrimOp {
             PrimOp::StrConcat | PrimOp::I64ToStr => &[Type::Str],
             PrimOp::BytesConcat | PrimOp::BytesOfU8 | PrimOp::StrAsBytes => &[Type::Bytes],
             PrimOp::BytesAt => &[Type::Bool, Type::I64],
+            PrimOp::DivS | PrimOp::RemS | PrimOp::DivU | PrimOp::RemU => &[Type::Bool, Type::I64],
             PrimOp::BytesSlice => &[Type::Bool, Type::Bytes],
             PrimOp::StrFromBytes => &[Type::Bool, Type::Str],
             PrimOp::BufNew => &[Type::Bool, Type::Buf],
@@ -924,6 +953,16 @@ impl PrimOp {
             PrimOp::BufWrite => "buf_write",
             PrimOp::BufRead => "buf_read",
             PrimOp::BufFreeze => "buf_freeze",
+            PrimOp::DivS => "div_s",
+            PrimOp::RemS => "rem_s",
+            PrimOp::DivU => "div_u",
+            PrimOp::RemU => "rem_u",
+            PrimOp::LtU => "lt_u",
+            PrimOp::Rotl => "rotl",
+            PrimOp::Rotr => "rotr",
+            PrimOp::Clz => "clz",
+            PrimOp::Ctz => "ctz",
+            PrimOp::Popcnt => "popcnt",
         }
     }
 
@@ -963,6 +1002,16 @@ impl PrimOp {
             PrimOp::BufWrite => 31,
             PrimOp::BufRead => 32,
             PrimOp::BufFreeze => 33,
+            PrimOp::DivS => 34,
+            PrimOp::RemS => 35,
+            PrimOp::DivU => 36,
+            PrimOp::RemU => 37,
+            PrimOp::LtU => 38,
+            PrimOp::Rotl => 39,
+            PrimOp::Rotr => 40,
+            PrimOp::Clz => 41,
+            PrimOp::Ctz => 42,
+            PrimOp::Popcnt => 43,
         }
     }
 
@@ -1002,6 +1051,16 @@ impl PrimOp {
             31 => Some(PrimOp::BufWrite),
             32 => Some(PrimOp::BufRead),
             33 => Some(PrimOp::BufFreeze),
+            34 => Some(PrimOp::DivS),
+            35 => Some(PrimOp::RemS),
+            36 => Some(PrimOp::DivU),
+            37 => Some(PrimOp::RemU),
+            38 => Some(PrimOp::LtU),
+            39 => Some(PrimOp::Rotl),
+            40 => Some(PrimOp::Rotr),
+            41 => Some(PrimOp::Clz),
+            42 => Some(PrimOp::Ctz),
+            43 => Some(PrimOp::Popcnt),
             _ => None,
         }
     }
@@ -1042,6 +1101,16 @@ impl PrimOp {
         PrimOp::BufWrite,
         PrimOp::BufRead,
         PrimOp::BufFreeze,
+        PrimOp::DivS,
+        PrimOp::RemS,
+        PrimOp::DivU,
+        PrimOp::RemU,
+        PrimOp::LtU,
+        PrimOp::Rotl,
+        PrimOp::Rotr,
+        PrimOp::Clz,
+        PrimOp::Ctz,
+        PrimOp::Popcnt,
     ];
 }
 

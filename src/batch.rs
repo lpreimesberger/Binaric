@@ -672,6 +672,16 @@ fn parse_prim_name(w: &str) -> Option<PrimOp> {
         "shl" => Some(PrimOp::Shl),
         "shr_u" | "shru" => Some(PrimOp::ShrU),
         "shr_s" | "shrs" => Some(PrimOp::ShrS),
+        "div_s" | "divs" => Some(PrimOp::DivS),
+        "rem_s" | "rems" => Some(PrimOp::RemS),
+        "div_u" | "divu" => Some(PrimOp::DivU),
+        "rem_u" | "remu" => Some(PrimOp::RemU),
+        "lt_u" | "ltu" => Some(PrimOp::LtU),
+        "rotl" => Some(PrimOp::Rotl),
+        "rotr" => Some(PrimOp::Rotr),
+        "clz" => Some(PrimOp::Clz),
+        "ctz" => Some(PrimOp::Ctz),
+        "popcnt" | "popcount" => Some(PrimOp::Popcnt),
         other => PrimOp::ALL.iter().copied().find(|op| op.name() == other),
     }
 }

@@ -514,6 +514,16 @@ fn primop_note(op: PrimOp) -> &'static str {
         PrimOp::BufWrite => "`(buf, offset, data)` -> `(buf, ok)`; requires `offset + len <= buf_len`",
         PrimOp::BufRead => "`(buf, offset, count)` -> `(buf, ok, bytes)`; `count` is length (not end)",
         PrimOp::BufFreeze => "consumes `buf`, returns immutable `bytes`",
+        PrimOp::DivS => "`(a, b)` -> `(ok, a / b)` (signed); `false, 0` on `b == 0` or `i64::MIN / -1`",
+        PrimOp::RemS => "`(a, b)` -> `(ok, a % b)` (signed); `false, 0` on `b == 0` or `i64::MIN % -1`",
+        PrimOp::DivU => "`(a, b)` -> `(ok, a / b)` (unsigned); `false, 0` on `b == 0`",
+        PrimOp::RemU => "`(a, b)` -> `(ok, a % b)` (unsigned); `false, 0` on `b == 0`",
+        PrimOp::LtU => "`a < b` (unsigned)",
+        PrimOp::Rotl => "`a.rotate_left(shift & 63)` (unsigned)",
+        PrimOp::Rotr => "`a.rotate_right(shift & 63)` (unsigned)",
+        PrimOp::Clz => "count leading zero bits (64 for `0`)",
+        PrimOp::Ctz => "count trailing zero bits (64 for `0`)",
+        PrimOp::Popcnt => "count set bits",
     }
 }
 

@@ -1942,6 +1942,16 @@ impl<'a> Parser<'a> {
                     "buf_write" => PrimOp::BufWrite,
                     "buf_read" => PrimOp::BufRead,
                     "buf_freeze" => PrimOp::BufFreeze,
+                    "div_s" => PrimOp::DivS,
+                    "rem_s" => PrimOp::RemS,
+                    "div_u" => PrimOp::DivU,
+                    "rem_u" => PrimOp::RemU,
+                    "lt_u" => PrimOp::LtU,
+                    "rotl" => PrimOp::Rotl,
+                    "rotr" => PrimOp::Rotr,
+                    "clz" => PrimOp::Clz,
+                    "ctz" => PrimOp::Ctz,
+                    "popcnt" => PrimOp::Popcnt,
                     other => {
                         return Err(ParseError::at(
                             oline,

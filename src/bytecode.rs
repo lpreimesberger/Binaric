@@ -1058,6 +1058,9 @@ impl<'a> Compiler<'a> {
                         | PrimOp::BitNot
                         | PrimOp::BufOfBytes
                         | PrimOp::BufFreeze
+                        | PrimOp::Clz
+                        | PrimOp::Ctz
+                        | PrimOp::Popcnt
                 ) {
                     let dst = self.alloc_reg();
                     self.emit(
@@ -3672,7 +3675,10 @@ fn eval_bytecode_prim(
         | PrimOp::BitXor
         | PrimOp::Shl
         | PrimOp::ShrU
-        | PrimOp::ShrS => {
+        | PrimOp::ShrS
+        | PrimOp::LtU
+        | PrimOp::Rotl
+        | PrimOp::Rotr => {
             expect(2)?;
             let a = read_i64(regs, args[0], image, pc, "PrimOp lhs")?;
             let b = read_i64(regs, args[1], image, pc, "PrimOp rhs")?;
@@ -3689,13 +3695,43 @@ fn eval_bytecode_prim(
                 PrimOp::Shl => Value::I64(a.wrapping_shl(sh)),
                 PrimOp::ShrU => Value::I64(((a as u64).wrapping_shr(sh)) as i64),
                 PrimOp::ShrS => Value::I64(a.wrapping_shr(sh)),
+                PrimOp::LtU => Value::Bool((a as u64) < (b as u64)),
+                PrimOp::Rotl => Value::I64((a as u64).rotate_left(sh) as i64),
+                PrimOp::Rotr => Value::I64((a as u64).rotate_right(sh) as i64),
                 _ => unreachable!(),
             }])
         }
-        PrimOp::BitNot => {
+        PrimOp::BitNot | PrimOp::Clz | PrimOp::Ctz | PrimOp::Popcnt => {
             expect(1)?;
             let a = read_i64(regs, args[0], image, pc, "BitNot src")?;
-            Ok(vec![Value::I64(!a)])
+            Ok(vec![match op {
+                PrimOp::BitNot => Value::I64(!a),
+                PrimOp::Clz => Value::I64((a as u64).leading_zeros() as i64),
+                PrimOp::Ctz => Value::I64((a as u64).trailing_zeros() as i64),
+                PrimOp::Popcnt => Value::I64((a as u64).count_ones() as i64),
+                _ => unreachable!(),
+            }])
+        }
+        PrimOp::DivS | PrimOp::RemS | PrimOp::DivU | PrimOp::RemU => {
+            expect(2)?;
+            let a = read_i64(regs, args[0], image, pc, "PrimOp lhs")?;
+            let b = read_i64(regs, args[1], image, pc, "PrimOp rhs")?;
+            let ok = match op {
+                PrimOp::DivS | PrimOp::RemS => !(b == 0 || (a == i64::MIN && b == -1)),
+                PrimOp::DivU | PrimOp::RemU => b != 0,
+                _ => unreachable!(),
+            };
+            if !ok {
+                return Ok(vec![Value::Bool(false), Value::I64(0)]);
+            }
+            let out = match op {
+                PrimOp::DivS => a / b,
+                PrimOp::RemS => a % b,
+                PrimOp::DivU => (a as u64 / b as u64) as i64,
+                PrimOp::RemU => (a as u64 % b as u64) as i64,
+                _ => unreachable!(),
+            };
+            Ok(vec![Value::Bool(true), Value::I64(out)])
         }
         PrimOp::StrEq | PrimOp::StrConcat => {
             expect(2)?;

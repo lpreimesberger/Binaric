@@ -1,9 +1,9 @@
 kind = contract_table
 # --- artifacts below are blessed (BINARIC_BLESS=1); do not edit by hand ---
-blake3 = 303fd54e141bca3694f9e9b186005484dd41216fb6eae92256cd6d957dbe91ca
-bytes = 17816
-entries = 191
+blake3 = a303a34f967394e3cac338b3b11b78ef4357a86f53b7feaf51a8d2d0f358ab78
+bytes = 18085
+entries = 201
 bedrock_entries = 123
 periph_entries = 12
 chan_typed_entries = 22
-primop_entries = 34
+primop_entries = 44

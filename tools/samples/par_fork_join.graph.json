@@ -1,0 +1,875 @@
+{
+  "schema_version": 1,
+  "source_kind": "bundle",
+  "bundle": {
+    "bundle_id": "59808d6aee34e6a93489784e8a2f80d8cfd7d2d48259d0a3c5fffab477bc3621",
+    "bundle_version": 1,
+    "hash_version": 3,
+    "file_bytes": 882,
+    "signature_status": "unsigned",
+    "meta": "par: structured fork-join",
+    "sidecars_present": [
+      "meta"
+    ],
+    "roots": [
+      {
+        "name": "par_fork_join",
+        "hash": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+        "imports": {
+          "contracts": [
+            "binaric.stdout.write/1"
+          ],
+          "entry_caps": [
+            "stdout"
+          ],
+          "effects": 1
+        }
+      }
+    ],
+    "names": []
+  },
+  "entry": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+  "subgraphs": [
+    {
+      "hash": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+      "name": "par_fork_join",
+      "is_root": true,
+      "declared_effects": 1,
+      "declared_effect_names": [
+        "io"
+      ],
+      "derived_effects": 1,
+      "derived_effect_names": [
+        "io"
+      ],
+      "body_region": 0,
+      "sexpr": "(program [io] ((%r0_a0 i64) (%r0_a1 (cap stdout))) -> ((cap stdout) i64 i64) ; r0\n  (%n0 (const i64 0))\n  (%n1 (const i64 1))\n  (%n2 (const str \"forking\\n\"))\n  ((%n3_0 %n3_1 %n3_2)\n    (par\n      (branch ((%r1_a0 (cap stdout) %r0_a1) (%r1_a1 str %n2) (%r1_a2 i64 %r0_a0)) -> ((cap stdout) i64) ; r1\n        (%n4 (prim mul %r1_a2 %r1_a2))\n        (%n5 (bedrock stdout_write %r1_a0 %r1_a1))\n        (results %n5 %n4))\n      (branch ((%r2_a0 i64 %n0) (%r2_a1 i64 %r0_a0) (%r2_a2 i64 %n1)) -> (i64) ; r2\n        (%n6 (prim lt %r2_a0 %r2_a1))\n        (%n7\n          (gamma %n6 ((%g7_a0 i64 %r2_a1) (%g7_a1 i64 %r2_a2)) -> (i64)\n            (branch false ((%r3_a0 i64) (%r3_a1 i64)) -> (i64) ; r3\n              (results %r3_a1))\n            (branch true ((%r4_a0 i64) (%r4_a1 i64)) -> (i64) ; r4\n              (results %r4_a0))))\n        (results %n7))))\n  (results %n3_0 %n3_1 %n3_2))",
+      "call_targets": [],
+      "regions": [
+        {
+          "id": 0,
+          "parent_node": null,
+          "role": "body",
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "index": 1,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 0,
+              "kind": "const",
+              "label": "const 0",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 0,
+                "node": 0
+              },
+              "lit_kind": "i64",
+              "lit_value": "0"
+            },
+            {
+              "id": 1,
+              "kind": "const",
+              "label": "const 1",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 0,
+                "node": 1
+              },
+              "lit_kind": "i64",
+              "lit_value": "1"
+            },
+            {
+              "id": 2,
+              "kind": "const",
+              "label": "const \"forking\\n\"",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "str",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 0,
+                "node": 2
+              },
+              "lit_kind": "str",
+              "lit_value": "forking\n"
+            },
+            {
+              "id": 3,
+              "kind": "par",
+              "label": "par (2 branches)",
+              "child_regions": [
+                1,
+                2
+              ],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                },
+                {
+                  "index": 1,
+                  "type": "str",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 3,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 4,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 5,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 0,
+                "node": 3
+              }
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 0
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 2,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 1
+              },
+              "type": "str",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 2
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 3
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 4
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 5
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 3,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 0
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 3,
+                "port": 1
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 3,
+                "port": 2
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 2
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "parent_node": 3,
+          "role": "par_branch",
+          "arm_index": 0,
+          "args": [
+            {
+              "index": 0,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "index": 1,
+              "type": "str",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "index": 1,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 4,
+              "kind": "prim",
+              "label": "prim mul",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 1,
+                "node": 4
+              },
+              "prim": "mul"
+            },
+            {
+              "id": 5,
+              "kind": "bedrock",
+              "label": "bedrock stdout_write",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                },
+                {
+                  "index": 1,
+                  "type": "str",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap stdout)",
+                  "is_linear": true,
+                  "cap_resource": "stdout"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 1,
+                "node": 5
+              },
+              "bedrock": "stdout_write",
+              "contract_id": "binaric.stdout.write/1",
+              "cap_law": "preserve",
+              "effect": "io"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 2
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 4,
+                "port": 0
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 2
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 4,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 5,
+                "port": 0
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 5,
+                "port": 1
+              },
+              "type": "str",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 5,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 0
+              },
+              "type": "(cap stdout)",
+              "is_linear": true,
+              "cap_resource": "stdout"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 4,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "parent_node": 3,
+          "role": "par_branch",
+          "arm_index": 1,
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 6,
+              "kind": "prim",
+              "label": "prim lt",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 2,
+                "node": 6
+              },
+              "prim": "lt"
+            },
+            {
+              "id": 7,
+              "kind": "gamma",
+              "label": "gamma",
+              "child_regions": [
+                3,
+                4
+              ],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "fafd634b22ea0a964994d1c78f676743c626cb63e7774c7c6b2019b9cf8f29a2",
+                "region": 2,
+                "node": 7
+              }
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 2,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 6,
+                "port": 0
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 2,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 6,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 6,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 0
+              },
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 2,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 2,
+                "port": 2
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 7,
+                "port": 2
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 7,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 0
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "parent_node": 7,
+          "role": "gamma_false",
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 3,
+                "port": 1
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 3,
+                "port": 0
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "parent_node": 7,
+          "role": "gamma_true",
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 4,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 4,
+                "port": 0
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

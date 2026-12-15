@@ -1,0 +1,5 @@
+; teaches: a detached task. Sends n on its typed channel end, then closes it.
+(program [sched] ((%tx (cap (tx_t i64))) (%n i64)) -> ((sum () ((cap (tx_t i64)) i64)))
+  ((%tx1 %ok %err) (typed chan_send_t i64 %tx %n))
+  (%c (typed tx_close_t i64 %tx1))
+  (results %c))

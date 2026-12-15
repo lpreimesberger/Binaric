@@ -2,10 +2,10 @@
   "schema_version": 1,
   "source_kind": "bundle",
   "bundle": {
-    "bundle_id": "1c6de909349904c68d42bffa676b355b665eaa919092ba706db6319d11a95227",
+    "bundle_id": "0b452e8006d40220fd816452aaa373b95ca82b3a0b8628cec6d9af580c4f5de3",
     "bundle_version": 1,
-    "hash_version": 2,
-    "file_bytes": 1177,
+    "hash_version": 3,
+    "file_bytes": 1178,
     "signature_status": "unsigned",
     "meta": "fs_trace_demo: Cap<FsRoot> + Cap<Log> + match + trace_emit",
     "sidecars_present": [
@@ -14,7 +14,7 @@
     "roots": [
       {
         "name": "fs_trace_demo",
-        "hash": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+        "hash": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
         "imports": {
           "contracts": [
             "binaric.fs.close/1",
@@ -32,10 +32,10 @@
     ],
     "names": []
   },
-  "entry": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+  "entry": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
   "subgraphs": [
     {
-      "hash": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+      "hash": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
       "name": "fs_trace_demo",
       "is_root": true,
       "declared_effects": 33,
@@ -125,7 +125,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 0,
                 "node": 0
               },
@@ -173,13 +173,13 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 0,
                 "node": 1
               },
               "bedrock": "fs_open",
               "contract_id": "binaric.fs.open/1",
-              "cap_law": "mint_derived(fs_root->file)",
+              "cap_law": "mint_derived(fs_root->(cap file))",
               "effect": "fs"
             },
             {
@@ -232,7 +232,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 0,
                 "node": 2
               },
@@ -454,7 +454,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 1,
                 "node": 3
               },
@@ -477,7 +477,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 1,
                 "node": 4
               },
@@ -525,7 +525,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 1,
                 "node": 5
               },
@@ -557,7 +557,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 1,
                 "node": 6
               },
@@ -601,7 +601,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 1,
                 "node": 7
               },
@@ -811,7 +811,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 2,
                 "node": 8
               },
@@ -834,7 +834,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 2,
                 "node": 9
               },
@@ -876,7 +876,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 2,
                 "node": 10
               },
@@ -901,7 +901,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "978786604594a1b6d7571b7f51726d9c50b9870e03c2bb33ecaff09075781fea",
+                "subgraph": "b08826daeab52d840a147189e2278320314e62f30aef49fe80fc1bcdb2da1946",
                 "region": 2,
                 "node": 11
               },

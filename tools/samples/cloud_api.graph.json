@@ -2,10 +2,10 @@
   "schema_version": 1,
   "source_kind": "bundle",
   "bundle": {
-    "bundle_id": "22debf34f5cec5861066399bf7e634c0b9a35a2e94ed02c4fd04a2568d41c6bc",
+    "bundle_id": "39d983a4297e88a6349a2e44b446987eec2a47dc9bce02f54c125edc2330cc0d",
     "bundle_version": 1,
-    "hash_version": 2,
-    "file_bytes": 3229,
+    "hash_version": 3,
+    "file_bytes": 3235,
     "signature_status": "unsigned",
     "meta": "cloud_api: 4-subgraph closure with 5 capabilities",
     "sidecars_present": [
@@ -15,7 +15,7 @@
     "roots": [
       {
         "name": "api_handler",
-        "hash": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+        "hash": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
         "imports": {
           "contracts": [
             "binaric.clock.now_ms/1",
@@ -37,7 +37,7 @@
       },
       {
         "name": "format_hit_json",
-        "hash": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+        "hash": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
         "imports": {
           "contracts": [],
           "entry_caps": [],
@@ -48,18 +48,18 @@
     "names": [
       {
         "name": "auth_check",
-        "hash": "056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a"
+        "hash": "14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052"
       },
       {
         "name": "bump_counter",
-        "hash": "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f"
+        "hash": "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000"
       }
     ]
   },
-  "entry": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+  "entry": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
   "subgraphs": [
     {
-      "hash": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+      "hash": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
       "name": "api_handler",
       "is_root": true,
       "declared_effects": 31,
@@ -79,11 +79,11 @@
         "http"
       ],
       "body_region": 0,
-      "sexpr": "(program [io kv secret clock http] ((%r0_a0 (cap stdout)) (%r0_a1 (cap kv)) (%r0_a2 (cap secret)) (%r0_a3 (cap clock)) (%r0_a4 (cap http)) (%r0_a5 str) (%r0_a6 str) (%r0_a7 str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http)) ; r0\n  (%n0 (const str \"/health\"))\n  (%n1 (prim str_eq %r0_a5 %n0))\n  ((%n2_0 %n2_1 %n2_2 %n2_3 %n2_4)\n    (gamma %n1 ((%g2_a0 (cap stdout) %r0_a0) (%g2_a1 (cap kv) %r0_a1) (%g2_a2 (cap secret) %r0_a2) (%g2_a3 (cap clock) %r0_a3) (%g2_a4 (cap http) %r0_a4) (%g2_a5 str %r0_a6) (%g2_a6 str %r0_a7)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))\n      (branch false ((%r1_a0 (cap stdout)) (%r1_a1 (cap kv)) (%r1_a2 (cap secret)) (%r1_a3 (cap clock)) (%r1_a4 (cap http)) (%r1_a5 str) (%r1_a6 str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http)) ; r1\n        ((%n3_0 %n3_1) (call #056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a [secret] ((cap secret) str) -> ((cap secret) bool) %r1_a2 %r1_a6))\n        ((%n4_0 %n4_1 %n4_2 %n4_3)\n          (gamma %n3_1 ((%g4_a0 (cap stdout) %r1_a0) (%g4_a1 (cap kv) %r1_a1) (%g4_a2 (cap clock) %r1_a3) (%g4_a3 (cap http) %r1_a4) (%g4_a4 str %r1_a5)) -> ((cap stdout) (cap kv) (cap clock) (cap http))\n            (branch false ((%r2_a0 (cap stdout)) (%r2_a1 (cap kv)) (%r2_a2 (cap clock)) (%r2_a3 (cap http)) (%r2_a4 str)) -> ((cap stdout) (cap kv) (cap clock) (cap http)) ; r2\n              (%n5 (const i64 401))\n              (%n6 (const str \"auth_denied\"))\n              (%n7 (const str \"{\\\"error\\\":\\\"unauthorized\\\"}\"))\n              (%n8 (bedrock http_respond %r2_a3 %n5 %n7))\n              (%n9 (bedrock stdout_write %r2_a0 %n6))\n              (results %n9 %r2_a1 %r2_a2 %n8))\n            (branch true ((%r3_a0 (cap stdout)) (%r3_a1 (cap kv)) (%r3_a2 (cap clock)) (%r3_a3 (cap http)) (%r3_a4 str)) -> ((cap stdout) (cap kv) (cap clock) (cap http)) ; r3\n              (%n10 (const i64 200))\n              (%n11 (const str \"hit_ok\"))\n              ((%n12_0 %n12_1) (bedrock clock_now_ms %r3_a2))\n              (%n13 (bedrock stdout_write %r3_a0 %n11))\n              ((%n14_0 %n14_1) (call #0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f [kv] ((cap kv) str) -> ((cap kv) i64) %r3_a1 %r3_a4))\n              (%n15 (call #8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e [] (str i64 i64) -> (str) %r3_a4 %n14_1 %n12_1))\n              (%n16 (bedrock http_respond %r3_a3 %n10 %n15))\n              (results %n13 %n14_0 %n12_0 %n16))))\n        (results %n4_0 %n4_1 %n3_0 %n4_2 %n4_3))\n      (branch true ((%r4_a0 (cap stdout)) (%r4_a1 (cap kv)) (%r4_a2 (cap secret)) (%r4_a3 (cap clock)) (%r4_a4 (cap http)) (%r4_a5 str) (%r4_a6 str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http)) ; r4\n        (%n17 (const i64 200))\n        (%n18 (const str \"{\\\"status\\\":\\\"healthy\\\"}\"))\n        (%n19 (bedrock http_respond %r4_a4 %n17 %n18))\n        (results %r4_a0 %r4_a1 %r4_a2 %r4_a3 %n19))))\n  (results %n2_0 %n2_1 %n2_2 %n2_3 %n2_4))",
+      "sexpr": "(program [io kv secret clock http] ((%r0_a0 (cap stdout)) (%r0_a1 (cap kv)) (%r0_a2 (cap secret)) (%r0_a3 (cap clock)) (%r0_a4 (cap http)) (%r0_a5 str) (%r0_a6 str) (%r0_a7 str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http)) ; r0\n  (%n0 (const str \"/health\"))\n  (%n1 (prim str_eq %r0_a5 %n0))\n  ((%n2_0 %n2_1 %n2_2 %n2_3 %n2_4)\n    (gamma %n1 ((%g2_a0 (cap stdout) %r0_a0) (%g2_a1 (cap kv) %r0_a1) (%g2_a2 (cap secret) %r0_a2) (%g2_a3 (cap clock) %r0_a3) (%g2_a4 (cap http) %r0_a4) (%g2_a5 str %r0_a6) (%g2_a6 str %r0_a7)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http))\n      (branch false ((%r1_a0 (cap stdout)) (%r1_a1 (cap kv)) (%r1_a2 (cap secret)) (%r1_a3 (cap clock)) (%r1_a4 (cap http)) (%r1_a5 str) (%r1_a6 str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http)) ; r1\n        ((%n3_0 %n3_1) (call #14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052 [secret] ((cap secret) str) -> ((cap secret) bool) %r1_a2 %r1_a6))\n        ((%n4_0 %n4_1 %n4_2 %n4_3)\n          (gamma %n3_1 ((%g4_a0 (cap stdout) %r1_a0) (%g4_a1 (cap kv) %r1_a1) (%g4_a2 (cap clock) %r1_a3) (%g4_a3 (cap http) %r1_a4) (%g4_a4 str %r1_a5)) -> ((cap stdout) (cap kv) (cap clock) (cap http))\n            (branch false ((%r2_a0 (cap stdout)) (%r2_a1 (cap kv)) (%r2_a2 (cap clock)) (%r2_a3 (cap http)) (%r2_a4 str)) -> ((cap stdout) (cap kv) (cap clock) (cap http)) ; r2\n              (%n5 (const i64 401))\n              (%n6 (const str \"auth_denied\"))\n              (%n7 (const str \"{\\\"error\\\":\\\"unauthorized\\\"}\"))\n              (%n8 (bedrock http_respond %r2_a3 %n5 %n7))\n              (%n9 (bedrock stdout_write %r2_a0 %n6))\n              (results %n9 %r2_a1 %r2_a2 %n8))\n            (branch true ((%r3_a0 (cap stdout)) (%r3_a1 (cap kv)) (%r3_a2 (cap clock)) (%r3_a3 (cap http)) (%r3_a4 str)) -> ((cap stdout) (cap kv) (cap clock) (cap http)) ; r3\n              (%n10 (const i64 200))\n              (%n11 (const str \"hit_ok\"))\n              ((%n12_0 %n12_1) (bedrock clock_now_ms %r3_a2))\n              (%n13 (bedrock stdout_write %r3_a0 %n11))\n              ((%n14_0 %n14_1) (call #32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000 [kv] ((cap kv) str) -> ((cap kv) i64) %r3_a1 %r3_a4))\n              (%n15 (call #17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931 [] (str i64 i64) -> (str) %r3_a4 %n14_1 %n12_1))\n              (%n16 (bedrock http_respond %r3_a3 %n10 %n15))\n              (results %n13 %n14_0 %n12_0 %n16))))\n        (results %n4_0 %n4_1 %n3_0 %n4_2 %n4_3))\n      (branch true ((%r4_a0 (cap stdout)) (%r4_a1 (cap kv)) (%r4_a2 (cap secret)) (%r4_a3 (cap clock)) (%r4_a4 (cap http)) (%r4_a5 str) (%r4_a6 str)) -> ((cap stdout) (cap kv) (cap secret) (cap clock) (cap http)) ; r4\n        (%n17 (const i64 200))\n        (%n18 (const str \"{\\\"status\\\":\\\"healthy\\\"}\"))\n        (%n19 (bedrock http_respond %r4_a4 %n17 %n18))\n        (results %r4_a0 %r4_a1 %r4_a2 %r4_a3 %n19))))\n  (results %n2_0 %n2_1 %n2_2 %n2_3 %n2_4))",
       "call_targets": [
-        "056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a",
-        "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f",
-        "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e"
+        "14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052",
+        "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
+        "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000"
       ],
       "regions": [
         {
@@ -189,7 +189,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 0,
                 "node": 0
               },
@@ -225,7 +225,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 0,
                 "node": 1
               },
@@ -323,7 +323,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 0,
                 "node": 2
               }
@@ -673,12 +673,12 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 1,
                 "node": 3
               },
               "effect": "secret",
-              "call_target": "056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a",
+              "call_target": "14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052",
               "call_target_name": "auth_check"
             },
             {
@@ -755,7 +755,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 1,
                 "node": 4
               }
@@ -1038,7 +1038,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 2,
                 "node": 5
               },
@@ -1061,7 +1061,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 2,
                 "node": 6
               },
@@ -1084,7 +1084,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 2,
                 "node": 7
               },
@@ -1126,7 +1126,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 2,
                 "node": 8
               },
@@ -1164,7 +1164,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 2,
                 "node": 9
               },
@@ -1391,7 +1391,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 3,
                 "node": 10
               },
@@ -1414,7 +1414,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 3,
                 "node": 11
               },
@@ -1450,7 +1450,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 3,
                 "node": 12
               },
@@ -1488,7 +1488,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 3,
                 "node": 13
               },
@@ -1532,12 +1532,12 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 3,
                 "node": 14
               },
               "effect": "kv",
-              "call_target": "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f",
+              "call_target": "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000",
               "call_target_name": "bump_counter"
             },
             {
@@ -1575,12 +1575,12 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 3,
                 "node": 15
               },
               "effect": "pure",
-              "call_target": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+              "call_target": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
               "call_target_name": "format_hit_json"
             },
             {
@@ -1618,7 +1618,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 3,
                 "node": 16
               },
@@ -1953,7 +1953,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 4,
                 "node": 17
               },
@@ -1976,7 +1976,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 4,
                 "node": 18
               },
@@ -2018,7 +2018,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "dbe2e7469b8e3043db0c00ce4ae8ee147a2cafbba9bcbee425696d543545803c",
+                "subgraph": "25d3a1294c7cd8f5731ad5557d7d66bcc474fdb1c189ae3e274d40a7ec394391",
                 "region": 4,
                 "node": 19
               },
@@ -2154,7 +2154,7 @@
       ]
     },
     {
-      "hash": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+      "hash": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
       "name": "format_hit_json",
       "is_root": true,
       "declared_effects": 0,
@@ -2214,7 +2214,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 0
               },
@@ -2237,7 +2237,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 1
               },
@@ -2260,7 +2260,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 2
               },
@@ -2283,7 +2283,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 3
               },
@@ -2319,7 +2319,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 4
               },
@@ -2354,7 +2354,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 5
               },
@@ -2383,7 +2383,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 6
               },
@@ -2418,7 +2418,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 7
               },
@@ -2453,7 +2453,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 8
               },
@@ -2482,7 +2482,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 9
               },
@@ -2517,7 +2517,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 10
               },
@@ -2552,7 +2552,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "8beb4e1ea6f23db5a6bb8fe4cf148eb91138b47683c56668fd29640575d3c29e",
+                "subgraph": "17cb8a5e5818b2f75d152e1178d7d260104cb871c62c8762834ef6e565a39931",
                 "region": 0,
                 "node": 11
               },
@@ -2790,7 +2790,7 @@
       ]
     },
     {
-      "hash": "056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a",
+      "hash": "14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052",
       "name": "auth_check",
       "is_root": false,
       "declared_effects": 4,
@@ -2854,7 +2854,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a",
+                "subgraph": "14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052",
                 "region": 0,
                 "node": 0
               },
@@ -2896,7 +2896,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a",
+                "subgraph": "14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052",
                 "region": 0,
                 "node": 1
               },
@@ -2934,7 +2934,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "056dcabf3b650232d707ad7294cde02fcc376a907ef13da4c1aa47265514852a",
+                "subgraph": "14175b2b710862f2e68a58e562f201d6bae6443f12eb9766a53f5fe9019d5052",
                 "region": 0,
                 "node": 2
               },
@@ -3037,7 +3037,7 @@
       ]
     },
     {
-      "hash": "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f",
+      "hash": "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000",
       "name": "bump_counter",
       "is_root": false,
       "declared_effects": 2,
@@ -3101,7 +3101,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f",
+                "subgraph": "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000",
                 "region": 0,
                 "node": 0
               },
@@ -3143,7 +3143,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f",
+                "subgraph": "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000",
                 "region": 0,
                 "node": 1
               },
@@ -3181,7 +3181,7 @@
               ],
               "is_linear_touching": false,
               "provenance": {
-                "subgraph": "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f",
+                "subgraph": "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000",
                 "region": 0,
                 "node": 2
               },
@@ -3222,7 +3222,7 @@
               ],
               "is_linear_touching": true,
               "provenance": {
-                "subgraph": "0cf962499f5b3131c08763d7f090d07cb512367d6d36087ad1f3920b08c4b08f",
+                "subgraph": "32935940ca382eadd74a005222874fc0e42b0702a11924a36d1fb2f02e501000",
                 "region": 0,
                 "node": 3
               },

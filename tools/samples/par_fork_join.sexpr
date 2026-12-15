@@ -1,0 +1,17 @@
+; teaches: par = structured fork-join. Branch 0 prints (owns Cap<Stdout>); branches 1 and 2 are
+; pure and use disjoint inputs. All branches run concurrently and join at the end of the par.
+(program [io] ((%n i64) (%o (cap stdout))) -> ((cap stdout) i64 i64)
+  (%one (const i64 1))
+  (%zero (const i64 0))
+  (%hi (const str "forking\n"))
+  ((%o2 %sq %pick)
+    (par
+      (branch
+        (%o1 (bedrock stdout_write %o %hi))
+        (%q (prim mul %n %n))
+        (results %o1 %q))
+      (branch
+        (%pos (prim lt %zero %n))
+        (%r (if %pos (then (results %n)) (else (results %one))))
+        (results %r))))
+  (results %o2 %sq %pick))

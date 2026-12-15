@@ -19,9 +19,11 @@ Or open `index.html` directly and drag a `.graph.json` onto it.
 
 ## What you see
 
-- **Galaxy** (start screen): every function as a planet, laid out left to right by call depth from the entry points (★). The colored ring shows what a function touches (terminal, key-value store, secrets, files, network…); a dashed gray ring means pure. Routes are calls, and the chips on a route are the capabilities carried along it.
-- **Side panel, nothing selected:** *What can this app do?* What each entry point needs from the host, and every host call in plain language.
-- **Planet** (double-click a function): its nested regions as boxes. `if / else` arms sit side by side, loops are boxed, and thick colored wires are capabilities (they must be used exactly once). Dashed red boxes are unfinished holes in an edit session. Double-click a `→ call` node to jump to that function.
+- **Galaxy** (start screen): every function as a planet, laid out left to right by call depth from the entry points (★). The colored ring shows what a function touches (terminal, key-value store, secrets, files, network, crypto, hardware, tasks and channels, processes, environment…); a dashed gray ring means pure. Solid routes are calls; **dashed cyan routes are `spawn`** (a detached task the caller does not wait for). The chips on a route are the capabilities carried along it (a spawn route always carries `sched`).
+- **Side panel, nothing selected:** *What can this app do?* What each entry point needs from the host, and every host call in plain language, plus what it touches (including tasks and channels, hardware, and processes), how many detached tasks it spawns and fork-join blocks it runs, and a warning when it reaches hardware.
+- **Planet** (double-click a function): its nested regions as boxes. `if / else` arms sit side by side, loops are boxed, and thick colored wires are capabilities (they must be used exactly once). Dashed red boxes are unfinished holes in an edit session. Double-click a `→ call` or `⇢ spawn` node to jump to that function.
+- **Concurrency:** a `par` node is drawn like an `if / else` (branches side by side) but in a cyan frame titled `∥ par`, with each branch labelled `branch 0`, `branch 1`…: all branches run at the same time and join when every one has finished. A `spawn` node is a dashed cyan box with a `detached` badge: it starts another function in the background and carries on; its wires show the `Cap<Sched>` it needs. A `seq` node (dotted gray) is an ordering barrier: it computes nothing, it only makes later steps wait for earlier ones.
+- **Channels and devices:** typed-channel operations (create, send, receive, close, timers) carry a `typed chan` badge; the event sources (GPIO, touch, typed input) carry `watcher`; anything touching physical hardware also carries `hw` (or a red `RAW` for raw hardware access). Hardware capabilities show their instance (`pin:5` is GPIO pin 5). Contract and capability names the viewer doesn't know yet fall back to a readable generic label.
 - **Addresses:** every view has a URL such as `#/p/97878660/r0/n1` (function, region, node). Paste it to a navigator LLM to point at an exact node.
 
 Controls: scroll to zoom, drag to pan, `F` to fit, `Esc` to go back.
@@ -42,4 +44,4 @@ Controls: scroll to zoom, drag to pan, `F` to fit, `Esc` to go back.
 
 ## Not yet
 
-Trace overlay (`trace.jsonl`), live session refresh, search, highlighting unused capabilities (open obligations) on the canvas, editing.
+Trace overlay (`trace.jsonl`), live session refresh, search, highlighting unused capabilities (open obligations) on the canvas, editing. Channel wiring between tasks is not drawn: a spawn route shows who starts whom, not who talks to whom over which channel. Region/loop structure of a spawned task is shown only on its own planet. Hardware effect names are generic (a pin is shown as `pin:N`, with no board-specific meaning).

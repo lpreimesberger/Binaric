@@ -44,7 +44,7 @@ binaric check program.sexpr [--store .binaric] --graph-json
 | :--- | :--- | :--- |
 | `bundle_id` | `string` | 64-hex `BLAKE3("binaric-bundle-v1" \|\| ROOTS)`. |
 | `bundle_version` | `u16` | Container format version (`1`). |
-| `hash_version` | `u32` | Canonical object format version (`2`). |
+| `hash_version` | `u32` | Canonical object format version (`3` as of v0.14). |
 | `file_bytes` | `usize` | Total `.bnr` file size in bytes. |
 | `signature_status` | `string` | `"unsigned"` or `"signature present, not verified (treated as unsigned)"`. |
 | `meta` | `string \| null` | Optional UTF-8 `META` sidecar text (`skip_serializing_if` `None`). |
@@ -59,14 +59,36 @@ binaric check program.sexpr [--store .binaric] --graph-json
 | `hash` | `string \| null` | 64-hex BLAKE3 digest (`null` for uncommitted sessions). |
 | `name` | `string \| null` | Symbol name if known from `ROOTS` / `NAMES` / store manifest. |
 | `is_root` | `bool` | `true` for entry root(s) and standalone targets. |
-| `declared_effects` | `u64` | Bitmask (`1=IO, 2=KV, 4=SECRET, 8=CLOCK, 16=HTTP, 32=FS, 64=NET`). |
-| `declared_effect_names` | `string[]` | Human-readable flags (`["io", "fs", ...]`). |
+| `declared_effects` | `u64` | Bitmask, see [Effect bits](#effect-bits) below. |
+| `declared_effect_names` | `string[]` | Human-readable flags (`["io", "fs", ...]`), lowercase names from the table below, in bit order. |
 | `derived_effects` | `u64 \| null` | Verified effect mask (`null` for uncommitted sessions). |
 | `derived_effect_names` | `string[]` | Verified effect names. |
 | `body_region` | `u32` | Root region ID (`0` in committed canonical objects). |
 | `sexpr` | `string` | Canonical lossless typed S-expression projection. |
-| `call_targets` | `string[]` | Direct callee 64-hex hashes referenced by `call` nodes. |
+| `call_targets` | `string[]` | Direct callee 64-hex hashes referenced by `call` and `spawn` nodes. |
 | `regions` | `RegionGraphJson[]` | All regions sorted by `id` (preorder DFS in canonical objects). |
+
+#### Effect bits
+
+`declared_effects`, `derived_effects` and `roots[].imports.effects` use `EffectMask` (`src/ir.rs`). Names are what `*_effect_names`, node `effect` and `binaric skill --effects` print. Consumers must tolerate unknown future bits and names.
+
+| Bit | Value | Name | Meaning |
+| :--- | :--- | :--- | :--- |
+| 0 | `1` | `io` | Terminal and logs (`stdout`, `stderr`, `stdin`, `log`, streams). |
+| 1 | `2` | `kv` | Key-value store. |
+| 2 | `4` | `secret` | Secrets. |
+| 3 | `8` | `clock` | Wall clock and monotonic timers. |
+| 4 | `16` | `http` | HTTP responses. |
+| 5 | `32` | `fs` | Files. |
+| 6 | `64` | `net` | Network (also TLS). |
+| 7 | `128` | `crypto` | Cryptography (random bytes, hashing, keys, AEAD, signatures). |
+| 8 | `256` | `hw` | Bounded peripherals (GPIO, PWM, I2C, SPI, audio, LEDs, touch, display, storage). Can change the physical world, not the capability model. |
+| 9 | `512` | `raw` | Raw hardware (MMIO, port I/O, DMA). Reserved; no contract emits it yet; policies should deny it. |
+| 10 | `1024` | `sched` | Channels and tasks (`Cap<Sched>`, `Cap<Tx>`, `Cap<Rx>`, `spawn`, typed channels). |
+| 11 | `2048` | `proc` | Processes (`Cap<Proc>`, `Cap<Child>`). |
+| 12 | `4096` | `env` | Environment (`Cap<Env>`). |
+
+A node's single-valued `effect` field is the comma-joined names of its mask (`"sched,hw"` for `gpio_watch_t`, `"sched,clock"` for `chan_send_after_t`), or `"pure"`.
 
 ### Region (`RegionGraphJson`)
 
@@ -85,7 +107,7 @@ binaric check program.sexpr [--store .binaric] --graph-json
 
 - **`PortJson`**: `{ index: u16, type: string, is_linear: bool, cap_resource: string | null }`
   - `is_linear == true` holds for both `Cap<R>` tokens and any `Type::Sum` containing a linear field.
-  - `cap_resource` is non-null for direct `(cap <res>)` ports (`"stdout"`, `"fs_root"`, `"file"`, `"net"`, `"conn"`, etc.).
+  - `cap_resource` is non-null for direct `(cap <res>)` ports: `"stdout"`, `"fs_root"`, `"file"`, `"net"`, `"conn"`, `"sched"`, `"tx"`, `"rx"`, `"tx_t"`, `"rx_t"` (typed channel ends; the message type is in `type`), carrying ends like `"tx:conn"`, `"key:ed25519"`, `"env"`, `"proc"`, `"child"`, and hardware instances `"pin:5"`, `"pwm:0"`, `"i2c:0"`, `"spi:0"`, `"audio:0"`, `"led:0"`, `"touch:0"`, `"display:0"`, `"dir:0"` (plus `"ota"`). Treat unknown names as opaque; a `name:instance` prefix is the family.
 - **`NodeGraphJson`**:
   - Core fields: `id: u32`, `kind` (`"const" | "prim" | "bedrock" | "call" | "gamma" | "theta" | "inject" | "match" | "par" | "spawn" | "seq" | "hole"`), `label`, `child_regions: u32[]`, `inputs: PortJson[]`, `outputs: PortJson[]`, `is_linear_touching: bool`, `provenance`.
   - Kind-specific optional fields (`omitted` when absent):
@@ -97,7 +119,9 @@ binaric check program.sexpr [--store .binaric] --graph-json
     - `match`: `sum_type`.
     - `spawn` (v0.9b detached task): `call_target`, `call_target_name` (if resolved), `effect` (the target's effects plus `sched`); `label` is `"spawn @<name>"` or `"spawn #<12 hex>"`. `inputs` are the `Cap<Sched>` then the task's arguments; `outputs` are the `Cap<Sched>` and `Sum[(), (args..., i64)]`.
     - `par` (v0.9a structured fork-join): no extra fields; `label` is `"par (<n> branches)"`, `child_regions` lists the branch regions in branch order, `inputs`/`outputs` are the concatenation of the branches' inputs/outputs (branch 0 first).
+    - `seq` (v0.7b ordering barrier): no extra fields; `label` is `"seq (<n>)"`; `inputs` and `outputs` are the same `n` types, passed through unchanged once all inputs exist.
     - `hole`: `hole_type`.
+  - **Typed channels (v0.13, v0.14) are `kind: "bedrock"`** (the `ChanTyped` node): `bedrock` is the op name (`chan_new_t`, `tx_dup_t`, `rx_dup_t`, `chan_send_t`, `chan_recv_t`, `tx_close_t`, `rx_close_t`, and the v0.14 event sources `chan_send_after_t`, `gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`), `label` is `"bedrock <op><<msg type>[, arm][, pin|panel]>"` (e.g. `"bedrock chan_send_t<i64>"`, `"bedrock gpio_watch_t<(sum ...), 0, 0>"`), `cap_law` and `effect` are set (`sched`; the event sources add `clock`, `hw` or `io`), but **`contract_id` is omitted**: the real contract identity hashes the message type, arm and instance. Viewers should key off `bedrock`; the bundle-level `roots[].imports.contracts` list carries the full `binaric.chan.send_t/1#<64-hex>` style ids (a `#<hash>` suffix after the usual `binaric.<family>.<verb>/<version>`). Watchers use the families `binaric.hw.gpio_watch_t`, `binaric.hw.touch_watch_t` and `binaric.stream.stdin_watch_t`.
 - **`EdgeGraphJson`**: `{ from: EndpointJson, to: EndpointJson, type: string, is_linear: bool, cap_resource: string | null }`
   - `EndpointJson` is tagged by `kind`:
     - `{"kind": "region_arg", "region": u32, "port": u16}`

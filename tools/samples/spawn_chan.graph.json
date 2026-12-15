@@ -1,0 +1,1178 @@
+{
+  "schema_version": 1,
+  "source_kind": "bundle",
+  "bundle": {
+    "bundle_id": "6aa9fee0d7a8801cdc435a0d8eaf635abd8b120ed144608098e7413d9b103716",
+    "bundle_version": 1,
+    "hash_version": 3,
+    "file_bytes": 1780,
+    "signature_status": "unsigned",
+    "meta": "spawn + typed channels demo",
+    "sidecars_present": [
+      "names",
+      "meta"
+    ],
+    "roots": [
+      {
+        "name": "spawn_chan",
+        "hash": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+        "imports": {
+          "contracts": [
+            "binaric.chan.new_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            "binaric.chan.recv_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            "binaric.chan.rx_close_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            "binaric.chan.send_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            "binaric.chan.tx_close_t/1#2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+          ],
+          "entry_caps": [
+            "sched"
+          ],
+          "effects": 1024
+        }
+      }
+    ],
+    "names": [
+      {
+        "name": "producer",
+        "hash": "0c83dbaee2f2c7153cd3121b84f7180a1d2190c0873ae001e82bf66978793ede"
+      }
+    ]
+  },
+  "entry": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+  "subgraphs": [
+    {
+      "hash": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+      "name": "spawn_chan",
+      "is_root": true,
+      "declared_effects": 1024,
+      "declared_effect_names": [
+        "sched"
+      ],
+      "derived_effects": 1024,
+      "derived_effect_names": [
+        "sched"
+      ],
+      "body_region": 0,
+      "sexpr": "(program [sched] ((%r0_a0 (cap sched))) -> ((cap sched) (sum () ((cap (tx_t i64)) i64 i64)) bool i64 (sum () ((cap (rx_t i64)) i64))) ; r0\n  ((%n0_0 %n0_1) (typed chan_new_t i64 %r0_a0))\n  ((%n1_0 %n1_1 %n1_2 %n1_3 %n1_4)\n    (match %n0_1 ((%m1_a0 (cap sched) %n0_0)) -> ((cap sched) (sum () ((cap (tx_t i64)) i64 i64)) bool i64 (sum () ((cap (rx_t i64)) i64)))\n      (arm 0 ((%r1_a0 (cap (tx_t i64))) (%r1_a1 (cap (rx_t i64))) (%r1_a2 (cap sched))) -> ((cap sched) (sum () ((cap (tx_t i64)) i64 i64)) bool i64 (sum () ((cap (rx_t i64)) i64))) ; r1\n        (%n2 (const i64 42))\n        ((%n3_0 %n3_1) (spawn #0c83dbaee2f2c7153cd3121b84f7180a1d2190c0873ae001e82bf66978793ede [sched] ((cap (tx_t i64)) i64) %r1_a2 %r1_a0 %n2))\n        ((%n4_0 %n4_1) (seq %n3_1 %r1_a1))\n        ((%n5_0 %n5_1 %n5_2 %n5_3) (typed chan_recv_t i64 %n4_1))\n        (%n6 (typed rx_close_t i64 %n5_0))\n        (results %n3_0 %n4_0 %n5_1 %n5_2 %n6))\n      (arm 1 ((%r2_a0 i64) (%r2_a1 (cap sched))) -> ((cap sched) (sum () ((cap (tx_t i64)) i64 i64)) bool i64 (sum () ((cap (rx_t i64)) i64))) ; r2\n        (%n7 (const i64 0))\n        (%n8 (const bool false))\n        (%n9 (inject (sum () ((cap (rx_t i64)) i64)) 0))\n        (%n10 (inject (sum () ((cap (tx_t i64)) i64 i64)) 0))\n        (results %r2_a1 %n10 %n8 %n7 %n9))))\n  (results %n1_0 %n1_1 %n1_2 %n1_3 %n1_4))",
+      "call_targets": [
+        "0c83dbaee2f2c7153cd3121b84f7180a1d2190c0873ae001e82bf66978793ede"
+      ],
+      "regions": [
+        {
+          "id": 0,
+          "parent_node": null,
+          "role": "body",
+          "args": [
+            {
+              "index": 0,
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "index": 1,
+              "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 3,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 4,
+              "type": "(sum () ((cap (rx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 0,
+              "kind": "bedrock",
+              "label": "bedrock chan_new_t<i64>",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap sched)",
+                  "is_linear": true,
+                  "cap_resource": "sched"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap sched)",
+                  "is_linear": true,
+                  "cap_resource": "sched"
+                },
+                {
+                  "index": 1,
+                  "type": "(sum ((cap (tx_t i64)) (cap (rx_t i64))) (i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 0,
+                "node": 0
+              },
+              "bedrock": "chan_new_t",
+              "cap_law": "mint_derived(sched->tx_t,rx_t)",
+              "effect": "sched"
+            },
+            {
+              "id": 1,
+              "kind": "match",
+              "label": "match (2 arms)",
+              "child_regions": [
+                1,
+                2
+              ],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(sum ((cap (tx_t i64)) (cap (rx_t i64))) (i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "(cap sched)",
+                  "is_linear": true,
+                  "cap_resource": "sched"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap sched)",
+                  "is_linear": true,
+                  "cap_resource": "sched"
+                },
+                {
+                  "index": 1,
+                  "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 3,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 4,
+                  "type": "(sum () ((cap (rx_t i64)) i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 0,
+                "node": 1
+              },
+              "sum_type": "(sum ((cap (tx_t i64)) (cap (rx_t i64))) (i64))"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 0,
+                "port": 0
+              },
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 0,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 0
+              },
+              "type": "(sum ((cap (tx_t i64)) (cap (rx_t i64))) (i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 1
+              },
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 0
+              },
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 1
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 1
+              },
+              "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 2
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 2
+              },
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 3
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 3
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 4
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 4
+              },
+              "type": "(sum () ((cap (rx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "parent_node": 1,
+          "role": "match_arm",
+          "arm_index": 0,
+          "args": [
+            {
+              "index": 0,
+              "type": "(cap (tx_t i64))",
+              "is_linear": true,
+              "cap_resource": "tx_t"
+            },
+            {
+              "index": 1,
+              "type": "(cap (rx_t i64))",
+              "is_linear": true,
+              "cap_resource": "rx_t"
+            },
+            {
+              "index": 2,
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "index": 1,
+              "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 3,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 4,
+              "type": "(sum () ((cap (rx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 2,
+              "kind": "const",
+              "label": "const 42",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 1,
+                "node": 2
+              },
+              "lit_kind": "i64",
+              "lit_value": "42"
+            },
+            {
+              "id": 3,
+              "kind": "spawn",
+              "label": "spawn @producer",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap sched)",
+                  "is_linear": true,
+                  "cap_resource": "sched"
+                },
+                {
+                  "index": 1,
+                  "type": "(cap (tx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "tx_t"
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap sched)",
+                  "is_linear": true,
+                  "cap_resource": "sched"
+                },
+                {
+                  "index": 1,
+                  "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 1,
+                "node": 3
+              },
+              "effect": "sched",
+              "call_target": "0c83dbaee2f2c7153cd3121b84f7180a1d2190c0873ae001e82bf66978793ede",
+              "call_target_name": "producer"
+            },
+            {
+              "id": 4,
+              "kind": "seq",
+              "label": "seq (2)",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "(cap (rx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "rx_t"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                },
+                {
+                  "index": 1,
+                  "type": "(cap (rx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "rx_t"
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 1,
+                "node": 4
+              }
+            },
+            {
+              "id": 5,
+              "kind": "bedrock",
+              "label": "bedrock chan_recv_t<i64>",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap (rx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "rx_t"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap (rx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "rx_t"
+                },
+                {
+                  "index": 1,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 3,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 1,
+                "node": 5
+              },
+              "bedrock": "chan_recv_t",
+              "cap_law": "preserve",
+              "effect": "sched"
+            },
+            {
+              "id": 6,
+              "kind": "bedrock",
+              "label": "bedrock rx_close_t<i64>",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap (rx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "rx_t"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap (rx_t i64)) i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 1,
+                "node": 6
+              },
+              "bedrock": "rx_close_t",
+              "cap_law": "destroy(rx_t)",
+              "effect": "sched"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 2
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 0
+              },
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 1
+              },
+              "type": "(cap (tx_t i64))",
+              "is_linear": true,
+              "cap_resource": "tx_t"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 2,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 3,
+                "port": 2
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 3,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 4,
+                "port": 0
+              },
+              "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 1,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 4,
+                "port": 1
+              },
+              "type": "(cap (rx_t i64))",
+              "is_linear": true,
+              "cap_resource": "rx_t"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 4,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 5,
+                "port": 0
+              },
+              "type": "(cap (rx_t i64))",
+              "is_linear": true,
+              "cap_resource": "rx_t"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 5,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 6,
+                "port": 0
+              },
+              "type": "(cap (rx_t i64))",
+              "is_linear": true,
+              "cap_resource": "rx_t"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 3,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 0
+              },
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 4,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 1
+              },
+              "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 5,
+                "port": 1
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 2
+              },
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 5,
+                "port": 2
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 3
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 6,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 1,
+                "port": 4
+              },
+              "type": "(sum () ((cap (rx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "parent_node": 1,
+          "role": "match_arm",
+          "arm_index": 1,
+          "args": [
+            {
+              "index": 0,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 1,
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "index": 1,
+              "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "index": 2,
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 3,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "index": 4,
+              "type": "(sum () ((cap (rx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 7,
+              "kind": "const",
+              "label": "const 0",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 2,
+                "node": 7
+              },
+              "lit_kind": "i64",
+              "lit_value": "0"
+            },
+            {
+              "id": 8,
+              "kind": "const",
+              "label": "const false",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": false,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 2,
+                "node": 8
+              },
+              "lit_kind": "bool",
+              "lit_value": "false"
+            },
+            {
+              "id": 9,
+              "kind": "inject",
+              "label": "inject 0",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap (rx_t i64)) i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 2,
+                "node": 9
+              },
+              "inject_tag": 0,
+              "sum_type": "(sum () ((cap (rx_t i64)) i64))"
+            },
+            {
+              "id": 10,
+              "kind": "inject",
+              "label": "inject 0",
+              "child_regions": [],
+              "inputs": [],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "10a2527c85aee1546e3a5ec3620595f21a0c6703694db234ff33ee92b52e48e1",
+                "region": 2,
+                "node": 10
+              },
+              "inject_tag": 0,
+              "sum_type": "(sum () ((cap (tx_t i64)) i64 i64))"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 2,
+                "port": 1
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 0
+              },
+              "type": "(cap sched)",
+              "is_linear": true,
+              "cap_resource": "sched"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 10,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 1
+              },
+              "type": "(sum () ((cap (tx_t i64)) i64 i64))",
+              "is_linear": true,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 8,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 2
+              },
+              "type": "bool",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 7,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 3
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 9,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 2,
+                "port": 4
+              },
+              "type": "(sum () ((cap (rx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "hash": "0c83dbaee2f2c7153cd3121b84f7180a1d2190c0873ae001e82bf66978793ede",
+      "name": "producer",
+      "is_root": false,
+      "declared_effects": 1024,
+      "declared_effect_names": [
+        "sched"
+      ],
+      "derived_effects": 1024,
+      "derived_effect_names": [
+        "sched"
+      ],
+      "body_region": 0,
+      "sexpr": "(program [sched] ((%r0_a0 (cap (tx_t i64))) (%r0_a1 i64)) -> ((sum () ((cap (tx_t i64)) i64))) ; r0\n  ((%n0_0 %n0_1 %n0_2) (typed chan_send_t i64 %r0_a0 %r0_a1))\n  (%n1 (typed tx_close_t i64 %n0_0))\n  (results %n1))",
+      "call_targets": [],
+      "regions": [
+        {
+          "id": 0,
+          "parent_node": null,
+          "role": "body",
+          "args": [
+            {
+              "index": 0,
+              "type": "(cap (tx_t i64))",
+              "is_linear": true,
+              "cap_resource": "tx_t"
+            },
+            {
+              "index": 1,
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            }
+          ],
+          "results": [
+            {
+              "index": 0,
+              "type": "(sum () ((cap (tx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ],
+          "nodes": [
+            {
+              "id": 0,
+              "kind": "bedrock",
+              "label": "bedrock chan_send_t<i64>",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap (tx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "tx_t"
+                },
+                {
+                  "index": 1,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(cap (tx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "tx_t"
+                },
+                {
+                  "index": 1,
+                  "type": "bool",
+                  "is_linear": false,
+                  "cap_resource": null
+                },
+                {
+                  "index": 2,
+                  "type": "i64",
+                  "is_linear": false,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "0c83dbaee2f2c7153cd3121b84f7180a1d2190c0873ae001e82bf66978793ede",
+                "region": 0,
+                "node": 0
+              },
+              "bedrock": "chan_send_t",
+              "cap_law": "preserve",
+              "effect": "sched"
+            },
+            {
+              "id": 1,
+              "kind": "bedrock",
+              "label": "bedrock tx_close_t<i64>",
+              "child_regions": [],
+              "inputs": [
+                {
+                  "index": 0,
+                  "type": "(cap (tx_t i64))",
+                  "is_linear": true,
+                  "cap_resource": "tx_t"
+                }
+              ],
+              "outputs": [
+                {
+                  "index": 0,
+                  "type": "(sum () ((cap (tx_t i64)) i64))",
+                  "is_linear": true,
+                  "cap_resource": null
+                }
+              ],
+              "is_linear_touching": true,
+              "provenance": {
+                "subgraph": "0c83dbaee2f2c7153cd3121b84f7180a1d2190c0873ae001e82bf66978793ede",
+                "region": 0,
+                "node": 1
+              },
+              "bedrock": "tx_close_t",
+              "cap_law": "destroy(tx_t)",
+              "effect": "sched"
+            }
+          ],
+          "edges": [
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 0,
+                "port": 0
+              },
+              "type": "(cap (tx_t i64))",
+              "is_linear": true,
+              "cap_resource": "tx_t"
+            },
+            {
+              "from": {
+                "kind": "region_arg",
+                "region": 0,
+                "port": 1
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 0,
+                "port": 1
+              },
+              "type": "i64",
+              "is_linear": false,
+              "cap_resource": null
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 0,
+                "port": 0
+              },
+              "to": {
+                "kind": "node_in",
+                "node": 1,
+                "port": 0
+              },
+              "type": "(cap (tx_t i64))",
+              "is_linear": true,
+              "cap_resource": "tx_t"
+            },
+            {
+              "from": {
+                "kind": "node_out",
+                "node": 1,
+                "port": 0
+              },
+              "to": {
+                "kind": "region_result",
+                "region": 0,
+                "port": 0
+              },
+              "type": "(sum () ((cap (tx_t i64)) i64))",
+              "is_linear": true,
+              "cap_resource": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

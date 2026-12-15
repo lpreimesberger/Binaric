@@ -10,6 +10,7 @@
     --accent: #2563eb; --warn: #b45309; --warn-bg: #fef3c7;
     --io: #2563eb; --kv: #0d9488; --secret: #dc2626; --clock: #64748b;
     --http: #ea580c; --fs: #a16207; --net: #7c3aed; --pure: #94a3b8;
+    --crypto: #be185d; --hw: #16a34a; --raw: #7f1d1d; --sched: #0891b2; --proc: #c026d3; --env: #65a30d;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
@@ -44,6 +45,7 @@
   .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 12px; background: #fcfdff; }
   .card.root { border-color: #c7d2fe; }
   .note { font-size: 12px; color: var(--muted); }
+  aside .mono { overflow-wrap: anywhere; }
   .callout { background: var(--warn-bg); color: var(--warn); padding: 8px 10px; border-radius: 8px; font-size: 13px; margin: 8px 0; }
   a.link { color: var(--accent); cursor: pointer; text-decoration: none; }
   a.link:hover { text-decoration: underline; }
@@ -61,6 +63,8 @@
   .planet-sub { font-size: 10.5px; fill: var(--muted); font-family: ui-monospace, Menlo, monospace; }
   .route { fill: none; stroke: #cbd5e1; stroke-width: 2; }
   .route.hot { stroke: var(--accent); stroke-width: 3; }
+  .route.spawn { stroke: var(--sched); stroke-dasharray: 7 5; }
+  .route.spawn.hot { stroke: var(--sched); stroke-width: 3; }
   .planet { cursor: pointer; }
   .planet:hover .body { filter: drop-shadow(0 2px 6px rgba(37,99,235,.35)); }
   .selected .body { stroke: var(--accent) !important; stroke-width: 3 !important; }
@@ -112,53 +116,140 @@
  * ==================================================================== */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+// Untrusted strings are used as lookup keys: never reach through to Object.prototype ("constructor", ...).
+const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
 
 // ---------- vocabulary --------------------------------------------------
-const EFFECTS = ["io", "kv", "secret", "clock", "http", "fs", "net"];
+const EFFECTS = ["io", "kv", "secret", "clock", "http", "fs", "net", "crypto", "hw", "raw", "sched", "proc", "env"];
 const EFFECT_TEXT = {
   io: "Terminal & logs", kv: "Key-value store", secret: "Secrets", clock: "Clock",
-  http: "HTTP responses", fs: "Files", net: "Network",
+  http: "HTTP responses", fs: "Files", net: "Network", crypto: "Cryptography",
+  hw: "Hardware (pins, display, sound)", raw: "Raw hardware (bypasses safety)",
+  sched: "Tasks & channels", proc: "Other programs", env: "Environment variables",
 };
+// Capability families: which effect colour a capability belongs to. Unknown names fall through
+// to a prefix rule (before ":" or "_t") and then to neutral slate.
 const CAP_FAMILY = {
   stdout: "io", stderr: "io", stdin: "io", log: "io",
   kv: "kv", secret: "secret", clock: "clock", mono: "clock", http: "http",
-  fs_root: "fs", file: "fs", dns: "net", net: "net", net_scoped: "net", conn: "net", listener: "net",
+  fs_root: "fs", file: "fs", dns: "net", net: "net", net_scoped: "net", conn: "net", listener: "net", tls: "net",
+  public_rng: "crypto", key_rng: "crypto", nonce_counter: "crypto", key: "crypto",
+  sched: "sched", tx: "sched", rx: "sched", tx_t: "sched", rx_t: "sched",
+  env: "env", proc: "proc", child: "proc",
+  ota: "hw", pin: "hw", pwm: "hw", i2c: "hw", spi: "hw", audio: "hw", led: "hw", touch: "hw", display: "hw", dir: "hw",
 };
 const CAP_TEXT = {
   stdout: "print to the terminal", stderr: "print errors", stdin: "read typed input", log: "write logs",
   kv: "use the key-value store", secret: "read secrets", clock: "read the clock", mono: "use a timer",
   http: "send HTTP responses", fs_root: "use a folder on disk", file: "an open file",
   dns: "look up hostnames", net: "use the network", net_scoped: "use a restricted network",
-  conn: "an open connection", listener: "accept connections",
+  conn: "an open connection", listener: "accept connections", tls: "an encrypted connection",
+  public_rng: "make random numbers", key_rng: "make secret keys", nonce_counter: "make unique nonces",
+  key: "a cryptographic key", ota: "apply a firmware update",
+  sched: "start tasks and create channels", tx: "send on a channel", rx: "receive from a channel",
+  tx_t: "send typed messages on a channel", rx_t: "receive typed messages from a channel",
+  env: "read environment variables", proc: "start other programs", child: "a running child program",
 };
+// Hardware capabilities are instances: "pin:5" is GPIO pin 5.
+const HW_CAP_TEXT = {
+  pin: "GPIO pin", pwm: "PWM channel", i2c: "I2C bus", spi: "SPI device", audio: "audio output",
+  led: "LED strip", touch: "touch panel", display: "display", dir: "storage folder",
+};
+function capBase(res) { const m = /^([a-z0-9_]+)(?::(.*))?$/.exec(res || ""); return m ? { base: m[1], inst: m[2] } : { base: res || "", inst: undefined }; }
+function capFamily(res) {
+  if (own(CAP_FAMILY, res)) return own(CAP_FAMILY, res);
+  const c = capBase(res); // "pin:5" -> pin, "tx:conn" -> tx, "key:ed25519" -> key
+  return own(CAP_FAMILY, c.base) || null;
+}
+function capText(res) {
+  if (own(CAP_TEXT, res)) return own(CAP_TEXT, res);
+  const c = capBase(res);
+  if (own(HW_CAP_TEXT, c.base) && c.inst !== undefined) return "use " + own(HW_CAP_TEXT, c.base) + " " + c.inst;
+  if ((c.base === "tx" || c.base === "rx") && c.inst) return (c.base === "tx" ? "send " : "receive ") + c.inst + " handles on a channel";
+  if (c.base === "key" && c.inst) return "a " + c.inst.replace(/_/g, "-") + " key";
+  return own(CAP_TEXT, c.base) || res || "";
+}
 const CONTRACT_TEXT = {
   "stdout.write": "Prints to the terminal", "stderr.write": "Prints an error message",
-  "stdin.read": "Reads typed input", "kv.get": "Reads from the key-value store",
+  "stdin.read": "Reads typed input", "stdin.close": "Closes terminal input", "stderr.close": "Closes the error stream",
+  "kv.get": "Reads from the key-value store",
   "kv.put": "Writes to the key-value store", "kv.lookup": "Looks up a key in the key-value store",
   "secret.get": "Reads a secret value", "secret.eq": "Checks a secret (without revealing it)",
   "clock.now_ms": "Reads the wall clock", "mono.now_ns": "Reads a timer", "mono.sleep_ms": "Waits (sleeps)",
   "http.respond": "Sends an HTTP response", "trace.emit": "Writes a log/trace record",
+  "stream.write": "Writes to a stream", "stream.read": "Reads from a stream", "stream.close": "Closes a stream",
   "fs.open": "Opens a file inside its granted folder", "fs.read": "Reads a file", "fs.write": "Writes a file",
   "fs.close": "Closes a file", "fs.stat": "Looks at file info", "fs.list": "Lists a folder",
   "fs.remove": "Deletes a file", "fs.rename": "Renames a file", "fs.mkdir": "Creates a folder",
-  "fs.subdir": "Narrows access to a subfolder", "fs.sync": "Flushes a file to disk",
+  "fs.subdir": "Narrows access to a subfolder", "fs.sync": "Flushes a file to disk", "fs.root_close": "Gives up the folder",
   "net.connect": "Opens a network connection", "net.listen": "Listens for connections",
   "net.accept": "Accepts a connection", "net.resolve": "Looks up a hostname",
-  "net.restrict": "Narrows network access", "udp.send": "Sends a UDP packet", "udp.recv": "Receives a UDP packet",
+  "net.restrict": "Narrows network access", "net.scoped_connect": "Connects within a restricted network",
+  "net.scoped_close": "Closes a restricted connection",
+  "conn.read": "Reads from a connection", "conn.write": "Writes to a connection", "conn.close": "Closes a connection",
+  "listener.close": "Stops listening", "udp.send": "Sends a UDP packet", "udp.recv": "Receives a UDP packet",
+  "tls.connect": "Starts an encrypted connection", "tls.accept": "Accepts an encrypted connection",
+  "tls.read": "Reads encrypted data", "tls.write": "Writes encrypted data", "tls.close": "Closes an encrypted connection",
+  "crypto.random_bytes": "Makes random bytes", "crypto.sha256": "Hashes data (SHA-256)",
+  "ota.apply": "Applies a firmware update (the device decides whether to accept it)",
+  "env.get": "Reads an environment variable", "proc.spawn": "Starts another program",
+  "child.write": "Writes to a child program", "child.read": "Reads from a child program",
+  "child.close_stdin": "Closes a child program's input", "child.kill": "Stops a child program", "child.wait": "Waits for a child program to finish",
+  // channels and tasks (sched)
+  "chan.new": "Creates a channel (a send end and a receive end)", "chan.send": "Sends a message on a channel",
+  "chan.recv": "Waits for a message on a channel", "chan.tx_dup": "Copies a channel's send end",
+  "chan.rx_dup": "Copies a channel's receive end", "chan.tx_close": "Closes a channel's send end",
+  "chan.rx_close": "Closes a channel's receive end", "chan.send_after": "Sends a message after a delay (timer)",
+  "chan.new_t": "Creates a typed channel", "chan.send_t": "Sends a typed message on a channel",
+  "chan.recv_t": "Waits for a typed message on a channel", "chan.tx_dup_t": "Copies a typed channel's send end",
+  "chan.rx_dup_t": "Copies a typed channel's receive end", "chan.tx_close_t": "Closes a typed channel's send end",
+  "chan.rx_close_t": "Closes a typed channel's receive end", "chan.send_after_t": "Sends a typed message after a delay (timer)",
+  // watchers: the host sends into a channel when the outside world changes
+  "hw.gpio_watch_t": "Watches a GPIO pin and sends events on a channel",
+  "hw.touch_watch_t": "Watches the touch screen and sends events on a channel",
+  "stream.stdin_watch_t": "Watches typed input and sends it on a channel",
+  // hardware
+  "hw.gpio_set": "Sets a GPIO pin", "hw.gpio_get": "Reads a GPIO pin", "hw.pwm_set": "Sets a PWM output",
+  "hw.i2c_xfer": "Talks to an I2C device", "hw.spi_xfer": "Talks to an SPI device", "hw.tone_play": "Plays a tone",
+  "hw.led_write": "Writes LED colours", "hw.touch_read": "Reads the touch screen", "hw.fill_rect": "Fills a rectangle on the display",
+  "hw.draw_text": "Draws text on the display", "hw.file_read": "Reads a file from device storage",
+  "hw.file_write": "Writes a file to device storage",
 };
 function contractKey(id) {
-  const m = /^binaric\.([a-z0-9_]+)\.([a-z0-9_]+)\/(\d+)$/.exec(id || "");
+  // "binaric.fs.open/1"; typed channel / watcher contracts carry a "#<hash>" suffix (message type + arm).
+  const m = /^binaric\.([a-z0-9_]+)\.([a-z0-9_]+)\/(\d+)(?:#[0-9a-f]+)?$/.exec(id || "");
   return m ? { key: m[1] + "." + m[2], family: m[1], verb: m[2], version: m[3] } : null;
 }
 function describeContract(id) {
   const k = contractKey(id);
-  if (!k) return id;
-  return CONTRACT_TEXT[k.key] || (k.verb.replace(/_/g, " ") + " (" + k.family + ")");
+  if (!k) return id || "";
+  return own(CONTRACT_TEXT, k.key) || (k.verb.replace(/_/g, " ") + " (" + k.family + ")");
+}
+// Typed channel nodes (ChanTyped) are emitted as kind "bedrock" with `bedrock` = the op name and NO
+// contract_id (it depends on the message type). Rebuild the family from the op name.
+const WATCHER_FAMILY = { gpio_watch_t: "hw", touch_watch_t: "hw", stdin_watch_t: "stream" };
+function isTypedChan(n) { return n.kind === "bedrock" && !n.contract_id && /_t$/.test(n.bedrock || ""); }
+function nodeContract(n) {
+  if (n.contract_id) return n.contract_id;
+  if (isTypedChan(n)) { const fam = own(WATCHER_FAMILY, n.bedrock); return "binaric." + (fam || "chan") + "." + (fam ? n.bedrock : n.bedrock.replace(/^chan_/, "")) + "/1"; }
+  return n.bedrock ? "binaric.?." + n.bedrock + "/1" : "";
+}
+function isWatcher(n) { return n.kind === "bedrock" && !!own(WATCHER_FAMILY, n.bedrock); }
+function isHwNode(n) {
+  const eff = effectList(n.effect);
+  return n.kind === "bedrock" && (/^binaric\.hw\./.test(n.contract_id || "") || (n.bedrock === "gpio_watch_t" || n.bedrock === "touch_watch_t") || eff.includes("hw") || eff.includes("raw"));
+}
+function effectList(e) { return typeof e === "string" && e ? e.split(",").map(x => x.trim()).filter(Boolean) : []; }
+// A node's `effect` can be a comma list ("sched,hw"): colour by the most specific one.
+function primaryEffect(e) {
+  const l = effectList(e);
+  return l.find(x => x === "raw") || l.find(x => x !== "sched" && x !== "pure") || l[0] || "pure";
 }
 function effectColor(eff) {
-  return getComputedStyle(document.documentElement).getPropertyValue("--" + eff).trim() || "#94a3b8";
+  const name = /^[a-z_]+$/.test(eff || "") ? eff : "";
+  return (name && getComputedStyle(document.documentElement).getPropertyValue("--" + name).trim()) || "#94a3b8";
 }
-function capColor(res) { return CAP_FAMILY[res] ? effectColor(CAP_FAMILY[res]) : "#334155"; }
+function capColor(res) { const f = capFamily(res); return f ? effectColor(f) : "#334155"; }
 const short = h => (h ? h.slice(0, 8) : "unsaved");
 
 // ---------- tiny DOM helpers ------------------------------------------
@@ -189,11 +280,11 @@ function svg(tag, attrs, ...kids) {
   return e;
 }
 function effectChip(eff) {
-  return el("span", { class: "chip", style: "color:" + effectColor(eff), title: EFFECT_TEXT[eff] || eff },
-    el("span", { class: "dot" }), EFFECT_TEXT[eff] || eff);
+  return el("span", { class: "chip", style: "color:" + effectColor(eff), title: own(EFFECT_TEXT, eff) || eff },
+    el("span", { class: "dot" }), own(EFFECT_TEXT, eff) || eff);
 }
 function capChip(res) {
-  return el("span", { class: "chip", style: "color:" + capColor(res), title: CAP_TEXT[res] || res },
+  return el("span", { class: "chip", style: "color:" + capColor(res), title: capText(res) },
     el("span", { class: "dot" }), res);
 }
 function link(text, href) { return el("a", { class: "link", href }, text); }
@@ -215,10 +306,13 @@ function buildModel(doc) {
   for (const s of subs) {
     s.regionById = new Map(s.regions.map(r => [r.id, r]));
     s.nodeCount = s.regions.reduce((a, r) => a + r.nodes.length, 0);
-    s.bedrock = []; s.callSites = []; s.holes = [];
+    s.bedrock = []; s.callSites = []; s.holes = []; s.concurrency = { par: 0, spawn: 0 };
     for (const r of s.regions) for (const n of r.nodes) {
       if (n.kind === "bedrock") s.bedrock.push({ node: n, region: r.id });
-      if (n.kind === "call") s.callSites.push({ node: n, region: r.id });
+      // `spawn` is a call that doesn't wait: it becomes a (dashed) route of its own kind
+      if (n.kind === "call" || n.kind === "spawn") s.callSites.push({ node: n, region: r.id });
+      if (n.kind === "par") s.concurrency.par++;
+      if (n.kind === "spawn") s.concurrency.spawn++;
       if (n.kind === "hole") s.holes.push({ node: n, region: r.id });
     }
     s.effects = s.derived_effect_names && s.derived_effects !== null ? s.derived_effect_names : s.declared_effect_names;
@@ -229,8 +323,9 @@ function buildModel(doc) {
     for (const cs of s.callSites) {
       const t = byHash.get(cs.node.call_target);
       if (!t) continue;
-      let r = s.routesOut.get(t.key);
-      if (!r) { r = { from: s, to: t, count: 0, cargo: new Set() }; s.routesOut.set(t.key, r); }
+      const spawn = cs.node.kind === "spawn", rk = t.key + (spawn ? ":spawn" : "");
+      let r = s.routesOut.get(rk);
+      if (!r) { r = { from: s, to: t, count: 0, cargo: new Set(), spawn }; s.routesOut.set(rk, r); }
       r.count++;
       for (const p of cs.node.inputs || []) if (p.is_linear) r.cargo.add(p.cap_resource || "linear");
       if (!t.callers.includes(s)) t.callers.push(s);
@@ -252,16 +347,17 @@ function buildModel(doc) {
   const roots = subs.filter(s => s.is_root);
   const rootInfo = roots.map(s => {
     const imp = doc.bundle && doc.bundle.roots.find(r => r.hash === s.hash);
-    if (imp) return { sub: s, contracts: imp.imports.contracts, caps: imp.imports.entry_caps, effects: s.effects };
+    const concOf = () => { const c = { par: 0, spawn: 0 }; const sn = new Set(); (function w(x) { if (sn.has(x.key)) return; sn.add(x.key); c.par += x.concurrency.par; c.spawn += x.concurrency.spawn; x.routesOut.forEach(r => w(r.to)); })(s); return c; };
+    if (imp) return { sub: s, contracts: imp.imports.contracts, caps: imp.imports.entry_caps, effects: s.effects, conc: concOf() };
     const contracts = new Set(); const seen = new Set();
     (function walk(x) {
       if (seen.has(x.key)) return; seen.add(x.key);
-      x.bedrock.forEach(b => b.node.contract_id && contracts.add(b.node.contract_id));
+      x.bedrock.forEach(b => { const c = nodeContract(b.node); if (c) contracts.add(c); });
       x.routesOut.forEach(r => walk(r.to));
     })(s);
     const body = s.regionById.get(s.body_region);
     const caps = body ? body.args.filter(p => p.cap_resource).map(p => p.cap_resource) : [];
-    return { sub: s, contracts: [...contracts].sort(), caps, effects: s.effects };
+    return { sub: s, contracts: [...contracts].sort(), caps, effects: s.effects, conc: concOf() };
   });
   return { subs, byHash, byKey, roots, rootInfo };
 }
@@ -354,8 +450,13 @@ function renderHeader(route) {
 function renderLegend(view) {
   const lg = document.getElementById("legend"); lg.replaceChildren(); lg.hidden = false;
   const present = new Set(); M.subs.forEach(s => s.effects.forEach(e => present.add(e)));
-  EFFECTS.filter(e => present.has(e)).forEach(e => lg.append(effectChip(e)));
+  const ordered = [...EFFECTS.filter(e => present.has(e)), ...[...present].filter(e => !EFFECTS.includes(e)).sort()];
+  ordered.forEach(e => lg.append(effectChip(e)));
   lg.append(el("span", { class: "chip", style: "color:var(--pure)" }, el("span", { class: "dot" }), "Pure (touches nothing)"));
+  const hasSpawn = M.subs.some(s => s.concurrency.spawn), hasPar = M.subs.some(s => s.concurrency.par);
+  if (view === "galaxy" && hasSpawn) lg.append(el("span", { class: "chip", style: "color:var(--sched)" }, "┄┄ dashed route = detached task (spawn)"));
+  if (view === "planet" && hasSpawn) lg.append(el("span", { class: "chip", style: "color:var(--sched)" }, "dashed box = spawn (detached task)"));
+  if (view === "planet" && hasPar) lg.append(el("span", { class: "chip", style: "color:var(--sched)" }, "∥ par = branches run concurrently"));
   document.getElementById("hint").textContent = view === "galaxy"
     ? "Click a function to inspect · double-click to open · scroll to zoom · F to fit"
     : "Thick colored wires carry capabilities · click a node · Esc to go back · F to fit";
@@ -387,15 +488,16 @@ function renderGalaxy(route) {
     const ra = planetRadius(r.from), rb = planetRadius(r.to);
     const x1 = a.x + ra, y1 = a.y, x2 = b.x - rb, y2 = b.y, mx = (x1 + x2) / 2;
     const hot = selKey && (r.from.key === selKey || r.to.key === selKey);
-    routeLayer.append(svg("path", { class: "route" + (hot ? " hot" : ""), d: `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`, "marker-end": "url(#arrow)" }));
+    routeLayer.append(svg("path", { class: "route" + (r.spawn ? " spawn" : "") + (hot ? " hot" : ""), d: `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`, "marker-end": "url(#arrow)" },
+      svg("title", {}, r.spawn ? "spawn: starts a detached task and does not wait for it" : "call")));
     // cargo chips at midpoint
     const cargo = [...r.cargo];
     const cy = (y1 + y2) / 2 - 14;
     const tag = svg("g", { "data-ax": mx, "data-ay": cy });
-    if (r.count > 1 && hot) tag.append(svg("text", { x: 0, y: -6, "text-anchor": "middle", class: "planet-sub" }, `×${r.count} call sites`));
+    if ((r.count > 1 || r.spawn) && hot) tag.append(svg("text", { x: 0, y: -6, "text-anchor": "middle", class: "planet-sub" }, (r.spawn ? "spawn " : "") + `×${r.count} ` + (r.spawn ? "sites" : "call sites")));
     cargo.forEach((c, i) => {
       tag.append(svg("g", { transform: `translate(${-(cargo.length * 58) / 2 + i * 58},0)` },
-        svg("title", {}, "carries " + c + ": " + (CAP_TEXT[c] || "")),
+        svg("title", {}, "carries " + c + ": " + capText(c)),
         svg("rect", { width: 54, height: 18, rx: 9, fill: "#fff", stroke: capColor(c), "stroke-width": 1.5 }),
         svg("text", { x: 27, y: 12.5, "text-anchor": "middle", "font-size": 10.5, fill: capColor(c) }, c)));
     });
@@ -419,7 +521,7 @@ function renderGalaxy(route) {
         const d = effs.length === 1
           ? `M${rr},0 A${rr},${rr} 0 1 1 ${-rr},0 A${rr},${rr} 0 1 1 ${rr},0`
           : `M${rr * Math.cos(a0)},${rr * Math.sin(a0)} A${rr},${rr} 0 ${large} 1 ${rr * Math.cos(a1)},${rr * Math.sin(a1)}`;
-        g.append(svg("path", { d, fill: "none", stroke: effectColor(e), "stroke-width": 6, "stroke-linecap": "round" }, svg("title", {}, EFFECT_TEXT[e])));
+        g.append(svg("path", { d, fill: "none", stroke: effectColor(e), "stroke-width": 6, "stroke-linecap": "round" }, svg("title", {}, own(EFFECT_TEXT, e) || e)));
       });
     }
     if (s.is_root) g.append(svg("g", { "data-ax": 0, "data-ay": -R - 10 },
@@ -455,6 +557,13 @@ function renderSideGalaxy(sel) {
       if (!ri.contracts.length && !ri.caps.length) {
         card.append(el("p", {}, "Pure: it only computes. It can't touch the terminal, files, network or anything else."));
       } else {
+        card.append(el("h3", {}, "Touches"));
+        card.append(el("div", { class: "chips" }, ri.effects.length ? ri.effects.map(effectChip) : el("span", { class: "note" }, "nothing")));
+        if (ri.effects.includes("raw")) card.append(el("div", { class: "callout" }, "Raw hardware access: this app can read or write device memory and ports directly, which bypasses the capability safety model. Only run it if you fully trust it."));
+        else if (ri.effects.includes("hw")) card.append(el("div", { class: "callout" }, "Hardware: this app can change things in the physical world (pins, display, sound, LEDs) or listen to buttons and touch. Check the pins and peripherals it asks for below."));
+        if (ri.conc.spawn || ri.conc.par) card.append(el("p", { class: "note" },
+          (ri.conc.spawn ? `Starts ${ri.conc.spawn} detached background task${ri.conc.spawn > 1 ? "s" : ""} (spawn). ` : "") +
+          (ri.conc.par ? `Runs ${ri.conc.par} concurrent fork-join block${ri.conc.par > 1 ? "s" : ""} (par).` : "")));
         card.append(el("h3", {}, "Needs from the host to start"));
         card.append(el("div", { class: "chips" }, ri.caps.length ? ri.caps.map(capChip) : el("span", { class: "note" }, "nothing")));
         card.append(el("h3", {}, "Can do"));
@@ -491,18 +600,21 @@ function subgraphSummary(s) {
   if (s.bedrock.length) {
     out.push(el("h3", {}, "Host calls"));
     out.push(el("ul", { class: "plain" }, s.bedrock.map(b => el("li", {},
-      link(describeContract(b.node.contract_id), `#/p/${s.key}/r${b.region}/n${b.node.id}`),
-      lawBadge(b.node.cap_law), el("div", { class: "note mono" }, b.node.contract_id)))));
+      link(describeContract(nodeContract(b.node)), `#/p/${s.key}/r${b.region}/n${b.node.id}`),
+      lawBadge(b.node.cap_law), el("div", { class: "note mono" }, nodeContract(b.node))))));
   }
-  const outR = [...s.routesOut.values()];
-  if (outR.length) {
-    out.push(el("h3", {}, "Calls"));
-    out.push(el("ul", { class: "plain" }, outR.map(r => el("li", {}, link(r.to.display, "#/g/" + r.to.key),
+  const routeList = (title, list) => {
+    if (!list.length) return;
+    out.push(el("h3", {}, title));
+    out.push(el("ul", { class: "plain" }, list.map(r => el("li", {}, link(r.to.display, "#/g/" + r.to.key),
       r.count > 1 ? ` (×${r.count})` : "", " ",
       r.cargo.size ? el("span", { class: "chips", style: "display:inline-flex" }, [...r.cargo].map(capChip)) : el("span", { class: "note" }, "no capabilities passed")))));
-  }
+  };
+  const outR = [...s.routesOut.values()];
+  routeList("Calls", outR.filter(r => !r.spawn));
+  routeList("Spawns (detached tasks)", outR.filter(r => r.spawn));
   if (s.callers.length) {
-    out.push(el("h3", {}, "Called by"));
+    out.push(el("h3", {}, "Called or spawned by"));
     out.push(el("ul", { class: "plain" }, s.callers.map(c => el("li", {}, link(c.display, "#/g/" + c.key)))));
   }
   const d = el("details", {}, el("summary", {}, "Show text form (s-expression)"), el("pre", { class: "sexpr" }, s.sexpr || ""));
@@ -520,13 +632,17 @@ function lawBadge(law) {
 const P = { NODE_H: 34, GAP_X: 22, GAP_Y: 46, PAD: 16, HEAD: 22, PORT: 20, CHILD_TOP: 28 };
 const textW = t => Math.ceil(String(t).length * 7) + 22;
 const ROLE_TEXT = { body: null, gamma_false: "if NO", gamma_true: "if YES", theta_body: "↻ loop body (repeats while first result is true)" };
+const hwInstance = n => { const m = /\s([a-z0-9_]+:\d+)$/.exec(n.label || ""); return m ? m[1] : null; };
 
 function nodeLabel(n) {
   switch (n.kind) {
     case "const": return n.lit_kind === "str" ? `"${n.lit_value}"` : n.lit_kind === "bytes" ? bytesText(n.lit_value) : String(n.lit_value);
     case "prim": return n.prim;
-    case "bedrock": return describeContract(n.contract_id);
+    case "bedrock": { const inst = hwInstance(n); return describeContract(nodeContract(n)) + (inst ? " · " + inst : ""); }
     case "call": return "→ " + (n.call_target_name || "#" + (n.call_target || "").slice(0, 8));
+    case "spawn": return "⇢ spawn " + (n.call_target_name || "#" + (n.call_target || "").slice(0, 8));
+    case "par": return "∥ par · " + n.child_regions.length + " branches (concurrent, joins at end)";
+    case "seq": return "seq · order barrier (" + n.inputs.length + ")";
     case "gamma": return "if / else";
     case "theta": return "loop";
     case "match": return n.label;
@@ -546,8 +662,11 @@ function nodeStyle(n) {
   switch (n.kind) {
     case "const": return { fill: "#f8fafc", stroke: "#cbd5e1" };
     case "prim": return { fill: "#ffffff", stroke: "#94a3b8" };
-    case "bedrock": { const c = effectColor(n.effect); return { fill: "#ffffff", stroke: c, sw: 2.5, ink: c }; }
+    case "bedrock": { const c = effectColor(primaryEffect(n.effect)); return { fill: isHwNode(n) ? "#f0fdf4" : "#ffffff", stroke: c, sw: 2.5, ink: c }; }
     case "call": return { fill: "#eef2ff", stroke: "#6366f1", sw: 2, ink: "#3730a3" };
+    case "spawn": { const c = effectColor("sched"); return { fill: "#ecfeff", stroke: c, sw: 2, dash: "6 4", ink: "#155e75" }; }
+    case "par": { const c = effectColor("sched"); return { fill: "rgba(236,254,255,.75)", stroke: c, sw: 2, ink: "#155e75" }; }
+    case "seq": return { fill: "#f1f5f9", stroke: "#64748b", sw: 1.5, dash: "2 3" };
     case "hole": return { fill: "#fff1f2", stroke: "#e11d48", dash: "5 4", ink: "#be123c" };
     case "gamma": case "theta": case "match": return { fill: "rgba(241,245,249,.6)", stroke: "#94a3b8" };
     default: return { fill: "#ffffff", stroke: "#94a3b8" };
@@ -563,6 +682,19 @@ function constText(n) {
   const t = n.lit_kind === "str" ? `"${v}"` : n.lit_kind === "bytes" ? bytesText(v).replace(/ \(bytes\)$/, "") : String(v);
   return t.length > 18 ? t.slice(0, 17) + "…" : t;
 }
+// Small pills drawn on a node's top-right corner: what kind of host contract this is.
+function nodeBadges(n) {
+  const out = [];
+  if (n.kind === "spawn") out.push({ text: "detached", color: effectColor("sched"), title: "Runs on its own; the caller does not wait" });
+  if (n.kind === "bedrock") {
+    if (isTypedChan(n)) out.push({ text: isWatcher(n) ? "watcher" : "typed chan", color: effectColor("sched"),
+      title: isWatcher(n) ? "The host sends an event into a channel when the outside world changes" : "Channel carrying a typed message" });
+    const eff = effectList(n.effect);
+    if (isHwNode(n)) out.push(eff.includes("raw") ? { text: "RAW", color: effectColor("raw"), title: "Raw hardware access" } : { text: "hw", color: effectColor("hw"), title: "Touches physical hardware" });
+  }
+  return out;
+}
+const badgesW = n => nodeBadges(n).reduce((a, b) => a + b.text.length * 6 + 14, 0);
 function layoutRegion(s, rid) {
   const region = s.regionById.get(rid);
   const items = new Map();
@@ -585,7 +717,7 @@ function layoutRegion(s, rid) {
       w = Math.max(w, textW(nodeLabel(n)) + 2 * P.PAD, inputsW(n));
     } else {
       const label = nodeLabel(n).length > 38 ? nodeLabel(n).slice(0, 36) + "…" : nodeLabel(n);
-      w = Math.max(90, textW(label), n.outputs.length * 16 + 16, inputsW(n));
+      w = Math.max(90, textW(label) + badgesW(n), n.outputs.length * 16 + 16, inputsW(n));
       h = P.NODE_H;
     }
     items.set(n.id, { node: n, w, h, children, layer: 0 });
@@ -622,7 +754,9 @@ function layoutRegion(s, rid) {
 function renderRegion(s, L, parent, depth, sel) {
   const g = svg("g");
   parent.append(g);
-  const role = L.region.role === "match_arm" ? "arm " + L.region.arm_index : ROLE_TEXT[L.region.role];
+  const role = L.region.role === "match_arm" ? "arm " + L.region.arm_index
+    : L.region.role === "par_branch" ? "branch " + L.region.arm_index + " ∥"
+    : own(ROLE_TEXT, L.region.role);
   g.append(svg("rect", { width: L.w, height: L.h, rx: 12, fill: depth % 2 ? "#ffffff" : "#f8fafc", stroke: "#cbd5e1", "stroke-dasharray": depth ? "0" : "0" }));
   g.append(svg("text", { x: 10, y: 15, class: "region-title" }, depth === 0 ? "function " + s.display : (role || L.region.role)));
   // region ports
@@ -654,16 +788,25 @@ function renderRegion(s, L, parent, depth, sel) {
     const n = it.node, st = nodeStyle(n);
     const isSel = sel && sel.region === L.region.id && sel.node === n.id;
     const ng = svg("g", { class: "node", transform: `translate(${it.x},${it.y})` });
-    ng.append(svg("title", {}, n.label + (n.contract_id ? "\n" + n.contract_id : "")));
+    ng.append(svg("title", {}, n.label + (nodeContract(n) ? "\n" + nodeContract(n) : "") + (n.kind === "par" ? "\nBranches run concurrently and join when all have finished." : "") + (n.kind === "spawn" ? "\nDetached task: runs on its own, the caller does not wait." : "")));
     ng.append(svg("rect", { width: it.w, height: it.h, rx: it.children.length ? 10 : 8, fill: st.fill, stroke: isSel ? "#2563eb" : st.stroke,
       "stroke-width": isSel ? 3.5 : (st.sw || 1.5), "stroke-dasharray": st.dash || null }));
     const label = nodeLabel(n).length > 38 && !it.children.length ? nodeLabel(n).slice(0, 36) + "…" : nodeLabel(n);
-    ng.append(svg("text", { x: it.children.length ? 12 : it.w / 2, y: it.children.length ? 18 : it.h / 2 + 4,
-      "text-anchor": it.children.length ? "start" : "middle", fill: st.ink || "#334155", "font-weight": it.children.length || n.kind === "call" ? 650 : 400 }, label));
+    const bw0 = it.children.length ? 0 : badgesW(n);
+    ng.append(svg("text", { x: it.children.length ? 12 : bw0 + (it.w - bw0) / 2, y: it.children.length ? 18 : it.h / 2 + 4,
+      "text-anchor": it.children.length ? "start" : "middle", fill: st.ink || "#334155", "font-weight": it.children.length || n.kind === "call" || n.kind === "spawn" ? 650 : 400 }, label));
+    let bx = 6;
+    for (const b of nodeBadges(n)) {
+      const bw = b.text.length * 6 + 10;
+      ng.append(svg("g", { transform: `translate(${bx},${it.h / 2 - 7})` }, svg("title", {}, b.title),
+        svg("rect", { width: bw, height: 14, rx: 7, fill: b.color }),
+        svg("text", { x: bw / 2, y: 10.5, "text-anchor": "middle", "font-size": 9.5, fill: "#fff", "font-weight": 700 }, b.text)));
+      bx += bw + 4;
+    }
     n.inputs.forEach((p, i) => { const x = it.w * (i + 1) / (n.inputs.length + 1); ng.append(svg("circle", { cx: x, cy: 0, r: p.is_linear ? 4 : 2.8, fill: p.is_linear ? capColor(p.cap_resource) : "#94a3b8" })); });
     n.outputs.forEach((p, i) => { const x = it.w * (i + 1) / (n.outputs.length + 1); ng.append(svg("circle", { cx: x, cy: it.h, r: p.is_linear ? 4 : 2.8, fill: p.is_linear ? capColor(p.cap_resource) : "#94a3b8" })); });
     ng.addEventListener("click", e => { e.stopPropagation(); if (!wasDrag()) go(`#/p/${s.key}/r${L.region.id}/n${n.id}`); });
-    if (n.kind === "call") ng.addEventListener("dblclick", e => { e.stopPropagation(); const t = M.byHash.get(n.call_target); if (t) go("#/p/" + t.key); });
+    if (n.kind === "call" || n.kind === "spawn") ng.addEventListener("dblclick", e => { e.stopPropagation(); const t = M.byHash.get(n.call_target); if (t) go("#/p/" + t.key); });
     g.append(ng);
     // child regions inside structured nodes
     let cx = it.x + P.PAD;
@@ -702,12 +845,15 @@ function nodeDetails(s, rid, nid) {
   out.push(el("h2", {}, nodeLabel(n)));
   out.push(el("p", { class: "note" }, kindText(n)));
   if (n.kind === "bedrock") {
-    out.push(el("p", {}, el("span", { class: "mono" }, n.contract_id), lawBadge(n.cap_law)));
-    out.push(el("div", { class: "chips" }, effectChip(n.effect)));
+    out.push(el("p", {}, el("span", { class: "mono" }, nodeContract(n)), lawBadge(n.cap_law)));
+    out.push(el("p", { class: "note mono", style: "word-break:break-all" }, n.label));
+    out.push(el("div", { class: "chips" }, effectList(n.effect).map(effectChip)));
   }
-  if (n.kind === "call") {
+  if (n.kind === "spawn") out.push(el("div", { class: "chips" }, effectList(n.effect).map(effectChip)));
+  if (n.kind === "call" || n.kind === "spawn") {
     const t = M.byHash.get(n.call_target);
     out.push(el("p", {}, t ? el("button", { onclick: () => go("#/p/" + t.key) }, "Go to " + t.display + " →") : "Target not in this graph."));
+    if (n.kind === "spawn") out.push(el("p", { class: "note" }, "The first input is the Cap<Sched> that allows starting tasks; the rest are the task's arguments. The result says whether the task started."));
   }
   if (n.kind === "const") out.push(el("pre", { class: "sexpr" }, n.lit_kind + ": " + n.lit_value + (n.lit_kind === "bytes" ? "\n= " + bytesText(n.lit_value) : "")));
   const ports = (title, list) => list.length ? [el("h3", {}, title), el("ul", { class: "plain" }, list.map(p =>
@@ -719,14 +865,21 @@ function nodeDetails(s, rid, nid) {
   return out;
 }
 function kindText(n) {
-  return {
+  return own({
     const: "A fixed value.", prim: "A built-in operation (pure: no side effects).",
-    bedrock: "A call into the host: this is where the program touches the outside world.",
-    call: "Calls another function in this app. Double-click it to go there.",
+    bedrock: isTypedChan(n)
+      ? (isWatcher(n) ? "An event source: the host watches something outside (a pin, the touch screen, typed input) and sends events into a typed channel. Needs the scheduler capability."
+        : "A typed channel operation (messages are a declared type, not raw bytes). Tasks talk to each other through these.")
+      : isHwNode(n) ? "A call into the host's hardware: this is where the program affects or reads the physical world (pins, display, sound, sensors)."
+      : "A call into the host: this is where the program touches the outside world.",
+    call: "Calls another function in this app and waits for it. Double-click it to go there.",
+    spawn: "Starts another function as a detached background task and carries on without waiting. Needs the scheduler capability (Cap<Sched>). Results come back through channels. Double-click it to go to the task.",
+    par: "Fork-join: runs all its branches at the same time and continues once every branch has finished. Branches use disjoint inputs, so they can't interfere.",
+    seq: "An ordering barrier: it hands back its inputs only once all of them exist, so whatever uses an output runs after whatever produced any input. It computes nothing.",
     gamma: "Chooses one of two branches.", theta: "Repeats its body until told to stop.",
     match: "Chooses an arm based on which kind of value it got.", inject: "Wraps a value as one specific case of a choice type.",
     hole: "Unfinished: something still needs to be plugged in here.",
-  }[n.kind] || n.kind;
+  }, n.kind) || n.kind;
 }
 function renderSideMessage(msg) { const side = document.getElementById("side"); side.replaceChildren(el("p", {}, msg)); }
 

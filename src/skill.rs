@@ -367,6 +367,12 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
     }
     out.push('\n');
 
+    if allowed(EffectMask::FS, filter) {
+        out.push_str(
+            "Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error.\n\n",
+        );
+    }
+
     if allowed(EffectMask::HW, filter) {
         out.push_str("## Peripheral\n\n");
         out.push_str("| contract | name | cap | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");

@@ -76,7 +76,7 @@ fn run_cli() -> Result<(), String> {
         }
         Some("run") => {
             let path = args.get(2).ok_or_else(|| {
-                "usage: binaric run <file.sexpr> [--store <dir>] [args...]  OR  binaric run <file.bnr> [--root <name>] [grants...] [args...]".to_string()
+                "usage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [args...]  OR  binaric run <file.bnr> [--root <name>] [grants...] [args...]".to_string()
             })?;
             cmd_run(path, &args[3..])
         }
@@ -120,7 +120,7 @@ fn usage() -> String {
         "usage:",
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
-        "  binaric run <file.sexpr> [--store <dir>] [args...]",
+        "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [args...]",
         "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
         "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
@@ -683,7 +683,32 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         return cmd_run_bundle(&raw, rest);
     }
 
-    let (store_dir, pos_args) = split_optional_store(rest)?;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut fs_root: Option<PathBuf> = None;
+    let mut pos_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--store" => {
+                let dir = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "--store requires a directory path".to_string())?;
+                store_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--fs-root" => {
+                let dir = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "--fs-root requires a directory path".to_string())?;
+                fs_root = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            _ => {
+                pos_args.push(rest[i].clone());
+                i += 1;
+            }
+        }
+    }
     let effective_store = match store_dir {
         Some(dir) => Some(dir),
         None if Path::new(".binaric").exists() => Some(PathBuf::from(".binaric")),
@@ -740,7 +765,7 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
             .map(|t| binaric::sexpr::format_type(t))
             .collect();
         return Err(format!(
-            "argument count mismatch for '{path}': got {} arg(s); expected {} non-cap arg(s) [{}] or all {} arg(s) [{}]\nusage: binaric run <file.sexpr> [--store <dir>] [args...]",
+            "argument count mismatch for '{path}': got {} arg(s); expected {} non-cap arg(s) [{}] or all {} arg(s) [{}]\nusage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [args...]",
             pos_args.len(),
             non_cap_types.len(),
             expected_non_cap.join(" "),
@@ -749,14 +774,29 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         ));
     };
 
-    let mut host = RecordingHost::default();
-    let results = match &store_opt {
-        Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, DEFAULT_FUEL),
-        None => exec(&committed, host_args, &mut host, DEFAULT_FUEL),
-    }
-    .map_err(|e| e.to_string())?;
+    let (lines, results) = if let Some(dir) = fs_root {
+        let mut host = OsHost::with_fs_root(dir);
+        let results = match &store_opt {
+            Some(store) => {
+                exec_with_resolver(&committed, host_args, &mut host, store, DEFAULT_FUEL)
+            }
+            None => exec(&committed, host_args, &mut host, DEFAULT_FUEL),
+        }
+        .map_err(|e| e.to_string())?;
+        (std::mem::take(&mut host.lines), results)
+    } else {
+        let mut host = RecordingHost::default();
+        let results = match &store_opt {
+            Some(store) => {
+                exec_with_resolver(&committed, host_args, &mut host, store, DEFAULT_FUEL)
+            }
+            None => exec(&committed, host_args, &mut host, DEFAULT_FUEL),
+        }
+        .map_err(|e| e.to_string())?;
+        (host.lines, results)
+    };
 
-    for line in &host.lines {
+    for line in &lines {
         println!("{line}");
     }
     eprintln!("results={results:?}");

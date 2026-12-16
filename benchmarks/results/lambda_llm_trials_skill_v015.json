@@ -1,0 +1,153 @@
+{
+  "methodology": {
+    "fast_tier_all_same_model": true,
+    "lite_tier_all_same_model": true,
+    "sandbox_isolation": "Dedicated workspace per arm under /tmp; zero repo source access.",
+    "token_definitions": {
+      "turn1_system_input_tokens": "Initial uncached prompt + system instructions on Turn 1",
+      "task_delta_input_tokens": "Fresh uncached input tokens on Turns 2..K (tool outputs & edits)",
+      "round_trip_work_tokens": "task_delta_input_tokens + output_tokens",
+      "cache_read_tokens": "Prompt-cached prefix tokens reused across turns"
+    }
+  },
+  "arms": [
+    {
+      "tier": "fast_tier",
+      "trial": "trial_d",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 10,
+      "turns_to_pass": 6,
+      "total_tool_calls": 14,
+      "work_tool_calls": 13,
+      "turn1_system_input_tokens": 18703,
+      "task_delta_input_tokens": 101622,
+      "total_fresh_input_tokens": 120325,
+      "cache_read_tokens": 250989,
+      "output_tokens": 10251,
+      "round_trip_work_tokens": 111873,
+      "wall_seconds": 48.0,
+      "guide_bytes": 22457,
+      "guide_est_tokens": 5614
+    },
+    {
+      "tier": "fast_tier",
+      "trial": "trial_e",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 11,
+      "turns_to_pass": 9,
+      "total_tool_calls": 14,
+      "work_tool_calls": 13,
+      "turn1_system_input_tokens": 18697,
+      "task_delta_input_tokens": 43080,
+      "total_fresh_input_tokens": 61777,
+      "cache_read_tokens": 418789,
+      "output_tokens": 9501,
+      "round_trip_work_tokens": 52581,
+      "wall_seconds": 52.0,
+      "guide_bytes": 22742,
+      "guide_est_tokens": 5686
+    },
+    {
+      "tier": "fast_tier",
+      "trial": "trial_f",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 13,
+      "turns_to_pass": 10,
+      "total_tool_calls": 16,
+      "work_tool_calls": 15,
+      "turn1_system_input_tokens": 18707,
+      "task_delta_input_tokens": 44349,
+      "total_fresh_input_tokens": 63056,
+      "cache_read_tokens": 445177,
+      "output_tokens": 9168,
+      "round_trip_work_tokens": 53517,
+      "wall_seconds": 56.0,
+      "guide_bytes": 22457,
+      "guide_est_tokens": 5614
+    },
+    {
+      "tier": "lite_tier",
+      "trial": "trial_d",
+      "arm": "binaric",
+      "verified_pass": true,
+      "turns": 22,
+      "turns_to_pass": 20,
+      "total_tool_calls": 21,
+      "work_tool_calls": 20,
+      "turn1_system_input_tokens": 18185,
+      "task_delta_input_tokens": 81461,
+      "total_fresh_input_tokens": 99646,
+      "cache_read_tokens": 679932,
+      "output_tokens": 18587,
+      "round_trip_work_tokens": 100048,
+      "wall_seconds": 49.0,
+      "guide_bytes": 22457,
+      "guide_est_tokens": 5614
+    },
+    {
+      "tier": "lite_tier",
+      "trial": "trial_e",
+      "arm": "binaric",
+      "verified_pass": false,
+      "turns": 58,
+      "turns_to_pass": null,
+      "total_tool_calls": 57,
+      "work_tool_calls": 56,
+      "turn1_system_input_tokens": 18189,
+      "task_delta_input_tokens": 181510,
+      "total_fresh_input_tokens": 199699,
+      "cache_read_tokens": 2589887,
+      "output_tokens": 11207,
+      "round_trip_work_tokens": 192717,
+      "wall_seconds": 62.0,
+      "verify_failure": "FAIL public_01 /health: error: failed to open target 'public_01' (not a readable file or store target)",
+      "guide_bytes": 22742,
+      "guide_est_tokens": 5686
+    }
+  ],
+  "deployed_runtime_fast_tier": [
+    {
+      "trial": "trial_d",
+      "arm": "binaric",
+      "http_cold_boot": {
+        "runs": 5,
+        "min_ms": 4.46,
+        "median_ms": 4.536,
+        "p95_ms": 4.635,
+        "max_ms": 4.635
+      },
+      "server_peak_rss_kb": {
+        "runs": 3,
+        "median_kb": 7272,
+        "min_kb": 7016,
+        "max_kb": 7272
+      },
+      "birc_total_exec_bytes": 1314,
+      "cbom_subgraphs": 4,
+      "cbom_policy": "PASS"
+    },
+    {
+      "trial": "trial_f",
+      "arm": "binaric",
+      "http_cold_boot": {
+        "runs": 5,
+        "min_ms": 3.263,
+        "median_ms": 3.523,
+        "p95_ms": 3.671,
+        "max_ms": 3.671
+      },
+      "server_peak_rss_kb": {
+        "runs": 3,
+        "median_kb": 6756,
+        "min_kb": 6632,
+        "max_kb": 6760
+      },
+      "birc_total_exec_bytes": 963,
+      "cbom_subgraphs": 1,
+      "cbom_policy": "PASS"
+    }
+  ]
+}

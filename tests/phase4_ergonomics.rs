@@ -529,3 +529,56 @@ fn v06_hello_loop_hash_pinned() {
         "a78475f00a4f3c3c60001a0310b92c5079c813d8bba8d4ec29a908d203d4671e"
     );
 }
+
+#[test]
+fn binaric_run_sexpr_with_fs_root_reads_real_file() {
+    let tmp = TempDir::new("sexpr_fs_root");
+    let fs_dir = tmp.path.join("root");
+    std::fs::create_dir_all(&fs_dir).unwrap();
+    std::fs::write(fs_dir.join("hello.txt"), b"hello-fs").unwrap();
+
+    let sexpr_path = tmp.path.join("read_hello.sexpr");
+    let src = r#"(program [fs] ((%root (cap fs_root))) -> ((cap fs_root) bool str (sum () ((cap file) i64)))
+  (%fname_s (const str "hello.txt"))
+  (%fname (prim str_as_bytes %fname_s))
+  (%mode_r (const i64 1))
+  ((%root1 %open_res) (bedrock fs_open %root %fname %mode_r))
+  ((%ok %text %close_sum)
+    (match %open_res
+      (arm 0 (%f)
+        (%n (const i64 64))
+        ((%f1 %rok %data %err) (bedrock fs_read %f %n))
+        (%cs (bedrock fs_close %f1))
+        ((%utf_ok %s) (prim str_from_bytes %data))
+        (%all_ok (prim and %rok %utf_ok))
+        (results %all_ok %s %cs))
+      (arm 1 (%errno)
+        (%fl (const bool false))
+        (%empty (const str ""))
+        (%fake_close (inject (sum () ((cap file) i64)) 0))
+        (results %fl %empty %fake_close))))
+  (results %root1 %ok %text %close_sum))
+"#;
+    std::fs::write(&sexpr_path, src).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_binaric");
+    let out = Command::new(bin)
+        .args([
+            "run",
+            sexpr_path.to_str().unwrap(),
+            "--fs-root",
+            fs_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "binaric run --fs-root failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Bool(true)") && stderr.contains("Str(\"hello-fs\")"),
+        "unexpected results in stderr: {stderr}"
+    );
+}

@@ -35,19 +35,19 @@ Syntax rules:
 
 Workflow:
 1. Author `<name>.sexpr` using one of the two shapes above (never JavaScript/Python/Rust; run `binaric skill --effects io` or `--effects pure` for a shorter filtered inventory).
-2. Validate or run directly: `binaric check <name>.sexpr` and `binaric run <name>.sexpr [--store <dir>] [args...]` (both auto-read `.binaric` if present; non-cap args can be passed directly with caps auto-supplied). `@name` callees resolve from the store at check/put time, so file-by-file authoring must `binaric store put` callees **before** checking or storing callers (bottom-up), or place `.sexpr` files in a directory and use `binaric project import-dir <dir>` to resolve the call DAG automatically. On rejection, inspect `{reason, legal_ops, legal_sources}` and fix the graph — do not rewrite from scratch or switch languages.
-3. Store & run: `binaric store put <name>.sexpr --name <name>` (re-putting an existing name silently rebinds it; use `store propagate` to update callers), then `binaric store run <name> stdout` (for `(cap stdout)`) or `binaric store run <name> 21`. Positional CLI arg parsing: `i64`, `bool` (`true`/`false`), `str` (raw, no quote stripping — e.g. `$'\t foo \n'`), and `bytes` (`0x<hex>`, `#x"<hex>"`, or UTF-8). `store run` prints `Str(...)` results with Rust `Debug` escaping (`\u{1b}`, `\u{2028}`).
+2. Validate or run directly: `binaric check <name>.sexpr` and `binaric run <name>.sexpr [--store <dir>] [--fs-root <dir>] [args...]` (both auto-read `.binaric` if present; non-cap args can be passed directly with caps auto-supplied). `.sexpr` runs use the in-memory `RecordingHost` by default or `OsHost` when `--fs-root <dir>` is passed (for other OS host grants such as `--allow-crypto`, `--allow-net`, or `--allow-sched`, export a `.bnr` bundle with `store export` or `project build` and run `binaric run <file.bnr> ...`). `@name` callees resolve from the store at check/put time, so file-by-file authoring must `binaric store put` callees **before** checking or storing callers (bottom-up), or place `.sexpr` files in a directory and use `binaric project import-dir <dir>` to resolve the call DAG automatically. On rejection, inspect `{reason, legal_ops, legal_sources}` and fix the graph — do not rewrite from scratch or switch languages.
+3. Store & run: `binaric store put <name>.sexpr --name <name>` (re-putting an existing name silently rebinds it; use `store propagate` to update callers), then `binaric store run <name> stdout` (for `(cap stdout)`) or `binaric store run <name> 21`. `store run` executes on an in-memory host where derived caps such as `(cap key:hmac_sha256)` are not pre-populated from CLI placeholders — test them via a wrapper that mints them with `keygen_*` from `(cap key_rng)`. Positional CLI arg parsing: `i64`, `bool` (`true`/`false`), `str` (raw, no quote stripping — e.g. `$'\t foo \n'`), and `bytes` (`0x<hex>`, `#x"<hex>"`, or UTF-8). `store run` prints `Str(...)` results with Rust `Debug` escaping (`\u{1b}`, `\u{2028}`).
 4. Multi-subgraph projects: `binaric git init`, `binaric project import-dir|check|test|build`, and `binaric diff`.
 
 ## Laws
 
 1. A rejection carries `reason`, `legal_ops`, and `legal_sources`. The next edit is one of those ops.
-2. **Capabilities `(cap ...)` and mutable buffers `buf` are both linear**: every linear value must be used **exactly once** (threaded through ops, consumed via `buf_freeze` or a `CapLaw::Destroy` op, or returned in `(results ...)` — including an empty `buf` returned by `buf_new` even when `ok` is `false`). The host mints root caps at entry; `CapLaw` is the only mint and the only destroy. `if` auto-captures any outer var referenced in **either** `then` or `else` into **both** branches, so both branches must consume or return a captured linear value. Passing a linear var in `theta` init moves it into the loop: return the updated value in `results[1..]` and use `theta`'s output after the loop, never the original outer var.
+2. **Capabilities `(cap ...)` and mutable buffers `buf` are both linear**: every linear value must be used **exactly once** (threaded through ops, consumed via `buf_freeze` or a `CapLaw::Destroy` op, or returned in `(results ...)` — including an empty `buf` returned by `buf_new` even when `ok` is `false`). The host mints root caps at entry; `CapLaw` is the only mint and the only destroy. `if` and `match` both auto-capture any outer var referenced in **any** branch/arm into **all** branches/arms, so every branch/arm must consume or return a captured linear value. Passing a linear var in `theta` init moves it into the loop: return the updated value in `results[1..]` and use `theta`'s output after the loop, never the original outer var.
 3. A hole (`?h`) is an unfinished edit. `session show --graph-json` lists `open_holes` and `legal_sources`.
 4. The effect list on `program` covers the body, including every callee.
 5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once: outer `(const ...)` bindings are cloned in, and outer non-linear bindings (`i64`, `bool`, `str`, `bytes`, pure `sum`) are auto-threaded as read-only loop invariants, while **linear values (`cap`, `buf`) must still be threaded explicitly in `theta`'s state list**. Inside `theta`, `(results %cont %state0 ...)` must list `1 + N` values (`%cont` bool first: `true` repeats, `false` exits; followed by `N` updated state vars), while the `theta` expression outputs only the `N` final state vars (without `%cont`), returning the **final iteration's** updated state.
 6. `call` names a callee with `@name` or `#` plus 64 hex digits. Caps go in and come back. The callee body stays in the store; store `@name` callees bottom-up before checking/putting callers, or bulk-import with `binaric project import-dir <dir>`. `store propagate` rewrites callers from an old hash to a new one; `--only-compatible` skips an effect mismatch. `@prev` is the previous hash of the name being edited.
-7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. An arm that captures a linear value consumes it. A failure arm builds a missing success with `(inject <sum> 0)`. A hand-off (`chan_send_<kind>`, `chan_send_after`) returns the same shape: tag 0 means the given cap is gone, tag 1 hands it back.
+7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. Binding a linear payload in a match arm does not consume it — the arm must destroy or return it (and capturing an outer linear value into any arm captures it into every arm, so every arm must consume or return it). Because retrying a failed close in finite IR still leaves a live cap in the final failure arm, propagate a failed-close or failed-hand-off cap out in an error sum variant or extra return output. A failure arm builds a missing success with `(inject <sum> 0)`. A hand-off (`chan_send_<kind>`, `chan_send_after`) returns the same shape: tag 0 means the given cap is gone, tag 1 hands it back.
 8. `par` branches take disjoint inputs. A linear value is in one branch. Independent caps stay unordered until a data dependency or a `seq` node orders them. `seq` returns the values it receives.
 9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
 10. Errors are `bool`, `i64`, or a `sum`.
@@ -58,7 +58,7 @@ Node heads: `const`, `prim`, `bedrock`, `periph`, `typed`, `call`, `gamma`, `the
 
 Commands, with `--store .binaric` when the graphs are in a store:
 
-- `binaric check <file.sexpr>`, `binaric run <file.sexpr> [args...]`
+- `binaric check <file.sexpr>`, `binaric run <file.sexpr> [--fs-root <dir>] [args...]`
 - `binaric session show <file.json> --graph-json`
 - `binaric session apply-batch` lines: `splice-hole <hole> <blueprint> -> $name`, `splice-edge <dst> <blueprint> in <u> out <u> -> $name`, `wire <src> <dst>`, `capture <src> <region>`, `commit`. Regions: `r0`, `$name.false`, `$name.true`, `$name.body`. Sources: `r0.a0`, `$name`. Destinations: `r0.res0`, `$name.in0`.
 - `binaric store put|list|show|run|propagate|unbind|rm`
@@ -108,7 +108,7 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 6be79519449c6c91e0bcbf51b333c682fed9e51514142572eb000bc11dcccf86
+inventory_stamp: 010976cddd105a1b144278b28add3a1492b6c8f4a1c366015b503e040dbad62b
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
@@ -382,6 +382,8 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.chan.rx_dup_child/1` | `rx_dup_child` | `(cap rx:child)` | `(cap rx:child) (sum ((cap rx:child)) (i64))` | `sched` | `mint rx:child -> (cap rx:child)` |
 | `binaric.chan.rx_dup_tx/1` | `rx_dup_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum ((cap rx:tx)) (i64))` | `sched` | `mint rx:tx -> (cap rx:tx)` |
 | `binaric.chan.rx_dup_rx/1` | `rx_dup_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum ((cap rx:rx)) (i64))` | `sched` | `mint rx:rx -> (cap rx:rx)` |
+
+Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error.
 
 ## Peripheral
 

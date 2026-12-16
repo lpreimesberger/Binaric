@@ -70,6 +70,8 @@ All integers in binary preimages are **little-endian** (matching `src/hash.rs` a
 - **Package `name`:** valid UTF-8, `1..=128` bytes, no ASCII whitespace or control chars, no leading/trailing `/`, no `//` empty segments, no `.` or `..` path segments, and `encode_history_name(name).len() + 5 <= 255` (`encode_history_name` from `src/store.rs:1171`).
 - **Sequence numbers (`seq`):** `u64`, strictly `>= 1`. `seq == 0` is rejected in both `SignedPackageRecord` and `CatalogSnapshot`/`CatalogHead`.
 - **`summary`:** valid UTF-8, `0..=4096` bytes.
+- **`license`:** required valid **SPDX License Expression**, valid UTF-8, `1..=256` bytes, no ASCII control chars, parsed under `spdx::ParseMode::STRICT`. Accepts standard SPDX short identifiers like `MIT`, `Apache-2.0`, `BSD-3-Clause`, `GPL-3.0-only`, `WITH` exceptions such as `Apache-2.0 WITH LLVM-exception`, compound `AND`/`OR`/parentheses, and `LicenseRef-<id>` (or `DocumentRef-<doc>:LicenseRef-<id>`) for proprietary terms. Rejects freeform junk, `NOASSERTION`, `NONE`, and bare ambiguous names like `BSD` or `GPL`.
+- **`copyright`:** required non-empty array of `1..=32` UTF-8 copyright notice strings. Each notice is `1..=512` bytes, non-empty after trimming, and contains no ASCII control chars (e.g. `["Copyright (c) 2026 Acme Corp"]`).
 - **Type spellings (`args`, `results`):** exact canonical S-expr strings emitted by `crate::sexpr::format_type` (`src/sexpr.rs:103`), e.g. `"i64"`, `"bool"`, `"str"`, `"bytes"`, `"buf"`, `"(cap stdout)"`, `"(cap (pin 4))"`, `"(cap (tx_t i64))"`, `"(sum () ((cap conn) i64))"`.
 - **Effect lists in JSON:** canonical lowercase names from `crate::cloud::format_effect_names(mask)` (`[]` when pure). JSON parsers MUST reject unknown effect names and non-canonical duplicates; binary preimages encode exact `u64_le(mask.bits())`.
 - **Per-root `root_hashes` & `root_signatures`:** both maps MUST have the exact same non-empty set of root names. All root names are public ROOTS entries (`PACKAGE-PLAN.md` §12 Decision 6).
@@ -102,6 +104,8 @@ Serialize `canonical_record_bytes` in this exact order (`mirrors` is unsigned an
     - `u64_le(sig.derived_effects.bits())`
     - `u32_le(sig.entry_caps.len() as u32)` followed by `str_lp(cap)` in order (preserving multiplicity)
 11. `str_lp(summary)`
+12. `str_lp(license)`
+13. `u32_le(copyright.len() as u32)` followed by `str_lp(notice)` for each entry in array order
 
 Digest and signature:
 
@@ -182,6 +186,10 @@ Used both as a standalone `.pkg.json` sidecar (Step 2) and as elements inside `C
     }
   },
   "summary": "Pure i64 math helpers (abs, clamp).",
+  "license": "Apache-2.0 OR MIT",
+  "copyright": [
+    "Copyright (c) 2026 Example Org"
+  ],
   "signature": {
     "alg": "ml-dsa-87",
     "alg_id": 2,
@@ -276,6 +284,10 @@ One file per imported local store name (same `encode_history_name`, case-collisi
   },
   "imported_root": "clamp_i64",
   "target_hash": "<64-hex>",
+  "license": "Apache-2.0 OR MIT",
+  "copyright": [
+    "Copyright (c) 2026 Example Org"
+  ],
   "conflicts": []
 }
 ```
@@ -381,7 +393,8 @@ Implements host-only `fetch_bytes(origin: &str, rel_path: &str, max_bytes: usize
 ```text
 # Producer commands
 binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <pkg_name> --seq <u64> \
-    [--summary <text>] [--mirror <url>]... -o <record.pkg.json>
+    --license <SPDX> --copyright <text> [--copyright <text>]... \
+    [--manifest <binaric.json>] [--summary <text>] [--mirror <url>]... -o <record.pkg.json>
 binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> \
     --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>... [--seq <u64>]
 binaric pkg catalog-export <catalog_dir> -o <static_dir>
@@ -391,13 +404,16 @@ binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> \
     --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]
 binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... \
     [--args <types_csv>] [--results <types_csv>] [--effect <name>]... [--cap <cap>]... \
-    [--author <fp>] [--name <pkg>] [--json]
+    [--author <fp>] [--name <pkg>] [--license <spdx_id>] [--json]
 binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) \
     [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... \
     [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] \
+    [--allow-license <id>]... [--deny-license <id>]... \
     [--store <dir>] [--namespace <ns>] [--allow-unsigned]
 binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]
 binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--policy <device.json>] [--json]
+binaric pkg sync [--manifest <binaric.json>] [--store <dir>]  (pulls every `pkg-deps` entry)
+binaric project sbom [--path <binaric.json>] [-o <out.cdx.json>]
 ```
 
 **`binaric git init` integration (`src/main.rs`):** Add `.binaric/provenance/`, `.binaric/mirrors.json`, and `.binaric/pkg-heads.json` to the idempotent `.gitignore` entry list alongside `.binaric/objects/*.sexpr`, `.binaric/history/`, and `target/binaric/`.

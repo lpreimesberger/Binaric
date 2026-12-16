@@ -1,0 +1,14 @@
+; teaches: key_destroy_ed25519/2 zeroizes the key and frees its handle on every path. The helper mints a key, signs, destroys it, and returns the signature with no (cap key:ed25519) anywhere in its signature.
+(program [crypto] ((%rng (cap key_rng)) (%msg bytes)) -> ((cap key_rng) bool bytes)
+  ((%rng1 %made) (bedrock keygen_ed25519 %rng))
+  ((%ok %sig)
+    (match %made
+      (arm 0 (%k %pk)
+        ((%k1 %sok %s %serr) (bedrock sign_ed25519 %k %msg))
+        ((%dok %derr) (bedrock key_destroy_ed25519/2 %k1))
+        (results %sok %s))
+      (arm 1 (%kerr)
+        (%no (const bool false))
+        (%empty (const bytes #x""))
+        (results %no %empty))))
+  (results %rng1 %ok %sig))

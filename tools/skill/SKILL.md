@@ -47,7 +47,7 @@ Workflow:
 4. The effect list on `program` covers the body, including every callee.
 5. `gamma` runs the false branch first, then the true branch. `if` is that gamma with the else region first. `theta` runs at least once: outer `(const ...)` bindings are cloned in, and outer non-linear bindings (`i64`, `bool`, `str`, `bytes`, pure `sum`) are auto-threaded as read-only loop invariants, while **linear values (`cap`, `buf`) must still be threaded explicitly in `theta`'s state list**. Inside `theta`, `(results %cont %state0 ...)` must list `1 + N` values (`%cont` bool first: `true` repeats, `false` exits; followed by `N` updated state vars), while the `theta` expression outputs only the `N` final state vars (without `%cont`), returning the **final iteration's** updated state.
 6. `call` names a callee with `@name` or `#` plus 64 hex digits. Caps go in and come back. The callee body stays in the store; store `@name` callees bottom-up before checking/putting callers, or bulk-import with `binaric project import-dir <dir>`. `store propagate` rewrites callers from an old hash to a new one; `--only-compatible` skips an effect mismatch. `@prev` is the previous hash of the name being edited.
-7. A close returns the linear sum in the shapes table. Tag 0 is empty and the cap is gone. Tag 1 returns the cap and an errno. Return that sum or `match` it. Every arm returns the same types. Binding a linear payload in a match arm does not consume it — the arm must destroy or return it (and capturing an outer linear value into any arm captures it into every arm, so every arm must consume or return it). Because retrying a failed close in finite IR still leaves a live cap in the final failure arm, propagate a failed-close or failed-hand-off cap out in an error sum variant or extra return output. A failure arm builds a missing success with `(inject <sum> 0)`. A hand-off (`chan_send_<kind>`, `chan_send_after`) returns the same shape: tag 0 means the given cap is gone, tag 1 hands it back.
+7. **Close with a `/2` contract.** `stream_close/2`, `fs_close/2`, `conn_close/2`, `tx_close/2`, `key_destroy_ed25519/2` and the other `<name>/2` closes take the cap and return `(bool ok, i64 err)`. No cap comes back. The host releases the resource on every path (it closes the descriptor, zeroizes the key, drops the channel end) and then reports what went wrong, so the cap is gone whatever the result says, both outputs are plain values you may ignore, and a helper can open, use and close its own `(cap file)` or `(cap key:ed25519)` with no cap in its signature (see `close_file_total.sexpr` and `destroy_key_total.sexpr`). There is no retry, because there is nothing left to retry on. The bare names (`fs_close`, `stream_close`, `tx_close`, ...) are the legacy `/1` closes. They hand the cap back in a linear sum (tag 0 empty, tag 1 the cap and an errno), which forces the cap into the caller's error type, so do not write them in new code. Two families are deliberately not total, because on failure the caller still owns something live: a hand-off (`chan_send_<kind>`, `chan_send_after`, the `*_watch_t` watchers) returns a sum where tag 0 means the given cap or message is gone and tag 1 hands it back, and `child_wait` returns a sum whose failure arm hands the child cap back (the child may still be running, and the cap is the only handle that can kill and reap it). Return such a sum or `match` it. Every arm returns the same types. Binding a linear payload in a match arm does not consume it: the arm must destroy or return it (and capturing an outer linear value into any arm captures it into every arm, so every arm must consume or return it). A failure arm builds a missing success with `(inject <sum> 0)`.
 8. `par` branches take disjoint inputs. A linear value is in one branch. Independent caps stay unordered until a data dependency or a `seq` node orders them. `seq` returns the values it receives.
 9. `spawn` takes `Cap<Sched>` plus the callee arguments and returns `Cap<Sched>` plus the sum in the shapes table.
 10. Errors are `bool`, `i64`, or a `sum`.
@@ -108,12 +108,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 010976cddd105a1b144278b28add3a1492b6c8f4a1c366015b503e040dbad62b
+inventory_stamp: 982c0ef35e319f34de99d609ee70a54afb2c3971ff0d21062c28befbc206f6f0
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-44 primops, 123 bedrock contracts, 12 peripheral ops, 11 typed-channel ops.
+44 primops, 150 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -123,7 +123,9 @@ A capability is `(cap <resource>)`. A sum is `(sum <variant>...)`, and each vari
 
 ## Shapes
 
-Close of `(cap stdout)` (`stream_close`): `(sum () ((cap stdout) i64))`. Tag 0 is empty. Tag 1 is the cap and an errno.
+Legacy close of `(cap stdout)` (`stream_close`, `/1`): `(sum () ((cap stdout) i64))`. Tag 0 is empty. Tag 1 is the cap and an errno.
+
+Total close of `(cap stdout)` (`stream_close/2`): `bool i64`. `(bool ok, i64 err)` and no cap. The host releases the resource on every path, so the cap is gone whatever the result says.
 
 Open of `(cap file)` (`fs_open` result 1): `(sum ((cap file)) (i64))`. Tag 0 is the new cap. Tag 1 is an errno.
 
@@ -382,6 +384,33 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.chan.rx_dup_child/1` | `rx_dup_child` | `(cap rx:child)` | `(cap rx:child) (sum ((cap rx:child)) (i64))` | `sched` | `mint rx:child -> (cap rx:child)` |
 | `binaric.chan.rx_dup_tx/1` | `rx_dup_tx` | `(cap rx:tx)` | `(cap rx:tx) (sum ((cap rx:tx)) (i64))` | `sched` | `mint rx:tx -> (cap rx:tx)` |
 | `binaric.chan.rx_dup_rx/1` | `rx_dup_rx` | `(cap rx:rx)` | `(cap rx:rx) (sum ((cap rx:rx)) (i64))` | `sched` | `mint rx:rx -> (cap rx:rx)` |
+| `binaric.stream.close/2` | `stream_close/2` | `(cap stdout)` | `bool i64` | `io` | `destroy total stdout` |
+| `binaric.stdin.close/2` | `stdin_close/2` | `(cap stdin)` | `bool i64` | `io` | `destroy total stdin` |
+| `binaric.stderr.close/2` | `stderr_close/2` | `(cap stderr)` | `bool i64` | `io` | `destroy total stderr` |
+| `binaric.fs.root_close/2` | `fs_root_close/2` | `(cap fs_root)` | `bool i64` | `fs` | `destroy total fs_root` |
+| `binaric.fs.close/2` | `fs_close/2` | `(cap file)` | `bool i64` | `fs` | `destroy total file` |
+| `binaric.net.scoped_close/2` | `net_scoped_close/2` | `(cap net_scoped)` | `bool i64` | `net` | `destroy total net_scoped` |
+| `binaric.conn.close/2` | `conn_close/2` | `(cap conn)` | `bool i64` | `net` | `destroy total conn` |
+| `binaric.listener.close/2` | `listener_close/2` | `(cap listener)` | `bool i64` | `net` | `destroy total listener` |
+| `binaric.tls.close/2` | `tls_close/2` | `(cap tls)` | `bool i64` | `net crypto` | `destroy total tls` |
+| `binaric.chan.tx_close/2` | `tx_close/2` | `(cap tx)` | `bool i64` | `sched` | `destroy total tx` |
+| `binaric.chan.rx_close/2` | `rx_close/2` | `(cap rx)` | `bool i64` | `sched` | `destroy total rx` |
+| `binaric.chan.tx_close_conn/2` | `tx_close_conn/2` | `(cap tx:conn)` | `bool i64` | `sched` | `destroy total tx:conn` |
+| `binaric.chan.rx_close_conn/2` | `rx_close_conn/2` | `(cap rx:conn)` | `bool i64` | `sched` | `destroy total rx:conn` |
+| `binaric.chan.tx_close_listener/2` | `tx_close_listener/2` | `(cap tx:listener)` | `bool i64` | `sched` | `destroy total tx:listener` |
+| `binaric.chan.rx_close_listener/2` | `rx_close_listener/2` | `(cap rx:listener)` | `bool i64` | `sched` | `destroy total rx:listener` |
+| `binaric.chan.tx_close_file/2` | `tx_close_file/2` | `(cap tx:file)` | `bool i64` | `sched` | `destroy total tx:file` |
+| `binaric.chan.rx_close_file/2` | `rx_close_file/2` | `(cap rx:file)` | `bool i64` | `sched` | `destroy total rx:file` |
+| `binaric.chan.tx_close_child/2` | `tx_close_child/2` | `(cap tx:child)` | `bool i64` | `sched` | `destroy total tx:child` |
+| `binaric.chan.rx_close_child/2` | `rx_close_child/2` | `(cap rx:child)` | `bool i64` | `sched` | `destroy total rx:child` |
+| `binaric.chan.tx_close_tx/2` | `tx_close_tx/2` | `(cap tx:tx)` | `bool i64` | `sched` | `destroy total tx:tx` |
+| `binaric.chan.rx_close_tx/2` | `rx_close_tx/2` | `(cap rx:tx)` | `bool i64` | `sched` | `destroy total rx:tx` |
+| `binaric.chan.tx_close_rx/2` | `tx_close_rx/2` | `(cap tx:rx)` | `bool i64` | `sched` | `destroy total tx:rx` |
+| `binaric.chan.rx_close_rx/2` | `rx_close_rx/2` | `(cap rx:rx)` | `bool i64` | `sched` | `destroy total rx:rx` |
+| `binaric.crypto.key_destroy_mldsa87/2` | `key_destroy_mldsa87/2` | `(cap key:ml_dsa_87)` | `bool i64` | `crypto` | `destroy total key:ml_dsa_87` |
+| `binaric.crypto.key_destroy_ed25519/2` | `key_destroy_ed25519/2` | `(cap key:ed25519)` | `bool i64` | `crypto` | `destroy total key:ed25519` |
+| `binaric.crypto.key_destroy_aes256gcm/2` | `key_destroy_aes256gcm/2` | `(cap key:aes_256_gcm)` | `bool i64` | `crypto` | `destroy total key:aes_256_gcm` |
+| `binaric.crypto.key_destroy_hmac_sha256/2` | `key_destroy_hmac_sha256/2` | `(cap key:hmac_sha256)` | `bool i64` | `crypto` | `destroy total key:hmac_sha256` |
 
 Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error.
 
@@ -421,6 +450,8 @@ Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T
 | `binaric.hw.gpio_watch_t/1#<T,k,n>` | `gpio_watch_t` | sum, arm k = `bool i64` | `(cap pin:<n>) i64 (cap (tx_t <T>))` | `(cap pin:<n>) (sum () ((cap (tx_t <T>)) i64))` | `hw sched` | `hand keep pin:<n> give (cap (tx_t <T>))` |
 | `binaric.hw.touch_watch_t/1#<T,k,n>` | `touch_watch_t` | sum, arm k = `i64 i64 i64` | `(cap touch:<n>) (cap (tx_t <T>))` | `(cap touch:<n>) (sum () ((cap (tx_t <T>)) i64))` | `hw sched` | `hand keep touch:<n> give (cap (tx_t <T>))` |
 | `binaric.stream.stdin_watch_t/1#<T,k>` | `stdin_watch_t` | sum, arm k = `bytes` | `(cap stdin) (cap (tx_t <T>))` | `(cap stdin) (sum () ((cap (tx_t <T>)) i64))` | `io sched` | `hand keep stdin give (cap (tx_t <T>))` |
+| `binaric.chan.tx_close_t/2#<T>` | `tx_close_t/2` | any | `(cap (tx_t <T>))` | `bool i64` | `sched` | `destroy total tx_t <T>` |
+| `binaric.chan.rx_close_t/2#<T>` | `rx_close_t/2` | any | `(cap (rx_t <T>))` | `bool i64` | `sched` | `destroy total rx_t <T>` |
 <!-- /binaric:inventory -->
 
 <!-- binaric:fixtures -->
@@ -557,5 +588,47 @@ These programs are the source the checker runs. A line `; teaches:` is the capti
         (%nr (inject (sum () ((cap rx) i64)) 0))
         (results %nb %nb %err %nt %nr))))
   (results %s1 %d0 %d1 %e2 %tc %rc))
+```
+
+### close_file_total.sexpr
+
+```sexpr
+; teaches: close with fs_close/2. It returns (bool ok, i64 err) and no cap, and the host releases the file on every path, so this helper opens, reads and closes its own (cap file) and has no cap in its result types. An open failure is a value, not a stranded cap.
+(program [fs] ((%root (cap fs_root)) (%path bytes)) -> ((cap fs_root) bool bytes i64)
+  (%mode (const i64 1))
+  ((%root1 %opened) (bedrock fs_open %root %path %mode))
+  ((%ok %data %err)
+    (match %opened
+      (arm 0 (%f)
+        (%n (const i64 4096))
+        ((%f1 %rok %bytes %rerr) (bedrock fs_read %f %n))
+        ((%cok %cerr) (bedrock fs_close/2 %f1))
+        (%ok2 (prim and %rok %cok))
+        (%err2 (select %rok %cerr %rerr))
+        (results %ok2 %bytes %err2))
+      (arm 1 (%oerr)
+        (%no (const bool false))
+        (%empty (const bytes #x""))
+        (results %no %empty %oerr))))
+  (results %root1 %ok %data %err))
+```
+
+### destroy_key_total.sexpr
+
+```sexpr
+; teaches: key_destroy_ed25519/2 zeroizes the key and frees its handle on every path. The helper mints a key, signs, destroys it, and returns the signature with no (cap key:ed25519) anywhere in its signature.
+(program [crypto] ((%rng (cap key_rng)) (%msg bytes)) -> ((cap key_rng) bool bytes)
+  ((%rng1 %made) (bedrock keygen_ed25519 %rng))
+  ((%ok %sig)
+    (match %made
+      (arm 0 (%k %pk)
+        ((%k1 %sok %s %serr) (bedrock sign_ed25519 %k %msg))
+        ((%dok %derr) (bedrock key_destroy_ed25519/2 %k1))
+        (results %sok %s))
+      (arm 1 (%kerr)
+        (%no (const bool false))
+        (%empty (const bytes #x""))
+        (results %no %empty))))
+  (results %rng1 %ok %sig))
 ```
 <!-- /binaric:fixtures -->

@@ -273,6 +273,11 @@ pub const OP_RX_DUP: u8 = 103;
 pub const OP_RX_DUP_CARRY_BASE: u8 = 104;
 /// Last v0.12 carrying `rx_dup_F` op (inclusive).
 pub const OP_RX_DUP_CARRY_LAST: u8 = 109;
+/// v0.15 total destructors (`*_close/2`, `key_destroy_*/2`): `110 + index`, 27 ops. Each is
+/// `(Cap<C>) -> (Bool ok, I64 err)`; the cap is gone on every path.
+pub const OP_TOTAL_CLOSE_BASE: u8 = 110;
+/// Last v0.15 total destructor op (inclusive).
+pub const OP_TOTAL_CLOSE_LAST: u8 = 136;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -2888,6 +2893,11 @@ pub trait EmbedHost {
     }
     fn cap_close(&mut self, _resource: ResourceId, _token_id: u64) -> (bool, i64) {
         (true, 0)
+    }
+    /// v0.15 `*_close/2`: release on every path, then report. The VM drops the cap whatever
+    /// this returns. The default forwards to [`EmbedHost::cap_close`].
+    fn cap_close_total(&mut self, resource: ResourceId, token_id: u64) -> (bool, i64) {
+        self.cap_close(resource, token_id)
     }
     fn fs_open(&mut self, _root_tok: u64, _path: &[u8], _flags: i64, _new_tok: u64) -> (bool, i64) {
         (false, 38)
@@ -5596,9 +5606,57 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
                 sum: ExtSumSpec::Open(ResourceId::RxOf(c)),
             }
         }
+        OP_TOTAL_CLOSE_BASE..=OP_TOTAL_CLOSE_LAST => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: total_close_effect(op_byte - OP_TOTAL_CLOSE_BASE),
+            sum: ExtSumSpec::None,
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
+}
+
+/// Effect of a v0.15 total destructor (`index` is `op - OP_TOTAL_CLOSE_BASE`), the effect of
+/// its `/1` contract.
+const fn total_close_effect(index: u8) -> u64 {
+    match index {
+        0..=2 => EFFECT_IO,
+        3 | 4 => EFFECT_FS,
+        5..=7 => EFFECT_NET,
+        8 => EFFECT_NET | EFFECT_CRYPTO,
+        9..=22 => EFFECT_SCHED,
+        _ => EFFECT_CRYPTO,
+    }
+}
+
+/// The resource a v0.15 total destructor consumes (`index` is `op - OP_TOTAL_CLOSE_BASE`).
+fn total_close_target(index: u8) -> ResourceId {
+    match index {
+        0 => ResourceId::Stdout,
+        1 => ResourceId::Stdin,
+        2 => ResourceId::Stderr,
+        3 => ResourceId::FsRoot,
+        4 => ResourceId::File,
+        5 => ResourceId::NetScoped,
+        6 => ResourceId::Conn,
+        7 => ResourceId::Listener,
+        8 => ResourceId::Tls,
+        9 => ResourceId::Tx,
+        10 => ResourceId::Rx,
+        11..=22 => {
+            let c = Carry::ALL[((index - 11) / 2) as usize];
+            if (index - 11) % 2 == 0 {
+                ResourceId::TxOf(c)
+            } else {
+                ResourceId::RxOf(c)
+            }
+        }
+        23 => ResourceId::Key(KeyAlg::MlDsa87),
+        24 => ResourceId::Key(KeyAlg::Ed25519),
+        25 => ResourceId::Key(KeyAlg::Aes256Gcm),
+        _ => ResourceId::Key(KeyAlg::HmacSha256),
+    }
 }
 
 /// `(kind, op index)` of a v0.11 carrying op byte (67..=102).
@@ -7264,6 +7322,7 @@ fn chan_typed_arity(op_byte: u8, linear: bool) -> (usize, usize) {
             }
         } // chan_recv_t
         5 => (1, 1), // tx_close_t
+        11 | 12 => (1, 2), // v0.15 tx_close_t/2, rx_close_t/2: (Bool ok, I64 err)
         // v0.14 phase 3 event sources: (source cap, [copy args], Tx<T>) -> (kept cap, Hand sum).
         7 | 8 => (3, 2),  // chan_send_after_t, gpio_watch_t
         9 | 10 => (2, 2), // touch_watch_t, stdin_watch_t
@@ -7344,10 +7403,10 @@ fn validate_chan_typed(
     allow_param_caps: bool,
 ) -> Result<(), EmbedError> {
     let op_byte = r.read_u8()?;
-    if op_byte > 10 {
+    if op_byte > 12 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
-    if op_byte >= 7 {
+    if (7..=10).contains(&op_byte) {
         // v0.14 event sources are decoded and validated here; running them is phase 3b.
         read_event_source_static(r, op_byte)?;
     }
@@ -8145,10 +8204,10 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
         pc_u32,
     } = fw;
     let op_byte = r.read_u8()?;
-    if op_byte > 10 {
+    if op_byte > 12 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
-    let (arm, instance) = if op_byte >= 7 {
+    let (arm, instance) = if (7..=10).contains(&op_byte) {
         read_event_source_static(r, op_byte)?
     } else {
         (0, 0)
@@ -8204,6 +8263,17 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
             let res = if op_byte == 5 { tx_res } else { rx_res };
             let sum_idx = find_sum2(image, &[], &[cap(res), ValType::I64])?;
             chan_close_op(scratch, ledger, fw, res, sum_idx, &in_regs, &out_regs)
+        }
+        11 | 12 => {
+            // v0.15 total close: the end is dropped and the cap is dead on every path.
+            let res = if op_byte == 11 { tx_res } else { rx_res };
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+            ledger.require_live(res, tok)?;
+            let ok = scratch.chans.close_end(tok);
+            ledger.destroy_live(res, tok)?;
+            write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(ok))?;
+            let err = if ok { 0 } else { ERRNO_EBADF };
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::I64(err))
         }
         7..=10 => {
             // v0.14 event sources: `Hand { keep <source cap>, give Tx<T> }`. On success the
@@ -8562,6 +8632,28 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             return exec_chan_carry(
                 image, scratch, fw, ledger, op_byte, &in_regs, &out_regs, meta_a,
             );
+        }
+        OP_TOTAL_CLOSE_BASE..=OP_TOTAL_CLOSE_LAST => {
+            let target = total_close_target(op_byte - OP_TOTAL_CLOSE_BASE);
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], target, pc_u32)?;
+            ledger.require_live(target, tok)?;
+            let (ok, err) = if matches!(
+                target,
+                ResourceId::Tx | ResourceId::Rx | ResourceId::TxOf(_) | ResourceId::RxOf(_)
+            ) {
+                // A channel end is the VM's own: drop it as `tx_close` does.
+                if scratch.chans.close_end(tok) {
+                    (true, 0)
+                } else {
+                    (false, ERRNO_EBADF)
+                }
+            } else {
+                host.cap_close_total(target, tok)
+            };
+            // Total: the cap is dead whatever the host said.
+            ledger.destroy_live(target, tok)?;
+            write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::I64(err))?;
         }
         0 => {
             // TraceEmit

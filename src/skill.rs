@@ -8,7 +8,7 @@ use crate::hash::{HASH_DOMAIN_TAG, HASH_FORMAT_VERSION};
 use crate::ir::{
     chan_typed_arm_payload, chan_typed_cap_law, chan_typed_input_types, chan_typed_output_types,
     spawn_output_types, BedrockId, CapLaw, ChanTypedOp, EffectMask, PeriphOp, PrimOp, ResourceId,
-    Type,
+    TotalClose, Type,
 };
 use crate::sexpr::format_type;
 use std::fs;
@@ -55,6 +55,14 @@ const FIXTURES: &[(&str, &str)] = &[
     (
         "pipeline.sexpr",
         include_str!("../tools/skill/fixtures/pipeline.sexpr"),
+    ),
+    (
+        "close_file_total.sexpr",
+        include_str!("../tools/skill/fixtures/close_file_total.sexpr"),
+    ),
+    (
+        "destroy_key_total.sexpr",
+        include_str!("../tools/skill/fixtures/destroy_key_total.sexpr"),
     ),
 ];
 
@@ -305,8 +313,13 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
     out.push_str("## Shapes\n\n");
     let close = BedrockId::StreamClose.output_types();
     out.push_str(&format!(
-        "Close of `(cap stdout)` (`stream_close`): `{}`. Tag 0 is empty. Tag 1 is the cap and an errno.\n\n",
+        "Legacy close of `(cap stdout)` (`stream_close`, `/1`): `{}`. Tag 0 is empty. Tag 1 is the cap and an errno.\n\n",
         format_type(&close[0])
+    ));
+    let total = BedrockId::Total(TotalClose::Stream).output_types();
+    out.push_str(&format!(
+        "Total close of `(cap stdout)` (`stream_close/2`): {}. `(bool ok, i64 err)` and no cap. The host releases the resource on every path, so the cap is gone whatever the result says.\n\n",
+        tys(&total)
     ));
     let open = BedrockId::FsOpen.output_types();
     out.push_str(&format!(
@@ -574,6 +587,7 @@ fn format_cap_law(law: CapLaw) -> String {
             cap_label(&children[1])
         ),
         CapLaw::Destroy { target } => format!("`destroy {}`", cap_label(&target)),
+        CapLaw::DestroyTotal { target } => format!("`destroy total {}`", cap_label(&target)),
         CapLaw::Hand { keep, give } => {
             format!(
                 "`hand keep {} give {}`",
@@ -1031,6 +1045,52 @@ mod tests {
         .unwrap();
         assert_eq!(called, vec![HostResult::Cap(ResourceId::Stdout)]);
         assert_eq!(host.lines, vec!["hi"]);
+
+        // v0.15: the helper opens, reads and closes its own file; no cap is in its signature.
+        let mut host = RecordingHost::default();
+        host.vfs_files
+            .insert("a.txt".to_string(), b"hello".to_vec());
+        let read = run(
+            fixture("close_file_total.sexpr"),
+            vec![
+                HostArg::Cap(ResourceId::FsRoot),
+                HostArg::Bytes(b"a.txt".to_vec()),
+            ],
+            &mut host,
+        );
+        assert_eq!(
+            read,
+            vec![
+                HostResult::Cap(ResourceId::FsRoot),
+                HostResult::Bool(true),
+                HostResult::Bytes(b"hello".to_vec()),
+                HostResult::I64(0),
+            ]
+        );
+        assert!(host.vfs_open_files.is_empty(), "the file handle leaked");
+        let mut host = RecordingHost::default();
+        let missing = run(
+            fixture("close_file_total.sexpr"),
+            vec![
+                HostArg::Cap(ResourceId::FsRoot),
+                HostArg::Bytes(b"nope.txt".to_vec()),
+            ],
+            &mut host,
+        );
+        assert_eq!(missing[1], HostResult::Bool(false));
+
+        let mut host = RecordingHost::default();
+        let signed = run(
+            fixture("destroy_key_total.sexpr"),
+            vec![
+                HostArg::Cap(ResourceId::KeyRng),
+                HostArg::Bytes(b"msg".to_vec()),
+            ],
+            &mut host,
+        );
+        assert_eq!(signed[1], HostResult::Bool(true));
+        assert!(matches!(&signed[2], HostResult::Bytes(sig) if sig.len() == 64));
+        assert_eq!(host.crypto_vault.0.key_count(), 0, "the key leaked");
 
         let mut host = RecordingHost::default();
         let pipe = run(

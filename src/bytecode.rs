@@ -1,15 +1,15 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    eval_carry_bedrock, eval_chan_typed, host_unit, make_chan_sum, make_child_wait_sum,
-    resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult, InterpError, RunCx,
-    SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
+    eval_carry_bedrock, eval_chan_typed, eval_total_close, host_unit, make_chan_sum,
+    make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult,
+    InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
     ChanTypedOp, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
-    RegionId, ResourceId, SrcPort, SubgraphHash, Type, BIRC_OP_CHAN_CARRY_BASE,
-    BIRC_OP_RX_DUP_CARRY_BASE,
+    RegionId, ResourceId, SrcPort, SubgraphHash, TotalClose, Type, BIRC_OP_CHAN_CARRY_BASE,
+    BIRC_OP_RX_DUP_CARRY_BASE, BIRC_OP_TOTAL_CLOSE_BASE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -130,6 +130,34 @@ pub enum BedrockExtOp {
     RxDupChild = 107,
     RxDupTx = 108,
     RxDupRx = 109,
+    // v0.15 total destructors (`*_close/2`, `key_destroy_*/2`), `110 + TotalClose::index`.
+    TotalCloseStream = 110,
+    TotalCloseStdin = 111,
+    TotalCloseStderr = 112,
+    TotalCloseFsRoot = 113,
+    TotalCloseFs = 114,
+    TotalCloseNetScoped = 115,
+    TotalCloseConn = 116,
+    TotalCloseListener = 117,
+    TotalCloseTls = 118,
+    TotalCloseTx = 119,
+    TotalCloseRx = 120,
+    TotalTxCloseConn = 121,
+    TotalRxCloseConn = 122,
+    TotalTxCloseListener = 123,
+    TotalRxCloseListener = 124,
+    TotalTxCloseFile = 125,
+    TotalRxCloseFile = 126,
+    TotalTxCloseChild = 127,
+    TotalRxCloseChild = 128,
+    TotalTxCloseTx = 129,
+    TotalRxCloseTx = 130,
+    TotalTxCloseRx = 131,
+    TotalRxCloseRx = 132,
+    TotalKeyDestroyMlDsa87 = 133,
+    TotalKeyDestroyEd25519 = 134,
+    TotalKeyDestroyAes256Gcm = 135,
+    TotalKeyDestroyHmacSha256 = 136,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -180,6 +208,37 @@ const RX_DUP_EXT_OPS: [BedrockExtOp; 6] = [
     BedrockExtOp::RxDupChild,
     BedrockExtOp::RxDupTx,
     BedrockExtOp::RxDupRx,
+];
+
+/// The total destructors in [`TotalClose::ALL`] order, so op `110 + i` is `TOTAL_EXT_OPS[i]`.
+const TOTAL_EXT_OPS: [BedrockExtOp; 27] = [
+    BedrockExtOp::TotalCloseStream,
+    BedrockExtOp::TotalCloseStdin,
+    BedrockExtOp::TotalCloseStderr,
+    BedrockExtOp::TotalCloseFsRoot,
+    BedrockExtOp::TotalCloseFs,
+    BedrockExtOp::TotalCloseNetScoped,
+    BedrockExtOp::TotalCloseConn,
+    BedrockExtOp::TotalCloseListener,
+    BedrockExtOp::TotalCloseTls,
+    BedrockExtOp::TotalCloseTx,
+    BedrockExtOp::TotalCloseRx,
+    BedrockExtOp::TotalTxCloseConn,
+    BedrockExtOp::TotalRxCloseConn,
+    BedrockExtOp::TotalTxCloseListener,
+    BedrockExtOp::TotalRxCloseListener,
+    BedrockExtOp::TotalTxCloseFile,
+    BedrockExtOp::TotalRxCloseFile,
+    BedrockExtOp::TotalTxCloseChild,
+    BedrockExtOp::TotalRxCloseChild,
+    BedrockExtOp::TotalTxCloseTx,
+    BedrockExtOp::TotalRxCloseTx,
+    BedrockExtOp::TotalTxCloseRx,
+    BedrockExtOp::TotalRxCloseRx,
+    BedrockExtOp::TotalKeyDestroyMlDsa87,
+    BedrockExtOp::TotalKeyDestroyEd25519,
+    BedrockExtOp::TotalKeyDestroyAes256Gcm,
+    BedrockExtOp::TotalKeyDestroyHmacSha256,
 ];
 
 impl BedrockExtOp {
@@ -255,6 +314,7 @@ impl BedrockExtOp {
             67..=102 => Some(CARRY_EXT_OPS[(b - BIRC_OP_CHAN_CARRY_BASE) as usize]),
             103 => Some(Self::RxDup),
             104..=109 => Some(RX_DUP_EXT_OPS[(b - BIRC_OP_RX_DUP_CARRY_BASE) as usize]),
+            110..=136 => Some(TOTAL_EXT_OPS[(b - BIRC_OP_TOTAL_CLOSE_BASE) as usize]),
             _ => None,
         }
     }
@@ -331,6 +391,7 @@ impl BedrockExtOp {
             BedrockId::ChanCarry(op, c) => Some(CARRY_EXT_OPS[c.index() * 6 + op.index()]),
             BedrockId::RxDup => Some(Self::RxDup),
             BedrockId::RxDupOf(c) => Some(RX_DUP_EXT_OPS[c.index()]),
+            BedrockId::Total(t) => Some(TOTAL_EXT_OPS[t.index()]),
             _ => None,
         }
     }
@@ -411,6 +472,33 @@ impl BedrockExtOp {
             Self::RxDupChild => BedrockId::RxDupOf(Carry::Child),
             Self::RxDupTx => BedrockId::RxDupOf(Carry::Tx),
             Self::RxDupRx => BedrockId::RxDupOf(Carry::Rx),
+            Self::TotalCloseStream => BedrockId::Total(TotalClose::Stream),
+            Self::TotalCloseStdin => BedrockId::Total(TotalClose::Stdin),
+            Self::TotalCloseStderr => BedrockId::Total(TotalClose::Stderr),
+            Self::TotalCloseFsRoot => BedrockId::Total(TotalClose::FsRoot),
+            Self::TotalCloseFs => BedrockId::Total(TotalClose::Fs),
+            Self::TotalCloseNetScoped => BedrockId::Total(TotalClose::NetScoped),
+            Self::TotalCloseConn => BedrockId::Total(TotalClose::Conn),
+            Self::TotalCloseListener => BedrockId::Total(TotalClose::Listener),
+            Self::TotalCloseTls => BedrockId::Total(TotalClose::Tls),
+            Self::TotalCloseTx => BedrockId::Total(TotalClose::Tx),
+            Self::TotalCloseRx => BedrockId::Total(TotalClose::Rx),
+            Self::TotalTxCloseConn => BedrockId::Total(TotalClose::CarryTx(Carry::Conn)),
+            Self::TotalRxCloseConn => BedrockId::Total(TotalClose::CarryRx(Carry::Conn)),
+            Self::TotalTxCloseListener => BedrockId::Total(TotalClose::CarryTx(Carry::Listener)),
+            Self::TotalRxCloseListener => BedrockId::Total(TotalClose::CarryRx(Carry::Listener)),
+            Self::TotalTxCloseFile => BedrockId::Total(TotalClose::CarryTx(Carry::File)),
+            Self::TotalRxCloseFile => BedrockId::Total(TotalClose::CarryRx(Carry::File)),
+            Self::TotalTxCloseChild => BedrockId::Total(TotalClose::CarryTx(Carry::Child)),
+            Self::TotalRxCloseChild => BedrockId::Total(TotalClose::CarryRx(Carry::Child)),
+            Self::TotalTxCloseTx => BedrockId::Total(TotalClose::CarryTx(Carry::Tx)),
+            Self::TotalRxCloseTx => BedrockId::Total(TotalClose::CarryRx(Carry::Tx)),
+            Self::TotalTxCloseRx => BedrockId::Total(TotalClose::CarryTx(Carry::Rx)),
+            Self::TotalRxCloseRx => BedrockId::Total(TotalClose::CarryRx(Carry::Rx)),
+            Self::TotalKeyDestroyMlDsa87 => BedrockId::Total(TotalClose::KeyMlDsa87),
+            Self::TotalKeyDestroyEd25519 => BedrockId::Total(TotalClose::KeyEd25519),
+            Self::TotalKeyDestroyAes256Gcm => BedrockId::Total(TotalClose::KeyAes256Gcm),
+            Self::TotalKeyDestroyHmacSha256 => BedrockId::Total(TotalClose::KeyHmacSha256),
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -690,7 +778,7 @@ pub enum Instr {
     ///
     /// ```text
     /// u8   opcode = 35
-    /// u8   op                      ChanTypedOp::index() (0..=10)
+    /// u8   op                      ChanTypedOp::index() (0..=12)
     /// u16  arm                     only ops 7-10 (v0.14 event sources)
     /// u16  pin / panel             only ops 8 (gpio_watch_t) and 9 (touch_watch_t)
     /// Type ty                      message type (encoded like a sum field; a Sum is a
@@ -4517,6 +4605,17 @@ fn exec_vm_bedrock_ext(
                 image,
                 pc,
             )?;
+        }
+        BedrockId::Total(which) => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_total_close(which, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
         }
         BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
             let args = inputs

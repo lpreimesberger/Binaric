@@ -715,6 +715,10 @@ fn put_cap_law(out: &mut Vec<u8>, law: &CapLaw) {
             put_str(out, &keep.name());
             put_type(out, give);
         }
+        CapLaw::DestroyTotal { target } => {
+            out.push(5);
+            put_str(out, &target.name());
+        }
     }
 }
 

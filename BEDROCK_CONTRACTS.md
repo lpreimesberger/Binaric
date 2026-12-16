@@ -47,12 +47,42 @@ Today every bedrock contract must have identical input and output cap multisets 
 | `Preserve` | input cap multiset == output cap multiset (today's rule) | `stdout_write`, `kv_get`, `clock_now_ms`, `stream_read`, `sign` |
 | `MintDerived(P -> C)` | outputs gain a cap `C` derived from an input cap `P` that is also returned (fork) | `fs_open`, `fs_subdir`, `net_restrict`, `net_connect`, `keygen` |
 | `Destroy(C)` | outputs lose cap `C`; only the destructor for that resource may do this | `stream_close`, `key_destroy` |
+| `DestroyTotal(C)` *(v0.15)* | input is exactly `Cap<C>`; outputs are `(Bool ok, I64 err)` and hold no cap. The cap is gone on **every** path | `stream_close/2`, `key_destroy_*/2` (§1.1) |
 
 Invariants: `HostEnv` at entry is the **only** minter of root caps; a contract may mint only from a cap it was given; derived caps stay linear; a cap is dead only when `Destroy` *succeeds*.
 
 **Attenuation forks; it doesn't consume** *(decision, resolves G's "pick one")*: `net_restrict: (Cap<Net>, Policy) -> (Cap<Net>, Sum<Cap<NetScoped>, Err>)`. The parent is always returned, so a failed restriction cannot lose authority, and handing the child to a subgraph already removes it from the caller through linearity. Consuming variants are not offered. *(Ge's two signatures; this is the second.)*
 
 **`MintDerived` and `Destroy` are gated on sum types (v0.6).** On failure the success arm has a cap and the failure arm does not; a triple would need a dummy cap. `Preserve` contracts, including every fallible read/write, can ship as triples now *(G, Ge)*.
+
+### 1.1 Total destructors (v0.15)
+
+**Problem.** Every `Destroy` contract returns `Sum[(), (Cap<C>, I64 err)]`: a failed close hands the cap back. Binaric has no `drop` and no `panic`, so a program that gets the cap back must close it again, and any finite retry loop still ends in an arm holding a live `Cap<C>`. A helper such as `std/fs::read_file_all` that opens and closes its own `Cap<File>` therefore cannot have a cap-free signature: the cap leaks into its error type. Retrying is also wrong at the OS level. After `close(2)` fails, POSIX leaves the descriptor unspecified (Linux has already released it), so a second `close` may close a descriptor someone else just opened.
+
+**Decision: new `/2` contracts beside `/1` (option A).** Canonical bytes carry the contract-id string, so a contract id is a permanent meaning. Changing `binaric.fs.close/1` in place (option B) would give an existing hash a different type, or force a `HASH_FORMAT_VERSION` bump that rehashes every store, package catalog, signed bundle and OTA image. A `/2` id is a new contract: every v0.6–v0.14 graph keeps its hash and its meaning, and the Stage 0 oracle (`tools/bootstrap/`) only sees the contract table grow, which its bless rules allow append-only.
+
+**Law `DestroyTotal(C)`.** Input exactly `[Cap<C>]`; outputs exactly `[Bool ok, I64 err]`. Both outputs are copies, so a program may ignore them. The host releases the resource on every path: it closes the descriptor, zeroizes key material, drops the channel end, and then reports what went wrong (`ok = false`, `err` = errno). There is no retry, because there is nothing left to retry on.
+
+| `/2` contract | Replaces | Host action on error |
+| :--- | :--- | :--- |
+| `stream_close/2`, `stdin_close/2`, `stderr_close/2` | `/1` | descriptor released; `err` from `close` |
+| `fs_close/2`, `fs_root_close/2` | `/1` | descriptor released; `err` from `close` (a deferred write error surfaces here; data is not retried) |
+| `conn_close/2`, `listener_close/2`, `net_scoped_close/2` | `/1` | socket shut down and released. `conn_close/2` on a `Conn` with a live `Tls` tears the session down without `close_notify` and returns `EBUSY` (16); later `tls_*` on that `Tls` fail with `EPIPE` (32), and `tls_close/2` still consumes it |
+| `tls_close/2` | `/1` | `close_notify` attempted, session released; the `Conn` stays and must still be closed |
+| `tx_close/2`, `rx_close/2`, `tx_close_F/2`, `rx_close_F/2`, `tx_close_t/2`, `rx_close_t/2` | `/1` | channel end released exactly as a reclaimed end (§6) |
+| `key_destroy_mldsa87/2`, `key_destroy_ed25519/2`, `key_destroy_aes256gcm/2`, `key_destroy_hmac_sha256/2` | `/1` | key zeroized and its handle freed |
+
+Effects are the same as the `/1` contract's. Typed-channel ids keep their message-type suffix: `binaric.chan.tx_close_t/2#<hash>`.
+
+**Not total, on purpose.** Two families keep handing the cap back, because on their failure paths the caller really does still own a live resource:
+- `CapLaw::Hand` (`chan_send_*`, `chan_send_after*`, the `*_watch_t` watchers): a send or watch that did not commit leaves the cap with the sender.
+- `child_wait` (`Destroy`, success arm carries the exit status): if `waitpid` fails the child may still be running, and the cap is the only handle that can kill and reap it.
+
+`/1` stays fully supported: it decodes, checks, runs on every engine, and exports to S-expressions. New code, the skill guide and its fixtures use `/2`.
+
+**Surface.** The S-expression name is the `/1` name with the version appended: `(bedrock fs_close/2 %f)`. The bare name stays `/1`, so no existing source changes meaning. `/1` is legacy: the skill guide teaches only `/2`.
+
+**Engines.** The checker verifies the law; the interpreter, `OsHost`, BIRC (new bedrock op numbers appended after the current last op), `binaric-embed` (`tx_close*/2`, `rx_close*/2`), and LLVM plus `llvm_shim.c` all implement it. Each host path releases the handle before it returns the error.
 
 ---
 

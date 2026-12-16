@@ -233,6 +233,7 @@ fn format_cap_law(law: CapLaw) -> String {
             children[1].name()
         ),
         CapLaw::Destroy { target } => format!("destroy({})", target.name()),
+        CapLaw::DestroyTotal { target } => format!("destroy_total({})", target.name()),
         CapLaw::Hand { keep, give } => format!("hand({},{})", keep.name(), format_type(&give)),
     }
 }

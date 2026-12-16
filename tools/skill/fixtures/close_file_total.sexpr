@@ -1,0 +1,18 @@
+; teaches: close with fs_close/2. It returns (bool ok, i64 err) and no cap, and the host releases the file on every path, so this helper opens, reads and closes its own (cap file) and has no cap in its result types. An open failure is a value, not a stranded cap.
+(program [fs] ((%root (cap fs_root)) (%path bytes)) -> ((cap fs_root) bool bytes i64)
+  (%mode (const i64 1))
+  ((%root1 %opened) (bedrock fs_open %root %path %mode))
+  ((%ok %data %err)
+    (match %opened
+      (arm 0 (%f)
+        (%n (const i64 4096))
+        ((%f1 %rok %bytes %rerr) (bedrock fs_read %f %n))
+        ((%cok %cerr) (bedrock fs_close/2 %f1))
+        (%ok2 (prim and %rok %cok))
+        (%err2 (select %rok %cerr %rerr))
+        (results %ok2 %bytes %err2))
+      (arm 1 (%oerr)
+        (%no (const bool false))
+        (%empty (const bytes #x""))
+        (results %no %empty %oerr))))
+  (results %root1 %ok %data %err))

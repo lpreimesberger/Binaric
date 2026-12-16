@@ -230,15 +230,21 @@ function contractKey(id) {
 function describeContract(id) {
   const k = contractKey(id);
   if (!k) return id || "";
-  return own(CONTRACT_TEXT, k.key) || (k.verb.replace(/_/g, " ") + " (" + k.family + ")");
+  const text = own(CONTRACT_TEXT, k.key) || (k.verb.replace(/_/g, " ") + " (" + k.family + ")");
+  // v0.15 "/2" total destructors: the resource is released on every path and the cap is never handed back.
+  return k.version === "2" ? text + " (always released; reports ok and an error code)" : text;
 }
 // Typed channel nodes (ChanTyped) are emitted as kind "bedrock" with `bedrock` = the op name and NO
 // contract_id (it depends on the message type). Rebuild the family from the op name.
 const WATCHER_FAMILY = { gpio_watch_t: "hw", touch_watch_t: "hw", stdin_watch_t: "stream" };
-function isTypedChan(n) { return n.kind === "bedrock" && !n.contract_id && /_t$/.test(n.bedrock || ""); }
+function isTypedChan(n) { return n.kind === "bedrock" && !n.contract_id && /_t(?:\/\d+)?$/.test(n.bedrock || ""); }
 function nodeContract(n) {
   if (n.contract_id) return n.contract_id;
-  if (isTypedChan(n)) { const fam = own(WATCHER_FAMILY, n.bedrock); return "binaric." + (fam || "chan") + "." + (fam ? n.bedrock : n.bedrock.replace(/^chan_/, "")) + "/1"; }
+  if (isTypedChan(n)) {
+    const ver = (/\/(\d+)$/.exec(n.bedrock) || [, "1"])[1], op = n.bedrock.replace(/\/\d+$/, "");
+    const fam = own(WATCHER_FAMILY, op);
+    return "binaric." + (fam || "chan") + "." + (fam ? op : op.replace(/^chan_/, "")) + "/" + ver;
+  }
   return n.bedrock ? "binaric.?." + n.bedrock + "/1" : "";
 }
 function isWatcher(n) { return n.kind === "bedrock" && !!own(WATCHER_FAMILY, n.bedrock); }

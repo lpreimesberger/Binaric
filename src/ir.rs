@@ -1136,6 +1136,12 @@ pub enum CapLaw {
     Destroy {
         target: ResourceId,
     },
+    /// v0.15 total destructor: input exactly `[Cap<target>]`, outputs exactly `[Bool ok, I64
+    /// err]` with no cap. The cap is gone on every path: the host releases the resource first
+    /// and then reports what went wrong, so a failed close never hands the cap back.
+    DestroyTotal {
+        target: ResourceId,
+    },
     /// v0.11: `(Cap<K>, copies..., Cap<G>) -> (Cap<K>, Sum[(), (Cap<G>, I64 err)])`. The first
     /// cap is kept; the last is given away. On success it is gone and the arm is empty; on
     /// failure the arm hands it back with the errno, so a failed hand-off never loses authority.
@@ -1217,6 +1223,10 @@ pub enum ChanTypedOp {
     StdinWatchT {
         arm: u16,
     },
+    /// v0.15 total `tx_close_t/2`: `(Cap<Tx<T>>) -> (Bool ok, I64 err)`, wire op 11.
+    TxCloseTotalT,
+    /// v0.15 total `rx_close_t/2`: `(Cap<Rx<T>>) -> (Bool ok, I64 err)`, wire op 12.
+    RxCloseTotalT,
 }
 
 impl ChanTypedOp {
@@ -1233,7 +1243,7 @@ impl ChanTypedOp {
     ];
 
     /// One representative (arm 0, instance 0) of every op, for inventories and docs.
-    pub const ALL_KINDS: [ChanTypedOp; 11] = [
+    pub const ALL_KINDS: [ChanTypedOp; 13] = [
         ChanTypedOp::ChanNewT,
         ChanTypedOp::TxDupT,
         ChanTypedOp::RxDupT,
@@ -1245,6 +1255,8 @@ impl ChanTypedOp {
         ChanTypedOp::GpioWatchT { arm: 0, pin: 0 },
         ChanTypedOp::TouchWatchT { arm: 0, panel: 0 },
         ChanTypedOp::StdinWatchT { arm: 0 },
+        ChanTypedOp::TxCloseTotalT,
+        ChanTypedOp::RxCloseTotalT,
     ];
 
     /// The wire op code (0-6 are v0.13, 7-10 are v0.14 and are followed by their static data).
@@ -1261,6 +1273,8 @@ impl ChanTypedOp {
             ChanTypedOp::GpioWatchT { .. } => 8,
             ChanTypedOp::TouchWatchT { .. } => 9,
             ChanTypedOp::StdinWatchT { .. } => 10,
+            ChanTypedOp::TxCloseTotalT => 11,
+            ChanTypedOp::RxCloseTotalT => 12,
         }
     }
 
@@ -1275,6 +1289,8 @@ impl ChanTypedOp {
                 panel: instance,
             }),
             10 => Some(ChanTypedOp::StdinWatchT { arm }),
+            11 => Some(ChanTypedOp::TxCloseTotalT),
+            12 => Some(ChanTypedOp::RxCloseTotalT),
             i => ChanTypedOp::ALL.get(i).copied(),
         }
     }
@@ -1347,6 +1363,8 @@ impl ChanTypedOp {
             ChanTypedOp::GpioWatchT { .. } => "gpio_watch_t",
             ChanTypedOp::TouchWatchT { .. } => "touch_watch_t",
             ChanTypedOp::StdinWatchT { .. } => "stdin_watch_t",
+            ChanTypedOp::TxCloseTotalT => "tx_close_t/2",
+            ChanTypedOp::RxCloseTotalT => "rx_close_t/2",
         }
     }
 
@@ -1365,6 +1383,8 @@ impl ChanTypedOp {
             "gpio_watch_t" => Some(ChanTypedOp::GpioWatchT { arm: 0, pin: 0 }),
             "touch_watch_t" => Some(ChanTypedOp::TouchWatchT { arm: 0, panel: 0 }),
             "stdin_watch_t" => Some(ChanTypedOp::StdinWatchT { arm: 0 }),
+            "tx_close_t/2" => Some(ChanTypedOp::TxCloseTotalT),
+            "rx_close_t/2" => Some(ChanTypedOp::RxCloseTotalT),
             _ => None,
         }
     }
@@ -1396,6 +1416,8 @@ impl ChanTypedOp {
             ChanTypedOp::GpioWatchT { .. } => "binaric.hw.gpio_watch_t/1",
             ChanTypedOp::TouchWatchT { .. } => "binaric.hw.touch_watch_t/1",
             ChanTypedOp::StdinWatchT { .. } => "binaric.stream.stdin_watch_t/1",
+            ChanTypedOp::TxCloseTotalT => "binaric.chan.tx_close_t/2",
+            ChanTypedOp::RxCloseTotalT => "binaric.chan.rx_close_t/2",
         }
     }
 }
@@ -1439,6 +1461,184 @@ macro_rules! rx_dup_carry_names {
 
 const RX_DUP_CARRY_NAMES: [(&str, &str); 6] =
     rx_dup_carry_names!("conn", "listener", "file", "child", "tx", "rx");
+
+/// v0.15 total destructors (BEDROCK_CONTRACTS.md section 1.1): one `/2` contract beside every
+/// `Destroy` contract except `child_wait` and the typed channel closes (which are
+/// [`ChanTypedOp::TxCloseTotalT`] / [`ChanTypedOp::RxCloseTotalT`]). Each is
+/// `(Cap<C>) -> (Bool ok, I64 err)` under [`CapLaw::DestroyTotal`]; the surface name is the
+/// `/1` name with `/2` appended. BIRC ops are `110 + index` in [`TotalClose::ALL`] order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TotalClose {
+    Stream,
+    Stdin,
+    Stderr,
+    FsRoot,
+    Fs,
+    NetScoped,
+    Conn,
+    Listener,
+    Tls,
+    Tx,
+    Rx,
+    /// `tx_close_F/2` for a carry kind.
+    CarryTx(Carry),
+    /// `rx_close_F/2` for a carry kind.
+    CarryRx(Carry),
+    KeyMlDsa87,
+    KeyEd25519,
+    KeyAes256Gcm,
+    KeyHmacSha256,
+}
+
+/// First BIRC bedrock op of the v0.15 total destructors: `110 + TotalClose::index`.
+pub const BIRC_OP_TOTAL_CLOSE_BASE: u8 = 110;
+
+/// `(surface name, contract id)` of every total destructor, in [`TotalClose::ALL`] order.
+macro_rules! total_carry_names {
+    ($($kind:literal),*) => {
+        [$(
+            (concat!("tx_close_", $kind, "/2"), concat!("binaric.chan.tx_close_", $kind, "/2")),
+            (concat!("rx_close_", $kind, "/2"), concat!("binaric.chan.rx_close_", $kind, "/2")),
+        )*]
+    };
+}
+
+const TOTAL_CARRY_NAMES: [(&str, &str); 12] =
+    total_carry_names!("conn", "listener", "file", "child", "tx", "rx");
+
+impl TotalClose {
+    pub const COUNT: usize = 27;
+
+    pub const ALL: [TotalClose; TotalClose::COUNT] = [
+        TotalClose::Stream,
+        TotalClose::Stdin,
+        TotalClose::Stderr,
+        TotalClose::FsRoot,
+        TotalClose::Fs,
+        TotalClose::NetScoped,
+        TotalClose::Conn,
+        TotalClose::Listener,
+        TotalClose::Tls,
+        TotalClose::Tx,
+        TotalClose::Rx,
+        TotalClose::CarryTx(Carry::Conn),
+        TotalClose::CarryRx(Carry::Conn),
+        TotalClose::CarryTx(Carry::Listener),
+        TotalClose::CarryRx(Carry::Listener),
+        TotalClose::CarryTx(Carry::File),
+        TotalClose::CarryRx(Carry::File),
+        TotalClose::CarryTx(Carry::Child),
+        TotalClose::CarryRx(Carry::Child),
+        TotalClose::CarryTx(Carry::Tx),
+        TotalClose::CarryRx(Carry::Tx),
+        TotalClose::CarryTx(Carry::Rx),
+        TotalClose::CarryRx(Carry::Rx),
+        TotalClose::KeyMlDsa87,
+        TotalClose::KeyEd25519,
+        TotalClose::KeyAes256Gcm,
+        TotalClose::KeyHmacSha256,
+    ];
+
+    /// Position in [`TotalClose::ALL`]; the BIRC op is `BIRC_OP_TOTAL_CLOSE_BASE + index`.
+    pub const fn index(self) -> usize {
+        match self {
+            TotalClose::Stream => 0,
+            TotalClose::Stdin => 1,
+            TotalClose::Stderr => 2,
+            TotalClose::FsRoot => 3,
+            TotalClose::Fs => 4,
+            TotalClose::NetScoped => 5,
+            TotalClose::Conn => 6,
+            TotalClose::Listener => 7,
+            TotalClose::Tls => 8,
+            TotalClose::Tx => 9,
+            TotalClose::Rx => 10,
+            TotalClose::CarryTx(c) => 11 + 2 * c.index(),
+            TotalClose::CarryRx(c) => 12 + 2 * c.index(),
+            TotalClose::KeyMlDsa87 => 23,
+            TotalClose::KeyEd25519 => 24,
+            TotalClose::KeyAes256Gcm => 25,
+            TotalClose::KeyHmacSha256 => 26,
+        }
+    }
+
+    /// The `/1` contract this one replaces.
+    pub const fn base(self) -> BedrockId {
+        match self {
+            TotalClose::Stream => BedrockId::StreamClose,
+            TotalClose::Stdin => BedrockId::StdinClose,
+            TotalClose::Stderr => BedrockId::StderrClose,
+            TotalClose::FsRoot => BedrockId::FsRootClose,
+            TotalClose::Fs => BedrockId::FsClose,
+            TotalClose::NetScoped => BedrockId::NetScopedClose,
+            TotalClose::Conn => BedrockId::ConnClose,
+            TotalClose::Listener => BedrockId::ListenerClose,
+            TotalClose::Tls => BedrockId::TlsClose,
+            TotalClose::Tx => BedrockId::TxClose,
+            TotalClose::Rx => BedrockId::RxClose,
+            TotalClose::CarryTx(c) => BedrockId::ChanCarry(ChanCarryOp::TxClose, c),
+            TotalClose::CarryRx(c) => BedrockId::ChanCarry(ChanCarryOp::RxClose, c),
+            TotalClose::KeyMlDsa87 => BedrockId::KeyDestroyMlDsa87,
+            TotalClose::KeyEd25519 => BedrockId::KeyDestroyEd25519,
+            TotalClose::KeyAes256Gcm => BedrockId::KeyDestroyAes256Gcm,
+            TotalClose::KeyHmacSha256 => BedrockId::KeyDestroyHmacSha256,
+        }
+    }
+
+    /// The resource whose cap this contract consumes.
+    pub fn target(self) -> ResourceId {
+        match self.base().cap_law() {
+            CapLaw::Destroy { target } => target,
+            other => unreachable!("{self:?} base is not a Destroy contract: {other:?}"),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            TotalClose::Stream => "stream_close/2",
+            TotalClose::Stdin => "stdin_close/2",
+            TotalClose::Stderr => "stderr_close/2",
+            TotalClose::FsRoot => "fs_root_close/2",
+            TotalClose::Fs => "fs_close/2",
+            TotalClose::NetScoped => "net_scoped_close/2",
+            TotalClose::Conn => "conn_close/2",
+            TotalClose::Listener => "listener_close/2",
+            TotalClose::Tls => "tls_close/2",
+            TotalClose::Tx => "tx_close/2",
+            TotalClose::Rx => "rx_close/2",
+            TotalClose::CarryTx(_) | TotalClose::CarryRx(_) => {
+                TOTAL_CARRY_NAMES[self.index() - 11].0
+            }
+            TotalClose::KeyMlDsa87 => "key_destroy_mldsa87/2",
+            TotalClose::KeyEd25519 => "key_destroy_ed25519/2",
+            TotalClose::KeyAes256Gcm => "key_destroy_aes256gcm/2",
+            TotalClose::KeyHmacSha256 => "key_destroy_hmac_sha256/2",
+        }
+    }
+
+    pub const fn contract_id(self) -> &'static str {
+        match self {
+            TotalClose::Stream => "binaric.stream.close/2",
+            TotalClose::Stdin => "binaric.stdin.close/2",
+            TotalClose::Stderr => "binaric.stderr.close/2",
+            TotalClose::FsRoot => "binaric.fs.root_close/2",
+            TotalClose::Fs => "binaric.fs.close/2",
+            TotalClose::NetScoped => "binaric.net.scoped_close/2",
+            TotalClose::Conn => "binaric.conn.close/2",
+            TotalClose::Listener => "binaric.listener.close/2",
+            TotalClose::Tls => "binaric.tls.close/2",
+            TotalClose::Tx => "binaric.chan.tx_close/2",
+            TotalClose::Rx => "binaric.chan.rx_close/2",
+            TotalClose::CarryTx(_) | TotalClose::CarryRx(_) => {
+                TOTAL_CARRY_NAMES[self.index() - 11].1
+            }
+            TotalClose::KeyMlDsa87 => "binaric.crypto.key_destroy_mldsa87/2",
+            TotalClose::KeyEd25519 => "binaric.crypto.key_destroy_ed25519/2",
+            TotalClose::KeyAes256Gcm => "binaric.crypto.key_destroy_aes256gcm/2",
+            TotalClose::KeyHmacSha256 => "binaric.crypto.key_destroy_hmac_sha256/2",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BedrockId {
@@ -1530,6 +1730,8 @@ pub enum BedrockId {
     ChanCarry(ChanCarryOp, Carry),
     /// v0.12: [`BedrockId::RxDup`] for carrying channels, `rx_dup_F` (six contracts).
     RxDupOf(Carry),
+    /// v0.15: the total destructor (`/2`) beside a `Destroy` contract (27 contracts).
+    Total(TotalClose),
 }
 
 /// Every unparameterized contract, in declaration order; [`BedrockId::ALL`] appends the
@@ -1618,7 +1820,7 @@ const BEDROCK_BASE: &[BedrockId] = &[
     BedrockId::ChanSendAfter,
 ];
 
-const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36 + 6;
+const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36 + 6 + TotalClose::COUNT;
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -1642,6 +1844,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = BedrockId::RxDupOf(Carry::ALL[k]);
         i += 1;
         k += 1;
+    }
+    let mut t = 0;
+    while t < TotalClose::COUNT {
+        out[i] = BedrockId::Total(TotalClose::ALL[t]);
+        i += 1;
+        t += 1;
     }
     out
 }
@@ -1736,6 +1944,7 @@ impl BedrockId {
             BedrockId::ChanSendAfter => "chan_send_after",
             BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].0,
             BedrockId::RxDupOf(c) => RX_DUP_CARRY_NAMES[c.index()].0,
+            BedrockId::Total(t) => t.name(),
         }
     }
 
@@ -1835,6 +2044,7 @@ impl BedrockId {
             BedrockId::ChanSendAfter => "binaric.chan.send_after/1",
             BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].1,
             BedrockId::RxDupOf(c) => RX_DUP_CARRY_NAMES[c.index()].1,
+            BedrockId::Total(t) => t.contract_id(),
         }
     }
 
@@ -1927,6 +2137,7 @@ impl BedrockId {
                 parent: ResourceId::RxOf(*c),
                 child: Type::Cap(ResourceId::RxOf(*c)),
             },
+            BedrockId::Total(t) => CapLaw::DestroyTotal { target: t.target() },
             // The success arm carries the exit status (a copy value), not `()`.
             BedrockId::ChildWait => CapLaw::Destroy {
                 target: ResourceId::Child,
@@ -2182,6 +2393,7 @@ impl BedrockId {
                 ChanCarryOp::Recv | ChanCarryOp::RxClose => vec![Type::Cap(ResourceId::RxOf(c))],
             },
             BedrockId::RxDupOf(c) => vec![Type::Cap(ResourceId::RxOf(*c))],
+            BedrockId::Total(t) => vec![Type::Cap(t.target())],
         }
     }
 
@@ -2428,6 +2640,7 @@ impl BedrockId {
                 Type::Cap(ResourceId::RxOf(*c)),
                 open_sum(ResourceId::RxOf(*c)),
             ],
+            BedrockId::Total(_) => vec![Type::Bool, Type::I64],
         }
     }
 
@@ -2514,6 +2727,8 @@ impl BedrockId {
             // v0.11: a timer observes time, as `sleep_ms` does.
             BedrockId::ChanSendAfter => EffectMask(EffectMask::SCHED.0 | EffectMask::CLOCK.0),
             BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => EffectMask::SCHED,
+            // v0.15: a total destructor has the effects of its `/1` contract.
+            BedrockId::Total(t) => t.base().effect(),
         }
     }
 
@@ -2688,6 +2903,18 @@ fn verify_cap_law_impl(name: &str, law: CapLaw, inputs: &[Type], outputs: &[Type
                 "Destroy {name} failure arm must be (Cap({target:?}), I64)"
             );
         }
+        CapLaw::DestroyTotal { target } => {
+            assert_eq!(
+                inputs,
+                vec![Type::Cap(target.clone())],
+                "DestroyTotal {name} inputs must be [Cap({target:?})]"
+            );
+            assert_eq!(
+                outputs,
+                vec![Type::Bool, Type::I64],
+                "DestroyTotal {name} outputs must be exactly [Bool ok, I64 err]"
+            );
+        }
         CapLaw::Hand { keep, give } => {
             let n = inputs.len();
             assert!(
@@ -2850,8 +3077,13 @@ pub fn rx_t_cap(msg_ty: &Type) -> Type {
 pub fn chan_typed_input_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
     match op {
         ChanTypedOp::ChanNewT => vec![Type::Cap(ResourceId::Sched)],
-        ChanTypedOp::TxDupT | ChanTypedOp::TxCloseT => vec![tx_t_cap(msg_ty)],
-        ChanTypedOp::RxDupT | ChanTypedOp::ChanRecvT | ChanTypedOp::RxCloseT => {
+        ChanTypedOp::TxDupT | ChanTypedOp::TxCloseT | ChanTypedOp::TxCloseTotalT => {
+            vec![tx_t_cap(msg_ty)]
+        }
+        ChanTypedOp::RxDupT
+        | ChanTypedOp::ChanRecvT
+        | ChanTypedOp::RxCloseT
+        | ChanTypedOp::RxCloseTotalT => {
             vec![rx_t_cap(msg_ty)]
         }
         ChanTypedOp::ChanSendT => vec![tx_t_cap(msg_ty), msg_ty.clone()],
@@ -2929,6 +3161,9 @@ pub fn chan_typed_output_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
         }
         ChanTypedOp::TxCloseT => vec![hand_sum(tx_t_cap(msg_ty))],
         ChanTypedOp::RxCloseT => vec![hand_sum(rx_t_cap(msg_ty))],
+        ChanTypedOp::TxCloseTotalT | ChanTypedOp::RxCloseTotalT => {
+            vec![Type::Bool, Type::I64]
+        }
         ChanTypedOp::ChanSendAfterT { .. }
         | ChanTypedOp::GpioWatchT { .. }
         | ChanTypedOp::TouchWatchT { .. }
@@ -2981,6 +3216,12 @@ pub fn chan_typed_cap_law(op: ChanTypedOp, msg_ty: &Type) -> CapLaw {
             target: ResourceId::TxT(Box::new(msg_ty.clone())),
         },
         ChanTypedOp::RxCloseT => CapLaw::Destroy {
+            target: ResourceId::RxT(Box::new(msg_ty.clone())),
+        },
+        ChanTypedOp::TxCloseTotalT => CapLaw::DestroyTotal {
+            target: ResourceId::TxT(Box::new(msg_ty.clone())),
+        },
+        ChanTypedOp::RxCloseTotalT => CapLaw::DestroyTotal {
             target: ResourceId::RxT(Box::new(msg_ty.clone())),
         },
         ChanTypedOp::ChanSendAfterT { .. }

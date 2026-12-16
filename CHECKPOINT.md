@@ -14,6 +14,7 @@ Where Binaric stands after the package / git / project / diff run (signed packag
 | v0.13 | Parametric typed channels `Tx<T>`/`Rx<T>` (`ResourceId::{TxT,RxT}(Box<Type>)`, `HASH_FORMAT_VERSION = 3`, `NodeKind::ChanTyped`, BIRC op 35, `(cap (tx_t T))` / `(cap (rx_t T))` / `(typed ...)`, CBOM/IMPORTS, skill, editor/batch parity). | `0d985b1`..`151b5f4` + v0.13 completion commit |
 | v0.14 | Async on the device: resumable VM, cooperative tasks with channels, timers and the deadlock rule on the ESP32, typed hardware watchers. No `Pending<T>`. | `28cfc94`, `0e4b0eb` docs, `7f5639e`, `6500fa8`, `0ec8e9e`, `ba1f9bb`, `079bf4f`, `f403202` |
 | v0.14.1 | Interrupt wakeup on ESP32-S3 (`waiti` halt, GPIO0/GPIO17 touch INT/USB-RX/alarm ISRs, 6 wakes/min idle), plus `ctrl_1000` hot-path recovery and CI `espup` cache/token fixes. | `2eb11dd` docs, `fd50252`, `2b2630b`, `998b8c6`, `ae0daf3`, `f14768a` |
+| v0.15 | Total destructors: `/2` closes for every Destroy contract except `child_wait` (`[Cap<C>] -> [Bool ok, I64 err]`, host always releases the handle). `CapLaw::DestroyTotal`, BIRC ops 110..=136, typed ops 11/12. HASH_FORMAT_VERSION unchanged. | uncommitted |
 
 ## Shipped since `v0.14.1` (this run)
 

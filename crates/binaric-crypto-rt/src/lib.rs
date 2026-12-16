@@ -230,6 +230,11 @@ impl KeyVault {
         Self::default()
     }
 
+    /// Number of key handles currently held (for tests and leak checks).
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
     pub fn clear(&mut self) {
         self.keys.clear();
         for state in self.nonces.values_mut() {
@@ -424,6 +429,17 @@ impl KeyVault {
                 self.keys.remove(&key_tok);
                 Ok(())
             }
+            Some(_) => Err(22),
+            None => Err(9),
+        }
+    }
+
+    /// v0.15 `key_destroy_*/2`: the handle is freed and the key material zeroized (on drop)
+    /// whatever the algorithm check says. An algorithm mismatch still reports `EINVAL`, an
+    /// unknown handle `EBADF`; neither leaves a key behind.
+    pub fn destroy_key_total(&mut self, key_tok: u64, expected_alg: u16) -> Result<(), i64> {
+        match self.keys.remove(&key_tok) {
+            Some(k) if k.alg_code() == expected_alg => Ok(()),
             Some(_) => Err(22),
             None => Err(9),
         }
@@ -726,6 +742,18 @@ pub unsafe extern "C" fn binaric_rt_hmac_sha256_verify(
         return 0;
     };
     i64::from(guard.hmac_sha256_verify(key_tok, msg, tag))
+}
+
+/// v0.15 total destroy: frees the handle on every path, then reports the errno.
+#[no_mangle]
+pub extern "C" fn binaric_rt_key_destroy_total(key_tok: u64, expected_alg: u16) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.destroy_key_total(key_tok, expected_alg) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
 }
 
 #[no_mangle]

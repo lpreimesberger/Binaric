@@ -475,7 +475,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
             }
 
             let enforce_flat_cap_conservation = match &node.kind {
-                // `Destroy` and `Hand` move a cap out of the caller (or back through the
+                // `Destroy`, `DestroyTotal` and `Hand` move a cap out of the caller (or back through the
                 // failure arm of their result sum), and `MintDerived`/`MintDerived2` mint a
                 // child into their success arm, so none of them are flat-conserving. (The
                 // recursive `linear_multiset` now descends into the success sum and sees the
@@ -483,6 +483,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 NodeKind::BedrockCall(id) => !matches!(
                     id.cap_law(),
                     CapLaw::Destroy { .. }
+                        | CapLaw::DestroyTotal { .. }
                         | CapLaw::Hand { .. }
                         | CapLaw::MintDerived { .. }
                         | CapLaw::MintDerived2 { .. }
@@ -490,6 +491,7 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 NodeKind::ChanTyped { op, msg_ty } => !matches!(
                     crate::ir::chan_typed_cap_law(*op, msg_ty),
                     CapLaw::Destroy { .. }
+                        | CapLaw::DestroyTotal { .. }
                         | CapLaw::Hand { .. }
                         | CapLaw::MintDerived { .. }
                         | CapLaw::MintDerived2 { .. }

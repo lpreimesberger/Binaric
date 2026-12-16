@@ -128,6 +128,7 @@ extern int32_t binaric_rt_keygen_hmac_sha256(uint64_t tok);
 extern int32_t binaric_rt_hmac_sha256_sign(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **out_ptr, size_t *out_len);
 extern int64_t binaric_rt_hmac_sha256_verify(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *tag_ptr, size_t tag_len);
 extern int32_t binaric_rt_key_destroy(uint64_t key_tok, uint16_t expected_alg);
+extern int32_t binaric_rt_key_destroy_total(uint64_t key_tok, uint16_t expected_alg);
 #endif
 
 struct binaric_open_how {
@@ -847,6 +848,30 @@ const BinaricSum *binaric_cap_close(int64_t res, int64_t cap) {
     if (g_caps[idx].policy) { free(g_caps[idx].policy); g_caps[idx].policy = NULL; }
     g_caps[idx].alive = 0;
     return binaric_sum_alloc(0, 0);
+}
+
+/* v0.15 total destructors (the "/2" closes and key destroys): the handle is released on
+ * every path and the errno comes back (0 = ok). */
+int64_t binaric_cap_close_total(int64_t res, int64_t cap) {
+    int idx = binaric_cap_require((int)res, cap);
+    int64_t err = 0;
+    if (binaric_env_fail_close((int)res)) { err = 5; }
+    if (res == 0) { fflush(stdout); }
+    else if (res == 7) { fflush(stderr); }
+#ifdef BINARIC_ENABLE_CRYPTO_RT
+    if (res >= BINARIC_RES_KEY_MLDSA87 && res <= BINARIC_RES_KEY_HMAC_SHA256) {
+        int32_t rc = binaric_rt_key_destroy_total(
+            (uint64_t)cap,
+            (uint16_t)(res - BINARIC_RES_KEY_MLDSA87)
+        );
+        if (rc != 0 && err == 0) { err = (int64_t)rc; }
+    }
+#endif
+    if (g_caps[idx].fd >= 0) { close(g_caps[idx].fd); g_caps[idx].fd = -1; }
+    if (g_caps[idx].udp_fd >= 0) { close(g_caps[idx].udp_fd); g_caps[idx].udp_fd = -1; }
+    if (g_caps[idx].policy) { free(g_caps[idx].policy); g_caps[idx].policy = NULL; }
+    g_caps[idx].alive = 0;
+    return err;
 }
 
 static const BinaricSum *binaric_make_mint_sum(int ok, int64_t child_tok, int has_extra, int64_t extra_val, int64_t err_code) {

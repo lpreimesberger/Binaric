@@ -980,6 +980,9 @@ pub struct OsHost {
     tls_sessions: BTreeMap<u64, (u64, TlsSession)>,
     /// Conns owned by a live TLS session (plaintext access is EBUSY).
     tls_busy: BTreeSet<u64>,
+    /// `Tls` handles whose conn `conn_close/2` closed under them; they answer `EPIPE` until
+    /// `tls_close` consumes them.
+    tls_dead: BTreeSet<u64>,
     udp_socks: BTreeMap<u64, UdpSocket>,
     scoped_policies: BTreeMap<u64, NetPolicy>,
     root_open_err: Option<i64>,
@@ -1075,6 +1078,22 @@ impl Default for OsHost {
     }
 }
 
+/// Sizes of an [`OsHost`]'s handle tables (see [`OsHost::live_handles`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LiveHandles {
+    pub files: usize,
+    pub fs_roots: usize,
+    pub scoped: usize,
+    pub conns: usize,
+    pub listeners: usize,
+    pub tls_sessions: usize,
+    /// `Tls` handles killed by `conn_close/2` and not yet consumed.
+    pub tls_dead: usize,
+    pub keys: usize,
+    pub tx_ends: usize,
+    pub rx_ends: usize,
+}
+
 impl OsHost {
     pub fn new() -> Self {
         Self {
@@ -1104,6 +1123,7 @@ impl OsHost {
             tls_cfg: Arc::new(TlsConfig::new()),
             tls_sessions: BTreeMap::new(),
             tls_busy: BTreeSet::new(),
+            tls_dead: BTreeSet::new(),
             udp_socks: BTreeMap::new(),
             scoped_policies: BTreeMap::new(),
             root_open_err: None,
@@ -1584,6 +1604,107 @@ impl OsHost {
         }
     }
 
+    /// Shared body of `cap_close` and `cap_close_total`. A `/1` close that fails keeps the
+    /// handle (the cap goes back to the caller); a total close always releases it, then
+    /// reports. With a live `Tls` on the conn, `conn_close/2` tears the session down without
+    /// `close_notify`, answers `EBUSY`, and leaves the `Tls` handle dead: later `tls_read` and
+    /// `tls_write` on it answer `EPIPE`, and `tls_close` still consumes it.
+    fn close_cap(&mut self, resource: ResourceId, token_id: u64, total: bool) -> (bool, i64) {
+        let hooked = self.fail_close_resources.contains(&resource);
+        if hooked && !total {
+            return (false, 5);
+        }
+        let mut err = if hooked { 5 } else { 0 };
+        match resource {
+            ResourceId::FsRoot => {
+                self.fs_roots.remove(&token_id);
+            }
+            ResourceId::File => {
+                self.open_files.remove(&token_id);
+            }
+            ResourceId::NetScoped => {
+                self.scoped_policies.remove(&token_id);
+            }
+            ResourceId::Tls => {
+                if let Some((conn_tok, mut sess)) = self.tls_sessions.remove(&token_id) {
+                    if let Some(stream) = self.conns.get_mut(&conn_tok) {
+                        sess.close(stream);
+                    }
+                    self.tls_busy.remove(&conn_tok);
+                } else if self.tls_dead.remove(&token_id) {
+                    // The conn was closed under it: nothing is left to notify.
+                } else {
+                    return (false, 9);
+                }
+            }
+            ResourceId::Conn => {
+                if self.conn_busy(token_id) {
+                    if !total {
+                        return (false, 16);
+                    }
+                    let dead: Vec<u64> = self
+                        .tls_sessions
+                        .iter()
+                        .filter(|(_, (c, _))| *c == token_id)
+                        .map(|(t, _)| *t)
+                        .collect();
+                    for t in dead {
+                        // Dropping the session tears it down with no `close_notify`.
+                        self.tls_sessions.remove(&t);
+                        self.tls_dead.insert(t);
+                    }
+                    self.tls_busy.remove(&token_id);
+                    if err == 0 {
+                        err = 16;
+                    }
+                }
+                self.conns.remove(&token_id);
+            }
+            ResourceId::Listener => {
+                self.listeners.remove(&token_id);
+            }
+            ResourceId::Child => {
+                if let Some(c) = self.children.remove(&token_id) {
+                    c.kill_and_reap();
+                }
+            }
+            ResourceId::Key(alg) => {
+                let r = if total {
+                    self.crypto_vault
+                        .destroy_key_total(token_id, alg.wire_param())
+                } else {
+                    self.crypto_vault.destroy_key(token_id, alg.wire_param())
+                };
+                if let Err(e) = r {
+                    if !total {
+                        return (false, e);
+                    }
+                    if err == 0 {
+                        err = e;
+                    }
+                }
+            }
+            _ => {}
+        }
+        (err == 0, err)
+    }
+
+    /// Counts of every host-side handle table, so tests can prove a close released its handle.
+    pub fn live_handles(&self) -> LiveHandles {
+        LiveHandles {
+            files: self.open_files.len(),
+            fs_roots: self.fs_roots.len(),
+            scoped: self.scoped_policies.len(),
+            conns: self.conns.len(),
+            listeners: self.listeners.len(),
+            tls_sessions: self.tls_sessions.len(),
+            tls_dead: self.tls_dead.len(),
+            keys: self.crypto_vault.key_count(),
+            tx_ends: self.txs.len(),
+            rx_ends: self.rxs.len(),
+        }
+    }
+
     /// The conn is owned by a live TLS session, here or on another host (`par`).
     fn conn_busy(&self, conn_tok: u64) -> bool {
         self.tls_busy.contains(&conn_tok) || self.busy_elsewhere.contains(&conn_tok)
@@ -1915,50 +2036,12 @@ impl HostEnv for OsHost {
     }
 
     fn cap_close(&mut self, resource: ResourceId, token_id: u64) -> (bool, i64) {
-        if self.fail_close_resources.contains(&resource) {
-            return (false, 5);
-        }
-        match resource {
-            ResourceId::FsRoot => {
-                self.fs_roots.remove(&token_id);
-            }
-            ResourceId::File => {
-                self.open_files.remove(&token_id);
-            }
-            ResourceId::NetScoped => {
-                self.scoped_policies.remove(&token_id);
-            }
-            ResourceId::Tls => {
-                let Some((conn_tok, mut sess)) = self.tls_sessions.remove(&token_id) else {
-                    return (false, 9);
-                };
-                if let Some(stream) = self.conns.get_mut(&conn_tok) {
-                    sess.close(stream);
-                }
-                self.tls_busy.remove(&conn_tok);
-            }
-            ResourceId::Conn => {
-                if self.conn_busy(token_id) {
-                    return (false, 16);
-                }
-                self.conns.remove(&token_id);
-            }
-            ResourceId::Listener => {
-                self.listeners.remove(&token_id);
-            }
-            ResourceId::Child => {
-                if let Some(c) = self.children.remove(&token_id) {
-                    c.kill_and_reap();
-                }
-            }
-            ResourceId::Key(alg) => {
-                if let Err(err) = self.crypto_vault.destroy_key(token_id, alg.wire_param()) {
-                    return (false, err);
-                }
-            }
-            _ => {}
-        }
-        (true, 0)
+        self.close_cap(resource, token_id, false)
+    }
+
+    /// v0.15 `*_close/2`: the handle is released before any error is reported.
+    fn cap_close_total(&mut self, resource: ResourceId, token_id: u64) -> (bool, i64) {
+        self.close_cap(resource, token_id, true)
     }
 
     fn fs_open(&mut self, root_tok: u64, path: &[u8], flags: i64, new_tok: u64) -> (bool, i64) {
@@ -2393,6 +2476,9 @@ impl HostEnv for OsHost {
         if max_len < 0 {
             return (false, Vec::new(), 22);
         }
+        if self.tls_dead.contains(&tls_tok) {
+            return (false, Vec::new(), 32);
+        }
         let Some((conn_tok, sess)) = self.tls_sessions.get_mut(&tls_tok) else {
             return (false, Vec::new(), 9);
         };
@@ -2407,6 +2493,9 @@ impl HostEnv for OsHost {
     }
 
     fn tls_write(&mut self, tls_tok: u64, data: &[u8]) -> (bool, i64) {
+        if self.tls_dead.contains(&tls_tok) {
+            return (false, 32);
+        }
         let Some((conn_tok, sess)) = self.tls_sessions.get_mut(&tls_tok) else {
             return (false, 9);
         };

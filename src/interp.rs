@@ -1,8 +1,8 @@
 use crate::hash::CommittedProgram;
 use crate::ir::{
     BedrockId, Carry, ChanCarryOp, ChanTypedOp, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp,
-    RegionId, ResourceId, SrcPort, SubgraphHash, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ,
-    FS_O_TRUNC, FS_O_WRITE,
+    RegionId, ResourceId, SrcPort, SubgraphHash, TotalClose, Type, FS_O_APPEND, FS_O_CREATE,
+    FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
 use binaric_crypto_rt::{
     ed25519_verify, mldsa87_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX,
@@ -409,6 +409,15 @@ pub trait HostEnv {
     fn trace_emit(&mut self, _rec: TraceRecord) {}
     fn cap_close(&mut self, _resource: ResourceId, _token_id: u64) -> (bool, i64) {
         (true, 0)
+    }
+    /// v0.15 total close (`*_close/2`, `key_destroy_*/2`): release the resource on every path,
+    /// then report what went wrong as `(false, errno)`. The engine drops the cap whatever this
+    /// returns, so a host must not keep the handle on failure. The default is [`cap_close`],
+    /// for hosts whose `cap_close` already releases before it fails.
+    ///
+    /// [`cap_close`]: HostEnv::cap_close
+    fn cap_close_total(&mut self, resource: ResourceId, token_id: u64) -> (bool, i64) {
+        self.cap_close(resource, token_id)
     }
     fn fs_open(&mut self, _root_tok: u64, _path: &[u8], _flags: i64, _new_tok: u64) -> (bool, i64) {
         (false, 38)
@@ -2249,6 +2258,58 @@ impl RecordingHost {
     }
 }
 
+impl RecordingHost {
+    /// Shared body of `cap_close` and `cap_close_total`. A `/1` close that fails leaves the
+    /// handle in place (the cap is handed back); a total close releases first and reports after.
+    fn close_cap(&mut self, resource: ResourceId, token_id: u64, total: bool) -> (bool, i64) {
+        let hooked = self.fail_close_resources.contains(&resource);
+        if hooked && !total {
+            return (false, 5); // EIO
+        }
+        let mut err = if hooked { 5 } else { 0 };
+        match resource {
+            ResourceId::FsRoot => {
+                self.vfs_roots.remove(&token_id);
+            }
+            ResourceId::File => {
+                self.vfs_open_files.remove(&token_id);
+            }
+            ResourceId::NetScoped => {
+                self.vnet_policies.remove(&token_id);
+            }
+            ResourceId::Conn => {
+                self.vnet_conns.remove(&token_id);
+            }
+            ResourceId::Listener => {
+                if let Some(addr) = self.vnet_listeners.remove(&token_id) {
+                    self.vnet_ports.remove(&addr);
+                    self.vnet_pending.remove(&token_id);
+                }
+            }
+            ResourceId::Key(alg) => {
+                let r = if total {
+                    self.crypto_vault
+                        .0
+                        .destroy_key_total(token_id, alg.wire_param())
+                } else {
+                    self.crypto_vault.0.destroy_key(token_id, alg.wire_param())
+                };
+                if let Err(e) = r {
+                    if !total {
+                        return (false, e);
+                    }
+                    if err == 0 {
+                        err = e;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.closed_tokens.push((resource, token_id));
+        (err == 0, err)
+    }
+}
+
 impl HostEnv for RecordingHost {
     fn stdout_write(&mut self, msg: &str) {
         self.lines.push(msg.to_string());
@@ -2430,37 +2491,11 @@ impl HostEnv for RecordingHost {
     }
 
     fn cap_close(&mut self, resource: ResourceId, token_id: u64) -> (bool, i64) {
-        if self.fail_close_resources.contains(&resource) {
-            return (false, 5); // EIO
-        }
-        match resource {
-            ResourceId::FsRoot => {
-                self.vfs_roots.remove(&token_id);
-            }
-            ResourceId::File => {
-                self.vfs_open_files.remove(&token_id);
-            }
-            ResourceId::NetScoped => {
-                self.vnet_policies.remove(&token_id);
-            }
-            ResourceId::Conn => {
-                self.vnet_conns.remove(&token_id);
-            }
-            ResourceId::Listener => {
-                if let Some(addr) = self.vnet_listeners.remove(&token_id) {
-                    self.vnet_ports.remove(&addr);
-                    self.vnet_pending.remove(&token_id);
-                }
-            }
-            ResourceId::Key(alg) => {
-                if let Err(err) = self.crypto_vault.0.destroy_key(token_id, alg.wire_param()) {
-                    return (false, err);
-                }
-            }
-            _ => {}
-        }
-        self.closed_tokens.push((resource, token_id));
-        (true, 0)
+        self.close_cap(resource, token_id, false)
+    }
+
+    fn cap_close_total(&mut self, resource: ResourceId, token_id: u64) -> (bool, i64) {
+        self.close_cap(resource, token_id, true)
     }
 
     fn fs_open(&mut self, root_tok: u64, path: &[u8], flags: i64, new_tok: u64) -> (bool, i64) {
@@ -5053,6 +5088,19 @@ pub fn eval_chan_typed(
             let r = host.rx_close_t(msg_ty, rtok);
             Ok(vec![give_up_sum(tracker, rx_res, rtok, r)?])
         }
+        // v0.15 total closes: the end is dropped on every path, the result is `(Bool, I64)`.
+        ChanTypedOp::TxCloseTotalT => {
+            let ttok = take(tracker, 0, tx_res.clone())?;
+            let (ok, err) = host_unit(host.tx_close_t(msg_ty, ttok));
+            tracker.destroy_live(tx_res, ttok)?;
+            Ok(vec![Value::Bool(ok), Value::I64(err)])
+        }
+        ChanTypedOp::RxCloseTotalT => {
+            let rtok = take(tracker, 0, rx_res.clone())?;
+            let (ok, err) = host_unit(host.rx_close_t(msg_ty, rtok));
+            tracker.destroy_live(rx_res, rtok)?;
+            Ok(vec![Value::Bool(ok), Value::I64(err)])
+        }
         // v0.14 phase 3: `Hand { keep <source cap>, give Tx<T> }`. The host owns the `Tx` only
         // on `Ok`; `give_up_sum` takes it out of the live set then, and hands it back (same
         // token) on `Err`, so a refused watcher never loses the sender.
@@ -5095,6 +5143,36 @@ pub fn eval_chan_typed(
             ])
         }
     }
+}
+
+/// v0.15 total destructors (`*_close/2`, `key_destroy_*/2`), shared by the interpreter and the
+/// BIRC VM: the host releases the resource (it never keeps it on failure), the cap leaves the
+/// live set on every path, and the result is `(Bool ok, I64 err)`.
+pub fn eval_total_close(
+    which: TotalClose,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let name = which.name();
+    if inputs.len() != 1 {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected 1 input, got {}",
+            inputs.len()
+        )));
+    }
+    let target = which.target();
+    let tok = extract_cap(&inputs[0], target.clone(), name)?;
+    tracker.require_live(target.clone(), tok)?;
+    let (ok, err) = match which {
+        TotalClose::Tx => host_unit(host.tx_close(tok)),
+        TotalClose::Rx => host_unit(host.rx_close(tok)),
+        TotalClose::CarryTx(c) => host_unit(host.tx_close_carry(c, tok)),
+        TotalClose::CarryRx(c) => host_unit(host.rx_close_carry(c, tok)),
+        _ => host.cap_close_total(target.clone(), tok),
+    };
+    tracker.destroy_live(target, tok)?;
+    Ok(vec![Value::Bool(ok), Value::I64(err)])
 }
 
 fn eval_destroy_bedrock(
@@ -5552,6 +5630,7 @@ fn eval_bedrock_call(
             }
             Ok(vec![make_child_wait_sum(r, ctok)])
         }
+        BedrockId::Total(which) => eval_total_close(which, inputs, host, tracker),
         BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
             eval_carry_bedrock(id, inputs, host, tracker)
         }

@@ -924,6 +924,42 @@ fn lower_region(
                     );
                     vec![reg]
                 }
+                // v0.15 total destructors: the shim releases the handle on every path and
+                // returns the errno (0 = ok), so the outputs are `(Bool ok, I64 err)`.
+                BedrockId::Total(which) => {
+                    use crate::ir::TotalClose;
+                    if matches!(
+                        which,
+                        TotalClose::Tls
+                            | TotalClose::Tx
+                            | TotalClose::Rx
+                            | TotalClose::CarryTx(_)
+                            | TotalClose::CarryRx(_)
+                    ) {
+                        return Err(LlvmError::Unsupported(format!(
+                            "{} has no native lowering (as for its /1 form); use the interpreter or BIRC",
+                            bedrock.name()
+                        )));
+                    }
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "{} expected 1 input, got {}",
+                            bedrock.name(),
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let rcode = res_code(which.target());
+                    let ok_reg = format!("%n{id}_0");
+                    let err_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {err_reg} = call i64 @binaric_cap_close_total(i64 {rcode}, i64 {})",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {ok_reg} = icmp eq i64 {err_reg}, 0");
+                    vec![ok_reg, err_reg]
+                }
                 BedrockId::StreamClose
                 | BedrockId::StdinClose
                 | BedrockId::StderrClose
@@ -2712,6 +2748,7 @@ pub fn emit_llvm_module_with_options(
         "declare i64 @binaric_trace_emit(i64, ptr, i64, i64, i64, ptr)"
     );
     let _ = writeln!(ir_text, "declare ptr @binaric_cap_close(i64, i64)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_cap_close_total(i64, i64)");
     let _ = writeln!(ir_text, "declare i64 @binaric_fs_open(i64, ptr, i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_fs_subdir(i64, ptr, ptr)");
     let _ = writeln!(

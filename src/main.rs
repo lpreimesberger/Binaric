@@ -2122,6 +2122,7 @@ fn project_help() -> String {
         "  binaric project build [target] [--all] [--path <manifest>]",
         "  binaric project import-dir <dir> [--store <dir>]",
         "  binaric project export-sexpr <dir> [--store <dir>]",
+        "  binaric project sbom [--path <binaric.json>] [-o <out.cdx.json>]",
         "",
         "binaric project check:",
         "  Loads binaric.json (default ./binaric.json), resolves every target root against",
@@ -2146,6 +2147,12 @@ fn project_help() -> String {
         "",
         "binaric project export-sexpr <dir>:",
         "  Writes human-readable <name>.sexpr snapshots of the store (inspection only).",
+        "",
+        "binaric project sbom:",
+        "  Emits a deterministic CycloneDX 1.5 JSON SBOM + CBOM covering the project roots",
+        "  and their exact transitive call closure, joined against .binaric/provenance/.",
+        "  Output includes SPDX license expressions, copyright notices, BLAKE3 hashes, and",
+        "  Binaric effect/entry-cap/root properties for every synced transitive dependency.",
     ]
     .join("\n")
 }
@@ -2282,6 +2289,38 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
             let dir = dir.ok_or_else(|| "usage: binaric project export-sexpr <dir>".to_string())?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
             binaric::project::project_export_sexpr(&dir, &store)
+        }
+        Some("sbom") => {
+            let mut path = PathBuf::from("binaric.json");
+            let mut out_path = PathBuf::from("binaric.sbom.cdx.json");
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--path" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--path requires a manifest path".to_string())?;
+                        path = PathBuf::from(p);
+                        i += 2;
+                    }
+                    "-o" | "--out" => {
+                        let o = args
+                            .get(i + 1)
+                            .ok_or_else(|| "-o requires an output path".to_string())?;
+                        out_path = PathBuf::from(o);
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{other}'\n{}", project_help()))
+                    }
+                    other => {
+                        return Err(format!("unexpected argument '{other}'\n{}", project_help()))
+                    }
+                }
+            }
+            let manifest = binaric::project::load_manifest(&path)?;
+            let base_dir = binaric::project::project_base_dir(&path);
+            binaric::project::project_sbom(&manifest, &base_dir, &out_path)
         }
         Some(other) => Err(format!(
             "unknown project subcommand '{other}'\n{}",

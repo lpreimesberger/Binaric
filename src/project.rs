@@ -6,7 +6,7 @@
 
 use crate::bundle::{derive_root_imports, Bundle};
 use crate::bytecode::{compile_to_bytecode, vm_exec};
-use crate::cloud::{audit_cloud_function, check_policy};
+use crate::cloud::{audit_cloud_function, check_policy, format_effect_names};
 use crate::device::DevicePolicy;
 use crate::hash::{canonicalize_and_hash, CommittedProgram};
 use crate::interp::{exec_with_resolver, HostArg, HostResult, RecordingHost};
@@ -17,7 +17,7 @@ use crate::sexpr::{
 };
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 const SCHEMA_VERSION: u32 = 1;
@@ -95,6 +95,10 @@ pub struct ProjectDep {
     pub author_trust: Vec<String>,
     #[serde(default)]
     pub tls_ca: Option<String>,
+    #[serde(default)]
+    pub allow_licenses: Vec<String>,
+    #[serde(default)]
+    pub deny_licenses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,6 +114,10 @@ pub struct ProjectManifest {
     pub tests: Vec<ProjectTest>,
     #[serde(default, rename = "pkg-deps")]
     pub pkg_deps: Vec<ProjectDep>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub copyright: Vec<String>,
 }
 
 /// Reads and validates a `binaric.json` manifest.
@@ -136,6 +144,16 @@ pub fn load_manifest(path: &Path) -> Result<ProjectManifest, String> {
             manifest.schema_version,
             path.display()
         ));
+    }
+    if let Some(license) = &manifest.license {
+        crate::license::validate_spdx_license(license)?;
+    }
+    if !manifest.copyright.is_empty() {
+        crate::license::validate_copyright(&manifest.copyright)?;
+    }
+    for dep in &manifest.pkg_deps {
+        crate::license::validate_policy_ids(&dep.allow_licenses, "--allow-license")?;
+        crate::license::validate_policy_ids(&dep.deny_licenses, "--deny-license")?;
     }
     Ok(manifest)
 }
@@ -1147,6 +1165,236 @@ pub fn project_export_sexpr(dir: &Path, store: &Store) -> Result<(), String> {
     Ok(())
 }
 
+/// Collects the exact dead-code-free transitive call closure reachable from `root_hashes`
+/// through `NodeKind::Call` / `NodeKind::Spawn` edges.
+fn collect_closure(
+    store: &Store,
+    root_hashes: &[SubgraphHash],
+) -> Result<BTreeSet<SubgraphHash>, String> {
+    let mut queue: VecDeque<SubgraphHash> = root_hashes.iter().copied().collect();
+    let mut reachable: BTreeSet<SubgraphHash> = BTreeSet::new();
+    while let Some(hash) = queue.pop_front() {
+        if !reachable.insert(hash) {
+            continue;
+        }
+        let committed = store.get(hash).map_err(|e| e.to_string())?;
+        queue.extend(committed.program.call_targets());
+    }
+    Ok(reachable)
+}
+
+fn sbom_hash(content: &str) -> serde_json::Value {
+    serde_json::json!({ "alg": "BLAKE3", "content": content })
+}
+
+fn sbom_property(name: &str, value: String) -> serde_json::Value {
+    serde_json::json!({ "name": name, "value": value })
+}
+
+/// One deterministic CycloneDX component collected from a joined provenance entry.
+struct SbomComponent {
+    author_fp: String,
+    name: String,
+    seq: u64,
+    bundle_id: String,
+    snapshot_hash: Option<String>,
+    license: String,
+    copyright: Vec<String>,
+    effects: Vec<String>,
+    entry_caps: Vec<String>,
+    roots: BTreeSet<String>,
+}
+
+impl SbomComponent {
+    fn to_value(&self) -> serde_json::Value {
+        let mut properties = vec![
+            sbom_property("binaric:author_fp", self.author_fp.clone()),
+            sbom_property("binaric:seq", self.seq.to_string()),
+        ];
+        if let Some(snapshot) = &self.snapshot_hash {
+            properties.push(sbom_property("binaric:snapshot_hash", snapshot.clone()));
+        }
+        properties.push(sbom_property("binaric:effects", self.effects.join(",")));
+        properties.push(sbom_property(
+            "binaric:entry_caps",
+            self.entry_caps.join(","),
+        ));
+        properties.push(sbom_property(
+            "binaric:roots",
+            self.roots.iter().cloned().collect::<Vec<_>>().join(","),
+        ));
+
+        let name = self.name.replace('/', "%2F");
+        serde_json::json!({
+            "type": "library",
+            "bom-ref": format!("binaric:{}/{}@{}", self.author_fp, self.name, self.seq),
+            "purl": format!("pkg:generic/{}/{name}@{}", self.author_fp, self.seq),
+            "name": self.name,
+            "version": self.seq.to_string(),
+            "licenses": [{ "expression": self.license }],
+            "copyright": self.copyright.join("\n"),
+            "hashes": [sbom_hash(&self.bundle_id)],
+            "properties": properties,
+        })
+    }
+}
+
+/// `binaric project sbom`: emits a deterministic CycloneDX 1.5 JSON SBOM + CBOM for the
+/// project's roots and their exact transitive call closure, joined against `.binaric/provenance/`.
+pub fn project_sbom(
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    out_path: &Path,
+) -> Result<(), String> {
+    let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
+
+    // Resolve every manifest root to its committed store object, derive its effect/cap closure,
+    // and seed the transitive call-closure walk.
+    let mut root_hashes: BTreeMap<String, SubgraphHash> = BTreeMap::new();
+    let mut seed_hashes: Vec<SubgraphHash> = Vec::new();
+    let mut effects = EffectMask::PURE;
+    let mut entry_caps: BTreeSet<String> = BTreeSet::new();
+    for (proj_key, store_name) in &manifest.roots {
+        let hash = store
+            .resolve_name(store_name)
+            .map_err(|e| format!("root '{proj_key}' -> store name '{store_name}': {e}"))?;
+        let committed = store
+            .get(hash)
+            .map_err(|e| format!("root '{proj_key}' ({store_name}): {e}"))?;
+        let imports = derive_root_imports(&committed, &store)
+            .map_err(|e| format!("root '{proj_key}' ({store_name}): broken callee: {e}"))?;
+        effects = effects.union(imports.effects);
+        entry_caps.extend(imports.entry_caps);
+        if root_hashes.insert(store_name.clone(), hash).is_none() {
+            seed_hashes.push(hash);
+        }
+    }
+
+    let reachable = collect_closure(&store, &seed_hashes)?;
+
+    // Join the closure against persisted provenance, deduplicating by package identity while
+    // merging the set of imported roots that are actually reachable.
+    let provenance = crate::pkg::load_all_provenance(&store).map_err(|e| e.to_string())?;
+    let mut by_key: BTreeMap<(String, String, u64), SbomComponent> = BTreeMap::new();
+    for entry in provenance {
+        let Ok(target_hash) = SubgraphHash::from_hex(&entry.target_hash) else {
+            continue;
+        };
+        if !reachable.contains(&target_hash) {
+            continue;
+        }
+        let key = (
+            entry.author_fingerprint.clone(),
+            entry.package_name.clone(),
+            entry.seq,
+        );
+        let slot = by_key.entry(key).or_insert_with(|| {
+            let (record_license, record_copyright, record_effects, record_caps) =
+                match &entry.record {
+                    Some(rec) => (
+                        rec.license.clone(),
+                        rec.copyright.clone(),
+                        format_effect_names(rec.effects),
+                        rec.entry_caps.clone(),
+                    ),
+                    None => (
+                        entry.license.clone(),
+                        entry.copyright.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                };
+            SbomComponent {
+                author_fp: entry.author_fingerprint.clone(),
+                name: entry.package_name.clone(),
+                seq: entry.seq,
+                bundle_id: entry.bundle_id.clone(),
+                snapshot_hash: entry.snapshot_hash.clone(),
+                license: record_license,
+                copyright: record_copyright,
+                effects: record_effects,
+                entry_caps: record_caps,
+                roots: BTreeSet::new(),
+            }
+        });
+        slot.roots.insert(entry.imported_root);
+    }
+
+    let metadata_props = vec![
+        sbom_property("binaric:effects", format_effect_names(effects).join(",")),
+        sbom_property(
+            "binaric:entry_caps",
+            entry_caps.into_iter().collect::<Vec<_>>().join(","),
+        ),
+    ];
+    let mut metadata_component = serde_json::json!({
+        "type": "application",
+        "name": manifest.name,
+    });
+    if let Some(license) = &manifest.license {
+        if let Some(obj) = metadata_component.as_object_mut() {
+            obj.insert(
+                "licenses".to_string(),
+                serde_json::json!([{ "expression": license }]),
+            );
+        }
+    }
+    if !manifest.copyright.is_empty() {
+        if let Some(obj) = metadata_component.as_object_mut() {
+            obj.insert(
+                "copyright".to_string(),
+                serde_json::Value::String(manifest.copyright.join("\n")),
+            );
+        }
+    }
+    if !root_hashes.is_empty() {
+        let hashes: Vec<serde_json::Value> = root_hashes
+            .values()
+            .map(|h| sbom_hash(&h.to_hex()))
+            .collect();
+        if let Some(obj) = metadata_component.as_object_mut() {
+            obj.insert("hashes".to_string(), serde_json::Value::Array(hashes));
+        }
+    }
+    if let Some(obj) = metadata_component.as_object_mut() {
+        obj.insert(
+            "properties".to_string(),
+            serde_json::Value::Array(metadata_props),
+        );
+    }
+
+    let components: Vec<serde_json::Value> = by_key.values().map(SbomComponent::to_value).collect();
+
+    let bom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "component": metadata_component,
+        },
+        "components": components,
+    });
+
+    let json = serde_json::to_string_pretty(&bom).map_err(|e| e.to_string())?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(out_path, json)
+        .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "status": "OK",
+            "output": out_path.display().to_string(),
+            "components": by_key.len(),
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 struct ImportResolver<'a> {
     store: &'a Store,
     resolved: &'a BTreeMap<String, ResolvedCallTarget>,
@@ -1317,6 +1565,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         let err =
             target_root_store_names(&manifest, &manifest.targets["cloud"], "cloud").unwrap_err();
@@ -1351,6 +1601,8 @@ mod tests {
                 expect_bytes: None,
             }],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
 
         // Passing assertion.
@@ -1385,6 +1637,8 @@ mod tests {
                 expect_bytes: None,
             }],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
 
         // Passing bool assertion.
@@ -1421,6 +1675,8 @@ mod tests {
                 expect_bytes: None,
             }],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         let err = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap_err();
         assert!(err.contains("not grantable"), "got: {err}");
@@ -1451,6 +1707,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
 
         let _ = build_one_target(
@@ -1522,6 +1780,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
 
         let err = build_one_target(
@@ -1610,6 +1870,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         project_check(&manifest, &base, true).unwrap();
     }
@@ -1702,6 +1964,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         assert!(project_check(&bad_roots, &base, false).is_err());
 
@@ -1722,6 +1986,8 @@ mod tests {
                 expect_bytes: None,
             }],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         assert!(project_check(&bad_test_root, &base, false).is_err());
     }
@@ -1772,6 +2038,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         // Valid unsigned closure under a require_signed: true policy passes project check.
         project_check(&manifest, &base, false).unwrap();
@@ -1814,6 +2082,60 @@ mod tests {
         .unwrap();
         let err = load_manifest(&p2).unwrap_err();
         assert!(err.contains("JSON objects (maps), not arrays"), "{err}");
+    }
+
+    #[test]
+    fn load_manifest_validates_license_copyright_and_policy_ids() {
+        let base = tempdir("manifest_lic");
+
+        // Invalid license expression is rejected.
+        let p_bad_lic = base.join("bad_lic.json");
+        std::fs::write(
+            &p_bad_lic,
+            r#"{"schema_version":1,"name":"p","roots":{"main":"main"},"license":"do whatever","copyright":["Copyright (c) 2026 A"]}"#,
+        )
+        .unwrap();
+        let err = load_manifest(&p_bad_lic).unwrap_err();
+        assert!(err.contains("SPDX"), "{err}");
+
+        // Invalid copyright (embedded ASCII control char) is rejected.
+        let p_bad_copy = base.join("bad_copy.json");
+        std::fs::write(
+            &p_bad_copy,
+            "{\"schema_version\":1,\"name\":\"p\",\"roots\":{\"main\":\"main\"},\"license\":\"MIT\",\"copyright\":[\"Copyright (c) 2026 A\\nB\"]}",
+        )
+        .unwrap();
+        let err = load_manifest(&p_bad_copy).unwrap_err();
+        assert!(err.contains("control"), "{err}");
+
+        // Compound policy id in a pkg-deps entry is rejected.
+        let p_bad_policy = base.join("bad_policy.json");
+        std::fs::write(
+            &p_bad_policy,
+            r#"{"schema_version":1,"name":"p","roots":{"main":"main"},"pkg-deps":[{"package":"a/p","allow_licenses":["MIT OR Apache-2.0"]}]}"#,
+        )
+        .unwrap();
+        let err = load_manifest(&p_bad_policy).unwrap_err();
+        assert!(err.contains("single license id"), "{err}");
+
+        // A fully valid manifest (license + copyright + policy ids) loads.
+        let p_ok = base.join("ok.json");
+        std::fs::write(
+            &p_ok,
+            r#"{"schema_version":1,"name":"p","roots":{"main":"main"},"license":"Apache-2.0 WITH LLVM-exception","copyright":["Copyright (c) 2026 A"],"pkg-deps":[{"package":"a/p","allow_licenses":["MIT"],"deny_licenses":["GPL-3.0-only"]}]}"#,
+        )
+        .unwrap();
+        let manifest = load_manifest(&p_ok).unwrap();
+        assert_eq!(
+            manifest.license.as_deref(),
+            Some("Apache-2.0 WITH LLVM-exception")
+        );
+        assert_eq!(manifest.copyright, vec!["Copyright (c) 2026 A".to_string()]);
+        assert_eq!(manifest.pkg_deps[0].allow_licenses, vec!["MIT".to_string()]);
+        assert_eq!(
+            manifest.pkg_deps[0].deny_licenses,
+            vec!["GPL-3.0-only".to_string()]
+        );
     }
 
     #[test]
@@ -1865,6 +2187,8 @@ mod tests {
                 },
             ],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         assert_eq!(
             run_one_test(&store, &manifest, &manifest.tests[0]).unwrap(),

@@ -62,6 +62,7 @@ fn run_cli() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("demo") => cmd_demo(),
+        Some("version") | Some("-V") | Some("--version") => cmd_version(),
         Some("check") => {
             let (store_dir, rest) = split_optional_store(&args[2..])?;
             let graph_json_flag = rest.iter().any(|a| a == "--graph-json");
@@ -117,9 +118,32 @@ fn run_cli() -> Result<(), String> {
     }
 }
 
+fn cmd_version() -> Result<(), String> {
+    let version = option_env!("BINARIC_VERSION").unwrap_or("0.1+DEV");
+    let commit = option_env!("BINARIC_GIT_COMMIT");
+    let short = option_env!("BINARIC_GIT_COMMIT_SHORT");
+    let dirty = option_env!("BINARIC_GIT_DIRTY").unwrap_or("0") == "1";
+
+    println!("binaric {version}");
+    match (short, commit, dirty) {
+        (Some(short), Some(commit), true) => println!("git commit: {short} ({commit}, dirty)"),
+        (Some(short), Some(commit), false) => println!("git commit: {short} ({commit})"),
+        (Some(short), _, true) => println!("git commit: {short} (dirty)"),
+        (Some(short), _, false) => println!("git commit: {short}"),
+        (_, Some(commit), true) => println!("git commit: {commit} (dirty)"),
+        (_, Some(commit), false) => println!("git commit: {commit}"),
+        (_, _, true) => println!("git commit: unknown (dirty)"),
+        (_, _, false) => {}
+    }
+    println!();
+    println!("Copyright (c) 2026 Creative Artistic Technology Camp");
+    Ok(())
+}
+
 fn usage() -> String {
     [
         "usage:",
+        "  binaric version",
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [args...]",

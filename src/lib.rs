@@ -14,6 +14,7 @@ pub mod graph_json;
 pub mod hash;
 pub mod interp;
 pub mod ir;
+pub mod license;
 pub mod llvm;
 pub mod os_host;
 pub mod pkg;

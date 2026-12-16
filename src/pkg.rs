@@ -237,6 +237,8 @@ pub struct SignedPackageRecord {
     pub entry_caps: Vec<String>,
     pub root_signatures: BTreeMap<String, RootSignature>,
     pub summary: String,
+    pub license: String,
+    pub copyright: Vec<String>,
     pub signature: PkgSignature,
     pub mirrors: Vec<String>,
 }
@@ -306,6 +308,10 @@ struct RawSignedPackageRecord {
     root_signatures: BTreeMap<String, RawRootSignature>,
     #[serde(default)]
     summary: String,
+    #[serde(default)]
+    license: String,
+    #[serde(default)]
+    copyright: Vec<String>,
     signature: RawPkgSignature,
     #[serde(default)]
     mirrors: Vec<String>,
@@ -435,6 +441,8 @@ impl SignedPackageRecord {
             entry_caps: self.entry_caps.clone(),
             root_signatures,
             summary: self.summary.clone(),
+            license: self.license.clone(),
+            copyright: self.copyright.clone(),
             signature: raw_signature(&self.signature, PKG_RECORD_CTX_STR),
             mirrors: self.mirrors.clone(),
         }
@@ -479,6 +487,8 @@ impl SignedPackageRecord {
         if signature.alg_id != author.alg_id {
             return Err("record signature alg_id must match author alg_id".to_string());
         }
+        let license = crate::license::validate_spdx_license(&raw.license)?;
+        crate::license::validate_copyright(&raw.copyright)?;
         Ok(SignedPackageRecord {
             author,
             name: raw.name,
@@ -490,6 +500,8 @@ impl SignedPackageRecord {
             entry_caps: raw.entry_caps,
             root_signatures,
             summary: raw.summary,
+            license: license.to_string(),
+            copyright: raw.copyright,
             signature,
             mirrors: raw.mirrors,
         })
@@ -629,6 +641,8 @@ fn validate_record_claims(rec: &SignedPackageRecord) -> Result<(), PkgError> {
             "summary exceeds {MAX_SUMMARY_BYTES} bytes"
         )));
     }
+    crate::license::validate_spdx_license(&rec.license).map_err(PkgError::msg)?;
+    crate::license::validate_copyright(&rec.copyright).map_err(PkgError::msg)?;
     if rec.root_hashes.is_empty() {
         return Err(PkgError::msg("record must expose at least one root"));
     }
@@ -685,6 +699,13 @@ pub fn canonical_record_bytes(rec: &SignedPackageRecord) -> Result<Vec<u8>, PkgE
     }
 
     push_str_lp(&mut out, &rec.summary);
+    push_str_lp(&mut out, &rec.license);
+
+    push_u32(&mut out, rec.copyright.len() as u32);
+    for notice in &rec.copyright {
+        push_str_lp(&mut out, notice);
+    }
+
     Ok(out)
 }
 
@@ -832,12 +853,15 @@ fn root_imports_for<'a>(bundle: &'a Bundle, root_name: &str) -> Option<&'a RootI
         .map(|(_, i)| i)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_record(
     bundle: &Bundle,
     author: &AuthorKey,
     name: &str,
     seq: u64,
     summary: &str,
+    license: &str,
+    copyright: &[String],
     mirrors: &[String],
     signature: PkgSignature,
 ) -> Result<SignedPackageRecord, PkgError> {
@@ -883,6 +907,8 @@ fn derive_record(
         entry_caps,
         root_signatures,
         summary: summary.to_string(),
+        license: license.to_string(),
+        copyright: copyright.to_vec(),
         signature,
         mirrors: mirrors.to_vec(),
     })
@@ -914,6 +940,10 @@ pub struct ProvenanceEntry {
     pub root_hashes: BTreeMap<String, String>,
     pub imported_root: String,
     pub target_hash: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub copyright: Vec<String>,
     #[serde(default)]
     pub conflicts: Vec<ProvenanceConflict>,
     /// The full signed record that was applied, retained so `pkg check-update` can evaluate the
@@ -1102,6 +1132,30 @@ fn save_provenance(store: &Store, entry: &ProvenanceEntry) -> Result<(), PkgErro
     Ok(())
 }
 
+/// Load every provenance entry under `.binaric/provenance/` (used by `project sbom`
+/// to join the transitive call closure against imported package records).
+pub fn load_all_provenance(store: &Store) -> Result<Vec<ProvenanceEntry>, PkgError> {
+    let prov_dir = store_state_dir(store);
+    let mut out = Vec::new();
+    if !prov_dir.exists() {
+        return Ok(out);
+    }
+    for entry in std::fs::read_dir(&prov_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let raw = std::fs::read(&path)?;
+        let prov: ProvenanceEntry = serde_json::from_slice(&raw)?;
+        if prov.format != PKG_PROVENANCE_FORMAT {
+            return Err(PkgError::msg("unexpected provenance file format"));
+        }
+        out.push(prov);
+    }
+    Ok(out)
+}
+
 fn load_provenance_by_package(
     store: &Store,
     author_fingerprint: &str,
@@ -1225,6 +1279,9 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
     let mut name: Option<String> = None;
     let mut seq: Option<u64> = None;
     let mut summary = String::new();
+    let mut license: Option<String> = None;
+    let mut copyright: Vec<String> = Vec::new();
+    let mut manifest_path: Option<String> = None;
     let mut mirrors: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
     let mut allow_unsigned = false;
@@ -1262,6 +1319,30 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
                     .get(i + 1)
                     .ok_or_else(|| "--summary requires text".to_string())?
                     .clone();
+                i += 2;
+            }
+            "--license" => {
+                license = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--license requires an SPDX expression".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--copyright" => {
+                copyright.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--copyright requires text".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--manifest" => {
+                manifest_path = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--manifest requires a binaric.json path".to_string())?
+                        .clone(),
+                );
                 i += 2;
             }
             "--mirror" => {
@@ -1309,6 +1390,26 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
         return Err(format!("summary exceeds {MAX_SUMMARY_BYTES} bytes"));
     }
 
+    // Pull `license` / `copyright` defaults from the project manifest when
+    // `--manifest` is given; explicit CLI flags override manifest values.
+    let mut manifest_license: Option<String> = None;
+    let mut manifest_copyright: Vec<String> = Vec::new();
+    if let Some(mpath) = &manifest_path {
+        let manifest = crate::project::load_manifest(Path::new(mpath))?;
+        manifest_license = manifest.license.clone();
+        manifest_copyright = manifest.copyright.clone();
+    }
+    let license = license
+        .or(manifest_license)
+        .ok_or("pkg record requires --license <SPDX> (or license in --manifest)")?;
+    let copyright = if copyright.is_empty() {
+        manifest_copyright
+    } else {
+        copyright
+    };
+    crate::license::validate_spdx_license(&license)?;
+    crate::license::validate_copyright(&copyright)?;
+
     let raw =
         std::fs::read(&bundle_path).map_err(|e| format!("failed to read '{bundle_path}': {e}"))?;
     let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
@@ -1331,6 +1432,8 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
         &name,
         seq,
         &summary,
+        &license,
+        &copyright,
         &mirrors,
         PkgSignature {
             alg_id: author.alg_id,
@@ -1658,6 +1761,8 @@ fn import_bundle_with_record_from(
             root_hashes: root_hashes.clone(),
             imported_root: orig.to_string(),
             target_hash: target_hash.to_hex(),
+            license: record.license.clone(),
+            copyright: record.copyright.clone(),
             conflicts: Vec::new(),
             record: Some(record.clone()),
         };
@@ -2252,6 +2357,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut caps_filter: Vec<String> = Vec::new();
     let mut author_filter: Option<String> = None;
     let mut name_filter: Option<String> = None;
+    let mut license_filter: Option<String> = None;
     let mut json_out = false;
     let mut store_dir = PathBuf::from(".binaric");
     let mut config_path = PathBuf::from(".binaric/pkg-config.json");
@@ -2329,6 +2435,14 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
+            "--license" => {
+                license_filter = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--license requires an SPDX license id".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
             "--store" => {
                 store_dir = PathBuf::from(
                     args.get(i + 1)
@@ -2393,6 +2507,18 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                     return false;
                 }
             }
+            if let Some(want) = &license_filter {
+                let ok = match crate::license::validate_spdx_license(&rec.record.license) {
+                    Ok(expr) => {
+                        crate::license::license_allowed(&expr, std::slice::from_ref(want), &[])
+                            .unwrap_or(false)
+                    }
+                    Err(_) => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
             if let Some(csv) = &args_filter {
                 if !types_csv_match(&rec.record.root_signatures, true, csv) {
                     return false;
@@ -2446,6 +2572,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             seq: u64,
             bundle_id: String,
             summary: String,
+            license: String,
+            copyright: Vec<String>,
             effects: Vec<String>,
             entry_caps: Vec<String>,
             snapshot_hash: Option<String>,
@@ -2460,6 +2588,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 seq: m.record.seq,
                 bundle_id: hex32_lower(&m.record.bundle_id),
                 summary: m.record.summary.clone(),
+                license: m.record.license.clone(),
+                copyright: m.record.copyright.clone(),
                 effects: format_effect_names(m.record.effects),
                 entry_caps: m.record.entry_caps.clone(),
                 snapshot_hash: m.snapshot_hash.map(|h| hex32_lower(&h)),
@@ -2474,11 +2604,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     } else {
         for m in &matches {
             println!(
-                "{}/{}@{}  bundle={}  effects=[{}]  {}",
+                "{}/{}@{}  bundle={}  license={}  effects=[{}]  {}",
                 m.record.author.pubkey_sha256(),
                 m.record.name,
                 m.record.seq,
                 hex32_lower(&m.record.bundle_id),
+                m.record.license,
                 format_effect_names(m.record.effects).join(","),
                 m.record.summary
             );
@@ -2542,6 +2673,8 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
     let mut store_dir = PathBuf::from(".binaric");
     let mut namespace: Option<String> = None;
     let mut allow_unsigned = false;
+    let mut allow_licenses: Vec<String> = Vec::new();
+    let mut deny_licenses: Vec<String> = Vec::new();
     let mut policy_path: Option<PathBuf> = None;
     let mut tls_ca_path: Option<PathBuf> = None;
     let mut config_path = PathBuf::from(".binaric/pkg-config.json");
@@ -2605,6 +2738,22 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
             "--allow-unsigned" => {
                 allow_unsigned = true;
                 i += 1;
+            }
+            "--allow-license" => {
+                allow_licenses.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--allow-license requires an SPDX license id".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--deny-license" => {
+                deny_licenses.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--deny-license requires an SPDX license id".to_string())?
+                        .clone(),
+                );
+                i += 2;
             }
             "--policy" => {
                 policy_path = Some(PathBuf::from(
@@ -2785,6 +2934,17 @@ fn cmd_get(args: &[String]) -> Result<(), String> {
         return Err(fault);
     }
 
+    // §6.3 step 5: optional SPDX license policy gate.
+    if !allow_licenses.is_empty() || !deny_licenses.is_empty() {
+        let expr = crate::license::validate_spdx_license(&chosen.record.license)?;
+        if !crate::license::license_allowed(&expr, &allow_licenses, &deny_licenses)? {
+            return Err(format!(
+                "license policy refuses {} (license '{}' not allowed by --allow-license/--deny-license)",
+                chosen.record.name, chosen.record.license
+            ));
+        }
+    }
+
     // §6.3 step 5: optional device policy gate.
     if let Some(policy_path) = &policy_path {
         let policy = crate::device::DevicePolicy::load(policy_path).map_err(|e| e.to_string())?;
@@ -2934,6 +3094,14 @@ fn cmd_pkg_sync(args: &[String]) -> Result<(), String> {
             get_args.push("--trust".to_string());
             get_args.push(base.join(at).to_string_lossy().to_string());
         }
+        for allow in &dep.allow_licenses {
+            get_args.push("--allow-license".to_string());
+            get_args.push(allow.clone());
+        }
+        for deny in &dep.deny_licenses {
+            get_args.push("--deny-license".to_string());
+            get_args.push(deny.clone());
+        }
         if let Some(ca) = &dep.tls_ca {
             get_args.push("--tls-ca".to_string());
             get_args.push(base.join(ca).to_string_lossy().to_string());
@@ -3063,8 +3231,14 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         println!("provenance ({}):", provenance.len());
         for p in &provenance {
             println!(
-                "  {} <- {}/{}@{} (bundle {})",
-                p.local_name, p.author_fingerprint, p.package_name, p.seq, p.bundle_id
+                "  {} <- {}/{}@{} (bundle {}) license={} copyright={}",
+                p.local_name,
+                p.author_fingerprint,
+                p.package_name,
+                p.seq,
+                p.bundle_id,
+                p.license,
+                p.copyright.join("; ")
             );
         }
         println!("catalog heads:");
@@ -3459,12 +3633,12 @@ pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
 fn pkg_help() -> String {
     [
         "binaric pkg commands:",
-        "  binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <pkg> --seq <n> [--summary <text>] [--mirror <url>]... -o <record.pkg.json>",
+        "  binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <pkg> --seq <n> --license <SPDX> [--copyright <text>]... [--manifest <binaric.json>] [--summary <text>] [--mirror <url>]... -o <record.pkg.json>",
         "  binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>... [--seq <n>]",
         "  binaric pkg catalog-export <catalog_dir> -o <static_dir>",
         "  binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
-        "  binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--cap <cap>]... [--author <fp>] [--name <pkg>] [--store <dir>] [--json]",
-        "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--tls-ca <ca.pem>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
+        "  binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--cap <cap>]... [--author <fp>] [--name <pkg>] [--license <spdx_id>] [--store <dir>] [--json]",
+        "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--allow-license <id>]... [--deny-license <id>]... [--tls-ca <ca.pem>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
         "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
         "  binaric pkg sync [--manifest <binaric.json>] [--store <dir>]  (pulls every `pkg-deps` entry)",
@@ -3508,6 +3682,25 @@ fn cmd_catalog_export(args: &[String]) -> Result<(), String> {
     let out_dir = out_dir.ok_or("pkg catalog-export requires -o <static_dir>")?;
     let src = Path::new(&catalog_dir);
     let dst = Path::new(&out_dir);
+    // Verify every snapshot (records + signatures + license/copyright) before exporting.
+    let catalog_dir = src.join("catalog");
+    if catalog_dir.exists() {
+        for entry in std::fs::read_dir(&catalog_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("head.json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+            let snapshot: CatalogSnapshot =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            snapshot.verify_self().map_err(|e| e.to_string())?;
+        }
+    }
     copy_dir_tree(src.join("catalog"), dst.join("catalog"))?;
     copy_dir_tree(src.join("bundles"), dst.join("bundles"))?;
     copy_dir_tree(src.join("by-name"), dst.join("by-name"))?;
@@ -3705,6 +3898,8 @@ mod tests {
             name,
             seq,
             "",
+            "MIT",
+            &["Copyright (c) 2026 Test".to_string()],
             &[],
             PkgSignature {
                 alg_id: author.alg_id,
@@ -3821,6 +4016,8 @@ mod tests {
             entry_caps: Vec::new(),
             root_signatures,
             summary: String::new(),
+            license: "MIT".to_string(),
+            copyright: vec!["Copyright (c) 2026 Test".to_string()],
             signature: PkgSignature {
                 alg_id: author.alg_id,
                 sig: Vec::new(),
@@ -3838,6 +4035,8 @@ mod tests {
             "std/math",
             1,
             "pure add",
+            "MIT",
+            &["Copyright (c) 2026 Test".to_string()],
             &[],
             PkgSignature {
                 alg_id: author.alg_id,
@@ -3862,6 +4061,8 @@ mod tests {
             "pkg",
             1,
             "",
+            "MIT",
+            &["Copyright (c) 2026 Test".to_string()],
             &[],
             PkgSignature {
                 alg_id: author.alg_id,
@@ -3888,6 +4089,8 @@ mod tests {
             "pkg",
             1,
             "",
+            "MIT",
+            &["Copyright (c) 2026 Test".to_string()],
             &[],
             PkgSignature {
                 alg_id: author.alg_id,
@@ -3910,6 +4113,8 @@ mod tests {
             "pkg",
             1,
             "",
+            "MIT",
+            &["Copyright (c) 2026 Test".to_string()],
             &[],
             PkgSignature {
                 alg_id: author.alg_id,
@@ -3932,6 +4137,8 @@ mod tests {
             "pkg",
             1,
             "",
+            "MIT",
+            &["Copyright (c) 2026 Test".to_string()],
             &[],
             PkgSignature {
                 alg_id: author.alg_id,
@@ -3970,6 +4177,8 @@ mod tests {
             "pkg",
             1,
             "",
+            "MIT",
+            &["Copyright (c) 2026 Test".to_string()],
             &[],
             PkgSignature {
                 alg_id: author.alg_id,
@@ -5373,6 +5582,476 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Mutating `license` or `copyright` after signing must fail signature verification: a
+    /// still-valid-but-different value fails the digest check, an invalid value fails validation.
+    #[test]
+    fn record_signature_tamper_license_or_copyright_fails_verification() {
+        let (_raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let rec = derive_record(
+            &bundle,
+            &author,
+            "pkg",
+            1,
+            "",
+            "MIT OR Apache-2.0",
+            &["Copyright (c) 2026 Test".to_string()],
+            &[],
+            PkgSignature {
+                alg_id: author.alg_id,
+                sig: Vec::new(),
+            },
+        )
+        .expect("derive");
+        let signed = sign_record_with(&rec, &seckey).expect("sign");
+        assert!(verify_record(&signed).expect("verify"));
+
+        // Tamper with a still-valid SPDX expression: digest no longer matches the signature.
+        let mut tampered_license = signed.clone();
+        tampered_license.license = "Apache-2.0".to_string();
+        assert!(
+            !verify_record(&tampered_license).expect("verify"),
+            "mutating license must invalidate the signature"
+        );
+
+        // Tamper with a still-valid copyright notice.
+        let mut tampered_copyright = signed.clone();
+        tampered_copyright.copyright = vec!["Copyright (c) 2026 Evil".to_string()];
+        assert!(
+            !verify_record(&tampered_copyright).expect("verify"),
+            "mutating copyright must invalidate the signature"
+        );
+
+        // Tamper with an *invalid* license: rejected at the validation boundary, not merely a
+        // signature mismatch.
+        let mut tampered_invalid = signed.clone();
+        tampered_invalid.license = "do whatever".to_string();
+        assert!(
+            verify_record(&tampered_invalid).is_err(),
+            "invalid license must be rejected during validation"
+        );
+    }
+
+    /// `pkg record --manifest` pulls `license` / `copyright` defaults; explicit CLI flags win.
+    #[test]
+    fn cmd_record_manifest_defaults_and_cli_override() {
+        let dir = temp_dir("record-manifest");
+        let (author_sk_file, _author_pk_file) =
+            write_keypair_files(&dir.join("author"), ALG_ED25519).unwrap();
+        let (alg, pubkey, seckey) = author_sk_file.decoded_keys().unwrap();
+
+        let author = AuthorKey {
+            alg_id: alg,
+            pubkey: pubkey.clone(),
+        };
+        let prog = pure_arith_program(PrimOp::Add);
+        let (raw, _bundle) = bundle_for(&author, &seckey, &[("add", &prog)]);
+        let bnr_path = dir.join("b.bnr");
+        std::fs::write(&bnr_path, &raw).unwrap();
+
+        let manifest_path = dir.join("binaric.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "name": "producer",
+                "store": ".binaric",
+                "roots": {},
+                "license": "Apache-2.0",
+                "copyright": ["Copyright (c) 2026 Acme Corp"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let key_arg = s(&dir.join("author.bkey.json"));
+
+        // Defaults come from the manifest.
+        let rec1 = dir.join("rec1.pkg.json");
+        cmd_pkg(&args_of(&[
+            "record",
+            &s(&bnr_path),
+            "--key",
+            &key_arg,
+            "--name",
+            "pkg",
+            "--seq",
+            "1",
+            "--manifest",
+            &s(&manifest_path),
+            "-o",
+            &s(&rec1),
+        ]))
+        .unwrap();
+        let rec1: SignedPackageRecord =
+            serde_json::from_str(&std::fs::read_to_string(&rec1).unwrap()).unwrap();
+        assert_eq!(rec1.license, "Apache-2.0");
+        assert_eq!(
+            rec1.copyright,
+            vec!["Copyright (c) 2026 Acme Corp".to_string()]
+        );
+
+        // Explicit CLI flags override manifest defaults.
+        let rec2 = dir.join("rec2.pkg.json");
+        cmd_pkg(&args_of(&[
+            "record",
+            &s(&bnr_path),
+            "--key",
+            &key_arg,
+            "--name",
+            "pkg",
+            "--seq",
+            "1",
+            "--manifest",
+            &s(&manifest_path),
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Override",
+            "-o",
+            &s(&rec2),
+        ]))
+        .unwrap();
+        let rec2: SignedPackageRecord =
+            serde_json::from_str(&std::fs::read_to_string(&rec2).unwrap()).unwrap();
+        assert_eq!(rec2.license, "MIT");
+        assert_eq!(
+            rec2.copyright,
+            vec!["Copyright (c) 2026 Override".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Compound SPDX policy gate at `pkg get`: `MIT OR GPL-3.0-only` passes `--allow-license
+    /// MIT --deny-license GPL-3.0-only` (and deny-only), while `MIT AND GPL-3.0-only` fails both.
+    #[test]
+    fn cmd_get_compound_license_policy_gates() {
+        let dir = temp_dir("get-license-gate");
+        let (cat_author, cat_sk) = make_author(ALG_ED25519);
+        let (_raw, bundle, author, sk) = make_bundle(ALG_ED25519, true);
+
+        let mk = |name: &str, license: &str| -> SignedPackageRecord {
+            let rec = derive_record(
+                &bundle,
+                &author,
+                name,
+                1,
+                "",
+                license,
+                &["Copyright (c) 2026 Test".to_string()],
+                &[],
+                PkgSignature {
+                    alg_id: author.alg_id,
+                    sig: Vec::new(),
+                },
+            )
+            .expect("derive");
+            sign_record_with(&rec, &sk).expect("sign")
+        };
+        let rec_or = mk("orpkg", "MIT OR GPL-3.0-only");
+        let rec_and = mk("andpkg", "MIT AND GPL-3.0-only");
+        assert!(verify_record(&rec_or).unwrap());
+        assert!(verify_record(&rec_and).unwrap());
+
+        let catalog = dir.join("catalog");
+        write_catalog(
+            &catalog,
+            &cat_author,
+            &cat_sk,
+            1,
+            None,
+            &[rec_or, rec_and],
+            &[],
+        );
+        put_bundle(&catalog, &bundle.bundle_id, &_raw);
+        let cat_pub = write_author_pub(&dir.join("cat.bpub.json"), &cat_author);
+        let auth_pub = write_author_pub(&dir.join("a.bpub.json"), &author);
+        let fp = author.pubkey_sha256();
+
+        let base_args = |name: &str, store: &str| -> Vec<String> {
+            args_of(&[
+                &format!("{fp}/{name}"),
+                "--index",
+                &s(&catalog),
+                "--catalog-trust",
+                &s(&cat_pub),
+                "--trust",
+                &s(&auth_pub),
+                "--store",
+                store,
+            ])
+        };
+
+        // OR + allow MIT + deny GPL-3.0-only → passes (consumer elects MIT).
+        let store_or = s(&dir.join("store-or"));
+        let mut a = base_args("orpkg", &store_or);
+        a.extend(args_of(&[
+            "--allow-license",
+            "MIT",
+            "--deny-license",
+            "GPL-3.0-only",
+        ]));
+        cmd_get(&a).unwrap();
+        let p = load_provenance(&Store::open(&store_or).unwrap(), "add")
+            .unwrap()
+            .expect("or provenance");
+        assert_eq!(p.license, "MIT OR GPL-3.0-only");
+        assert_eq!(p.copyright, vec!["Copyright (c) 2026 Test".to_string()]);
+
+        // OR + deny-only → still passes (consumer elects the non-denied MIT branch).
+        let store_or_deny = s(&dir.join("store-or-deny"));
+        let mut a = base_args("orpkg", &store_or_deny);
+        a.extend(args_of(&["--deny-license", "GPL-3.0-only"]));
+        cmd_get(&a).unwrap();
+
+        // AND + allow MIT + deny GPL-3.0-only → fails (both conjuncts required).
+        let store_and = s(&dir.join("store-and"));
+        let mut a = base_args("andpkg", &store_and);
+        a.extend(args_of(&[
+            "--allow-license",
+            "MIT",
+            "--deny-license",
+            "GPL-3.0-only",
+        ]));
+        let err = cmd_get(&a).unwrap_err();
+        assert!(err.contains("license policy"), "{err}");
+
+        // AND + deny-only → fails.
+        let store_and_deny = s(&dir.join("store-and-deny"));
+        let mut a = base_args("andpkg", &store_and_deny);
+        a.extend(args_of(&["--deny-license", "GPL-3.0-only"]));
+        let err = cmd_get(&a).unwrap_err();
+        assert!(err.contains("license policy"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end `project sbom`: producer → mirror → `pkg sync` → consumer root calls the dep →
+    /// deterministic CycloneDX 1.5 JSON with SPDX license/copyright and Binaric BLAKE3/effects.
+    #[test]
+    fn project_sbom_emits_deterministic_cyclonedx_with_license_and_effects() {
+        let dir = temp_dir("sbom");
+
+        // 1. Produce author/pkg whose root `inc` is `i64 -> i64` (add 1).
+        let (author_sk_file, author_pk_file) =
+            write_keypair_files(&dir.join("author"), ALG_ED25519).unwrap();
+        let _ = write_keypair_files(&dir.join("catalog"), ALG_ED25519).unwrap();
+        let (alg, pubkey, seckey) = author_sk_file.decoded_keys().unwrap();
+
+        let inc_src = "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 1))\n  (%r (prim add %x %k))\n  (results %r))";
+        let project = dir.join("producer");
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("inc.sexpr"), inc_src).unwrap();
+        let store1 = Store::open(project.join(".binaric")).unwrap();
+        crate::project::project_import_dir(&src, &store1).unwrap();
+        let manifest = crate::project::ProjectManifest {
+            schema_version: 1,
+            name: "producer".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([("inc".to_string(), "inc".to_string())]),
+            targets: BTreeMap::from([(
+                "bundle".to_string(),
+                crate::project::ProjectTarget {
+                    kind: crate::project::ProjectTargetKind::Bundle,
+                    roots: vec!["inc".to_string()],
+                    root: None,
+                    out: Some("out.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+            pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
+        };
+        crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
+        let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
+        let (signed_bnr, _) =
+            Bundle::sign_bundle_bytes(&unsigned_bnr, alg, &pubkey, &seckey).unwrap();
+        let bnr_path = dir.join("signed.bnr");
+        std::fs::write(&bnr_path, &signed_bnr).unwrap();
+
+        let rec_path = dir.join("pkg.pkg.json");
+        cmd_pkg(&args_of(&[
+            "record",
+            &s(&bnr_path),
+            "--key",
+            &s(&dir.join("author.bkey.json")),
+            "--name",
+            "pkg",
+            "--seq",
+            "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Test",
+            "-o",
+            &s(&rec_path),
+        ]))
+        .unwrap();
+
+        let catalog = dir.join("catalog-dir");
+        cmd_pkg(&args_of(&[
+            "catalog-add",
+            &s(&catalog),
+            "--record",
+            &s(&rec_path),
+            "--bundle",
+            &s(&bnr_path),
+            "--catalog-key",
+            &s(&dir.join("catalog.bkey.json")),
+            "--author-trust",
+            &s(&dir.join("author.bpub.json")),
+        ]))
+        .unwrap();
+        let mirror = dir.join("mirror");
+        cmd_pkg(&args_of(&[
+            "catalog-export",
+            &s(&catalog),
+            "-o",
+            &s(&mirror),
+        ]))
+        .unwrap();
+
+        // 2. Consumer project: declare the dep, sync it, then add a root that calls it.
+        let consumer = dir.join("consumer");
+        std::fs::create_dir_all(&consumer).unwrap();
+        std::fs::copy(
+            dir.join("catalog.bpub.json"),
+            consumer.join("catalog.bpub.json"),
+        )
+        .unwrap();
+        std::fs::copy(
+            dir.join("author.bpub.json"),
+            consumer.join("author.bpub.json"),
+        )
+        .unwrap();
+
+        let author_fp = author_pk_file.pubkey_sha256.clone();
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "name": "consumer",
+            "store": ".binaric",
+            "roots": {"main": "main"},
+            "license": "Apache-2.0",
+            "copyright": ["Copyright (c) 2026 Consumer"],
+            "pkg-deps": [{
+                "package": format!("{author_fp}/pkg"),
+                "indexes": ["../mirror"],
+                "catalog_trust": ["catalog.bpub.json"],
+                "author_trust": ["author.bpub.json"]
+            }]
+        });
+        let manifest_path = consumer.join("binaric.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+        cmd_pkg(&args_of(&["sync", "--manifest", &s(&manifest_path)])).unwrap();
+
+        // Build a consumer root `main` that calls the imported `pkg/inc`.
+        let store2 = Store::open(consumer.join(".binaric")).unwrap();
+        let inc_h = store2.resolve_name("pkg/inc").unwrap();
+        let mut caller =
+            Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let body = caller.body;
+        caller.nodes.clear();
+        let call_id = NodeId(0);
+        caller.nodes.insert(
+            call_id,
+            Node {
+                id: call_id,
+                region: body,
+                kind: NodeKind::Call {
+                    target: inc_h,
+                    arg_types: vec![Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(body, 0)],
+            },
+        );
+        let reg = caller.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![call_id];
+        reg.result_srcs = vec![SrcPort::NodeOut(call_id, 0)];
+        let caller_committed = canonicalize_and_hash(&caller).unwrap();
+        let main_h = store2.put(&caller_committed).unwrap();
+        store2.bind_name("main", main_h).unwrap();
+
+        // 3. Emit the SBOM twice and assert deterministic, valid CycloneDX 1.5.
+        let manifest = crate::project::load_manifest(&manifest_path).unwrap();
+        let out1 = consumer.join("sbom1.cdx.json");
+        let out2 = consumer.join("sbom2.cdx.json");
+        crate::project::project_sbom(&manifest, &consumer, &out1).unwrap();
+        crate::project::project_sbom(&manifest, &consumer, &out2).unwrap();
+        let bytes1 = std::fs::read(&out1).unwrap();
+        let bytes2 = std::fs::read(&out2).unwrap();
+        assert_eq!(bytes1, bytes2, "SBOM output must be deterministic");
+
+        let bom: serde_json::Value = serde_json::from_slice(&bytes1).unwrap();
+        assert_eq!(bom["bomFormat"], "CycloneDX");
+        assert_eq!(bom["specVersion"], "1.5");
+        assert_eq!(bom["metadata"]["component"]["name"], "consumer");
+        assert_eq!(
+            bom["metadata"]["component"]["licenses"][0]["expression"],
+            "Apache-2.0"
+        );
+        assert_eq!(
+            bom["metadata"]["component"]["copyright"],
+            "Copyright (c) 2026 Consumer"
+        );
+        assert!(
+            bom["metadata"]["component"]["hashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["alg"] == "BLAKE3"),
+            "metadata root hashes must be BLAKE3"
+        );
+
+        let components = bom["components"].as_array().unwrap();
+        assert_eq!(components.len(), 1, "expected one transitive dep component");
+        let c = &components[0];
+        assert_eq!(c["type"], "library");
+        assert_eq!(c["name"], "pkg");
+        assert_eq!(c["licenses"][0]["expression"], "MIT");
+        assert_eq!(c["copyright"], "Copyright (c) 2026 Test");
+        assert_eq!(c["hashes"][0]["alg"], "BLAKE3");
+        assert!(
+            c["purl"].as_str().unwrap().starts_with("pkg:generic/"),
+            "purl must use the generic type"
+        );
+        assert!(
+            c["bom-ref"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("binaric:{author_fp}/pkg@1")),
+            "bom-ref must encode (author_fp, name, seq)"
+        );
+        let prop_names: Vec<&str> = c["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for need in [
+            "binaric:author_fp",
+            "binaric:seq",
+            "binaric:snapshot_hash",
+            "binaric:effects",
+            "binaric:entry_caps",
+            "binaric:roots",
+        ] {
+            assert!(prop_names.contains(&need), "missing property {need}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Full producer→consumer library loop: project build → bundle sign → pkg record →
     /// catalog-add → catalog-export → pkg get into a second store → caller invokes `@pkg/fn`.
     #[test]
@@ -5417,6 +6096,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
         let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
@@ -5438,6 +6119,10 @@ mod tests {
             "pkg",
             "--seq",
             "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Test",
             "-o",
             &s(&rec_path),
         ]))
@@ -5717,6 +6402,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
         let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
@@ -5737,6 +6424,10 @@ mod tests {
             "pkg",
             "--seq",
             "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Test",
             "-o",
             &s(&rec_path),
         ]))
@@ -5939,6 +6630,8 @@ mod tests {
             )]),
             tests: vec![],
             pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
         };
         crate::project::project_build(&manifest, &project, Some("bundle"), false).unwrap();
         let unsigned_bnr = std::fs::read(project.join("out.bnr")).unwrap();
@@ -5957,6 +6650,10 @@ mod tests {
             "pkg",
             "--seq",
             "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Test",
             "-o",
             &s(&rec_path),
         ]))

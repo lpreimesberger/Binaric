@@ -1392,23 +1392,39 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
         return Err(format!("summary exceeds {MAX_SUMMARY_BYTES} bytes"));
     }
 
-    // Pull `license` / `copyright` defaults from the project manifest when
-    // `--manifest` is given; explicit CLI flags override manifest values.
+    // Pull `license` / `copyright` defaults from `--manifest`, or auto-load
+    // `./binaric.json` when `--manifest` is omitted and fields are missing;
+    // explicit CLI flags always win.
     let mut manifest_license: Option<String> = None;
     let mut manifest_copyright: Vec<String> = Vec::new();
-    if let Some(mpath) = &manifest_path {
-        let manifest = crate::project::load_manifest(Path::new(mpath))?;
+    let effective_manifest = match &manifest_path {
+        Some(mpath) => Some(Path::new(mpath.as_str())),
+        None if (license.is_none() || copyright.is_empty())
+            && Path::new("binaric.json").is_file() =>
+        {
+            Some(Path::new("binaric.json"))
+        }
+        None => None,
+    };
+    if let Some(mpath) = effective_manifest {
+        let manifest = crate::project::load_manifest(mpath)?;
         manifest_license = manifest.license.clone();
         manifest_copyright = manifest.copyright.clone();
     }
-    let license = license
-        .or(manifest_license)
-        .ok_or("pkg record requires --license <SPDX> (or license in --manifest)")?;
+    let license = license.or(manifest_license).ok_or(
+        "pkg record requires --license <SPDX> (or \"license\" in ./binaric.json or --manifest <path>)",
+    )?;
     let copyright = if copyright.is_empty() {
         manifest_copyright
     } else {
         copyright
     };
+    if copyright.is_empty() {
+        return Err(
+            "pkg record requires at least one --copyright \"<text>\" (or \"copyright\" in ./binaric.json or --manifest <path>)"
+                .to_string(),
+        );
+    }
     crate::license::validate_spdx_license(&license)?;
     crate::license::validate_copyright(&copyright)?;
 
@@ -3635,7 +3651,7 @@ pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
 fn pkg_help() -> String {
     [
         "binaric pkg commands:",
-        "  binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <pkg> --seq <n> --license <SPDX> [--copyright <text>]... [--manifest <binaric.json>] [--summary <text>] [--mirror <url>]... -o <record.pkg.json>",
+        "  binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <pkg> --seq <n> [--license <SPDX>] [--copyright <text>]... [--manifest <binaric.json>] [--summary <text>] [--mirror <url>]... -o <record.pkg.json>",
         "  binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>... [--seq <n>]",
         "  binaric pkg catalog-export <catalog_dir> -o <static_dir>",
         "  binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]",

@@ -192,10 +192,9 @@ binaric project build --all
 binaric bundle sign "dist/${LIB}.bnr" \
   --key ~/.config/binaric/keys/author.bkey.json
 
-# 2. Create & sign the PackageRecord (pulls license & copyright from binaric.json)
+# 2. Create & sign the PackageRecord (auto-reads license & copyright from ./binaric.json or --manifest)
 binaric pkg record "dist/${LIB}.bnr" \
   --key ~/.config/binaric/keys/author.bkey.json \
-  --manifest binaric.json \
   --name "${LIB}" \
   --seq "${SEQ}" \
   --summary "Short description of ${LIB}" \

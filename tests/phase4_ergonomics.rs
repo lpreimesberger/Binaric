@@ -694,3 +694,134 @@ fn binaric_store_export_all_exports_every_named_root() {
     let names: Vec<&str> = bundle.roots.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, vec!["alpha", "beta"]);
 }
+
+#[test]
+fn binaric_pkg_record_auto_reads_binaric_json_and_hints_missing_copyright() {
+    let tmp = TempDir::new("pkg_record_auto_manifest");
+    let bin = env!("CARGO_BIN_EXE_binaric");
+
+    // Keypair outside project root, pure .sexpr, exported & signed bundle.
+    let key_prefix = tmp.path.join("author");
+    let kg = Command::new(bin)
+        .args(["bundle", "keygen", "-o", key_prefix.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        kg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kg.stderr)
+    );
+    let key_path = tmp.path.join("author.bkey.json");
+
+    let proj = tmp.path.join("libproj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("inc.sexpr"),
+        "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 1))\n  (%r (prim add %x %k))\n  (results %r))\n",
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&proj)
+        .args(["store", "put", "inc.sexpr", "--name", "inc"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .current_dir(&proj)
+        .args(["store", "export", "--all", "-o", "dist/pkg.bnr"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .current_dir(&proj)
+        .args([
+            "bundle",
+            "sign",
+            "dist/pkg.bnr",
+            "--key",
+            key_path.to_str().unwrap()
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    std::fs::write(
+        proj.join("binaric.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "name": "auto-lib",
+            "license": "MIT",
+            "copyright": ["Copyright (c) 2026 Test Org"],
+            "store": ".binaric",
+            "roots": { "inc": "inc" },
+            "targets": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Without --manifest, --license, or --copyright, pkg record auto-loads ./binaric.json.
+    let rec_out = Command::new(bin)
+        .current_dir(&proj)
+        .args([
+            "pkg",
+            "record",
+            "dist/pkg.bnr",
+            "--key",
+            key_path.to_str().unwrap(),
+            "--name",
+            "auto-lib",
+            "--seq",
+            "1",
+            "-o",
+            "dist/pkg.pkg.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_out.status.success(),
+        "pkg record auto-manifest failed: {}",
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let rec_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(proj.join("dist/pkg.pkg.json")).unwrap()).unwrap();
+    assert_eq!(rec_json["license"], "MIT");
+    assert_eq!(
+        rec_json["copyright"],
+        serde_json::json!(["Copyright (c) 2026 Test Org"])
+    );
+
+    // Without binaric.json in cwd and without --copyright, pkg record gives an actionable hint.
+    let no_manifest_dir = tmp.path.join("no_manifest");
+    std::fs::create_dir_all(&no_manifest_dir).unwrap();
+    let bnr_abs = proj.join("dist/pkg.bnr");
+    let rec_abs = no_manifest_dir.join("out.pkg.json");
+    let err_out = Command::new(bin)
+        .current_dir(&no_manifest_dir)
+        .args([
+            "pkg",
+            "record",
+            bnr_abs.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--name",
+            "auto-lib",
+            "--seq",
+            "1",
+            "--license",
+            "MIT",
+            "-o",
+            rec_abs.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!err_out.status.success());
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        stderr.contains("--copyright") && stderr.contains("binaric.json"),
+        "expected copyright/manifest hint in stderr, got: {stderr}"
+    );
+}

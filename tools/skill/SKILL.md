@@ -123,8 +123,8 @@ Packages distribute a signed `.bnr` bundle plus a cryptographically signed recor
 
 Produce (author + catalog owner):
 1. Build unsigned `.bnr` and sign it: `binaric project build --all` (or `binaric store export (<root>... | --all) -o dist/<pkg>.bnr`), then `binaric bundle sign dist/<pkg>.bnr --key <author.bkey.json>`.
-2. Sign the package record with a unique `--name`, strict SPDX `--license`, and `--copyright` (or pull `license`/`copyright` defaults from `--manifest binaric.json`):
-   `binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <unique/pkg> --seq <n> --license <SPDX> --copyright "<text>" [--manifest binaric.json] [--summary "<text>"] -o <record.pkg.json>`.
+2. Sign the package record with a unique `--name`, strict SPDX `--license`, and `--copyright` (auto-reads `license`/`copyright` defaults from `./binaric.json` if present, or pass `--manifest <path>`):
+   `binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <unique/pkg> --seq <n> [--license <SPDX>] [--copyright "<text>"]... [--manifest binaric.json] [--summary "<text>"] -o <record.pkg.json>`.
 3. Add it to the catalog and countersign the head: `binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>...`.
 4. Export a static mirror tree: `binaric pkg catalog-export <catalog_dir> -o <static_dir>`, then serve over `file://`, `http://`, or `https://` (GitHub Pages: export to `docs/` and `touch docs/.nojekyll`).
 

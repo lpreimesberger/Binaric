@@ -1,3 +1,4 @@
+use binaric::bundle::Bundle;
 use binaric::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use binaric::cloud::{init_cloud_demo_store, CloudEngine, CloudRuntime, HttpRequest};
 use binaric::edit::Editor;
@@ -581,4 +582,115 @@ fn binaric_run_sexpr_with_fs_root_reads_real_file() {
         stderr.contains("Bool(true)") && stderr.contains("Str(\"hello-fs\")"),
         "unexpected results in stderr: {stderr}"
     );
+}
+
+#[test]
+fn binaric_store_export_all_exports_every_named_root() {
+    let tmp = TempDir::new("store_export_all");
+    let store_dir = tmp.path.join(".binaric");
+    let empty_store_dir = tmp.path.join(".empty_binaric");
+    let out_bnr = tmp.path.join("dist/all.bnr");
+    let bin = env!("CARGO_BIN_EXE_binaric");
+
+    // Empty store with --all fails cleanly.
+    let _ = Store::open(&empty_store_dir).unwrap();
+    let empty_out = Command::new(bin)
+        .args([
+            "store",
+            "export",
+            "--all",
+            "--store",
+            empty_store_dir.to_str().unwrap(),
+            "-o",
+            out_bnr.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!empty_out.status.success());
+    let empty_err = String::from_utf8_lossy(&empty_out.stderr);
+    assert!(
+        empty_err.contains("store has no named roots to export"),
+        "unexpected empty-store err: {empty_err}"
+    );
+
+    // Populate two pure roots (`alpha`, `beta`) and export with `--all`.
+    let alpha_sexpr = tmp.path.join("alpha.sexpr");
+    let beta_sexpr = tmp.path.join("beta.sexpr");
+    std::fs::write(
+        &alpha_sexpr,
+        "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 1))\n  (%r (prim add %x %k))\n  (results %r))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &beta_sexpr,
+        "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 2))\n  (%r (prim add %x %k))\n  (results %r))\n",
+    )
+    .unwrap();
+
+    for (path, name) in [(&alpha_sexpr, "alpha"), (&beta_sexpr, "beta")] {
+        let put = Command::new(bin)
+            .args([
+                "store",
+                "put",
+                path.to_str().unwrap(),
+                "--name",
+                name,
+                "--store",
+                store_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            put.status.success(),
+            "store put {name} failed: {}",
+            String::from_utf8_lossy(&put.stderr)
+        );
+    }
+
+    // Reject combining `--all` with explicit root names.
+    let conflict = Command::new(bin)
+        .args([
+            "store",
+            "export",
+            "--all",
+            "alpha",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "-o",
+            out_bnr.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_err.contains("cannot combine --all"),
+        "unexpected conflict err: {conflict_err}"
+    );
+
+    // Valid `--all` export writes `.bnr` with both roots.
+    let exp = Command::new(bin)
+        .args([
+            "store",
+            "export",
+            "--all",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "-o",
+            out_bnr.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "store export --all failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&exp.stdout).unwrap();
+    assert_eq!(report["roots"], 2);
+
+    let bundle_bytes = std::fs::read(&out_bnr).unwrap();
+    let bundle = Bundle::from_bytes(&bundle_bytes).unwrap();
+    let names: Vec<&str> = bundle.roots.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "beta"]);
 }

@@ -183,7 +183,7 @@ fn store_help() -> String {
         "  binaric store migrate [--store <dir>] [--compact]",
         "  binaric store upgrade-layout [--store <dir>]",
         "  binaric store gc [--dry-run] [--prune-history] [--store <dir>]",
-        "  binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]",
+        "  binaric store export (<name>... | --all) -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]",
         "  binaric device check <file.bnr> --policy <device.json>",
         "  binaric store import <file.bnr> [--as <ns>] [--trust <file.bpub>]... [--require-signed] [--store <dir>]",
         "  binaric store init-blake3 [--store <dir>]",
@@ -2806,6 +2806,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
         }
         Some("export") => {
             let mut root_names: Vec<String> = Vec::new();
+            let mut export_all = false;
             let mut out_path: Option<PathBuf> = None;
             let mut strip = false;
             let mut meta: Option<String> = None;
@@ -2818,6 +2819,10 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                             .ok_or_else(|| "-o requires an output .bnr file path".to_string())?;
                         out_path = Some(PathBuf::from(p));
                         i += 2;
+                    }
+                    "--all" => {
+                        export_all = true;
+                        i += 1;
                     }
                     "--strip" => {
                         strip = true;
@@ -2839,14 +2844,24 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            if root_names.is_empty() {
+            if export_all && !root_names.is_empty() {
+                return Err("cannot combine --all with explicit root names".to_string());
+            }
+            if !export_all && root_names.is_empty() {
                 return Err(store_help());
             }
             let out_path = out_path.ok_or_else(|| {
-                "usage: binaric store export <name>... -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]"
+                "usage: binaric store export (<name>... | --all) -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]"
                     .to_string()
             })?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
+            if export_all {
+                let names = store.list_names().map_err(|e| e.to_string())?;
+                if names.is_empty() {
+                    return Err("store has no named roots to export".to_string());
+                }
+                root_names = names.into_keys().collect();
+            }
             let (raw, bundle) =
                 Bundle::export_from_store(&store, &root_names, strip, meta.as_deref())
                     .map_err(|e| e.to_string())?;

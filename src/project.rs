@@ -218,6 +218,23 @@ fn target_root_store_names(
                     "target '{target_name}' (bundle) requires a non-empty \"roots\" list"
                 ));
             }
+            if target.roots.iter().any(|r| r == "*") {
+                if target.roots.len() != 1 {
+                    return Err(format!(
+                        "target '{target_name}' (bundle) cannot combine \"*\" with explicit root names"
+                    ));
+                }
+                if manifest.roots.is_empty() {
+                    return Err(format!(
+                        "target '{target_name}' (bundle) uses \"roots\": [\"*\"], but manifest \"roots\" is empty"
+                    ));
+                }
+                return Ok(manifest
+                    .roots
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect());
+            }
             target.roots.iter().map(String::as_str).collect()
         }
         ProjectTargetKind::Birc | ProjectTargetKind::Elf => {
@@ -2210,5 +2227,64 @@ mod tests {
         bad_str.expect_str = Some("nope".to_string());
         let err = run_one_test(&store, &manifest, &bad_str).unwrap_err();
         assert!(err.contains("expected first result Str"), "{err}");
+    }
+
+    #[test]
+    fn bundle_target_wildcard_roots_exports_all_manifest_roots() {
+        let base = tempdir("wildcard_roots");
+        let store = Store::open(base.join(".binaric")).unwrap();
+        let h_a = store.put(&pure_i64_root(1)).unwrap();
+        let h_b = store.put(&pure_i64_root(2)).unwrap();
+        store.bind_name("alpha", h_a).unwrap();
+        store.bind_name("beta", h_b).unwrap();
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "wildcard-lib".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::from([
+                ("alpha".to_string(), "alpha".to_string()),
+                ("beta".to_string(), "beta".to_string()),
+            ]),
+            targets: BTreeMap::from([(
+                "lib".to_string(),
+                ProjectTarget {
+                    kind: ProjectTargetKind::Bundle,
+                    roots: vec!["*".to_string()],
+                    root: None,
+                    out: Some("dist/wildcard.bnr".to_string()),
+                    deny_effects: vec![],
+                    allow_effects: vec![],
+                    policy: None,
+                },
+            )]),
+            tests: vec![],
+            pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
+        };
+
+        project_check(&manifest, &base, true).unwrap();
+        project_build(&manifest, &base, Some("lib"), false).unwrap();
+
+        let bytes = std::fs::read(base.join("dist/wildcard.bnr")).unwrap();
+        let bundle = Bundle::from_bytes(&bytes).unwrap();
+        let names: Vec<&str> = bundle.roots.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+
+        // Reject combining "*" with explicit root names.
+        let combined = ProjectTarget {
+            roots: vec!["*".to_string(), "alpha".to_string()],
+            ..manifest.targets["lib"].clone()
+        };
+        let err = target_root_store_names(&manifest, &combined, "lib").unwrap_err();
+        assert!(err.contains("cannot combine \"*\""), "{err}");
+
+        // Reject "*" when manifest.roots is empty.
+        let mut empty_manifest = manifest.clone();
+        empty_manifest.roots.clear();
+        let err =
+            target_root_store_names(&empty_manifest, &manifest.targets["lib"], "lib").unwrap_err();
+        assert!(err.contains("manifest \"roots\" is empty"), "{err}");
     }
 }

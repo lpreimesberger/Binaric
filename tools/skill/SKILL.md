@@ -32,6 +32,7 @@ Syntax rules:
 - **Literals:** `(const i64 42)`, `(const bool true)` / `(const bool false)`, `(const str "a\"b")` (`\"` escapes supported), `(const bytes #x"deadbeef")`.
 - **Every region** (`program`, `if` `then`/`else`, `gamma` `branch`, `theta`, `match` `arm`, `par` `branch`) **must end with `(results ...)`**.
 - **Conditional pure value:** `(select %cond %then_val %else_val)` chooses between two same-typed non-linear values (sugar over `gamma`, no region boilerplate needed).
+- **Comments & SPDX headers:** `;` starts a line comment and is stripped before canonicalization/hashing. Put REUSE/SPDX headers (`; SPDX-FileCopyrightText: <year> <owner>` and `; SPDX-License-Identifier: <SPDX>`) at the top of library `.sexpr` files without affecting BLAKE3 hashes.
 
 Workflow:
 1. Author `<name>.sexpr` using one of the two shapes above (never JavaScript/Python/Rust; run `binaric skill --effects io` or `--effects pure` for a shorter filtered inventory).
@@ -62,21 +63,46 @@ Commands, with `--store .binaric` when the graphs are in a store:
 - `binaric session show <file.json> --graph-json`
 - `binaric session apply-batch` lines: `splice-hole <hole> <blueprint> -> $name`, `splice-edge <dst> <blueprint> in <u> out <u> -> $name`, `wire <src> <dst>`, `capture <src> <region>`, `commit`. Regions: `r0`, `$name.false`, `$name.true`, `$name.body`. Sources: `r0.a0`, `$name`. Destinations: `r0.res0`, `$name.in0`.
 - `binaric store put|list|show|run|propagate|unbind|rm`
-- `binaric project import-dir|check|test|build|export-sexpr`
+- `binaric project import-dir|check|test|build|export-sexpr|sbom`
 - `binaric git init`, `binaric diff <old> <new>`
 - `binaric cloud audit|invoke|serve`
 
 On `cloud invoke` (`--path`, `--query`, `--api-key`, `--body`) and `cloud serve`, the host supplies each capability from its type, wherever it sits in the argument list. Non-cap `str` arguments follow in order: `path`, `query["key"]` (default `"default"`), `api_key`, `body`, and raw query string (`"k1=v1&k2=v2"`).
 
-## Project Manifest (`binaric.json`)
+## Project Manifest (`binaric.json`) & Library Layout
+
+Standard library repo layout (so every project has the same shape):
+
+```text
+<your-unique-lib-name>/
+├── binaric.json          # manifest (unique name, strict SPDX license, copyright, roots, targets, tests, pkg-deps)
+├── lib/                  # library .sexpr sources (imported via `binaric project import-dir lib`)
+├── test/                 # optional .sexpr test wrappers
+├── examples/             # optional runnable examples
+├── keys/                 # committed *.bpub.json public keys ONLY (never *.bkey.json)
+├── .binaric/             # git-native object store (`binaric git init`)
+├── dist/                 # (gitignored) built & signed .bnr / .pkg.json artifacts (auto-created on build)
+└── docs/                 # (optional) `binaric pkg catalog-export` static mirror for GitHub Pages
+```
 
 ```json
 {
   "schema_version": 1,
-  "name": "my_pkg",
+  "name": "<your-unique-lib-name>",
+  "license": "MIT OR Apache-2.0",
+  "copyright": ["Copyright (c) 2026 <Author or Org>"],
   "store": ".binaric",
-  "roots": { "main": "main" },
-  "targets": {},
+  "roots": {
+    "fn_str": "fn_str",
+    "fn_bytes": "fn_bytes"
+  },
+  "targets": {
+    "lib": {
+      "kind": "bundle",
+      "roots": ["*"],
+      "out": "dist/<your-unique-lib-name>.bnr"
+    }
+  },
   "tests": [
     { "name": "t1", "root": "fn_str", "args": ["hi", "0x6162"], "expect_str": "hi" },
     { "name": "t2", "root": "fn_bytes", "args": ["#x\"61\""], "expect_bytes": "0x61" }
@@ -84,22 +110,29 @@ On `cloud invoke` (`--path`, `--query`, `--api-key`, `--body`) and `cloud serve`
 }
 ```
 
-`roots` and `targets` are JSON objects (maps, not arrays). Each `tests` entry requires `name` and `root`, formats `bytes` args as `"0x<hex>"`, `"#x\"<hex>\""`, or UTF-8, and checks `results[0]` with `expect_bool`, `expect_i64`, `expect_str`, or `expect_bytes` (hex).
+- **Always choose a unique `name` per library** (for example `acme-http` or `acme-codecs` — **never** copy a placeholder or reuse another repo's name like `binaric-prims`, or packages and namespaces will collide).
+- `roots` and `targets` are JSON objects (maps, not arrays). For `"kind": "bundle"`, `targets.<t>.roots` takes `["*"]` (all keys in top-level `roots`) or an explicit subset of keys from `roots`; omitting `targets` (`"targets": {}`) builds nothing and prints `"targets": []`.
+- Commit `.binaric/` (`objects/*.bin`, `names/*.ref`, `manifest.json`) in library/app repos using `binaric git init`'s selective ignores, while excluding `dist/` and `*.bkey.json` in `.gitignore`.
+- `license` must be a strict SPDX expression (`MIT`, `Apache-2.0 OR MIT`, `Apache-2.0 WITH LLVM-exception`, `LicenseRef-Proprietary`); `copyright` is a non-empty list of notice strings.
+- Each `tests` entry requires `name` and `root`, formats `bytes` args as `"0x<hex>"`, `"#x\"<hex>\""`, or UTF-8, and checks `results[0]` with `expect_bool`, `expect_i64`, `expect_str`, or `expect_bytes` (hex).
+- Optional `"pkg-deps"` entries (`package`, `namespace`, `indexes`, `catalog_trust`, `author_trust`, `allow_licenses`, `deny_licenses`) are pulled by `binaric pkg sync`; `binaric project sbom [--path binaric.json] [-o binaric.sbom.cdx.json]` emits a CycloneDX 1.5 SBOM + CBOM over the transitive call closure.
 
 ## Packages
 
-Packages distribute a signed bundle plus its record through a catalog, resolved by `<author_fp>/<name>` at a monotonic `<seq>`. Trust is anchored in author and catalog public keys, never in the mirror.
+Packages distribute a signed `.bnr` bundle plus a cryptographically signed record (anchored in author and catalog ML-DSA-87 public keys, never in the mirror), resolved by `<author_fp>/<name>` at monotonic `<seq>`. See `LIBRARY_COOKBOOK.md` for the full walkthrough.
 
 Produce (author + catalog owner):
-1. Sign the record for a bundle: `binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <name> --seq <n> -o <record.pkg.json>`.
-2. Add it to the catalog and countersign the head: `binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>...`.
-3. Export a static mirror tree: `binaric pkg catalog-export <catalog_dir> -o <static_dir>`, then serve it over `file://`, `http://`, or `https://`.
+1. Build unsigned `.bnr` and sign it: `binaric project build --all` (or `binaric store export (<root>... | --all) -o dist/<pkg>.bnr`), then `binaric bundle sign dist/<pkg>.bnr --key <author.bkey.json>`.
+2. Sign the package record with a unique `--name`, strict SPDX `--license`, and `--copyright` (or pull `license`/`copyright` defaults from `--manifest binaric.json`):
+   `binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <unique/pkg> --seq <n> --license <SPDX> --copyright "<text>" [--manifest binaric.json] [--summary "<text>"] -o <record.pkg.json>`.
+3. Add it to the catalog and countersign the head: `binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>...`.
+4. Export a static mirror tree: `binaric pkg catalog-export <catalog_dir> -o <static_dir>`, then serve over `file://`, `http://`, or `https://` (GitHub Pages: export to `docs/` and `touch docs/.nojekyll`).
 
-Consume (device):
-1. Import a fetched record + bundle: `binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>...`.
-2. Search an index: `binaric pkg search [<query>] [--index <url>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--author <fp>]`.
-3. Verify, fetch, and install: `binaric pkg get <author_fp>/<name>[@<seq>] [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]...`.
-4. Inspect local state and updates: `binaric pkg status`, `binaric pkg check-update <author_fp>/<name>[@<seq>]`.
+Consume (device / app):
+1. Import a fetched record + bundle locally: `binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>...`.
+2. Search an index: `binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--license <spdx_id>] [--author <fp>]`.
+3. Verify, fetch, and install: `binaric pkg get <author_fp>/<name>[@<seq>] [--index <url>]... [--trust <author.bpub.json>]... [--catalog-trust <catalog.bpub.json>]... [--allow-license <id>]... [--deny-license <id>]... [--namespace <ns>]`.
+4. Sync manifest deps & check updates: `binaric pkg sync [--manifest binaric.json]`, `binaric pkg status`, `binaric pkg check-update <author_fp>/<name>[@<seq>]`.
 
 Local state lives under `.binaric/` (`provenance/`, `mirrors.json`, `pkg-heads.json`, `pkg-config.json`); `binaric git init` already ignores the first three.
 

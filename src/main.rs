@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use binaric::batch::{apply_batch_script, BatchError};
 use binaric::blake3_ref::install_blake3_ref_into_store;
 use binaric::bundle::{

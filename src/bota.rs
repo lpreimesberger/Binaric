@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Signed device images (`BOTA`): signing and host-side verification.
 //!
 //! The format, the parser and the signature check live in `binaric-embed` so the device and

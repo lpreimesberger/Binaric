@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::check::CheckError;
 use crate::hash::{
     canonicalize_and_hash, decode_and_verify_canonical, decode_canonical_bytes, CommittedProgram,

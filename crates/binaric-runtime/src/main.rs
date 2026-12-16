@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Standalone Binaric runtime.
 //!
 //! This binary is the *portable* half of Binaric: it loads, verifies, and runs

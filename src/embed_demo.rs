@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::bytecode::{compile_to_bytecode, vm_exec};
 use crate::cloud::format_effect_names;
 use crate::hash::{canonicalize_and_hash, CommittedProgram};

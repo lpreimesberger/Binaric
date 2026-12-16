@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Device policy and board files (v0.7b hardware tier).
 //!
 //! A **board file** describes the silicon: which GPIOs exist and which must never be granted

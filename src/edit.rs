@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::check::{self, CheckError};
 use crate::hash::{self, CommittedProgram};
 use crate::ir::{

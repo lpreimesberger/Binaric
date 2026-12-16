@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Sealed TLS (v0.8b): rustls + aws-lc-rs, IO-agnostic. The caller owns the socket and passes it
 //! to each call, so one `TlsSession` can sit on any `Read + Write` (a `TcpStream` in the host).
 

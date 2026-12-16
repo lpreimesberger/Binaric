@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Shared SPDX license-expression and copyright-notice validation, plus the
 //! consumer-side SPDX policy gate used by both `pkg` and `project`.
 //!

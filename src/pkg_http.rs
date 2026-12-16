@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Minimal HTTPS mirror transport (§7 of `PACKAGE_FORMAT_v0.1.md`).
 //!
 //! `fetch_bytes` fetches a relative path from a host-only origin over a plain filesystem

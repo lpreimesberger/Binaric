@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::bundle::{Bundle, BundleInspectRoot, BundleNameEntry};
 use crate::cloud::format_effect_names;
 use crate::edit::{Editor, LegalSources};

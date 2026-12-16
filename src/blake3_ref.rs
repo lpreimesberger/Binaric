@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::bundle::{Bundle, BundleError};
 use crate::hash::{canonicalize_and_hash, CommittedProgram};
 use crate::interp::{InterpError, SubgraphResolver};

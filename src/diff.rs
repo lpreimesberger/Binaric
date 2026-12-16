@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Semantic diff between two Binaric snapshots.
 //!
 //! A [`Snapshot`] is a resolved `name -> hash` map plus the transitive call-closure of

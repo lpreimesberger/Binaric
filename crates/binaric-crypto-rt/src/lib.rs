@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 pub mod tls;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};

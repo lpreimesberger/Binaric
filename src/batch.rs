@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::edit::{EditOp, EditOutcome, EditRejection, Editor};
 use crate::hash::CommittedProgram;
 use crate::ir::{

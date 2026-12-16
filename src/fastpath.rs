@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::blake3_ref::blake3_hash_digest;
 use crate::ir::{EffectMask, SubgraphHash, Type};
 use std::sync::OnceLock;

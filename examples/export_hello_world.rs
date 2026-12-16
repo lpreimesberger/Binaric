@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Regenerates the canonical "Hello, world" sample fixtures:
 //!
 //!   - `tools/samples/hello_world.bnr`   (portable single-file bundle)

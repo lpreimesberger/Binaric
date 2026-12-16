@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Binaric package & catalog format (v0.1 spec: `PACKAGE_FORMAT_v0.1.md`).
 //!
 //! This module implements the canonical signed preimages, the on-disk JSON schemas, the

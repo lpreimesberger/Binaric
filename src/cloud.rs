@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 use crate::bundle::derive_root_imports;
 use crate::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use crate::hash::{canonicalize_and_hash, CommittedProgram};

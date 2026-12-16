@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Creative Artistic Technology Camp
+
 //! Project manifest (`binaric.json`) and `binaric project check|test|build|import-dir|export-sexpr`.
 //!
 //! Zero new dependencies: the manifest is plain `serde_json`, effect names parse through the

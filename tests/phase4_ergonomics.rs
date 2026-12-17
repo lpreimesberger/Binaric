@@ -976,3 +976,195 @@ fn binaric_run_fuel_flag_supports_large_and_unlimited_loops() {
         assert!(String::from_utf8_lossy(&bnr_ok.stdout).trim() == "15000");
     }
 }
+
+#[test]
+fn binaric_pkg_multi_import_in_git_init_v2_store_preserves_all_packages() {
+    let tmp = TempDir::new("pkg_v2_multi_import");
+    let bin = env!("CARGO_BIN_EXE_binaric");
+
+    let key_prefix = tmp.path.join("author");
+    assert!(Command::new(bin)
+        .args(["bundle", "keygen", "-o", key_prefix.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let key_path = tmp.path.join("author.bkey.json");
+    let pub_path = tmp.path.join("author.bpub.json");
+
+    let build_signed_pkg = |dir_name: &str, root_name: &str, pkg_name: &str, add_const: i64| {
+        let pdir = tmp.path.join(dir_name);
+        std::fs::create_dir_all(&pdir).unwrap();
+        let src_path = pdir.join(format!("{root_name}.sexpr"));
+        std::fs::write(
+            &src_path,
+            format!(
+                "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 {add_const}))\n  (%r (prim add %x %k))\n  (results %r))\n"
+            ),
+        )
+        .unwrap();
+        assert!(Command::new(bin)
+            .current_dir(&pdir)
+            .args([
+                "store",
+                "put",
+                src_path.to_str().unwrap(),
+                "--name",
+                root_name
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let bnr = tmp.path.join(format!("{pkg_name}.bnr"));
+        assert!(Command::new(bin)
+            .current_dir(&pdir)
+            .args(["store", "export", "--all", "-o", bnr.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new(bin)
+            .args([
+                "bundle",
+                "sign",
+                bnr.to_str().unwrap(),
+                "--key",
+                key_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let rec = tmp.path.join(format!("{pkg_name}.pkg.json"));
+        let rec_out = Command::new(bin)
+            .args([
+                "pkg",
+                "record",
+                bnr.to_str().unwrap(),
+                "--key",
+                key_path.to_str().unwrap(),
+                "--name",
+                pkg_name,
+                "--seq",
+                "1",
+                "--license",
+                "MIT",
+                "--copyright",
+                "Copyright (c) 2026 Test Org",
+                "-o",
+                rec.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            rec_out.status.success(),
+            "pkg record failed: {}",
+            String::from_utf8_lossy(&rec_out.stderr)
+        );
+        (bnr, rec)
+    };
+
+    let (bnr_a, rec_a) = build_signed_pkg("pub_a", "inc_a", "pkg-a", 10);
+    let (bnr_b, rec_b) = build_signed_pkg("pub_b", "inc_b", "pkg-b", 20);
+
+    let consumer = tmp.path.join("consumer");
+    std::fs::create_dir_all(&consumer).unwrap();
+    assert!(Command::new("git")
+        .current_dir(&consumer)
+        .args(["init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let bgit = Command::new(bin)
+        .current_dir(&consumer)
+        .args(["git", "init"])
+        .output()
+        .unwrap();
+    assert!(
+        bgit.status.success(),
+        "binaric git init failed: {}",
+        String::from_utf8_lossy(&bgit.stderr)
+    );
+    assert!(consumer.join(".binaric/format.json").exists());
+    assert!(!consumer.join(".binaric/manifest.json").exists());
+
+    // Bind a local graph first, then import two packages into the layout-v2 store.
+    std::fs::write(
+        consumer.join("local.sexpr"),
+        "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 1))\n  (%r (prim add %x %k))\n  (results %r))\n",
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&consumer)
+        .args(["store", "put", "local.sexpr", "--name", "local_fn"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    for (bnr, rec, ns) in [(&bnr_a, &rec_a, "pkg_a"), (&bnr_b, &rec_b, "pkg_b")] {
+        let imp = Command::new(bin)
+            .current_dir(&consumer)
+            .args([
+                "pkg",
+                "import-local",
+                "--bundle",
+                bnr.to_str().unwrap(),
+                "--record",
+                rec.to_str().unwrap(),
+                "--trust",
+                pub_path.to_str().unwrap(),
+                "--namespace",
+                ns,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            imp.status.success(),
+            "pkg import-local ({ns}) failed: {}",
+            String::from_utf8_lossy(&imp.stderr)
+        );
+    }
+
+    let list = Command::new(bin)
+        .current_dir(&consumer)
+        .args(["store", "list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let names = listed["names"].as_object().unwrap();
+    assert!(names.contains_key("local_fn"), "local_fn wiped: {listed:?}");
+    assert!(
+        names.contains_key("pkg_a/inc_a"),
+        "pkg_a/inc_a wiped: {listed:?}"
+    );
+    assert!(
+        names.contains_key("pkg_b/inc_b"),
+        "pkg_b/inc_b missing: {listed:?}"
+    );
+
+    for (root, expected) in [
+        ("local_fn", "I64(6)"),
+        ("pkg_a/inc_a", "I64(15)"),
+        ("pkg_b/inc_b", "I64(25)"),
+    ] {
+        let run = Command::new(bin)
+            .current_dir(&consumer)
+            .args(["store", "run", root, "5"])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "store run {root} failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            out.contains(expected),
+            "expected {expected} for {root}, got: {out}"
+        );
+    }
+}

@@ -5,7 +5,7 @@ use crate::hash::{
 };
 use crate::interp::SubgraphResolver;
 use crate::ir::{EffectMask, NodeKind, SubgraphHash, Type};
-use crate::store::{Manifest, Store, StoreError};
+use crate::store::{Store, StoreError};
 use binaric_crypto_rt::{
     alg_name, ed25519_keygen, mldsa87_keygen, sha256_digest, sign_bundle_id, verify_bundle_id,
 };
@@ -1465,11 +1465,7 @@ impl Bundle {
         store: &Store,
         force_namespace: Option<&str>,
     ) -> Result<ImportReport, BundleError> {
-        let mut manifest = if store.root().join("manifest.json").exists() {
-            store.load_manifest()?
-        } else {
-            Manifest::default()
-        };
+        let mut manifest = store.load_manifest()?;
 
         // Put objects in topological order (callees before callers) so Store::put link check passes.
         let order = topo_order_objects(&self.objects)?;
@@ -1850,5 +1846,66 @@ mod tests {
             check_call_dag(&map),
             Err(BundleError::CallCycle(_))
         ));
+    }
+
+    #[test]
+    fn import_into_store_v2_preserves_existing_names_and_multi_bundle_imports() {
+        use crate::sexpr::parse_program;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "binaric_bundle_v2_import_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_add = |k: i64| {
+            let src = format!(
+                "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 {k}))\n  (%r (prim add %x %k))\n  (results %r))\n"
+            );
+            canonicalize_and_hash(&parse_program(&src).unwrap()).unwrap()
+        };
+
+        let c_local = make_add(1);
+        let c_alpha = make_add(10);
+        let c_beta = make_add(20);
+
+        let store_a = Store::open(dir.join("src_a")).unwrap();
+        let h_alpha = store_a.put(&c_alpha).unwrap();
+        store_a.bind_name("alpha", h_alpha).unwrap();
+        let (_, bundle_a) =
+            Bundle::export_from_store(&store_a, &["alpha".to_string()], false, None).unwrap();
+
+        let store_b = Store::open(dir.join("src_b")).unwrap();
+        let h_beta = store_b.put(&c_beta).unwrap();
+        store_b.bind_name("beta", h_beta).unwrap();
+        let (_, bundle_b) =
+            Bundle::export_from_store(&store_b, &["beta".to_string()], false, None).unwrap();
+
+        let target = Store::open(dir.join("consumer/.binaric")).unwrap();
+        target.init_v2().unwrap();
+        let h_local = target.put(&c_local).unwrap();
+        target.bind_name("local_fn", h_local).unwrap();
+
+        bundle_a.import_into_store(&target, Some("ns_a")).unwrap();
+        bundle_b.import_into_store(&target, Some("ns_b")).unwrap();
+
+        assert!(!target.root().join("manifest.json").exists());
+        assert!(target.root().join("format.json").exists());
+
+        let names = target.list_names().unwrap();
+        assert_eq!(names.get("local_fn"), Some(&h_local));
+        assert_eq!(names.get("ns_a/alpha"), Some(&h_alpha));
+        assert_eq!(names.get("ns_b/beta"), Some(&h_beta));
+
+        let manifest = target.load_manifest().unwrap();
+        assert!(manifest.history.contains_key("local_fn"));
+        assert!(manifest.history.contains_key("ns_a/alpha"));
+        assert!(manifest.history.contains_key("ns_b/beta"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

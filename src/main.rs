@@ -340,7 +340,7 @@ fn git_help() -> String {
         "binaric git init:",
         "  Initializes <store> (default .binaric) in layout v2, or upgrades a v1",
         "  manifest.json store with --upgrade. Appends recommended .gitignore entries",
-        "  (.binaric/objects/*.sexpr, .binaric/history/, target/binaric/) and .gitattributes",
+        "  (.binaric/objects/*.sexpr, .binaric/history/, target/binaric/, dist/, *.bkey.json) and .gitattributes",
         "  entries (.bin and .bnr as binary with diff=binaric; .ref as text eol=lf) idempotently,",
         "  and sets the local git config diff.binaric.textconv = \"binaric git textconv\".",
         "",
@@ -409,6 +409,8 @@ fn cmd_git_init(args: &[String]) -> Result<(), String> {
         format!("{store_str}/objects/*.sexpr"),
         format!("{store_str}/history/"),
         "target/binaric/".to_string(),
+        "dist/".to_string(),
+        "*.bkey.json".to_string(),
         format!("{store_str}/provenance/"),
         format!("{store_str}/mirrors.json"),
         format!("{store_str}/pkg-heads.json"),
@@ -5045,10 +5047,12 @@ mod tests {
         std::env::set_current_dir(&cwd).unwrap();
 
         let gi = fs::read_to_string(dir.join(".gitignore")).unwrap();
-        assert_eq!(gi.lines().count(), 6, ".gitignore: {gi}");
+        assert_eq!(gi.lines().count(), 8, ".gitignore: {gi}");
         assert!(gi.contains(".binaric/objects/*.sexpr"));
         assert!(gi.contains(".binaric/history/"));
         assert!(gi.contains("target/binaric/"));
+        assert!(gi.contains("dist/"));
+        assert!(gi.contains("*.bkey.json"));
         assert!(gi.contains(".binaric/provenance/"));
         assert!(gi.contains(".binaric/mirrors.json"));
         assert!(gi.contains(".binaric/pkg-heads.json"));

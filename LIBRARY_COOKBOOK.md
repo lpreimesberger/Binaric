@@ -13,6 +13,8 @@ Keep every library repository in this exact layout so tooling and agents never d
 
 ```text
 <your-unique-lib-name>/
+├── README.md             # Human docs: public functions, live catalog URL, and usage examples
+├── LICENSE               # Matching root license text for binaric.json's SPDX `license`
 ├── binaric.json          # Manifest: unique name, SPDX license, copyright, roots, targets, tests, pkg-deps
 ├── lib/                  # Library .sexpr modules (imported via `binaric project import-dir lib`)
 ├── test/                 # Optional .sexpr test wrappers (or inline via binaric.json `tests`)
@@ -31,7 +33,7 @@ git init
 binaric git init
 ```
 
-`binaric git init` upgrades `.binaric/` to layout v2, configures `binaric git textconv` so `git diff` renders binary store objects as readable `@name`-annotated `.sexpr`, and appends `.binaric/provenance/`, `.binaric/mirrors.json`, and `.binaric/pkg-heads.json` to `.gitignore`. Add build artifacts and secret keys to `.gitignore`:
+`binaric git init` upgrades `.binaric/` to layout v2, configures `binaric git textconv` so `git diff` renders binary store objects as readable `@name`-annotated `.sexpr`, and idempotently appends ephemeral store caches (`.binaric/objects/*.sexpr`, `.binaric/history/`, `.binaric/provenance/`, `.binaric/mirrors.json`, `.binaric/pkg-heads.json`, `target/binaric/`) **plus `dist/` and `*.bkey.json`** to `.gitignore`:
 
 ```gitignore
 dist/
@@ -211,10 +213,14 @@ binaric pkg catalog-export ./catalog-src -o ./docs
 touch ./docs/.nojekyll
 ```
 
-### Step C — Push & Enable GitHub Pages
-1. Commit `binaric.json`, `lib/`, `keys/*.bpub.json`, `.binaric/`, `catalog-src/`, and `docs/` (making sure `dist/` and any `*.bkey.json` remain ignored).
-2. In GitHub **Settings → Pages**, deploy from **`main` / `/docs`**.
-3. Your live HTTPS catalog URL is:
+### Step C — Prune, Document & Push to GitHub Pages
+1. Make sure `README.md` (with public functions + live catalog URL) and root `LICENSE` are written, and prune orphaned scratch objects before committing `.binaric/`:
+   ```bash
+   binaric store gc --prune-history
+   ```
+2. Commit `README.md`, `LICENSE`, `binaric.json`, `lib/`, `keys/*.bpub.json`, `.binaric/`, `catalog-src/`, and `docs/` (`dist/` and `*.bkey.json` are already ignored by `binaric git init`).
+3. In GitHub **Settings → Pages**, deploy from **`main` / `/docs`**.
+4. Your live HTTPS catalog URL is:
    `https://<github-user>.github.io/<repo-name>`
 
 ### Releasing v2 (`--seq 2`) safely

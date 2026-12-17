@@ -75,6 +75,8 @@ Standard library repo layout (so every project has the same shape):
 
 ```text
 <your-unique-lib-name>/
+├── README.md             # human overview: public API, live catalog URL, and usage
+├── LICENSE               # root license text matching binaric.json's SPDX `license`
 ├── binaric.json          # manifest (unique name, strict SPDX license, copyright, roots, targets, tests, pkg-deps)
 ├── lib/                  # library .sexpr sources (imported via `binaric project import-dir lib`)
 ├── test/                 # optional .sexpr test wrappers
@@ -128,13 +130,15 @@ Produce (author + catalog owner):
 3. Add it to the catalog and countersign the head: `binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>...`.
 4. Export a static mirror tree: `binaric pkg catalog-export <catalog_dir> -o <static_dir>`, then serve over `file://`, `http://`, or `https://` (GitHub Pages: export to `docs/` and `touch docs/.nojekyll`).
 
+Before publishing a library repo: write a concise human `README.md` and matching root `LICENSE` file, run `binaric store gc --prune-history`, keep `dist/` and `*.bkey.json` gitignored (done automatically by `binaric git init`), and finish all 4 Produce steps so consumers can `pkg get` over HTTPS.
+
 Consume (device / app):
 1. Import a fetched record + bundle locally: `binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>...`.
 2. Search an index: `binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--license <spdx_id>] [--author <fp>]`.
 3. Verify, fetch, and install: `binaric pkg get <author_fp>/<name>[@<seq>] [--index <url>]... [--trust <author.bpub.json>]... [--catalog-trust <catalog.bpub.json>]... [--allow-license <id>]... [--deny-license <id>]... [--namespace <ns>]`.
 4. Sync manifest deps & check updates: `binaric pkg sync [--manifest binaric.json]`, `binaric pkg status`, `binaric pkg check-update <author_fp>/<name>[@<seq>]`.
 
-Local state lives under `.binaric/` (`provenance/`, `mirrors.json`, `pkg-heads.json`, `pkg-config.json`); `binaric git init` already ignores the first three.
+Local state lives under `.binaric/` (`provenance/`, `mirrors.json`, `pkg-heads.json`, `pkg-config.json`); `binaric git init` already ignores ephemeral store caches plus `dist/` and `*.bkey.json`.
 
 The marked regions below are generated from the compiler. `binaric skill --write` refreshes them. `binaric skill --check` fails when they drift. `hash_version` in the inventory is the canonical-byte format. The stamp is the BLAKE3 of the full unfiltered inventory.
 

@@ -825,3 +825,154 @@ fn binaric_pkg_record_auto_reads_binaric_json_and_hints_missing_copyright() {
         "expected copyright/manifest hint in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn binaric_run_fuel_flag_supports_large_and_unlimited_loops() {
+    let tmp = TempDir::new("fuel_flag");
+    let src = r#"(program [] ((%n i64)) -> (i64)
+  (%zero (const i64 0))
+  (%res (theta ((%i i64 %zero))
+    (%one (const i64 1))
+    (%next (prim add %i %one))
+    (%cont (prim lt %next %n))
+    (results %cont %next)))
+  (results %res))
+"#;
+    let sexpr_path = tmp.path.join("loop.sexpr");
+    std::fs::write(&sexpr_path, src).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_binaric");
+
+    // Default fuel (10,000) exhausts on a 15,000-iteration loop.
+    let exhausted = Command::new(bin)
+        .current_dir(&tmp.path)
+        .args(["run", sexpr_path.to_str().unwrap(), "15000"])
+        .output()
+        .unwrap();
+    let exhausted_err = String::from_utf8_lossy(&exhausted.stderr);
+    assert!(
+        !exhausted.status.success() && exhausted_err.contains("out of fuel"),
+        "expected default fuel exhaustion, got: {exhausted_err}"
+    );
+
+    // Explicit numeric fuel and 'unlimited' complete cleanly on both RecordingHost and OsHost.
+    for fuel_arg in ["200000", "unlimited"] {
+        let ok_rec = Command::new(bin)
+            .current_dir(&tmp.path)
+            .args([
+                "run",
+                sexpr_path.to_str().unwrap(),
+                "--fuel",
+                fuel_arg,
+                "15000",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok_rec.status.success(),
+            "RecordingHost --fuel {fuel_arg} failed: {}",
+            String::from_utf8_lossy(&ok_rec.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&ok_rec.stderr).contains("I64(15000)"),
+            "missing I64(15000) for --fuel {fuel_arg}: {}",
+            String::from_utf8_lossy(&ok_rec.stderr)
+        );
+    }
+
+    let fs_root = tmp.path.join("root");
+    std::fs::create_dir_all(&fs_root).unwrap();
+    let ok_os = Command::new(bin)
+        .current_dir(&tmp.path)
+        .args([
+            "run",
+            sexpr_path.to_str().unwrap(),
+            "--fs-root",
+            fs_root.to_str().unwrap(),
+            "--fuel",
+            "unlimited",
+            "15000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_os.status.success(),
+        "OsHost --fuel unlimited failed: {}",
+        String::from_utf8_lossy(&ok_os.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok_os.stderr).contains("I64(15000)"));
+
+    // Invalid --fuel values are rejected clearly.
+    let bad = Command::new(bin)
+        .current_dir(&tmp.path)
+        .args(["run", sexpr_path.to_str().unwrap(), "--fuel", "0", "10"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid --fuel '0'"));
+
+    // Bundle run: default fuel exhausts; --fuel unlimited succeeds on both birc and interp.
+    let store_put = Command::new(bin)
+        .current_dir(&tmp.path)
+        .args([
+            "store",
+            "put",
+            sexpr_path.to_str().unwrap(),
+            "--name",
+            "loop_fn",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        store_put.status.success(),
+        "store put failed: {}",
+        String::from_utf8_lossy(&store_put.stderr)
+    );
+
+    let bnr_path = tmp.path.join("loop.bnr");
+    let export = Command::new(bin)
+        .current_dir(&tmp.path)
+        .args([
+            "store",
+            "export",
+            "loop_fn",
+            "-o",
+            bnr_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(export.status.success());
+
+    let bnr_exhausted = Command::new(bin)
+        .current_dir(&tmp.path)
+        .args(["run", bnr_path.to_str().unwrap(), "15000"])
+        .output()
+        .unwrap();
+    let bnr_exhausted_err = String::from_utf8_lossy(&bnr_exhausted.stderr);
+    assert!(
+        !bnr_exhausted.status.success() && bnr_exhausted_err.contains("out of fuel"),
+        "expected bundle default fuel exhaustion, got: {bnr_exhausted_err}"
+    );
+
+    for engine in ["birc", "interp"] {
+        let bnr_ok = Command::new(bin)
+            .current_dir(&tmp.path)
+            .args([
+                "run",
+                bnr_path.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--fuel",
+                "unlimited",
+                "15000",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            bnr_ok.status.success(),
+            "bundle --engine {engine} --fuel unlimited failed: {}",
+            String::from_utf8_lossy(&bnr_ok.stderr)
+        );
+        assert!(String::from_utf8_lossy(&bnr_ok.stdout).trim() == "15000");
+    }
+}

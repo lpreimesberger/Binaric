@@ -51,6 +51,18 @@ use std::process::{self, Command};
 
 const DEFAULT_FUEL: u64 = 10_000;
 
+fn parse_fuel_arg(raw: &str) -> Result<u64, String> {
+    if matches!(raw, "unlimited" | "none" | "inf") {
+        return Ok(u64::MAX);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) | Err(_) => Err(format!(
+            "invalid --fuel '{raw}' (expected positive integer or 'unlimited')"
+        )),
+        Ok(n) => Ok(n),
+    }
+}
+
 fn main() {
     if let Err(msg) = run_cli() {
         eprintln!("error: {msg}");
@@ -79,7 +91,7 @@ fn run_cli() -> Result<(), String> {
         }
         Some("run") => {
             let path = args.get(2).ok_or_else(|| {
-                "usage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [args...]  OR  binaric run <file.bnr> [--root <name>] [grants...] [args...]".to_string()
+                "usage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]  OR  binaric run <file.bnr> [--root <name>] [--fuel <n|unlimited>] [grants...] [args...]".to_string()
             })?;
             cmd_run(path, &args[3..])
         }
@@ -146,10 +158,10 @@ fn usage() -> String {
         "  binaric version",
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
-        "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [args...]",
+        "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]",
         "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -713,6 +725,7 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
 
     let mut store_dir: Option<PathBuf> = None;
     let mut fs_root: Option<PathBuf> = None;
+    let mut fuel: u64 = DEFAULT_FUEL;
     let mut pos_args: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < rest.len() {
@@ -730,6 +743,17 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "--fs-root requires a directory path".to_string())?;
                 fs_root = Some(PathBuf::from(dir));
                 i += 2;
+            }
+            "--fuel" => {
+                let raw = rest.get(i + 1).ok_or_else(|| {
+                    "--fuel requires a positive integer or 'unlimited'".to_string()
+                })?;
+                fuel = parse_fuel_arg(raw)?;
+                i += 2;
+            }
+            "--" => {
+                pos_args.extend(rest[i + 1..].iter().cloned());
+                break;
             }
             _ => {
                 pos_args.push(rest[i].clone());
@@ -793,7 +817,7 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
             .map(|t| binaric::sexpr::format_type(t))
             .collect();
         return Err(format!(
-            "argument count mismatch for '{path}': got {} arg(s); expected {} non-cap arg(s) [{}] or all {} arg(s) [{}]\nusage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [args...]",
+            "argument count mismatch for '{path}': got {} arg(s); expected {} non-cap arg(s) [{}] or all {} arg(s) [{}]\nusage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]",
             pos_args.len(),
             non_cap_types.len(),
             expected_non_cap.join(" "),
@@ -805,20 +829,16 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
     let (lines, results) = if let Some(dir) = fs_root {
         let mut host = OsHost::with_fs_root(dir);
         let results = match &store_opt {
-            Some(store) => {
-                exec_with_resolver(&committed, host_args, &mut host, store, DEFAULT_FUEL)
-            }
-            None => exec(&committed, host_args, &mut host, DEFAULT_FUEL),
+            Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
+            None => exec(&committed, host_args, &mut host, fuel),
         }
         .map_err(|e| e.to_string())?;
         (std::mem::take(&mut host.lines), results)
     } else {
         let mut host = RecordingHost::default();
         let results = match &store_opt {
-            Some(store) => {
-                exec_with_resolver(&committed, host_args, &mut host, store, DEFAULT_FUEL)
-            }
-            None => exec(&committed, host_args, &mut host, DEFAULT_FUEL),
+            Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
+            None => exec(&committed, host_args, &mut host, fuel),
         }
         .map_err(|e| e.to_string())?;
         (host.lines, results)
@@ -904,6 +924,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut fixed_clock_ms: Option<i64> = None;
     let mut trace_out: Option<PathBuf> = None;
     let mut no_fastpath = false;
+    let mut fuel: u64 = DEFAULT_FUEL;
     let mut allow_env: Vec<String> = Vec::new();
     let mut allow_exec: Vec<PathBuf> = Vec::new();
     let mut exec_cwd: Option<PathBuf> = None;
@@ -1088,6 +1109,13 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 trace_out = Some(PathBuf::from(p));
                 i += 2;
             }
+            "--fuel" => {
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    "--fuel requires a positive integer or 'unlimited'".to_string()
+                })?;
+                fuel = parse_fuel_arg(raw)?;
+                i += 2;
+            }
             "--no-fastpath" => {
                 no_fastpath = true;
                 i += 1;
@@ -1252,20 +1280,11 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let results = match engine {
         CloudEngine::Birc => {
             let image = compile_to_bytecode(committed);
-            vm_exec_with_fastpath(
-                &image,
-                host_args,
-                &mut host,
-                &bundle,
-                DEFAULT_FUEL,
-                !no_fastpath,
-            )
-            .map_err(|e| format!("{e}"))?
+            vm_exec_with_fastpath(&image, host_args, &mut host, &bundle, fuel, !no_fastpath)
+                .map_err(|e| format!("{e}"))?
         }
-        CloudEngine::Interp => {
-            exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
-                .map_err(|e| e.to_string())?
-        }
+        CloudEngine::Interp => exec_with_resolver(committed, host_args, &mut host, &bundle, fuel)
+            .map_err(|e| e.to_string())?,
     };
 
     if let Some(ref kv_path) = kv_spec {

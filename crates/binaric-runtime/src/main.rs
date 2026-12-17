@@ -29,6 +29,18 @@ use binaric::os_host::OsHost;
 
 const DEFAULT_FUEL: u64 = 10_000;
 
+fn parse_fuel_arg(raw: &str) -> Result<u64, String> {
+    if matches!(raw, "unlimited" | "none" | "inf") {
+        return Ok(u64::MAX);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) | Err(_) => Err(format!(
+            "invalid --fuel '{raw}' (expected positive integer or 'unlimited')"
+        )),
+        Ok(n) => Ok(n),
+    }
+}
+
 fn main() {
     if let Err(msg) = run_cli() {
         eprintln!("error: {msg}");
@@ -74,6 +86,7 @@ fn help() -> String {
         "      options:",
         "        --root <name>             Root name when the bundle has multiple roots",
         "        --engine birc|interp      Execution backend (default: birc)",
+        "        --fuel <n|unlimited>      Execution step budget (default: 10000)",
         "        --fs-root <dir>           Grant rooted FS capability",
         "        --allow-net <policy|any>  Grant attenuated TCP/UDP networking",
         "        --allow-dns               Grant DNS resolution",
@@ -82,6 +95,9 @@ fn help() -> String {
         "        --kv <path|:memory:>      Grant a KV store",
         "        --allow-http              Grant outbound HTTP",
         "        --allow-crypto            Grant crypto capability families",
+        "        --tls-ca <pem>            Trust a custom TLS root CA PEM (repeatable)",
+        "        --tls-cert <pem>          Server/client TLS certificate chain PEM (with --tls-key)",
+        "        --tls-key <pem>           Server/client TLS private key PEM (with --tls-cert)",
         "        --allow-pin <n>           Grant a GPIO pin (repeatable)",
         "        --allow-env <NAME>        Grant Cap<Env> over this variable (repeatable)",
         "        --allow-exec <abs-path>   Grant Cap<Proc> for this program (repeatable)",
@@ -337,6 +353,10 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let mut fixed_clock_ms: Option<i64> = None;
     let mut trace_out: Option<PathBuf> = None;
     let mut no_fastpath = false;
+    let mut fuel: u64 = DEFAULT_FUEL;
+    let mut tls_cas: Vec<String> = Vec::new();
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
     let mut pos_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -423,6 +443,13 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
             "--trace-out" => {
                 trace_out = Some(PathBuf::from(take_value(args, &mut i, "--trace-out")?))
             }
+            "--fuel" => {
+                let raw = take_value(args, &mut i, "--fuel")?;
+                fuel = parse_fuel_arg(&raw)?;
+            }
+            "--tls-ca" => tls_cas.push(take_value(args, &mut i, "--tls-ca")?),
+            "--tls-cert" => tls_cert = Some(take_value(args, &mut i, "--tls-cert")?),
+            "--tls-key" => tls_key = Some(take_value(args, &mut i, "--tls-key")?),
             "--no-fastpath" => {
                 no_fastpath = true;
                 i += 1;
@@ -563,6 +590,14 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     if let Some(dir) = exec_cwd {
         host = host.with_exec_cwd(dir);
     }
+    for ca in &tls_cas {
+        host = host.with_tls_ca_pem(ca)?;
+    }
+    match (&tls_cert, &tls_key) {
+        (Some(c), Some(k)) => host = host.with_tls_identity_pem(c, k)?,
+        (None, None) => {}
+        _ => return Err("--tls-cert and --tls-key must be given together".to_string()),
+    }
     if let Some(ref kv_path) = kv_spec {
         if kv_path != ":memory:" && Path::new(kv_path).exists() {
             let kv_raw = fs::read(kv_path)
@@ -575,20 +610,11 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let results = match engine {
         CloudEngine::Birc => {
             let image = compile_to_bytecode(committed);
-            vm_exec_with_fastpath(
-                &image,
-                host_args,
-                &mut host,
-                &bundle,
-                DEFAULT_FUEL,
-                !no_fastpath,
-            )
-            .map_err(|e| format!("{e}"))?
+            vm_exec_with_fastpath(&image, host_args, &mut host, &bundle, fuel, !no_fastpath)
+                .map_err(|e| format!("{e}"))?
         }
-        CloudEngine::Interp => {
-            exec_with_resolver(committed, host_args, &mut host, &bundle, DEFAULT_FUEL)
-                .map_err(|e| e.to_string())?
-        }
+        CloudEngine::Interp => exec_with_resolver(committed, host_args, &mut host, &bundle, fuel)
+            .map_err(|e| e.to_string())?,
     };
 
     if let Some(ref kv_path) = kv_spec {
@@ -685,4 +711,95 @@ fn cmd_serve(path: &str, args: &[String]) -> Result<(), String> {
         Some(&known_names),
         cfg,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cmd_run, parse_fuel_arg};
+    use binaric::bundle::Bundle;
+    use binaric::hash::canonicalize_and_hash;
+    use binaric::sexpr::parse_program;
+    use binaric::store::Store;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn parse_fuel_arg_accepts_positive_and_unlimited() {
+        assert_eq!(parse_fuel_arg("1").unwrap(), 1);
+        assert_eq!(parse_fuel_arg("200000").unwrap(), 200_000);
+        assert_eq!(parse_fuel_arg("unlimited").unwrap(), u64::MAX);
+        assert_eq!(parse_fuel_arg("none").unwrap(), u64::MAX);
+        assert_eq!(parse_fuel_arg("inf").unwrap(), u64::MAX);
+        assert!(parse_fuel_arg("0").is_err());
+        assert!(parse_fuel_arg("-5").is_err());
+        assert!(parse_fuel_arg("bogus").is_err());
+    }
+
+    #[test]
+    fn runtime_cmd_run_handles_fuel_and_tls_pair_validation() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "binaric_rt_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store_dir = dir.join(".binaric");
+        let store = Store::open(&store_dir).unwrap();
+        let src = r#"(program [] ((%n i64)) -> (i64)
+  (%zero (const i64 0))
+  (%res (theta ((%i i64 %zero))
+    (%one (const i64 1))
+    (%next (prim add %i %one))
+    (%cont (prim lt %next %n))
+    (results %cont %next)))
+  (results %res))
+"#;
+        let prog = parse_program(src).unwrap();
+        let committed = canonicalize_and_hash(&prog).unwrap();
+        let hash = store.put(&committed).unwrap();
+        store.bind_name("loop_fn", hash).unwrap();
+        let (bundle_bytes, _) =
+            Bundle::export_from_store(&store, &["loop_fn".to_string()], false, None).unwrap();
+        let bnr = dir.join("loop.bnr");
+        std::fs::write(&bnr, bundle_bytes).unwrap();
+        let bnr_str = bnr.to_str().unwrap();
+
+        // Default fuel exhausts on 15,000 iterations.
+        let fuel_err = cmd_run(bnr_str, &["15000".to_string()]).unwrap_err();
+        assert!(
+            fuel_err.contains("out of fuel"),
+            "expected out of fuel error, got: {fuel_err}"
+        );
+
+        // --fuel unlimited succeeds on both birc and interp engines.
+        for engine in ["birc", "interp"] {
+            cmd_run(
+                bnr_str,
+                &[
+                    "--engine".to_string(),
+                    engine.to_string(),
+                    "--fuel".to_string(),
+                    "unlimited".to_string(),
+                    "15000".to_string(),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Mismatched --tls-cert without --tls-key is rejected.
+        let err = cmd_run(
+            bnr_str,
+            &[
+                "--tls-cert".to_string(),
+                "cert.pem".to_string(),
+                "1".to_string(),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("--tls-cert and --tls-key must be given together"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

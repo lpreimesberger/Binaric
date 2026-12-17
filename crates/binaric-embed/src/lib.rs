@@ -5646,7 +5646,7 @@ fn total_close_target(index: u8) -> ResourceId {
         10 => ResourceId::Rx,
         11..=22 => {
             let c = Carry::ALL[((index - 11) / 2) as usize];
-            if (index - 11) % 2 == 0 {
+            if (index - 11).is_multiple_of(2) {
                 ResourceId::TxOf(c)
             } else {
                 ResourceId::RxOf(c)

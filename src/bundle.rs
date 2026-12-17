@@ -12,7 +12,7 @@ use binaric_crypto_rt::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const BUNDLE_MAGIC: [u8; 8] = *b"BINARIC\0";
 pub const BUNDLE_VERSION: u16 = 1;
@@ -121,6 +121,12 @@ pub struct BundleKeyFile {
     pub pubkey_hex: String,
     pub pubkey_sha256: String,
     pub seckey_hex: String,
+}
+
+impl Drop for BundleKeyFile {
+    fn drop(&mut self) {
+        self.seckey_hex.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,11 +632,135 @@ pub fn write_keypair_files(
     Ok((sk_file, pk_file))
 }
 
+fn decode_base64_secret(input: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let cleaned = Zeroizing::new(
+        input
+            .bytes()
+            .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .collect::<Vec<u8>>(),
+    );
+    if cleaned.is_empty() {
+        return Err("empty base64 secret".to_string());
+    }
+    if cleaned.len() % 4 == 1 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut vals: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(cleaned.len()));
+    let mut pad = 0usize;
+    for (idx, &b) in cleaned.iter().enumerate() {
+        if b == b'=' {
+            if idx + 2 < cleaned.len() {
+                return Err("invalid base64 padding position".to_string());
+            }
+            pad += 1;
+            continue;
+        }
+        if pad > 0 {
+            return Err("invalid base64 padding position".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 character".to_string()),
+        };
+        vals.push(v);
+    }
+    if pad > 0 && cleaned.len() % 4 != 0 {
+        return Err("invalid base64 length with '=' padding".to_string());
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity((vals.len() * 3) / 4));
+    let mut i = 0usize;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    match vals.len() - i {
+        0 => {}
+        2 => {
+            if (vals[i + 1] & 0x0f) != 0 {
+                return Err("non-zero base64 trailing pad bits".to_string());
+            }
+            let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            if (vals[i + 2] & 0x03) != 0 {
+                return Err("non-zero base64 trailing pad bits".to_string());
+            }
+            let n = ((vals[i] as u32) << 18)
+                | ((vals[i + 1] as u32) << 12)
+                | ((vals[i + 2] as u32) << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        _ => return Err("invalid base64 tail quantum".to_string()),
+    }
+    Ok(out)
+}
+
+fn parse_key_payload(raw: &str, label: &str) -> Result<BundleKeyFile, BundleError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BundleError::InvalidArgument(format!(
+            "invalid key '{label}': empty key payload"
+        )));
+    }
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed)
+            .map_err(|e| BundleError::InvalidArgument(format!("invalid key file '{label}': {e}")));
+    }
+    let decoded = decode_base64_secret(trimmed).map_err(|e| {
+        BundleError::InvalidArgument(format!(
+            "invalid key '{label}': not valid JSON or base64 ({e})"
+        ))
+    })?;
+    let json_str = std::str::from_utf8(&decoded).map_err(|_| {
+        BundleError::InvalidArgument(format!(
+            "invalid key '{label}': decoded base64 payload is not valid UTF-8"
+        ))
+    })?;
+    serde_json::from_str(json_str)
+        .map_err(|e| BundleError::InvalidArgument(format!("invalid key '{label}': {e}")))
+}
+
 pub fn load_key_file(path: &Path) -> Result<BundleKeyFile, BundleError> {
-    let raw = std::fs::read_to_string(path)?;
-    serde_json::from_str(&raw).map_err(|e| {
-        BundleError::InvalidArgument(format!("invalid key file '{}': {e}", path.display()))
-    })
+    match path.to_str() {
+        Some("-") => {
+            let mut raw = Zeroizing::new(String::new());
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
+            parse_key_payload(&raw, "-")
+        }
+        Some(spec) if spec.starts_with("env:") => {
+            let var = &spec["env:".len()..];
+            if var.is_empty() || var.contains('=') || var.contains('\0') {
+                return Err(BundleError::InvalidArgument(
+                    "env: key spec requires a valid environment variable name".to_string(),
+                ));
+            }
+            let raw = Zeroizing::new(std::env::var(var).map_err(|e| match e {
+                std::env::VarError::NotPresent => {
+                    BundleError::InvalidArgument(format!("environment variable '{var}' is not set"))
+                }
+                std::env::VarError::NotUnicode(_) => BundleError::InvalidArgument(format!(
+                    "environment variable '{var}' is not valid UTF-8"
+                )),
+            })?);
+            parse_key_payload(&raw, spec)
+        }
+        _ => {
+            let raw = Zeroizing::new(std::fs::read_to_string(path)?);
+            parse_key_payload(&raw, &path.display().to_string())
+        }
+    }
 }
 
 pub fn load_pubkey_file(path: &Path) -> Result<BundlePubKeyFile, BundleError> {
@@ -1907,5 +2037,78 @@ mod tests {
         assert!(manifest.history.contains_key("ns_b/beta"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_encode_base64(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn parse_key_payload_accepts_raw_json_and_wrapped_base64() {
+        let alg = SIG_ALG_ED25519;
+        let (pk, sk) = ed25519_keygen();
+        let kf = BundleKeyFile {
+            format: "binaric-key-v1".to_string(),
+            alg: alg_name(alg).unwrap().to_string(),
+            alg_id: alg,
+            pubkey_hex: encode_hex_bytes(&pk),
+            pubkey_sha256: encode_hex_bytes(&sha256_digest(&pk)),
+            seckey_hex: encode_hex_bytes(&sk),
+        };
+        let json = serde_json::to_string_pretty(&kf).unwrap();
+        let b64 = test_encode_base64(json.as_bytes());
+        let wrapped = b64
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let from_raw = parse_key_payload(&json, "env:TEST").unwrap();
+        let from_b64 = parse_key_payload(&b64, "env:TEST").unwrap();
+        let from_wrapped = parse_key_payload(&format!("  {wrapped}\n"), "env:TEST").unwrap();
+        assert_eq!(from_raw.pubkey_sha256, kf.pubkey_sha256);
+        assert_eq!(from_b64.pubkey_sha256, kf.pubkey_sha256);
+        assert_eq!(from_wrapped.pubkey_sha256, kf.pubkey_sha256);
+        assert_eq!(
+            &*from_wrapped.decoded_keys().unwrap().2,
+            &*from_raw.decoded_keys().unwrap().2
+        );
+
+        assert!(matches!(
+            parse_key_payload("   ", "env:EMPTY"),
+            Err(BundleError::InvalidArgument(_))
+        ));
+        let bad_b64 = parse_key_payload("not!valid!secret!payload!", "env:BAD").unwrap_err();
+        let err_s = bad_b64.to_string();
+        assert!(!err_s.contains("payload"), "error leaked input: {err_s}");
+        assert!(matches!(
+            parse_key_payload("{\"format\":", "env:BAD_JSON"),
+            Err(BundleError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            load_key_file(Path::new("env:")),
+            Err(BundleError::InvalidArgument(_))
+        ));
     }
 }

@@ -124,7 +124,7 @@ Standard library repo layout (so every project has the same shape):
 Packages distribute a signed `.bnr` bundle plus a cryptographically signed record (anchored in author and catalog ML-DSA-87 public keys, never in the mirror), resolved by `<author_fp>/<name>` at monotonic `<seq>`. See `LIBRARY_COOKBOOK.md` for the full walkthrough.
 
 Produce (author + catalog owner):
-1. Build unsigned `.bnr` and sign it: `binaric project build --all` (or `binaric store export (<root>... | --all) -o dist/<pkg>.bnr`), then `binaric bundle sign dist/<pkg>.bnr --key <author.bkey.json>`.
+1. Build unsigned `.bnr` and sign it: `binaric project build --all` (or `binaric store export (<root>... | --all) -o dist/<pkg>.bnr`), then `binaric bundle sign dist/<pkg>.bnr --key <author.bkey.json|env:VAR|->`. (`--key` and `--catalog-key` accept a file path, `env:<VAR>` with raw JSON or base64 for diskless CI/Docker signing, or `-` for stdin.)
 2. Sign the package record with a unique `--name`, strict SPDX `--license`, and `--copyright` (auto-reads `license`/`copyright` defaults from `./binaric.json` if present, or pass `--manifest <path>`):
    `binaric pkg record <bundle.bnr> --key <author.bkey.json> --name <unique/pkg> --seq <n> [--license <SPDX>] [--copyright "<text>"]... [--manifest binaric.json] [--summary "<text>"] -o <record.pkg.json>`.
 3. Add it to the catalog and countersign the head: `binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>...`.

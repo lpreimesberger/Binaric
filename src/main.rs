@@ -159,7 +159,7 @@ fn usage() -> String {
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json]",
         "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]",
-        "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
+        "  binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
         "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--no-fastpath] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
@@ -3080,7 +3080,7 @@ fn bundle_help() -> String {
         "usage: binaric bundle <subcommand> [options]",
         "  keygen -o <prefix> [--alg ml-dsa-87|ed25519]",
         "      Generate a bundle signing keypair (<prefix>.bkey.json & <prefix>.bpub.json; defaults to ml-dsa-87)",
-        "  sign <file.bnr> --key <file.bkey.json> [-o <out.bnr>]",
+        "  sign <file.bnr> --key <file.bkey.json|env:VAR|-> [-o <out.bnr>]",
         "      Sign a .bnr bundle in place or to -o <out.bnr>",
         "  verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed]",
         "      Verify header, hygiene, object hashes, canonical fixed points, closure, IMPORTS, and SIGNATURES",
@@ -3093,7 +3093,7 @@ fn bundle_help() -> String {
 fn ota_help() -> String {
     [
         "binaric ota: signed device images (BOTA)",
-        "  binaric ota sign <app.birc> --key <k.bkey.json> --target <board> --seq <n> -o <app.bota>",
+        "  binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>",
         "      Wrap a BIRC image for one board with a sequence number, signed with a bundle key",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
         "      Check the envelope and the signature against trusted keys (exit 1 unless trusted)",
@@ -3233,7 +3233,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 pubkey_sha256: String,
             }
             let out = KeygenOut {
-                alg: sk_file.alg,
+                alg: sk_file.alg.clone(),
                 alg_id: sk_file.alg_id,
                 secret_key_path: format!("{prefix}.bkey.json"),
                 public_key_path: format!("{prefix}.bpub.json"),
@@ -3310,7 +3310,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             let out = SignOut {
                 status: "SIGNED",
                 bundle_id: signed_bundle.bundle_id_hex(),
-                alg: key_file.alg,
+                alg: key_file.alg.clone(),
                 alg_id,
                 output_path: out_path_str,
                 signature_count: signed_bundle.signatures.len(),

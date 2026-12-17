@@ -3660,6 +3660,7 @@ fn pkg_help() -> String {
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
         "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
         "  binaric pkg sync [--manifest <binaric.json>] [--store <dir>]  (pulls every `pkg-deps` entry)",
+        "  (--key and --catalog-key accept a file path, env:<VAR> [raw JSON or base64], or - for stdin)",
     ]
     .join("\n")
 }

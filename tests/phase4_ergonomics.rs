@@ -1168,3 +1168,220 @@ fn binaric_pkg_multi_import_in_git_init_v2_store_preserves_all_packages() {
         );
     }
 }
+
+fn encode_base64_for_test(bytes: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TBL[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn binaric_signing_commands_accept_env_and_stdin_keys() {
+    let tmp = TempDir::new("env_stdin_signing");
+    let bin = env!("CARGO_BIN_EXE_binaric");
+
+    for name in ["author", "catalog"] {
+        let prefix = tmp.path.join(name);
+        let kg = Command::new(bin)
+            .args(["bundle", "keygen", "-o", prefix.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            kg.status.success(),
+            "keygen {name} failed: {}",
+            String::from_utf8_lossy(&kg.stderr)
+        );
+    }
+
+    let author_bkey_path = tmp.path.join("author.bkey.json");
+    let catalog_bkey_path = tmp.path.join("catalog.bkey.json");
+    let author_raw = std::fs::read_to_string(&author_bkey_path).unwrap();
+    let catalog_raw = std::fs::read_to_string(&catalog_bkey_path).unwrap();
+    // Prove zero secret key files remain on disk during signing.
+    std::fs::remove_file(&author_bkey_path).unwrap();
+    std::fs::remove_file(&catalog_bkey_path).unwrap();
+
+    let catalog_b64 = encode_base64_for_test(catalog_raw.as_bytes());
+    let catalog_b64_wrapped = catalog_b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let author_pub = tmp.path.join("author.bpub.json");
+    let catalog_pub = tmp.path.join("catalog.bpub.json");
+
+    let proj = tmp.path.join("pkg_proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("inc.sexpr"),
+        "(program [] ((%x i64)) -> (i64)\n  (%k (const i64 1))\n  (%r (prim add %x %k))\n  (results %r))\n",
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&proj)
+        .args(["store", "put", "inc.sexpr", "--name", "inc"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let bnr_path = proj.join("dist/ci-pkg.bnr");
+    assert!(Command::new(bin)
+        .current_dir(&proj)
+        .args(["store", "export", "--all", "-o", bnr_path.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // 1. bundle sign via env:<VAR> (raw JSON).
+    let sign = Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            bnr_path.to_str().unwrap(),
+            "--key",
+            "env:BINARIC_TEST_AUTHOR_KEY",
+        ])
+        .env("BINARIC_TEST_AUTHOR_KEY", &author_raw)
+        .output()
+        .unwrap();
+    assert!(
+        sign.status.success(),
+        "bundle sign via env: failed: {}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    let verify = Command::new(bin)
+        .args([
+            "bundle",
+            "verify",
+            bnr_path.to_str().unwrap(),
+            "--trust",
+            author_pub.to_str().unwrap(),
+            "--require-signed",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "bundle verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // 2. pkg record via stdin (`--key -`).
+    let rec_path = proj.join("dist/ci-pkg.pkg.json");
+    let mut rec_child = Command::new(bin)
+        .args([
+            "pkg",
+            "record",
+            bnr_path.to_str().unwrap(),
+            "--key",
+            "-",
+            "--name",
+            "ci-pkg",
+            "--seq",
+            "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Test Org",
+            "-o",
+            rec_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = rec_child.stdin.as_mut().unwrap();
+        stdin.write_all(author_raw.as_bytes()).unwrap();
+    }
+    let rec_out = rec_child.wait_with_output().unwrap();
+    assert!(
+        rec_out.status.success(),
+        "pkg record via stdin failed: {}",
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+
+    // 3. pkg catalog-add via env:<VAR> (line-wrapped base64) + catalog-export.
+    let cat_dir = tmp.path.join("catalog");
+    let docs_dir = tmp.path.join("docs");
+    let add = Command::new(bin)
+        .args([
+            "pkg",
+            "catalog-add",
+            cat_dir.to_str().unwrap(),
+            "--record",
+            rec_path.to_str().unwrap(),
+            "--bundle",
+            bnr_path.to_str().unwrap(),
+            "--catalog-key",
+            "env:BINARIC_TEST_CATALOG_KEY_B64",
+            "--author-trust",
+            author_pub.to_str().unwrap(),
+        ])
+        .env("BINARIC_TEST_CATALOG_KEY_B64", &catalog_b64_wrapped)
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "pkg catalog-add via base64 env: failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let exp = Command::new(bin)
+        .args([
+            "pkg",
+            "catalog-export",
+            cat_dir.to_str().unwrap(),
+            "-o",
+            docs_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "pkg catalog-export failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    assert!(docs_dir.join("catalog/head.json").exists());
+    let _ = catalog_pub;
+
+    // 4. Unset env var gives clear error.
+    let missing = Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            bnr_path.to_str().unwrap(),
+            "--key",
+            "env:BINARIC_TEST_UNSET_KEY",
+        ])
+        .env_remove("BINARIC_TEST_UNSET_KEY")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let err_s = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        err_s.contains("BINARIC_TEST_UNSET_KEY"),
+        "expected missing env var name in stderr: {err_s}"
+    );
+}

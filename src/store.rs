@@ -8,7 +8,7 @@ use crate::hash::{
 use crate::interp::{InterpError, SubgraphResolver};
 use crate::ir::{EffectMask, NodeKind, Program, SubgraphHash};
 use crate::sexpr::{
-    parse_program, print_program, CallTargetResolver, ParseError, ResolvedCallTarget,
+    parse_program, print_program, CallTargetResolver, DebugVarNames, ParseError, ResolvedCallTarget,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -218,6 +218,39 @@ impl Store {
 
     fn names_dir(&self) -> PathBuf {
         self.root.join("names")
+    }
+
+    fn debug_dir(&self) -> PathBuf {
+        self.root.join("debug")
+    }
+
+    fn debug_names_path(&self, hash: SubgraphHash) -> PathBuf {
+        self.debug_dir()
+            .join(format!("{}.names.json", hash.to_hex()))
+    }
+
+    pub fn save_debug_names(
+        &self,
+        hash: SubgraphHash,
+        names: &DebugVarNames,
+    ) -> Result<(), StoreError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(self.debug_dir())?;
+        let json = serde_json::to_vec_pretty(names)?;
+        atomic_write(&self.debug_names_path(hash), &json)?;
+        Ok(())
+    }
+
+    pub fn load_debug_names(&self, hash: SubgraphHash) -> Option<DebugVarNames> {
+        let bytes = std::fs::read(self.debug_names_path(hash)).ok()?;
+        let parsed: DebugVarNames = serde_json::from_slice(&bytes).ok()?;
+        if parsed.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
     }
 
     fn layout(&self) -> Layout {
@@ -800,6 +833,19 @@ impl Store {
             for h in sexpr_hashes {
                 if !reachable.contains(&h) {
                     let _ = std::fs::remove_file(self.sexpr_path(h));
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(self.debug_dir()) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let s = fname.to_string_lossy();
+                    if let Some(stem) = s.strip_suffix(".names.json") {
+                        if let Ok(h) = SubgraphHash::from_hex(stem) {
+                            if !reachable.contains(&h) {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
                 }
             }
         }

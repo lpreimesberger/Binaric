@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Creative Artistic Technology Camp
 
-use crate::bundle::{Bundle, BundleInspectRoot, BundleNameEntry};
+use crate::bundle::{
+    collect_store_provenance, Bundle, BundleInspectRoot, BundleNameEntry, CellOrigin,
+    SignatureVerdict,
+};
 use crate::cloud::format_effect_names;
 use crate::edit::{Editor, LegalSources};
 use crate::hash::{chan_typed_contract_id, CommittedProgram};
@@ -9,7 +12,7 @@ use crate::ir::{
     chan_typed_cap_law, CapLaw, DstPort, EffectMask, Lit, Node, NodeKind, Program, RegionId,
     ResourceId, SrcPort, SubgraphHash, Type,
 };
-use crate::sexpr::{format_type, print_program};
+use crate::sexpr::{format_type, print_program_annotated, DebugVarNames, SexprSpan};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -31,12 +34,21 @@ pub struct GraphJsonDocument {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleSignerJson {
+    pub alg: String,
+    pub pubkey_sha256: String,
+    pub verdict: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleGraphMeta {
     pub bundle_id: String,
     pub bundle_version: u16,
     pub hash_version: u32,
     pub file_bytes: usize,
     pub signature_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<BundleSignerJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<String>,
     pub sidecars_present: Vec<String>,
@@ -49,12 +61,18 @@ pub struct SubgraphGraphJson {
     pub hash: Option<String>,
     pub name: Option<String>,
     pub is_root: bool,
+    #[serde(default)]
+    pub sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CellOrigin>,
     pub declared_effects: u64,
     pub declared_effect_names: Vec<String>,
     pub derived_effects: Option<u64>,
     pub derived_effect_names: Vec<String>,
     pub body_region: u32,
     pub sexpr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub var_names: Option<DebugVarNames>,
     pub call_targets: Vec<String>,
     pub regions: Vec<RegionGraphJson>,
 }
@@ -66,6 +84,8 @@ pub struct RegionGraphJson {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sexpr_span: Option<SexprSpan>,
     pub args: Vec<PortJson>,
     pub results: Vec<PortJson>,
     pub nodes: Vec<NodeGraphJson>,
@@ -75,6 +95,8 @@ pub struct RegionGraphJson {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortJson {
     pub index: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(rename = "type")]
     pub ty: String,
     pub is_linear: bool,
@@ -86,6 +108,8 @@ pub struct NodeGraphJson {
     pub id: u32,
     pub kind: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sexpr_span: Option<SexprSpan>,
     pub child_regions: Vec<u32>,
     pub inputs: Vec<PortJson>,
     pub outputs: Vec<PortJson>,
@@ -109,6 +133,8 @@ pub struct NodeGraphJson {
     pub call_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_target_sealed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inject_tag: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,6 +188,7 @@ pub struct LinearObligationJson {
 fn port_from_type(index: u16, ty: &Type) -> PortJson {
     PortJson {
         index,
+        name: None,
         ty: format_type(ty),
         is_linear: ty.is_linear(),
         cap_resource: match ty {
@@ -283,11 +310,21 @@ fn build_node_json(
     node: &Node,
     subgraph_hex: Option<&str>,
     known_names: &BTreeMap<SubgraphHash, String>,
+    sealed_hashes: &BTreeSet<SubgraphHash>,
+    var_names: &DebugVarNames,
+    node_span: Option<SexprSpan>,
 ) -> NodeGraphJson {
     let input_types = node.input_types();
     let output_types = node.output_types();
     let inputs = ports_from_slice(&input_types);
-    let outputs = ports_from_slice(&output_types);
+    let mut outputs = ports_from_slice(&output_types);
+    if !node.is_hole() {
+        for (p, port) in outputs.iter_mut().enumerate() {
+            port.name = var_names
+                .get_node_output(node.id, p as u16)
+                .map(str::to_string);
+        }
+    }
     let is_linear_touching =
         inputs.iter().any(|p| p.is_linear) || outputs.iter().any(|p| p.is_linear);
     let child_regions: Vec<u32> = node.child_regions().into_iter().map(|r| r.0).collect();
@@ -296,6 +333,7 @@ fn build_node_json(
         id: node.id.0,
         kind: String::new(),
         label: String::new(),
+        sexpr_span: node_span,
         child_regions,
         inputs,
         outputs,
@@ -314,6 +352,7 @@ fn build_node_json(
         effect: None,
         call_target: None,
         call_target_name: None,
+        call_target_sealed: None,
         inject_tag: None,
         sum_type: None,
         hole_type: None,
@@ -379,6 +418,7 @@ fn build_node_json(
             out.label = display;
             out.call_target = Some(target_hex);
             out.call_target_name = target_name;
+            out.call_target_sealed = Some(sealed_hashes.contains(target));
             out.effect = effect_label_single(*effects);
         }
         NodeKind::Spawn {
@@ -394,6 +434,7 @@ fn build_node_json(
             out.label = display;
             out.call_target = Some(target_hex);
             out.call_target_name = target_name;
+            out.call_target_sealed = Some(sealed_hashes.contains(target));
             out.effect = effect_label_single(effects.union(EffectMask::SCHED));
         }
         NodeKind::Gamma { .. } => {
@@ -447,6 +488,7 @@ fn build_node_json(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_program_subgraph_json(
     prog: &Program,
     hash: Option<SubgraphHash>,
@@ -454,14 +496,24 @@ fn build_program_subgraph_json(
     name: Option<String>,
     is_root: bool,
     known_names: &BTreeMap<SubgraphHash, String>,
+    origin: Option<CellOrigin>,
+    sealed_hashes: &BTreeSet<SubgraphHash>,
+    debug_names: Option<&DebugVarNames>,
 ) -> SubgraphGraphJson {
     let hash_hex = hash.map(|h| h.to_hex());
     let role_map = region_role_map(prog);
+    let printed = print_program_annotated(prog, known_names, debug_names);
     let mut regions = Vec::with_capacity(prog.regions.len());
 
     for (&rid, reg) in &prog.regions {
         let (role, arm_index) = role_map.get(&rid).copied().unwrap_or(("region", None));
-        let args = ports_from_slice(&reg.args);
+        let mut args = ports_from_slice(&reg.args);
+        for (idx, arg) in args.iter_mut().enumerate() {
+            arg.name = printed
+                .var_names
+                .get_region_arg(rid, idx as u16)
+                .map(str::to_string);
+        }
         let results = ports_from_slice(&reg.results);
 
         let mut nodes = Vec::with_capacity(reg.nodes.len());
@@ -469,7 +521,14 @@ fn build_program_subgraph_json(
 
         for &nid in &reg.nodes {
             if let Some(node) = prog.nodes.get(&nid) {
-                nodes.push(build_node_json(node, hash_hex.as_deref(), known_names));
+                nodes.push(build_node_json(
+                    node,
+                    hash_hex.as_deref(),
+                    known_names,
+                    sealed_hashes,
+                    &printed.var_names,
+                    printed.node_spans.get(&nid.0).copied(),
+                ));
                 for (port_idx, &src) in node.inputs.iter().enumerate() {
                     let src_ty = resolve_src_type(prog, src);
                     let (ty_str, is_linear, cap_res) = match src_ty {
@@ -527,6 +586,7 @@ fn build_program_subgraph_json(
             parent_node: reg.parent.map(|n| n.0),
             role: role.to_string(),
             arm_index,
+            sexpr_span: printed.region_spans.get(&rid.0).copied(),
             args,
             results,
             nodes,
@@ -544,12 +604,19 @@ fn build_program_subgraph_json(
         hash: hash_hex,
         name,
         is_root,
+        sealed: origin.is_some(),
+        origin,
         declared_effects: prog.declared_effects.bits(),
         declared_effect_names: format_effect_names(prog.declared_effects),
         derived_effects: derived_effects.map(EffectMask::bits),
         derived_effect_names: derived_effects.map(format_effect_names).unwrap_or_default(),
         body_region: prog.body.0,
-        sexpr: print_program(prog),
+        sexpr: printed.text,
+        var_names: if debug_names.is_some_and(|d| !d.is_empty()) {
+            Some(printed.var_names)
+        } else {
+            None
+        },
         call_targets,
         regions,
     }
@@ -558,6 +625,7 @@ fn build_program_subgraph_json(
 pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
     let known_names = bundle.known_names_map();
     let root_hashes: BTreeSet<SubgraphHash> = bundle.roots.iter().map(|r| r.hash).collect();
+    let sealed_hashes: BTreeSet<SubgraphHash> = bundle.cell_provenance.keys().copied().collect();
     let mut emitted = BTreeSet::new();
     let mut subgraphs = Vec::with_capacity(bundle.objects.len());
 
@@ -572,6 +640,9 @@ pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
                 Some(r.name.clone()),
                 true,
                 &known_names,
+                bundle.cell_provenance.get(&r.hash).cloned(),
+                &sealed_hashes,
+                bundle.debug_names.get(&r.hash),
             ));
         }
     }
@@ -586,11 +657,27 @@ pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
                 known_names.get(&h).cloned(),
                 root_hashes.contains(&h),
                 &known_names,
+                bundle.cell_provenance.get(&h).cloned(),
+                &sealed_hashes,
+                bundle.debug_names.get(&h),
             ));
         }
     }
 
     let report = bundle.inspect_report();
+    let signers = bundle
+        .signature_verifications
+        .iter()
+        .map(|v| BundleSignerJson {
+            alg: v.alg_name.clone(),
+            pubkey_sha256: v.pubkey_sha256.clone(),
+            verdict: match v.verdict {
+                SignatureVerdict::Valid => "valid".to_string(),
+                SignatureVerdict::Invalid => "invalid".to_string(),
+                SignatureVerdict::UnknownAlg => "unknown_alg".to_string(),
+            },
+        })
+        .collect();
     GraphJsonDocument {
         schema_version: GRAPH_JSON_SCHEMA_VERSION,
         source_kind: "bundle".to_string(),
@@ -600,6 +687,7 @@ pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
             hash_version: report.hash_version,
             file_bytes: report.file_bytes,
             signature_status: report.signature_status,
+            signers,
             meta: report.meta,
             sidecars_present: report.sidecars_present,
             roots: report.roots,
@@ -616,6 +704,15 @@ pub fn from_store_target(
     store: &Store,
     root: &CommittedProgram,
     root_name: Option<&str>,
+) -> Result<GraphJsonDocument, String> {
+    from_store_target_with_debug(store, root, root_name, None)
+}
+
+pub fn from_store_target_with_debug(
+    store: &Store,
+    root: &CommittedProgram,
+    root_name: Option<&str>,
+    root_debug: Option<&DebugVarNames>,
 ) -> Result<GraphJsonDocument, String> {
     let mut known_names: BTreeMap<SubgraphHash, String> = BTreeMap::new();
     if let Ok(names) = store.list_names() {
@@ -649,6 +746,9 @@ pub fn from_store_target(
         }
     }
 
+    let prov_map = collect_store_provenance(store, &loaded);
+    let sealed_hashes: BTreeSet<SubgraphHash> = prov_map.keys().copied().collect();
+
     let mut subgraphs = Vec::with_capacity(order.len());
     for h in order {
         let committed = &loaded[&h];
@@ -659,6 +759,12 @@ pub fn from_store_target(
         } else {
             known_names.get(&h).cloned()
         };
+        let stored_dn = store.load_debug_names(h);
+        let debug_names = if h == root_hash {
+            root_debug.or(stored_dn.as_ref())
+        } else {
+            stored_dn.as_ref()
+        };
         subgraphs.push(build_program_subgraph_json(
             &committed.program,
             Some(h),
@@ -666,6 +772,9 @@ pub fn from_store_target(
             name,
             h == root_hash,
             &known_names,
+            prov_map.get(&h).cloned(),
+            &sealed_hashes,
+            debug_names,
         ));
     }
 
@@ -681,11 +790,20 @@ pub fn from_store_target(
 }
 
 pub fn from_committed(committed: &CommittedProgram, name: Option<&str>) -> GraphJsonDocument {
+    from_committed_with_debug(committed, name, None)
+}
+
+pub fn from_committed_with_debug(
+    committed: &CommittedProgram,
+    name: Option<&str>,
+    debug_names: Option<&DebugVarNames>,
+) -> GraphJsonDocument {
     let hash = SubgraphHash(committed.hash);
     let mut known_names = BTreeMap::new();
     if let Some(n) = name {
         known_names.insert(hash, n.to_string());
     }
+    let sealed_hashes = BTreeSet::new();
     let sg = build_program_subgraph_json(
         &committed.program,
         Some(hash),
@@ -693,6 +811,9 @@ pub fn from_committed(committed: &CommittedProgram, name: Option<&str>) -> Graph
         name.map(str::to_string),
         true,
         &known_names,
+        None,
+        &sealed_hashes,
+        debug_names,
     );
     GraphJsonDocument {
         schema_version: GRAPH_JSON_SCHEMA_VERSION,
@@ -708,7 +829,18 @@ pub fn from_committed(committed: &CommittedProgram, name: Option<&str>) -> Graph
 pub fn from_editor(editor: &Editor) -> GraphJsonDocument {
     let prog = editor.program();
     let known_names = BTreeMap::new();
-    let sg = build_program_subgraph_json(prog, None, None, None, true, &known_names);
+    let sealed_hashes = BTreeSet::new();
+    let sg = build_program_subgraph_json(
+        prog,
+        None,
+        None,
+        None,
+        true,
+        &known_names,
+        None,
+        &sealed_hashes,
+        None,
+    );
 
     let open_holes = editor
         .open_holes()

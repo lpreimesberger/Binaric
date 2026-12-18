@@ -2,6 +2,7 @@ use binaric::bundle::Bundle;
 use binaric::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use binaric::cloud::{init_cloud_demo_store, CloudEngine, CloudRuntime, HttpRequest};
 use binaric::edit::Editor;
+use binaric::graph_json::GraphJsonDocument;
 use binaric::hash::canonicalize_and_hash;
 use binaric::hello_loop_trace;
 use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost};
@@ -1384,4 +1385,342 @@ fn binaric_signing_commands_accept_env_and_stdin_keys() {
         err_s.contains("BINARIC_TEST_UNSET_KEY"),
         "expected missing env var name in stderr: {err_s}"
     );
+}
+
+#[test]
+fn binaric_graph_json_marks_sealed_cells_named_calls_var_names_and_spans() {
+    let tmp = TempDir::new("graph_json_sealed");
+    let bin = env!("CARGO_BIN_EXE_binaric");
+
+    let key_prefix = tmp.path.join("author");
+    assert!(Command::new(bin)
+        .args(["bundle", "keygen", "-o", key_prefix.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let key_path = tmp.path.join("author.bkey.json");
+    let pub_path = tmp.path.join("author.bpub.json");
+    let pub_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&pub_path).unwrap()).unwrap();
+    let expected_fp = pub_json["pubkey_sha256"].as_str().unwrap().to_string();
+
+    // 1. Build and sign external library package `lib-pkg` with root `helper`.
+    let lib_dir = tmp.path.join("lib_proj");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let helper_src = r#"(program [] ((%val i64)) -> (i64)
+  (%two (const i64 2))
+  (%doubled (prim mul %val %two))
+  (results %doubled))
+"#;
+    std::fs::write(lib_dir.join("helper.sexpr"), helper_src).unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&lib_dir)
+        .args(["store", "put", "helper.sexpr", "--name", "helper"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let lib_bnr = tmp.path.join("lib-pkg.bnr");
+    assert!(Command::new(bin)
+        .current_dir(&lib_dir)
+        .args(["store", "export", "helper", "-o", lib_bnr.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            lib_bnr.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let lib_rec = tmp.path.join("lib-pkg.pkg.json");
+    assert!(Command::new(bin)
+        .args([
+            "pkg",
+            "record",
+            lib_bnr.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--name",
+            "lib-pkg",
+            "--seq",
+            "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Test Org",
+            "-o",
+            lib_rec.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // 2. Consumer repo (`git init` + `binaric git init`) imports `lib-pkg` under namespace `ext`
+    //    and authors a local cell `app` calling `@ext/helper` and `bedrock stdout_write`.
+    let app_dir = tmp.path.join("app_proj");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    assert!(Command::new("git")
+        .current_dir(&app_dir)
+        .args(["init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["git", "init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args([
+            "pkg",
+            "import-local",
+            "--bundle",
+            lib_bnr.to_str().unwrap(),
+            "--record",
+            lib_rec.to_str().unwrap(),
+            "--trust",
+            pub_path.to_str().unwrap(),
+            "--namespace",
+            "ext",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let app_src = r#"(program [io] ((%out (cap stdout)) (%input i64)) -> ((cap stdout) i64)
+  (%res (call @ext/helper %input))
+  (%msg (prim i64_to_str %res))
+  (%out2 (bedrock stdout_write %out %msg))
+  (results %out2 %res))
+"#;
+    std::fs::write(app_dir.join("app.sexpr"), app_src).unwrap();
+
+    let assert_doc = |doc: &GraphJsonDocument,
+                      expect_names: bool,
+                      expect_var_names: bool,
+                      expect_sealed: bool| {
+        assert_eq!(doc.subgraphs.len(), 2, "expected app + ext/helper");
+        let app = &doc.subgraphs[0];
+        let helper = &doc.subgraphs[1];
+
+        assert!(!app.sealed, "local app must not be marked sealed");
+        assert!(app.origin.is_none());
+        if expect_names {
+            assert!(
+                app.sexpr.contains("@ext/helper"),
+                "call target should print as @ext/helper:\n{}",
+                app.sexpr
+            );
+        } else {
+            let helper_hash = helper.hash.as_deref().expect("helper hash missing");
+            assert!(
+                app.sexpr.contains(&format!("#{helper_hash}")),
+                "stripped call target should print as #{helper_hash}:\n{}",
+                app.sexpr
+            );
+            assert!(
+                !app.sexpr.contains("@ext/helper"),
+                "stripped sexpr should not retain @ext/helper:\n{}",
+                app.sexpr
+            );
+        }
+
+        let all_app_nodes: Vec<_> = app.regions.iter().flat_map(|r| &r.nodes).collect();
+        for node in &all_app_nodes {
+            let sp = node.sexpr_span.expect("every node must have sexpr_span");
+            let slice = &app.sexpr[sp.start_byte..sp.end_byte];
+            assert!(
+                slice.starts_with('(') && slice.ends_with(')'),
+                "bad node span slice: {slice:?}"
+            );
+            assert!(sp.start_line >= 1 && sp.end_line >= sp.start_line);
+        }
+        for reg in &app.regions {
+            let sp = reg.sexpr_span.expect("every region must have sexpr_span");
+            let slice = &app.sexpr[sp.start_byte..sp.end_byte];
+            assert!(
+                slice.starts_with('(') && slice.ends_with(')'),
+                "bad region span slice: {slice:?}"
+            );
+        }
+
+        let call_node = all_app_nodes
+            .iter()
+            .find(|n| n.kind == "call")
+            .expect("call node missing");
+        if expect_names {
+            assert_eq!(call_node.call_target_name.as_deref(), Some("ext/helper"));
+        } else {
+            assert_eq!(call_node.call_target_name, None);
+        }
+        assert_eq!(call_node.call_target_sealed, Some(expect_sealed));
+
+        let bedrock_node = all_app_nodes
+            .iter()
+            .find(|n| n.kind == "bedrock")
+            .expect("bedrock node missing");
+        assert_eq!(bedrock_node.call_target_sealed, None);
+
+        if expect_var_names {
+            assert!(app.var_names.is_some(), "missing app var_names");
+            assert!(helper.var_names.is_some(), "missing helper var_names");
+            assert!(app.sexpr.contains("%input"), "app sexpr:\n{}", app.sexpr);
+            assert!(app.sexpr.contains("%res"), "app sexpr:\n{}", app.sexpr);
+            assert!(
+                helper.sexpr.contains("%val") && helper.sexpr.contains("%doubled"),
+                "helper sexpr:\n{}",
+                helper.sexpr
+            );
+            assert!(app.regions[0]
+                .args
+                .iter()
+                .any(|a| a.name.as_deref() == Some("%input")));
+            assert!(helper.regions[0]
+                .args
+                .iter()
+                .any(|a| a.name.as_deref() == Some("%val")));
+        } else {
+            assert!(app.var_names.is_none());
+            assert!(helper.var_names.is_none());
+        }
+
+        if expect_sealed {
+            assert!(helper.sealed, "imported ext/helper should be marked sealed");
+            let origin = helper.origin.as_ref().expect("missing origin metadata");
+            assert_eq!(origin.package, "lib-pkg");
+            assert_eq!(origin.seq, 1);
+            assert_eq!(origin.license, "MIT");
+            assert_eq!(origin.author_fingerprint, expected_fp);
+            assert_eq!(origin.imported_root.as_deref(), Some("helper"));
+        } else {
+            assert!(!helper.sealed);
+            assert!(helper.origin.is_none());
+        }
+    };
+
+    // 3a. `binaric check app.sexpr --graph-json`
+    let chk = Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["check", "app.sexpr", "--graph-json"])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check --graph-json failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let doc_check: GraphJsonDocument = serde_json::from_slice(&chk.stdout).unwrap();
+    assert_doc(&doc_check, true, true, true);
+
+    // 3b. `binaric store put` + `binaric store show app --graph-json`
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["store", "put", "app.sexpr", "--name", "app"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let show = Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["store", "show", "app", "--graph-json"])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "store show --graph-json failed: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let doc_show: GraphJsonDocument = serde_json::from_slice(&show.stdout).unwrap();
+    assert_doc(&doc_show, true, true, true);
+
+    // 3c. Export unstripped bundle, sign it, and inspect `--graph-json`.
+    let app_bnr = app_dir.join("dist/app.bnr");
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["store", "export", "app", "-o", app_bnr.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            app_bnr.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let insp = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            app_bnr.to_str().unwrap(),
+            "--graph-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let doc_bnr: GraphJsonDocument = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_doc(&doc_bnr, true, true, true);
+    let bmeta = doc_bnr.bundle.as_ref().unwrap();
+    assert!(
+        bmeta
+            .signers
+            .iter()
+            .any(|s| s.verdict == "valid" && s.pubkey_sha256 == expected_fp),
+        "expected valid signer matching author_fp: {:?}",
+        bmeta.signers
+    );
+
+    // 3d. `--strip` omits names, provenance, and debug_names while preserving canonical bundle_id.
+    let stripped_bnr = app_dir.join("dist/stripped.bnr");
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args([
+            "store",
+            "export",
+            "app",
+            "--strip",
+            "-o",
+            stripped_bnr.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let insp_stripped = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            stripped_bnr.to_str().unwrap(),
+            "--graph-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_stripped.status.success());
+    let doc_stripped: GraphJsonDocument = serde_json::from_slice(&insp_stripped.stdout).unwrap();
+    assert_eq!(
+        doc_stripped.bundle.as_ref().unwrap().bundle_id,
+        bmeta.bundle_id
+    );
+    assert_doc(&doc_stripped, false, false, false);
 }

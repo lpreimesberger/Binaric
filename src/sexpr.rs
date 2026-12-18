@@ -4,6 +4,7 @@ use crate::ir::{
     BedrockId, ChanTypedOp, EffectMask, Lit, Node, NodeId, NodeKind, PeriphOp, PrimOp, Program,
     Region, RegionId, ResourceId, SrcPort, SubgraphHash, Type, MAX_PAR_BRANCHES,
 };
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -32,30 +33,293 @@ pub trait CallTargetResolver {
     fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String>;
 }
 
+/// Human-authored variable names captured alongside parsing (strictly non-hashed debug metadata).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugVarNames {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub region_args: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_outputs: BTreeMap<String, String>,
+}
+
+impl DebugVarNames {
+    pub fn is_empty(&self) -> bool {
+        self.region_args.is_empty() && self.node_outputs.is_empty()
+    }
+
+    pub fn insert_region_arg(&mut self, region: RegionId, port: u16, name: &str) {
+        self.region_args
+            .insert(format!("{}:{port}", region.0), name.to_string());
+    }
+
+    pub fn insert_node_output(&mut self, node: NodeId, port: u16, name: &str) {
+        self.node_outputs
+            .insert(format!("{}:{port}", node.0), name.to_string());
+    }
+
+    pub fn get_region_arg(&self, region: RegionId, port: u16) -> Option<&str> {
+        self.region_args
+            .get(&format!("{}:{port}", region.0))
+            .map(String::as_str)
+    }
+
+    pub fn get_node_output(&self, node: NodeId, port: u16) -> Option<&str> {
+        self.node_outputs
+            .get(&format!("{}:{port}", node.0))
+            .map(String::as_str)
+    }
+}
+
+/// 1-based line/column and 0-based UTF-8 byte offsets within a printed `sexpr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SexprSpan {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// Result of pretty-printing a `Program` with optional `@name` call targets, human variable names,
+/// and exact source spans per node and region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintedSexpr {
+    pub text: String,
+    pub node_spans: BTreeMap<u32, SexprSpan>,
+    pub region_spans: BTreeMap<u32, SexprSpan>,
+    pub var_names: DebugVarNames,
+}
+
 // ============================================================================
 // Pretty-Printer
 // ============================================================================
 
 /// Formats a `Program` (committed or mid-edit with holes) into typed S-expression syntax per SPEC §8.
 pub fn print_program(prog: &Program) -> String {
-    let mut out = String::new();
+    let empty_names = BTreeMap::new();
+    print_program_annotated(prog, &empty_names, None).text
+}
+
+/// Formats `prog` using `@name` for call/spawn targets present in `known_names`, human variable
+/// names from `debug_names` where non-colliding, and recording exact node/region `SexprSpan`s.
+pub fn print_program_annotated(
+    prog: &Program,
+    known_names: &BTreeMap<SubgraphHash, String>,
+    debug_names: Option<&DebugVarNames>,
+) -> PrintedSexpr {
+    let mut w = SexprWriter::new();
     let effects = format_effects(prog.declared_effects);
 
     let Some(root) = prog.regions.get(&prog.body) else {
-        return format!("(program {effects} () -> () (results))");
+        let start = w.pos();
+        w.push_str(&format!("(program {effects} () -> () (results))"));
+        let span = w.span_from(start);
+        w.region_spans.insert(prog.body.0, span);
+        return PrintedSexpr {
+            text: w.out,
+            node_spans: w.node_spans,
+            region_spans: w.region_spans,
+            var_names: DebugVarNames::default(),
+        };
     };
 
-    let args_str = format_bindings(prog.body, &root.args);
+    let (resolved_args, resolved_outs, effective_var_names) =
+        build_resolved_var_names(prog, debug_names);
+    let ctx = PrintCtx {
+        known_names,
+        resolved_args: &resolved_args,
+        resolved_outs: &resolved_outs,
+    };
+
+    let root_start = w.pos();
+    let args_str = format_bindings(prog.body, &root.args, ctx.resolved_args);
     let results_str = format_type_list(&root.results);
 
-    let _ = writeln!(
-        out,
-        "(program {effects} ({args_str}) -> ({results_str}) ; r{}",
+    w.push_str(&format!(
+        "(program {effects} ({args_str}) -> ({results_str}) ; r{}\n",
         prog.body.0
-    );
-    print_region_body(prog, prog.body, 2, &mut out);
-    out.push(')');
-    out
+    ));
+    print_region_body(prog, prog.body, 2, &ctx, &mut w);
+    w.push_char(')');
+    let root_span = w.span_from(root_start);
+    w.region_spans.insert(prog.body.0, root_span);
+
+    PrintedSexpr {
+        text: w.out,
+        node_spans: w.node_spans,
+        region_spans: w.region_spans,
+        var_names: effective_var_names,
+    }
+}
+
+struct PrintCtx<'a> {
+    known_names: &'a BTreeMap<SubgraphHash, String>,
+    resolved_args: &'a BTreeMap<(RegionId, u16), String>,
+    resolved_outs: &'a BTreeMap<(NodeId, u16), String>,
+}
+
+struct SexprWriter {
+    out: String,
+    line: usize,
+    col: usize,
+    node_spans: BTreeMap<u32, SexprSpan>,
+    region_spans: BTreeMap<u32, SexprSpan>,
+}
+
+impl SexprWriter {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            line: 1,
+            col: 1,
+            node_spans: BTreeMap::new(),
+            region_spans: BTreeMap::new(),
+        }
+    }
+
+    fn pos(&self) -> (usize, usize, usize) {
+        (self.line, self.col, self.out.len())
+    }
+
+    fn push_char(&mut self, ch: char) {
+        self.out.push(ch);
+        if ch == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.out.push_str(s);
+        for ch in s.chars() {
+            if ch == '\n' {
+                self.line += 1;
+                self.col = 1;
+            } else {
+                self.col += 1;
+            }
+        }
+    }
+
+    fn push_indent(&mut self, indent: usize) {
+        for _ in 0..indent {
+            self.push_char(' ');
+        }
+    }
+
+    fn span_from(&self, start: (usize, usize, usize)) -> SexprSpan {
+        SexprSpan {
+            start_line: start.0,
+            start_col: start.1,
+            end_line: self.line,
+            end_col: self.col,
+            start_byte: start.2,
+            end_byte: self.out.len(),
+        }
+    }
+}
+
+fn is_safe_var_token(s: &str) -> bool {
+    is_valid_var(s)
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';'))
+}
+
+fn is_safe_call_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('#')
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';'))
+}
+
+fn format_call_target_token(
+    target: SubgraphHash,
+    known_names: &BTreeMap<SubgraphHash, String>,
+) -> String {
+    if let Some(name) = known_names.get(&target) {
+        if is_safe_call_name(name) {
+            return format!("@{name}");
+        }
+    }
+    format!("#{}", target.to_hex())
+}
+
+fn claim_unique_var(
+    used: &mut HashSet<String>,
+    preferred: Option<&str>,
+    fallback: String,
+) -> String {
+    if let Some(cand) = preferred {
+        if is_safe_var_token(cand) && used.insert(cand.to_string()) {
+            return cand.to_string();
+        }
+    }
+    if used.insert(fallback.clone()) {
+        return fallback;
+    }
+    let mut k = 0usize;
+    loop {
+        let alt = format!("{fallback}_{k}");
+        if used.insert(alt.clone()) {
+            return alt;
+        }
+        k += 1;
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn build_resolved_var_names(
+    prog: &Program,
+    debug_names: Option<&DebugVarNames>,
+) -> (
+    BTreeMap<(RegionId, u16), String>,
+    BTreeMap<(NodeId, u16), String>,
+    DebugVarNames,
+) {
+    let mut resolved_args = BTreeMap::new();
+    let mut resolved_outs = BTreeMap::new();
+    let mut effective = DebugVarNames::default();
+
+    for (&rid, reg) in &prog.regions {
+        let mut used = HashSet::new();
+        for i in 0..reg.args.len() {
+            let port = i as u16;
+            let pref = debug_names.and_then(|dn| dn.get_region_arg(rid, port));
+            let fallback = format!("%r{}_a{}", rid.0, i);
+            let chosen = claim_unique_var(&mut used, pref, fallback);
+            effective.insert_region_arg(rid, port, &chosen);
+            resolved_args.insert((rid, port), chosen);
+        }
+
+        for nid in topo_order_for_print(prog, reg) {
+            let Some(node) = prog.nodes.get(&nid) else {
+                continue;
+            };
+            if node.is_hole() {
+                continue;
+            }
+            let num_outs = node.output_types().len();
+            for p in 0..num_outs {
+                let port = p as u16;
+                let pref = debug_names.and_then(|dn| dn.get_node_output(nid, port));
+                let fallback = if num_outs == 1 {
+                    format!("%n{}", nid.0)
+                } else {
+                    format!("%n{}_{p}", nid.0)
+                };
+                let chosen = claim_unique_var(&mut used, pref, fallback);
+                effective.insert_node_output(nid, port, &chosen);
+                resolved_outs.insert((nid, port), chosen);
+            }
+        }
+    }
+
+    (resolved_args, resolved_outs, effective)
 }
 
 fn format_effects(effects: EffectMask) -> String {
@@ -126,22 +390,42 @@ fn format_type_list(types: &[Type]) -> String {
     types.iter().map(format_type).collect::<Vec<_>>().join(" ")
 }
 
-fn format_bindings(reg_id: RegionId, types: &[Type]) -> String {
+fn format_bindings(
+    reg_id: RegionId,
+    types: &[Type],
+    resolved_args: &BTreeMap<(RegionId, u16), String>,
+) -> String {
     types
         .iter()
         .enumerate()
-        .map(|(i, ty)| format!("(%r{}_a{} {})", reg_id.0, i, format_type(ty)))
+        .map(|(i, ty)| {
+            let var = resolved_args
+                .get(&(reg_id, i as u16))
+                .cloned()
+                .unwrap_or_else(|| format!("%r{}_a{}", reg_id.0, i));
+            format!("({var} {})", format_type(ty))
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn format_src(prog: &Program, src: SrcPort) -> String {
+fn format_src(
+    prog: &Program,
+    src: SrcPort,
+    resolved_args: &BTreeMap<(RegionId, u16), String>,
+    resolved_outs: &BTreeMap<(NodeId, u16), String>,
+) -> String {
     match src {
-        SrcPort::RegionArg(reg_id, idx) => format!("%r{}_a{}", reg_id.0, idx),
+        SrcPort::RegionArg(reg_id, idx) => resolved_args
+            .get(&(reg_id, idx))
+            .cloned()
+            .unwrap_or_else(|| format!("%r{}_a{}", reg_id.0, idx)),
         SrcPort::NodeOut(nid, port) => {
             if let Some(node) = prog.nodes.get(&nid) {
                 if node.is_hole() {
                     format!("?h{}", nid.0)
+                } else if let Some(var) = resolved_outs.get(&(nid, port)) {
+                    var.clone()
                 } else if node.output_types().len() == 1 {
                     format!("%n{}", nid.0)
                 } else {
@@ -229,13 +513,13 @@ fn topo_order_for_print(prog: &Program, region: &Region) -> Vec<NodeId> {
     order
 }
 
-fn push_indent(out: &mut String, indent: usize) {
-    for _ in 0..indent {
-        out.push(' ');
-    }
-}
-
-fn print_region_body(prog: &Program, region_id: RegionId, indent: usize, out: &mut String) {
+fn print_region_body(
+    prog: &Program,
+    region_id: RegionId,
+    indent: usize,
+    ctx: &PrintCtx<'_>,
+    w: &mut SexprWriter,
+) {
     let Some(region) = prog.regions.get(&region_id) else {
         return;
     };
@@ -244,35 +528,48 @@ fn print_region_body(prog: &Program, region_id: RegionId, indent: usize, out: &m
         let Some(node) = prog.nodes.get(&nid) else {
             continue;
         };
-        print_stmt(prog, node, indent, out);
-        out.push('\n');
+        print_stmt(prog, node, indent, ctx, w);
+        w.push_char('\n');
     }
 
-    push_indent(out, indent);
-    out.push_str("(results");
+    w.push_indent(indent);
+    w.push_str("(results");
     for &src in &region.result_srcs {
-        out.push(' ');
-        out.push_str(&format_src(prog, src));
+        w.push_char(' ');
+        w.push_str(&format_src(prog, src, ctx.resolved_args, ctx.resolved_outs));
     }
-    out.push(')');
+    w.push_char(')');
 }
 
-fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
-    push_indent(out, indent);
+fn print_stmt(prog: &Program, node: &Node, indent: usize, ctx: &PrintCtx<'_>, w: &mut SexprWriter) {
+    w.push_indent(indent);
+    let stmt_start = w.pos();
     if let NodeKind::Hole(ty) = &node.kind {
-        let _ = write!(out, "(?h{} (hole {}))", node.id.0, format_type(ty));
+        w.push_str(&format!("(?h{} (hole {}))", node.id.0, format_type(ty)));
+        let span = w.span_from(stmt_start);
+        w.node_spans.insert(node.id.0, span);
         return;
     }
 
     let num_outs = node.output_types().len();
     let lhs = if num_outs == 1 {
-        format!("%n{}", node.id.0)
+        ctx.resolved_outs
+            .get(&(node.id, 0))
+            .cloned()
+            .unwrap_or_else(|| format!("%n{}", node.id.0))
     } else {
         let vars: Vec<String> = (0..num_outs)
-            .map(|p| format!("%n{}_{p}", node.id.0))
+            .map(|p| {
+                ctx.resolved_outs
+                    .get(&(node.id, p as u16))
+                    .cloned()
+                    .unwrap_or_else(|| format!("%n{}_{p}", node.id.0))
+            })
             .collect();
         format!("({})", vars.join(" "))
     };
+
+    let fmt_val = |src| format_src(prog, src, ctx.resolved_args, ctx.resolved_outs);
 
     match &node.kind {
         NodeKind::Const(lit) => {
@@ -290,69 +587,51 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                     format!("bytes {hex}")
                 }
             };
-            let _ = write!(out, "({lhs} (const {lit_str}))");
+            w.push_str(&format!("({lhs} (const {lit_str}))"));
         }
         NodeKind::PrimOp(op) => {
             let op_str = op.name();
-            let args: Vec<String> = node
-                .inputs
-                .iter()
-                .map(|&src| format_src(prog, src))
-                .collect();
-            let _ = write!(out, "({lhs} (prim {op_str} {}))", args.join(" "));
+            let args: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
+            w.push_str(&format!("({lhs} (prim {op_str} {}))", args.join(" ")));
         }
         NodeKind::BedrockCall(id) => {
-            let args: Vec<String> = node
-                .inputs
-                .iter()
-                .map(|&src| format_src(prog, src))
-                .collect();
+            let args: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
             if args.is_empty() {
-                let _ = write!(out, "({lhs} (bedrock {}))", id.name());
+                w.push_str(&format!("({lhs} (bedrock {}))", id.name()));
             } else {
-                let _ = write!(out, "({lhs} (bedrock {} {}))", id.name(), args.join(" "));
+                w.push_str(&format!(
+                    "({lhs} (bedrock {} {}))",
+                    id.name(),
+                    args.join(" ")
+                ));
             }
         }
         NodeKind::Seq { .. } => {
-            let args: Vec<String> = node
-                .inputs
-                .iter()
-                .map(|&src| format_src(prog, src))
-                .collect();
-            let _ = write!(out, "({lhs} (seq {}))", args.join(" "));
+            let args: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
+            w.push_str(&format!("({lhs} (seq {}))", args.join(" ")));
         }
         NodeKind::ChanTyped { op, msg_ty } => {
-            let args: Vec<String> = node
-                .inputs
-                .iter()
-                .map(|&src| format_src(prog, src))
-                .collect();
+            let args: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
             // v0.14 event sources spell their static data (arm, then pin/panel) after `T`.
             let statics: String = [op.arm(), op.instance()]
                 .into_iter()
                 .flatten()
                 .map(|w| format!(" {w}"))
                 .collect();
-            let _ = write!(
-                out,
+            w.push_str(&format!(
                 "({lhs} (typed {} {}{statics} {}))",
                 op.name(),
                 format_type(msg_ty),
                 args.join(" ")
-            );
+            ));
         }
         NodeKind::PeriphCall { op, param } => {
-            let args: Vec<String> = node
-                .inputs
-                .iter()
-                .map(|&src| format_src(prog, src))
-                .collect();
-            let _ = write!(
-                out,
+            let args: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
+            w.push_str(&format!(
                 "({lhs} (periph {} {param} {}))",
                 op.name(),
                 args.join(" ")
-            );
+            ));
         }
         NodeKind::Call {
             target,
@@ -360,27 +639,20 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             result_types,
             effects,
         } => {
+            let target_tok = format_call_target_token(*target, ctx.known_names);
             let eff_str = format_effects(*effects);
             let arg_tys_str = format_type_list(arg_types);
             let res_tys_str = format_type_list(result_types);
-            let vals: Vec<String> = node
-                .inputs
-                .iter()
-                .map(|&src| format_src(prog, src))
-                .collect();
+            let vals: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
             if vals.is_empty() {
-                let _ = write!(
-                    out,
-                    "({lhs} (call #{} {eff_str} ({arg_tys_str}) -> ({res_tys_str})))",
-                    target.to_hex()
-                );
+                w.push_str(&format!(
+                    "({lhs} (call {target_tok} {eff_str} ({arg_tys_str}) -> ({res_tys_str})))"
+                ));
             } else {
-                let _ = write!(
-                    out,
-                    "({lhs} (call #{} {eff_str} ({arg_tys_str}) -> ({res_tys_str}) {}))",
-                    target.to_hex(),
+                w.push_str(&format!(
+                    "({lhs} (call {target_tok} {eff_str} ({arg_tys_str}) -> ({res_tys_str}) {}))",
                     vals.join(" ")
-                );
+                ));
             }
         }
         NodeKind::Spawn {
@@ -388,92 +660,97 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             arg_types,
             effects,
         } => {
+            let target_tok = format_call_target_token(*target, ctx.known_names);
             let eff_str = format_effects(*effects);
             let arg_tys_str = format_type_list(arg_types);
-            let vals: Vec<String> = node
-                .inputs
-                .iter()
-                .map(|&src| format_src(prog, src))
-                .collect();
-            let _ = write!(
-                out,
-                "({lhs} (spawn #{} {eff_str} ({arg_tys_str}) {}))",
-                target.to_hex(),
+            let vals: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
+            w.push_str(&format!(
+                "({lhs} (spawn {target_tok} {eff_str} ({arg_tys_str}) {}))",
                 vals.join(" ")
-            );
+            ));
         }
         NodeKind::Gamma {
             branches,
             forwarded_types,
             output_types,
         } => {
-            let pred = format_src(prog, node.inputs[0]);
+            let pred = fmt_val(node.inputs[0]);
             let cap_binds = forwarded_types
                 .iter()
                 .enumerate()
                 .map(|(i, ty)| {
-                    let src = format_src(prog, node.inputs[1 + i]);
+                    let src = fmt_val(node.inputs[1 + i]);
                     format!("(%g{}_a{} {} {src})", node.id.0, i, format_type(ty))
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
             let out_tys = format_type_list(output_types);
-            let _ = writeln!(out, "({lhs}");
-            push_indent(out, indent + 2);
-            let _ = writeln!(out, "(gamma {pred} ({cap_binds}) -> ({out_tys})");
+            w.push_str(&format!("({lhs}\n"));
+            w.push_indent(indent + 2);
+            w.push_str(&format!("(gamma {pred} ({cap_binds}) -> ({out_tys})\n"));
 
             for (label, &branch_reg) in [("false", &branches[0]), ("true", &branches[1])] {
                 let branch_bindings = prog
                     .regions
                     .get(&branch_reg)
-                    .map(|r| format_bindings(branch_reg, &r.args))
+                    .map(|r| format_bindings(branch_reg, &r.args, ctx.resolved_args))
                     .unwrap_or_default();
                 let branch_results = prog
                     .regions
                     .get(&branch_reg)
                     .map(|r| format_type_list(&r.results))
                     .unwrap_or_default();
-                push_indent(out, indent + 4);
-                let _ = writeln!(
-                    out,
-                    "(branch {label} ({branch_bindings}) -> ({branch_results}) ; r{}",
+                w.push_indent(indent + 4);
+                let reg_start = w.pos();
+                w.push_str(&format!(
+                    "(branch {label} ({branch_bindings}) -> ({branch_results}) ; r{}\n",
                     branch_reg.0
-                );
-                print_region_body(prog, branch_reg, indent + 6, out);
-                out.push(')');
+                ));
+                print_region_body(prog, branch_reg, indent + 6, ctx, w);
+                w.push_char(')');
+                let reg_span = w.span_from(reg_start);
+                w.region_spans.insert(branch_reg.0, reg_span);
                 if label == "false" {
-                    out.push('\n');
+                    w.push_char('\n');
                 }
             }
-            out.push_str("))");
+            w.push_str("))");
         }
         NodeKind::Theta { body, loop_types } => {
             let cap_binds = loop_types
                 .iter()
                 .enumerate()
                 .map(|(i, ty)| {
-                    let src = format_src(prog, node.inputs[i]);
-                    format!("(%r{}_a{} {} {src})", body.0, i, format_type(ty))
+                    let src = fmt_val(node.inputs[i]);
+                    let var = ctx
+                        .resolved_args
+                        .get(&(*body, i as u16))
+                        .cloned()
+                        .unwrap_or_else(|| format!("%r{}_a{}", body.0, i));
+                    format!("({var} {} {src})", format_type(ty))
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            let _ = writeln!(out, "({lhs}");
-            push_indent(out, indent + 2);
-            let _ = writeln!(out, "(theta ({cap_binds}) ; r{}", body.0);
-            print_region_body(prog, *body, indent + 4, out);
-            out.push_str("))");
+            w.push_str(&format!("({lhs}\n"));
+            w.push_indent(indent + 2);
+            let reg_start = w.pos();
+            w.push_str(&format!("(theta ({cap_binds}) ; r{}\n", body.0));
+            print_region_body(prog, *body, indent + 4, ctx, w);
+            w.push_char(')');
+            let reg_span = w.span_from(reg_start);
+            w.region_spans.insert(body.0, reg_span);
+            w.push_char(')');
         }
         NodeKind::Inject { variants, tag } => {
             let sum_ty = format_type(&Type::Sum(variants.clone()));
             if node.inputs.is_empty() {
-                let _ = write!(out, "({lhs} (inject {sum_ty} {tag}))");
+                w.push_str(&format!("({lhs} (inject {sum_ty} {tag}))"));
             } else {
-                let args: Vec<String> = node
-                    .inputs
-                    .iter()
-                    .map(|&src| format_src(prog, src))
-                    .collect();
-                let _ = write!(out, "({lhs} (inject {sum_ty} {tag} {}))", args.join(" "));
+                let args: Vec<String> = node.inputs.iter().map(|&src| fmt_val(src)).collect();
+                w.push_str(&format!(
+                    "({lhs} (inject {sum_ty} {tag} {}))",
+                    args.join(" ")
+                ));
             }
         }
         NodeKind::Match {
@@ -482,45 +759,47 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
             output_types,
             ..
         } => {
-            let scrut = format_src(prog, node.inputs[0]);
+            let scrut = fmt_val(node.inputs[0]);
             let cap_binds = forwarded_types
                 .iter()
                 .enumerate()
                 .map(|(i, ty)| {
-                    let src = format_src(prog, node.inputs[1 + i]);
+                    let src = fmt_val(node.inputs[1 + i]);
                     format!("(%m{}_a{} {} {src})", node.id.0, i, format_type(ty))
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
             let out_tys = format_type_list(output_types);
-            let _ = writeln!(out, "({lhs}");
-            push_indent(out, indent + 2);
-            let _ = writeln!(out, "(match {scrut} ({cap_binds}) -> ({out_tys})");
+            w.push_str(&format!("({lhs}\n"));
+            w.push_indent(indent + 2);
+            w.push_str(&format!("(match {scrut} ({cap_binds}) -> ({out_tys})\n"));
 
             for (idx, &arm_reg) in arms.iter().enumerate() {
                 let arm_bindings = prog
                     .regions
                     .get(&arm_reg)
-                    .map(|r| format_bindings(arm_reg, &r.args))
+                    .map(|r| format_bindings(arm_reg, &r.args, ctx.resolved_args))
                     .unwrap_or_default();
                 let arm_results = prog
                     .regions
                     .get(&arm_reg)
                     .map(|r| format_type_list(&r.results))
                     .unwrap_or_default();
-                push_indent(out, indent + 4);
-                let _ = writeln!(
-                    out,
-                    "(arm {idx} ({arm_bindings}) -> ({arm_results}) ; r{}",
+                w.push_indent(indent + 4);
+                let reg_start = w.pos();
+                w.push_str(&format!(
+                    "(arm {idx} ({arm_bindings}) -> ({arm_results}) ; r{}\n",
                     arm_reg.0
-                );
-                print_region_body(prog, arm_reg, indent + 6, out);
-                out.push(')');
+                ));
+                print_region_body(prog, arm_reg, indent + 6, ctx, w);
+                w.push_char(')');
+                let reg_span = w.span_from(reg_start);
+                w.region_spans.insert(arm_reg.0, reg_span);
                 if idx + 1 < arms.len() {
-                    out.push('\n');
+                    w.push_char('\n');
                 }
             }
-            out.push_str("))");
+            w.push_str("))");
         }
         NodeKind::Par {
             branches,
@@ -529,9 +808,9 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
         } => {
             // Printed in the explicit form so that print -> parse is exact: every branch
             // argument (used or not, in its original order) is bound to its outer source.
-            let _ = writeln!(out, "({lhs}");
-            push_indent(out, indent + 2);
-            out.push_str("(par");
+            w.push_str(&format!("({lhs}\n"));
+            w.push_indent(indent + 2);
+            w.push_str("(par");
             let mut offset = 0usize;
             for (idx, &branch_reg) in branches.iter().enumerate() {
                 let ins = &branch_inputs[idx];
@@ -542,28 +821,38 @@ fn print_stmt(prog: &Program, node: &Node, indent: usize, out: &mut String) {
                         let src = node
                             .inputs
                             .get(offset + i)
-                            .map(|&s| format_src(prog, s))
+                            .map(|&s| fmt_val(s))
                             .unwrap_or_else(|| "%missing".to_string());
-                        format!("(%r{}_a{} {} {src})", branch_reg.0, i, format_type(ty))
+                        let var = ctx
+                            .resolved_args
+                            .get(&(branch_reg, i as u16))
+                            .cloned()
+                            .unwrap_or_else(|| format!("%r{}_a{}", branch_reg.0, i));
+                        format!("({var} {} {src})", format_type(ty))
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
                 offset += ins.len();
-                out.push('\n');
-                push_indent(out, indent + 4);
-                let _ = writeln!(
-                    out,
-                    "(branch ({binds}) -> ({}) ; r{}",
+                w.push_char('\n');
+                w.push_indent(indent + 4);
+                let reg_start = w.pos();
+                w.push_str(&format!(
+                    "(branch ({binds}) -> ({}) ; r{}\n",
                     format_type_list(&branch_outputs[idx]),
                     branch_reg.0
-                );
-                print_region_body(prog, branch_reg, indent + 6, out);
-                out.push(')');
+                ));
+                print_region_body(prog, branch_reg, indent + 6, ctx, w);
+                w.push_char(')');
+                let reg_span = w.span_from(reg_start);
+                w.region_spans.insert(branch_reg.0, reg_span);
             }
-            out.push_str("))");
+            w.push_str("))");
         }
         NodeKind::Hole(_) => unreachable!(),
     }
+
+    let stmt_span = w.span_from(stmt_start);
+    w.node_spans.insert(node.id.0, stmt_span);
 }
 
 // ============================================================================
@@ -912,6 +1201,7 @@ struct Parser<'a> {
     call_resolver: Option<&'a dyn CallTargetResolver>,
     capture_frames: Vec<CaptureFrame>,
     theta_explicit_outputs: HashMap<NodeId, usize>,
+    debug_var_names: DebugVarNames,
 }
 
 impl<'a> Parser<'a> {
@@ -926,6 +1216,7 @@ impl<'a> Parser<'a> {
             call_resolver,
             capture_frames: Vec::new(),
             theta_explicit_outputs: HashMap::new(),
+            debug_var_names: DebugVarNames::default(),
         }
     }
 
@@ -1065,6 +1356,7 @@ impl<'a> Parser<'a> {
                     inputs: Vec::new(),
                 },
             );
+            self.debug_var_names.insert_node_output(new_cnid, 0, name);
             let CaptureFrame::Theta(frame) = &mut self.capture_frames[depth] else {
                 unreachable!("theta capture frame")
             };
@@ -1603,6 +1895,8 @@ impl<'a> Parser<'a> {
                     format!("duplicate binding '{var}' in region"),
                 ));
             }
+            self.debug_var_names
+                .insert_region_arg(region_id, i as u16, var);
         }
 
         let mut region_nodes = Vec::new();
@@ -1829,6 +2123,8 @@ impl<'a> Parser<'a> {
                     format!("duplicate variable '{var}' in region"),
                 ));
             }
+            self.debug_var_names
+                .insert_node_output(nid, port as u16, var);
         }
         region_nodes.push(nid);
         Ok(())
@@ -2474,7 +2770,11 @@ impl<'a> Parser<'a> {
                 let mut forwarded_types = Vec::with_capacity(frame.captured.len());
                 let mut inputs = Vec::with_capacity(1 + frame.captured.len());
                 inputs.push(pred_src);
-                for (_, src, ty) in frame.captured {
+                for (idx, (cap_name, src, ty)) in frame.captured.into_iter().enumerate() {
+                    self.debug_var_names
+                        .insert_region_arg(else_reg_id, idx as u16, &cap_name);
+                    self.debug_var_names
+                        .insert_region_arg(then_reg_id, idx as u16, &cap_name);
                     forwarded_types.push(ty);
                     inputs.push(src);
                 }
@@ -2632,12 +2932,14 @@ impl<'a> Parser<'a> {
 
                 let mut final_nodes = frame.cloned_const_nodes;
                 final_nodes.extend(body_nodes);
-                for (idx, (_, outer_src, ty)) in frame.captured.into_iter().enumerate() {
+                for (idx, (cap_name, outer_src, ty)) in frame.captured.into_iter().enumerate() {
+                    let arg_port = (explicit_count + idx) as u16;
+                    self.debug_var_names
+                        .insert_region_arg(body_id, arg_port, &cap_name);
                     loop_types.push(ty.clone());
                     inputs.push(outer_src);
                     body_expected_results.push(ty);
-                    body_result_srcs
-                        .push(SrcPort::RegionArg(body_id, (explicit_count + idx) as u16));
+                    body_result_srcs.push(SrcPort::RegionArg(body_id, arg_port));
                 }
                 self.theta_explicit_outputs.insert(nid, explicit_count);
 
@@ -2812,15 +3114,25 @@ impl<'a> Parser<'a> {
                     };
 
                     let mut forwarded_types = Vec::with_capacity(frame.captured.len());
+                    let mut captured_names = Vec::with_capacity(frame.captured.len());
                     let mut inputs = Vec::with_capacity(1 + frame.captured.len());
                     inputs.push(scrut_src);
-                    for (_, src, ty) in frame.captured {
+                    for (cap_name, src, ty) in frame.captured {
+                        captured_names.push(cap_name);
                         forwarded_types.push(ty);
                         inputs.push(src);
                     }
 
                     let mut arm_regs_by_tag: Vec<Option<RegionId>> = vec![None; num_variants];
                     for (tag_idx, arm_reg_id, arm_nodes, arm_res_srcs) in parsed_arms {
+                        let base_offset = variants[tag_idx].len();
+                        for (idx, cap_name) in captured_names.iter().enumerate() {
+                            self.debug_var_names.insert_region_arg(
+                                arm_reg_id,
+                                (base_offset + idx) as u16,
+                                cap_name,
+                            );
+                        }
                         let mut args = variants[tag_idx].clone();
                         args.extend_from_slice(&forwarded_types);
                         self.regions.insert(
@@ -3219,13 +3531,23 @@ fn is_valid_hole_id(s: &str) -> bool {
     s.starts_with('?') && s.len() > 1
 }
 
+pub fn parse_program_with_debug_names(
+    input: &str,
+    resolver: Option<&dyn CallTargetResolver>,
+) -> Result<(Program, DebugVarNames), ParseError> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(tokens, resolver);
+    let prog = parser.parse_program()?;
+    let debug_names = std::mem::take(&mut parser.debug_var_names);
+    Ok((prog, debug_names))
+}
+
 pub fn parse_program_with_resolver(
     input: &str,
     resolver: Option<&dyn CallTargetResolver>,
 ) -> Result<Program, ParseError> {
-    let tokens = tokenize(input)?;
-    let mut parser = Parser::new(tokens, resolver);
-    parser.parse_program()
+    let (prog, _) = parse_program_with_debug_names(input, resolver)?;
+    Ok(prog)
 }
 
 /// Parses an S-expression string into a `Program` per SPEC §8 EBNF.
@@ -3765,5 +4087,89 @@ mod tests {
   (results %res))"#;
         let err = parse_program(swapped_buf).unwrap_err().to_string();
         assert!(err.contains("buf_new returns (ok, buf)"), "{err}");
+    }
+
+    #[test]
+    fn print_program_annotated_tracks_spans_human_vars_and_call_names() {
+        let callee_hash = SubgraphHash([0xAB; 32]);
+        struct TestResolver(SubgraphHash);
+        impl CallTargetResolver for TestResolver {
+            fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String> {
+                if spec == "double_it" {
+                    Ok(ResolvedCallTarget {
+                        hash: self.0,
+                        effects: EffectMask::PURE,
+                        arg_types: vec![Type::I64],
+                        result_types: vec![Type::I64],
+                    })
+                } else {
+                    Err(format!("unknown {spec}"))
+                }
+            }
+        }
+        let resolver = TestResolver(callee_hash);
+        let src = r#"(program [] ((%flag bool) (%input i64)) -> (i64)
+  (%zero (const i64 0))
+  (%branch_res
+    (if %flag
+      (then
+        (%doubled (call @double_it %input))
+        (results %doubled))
+      (else
+        (results %zero))))
+  (results %branch_res))"#;
+
+        let (prog, raw_names) = parse_program_with_debug_names(src, Some(&resolver)).unwrap();
+        let mut known = BTreeMap::new();
+        known.insert(callee_hash, "math/double_it".to_string());
+
+        let printed = print_program_annotated(&prog, &known, Some(&raw_names));
+        assert!(printed.text.contains("(%flag bool)"), "{}", printed.text);
+        assert!(printed.text.contains("(%input i64)"), "{}", printed.text);
+        assert!(
+            printed.text.contains("(call @math/double_it"),
+            "{}",
+            printed.text
+        );
+        assert!(printed.text.contains("%doubled"), "{}", printed.text);
+
+        // Every recorded node & region span must slice cleanly back to valid matching parens.
+        for (&nid, span) in &printed.node_spans {
+            let slice = &printed.text[span.start_byte..span.end_byte];
+            assert!(
+                slice.starts_with('(') && slice.ends_with(')'),
+                "bad node {nid} span slice: {slice:?}"
+            );
+        }
+        for (&rid, span) in &printed.region_spans {
+            let slice = &printed.text[span.start_byte..span.end_byte];
+            assert!(
+                slice.starts_with('(') && slice.ends_with(')'),
+                "bad region {rid} span slice: {slice:?}"
+            );
+        }
+
+        // Annotated S-expr must re-parse back to the exact same canonical BLAKE3 digest.
+        struct ReparseResolver(SubgraphHash);
+        impl CallTargetResolver for ReparseResolver {
+            fn resolve_call_target(&self, spec: &str) -> Result<ResolvedCallTarget, String> {
+                if spec == "math/double_it" || spec == "double_it" {
+                    Ok(ResolvedCallTarget {
+                        hash: self.0,
+                        effects: EffectMask::PURE,
+                        arg_types: vec![Type::I64],
+                        result_types: vec![Type::I64],
+                    })
+                } else {
+                    Err(format!("unknown {spec}"))
+                }
+            }
+        }
+        let re_res = ReparseResolver(callee_hash);
+        let reparsed = parse_program_with_resolver(&printed.text, Some(&re_res)).unwrap();
+        assert_eq!(
+            canonicalize_and_hash(&prog).unwrap().hash,
+            canonicalize_and_hash(&reparsed).unwrap().hash
+        );
     }
 }

@@ -15,7 +15,7 @@ use crate::interp::{exec_with_resolver, HostArg, HostResult, RecordingHost};
 use crate::ir::{EffectMask, SubgraphHash, Type};
 use crate::llvm::{compile_to_native_with_options, LlvmEmitOptions};
 use crate::sexpr::{
-    parse_program_with_resolver, print_program, CallTargetResolver, ResolvedCallTarget,
+    parse_program_with_debug_names, print_program, CallTargetResolver, ResolvedCallTarget,
 };
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
@@ -1084,13 +1084,14 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
                 resolved: &resolved,
                 incoming_names: &incoming_names,
             };
-            let prog = match parse_program_with_resolver(contents, Some(&resolver)) {
-                Ok(p) => p,
-                Err(e) => {
-                    last_errors.insert(idx, e.to_string());
-                    continue; // missing @name callee not yet imported, or parse error
-                }
-            };
+            let (prog, raw_debug_names) =
+                match parse_program_with_debug_names(contents, Some(&resolver)) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        last_errors.insert(idx, e.to_string());
+                        continue; // missing @name callee not yet imported, or parse error
+                    }
+                };
             let committed = canonicalize_and_hash(&prog).map_err(|e| {
                 let msg = match e {
                     crate::hash::HashError::Check(ref ce) => {
@@ -1109,6 +1110,10 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
                     continue;
                 }
             };
+            let canon_debug = crate::hash::remap_debug_var_names(&committed, &raw_debug_names);
+            store
+                .save_debug_names(hash, &canon_debug)
+                .map_err(|e| format!("save debug names '{name}': {e}"))?;
             store
                 .bind_name(name, hash)
                 .map_err(|e| format!("bind '{name}': {e}"))?;

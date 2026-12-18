@@ -122,6 +122,78 @@ pub fn canonicalize_and_hash(prog: &Program) -> Result<CommittedProgram, HashErr
     })
 }
 
+/// Maps parser `RegionId`/`NodeId` keys in `raw` to the sequential IDs assigned when
+/// `decode_and_verify_canonical` decodes `committed.canonical_bytes`.
+pub fn remap_debug_var_names(
+    committed: &CommittedProgram,
+    raw: &crate::sexpr::DebugVarNames,
+) -> crate::sexpr::DebugVarNames {
+    if raw.is_empty() {
+        return raw.clone();
+    }
+
+    fn walk_region(
+        prog: &Program,
+        old_rid: RegionId,
+        next_rid: &mut u32,
+        next_nid: &mut u32,
+        region_map: &mut BTreeMap<RegionId, RegionId>,
+        node_map: &mut BTreeMap<NodeId, NodeId>,
+    ) {
+        let canon_rid = RegionId(*next_rid);
+        *next_rid += 1;
+        region_map.insert(old_rid, canon_rid);
+
+        let Some(reg) = prog.regions.get(&old_rid) else {
+            return;
+        };
+        for &old_nid in &reg.nodes {
+            let canon_nid = NodeId(*next_nid);
+            *next_nid += 1;
+            node_map.insert(old_nid, canon_nid);
+            if let Some(node) = prog.nodes.get(&old_nid) {
+                for child_rid in node.child_regions() {
+                    walk_region(prog, child_rid, next_rid, next_nid, region_map, node_map);
+                }
+            }
+        }
+    }
+
+    let mut next_rid = 0u32;
+    let mut next_nid = 0u32;
+    let mut region_map = BTreeMap::new();
+    let mut node_map = BTreeMap::new();
+    walk_region(
+        &committed.program,
+        committed.program.body,
+        &mut next_rid,
+        &mut next_nid,
+        &mut region_map,
+        &mut node_map,
+    );
+
+    let mut out = crate::sexpr::DebugVarNames::default();
+    for (k, v) in &raw.region_args {
+        if let Some((r_str, p_str)) = k.split_once(':') {
+            if let (Ok(r), Ok(p)) = (r_str.parse::<u32>(), p_str.parse::<u16>()) {
+                if let Some(&canon_r) = region_map.get(&RegionId(r)) {
+                    out.insert_region_arg(canon_r, p, v);
+                }
+            }
+        }
+    }
+    for (k, v) in &raw.node_outputs {
+        if let Some((n_str, p_str)) = k.split_once(':') {
+            if let (Ok(n), Ok(p)) = (n_str.parse::<u32>(), p_str.parse::<u16>()) {
+                if let Some(&canon_n) = node_map.get(&NodeId(n)) {
+                    out.insert_node_output(canon_n, p, v);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn dce_region(work: &mut Program, region_id: RegionId) {
     let reg = work.regions[&region_id].clone();
     let mut live = BTreeSet::new();

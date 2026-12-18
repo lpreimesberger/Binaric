@@ -38,7 +38,8 @@ use binaric::llvm::{
 };
 use binaric::os_host::OsHost;
 use binaric::sexpr::{
-    parse_program, parse_program_with_resolver, print_program, CallTargetResolver,
+    parse_program, parse_program_with_debug_names, parse_program_with_resolver, print_program,
+    CallTargetResolver,
 };
 use binaric::store::Store;
 use serde::{Deserialize, Serialize};
@@ -681,7 +682,7 @@ fn cmd_check(path: &str, store_dir: Option<&Path>, graph_json_mode: bool) -> Res
         Some(dir) => Some(Store::open(&dir).map_err(|e| e.to_string())?),
         None => None,
     };
-    let prog = parse_program_with_resolver(
+    let (prog, raw_debug_names) = parse_program_with_debug_names(
         &src,
         store_opt.as_ref().map(|s| s as &dyn CallTargetResolver),
     )
@@ -693,12 +694,17 @@ fn cmd_check(path: &str, store_dir: Option<&Path>, graph_json_mode: bool) -> Res
     if graph_json_mode {
         let doc = if let Some(ref store) = store_opt {
             if !committed.program.call_targets().is_empty() {
-                graph_json::from_store_target(store, &committed, None)?
+                graph_json::from_store_target_with_debug(
+                    store,
+                    &committed,
+                    None,
+                    Some(&raw_debug_names),
+                )?
             } else {
-                graph_json::from_committed(&committed, None)
+                graph_json::from_committed_with_debug(&committed, None, Some(&raw_debug_names))
             }
         } else {
-            graph_json::from_committed(&committed, None)
+            graph_json::from_committed_with_debug(&committed, None, Some(&raw_debug_names))
         };
         println!(
             "{}",
@@ -2435,8 +2441,8 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 fs::read_to_string(file).map_err(|e| format!("failed to read '{file}': {e}"))?
             };
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-            let prog =
-                parse_program_with_resolver(&src, Some(&store)).map_err(|e| e.to_string())?;
+            let (prog, raw_debug_names) =
+                parse_program_with_debug_names(&src, Some(&store)).map_err(|e| e.to_string())?;
             let committed = canonicalize_and_hash(&prog).map_err(|e| match e {
                 binaric::hash::HashError::Check(ref ce) => {
                     binaric::check::format_check_error(&prog, ce)
@@ -2444,6 +2450,10 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 other => other.to_string(),
             })?;
             let hash = store.put(&committed).map_err(|e| e.to_string())?;
+            let canon_debug = binaric::hash::remap_debug_var_names(&committed, &raw_debug_names);
+            store
+                .save_debug_names(hash, &canon_debug)
+                .map_err(|e| e.to_string())?;
             if let Some(name_str) = name {
                 store.bind_name(name_str, hash).map_err(|e| e.to_string())?;
             }

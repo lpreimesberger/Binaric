@@ -5,6 +5,7 @@ use crate::hash::{
 };
 use crate::interp::SubgraphResolver;
 use crate::ir::{EffectMask, NodeKind, SubgraphHash, Type};
+use crate::sexpr::DebugVarNames;
 use crate::store::{Store, StoreError};
 use binaric_crypto_rt::{
     alg_name, ed25519_keygen, mldsa87_keygen, sha256_digest, sign_bundle_id, verify_bundle_id,
@@ -27,6 +28,8 @@ pub const SEC_NAMES: u16 = 0x8001;
 pub const SEC_SIGNATURES: u16 = 0x8002;
 pub const SEC_BUILDS: u16 = 0x8003;
 pub const SEC_META: u16 = 0x8004;
+pub const SEC_PROVENANCE: u16 = 0x8005;
+pub const SEC_DEBUG_NAMES: u16 = 0x8006;
 
 pub const SIG_ALG_ED25519: u16 = 1;
 pub const SIG_ALG_ML_DSA_87: u16 = 2;
@@ -53,8 +56,92 @@ fn section_label(kind: u16) -> String {
         SEC_SIGNATURES => "signatures".to_string(),
         SEC_BUILDS => "builds".to_string(),
         SEC_META => "meta".to_string(),
+        SEC_PROVENANCE => "provenance".to_string(),
+        SEC_DEBUG_NAMES => "debug_names".to_string(),
         other => format!("0x{other:04x}"),
     }
+}
+
+/// Origin metadata describing which external signed Canon package supplied a sealed cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellOrigin {
+    pub kind: String,
+    pub package: String,
+    pub seq: u64,
+    pub author_fingerprint: String,
+    pub bundle_id: String,
+    pub license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_url: Option<String>,
+}
+
+/// Collects package provenance for objects in `objects`, tagging both directly imported roots and
+/// their transitive package-internal callees from `.binaric/provenance/`.
+pub fn collect_store_provenance(
+    store: &Store,
+    objects: &BTreeMap<SubgraphHash, CommittedProgram>,
+) -> BTreeMap<SubgraphHash, CellOrigin> {
+    let mut entries = crate::pkg::load_all_provenance(store).unwrap_or_default();
+    if entries.is_empty() {
+        return BTreeMap::new();
+    }
+    entries.sort_by(|a, b| {
+        (
+            &a.package_name,
+            a.seq,
+            &a.author_fingerprint,
+            &a.imported_root,
+        )
+            .cmp(&(
+                &b.package_name,
+                b.seq,
+                &b.author_fingerprint,
+                &b.imported_root,
+            ))
+    });
+
+    let mut out = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    for entry in entries {
+        let Ok(h) = SubgraphHash::from_hex(&entry.target_hash) else {
+            continue;
+        };
+        if !objects.contains_key(&h) {
+            continue;
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(h) {
+            slot.insert(CellOrigin {
+                kind: "package".to_string(),
+                package: entry.package_name,
+                seq: entry.seq,
+                author_fingerprint: entry.author_fingerprint,
+                bundle_id: entry.bundle_id,
+                license: entry.license,
+                imported_root: Some(entry.imported_root),
+                mirror_url: (!entry.mirror_url.is_empty()).then_some(entry.mirror_url),
+            });
+            queue.push_back(h);
+        }
+    }
+
+    while let Some(curr) = queue.pop_front() {
+        let origin = out[&curr].clone();
+        let Some(prog) = objects.get(&curr) else {
+            continue;
+        };
+        for dep in prog.program.call_targets() {
+            if objects.contains_key(&dep) && !out.contains_key(&dep) {
+                let mut inherited = origin.clone();
+                inherited.imported_root = None;
+                out.insert(dep, inherited);
+                queue.push_back(dep);
+            }
+        }
+    }
+
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,6 +883,8 @@ pub struct Bundle {
     pub signatures: Vec<BundleSignature>,
     pub signature_verifications: Vec<VerifiedSignature>,
     pub meta: Option<String>,
+    pub cell_provenance: BTreeMap<SubgraphHash, CellOrigin>,
+    pub debug_names: BTreeMap<SubgraphHash, DebugVarNames>,
     pub sidecars_present: Vec<String>,
     pub raw_bytes_len: usize,
 }
@@ -1384,6 +1473,46 @@ impl Bundle {
             None
         };
 
+        let cell_provenance = if let Some((s, e)) = seen_kinds.get(&SEC_PROVENANCE).copied() {
+            let raw_map: BTreeMap<String, CellOrigin> = serde_json::from_slice(&bytes[s..e])
+                .map_err(|err| BundleError::Hygiene(format!("invalid PROVENANCE JSON: {err}")))?;
+            let mut decoded = BTreeMap::new();
+            for (hex, origin) in raw_map {
+                let hash = SubgraphHash::from_hex(&hex).map_err(|err| {
+                    BundleError::Hygiene(format!("invalid PROVENANCE hash '{hex}': {err}"))
+                })?;
+                if !index_set.contains(&hash) {
+                    return Err(BundleError::Hygiene(format!(
+                        "PROVENANCE entry #{hex} missing from INDEX"
+                    )));
+                }
+                decoded.insert(hash, origin);
+            }
+            decoded
+        } else {
+            BTreeMap::new()
+        };
+
+        let debug_names = if let Some((s, e)) = seen_kinds.get(&SEC_DEBUG_NAMES).copied() {
+            let raw_map: BTreeMap<String, DebugVarNames> = serde_json::from_slice(&bytes[s..e])
+                .map_err(|err| BundleError::Hygiene(format!("invalid DEBUG_NAMES JSON: {err}")))?;
+            let mut decoded = BTreeMap::new();
+            for (hex, dn) in raw_map {
+                let hash = SubgraphHash::from_hex(&hex).map_err(|err| {
+                    BundleError::Hygiene(format!("invalid DEBUG_NAMES hash '{hex}': {err}"))
+                })?;
+                if !index_set.contains(&hash) {
+                    return Err(BundleError::Hygiene(format!(
+                        "DEBUG_NAMES entry #{hex} missing from INDEX"
+                    )));
+                }
+                decoded.insert(hash, dn);
+            }
+            decoded
+        } else {
+            BTreeMap::new()
+        };
+
         // Steps 3–6: BLAKE3 hash check BEFORE parse, then bounded decode + canonical fixed-point + check_commit.
         let mut objects = BTreeMap::new();
         for entry in &index {
@@ -1525,6 +1654,8 @@ impl Bundle {
             signatures,
             signature_verifications,
             meta,
+            cell_provenance,
+            debug_names,
             sidecars_present,
             raw_bytes_len: bytes.len(),
         })
@@ -1585,7 +1716,39 @@ impl Bundle {
             Some(list)
         };
 
-        let raw = Self::serialize(&roots, &objects, names.as_deref(), meta)?;
+        let mut extra_ancillary: Vec<(u16, Vec<u8>)> = Vec::new();
+        if !strip_names {
+            let prov = collect_store_provenance(store, &objects);
+            if !prov.is_empty() {
+                let prov_map: BTreeMap<String, CellOrigin> =
+                    prov.into_iter().map(|(h, o)| (h.to_hex(), o)).collect();
+                let payload = serde_json::to_vec(&prov_map).map_err(|err| {
+                    BundleError::Hygiene(format!("failed to encode PROVENANCE JSON: {err}"))
+                })?;
+                extra_ancillary.push((SEC_PROVENANCE, payload));
+            }
+
+            let mut dn_map: BTreeMap<String, DebugVarNames> = BTreeMap::new();
+            for &h in objects.keys() {
+                if let Some(dn) = store.load_debug_names(h) {
+                    dn_map.insert(h.to_hex(), dn);
+                }
+            }
+            if !dn_map.is_empty() {
+                let payload = serde_json::to_vec(&dn_map).map_err(|err| {
+                    BundleError::Hygiene(format!("failed to encode DEBUG_NAMES JSON: {err}"))
+                })?;
+                extra_ancillary.push((SEC_DEBUG_NAMES, payload));
+            }
+        }
+
+        let raw = Self::serialize_with_sections(
+            &roots,
+            &objects,
+            names.as_deref(),
+            meta,
+            &extra_ancillary,
+        )?;
         let parsed = Self::from_bytes(&raw)?;
         Ok((raw, parsed))
     }
@@ -1688,6 +1851,11 @@ impl Bundle {
         }
 
         store.save_manifest(&manifest)?;
+        for (&h, dn) in &self.debug_names {
+            if store.load_debug_names(h).is_none() {
+                let _ = store.save_debug_names(h, dn);
+            }
+        }
         Ok(ImportReport {
             objects_imported,
             roots_mapped,

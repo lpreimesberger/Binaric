@@ -46,9 +46,10 @@ binaric check program.sexpr [--store .binaric] --graph-json
 | `bundle_version` | `u16` | Container format version (`1`). |
 | `hash_version` | `u32` | Canonical object format version (`3` as of v0.14). |
 | `file_bytes` | `usize` | Total `.bnr` file size in bytes. |
-| `signature_status` | `string` | `"unsigned"` or `"signature present, not verified (treated as unsigned)"`. |
+| `signature_status` | `string` | `"unsigned"`, `"verified (<alg>, ...)"` (e.g. `"verified (ml-dsa-87)"`), `"invalid signature (treated as unsigned)"`, or `"signature present, not verified (treated as unsigned)"`. |
+| `signers` | `BundleSignerJson[]` | Omitted if empty. `{ alg: string, pubkey_sha256: string, verdict: "valid" \| "invalid" \| "unknown_alg" }`. |
 | `meta` | `string \| null` | Optional UTF-8 `META` sidecar text (`skip_serializing_if` `None`). |
-| `sidecars_present` | `string[]` | Sidecar labels present in container (`names`, `signatures`, `meta`, `0x8xxx`). |
+| `sidecars_present` | `string[]` | Non-critical sidecar labels present in container (`names`, `signatures`, `builds`, `meta`, `provenance`, `debug_names`, `0x8xxx`). |
 | `roots` | `{ name, hash, imports }[]` | `imports = { contracts: string[], entry_caps: string[], effects: u64 }`. |
 | `names` | `{ name, hash }[]` | Non-root symbol bindings from `NAMES` sidecar (if not `--strip`ped). |
 
@@ -59,14 +60,23 @@ binaric check program.sexpr [--store .binaric] --graph-json
 | `hash` | `string \| null` | 64-hex BLAKE3 digest (`null` for uncommitted sessions). |
 | `name` | `string \| null` | Symbol name if known from `ROOTS` / `NAMES` / store manifest. |
 | `is_root` | `bool` | `true` for entry root(s) and standalone targets. |
+| `sealed` | `bool` | `true` when `origin` is present (cell came from an imported signed Canon package or its transitive package-internal callees); `false` for locally authored cells or `--strip` bundles. |
+| `origin` | `CellOrigin` | Omitted when `null`. `{ kind: "package", package: string, seq: u64, author_fingerprint: string, bundle_id: string, license: string, imported_root?: string, mirror_url?: string }` (`imported_root` is set on directly imported roots and omitted on transitive package-internal callees). |
 | `declared_effects` | `u64` | Bitmask, see [Effect bits](#effect-bits) below. |
 | `declared_effect_names` | `string[]` | Human-readable flags (`["io", "fs", ...]`), lowercase names from the table below, in bit order. |
 | `derived_effects` | `u64 \| null` | Verified effect mask (`null` for uncommitted sessions). |
 | `derived_effect_names` | `string[]` | Verified effect names. |
 | `body_region` | `u32` | Root region ID (`0` in committed canonical objects). |
-| `sexpr` | `string` | Canonical lossless typed S-expression projection. |
+| `sexpr` | `string` | Lossless typed S-expression projection. Emits `@name` for `call`/`spawn` targets present in known names (falling back to `#<64-hex>` when unnamed or `--strip`ped) and substitutes non-colliding human `%var` names when `debug_names` exist (canonical bytes/hashes are unchanged). |
+| `var_names` | `DebugVarNames` | Omitted when absent/empty. `{ region_args?: Record<"<region>:<port>", string>, node_outputs?: Record<"<node>:<port>", string> }` (non-hashed debug metadata persisted in `.binaric/debug/<hash>.names.json` and bundle sidecar `0x8006`, omitted by `--strip`). |
 | `call_targets` | `string[]` | Direct callee 64-hex hashes referenced by `call` and `spawn` nodes. |
 | `regions` | `RegionGraphJson[]` | All regions sorted by `id` (preorder DFS in canonical objects). |
+
+#### Ancillary Sidecars & `--strip`
+
+`names` (`0x8001`), `provenance` (`0x8005`), and `debug_names` (`0x8006`) are non-critical ancillary bundle sections (never hashed into cell digests or `bundle_id`):
+- `binaric bundle sign` preserves `provenance` and `debug_names`.
+- `binaric store export --strip` omits `names`, `provenance`, and `debug_names` while keeping the exact same `bundle_id` and canonical cell hashes (`sealed` becomes `false`, `origin`/`var_names` are omitted, and non-root call targets print as `#<64-hex>`).
 
 #### Effect bits
 
@@ -98,6 +108,7 @@ A node's single-valued `effect` field is the comma-joined names of its mask (`"s
 | `parent_node` | `u32 \| null` | Enclosing `gamma`/`theta`/`match`/`par` node ID (`null` for `body`). |
 | `role` | `string` | `"body"` \| `"gamma_false"` \| `"gamma_true"` \| `"theta_body"` \| `"match_arm"` \| `"par_branch"` (v0.9a). |
 | `arm_index` | `usize` | Optional, present only when `role == "match_arm"` (the variant tag) or `role == "par_branch"` (the branch index). |
+| `sexpr_span` | `SexprSpan` | Omitted when `null`. `{ start_line, start_col, end_line, end_col, start_byte, end_byte }` (1-based line/col, 0-based UTF-8 byte offsets slicing the exact `(…)` form in `SubgraphGraphJson.sexpr`). |
 | `args` | `PortJson[]` | Region input boundary ports (`RegionArg`). |
 | `results` | `PortJson[]` | Region output boundary ports (`RegionResult`). |
 | `nodes` | `NodeGraphJson[]` | Nodes in topological region order (canonical Kahn order when committed). |
@@ -105,19 +116,20 @@ A node's single-valued `effect` field is the comma-joined names of its mask (`"s
 
 ### Port (`PortJson`), Node (`NodeGraphJson`), and Edge (`EdgeGraphJson`)
 
-- **`PortJson`**: `{ index: u16, type: string, is_linear: bool, cap_resource: string | null }`
+- **`PortJson`**: `{ index: u16, name?: string, type: string, is_linear: bool, cap_resource: string | null }`
+  - `name` is optional (`omitted` when absent) and populated on `RegionGraphJson.args[]` and non-hole `NodeGraphJson.outputs[]` when debug variable names are available.
   - `is_linear == true` holds for both `Cap<R>` tokens and any `Type::Sum` containing a linear field.
   - `cap_resource` is non-null for direct `(cap <res>)` ports: `"stdout"`, `"fs_root"`, `"file"`, `"net"`, `"conn"`, `"sched"`, `"tx"`, `"rx"`, `"tx_t"`, `"rx_t"` (typed channel ends; the message type is in `type`), carrying ends like `"tx:conn"`, `"key:ed25519"`, `"env"`, `"proc"`, `"child"`, and hardware instances `"pin:5"`, `"pwm:0"`, `"i2c:0"`, `"spi:0"`, `"audio:0"`, `"led:0"`, `"touch:0"`, `"display:0"`, `"dir:0"` (plus `"ota"`). Treat unknown names as opaque; a `name:instance` prefix is the family.
 - **`NodeGraphJson`**:
-  - Core fields: `id: u32`, `kind` (`"const" | "prim" | "bedrock" | "call" | "gamma" | "theta" | "inject" | "match" | "par" | "spawn" | "seq" | "hole"`), `label`, `child_regions: u32[]`, `inputs: PortJson[]`, `outputs: PortJson[]`, `is_linear_touching: bool`, `provenance`.
+  - Core fields: `id: u32`, `kind` (`"const" | "prim" | "bedrock" | "call" | "gamma" | "theta" | "inject" | "match" | "par" | "spawn" | "seq" | "hole"`), `label`, `sexpr_span?: SexprSpan` (same `{ start_line, start_col, end_line, end_col, start_byte, end_byte }` shape as `RegionGraphJson.sexpr_span`, omitted when absent), `child_regions: u32[]`, `inputs: PortJson[]`, `outputs: PortJson[]`, `is_linear_touching: bool`, `provenance`.
   - Kind-specific optional fields (`omitted` when absent):
     - `const`: `lit_kind` (`"i64"|"bool"|"str"|"bytes"`), `lit_value` (`#x"..."` for bytes).
     - `prim`: `prim` (canonical operator name, e.g. `"bytes_slice"`).
-    - `bedrock`: `bedrock`, `contract_id` (e.g. `"binaric.fs.open/1"`), `cap_law` (`"preserve"` \| `"mint_derived(parent->child)"` \| `"mint_derived(parent->child1,child2)"` (v0.9b `chan_new`) \| `"destroy(target)"` \| `"destroy_total(target)"` (v0.15 `*_close/2`, `key_destroy_*/2`: outputs `(bool ok, i64 err)`, no cap) \| `"hand(keep,give)"`), `effect`. Hardware contracts (v0.7b `PeriphCall`) also use `kind: "bedrock"`: `contract_id` is `binaric.hw.*`, `effect` is `hw` (or later `raw`), and the instance is in the label and the cap type (e.g. `"bedrock gpio_set pin:5"`, cap `"pin:5"`). Viewers that want a hardware badge can key off the `binaric.hw.` prefix or the `hw`/`raw` effect.
-    - `call`: `call_target` (64-hex hash), `call_target_name` (if resolved), `effect`.
+    - `bedrock`: **host/runtime capability contracts, NOT sealed Canon cells** (`call_target_sealed` is omitted on them). Fields: `bedrock`, `contract_id` (e.g. `"binaric.fs.open/1"`), `cap_law` (`"preserve"` \| `"mint_derived(parent->child)"` \| `"mint_derived(parent->child1,child2)"` (v0.9b `chan_new`) \| `"destroy(target)"` \| `"destroy_total(target)"` (v0.15 `*_close/2`, `key_destroy_*/2`: outputs `(bool ok, i64 err)`, no cap) \| `"hand(keep,give)"`), `effect`. Hardware contracts (v0.7b `PeriphCall`) also use `kind: "bedrock"`: `contract_id` is `binaric.hw.*`, `effect` is `hw` (or later `raw`), and the instance is in the label and the cap type (e.g. `"bedrock gpio_set pin:5"`, cap `"pin:5"`). Viewers that want a hardware badge can key off the `binaric.hw.` prefix or the `hw`/`raw` effect.
+    - `call`: `call_target` (64-hex hash), `call_target_name` (if resolved), `call_target_sealed` (`bool`: `true` if the target hash has sealed package provenance, `false` if local/unprovenanced or stripped; omitted on non-call/non-spawn nodes), `effect`.
     - `inject`: `inject_tag`, `sum_type`.
     - `match`: `sum_type`.
-    - `spawn` (v0.9b detached task): `call_target`, `call_target_name` (if resolved), `effect` (the target's effects plus `sched`); `label` is `"spawn @<name>"` or `"spawn #<12 hex>"`. `inputs` are the `Cap<Sched>` then the task's arguments; `outputs` are the `Cap<Sched>` and `Sum[(), (args..., i64)]`.
+    - `spawn` (v0.9b detached task): `call_target`, `call_target_name` (if resolved), `call_target_sealed` (`bool`: same semantics as `call`), `effect` (the target's effects plus `sched`); `label` is `"spawn @<name>"` or `"spawn #<12 hex>"`. `inputs` are the `Cap<Sched>` then the task's arguments; `outputs` are the `Cap<Sched>` and `Sum[(), (args..., i64)]`.
     - `par` (v0.9a structured fork-join): no extra fields; `label` is `"par (<n> branches)"`, `child_regions` lists the branch regions in branch order, `inputs`/`outputs` are the concatenation of the branches' inputs/outputs (branch 0 first).
     - `seq` (v0.7b ordering barrier): no extra fields; `label` is `"seq (<n>)"`; `inputs` and `outputs` are the same `n` types, passed through unchanged once all inputs exist.
     - `hole`: `hole_type`.

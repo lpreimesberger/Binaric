@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Creative Artistic Technology Camp
 
 use crate::bundle::{
-    collect_store_provenance, Bundle, BundleInspectRoot, BundleNameEntry, CellOrigin,
-    SignatureVerdict,
+    collect_store_provenance_detailed, Bundle, BundleInspectRoot, BundleNameEntry, CellOrigin,
+    SignatureVerdict, TrustedPubKey,
 };
 use crate::cloud::format_effect_names;
 use crate::edit::{Editor, LegalSources};
@@ -38,6 +38,8 @@ pub struct BundleSignerJson {
     pub alg: String,
     pub pubkey_sha256: String,
     pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,8 @@ pub struct BundleGraphMeta {
     pub hash_version: u32,
     pub file_bytes: usize,
     pub signature_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_status: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signers: Vec<BundleSignerJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -604,7 +608,7 @@ fn build_program_subgraph_json(
         hash: hash_hex,
         name,
         is_root,
-        sealed: origin.is_some(),
+        sealed: origin.as_ref().is_some_and(CellOrigin::is_verified),
         origin,
         declared_effects: prog.declared_effects.bits(),
         declared_effect_names: format_effect_names(prog.declared_effects),
@@ -622,10 +626,35 @@ fn build_program_subgraph_json(
     }
 }
 
+fn matches_trusted(alg: u16, pubkey: &[u8], trusted: &[TrustedPubKey]) -> bool {
+    trusted.iter().any(|t| t.alg == alg && t.pubkey == pubkey)
+}
+
 pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
+    from_bundle_with_trust(bundle, &[])
+}
+
+pub fn from_bundle_with_trust(bundle: &Bundle, trusted: &[TrustedPubKey]) -> GraphJsonDocument {
     let known_names = bundle.known_names_map();
     let root_hashes: BTreeSet<SubgraphHash> = bundle.roots.iter().map(|r| r.hash).collect();
-    let sealed_hashes: BTreeSet<SubgraphHash> = bundle.cell_provenance.keys().copied().collect();
+    let sealed_hashes: BTreeSet<SubgraphHash> = bundle
+        .cell_provenance
+        .iter()
+        .filter_map(|(&h, o)| o.is_verified().then_some(h))
+        .collect();
+    let annotate_origin = |h: SubgraphHash| -> Option<CellOrigin> {
+        let mut origin = bundle.cell_provenance.get(&h)?.clone();
+        if !trusted.is_empty() {
+            origin.trusted = Some(
+                origin.is_verified()
+                    && bundle
+                        .provenance_author_keys
+                        .get(&h)
+                        .is_some_and(|k| matches_trusted(k.alg, &k.pubkey, trusted)),
+            );
+        }
+        Some(origin)
+    };
     let mut emitted = BTreeSet::new();
     let mut subgraphs = Vec::with_capacity(bundle.objects.len());
 
@@ -640,7 +669,7 @@ pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
                 Some(r.name.clone()),
                 true,
                 &known_names,
-                bundle.cell_provenance.get(&r.hash).cloned(),
+                annotate_origin(r.hash),
                 &sealed_hashes,
                 bundle.debug_names.get(&r.hash),
             ));
@@ -657,7 +686,7 @@ pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
                 known_names.get(&h).cloned(),
                 root_hashes.contains(&h),
                 &known_names,
-                bundle.cell_provenance.get(&h).cloned(),
+                annotate_origin(h),
                 &sealed_hashes,
                 bundle.debug_names.get(&h),
             ));
@@ -676,6 +705,14 @@ pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
                 SignatureVerdict::Invalid => "invalid".to_string(),
                 SignatureVerdict::UnknownAlg => "unknown_alg".to_string(),
             },
+            trusted: if trusted.is_empty() {
+                None
+            } else {
+                Some(
+                    v.verdict == SignatureVerdict::Valid
+                        && matches_trusted(v.alg, &v.pubkey, trusted),
+                )
+            },
         })
         .collect();
     GraphJsonDocument {
@@ -687,6 +724,7 @@ pub fn from_bundle(bundle: &Bundle) -> GraphJsonDocument {
             hash_version: report.hash_version,
             file_bytes: report.file_bytes,
             signature_status: report.signature_status,
+            provenance_status: Some(bundle.provenance_status().to_string()),
             signers,
             meta: report.meta,
             sidecars_present: report.sidecars_present,
@@ -705,7 +743,7 @@ pub fn from_store_target(
     root: &CommittedProgram,
     root_name: Option<&str>,
 ) -> Result<GraphJsonDocument, String> {
-    from_store_target_with_debug(store, root, root_name, None)
+    from_store_target_with_debug_and_trust(store, root, root_name, None, &[])
 }
 
 pub fn from_store_target_with_debug(
@@ -713,6 +751,16 @@ pub fn from_store_target_with_debug(
     root: &CommittedProgram,
     root_name: Option<&str>,
     root_debug: Option<&DebugVarNames>,
+) -> Result<GraphJsonDocument, String> {
+    from_store_target_with_debug_and_trust(store, root, root_name, root_debug, &[])
+}
+
+pub fn from_store_target_with_debug_and_trust(
+    store: &Store,
+    root: &CommittedProgram,
+    root_name: Option<&str>,
+    root_debug: Option<&DebugVarNames>,
+    trusted: &[TrustedPubKey],
 ) -> Result<GraphJsonDocument, String> {
     let mut known_names: BTreeMap<SubgraphHash, String> = BTreeMap::new();
     if let Ok(names) = store.list_names() {
@@ -746,8 +794,12 @@ pub fn from_store_target_with_debug(
         }
     }
 
-    let prov_map = collect_store_provenance(store, &loaded);
-    let sealed_hashes: BTreeSet<SubgraphHash> = prov_map.keys().copied().collect();
+    let store_prov = collect_store_provenance_detailed(store, &loaded);
+    let sealed_hashes: BTreeSet<SubgraphHash> = store_prov
+        .origins
+        .iter()
+        .filter_map(|(&h, o)| o.is_verified().then_some(h))
+        .collect();
 
     let mut subgraphs = Vec::with_capacity(order.len());
     for h in order {
@@ -765,6 +817,18 @@ pub fn from_store_target_with_debug(
         } else {
             stored_dn.as_ref()
         };
+        let origin = store_prov.origins.get(&h).cloned().map(|mut o| {
+            if !trusted.is_empty() {
+                o.trusted = Some(
+                    o.is_verified()
+                        && store_prov
+                            .author_keys
+                            .get(&h)
+                            .is_some_and(|k| matches_trusted(k.alg, &k.pubkey, trusted)),
+                );
+            }
+            o
+        });
         subgraphs.push(build_program_subgraph_json(
             &committed.program,
             Some(h),
@@ -772,7 +836,7 @@ pub fn from_store_target_with_debug(
             name,
             h == root_hash,
             &known_names,
-            prov_map.get(&h).cloned(),
+            origin,
             &sealed_hashes,
             debug_names,
         ));

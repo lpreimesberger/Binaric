@@ -106,6 +106,7 @@ fn help() -> String {
         "        --ota-stage <out.bnr>     Stage an accepted OTA update",
         "        --trust <key.bpub.json>   Trust a bundle signing public key (repeatable)",
         "        --require-signed          Reject unsigned or unverified bundles",
+        "        --strict                  Require valid outer signature AND verified (trusted if --trust given) package provenance",
         "        --clock-ms <ms>           Pin the monotonic/clock time",
         "        --trace-out <file>        Emit provenance trace events as JSONL",
         "        --no-fastpath             Disable hash-pinned native fast-paths",
@@ -123,6 +124,9 @@ fn help() -> String {
         "        --allow <effects>         Effect allow-list (csv)",
         "        --deny <effects>          Effect deny-list (csv, default: pure)",
         "        --max-requests <n>        Exit after serving N requests",
+        "        --trust <key.bpub.json>   Trust a bundle signing public key (repeatable)",
+        "        --require-signed          Reject unsigned or unverified bundles",
+        "        --strict                  Require valid outer signature AND verified (trusted if --trust given) package provenance",
         "",
         "  version",
         "      Print the runtime version.",
@@ -169,16 +173,35 @@ fn verify_bundle_trust(
     bundle: &Bundle,
     trust_paths: &[PathBuf],
     require_signed: bool,
+    strict: bool,
 ) -> Result<Vec<VerifiedSignature>, String> {
-    if !trust_paths.is_empty() || require_signed {
+    if bundle.has_invalid_signature() {
+        return Err(
+            "untrusted or invalid bundle signature: bundle contains an invalid signature"
+                .to_string(),
+        );
+    }
+    if bundle.has_invalid_provenance() {
+        return Err(
+            "untrusted or invalid bundle signature: bundle contains an invalid package provenance signature"
+                .to_string(),
+        );
+    }
+    if !trust_paths.is_empty() || require_signed || strict {
         let mut trusted = Vec::with_capacity(trust_paths.len());
         for p in trust_paths {
             let pk = load_pubkey_file(p).map_err(|e| e.to_string())?;
             trusted.push(pk.to_trusted().map_err(|e| e.to_string())?);
         }
-        bundle
+        let matched = bundle
             .verify_against_trusted(&trusted)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if strict {
+            bundle
+                .verify_provenance_strict(&trusted)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(matched)
     } else {
         Ok(bundle.verified_signers().into_iter().cloned().collect())
     }
@@ -350,6 +373,7 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let mut ota_stage: Option<PathBuf> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
     let mut require_signed = false;
+    let mut strict = false;
     let mut fixed_clock_ms: Option<i64> = None;
     let mut trace_out: Option<PathBuf> = None;
     let mut no_fastpath = false;
@@ -432,6 +456,10 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
                 require_signed = true;
                 i += 1;
             }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
             "--clock-ms" => {
                 let raw_ms = take_value(args, &mut i, "--clock-ms")?;
                 fixed_clock_ms = Some(
@@ -469,7 +497,7 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     }
 
     let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
-    let _ = verify_bundle_trust(&bundle, &trust_paths, require_signed)?;
+    let _ = verify_bundle_trust(&bundle, &trust_paths, require_signed, strict)?;
 
     let policy = match &policy_path {
         Some(p) => {
@@ -646,6 +674,9 @@ fn cmd_serve(path: &str, args: &[String]) -> Result<(), String> {
     let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
 
     let mut root_name: Option<String> = None;
+    let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut require_signed = false;
+    let mut strict = false;
     let mut cfg = ServeConfig::default();
 
     let mut i = 0;
@@ -688,6 +719,15 @@ fn cmd_serve(path: &str, args: &[String]) -> Result<(), String> {
                         .map_err(|e| format!("invalid --max-requests '{raw_n}': {e}"))?,
                 );
             }
+            "--trust" => trust_paths.push(PathBuf::from(take_value(args, &mut i, "--trust")?)),
+            "--require-signed" => {
+                require_signed = true;
+                i += 1;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
             flag if flag.starts_with("--") => {
                 return Err(format!("unknown option '{flag}' for serve"));
             }
@@ -698,6 +738,8 @@ fn cmd_serve(path: &str, args: &[String]) -> Result<(), String> {
             }
         }
     }
+
+    let _ = verify_bundle_trust(&bundle, &trust_paths, require_signed, strict)?;
 
     let (root_meta, committed, _) = bundle
         .select_root(root_name.as_deref())

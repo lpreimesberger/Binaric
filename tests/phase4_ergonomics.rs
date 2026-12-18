@@ -1,4 +1,4 @@
-use binaric::bundle::Bundle;
+use binaric::bundle::{Bundle, BundleError, SEC_PROVENANCE};
 use binaric::bytecode::{compile_to_bytecode, vm_exec, BytecodeImage};
 use binaric::cloud::{init_cloud_demo_store, CloudEngine, CloudRuntime, HttpRequest};
 use binaric::edit::Editor;
@@ -1607,6 +1607,7 @@ fn binaric_graph_json_marks_sealed_cells_named_calls_var_names_and_spans() {
             assert_eq!(origin.license, "MIT");
             assert_eq!(origin.author_fingerprint, expected_fp);
             assert_eq!(origin.imported_root.as_deref(), Some("helper"));
+            assert_eq!(origin.verification, "verified");
         } else {
             assert!(!helper.sealed);
             assert!(helper.origin.is_none());
@@ -1682,6 +1683,7 @@ fn binaric_graph_json_marks_sealed_cells_named_calls_var_names_and_spans() {
     let doc_bnr: GraphJsonDocument = serde_json::from_slice(&insp.stdout).unwrap();
     assert_doc(&doc_bnr, true, true, true);
     let bmeta = doc_bnr.bundle.as_ref().unwrap();
+    assert_eq!(bmeta.provenance_status.as_deref(), Some("verified"));
     assert!(
         bmeta
             .signers
@@ -1722,5 +1724,716 @@ fn binaric_graph_json_marks_sealed_cells_named_calls_var_names_and_spans() {
         doc_stripped.bundle.as_ref().unwrap().bundle_id,
         bmeta.bundle_id
     );
+    assert_eq!(
+        doc_stripped
+            .bundle
+            .as_ref()
+            .unwrap()
+            .provenance_status
+            .as_deref(),
+        Some("none")
+    );
     assert_doc(&doc_stripped, false, false, false);
+}
+
+#[test]
+fn binaric_provenance_signatures_are_self_verifying_and_tamper_proof() {
+    let bin = env!("CARGO_BIN_EXE_binaric");
+    let tmp = TempDir::new("prov_verify");
+
+    let keygen = |prefix: &str| {
+        let p = tmp.path.join(prefix);
+        assert!(Command::new(bin)
+            .args([
+                "bundle",
+                "keygen",
+                "-o",
+                p.to_str().unwrap(),
+                "--alg",
+                "ed25519",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let key_path = tmp.path.join(format!("{prefix}.bkey.json"));
+        let pub_path = tmp.path.join(format!("{prefix}.bpub.json"));
+        let pub_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pub_path).unwrap()).unwrap();
+        let fp = pub_json["pubkey_sha256"].as_str().unwrap().to_string();
+        (key_path, pub_path, fp)
+    };
+
+    let (lib_key, lib_pub, lib_fp) = keygen("lib");
+    let (app_key, app_pub, app_fp) = keygen("app");
+    let (_stranger_key, stranger_pub, _stranger_fp) = keygen("stranger");
+
+    // Build and sign `lib-pkg` with root `outer` calling internal helper `inner`
+    // (Merkle transitive verification).
+    let lib_dir = tmp.path.join("lib_proj");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::write(
+        lib_dir.join("inner.sexpr"),
+        r#"(program [] ((%x i64)) -> (i64)
+  (%one (const i64 1))
+  (%y (prim add %x %one))
+  (results %y))
+"#,
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&lib_dir)
+        .args(["store", "put", "inner.sexpr", "--name", "inner"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::write(
+        lib_dir.join("outer.sexpr"),
+        r#"(program [] ((%x i64)) -> (i64)
+  (%inc (call @inner %x))
+  (%two (const i64 2))
+  (%res (prim mul %inc %two))
+  (results %res))
+"#,
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&lib_dir)
+        .args(["store", "put", "outer.sexpr", "--name", "outer"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let lib_bnr = tmp.path.join("lib-pkg.bnr");
+    assert!(Command::new(bin)
+        .current_dir(&lib_dir)
+        .args(["store", "export", "outer", "-o", lib_bnr.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            lib_bnr.to_str().unwrap(),
+            "--key",
+            lib_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let lib_rec = tmp.path.join("lib-pkg.pkg.json");
+    assert!(Command::new(bin)
+        .args([
+            "pkg",
+            "record",
+            lib_bnr.to_str().unwrap(),
+            "--key",
+            lib_key.to_str().unwrap(),
+            "--name",
+            "lib-pkg",
+            "--seq",
+            "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Lib Org",
+            "-o",
+            lib_rec.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // Consumer imports `lib-pkg` under namespace `ext`, builds `app`, exports & signs with `app_key`.
+    let app_dir = tmp.path.join("app_proj");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    assert!(Command::new("git")
+        .current_dir(&app_dir)
+        .args(["init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["git", "init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args([
+            "pkg",
+            "import-local",
+            "--bundle",
+            lib_bnr.to_str().unwrap(),
+            "--record",
+            lib_rec.to_str().unwrap(),
+            "--trust",
+            lib_pub.to_str().unwrap(),
+            "--namespace",
+            "ext",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::write(
+        app_dir.join("app.sexpr"),
+        r#"(program [] ((%n i64)) -> (i64)
+  (%r (call @ext/outer %n))
+  (results %r))
+"#,
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["store", "put", "app.sexpr", "--name", "app"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let app_bnr = app_dir.join("dist/app.bnr");
+    assert!(Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["store", "export", "app", "-o", app_bnr.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            app_bnr.to_str().unwrap(),
+            "--key",
+            app_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // 1. Offline self-verifying v2 provenance + Merkle transitive proof.
+    let insp = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            app_bnr.to_str().unwrap(),
+            "--graph-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let doc: GraphJsonDocument = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(
+        doc.bundle.as_ref().unwrap().provenance_status.as_deref(),
+        Some("verified")
+    );
+    fn find_sg<'a>(
+        doc: &'a GraphJsonDocument,
+        name: &str,
+    ) -> &'a binaric::graph_json::SubgraphGraphJson {
+        doc.subgraphs
+            .iter()
+            .find(|s| s.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing subgraph '{name}'"))
+    }
+    let app_sg = find_sg(&doc, "app");
+    let outer_sg = find_sg(&doc, "ext/outer");
+    let inner_sg = find_sg(&doc, "ext/inner");
+    assert!(!app_sg.sealed);
+    assert!(outer_sg.sealed);
+    assert!(inner_sg.sealed);
+    assert_eq!(
+        outer_sg.origin.as_ref().unwrap().imported_root.as_deref(),
+        Some("outer")
+    );
+    assert_eq!(outer_sg.origin.as_ref().unwrap().verification, "verified");
+    assert_eq!(outer_sg.origin.as_ref().unwrap().trusted, None);
+    assert_eq!(outer_sg.origin.as_ref().unwrap().author_fingerprint, lib_fp);
+    assert_eq!(inner_sg.origin.as_ref().unwrap().imported_root, None);
+    assert_eq!(inner_sg.origin.as_ref().unwrap().verification, "verified");
+    assert_eq!(inner_sg.origin.as_ref().unwrap().trusted, None);
+
+    // 2. Trust keyring annotation & --strict enforcement.
+    let insp_app_only = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            app_bnr.to_str().unwrap(),
+            "--graph-json",
+            "--trust",
+            app_pub.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_app_only.status.success());
+    let doc_app_only: GraphJsonDocument = serde_json::from_slice(&insp_app_only.stdout).unwrap();
+    assert_eq!(
+        doc_app_only.bundle.as_ref().unwrap().signers[0].pubkey_sha256,
+        app_fp
+    );
+    assert_eq!(
+        doc_app_only.bundle.as_ref().unwrap().signers[0].trusted,
+        Some(true)
+    );
+    assert_eq!(
+        find_sg(&doc_app_only, "ext/outer")
+            .origin
+            .as_ref()
+            .unwrap()
+            .trusted,
+        Some(false)
+    );
+
+    let insp_both_strict = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            app_bnr.to_str().unwrap(),
+            "--graph-json",
+            "--trust",
+            app_pub.to_str().unwrap(),
+            "--trust",
+            lib_pub.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp_both_strict.status.success(),
+        "inspect --strict with both keys failed: {}",
+        String::from_utf8_lossy(&insp_both_strict.stderr)
+    );
+    let doc_both: GraphJsonDocument = serde_json::from_slice(&insp_both_strict.stdout).unwrap();
+    assert_eq!(
+        doc_both.bundle.as_ref().unwrap().signers[0].trusted,
+        Some(true)
+    );
+    assert_eq!(
+        find_sg(&doc_both, "ext/outer")
+            .origin
+            .as_ref()
+            .unwrap()
+            .trusted,
+        Some(true)
+    );
+    assert_eq!(
+        find_sg(&doc_both, "ext/inner")
+            .origin
+            .as_ref()
+            .unwrap()
+            .trusted,
+        Some(true)
+    );
+
+    let ver_app_only = Command::new(bin)
+        .args([
+            "bundle",
+            "verify",
+            app_bnr.to_str().unwrap(),
+            "--trust",
+            app_pub.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ver_app_only.status.success());
+
+    let ver_both = Command::new(bin)
+        .args([
+            "bundle",
+            "verify",
+            app_bnr.to_str().unwrap(),
+            "--trust",
+            app_pub.to_str().unwrap(),
+            "--trust",
+            lib_pub.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ver_both.status.success(),
+        "verify --strict failed: {}",
+        String::from_utf8_lossy(&ver_both.stderr)
+    );
+    let ver_json: serde_json::Value = serde_json::from_slice(&ver_both.stdout).unwrap();
+    assert_eq!(ver_json["provenance_status"], "verified");
+
+    let insp_stranger_req = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            app_bnr.to_str().unwrap(),
+            "--graph-json",
+            "--trust",
+            stranger_pub.to_str().unwrap(),
+            "--require-signed",
+        ])
+        .output()
+        .unwrap();
+    assert!(!insp_stranger_req.status.success());
+
+    let show_lib = Command::new(bin)
+        .current_dir(&app_dir)
+        .args([
+            "store",
+            "show",
+            "app",
+            "--graph-json",
+            "--trust",
+            lib_pub.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(show_lib.status.success());
+    let doc_show_lib: GraphJsonDocument = serde_json::from_slice(&show_lib.stdout).unwrap();
+    assert_eq!(
+        find_sg(&doc_show_lib, "ext/outer")
+            .origin
+            .as_ref()
+            .unwrap()
+            .trusted,
+        Some(true)
+    );
+
+    let show_stranger = Command::new(bin)
+        .current_dir(&app_dir)
+        .args([
+            "store",
+            "show",
+            "app",
+            "--graph-json",
+            "--trust",
+            stranger_pub.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(show_stranger.status.success());
+    let doc_show_stranger: GraphJsonDocument =
+        serde_json::from_slice(&show_stranger.stdout).unwrap();
+    assert_eq!(
+        find_sg(&doc_show_stranger, "ext/outer")
+            .origin
+            .as_ref()
+            .unwrap()
+            .trusted,
+        Some(false)
+    );
+
+    let orig_bytes = std::fs::read(&app_bnr).unwrap();
+    let orig_bundle = Bundle::from_bytes(&orig_bytes).unwrap();
+    let roots_pairs: Vec<_> = orig_bundle
+        .roots
+        .iter()
+        .map(|r| (r.name.clone(), r.hash))
+        .collect();
+    let names_pairs: Vec<_> = orig_bundle
+        .names
+        .iter()
+        .map(|n| (n.name.clone(), n.hash))
+        .collect();
+    let app_root_hash = orig_bundle.roots[0].hash.to_hex();
+
+    // 3. Attack 1: Legacy claim-only v1 0x8005 spoofed onto a bundle.
+    let spoof_v1 = serde_json::json!({
+        app_root_hash: {
+            "kind": "package",
+            "package": "lib-pkg",
+            "seq": 1,
+            "author_fingerprint": lib_fp,
+            "bundle_id": "00".repeat(32),
+            "license": "MIT",
+            "imported_root": "outer",
+            "verification": "verified"
+        }
+    });
+    let spoof_v1_bytes = Bundle::build_with_ancillary_for_test(
+        &roots_pairs,
+        &orig_bundle.objects,
+        Some(&names_pairs),
+        None,
+        &[(SEC_PROVENANCE, serde_json::to_vec(&spoof_v1).unwrap())],
+    )
+    .unwrap();
+    let spoof_v1_path = tmp.path.join("spoof_v1.bnr");
+    std::fs::write(&spoof_v1_path, &spoof_v1_bytes).unwrap();
+
+    let insp_v1 = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            spoof_v1_path.to_str().unwrap(),
+            "--graph-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_v1.status.success());
+    let doc_v1: GraphJsonDocument = serde_json::from_slice(&insp_v1.stdout).unwrap();
+    assert_eq!(
+        doc_v1.bundle.as_ref().unwrap().provenance_status.as_deref(),
+        Some("unverified")
+    );
+    let v1_app = find_sg(&doc_v1, "app");
+    assert!(!v1_app.sealed);
+    assert_eq!(v1_app.origin.as_ref().unwrap().verification, "unverified");
+
+    assert!(!Command::new(bin)
+        .args([
+            "bundle",
+            "verify",
+            spoof_v1_path.to_str().unwrap(),
+            "--strict"
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            spoof_v1_path.to_str().unwrap(),
+            "--strict"
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // 4. Attack 2: Forged SignedPackageRecord signature inside v2 0x8005.
+    let rec_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lib_rec).unwrap()).unwrap();
+    let mut tampered_rec = rec_json.clone();
+    let orig_sig = tampered_rec["signature"]["sig_hex"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let flipped = if orig_sig.starts_with('0') { '1' } else { '0' };
+    tampered_rec["signature"]["sig_hex"] =
+        serde_json::Value::String(format!("{flipped}{}", &orig_sig[1..]));
+    let bad_v2 = serde_json::json!({
+        "format": "binaric-bundle-provenance/2",
+        "packages": [{ "record": tampered_rec }]
+    });
+    let bad_v2_bytes = Bundle::build_with_ancillary_for_test(
+        &roots_pairs,
+        &orig_bundle.objects,
+        Some(&names_pairs),
+        None,
+        &[(SEC_PROVENANCE, serde_json::to_vec(&bad_v2).unwrap())],
+    )
+    .unwrap();
+    let bad_v2_parsed = Bundle::from_bytes(&bad_v2_bytes).unwrap();
+    assert!(bad_v2_parsed.has_invalid_provenance());
+    assert_eq!(bad_v2_parsed.provenance_status(), "invalid");
+
+    let bad_v2_path = tmp.path.join("bad_v2.bnr");
+    std::fs::write(&bad_v2_path, &bad_v2_bytes).unwrap();
+    let insp_bad = Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            bad_v2_path.to_str().unwrap(),
+            "--graph-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_bad.status.success());
+    let doc_bad: GraphJsonDocument = serde_json::from_slice(&insp_bad.stdout).unwrap();
+    assert_eq!(
+        doc_bad
+            .bundle
+            .as_ref()
+            .unwrap()
+            .provenance_status
+            .as_deref(),
+        Some("invalid")
+    );
+    let bad_outer = find_sg(&doc_bad, "ext/outer");
+    assert!(!bad_outer.sealed);
+    assert_eq!(bad_outer.origin.as_ref().unwrap().verification, "invalid");
+    let bad_call = find_sg(&doc_bad, "app").regions[0]
+        .nodes
+        .iter()
+        .find(|n| n.kind == "call")
+        .unwrap();
+    assert_eq!(bad_call.call_target_sealed, Some(false));
+
+    // Unconditionally rejected by verify, run, store import, sign, and inspect --require-signed.
+    assert!(!Command::new(bin)
+        .args(["bundle", "verify", bad_v2_path.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!Command::new(bin)
+        .args(["run", bad_v2_path.to_str().unwrap(), "5"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let imp_store = tmp.path.join("imp_store");
+    assert!(!Command::new(bin)
+        .args([
+            "store",
+            "import",
+            bad_v2_path.to_str().unwrap(),
+            "--store",
+            imp_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            bad_v2_path.to_str().unwrap(),
+            "--key",
+            app_key.to_str().unwrap(),
+            "-o",
+            tmp.path.join("resigned.bnr").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!Command::new(bin)
+        .args([
+            "bundle",
+            "inspect",
+            bad_v2_path.to_str().unwrap(),
+            "--require-signed",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // 5. Attack 3: Unrelated valid SignedPackageRecord referencing no object in bundle.
+    let other_dir = tmp.path.join("other_proj");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(
+        other_dir.join("other.sexpr"),
+        "(program [] ((%z i64)) -> (i64) (%k (const i64 9)) (%s (prim add %z %k)) (results %s))",
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .current_dir(&other_dir)
+        .args(["store", "put", "other.sexpr", "--name", "other"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let other_bnr = tmp.path.join("other.bnr");
+    assert!(Command::new(bin)
+        .current_dir(&other_dir)
+        .args([
+            "store",
+            "export",
+            "other",
+            "-o",
+            other_bnr.to_str().unwrap()
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(bin)
+        .args([
+            "bundle",
+            "sign",
+            other_bnr.to_str().unwrap(),
+            "--key",
+            lib_key.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let other_rec_path = tmp.path.join("other.pkg.json");
+    assert!(Command::new(bin)
+        .args([
+            "pkg",
+            "record",
+            other_bnr.to_str().unwrap(),
+            "--key",
+            lib_key.to_str().unwrap(),
+            "--name",
+            "other-pkg",
+            "--seq",
+            "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "Copyright (c) 2026 Other Org",
+            "-o",
+            other_rec_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let other_rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&other_rec_path).unwrap()).unwrap();
+    let unrelated_v2 = serde_json::json!({
+        "format": "binaric-bundle-provenance/2",
+        "packages": [{ "record": other_rec }]
+    });
+    let unrelated_res = Bundle::build_with_ancillary_for_test(
+        &roots_pairs,
+        &orig_bundle.objects,
+        Some(&names_pairs),
+        None,
+        &[(SEC_PROVENANCE, serde_json::to_vec(&unrelated_v2).unwrap())],
+    );
+    assert!(matches!(
+        unrelated_res,
+        Err(BundleError::Hygiene(ref msg)) if msg.contains("references no object in bundle")
+    ));
+
+    // 6. Attack 4: Tampered local .binaric/provenance/*.json.
+    let prov_file = app_dir.join(".binaric/provenance/ext%2fouter.json");
+    let mut prov_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&prov_file).unwrap()).unwrap();
+    prov_json["record"]["signature"]["sig_hex"] =
+        serde_json::Value::String(format!("{flipped}{}", &orig_sig[1..]));
+    std::fs::write(&prov_file, serde_json::to_vec_pretty(&prov_json).unwrap()).unwrap();
+
+    let show_tampered = Command::new(bin)
+        .current_dir(&app_dir)
+        .args(["store", "show", "app", "--graph-json"])
+        .output()
+        .unwrap();
+    assert!(show_tampered.status.success());
+    let doc_tampered: GraphJsonDocument = serde_json::from_slice(&show_tampered.stdout).unwrap();
+    let tampered_outer = find_sg(&doc_tampered, "ext/outer");
+    assert!(!tampered_outer.sealed);
+    assert_eq!(
+        tampered_outer.origin.as_ref().unwrap().verification,
+        "invalid"
+    );
+
+    let export_tampered = Command::new(bin)
+        .current_dir(&app_dir)
+        .args([
+            "store",
+            "export",
+            "app",
+            "-o",
+            tmp.path.join("should_fail.bnr").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!export_tampered.status.success());
 }

@@ -10,16 +10,16 @@ All four commands emit the exact same `GraphJsonDocument` (`schema_version: 1`):
 
 ```bash
 # 1. Portable .bnr bundle (all closure subgraphs + ROOTS + verified IMPORTS + sidecar metadata)
-binaric bundle inspect app.bnr --graph-json
+binaric bundle inspect app.bnr --graph-json [--trust <file.bpub.json>]... [--require-signed] [--strict]
 
 # 2. Content-addressed .binaric/ dev store target (+ full transitive call closure)
-binaric store show api_handler --store .binaric --graph-json
+binaric store show api_handler --store .binaric --graph-json [--trust <file.bpub.json>]...
 
 # 3. Mid-edit interactive session (includes open_holes + legal_sources + open_linear_obligations)
 binaric session show my_edit.session.json --graph-json
 
 # 4. Standalone .sexpr file (auto-resolves transitive callees if --store or .binaric/ is present)
-binaric check program.sexpr [--store .binaric] --graph-json
+binaric check program.sexpr [--store .binaric] --graph-json [--trust <file.bpub.json>]...
 ```
 
 ---
@@ -47,7 +47,8 @@ binaric check program.sexpr [--store .binaric] --graph-json
 | `hash_version` | `u32` | Canonical object format version (`3` as of v0.14). |
 | `file_bytes` | `usize` | Total `.bnr` file size in bytes. |
 | `signature_status` | `string` | `"unsigned"`, `"verified (<alg>, ...)"` (e.g. `"verified (ml-dsa-87)"`), `"invalid signature (treated as unsigned)"`, or `"signature present, not verified (treated as unsigned)"`. |
-| `signers` | `BundleSignerJson[]` | Omitted if empty. `{ alg: string, pubkey_sha256: string, verdict: "valid" \| "invalid" \| "unknown_alg" }`. |
+| `provenance_status` | `string` | Omitted when `null`. `"none"` \| `"verified"` \| `"unverified"` \| `"invalid"` across embedded `SEC_PROVENANCE` proofs. |
+| `signers` | `BundleSignerJson[]` | Omitted if empty. `{ alg: string, pubkey_sha256: string, verdict: "valid" \| "invalid" \| "unknown_alg", trusted?: bool }` (`trusted` is populated when `--trust` keys are supplied). |
 | `meta` | `string \| null` | Optional UTF-8 `META` sidecar text (`skip_serializing_if` `None`). |
 | `sidecars_present` | `string[]` | Non-critical sidecar labels present in container (`names`, `signatures`, `builds`, `meta`, `provenance`, `debug_names`, `0x8xxx`). |
 | `roots` | `{ name, hash, imports }[]` | `imports = { contracts: string[], entry_caps: string[], effects: u64 }`. |
@@ -60,8 +61,8 @@ binaric check program.sexpr [--store .binaric] --graph-json
 | `hash` | `string \| null` | 64-hex BLAKE3 digest (`null` for uncommitted sessions). |
 | `name` | `string \| null` | Symbol name if known from `ROOTS` / `NAMES` / store manifest. |
 | `is_root` | `bool` | `true` for entry root(s) and standalone targets. |
-| `sealed` | `bool` | `true` when `origin` is present (cell came from an imported signed Canon package or its transitive package-internal callees); `false` for locally authored cells or `--strip` bundles. |
-| `origin` | `CellOrigin` | Omitted when `null`. `{ kind: "package", package: string, seq: u64, author_fingerprint: string, bundle_id: string, license: string, imported_root?: string, mirror_url?: string }` (`imported_root` is set on directly imported roots and omitted on transitive package-internal callees). |
+| `sealed` | `bool` | `true` **only** when `origin.verification == "verified"` (backed by an offline-verified `SignedPackageRecord` in `SEC_PROVENANCE` v2 plus BLAKE3 Merkle proof down package-internal callees); `false` for local cells, legacy claim-only v1 provenance, invalid proofs, or `--strip` bundles. |
+| `origin` | `CellOrigin` | Omitted when `null`. `{ kind: "package", package: string, seq: u64, author_fingerprint: string, bundle_id: string, license: string, imported_root?: string, mirror_url?: string, verification: "verified" \| "unverified" \| "invalid", trusted?: bool }` (`imported_root` is set on directly imported roots and omitted on transitive package-internal callees; `trusted` is populated when `--trust` keys are supplied). |
 | `declared_effects` | `u64` | Bitmask, see [Effect bits](#effect-bits) below. |
 | `declared_effect_names` | `string[]` | Human-readable flags (`["io", "fs", ...]`), lowercase names from the table below, in bit order. |
 | `derived_effects` | `u64 \| null` | Verified effect mask (`null` for uncommitted sessions). |
@@ -75,8 +76,10 @@ binaric check program.sexpr [--store .binaric] --graph-json
 #### Ancillary Sidecars & `--strip`
 
 `names` (`0x8001`), `provenance` (`0x8005`), and `debug_names` (`0x8006`) are non-critical ancillary bundle sections (never hashed into cell digests or `bundle_id`):
-- `binaric bundle sign` preserves `provenance` and `debug_names`.
+- `provenance` v2 (`"binaric-bundle-provenance/2"`) embeds one deduplicated `SignedPackageRecord` per upstream package; `Bundle::from_bytes` verifies each record's signature offline and propagates `verification: "verified"` transitively along BLAKE3-verified call edges. Legacy claim-only v1 `0x8005` maps decode with `verification: "unverified"` and `sealed: false`.
+- `binaric bundle sign` preserves `provenance` and `debug_names` (and refuses to sign a bundle with invalid outer signatures or invalid provenance).
 - `binaric store export --strip` omits `names`, `provenance`, and `debug_names` while keeping the exact same `bundle_id` and canonical cell hashes (`sealed` becomes `false`, `origin`/`var_names` are omitted, and non-root call targets print as `#<64-hex>`).
+- **CLI trust flags:** `--trust <file.bpub.json>` annotates `signers[].trusted` and `origin.trusted` on `bundle inspect` (auditor mode — does not fail unsigned bundles unless paired with `--require-signed` or `--strict`), `store show --graph-json`, and `check --graph-json`. `--require-signed` requires a valid (and trusted, if `--trust` is given) outer signature; `--strict` additionally requires `provenance_status` to be `"verified"` or `"none"` (with every provenance author matching `--trust` when supplied). `bundle verify`, `run`, `store import`, codegen, cloud, `binaric-runtime`, and `DevicePolicy::check_bundle` unconditionally reject bundles with invalid outer signatures or invalid provenance signatures.
 
 #### Effect bits
 
@@ -126,7 +129,7 @@ A node's single-valued `effect` field is the comma-joined names of its mask (`"s
     - `const`: `lit_kind` (`"i64"|"bool"|"str"|"bytes"`), `lit_value` (`#x"..."` for bytes).
     - `prim`: `prim` (canonical operator name, e.g. `"bytes_slice"`).
     - `bedrock`: **host/runtime capability contracts, NOT sealed Canon cells** (`call_target_sealed` is omitted on them). Fields: `bedrock`, `contract_id` (e.g. `"binaric.fs.open/1"`), `cap_law` (`"preserve"` \| `"mint_derived(parent->child)"` \| `"mint_derived(parent->child1,child2)"` (v0.9b `chan_new`) \| `"destroy(target)"` \| `"destroy_total(target)"` (v0.15 `*_close/2`, `key_destroy_*/2`: outputs `(bool ok, i64 err)`, no cap) \| `"hand(keep,give)"`), `effect`. Hardware contracts (v0.7b `PeriphCall`) also use `kind: "bedrock"`: `contract_id` is `binaric.hw.*`, `effect` is `hw` (or later `raw`), and the instance is in the label and the cap type (e.g. `"bedrock gpio_set pin:5"`, cap `"pin:5"`). Viewers that want a hardware badge can key off the `binaric.hw.` prefix or the `hw`/`raw` effect.
-    - `call`: `call_target` (64-hex hash), `call_target_name` (if resolved), `call_target_sealed` (`bool`: `true` if the target hash has sealed package provenance, `false` if local/unprovenanced or stripped; omitted on non-call/non-spawn nodes), `effect`.
+    - `call`: `call_target` (64-hex hash), `call_target_name` (if resolved), `call_target_sealed` (`bool`: `true` only if the target hash has `verification == "verified"` package provenance, `false` if local/unprovenanced/unverified/invalid/stripped; omitted on non-call/non-spawn nodes), `effect`.
     - `inject`: `inject_tag`, `sum_type`.
     - `match`: `sum_type`.
     - `spawn` (v0.9b detached task): `call_target`, `call_target_name` (if resolved), `call_target_sealed` (`bool`: same semantics as `call`), `effect` (the target's effects plus `sched`); `label` is `"spawn @<name>"` or `"spawn #<12 hex>"`. `inputs` are the `Cap<Sched>` then the task's arguments; `outputs` are the `Cap<Sched>` and `Sum[(), (args..., i64)]`.

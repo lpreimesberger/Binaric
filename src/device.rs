@@ -426,6 +426,11 @@ impl DevicePolicy {
                 reason: "bundle contains an invalid signature".to_string(),
             });
         }
+        if bundle.has_invalid_provenance() {
+            violations.push(Violation::Signature {
+                reason: "bundle contains an invalid package provenance signature".to_string(),
+            });
+        }
         PolicyReport::from_violations(&self.device, roots, violations).with_signers(signers)
     }
 

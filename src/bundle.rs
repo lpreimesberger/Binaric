@@ -31,12 +31,16 @@ pub const SEC_META: u16 = 0x8004;
 pub const SEC_PROVENANCE: u16 = 0x8005;
 pub const SEC_DEBUG_NAMES: u16 = 0x8006;
 
+pub const PROVENANCE_SECTION_FORMAT_V2: &str = "binaric-bundle-provenance/2";
+
 pub const SIG_ALG_ED25519: u16 = 1;
 pub const SIG_ALG_ML_DSA_87: u16 = 2;
 
 const MAX_SECTIONS: usize = 64;
 const MAX_BUNDLE_STRING_LEN: usize = 64 * 1024;
 const MAX_BUNDLE_SIG_BYTES: usize = 64 * 1024;
+const MAX_PROVENANCE_SECTION_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROVENANCE_PACKAGES: usize = 256;
 
 pub fn is_bundle_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= BUNDLE_MAGIC.len() && bytes[..BUNDLE_MAGIC.len()] == BUNDLE_MAGIC
@@ -62,6 +66,10 @@ fn section_label(kind: u16) -> String {
     }
 }
 
+fn default_origin_verification() -> String {
+    "unverified".to_string()
+}
+
 /// Origin metadata describing which external signed Canon package supplied a sealed cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellOrigin {
@@ -75,17 +83,58 @@ pub struct CellOrigin {
     pub imported_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_url: Option<String>,
+    #[serde(default = "default_origin_verification")]
+    pub verification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
-/// Collects package provenance for objects in `objects`, tagging both directly imported roots and
-/// their transitive package-internal callees from `.binaric/provenance/`.
-pub fn collect_store_provenance(
+impl CellOrigin {
+    pub fn is_verified(&self) -> bool {
+        self.verification == "verified"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedPackageProof {
+    pub record: crate::pkg::SignedPackageRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProvenanceSectionV2 {
+    format: String,
+    #[serde(default)]
+    packages: Vec<EmbeddedPackageProof>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unverified_claims: BTreeMap<String, CellOrigin>,
+}
+
+pub struct StoreProvenance {
+    pub origins: BTreeMap<SubgraphHash, CellOrigin>,
+    pub author_keys: BTreeMap<SubgraphHash, TrustedPubKey>,
+    pub packages: Vec<EmbeddedPackageProof>,
+    pub unverified_claims: BTreeMap<SubgraphHash, CellOrigin>,
+    pub has_invalid: bool,
+}
+
+/// Collects package provenance and embedded cryptographic proofs for objects in `objects`,
+/// tagging both directly imported roots and their transitive package-internal callees from
+/// `.binaric/provenance/`.
+pub fn collect_store_provenance_detailed(
     store: &Store,
     objects: &BTreeMap<SubgraphHash, CommittedProgram>,
-) -> BTreeMap<SubgraphHash, CellOrigin> {
+) -> StoreProvenance {
     let mut entries = crate::pkg::load_all_provenance(store).unwrap_or_default();
     if entries.is_empty() {
-        return BTreeMap::new();
+        return StoreProvenance {
+            origins: BTreeMap::new(),
+            author_keys: BTreeMap::new(),
+            packages: Vec::new(),
+            unverified_claims: BTreeMap::new(),
+            has_invalid: false,
+        };
     }
     entries.sort_by(|a, b| {
         (
@@ -102,8 +151,15 @@ pub fn collect_store_provenance(
             ))
     });
 
-    let mut out = BTreeMap::new();
-    let mut queue = VecDeque::new();
+    let mut origins: BTreeMap<SubgraphHash, CellOrigin> = BTreeMap::new();
+    let mut author_keys: BTreeMap<SubgraphHash, TrustedPubKey> = BTreeMap::new();
+    let mut packages: Vec<EmbeddedPackageProof> = Vec::new();
+    let mut unverified_claims: BTreeMap<SubgraphHash, CellOrigin> = BTreeMap::new();
+    let mut seen_packages: BTreeSet<(String, String, u64, [u8; 32])> = BTreeSet::new();
+    let mut has_invalid = false;
+    let mut verified_queue = VecDeque::new();
+    let mut unverified_queue = VecDeque::new();
+
     for entry in entries {
         let Ok(h) = SubgraphHash::from_hex(&entry.target_hash) else {
             continue;
@@ -111,8 +167,56 @@ pub fn collect_store_provenance(
         if !objects.contains_key(&h) {
             continue;
         }
-        if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(h) {
-            slot.insert(CellOrigin {
+        let mirror_url = (!entry.mirror_url.is_empty()).then_some(entry.mirror_url.clone());
+        if let Some(rec) = entry.record {
+            let sig_ok = matches!(crate::pkg::verify_record(&rec), Ok(true));
+            let root_matches = rec.root_hashes.get(&entry.imported_root) == Some(&h.0);
+            let fp = rec.author.pubkey_sha256();
+            let fp_matches = fp == entry.author_fingerprint;
+            let verified = sig_ok && root_matches && fp_matches;
+            if !verified {
+                has_invalid = true;
+            }
+            let origin = CellOrigin {
+                kind: "package".to_string(),
+                package: rec.name.clone(),
+                seq: rec.seq,
+                author_fingerprint: fp.clone(),
+                bundle_id: encode_hex_bytes(&rec.bundle_id),
+                license: rec.license.clone(),
+                imported_root: Some(entry.imported_root.clone()),
+                mirror_url: mirror_url.clone(),
+                verification: if verified {
+                    "verified".to_string()
+                } else {
+                    "invalid".to_string()
+                },
+                trusted: None,
+            };
+            let should_insert = match origins.get(&h) {
+                None => true,
+                Some(existing) => existing.verification == "unverified",
+            };
+            if should_insert {
+                origins.insert(h, origin);
+                unverified_claims.remove(&h);
+            }
+            if verified {
+                author_keys.entry(h).or_insert_with(|| TrustedPubKey {
+                    alg: rec.author.alg_id,
+                    pubkey: rec.author.pubkey.clone(),
+                });
+                verified_queue.push_back(h);
+            }
+            let pkg_key = (fp, rec.name.clone(), rec.seq, rec.bundle_id);
+            if seen_packages.insert(pkg_key) {
+                packages.push(EmbeddedPackageProof {
+                    record: rec,
+                    mirror_url,
+                });
+            }
+        } else {
+            let origin = CellOrigin {
                 kind: "package".to_string(),
                 package: entry.package_name,
                 seq: entry.seq,
@@ -120,28 +224,84 @@ pub fn collect_store_provenance(
                 bundle_id: entry.bundle_id,
                 license: entry.license,
                 imported_root: Some(entry.imported_root),
-                mirror_url: (!entry.mirror_url.is_empty()).then_some(entry.mirror_url),
-            });
-            queue.push_back(h);
-        }
-    }
-
-    while let Some(curr) = queue.pop_front() {
-        let origin = out[&curr].clone();
-        let Some(prog) = objects.get(&curr) else {
-            continue;
-        };
-        for dep in prog.program.call_targets() {
-            if objects.contains_key(&dep) && !out.contains_key(&dep) {
-                let mut inherited = origin.clone();
-                inherited.imported_root = None;
-                out.insert(dep, inherited);
-                queue.push_back(dep);
+                mirror_url,
+                verification: "unverified".to_string(),
+                trusted: None,
+            };
+            if let std::collections::btree_map::Entry::Vacant(slot) = origins.entry(h) {
+                slot.insert(origin.clone());
+                unverified_claims.entry(h).or_insert(origin);
+                unverified_queue.push_back(h);
             }
         }
     }
 
-    out
+    while let Some(curr) = verified_queue.pop_front() {
+        let origin = origins[&curr].clone();
+        let author_key = author_keys.get(&curr).cloned();
+        let Some(prog) = objects.get(&curr) else {
+            continue;
+        };
+        for dep in prog.program.call_targets() {
+            if objects.contains_key(&dep) && !origins.contains_key(&dep) {
+                let mut inherited = origin.clone();
+                inherited.imported_root = None;
+                origins.insert(dep, inherited);
+                if let Some(ref k) = author_key {
+                    author_keys.insert(dep, k.clone());
+                }
+                verified_queue.push_back(dep);
+            }
+        }
+    }
+
+    while let Some(curr) = unverified_queue.pop_front() {
+        let origin = origins[&curr].clone();
+        let Some(prog) = objects.get(&curr) else {
+            continue;
+        };
+        for dep in prog.program.call_targets() {
+            if objects.contains_key(&dep) && !origins.contains_key(&dep) {
+                let mut inherited = origin.clone();
+                inherited.imported_root = None;
+                origins.insert(dep, inherited.clone());
+                unverified_claims.entry(dep).or_insert(inherited);
+                unverified_queue.push_back(dep);
+            }
+        }
+    }
+
+    packages.sort_by(|a, b| {
+        (
+            &a.record.name,
+            a.record.seq,
+            a.record.author.pubkey_sha256(),
+            a.record.bundle_id,
+        )
+            .cmp(&(
+                &b.record.name,
+                b.record.seq,
+                b.record.author.pubkey_sha256(),
+                b.record.bundle_id,
+            ))
+    });
+
+    StoreProvenance {
+        origins,
+        author_keys,
+        packages,
+        unverified_claims,
+        has_invalid,
+    }
+}
+
+/// Collects package provenance for objects in `objects`, tagging both directly imported roots and
+/// their transitive package-internal callees from `.binaric/provenance/`.
+pub fn collect_store_provenance(
+    store: &Store,
+    objects: &BTreeMap<SubgraphHash, CommittedProgram>,
+) -> BTreeMap<SubgraphHash, CellOrigin> {
+    collect_store_provenance_detailed(store, objects).origins
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +446,7 @@ pub struct BundleInspectReport {
     pub names: Vec<BundleNameEntry>,
     pub sidecars_present: Vec<String>,
     pub signature_status: String,
+    pub provenance_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<String>,
 }
@@ -884,6 +1045,8 @@ pub struct Bundle {
     pub signature_verifications: Vec<VerifiedSignature>,
     pub meta: Option<String>,
     pub cell_provenance: BTreeMap<SubgraphHash, CellOrigin>,
+    pub provenance_author_keys: BTreeMap<SubgraphHash, TrustedPubKey>,
+    pub invalid_provenance_count: usize,
     pub debug_names: BTreeMap<SubgraphHash, DebugVarNames>,
     pub sidecars_present: Vec<String>,
     pub raw_bytes_len: usize,
@@ -934,6 +1097,61 @@ impl Bundle {
                 .any(|v| v.verdict == SignatureVerdict::Valid)
     }
 
+    pub fn has_invalid_provenance(&self) -> bool {
+        self.invalid_provenance_count > 0
+            || self
+                .cell_provenance
+                .values()
+                .any(|o| o.verification == "invalid")
+    }
+
+    pub fn has_unverified_provenance(&self) -> bool {
+        self.cell_provenance
+            .values()
+            .any(|o| o.verification == "unverified")
+    }
+
+    pub fn provenance_status(&self) -> &'static str {
+        if self.has_invalid_provenance() {
+            "invalid"
+        } else if self.cell_provenance.is_empty() {
+            "none"
+        } else if self.has_unverified_provenance() {
+            "unverified"
+        } else {
+            "verified"
+        }
+    }
+
+    pub fn verify_provenance_strict(&self, trusted: &[TrustedPubKey]) -> Result<(), BundleError> {
+        if self.has_invalid_provenance() {
+            return Err(BundleError::UntrustedSignature(
+                "bundle contains an invalid package provenance signature".to_string(),
+            ));
+        }
+        if self.has_unverified_provenance() {
+            return Err(BundleError::UntrustedSignature(
+                "bundle contains unverified package provenance claims (re-export with current binaric)".to_string(),
+            ));
+        }
+        if !trusted.is_empty() {
+            for (hash, origin) in &self.cell_provenance {
+                let matched = self.provenance_author_keys.get(hash).is_some_and(|k| {
+                    trusted
+                        .iter()
+                        .any(|t| t.alg == k.alg && t.pubkey == k.pubkey)
+                });
+                if !matched {
+                    return Err(BundleError::UntrustedSignature(format!(
+                        "provenance author '{}' for package '{}' seq {} did not match any trusted public key",
+                        origin.author_fingerprint, origin.package, origin.seq
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify_against_trusted(
         &self,
         trusted: &[TrustedPubKey],
@@ -979,6 +1197,11 @@ impl Bundle {
         if existing.has_invalid_signature() {
             return Err(BundleError::UntrustedSignature(
                 "refusing to add signature to bundle with existing invalid signature".to_string(),
+            ));
+        }
+        if existing.has_invalid_provenance() {
+            return Err(BundleError::UntrustedSignature(
+                "refusing to add signature to bundle with invalid package provenance".to_string(),
             ));
         }
         let sig = sign_bundle_id(alg, seckey, &existing.bundle_id)
@@ -1473,26 +1696,6 @@ impl Bundle {
             None
         };
 
-        let cell_provenance = if let Some((s, e)) = seen_kinds.get(&SEC_PROVENANCE).copied() {
-            let raw_map: BTreeMap<String, CellOrigin> = serde_json::from_slice(&bytes[s..e])
-                .map_err(|err| BundleError::Hygiene(format!("invalid PROVENANCE JSON: {err}")))?;
-            let mut decoded = BTreeMap::new();
-            for (hex, origin) in raw_map {
-                let hash = SubgraphHash::from_hex(&hex).map_err(|err| {
-                    BundleError::Hygiene(format!("invalid PROVENANCE hash '{hex}': {err}"))
-                })?;
-                if !index_set.contains(&hash) {
-                    return Err(BundleError::Hygiene(format!(
-                        "PROVENANCE entry #{hex} missing from INDEX"
-                    )));
-                }
-                decoded.insert(hash, origin);
-            }
-            decoded
-        } else {
-            BTreeMap::new()
-        };
-
         let debug_names = if let Some((s, e)) = seen_kinds.get(&SEC_DEBUG_NAMES).copied() {
             let raw_map: BTreeMap<String, DebugVarNames> = serde_json::from_slice(&bytes[s..e])
                 .map_err(|err| BundleError::Hygiene(format!("invalid DEBUG_NAMES JSON: {err}")))?;
@@ -1536,6 +1739,159 @@ impl Bundle {
                 });
             }
             objects.insert(entry.hash, committed);
+        }
+
+        // Decode and cryptographically verify optional SEC_PROVENANCE against verified objects.
+        let mut cell_provenance: BTreeMap<SubgraphHash, CellOrigin> = BTreeMap::new();
+        let mut provenance_author_keys: BTreeMap<SubgraphHash, TrustedPubKey> = BTreeMap::new();
+        let mut invalid_provenance_count = 0usize;
+        if let Some((s, e)) = seen_kinds.get(&SEC_PROVENANCE).copied() {
+            let sec_bytes = &bytes[s..e];
+            if sec_bytes.len() > MAX_PROVENANCE_SECTION_BYTES {
+                return Err(BundleError::Hygiene(format!(
+                    "PROVENANCE section exceeds {MAX_PROVENANCE_SECTION_BYTES} bytes ({} bytes)",
+                    sec_bytes.len()
+                )));
+            }
+            let val: serde_json::Value = serde_json::from_slice(sec_bytes)
+                .map_err(|err| BundleError::Hygiene(format!("invalid PROVENANCE JSON: {err}")))?;
+            if val.get("format").and_then(|v| v.as_str()) == Some(PROVENANCE_SECTION_FORMAT_V2) {
+                let mut v2: ProvenanceSectionV2 =
+                    serde_json::from_slice(sec_bytes).map_err(|err| {
+                        BundleError::Hygiene(format!("invalid PROVENANCE v2 JSON: {err}"))
+                    })?;
+                if v2.packages.len() > MAX_PROVENANCE_PACKAGES {
+                    return Err(BundleError::Hygiene(format!(
+                        "PROVENANCE package count {} exceeds max {MAX_PROVENANCE_PACKAGES}",
+                        v2.packages.len()
+                    )));
+                }
+                v2.packages.sort_by(|a, b| {
+                    (
+                        &a.record.name,
+                        a.record.seq,
+                        a.record.author.pubkey_sha256(),
+                        a.record.bundle_id,
+                    )
+                        .cmp(&(
+                            &b.record.name,
+                            b.record.seq,
+                            b.record.author.pubkey_sha256(),
+                            b.record.bundle_id,
+                        ))
+                });
+
+                let mut bfs_queue = VecDeque::new();
+                for pkg_proof in v2.packages {
+                    let matching_roots: Vec<(&String, SubgraphHash)> = pkg_proof
+                        .record
+                        .root_hashes
+                        .iter()
+                        .filter_map(|(root_name, root_hash_bytes)| {
+                            let h = SubgraphHash(*root_hash_bytes);
+                            objects.contains_key(&h).then_some((root_name, h))
+                        })
+                        .collect();
+                    if matching_roots.is_empty() {
+                        return Err(BundleError::Hygiene(format!(
+                            "PROVENANCE package '{}' references no object in bundle",
+                            pkg_proof.record.name
+                        )));
+                    }
+
+                    let sig_ok = matches!(crate::pkg::verify_record(&pkg_proof.record), Ok(true));
+                    if !sig_ok {
+                        invalid_provenance_count += 1;
+                    }
+                    let fp = pkg_proof.record.author.pubkey_sha256();
+                    let bhex = encode_hex_bytes(&pkg_proof.record.bundle_id);
+                    for (root_name, h) in matching_roots {
+                        let origin = CellOrigin {
+                            kind: "package".to_string(),
+                            package: pkg_proof.record.name.clone(),
+                            seq: pkg_proof.record.seq,
+                            author_fingerprint: fp.clone(),
+                            bundle_id: bhex.clone(),
+                            license: pkg_proof.record.license.clone(),
+                            imported_root: Some(root_name.clone()),
+                            mirror_url: pkg_proof.mirror_url.clone(),
+                            verification: if sig_ok {
+                                "verified".to_string()
+                            } else {
+                                "invalid".to_string()
+                            },
+                            trusted: None,
+                        };
+                        let should_insert = match cell_provenance.get(&h) {
+                            None => true,
+                            Some(existing) => existing.verification == "unverified",
+                        };
+                        if should_insert {
+                            cell_provenance.insert(h, origin);
+                        }
+                        if sig_ok {
+                            provenance_author_keys
+                                .entry(h)
+                                .or_insert_with(|| TrustedPubKey {
+                                    alg: pkg_proof.record.author.alg_id,
+                                    pubkey: pkg_proof.record.author.pubkey.clone(),
+                                });
+                            bfs_queue.push_back(h);
+                        }
+                    }
+                }
+
+                while let Some(curr) = bfs_queue.pop_front() {
+                    let origin = cell_provenance[&curr].clone();
+                    let author_key = provenance_author_keys.get(&curr).cloned();
+                    let Some(prog) = objects.get(&curr) else {
+                        continue;
+                    };
+                    for dep in prog.program.call_targets() {
+                        if objects.contains_key(&dep) && !cell_provenance.contains_key(&dep) {
+                            let mut inherited = origin.clone();
+                            inherited.imported_root = None;
+                            cell_provenance.insert(dep, inherited);
+                            if let Some(ref k) = author_key {
+                                provenance_author_keys.insert(dep, k.clone());
+                            }
+                            bfs_queue.push_back(dep);
+                        }
+                    }
+                }
+
+                for (hex, mut origin) in v2.unverified_claims {
+                    let hash = SubgraphHash::from_hex(&hex).map_err(|err| {
+                        BundleError::Hygiene(format!("invalid PROVENANCE hash '{hex}': {err}"))
+                    })?;
+                    if !index_set.contains(&hash) {
+                        return Err(BundleError::Hygiene(format!(
+                            "PROVENANCE entry #{hex} missing from INDEX"
+                        )));
+                    }
+                    origin.verification = "unverified".to_string();
+                    origin.trusted = None;
+                    cell_provenance.entry(hash).or_insert(origin);
+                }
+            } else {
+                let raw_map: BTreeMap<String, CellOrigin> = serde_json::from_slice(sec_bytes)
+                    .map_err(|err| {
+                        BundleError::Hygiene(format!("invalid PROVENANCE JSON: {err}"))
+                    })?;
+                for (hex, mut origin) in raw_map {
+                    let hash = SubgraphHash::from_hex(&hex).map_err(|err| {
+                        BundleError::Hygiene(format!("invalid PROVENANCE hash '{hex}': {err}"))
+                    })?;
+                    if !index_set.contains(&hash) {
+                        return Err(BundleError::Hygiene(format!(
+                            "PROVENANCE entry #{hex} missing from INDEX"
+                        )));
+                    }
+                    origin.verification = "unverified".to_string();
+                    origin.trusted = None;
+                    cell_provenance.insert(hash, origin);
+                }
+            }
         }
 
         // Step 7: Cross-subgraph link check & call-graph DAG acyclicity.
@@ -1655,6 +2011,8 @@ impl Bundle {
             signature_verifications,
             meta,
             cell_provenance,
+            provenance_author_keys,
+            invalid_provenance_count,
             debug_names,
             sidecars_present,
             raw_bytes_len: bytes.len(),
@@ -1718,11 +2076,23 @@ impl Bundle {
 
         let mut extra_ancillary: Vec<(u16, Vec<u8>)> = Vec::new();
         if !strip_names {
-            let prov = collect_store_provenance(store, &objects);
-            if !prov.is_empty() {
-                let prov_map: BTreeMap<String, CellOrigin> =
-                    prov.into_iter().map(|(h, o)| (h.to_hex(), o)).collect();
-                let payload = serde_json::to_vec(&prov_map).map_err(|err| {
+            let store_prov = collect_store_provenance_detailed(store, &objects);
+            if store_prov.has_invalid {
+                return Err(BundleError::UntrustedSignature(
+                    "refusing to export bundle: store .binaric/provenance contains an invalid or tampered package signature".to_string(),
+                ));
+            }
+            if !store_prov.packages.is_empty() || !store_prov.unverified_claims.is_empty() {
+                let section = ProvenanceSectionV2 {
+                    format: PROVENANCE_SECTION_FORMAT_V2.to_string(),
+                    packages: store_prov.packages,
+                    unverified_claims: store_prov
+                        .unverified_claims
+                        .into_iter()
+                        .map(|(h, o)| (h.to_hex(), o))
+                        .collect(),
+                };
+                let payload = serde_json::to_vec(&section).map_err(|err| {
                     BundleError::Hygiene(format!("failed to encode PROVENANCE JSON: {err}"))
                 })?;
                 extra_ancillary.push((SEC_PROVENANCE, payload));
@@ -1966,6 +2336,7 @@ impl Bundle {
             names: self.names.clone(),
             sidecars_present: self.sidecars_present.clone(),
             signature_status: self.signature_status().to_string(),
+            provenance_status: self.provenance_status().to_string(),
             meta: self.meta.clone(),
         }
     }

@@ -1,6 +1,6 @@
 #![no_std]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "gzip"))]
 extern crate std;
 
 use core::fmt;
@@ -278,6 +278,16 @@ pub const OP_RX_DUP_CARRY_LAST: u8 = 109;
 pub const OP_TOTAL_CLOSE_BASE: u8 = 110;
 /// Last v0.15 total destructor op (inclusive).
 pub const OP_TOTAL_CLOSE_LAST: u8 = 136;
+/// v0.16 `fs_stat/2`: `(Cap<FsRoot>, Bytes) -> (Cap<FsRoot>, Bool, I64 size, I64 kind, I64
+/// mtime_ms, I64 err)`.
+pub const OP_FS_STAT_V2: u8 = 137;
+/// v0.16 `conn_peer_addr`: `(Cap<Conn>) -> (Cap<Conn>, Bool, Bytes ip, I64 port, I64 err)`.
+pub const OP_CONN_PEER_ADDR: u8 = 138;
+/// v0.16 pure `gzip_compress`: `(Bytes, I64 level) -> (Bool, Bytes, I64 err)`.
+pub const OP_GZIP_COMPRESS: u8 = 139;
+/// v0.16 pure `gzip_decompress`: `(Bytes, I64 max_out) -> (Bool, Bytes, I64 err)`. Ops
+/// 137-140 always decode; without the `gzip` feature the two gzip ops answer `ENOSYS` (38).
+pub const OP_GZIP_DECOMPRESS: u8 = 140;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -2915,6 +2925,14 @@ pub trait EmbedHost {
         (false, 38)
     }
     fn fs_stat(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64, i64, i64) {
+        (false, 0, 0, 38)
+    }
+    /// v0.16 `fs_stat/2`: `(ok, size, kind, mtime_ms, err)`.
+    fn fs_stat_v2(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64, i64, i64, i64) {
+        (false, 0, 0, 0, 38)
+    }
+    /// v0.16 `conn_peer_addr`: writes the textual IP into `out`; `(ok, written, port, err)`.
+    fn conn_peer_addr(&mut self, _conn_tok: u64, _out: &mut [u8]) -> (bool, usize, i64, i64) {
         (false, 0, 0, 38)
     }
     fn fs_list(&mut self, _root_tok: u64, _path: &[u8], _out: &mut [u8]) -> (bool, usize, i64) {
@@ -5612,6 +5630,24 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: total_close_effect(op_byte - OP_TOTAL_CLOSE_BASE),
             sum: ExtSumSpec::None,
         },
+        OP_FS_STAT_V2 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 6,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        OP_CONN_PEER_ADDR => BedrockExtSpec {
+            in_len: 1,
+            out_len: 5,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_PURE,
+            sum: ExtSumSpec::None,
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -7203,6 +7239,33 @@ fn resolve_bytes_split<'x>(
     }
 }
 
+/// v0.16 gzip over the shared `binaric-crypto-rt` implementation, so the VM produces the same
+/// bytes as the interpreter, the BIRC VM and native code. Output that does not fit the string
+/// arena is `ENOMEM` (12). Returns `(ok, written, err)`.
+#[cfg(feature = "gzip")]
+fn gzip_exec(compress: bool, data: &[u8], param: i64, out: &mut [u8]) -> (bool, usize, i64) {
+    let (ok, bytes, err) = if compress {
+        binaric_crypto_rt::gzip_compress(data, param)
+    } else {
+        binaric_crypto_rt::gzip_decompress(data, param)
+    };
+    if !ok {
+        return (false, 0, err);
+    }
+    if bytes.len() > out.len() || bytes.len() > usize::from(u16::MAX) {
+        return (false, 0, 12);
+    }
+    out[..bytes.len()].copy_from_slice(&bytes);
+    (true, bytes.len(), 0)
+}
+
+/// Without the `gzip` feature (the `no_std`, no-allocator MCU build) the gzip ops decode but
+/// answer `ENOSYS`.
+#[cfg(not(feature = "gzip"))]
+fn gzip_exec(_compress: bool, _data: &[u8], _param: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+    (false, 0, ERRNO_ENOSYS)
+}
+
 fn finish_arena_bytes<const REGS: usize, const STR_BUF: usize>(
     scratch: &mut VmScratch<REGS, STR_BUF>,
     off: usize,
@@ -8654,6 +8717,94 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.destroy_live(target, tok)?;
             write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::I64(err))?;
+        }
+        OP_FS_STAT_V2 => {
+            let rtok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::FsRoot,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::FsRoot, rtok)?;
+            let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let path = resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
+            let (ok, sz, kind, mtime_ms, err) = host.fs_stat_v2(rtok, path);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(sz))?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(kind))?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[4],
+                SlotVal::I64(mtime_ms),
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[5], SlotVal::I64(err))?;
+        }
+        OP_CONN_PEER_ADDR => {
+            let ctok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Conn,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Conn, ctok)?;
+            let off = scratch.str_used;
+            let free_len = scratch.str_limit.saturating_sub(off);
+            let (ok, written, port, err) =
+                host.conn_peer_addr(ctok, &mut scratch.str_arena[off..off + free_len]);
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let ip_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], ip_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(port))?;
+            write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(err))?;
+        }
+        OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS => {
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
+            let param = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = scratch.str_limit.saturating_sub(off);
+            let (ok, written, err) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let data = resolve_bytes_split(data_slot, image, used, pc_u32)?;
+                gzip_exec(
+                    op_byte == OP_GZIP_COMPRESS,
+                    data,
+                    param,
+                    &mut free[..free_len],
+                )
+            };
+            let out_slot = finish_arena_bytes(scratch, off, ok, written);
+            write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], out_slot)?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
         0 => {
             // TraceEmit

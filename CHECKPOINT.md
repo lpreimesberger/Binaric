@@ -15,6 +15,7 @@ Where Binaric stands after the package / git / project / diff run (signed packag
 | v0.14 | Async on the device: resumable VM, cooperative tasks with channels, timers and the deadlock rule on the ESP32, typed hardware watchers. No `Pending<T>`. | `28cfc94`, `0e4b0eb` docs, `7f5639e`, `6500fa8`, `0ec8e9e`, `ba1f9bb`, `079bf4f`, `f403202` |
 | v0.14.1 | Interrupt wakeup on ESP32-S3 (`waiti` halt, GPIO0/GPIO17 touch INT/USB-RX/alarm ISRs, 6 wakes/min idle), plus `ctrl_1000` hot-path recovery and CI `espup` cache/token fixes. | `2eb11dd` docs, `fd50252`, `2b2630b`, `998b8c6`, `ae0daf3`, `f14768a` |
 | v0.15 | Total destructors: `/2` closes for every Destroy contract except `child_wait` (`[Cap<C>] -> [Bool ok, I64 err]`, host always releases the handle). `CapLaw::DestroyTotal`, BIRC ops 110..=136, typed ops 11/12. HASH_FORMAT_VERSION unchanged. | uncommitted |
+| v0.16 | Additive bedrocks for HTTP servers: `fs_stat/2` (epoch-ms mtime), `conn_peer_addr`, pure `gzip_compress` / `gzip_decompress` (capped, deterministic; shared `binaric-crypto-rt` code). BIRC ops 137..=140, contract table append-only, HASH_FORMAT_VERSION unchanged. | uncommitted |
 
 ## Shipped since `v0.14.1` (this run)
 

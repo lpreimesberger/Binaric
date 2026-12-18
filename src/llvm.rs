@@ -1122,6 +1122,89 @@ fn lower_region(
                     let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
                     vec![cap_reg, ok_reg, sz_reg, kind_reg, err_reg]
                 }
+                BedrockId::FsStatV2 => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsStatV2 expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let sz_reg = format!("%n{id}_2");
+                    let kind_reg = format!("%n{id}_3");
+                    let mtime_reg = format!("%n{id}_4");
+                    let err_reg = format!("%n{id}_5");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_stat2(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_sz, ptr %bx{id}_kind, ptr %bx{id}_mtime, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {sz_reg} = load i64, ptr %bx{id}_sz");
+                    let _ = writeln!(out, "  {kind_reg} = load i64, ptr %bx{id}_kind");
+                    let _ = writeln!(out, "  {mtime_reg} = load i64, ptr %bx{id}_mtime");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, sz_reg, kind_reg, mtime_reg, err_reg]
+                }
+                BedrockId::ConnPeerAddr => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ConnPeerAddr expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let ip_reg = format!("%n{id}_2");
+                    let port_reg = format!("%n{id}_3");
+                    let err_reg = format!("%n{id}_4");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_conn_peer_addr(i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_port, ptr %bx{id}_err)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {ip_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {port_reg} = load i64, ptr %bx{id}_port");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, ip_reg, port_reg, err_reg]
+                }
+                BedrockId::GzipCompress | BedrockId::GzipDecompress => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "{} expected 2 inputs, got {}",
+                            bedrock.name(),
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let ok_reg = format!("%n{id}_0");
+                    let data_reg = format!("%n{id}_1");
+                    let err_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let sym = if matches!(bedrock, BedrockId::GzipCompress) {
+                        "binaric_gzip_compress"
+                    } else {
+                        "binaric_gzip_decompress"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  call void @{sym}(ptr {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![ok_reg, data_reg, err_reg]
+                }
                 BedrockId::FsList => {
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
@@ -2192,7 +2275,9 @@ fn lower_function(
                 | BedrockId::SignMlDsa87
                 | BedrockId::SignEd25519
                 | BedrockId::AeadOpenAes256Gcm
-                | BedrockId::HmacSha256Sign,
+                | BedrockId::HmacSha256Sign
+                | BedrockId::GzipCompress
+                | BedrockId::GzipDecompress,
             ) => {
                 let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_data = alloca ptr");
@@ -2223,6 +2308,19 @@ fn lower_function(
                 let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_sz = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_kind = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::FsStatV2) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_sz = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_kind = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_mtime = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::ConnPeerAddr) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_data = alloca ptr");
+                let _ = writeln!(out, "  %bx{id}_port = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_err = alloca i64");
             }
             NodeKind::BedrockCall(BedrockId::UdpRecv) => {
@@ -2409,10 +2507,14 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
     Ok(out)
 }
 
+/// True when the contract's native lowering calls into `libbinaric_crypto_rt` (the crypto
+/// contracts, and v0.16 gzip, whose single shared implementation lives in that crate).
 fn is_crypto_bedrock(b: BedrockId) -> bool {
     matches!(
         b,
-        BedrockId::RandomBytes
+        BedrockId::GzipCompress
+            | BedrockId::GzipDecompress
+            | BedrockId::RandomBytes
             | BedrockId::Sha256
             | BedrockId::KeygenMlDsa87
             | BedrockId::SignMlDsa87
@@ -2787,6 +2889,14 @@ pub fn emit_llvm_module_with_options(
         "declare i64 @binaric_net_listen(i64, ptr, i64, ptr)"
     );
     let _ = writeln!(ir_text, "declare i64 @binaric_net_accept(i64, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_fs_stat2(i64, ptr, ptr, ptr, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_conn_peer_addr(i64, ptr, ptr, ptr, ptr)"
+    );
     let _ = writeln!(ir_text, "declare i64 @binaric_net_restrict(i64, ptr, ptr)");
     let _ = writeln!(
         ir_text,
@@ -2817,6 +2927,14 @@ pub fn emit_llvm_module_with_options(
             "declare i64 @binaric_crypto_random_bytes(i64, i64, ptr, ptr, ptr)"
         );
         let _ = writeln!(ir_text, "declare ptr @binaric_crypto_sha256(ptr)");
+        let _ = writeln!(
+            ir_text,
+            "declare void @binaric_gzip_compress(ptr, i64, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare void @binaric_gzip_decompress(ptr, i64, ptr, ptr, ptr)"
+        );
         let _ = writeln!(
             ir_text,
             "declare i64 @binaric_crypto_keygen_mldsa87(i64, ptr)"

@@ -437,6 +437,15 @@ pub trait HostEnv {
     fn fs_stat(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64, i64, i64) {
         (false, 0, 0, 38)
     }
+    /// v0.16 `fs_stat/2`: `(ok, size, kind, mtime_ms, err)`; `mtime_ms` is Unix epoch
+    /// milliseconds (0 on error).
+    fn fs_stat_v2(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64, i64, i64, i64) {
+        (false, 0, 0, 0, 38)
+    }
+    /// v0.16 `conn_peer_addr`: `(ok, ip_text, port, err)` for the remote end of a connection.
+    fn conn_peer_addr(&mut self, _conn_tok: u64) -> (bool, Vec<u8>, i64, i64) {
+        (false, Vec::new(), 0, 38)
+    }
     fn fs_list(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, Vec<u8>, i64) {
         (false, Vec::new(), 38)
     }
@@ -2624,6 +2633,21 @@ impl HostEnv for RecordingHost {
             return (true, buf.len() as i64, 1, 0);
         }
         (false, 0, 0, 2)
+    }
+
+    /// Deterministic: the virtual filesystem has no clock, so every mtime is 0.
+    fn fs_stat_v2(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64, i64, i64, i64) {
+        let (ok, size, kind, err) = self.fs_stat(root_tok, path);
+        (ok, size, kind, 0, err)
+    }
+
+    /// Deterministic stub: every live virtual connection reports `127.0.0.1` port 0.
+    fn conn_peer_addr(&mut self, conn_tok: u64) -> (bool, Vec<u8>, i64, i64) {
+        if self.vnet_conns.contains_key(&conn_tok) {
+            (true, b"127.0.0.1".to_vec(), 0, 0)
+        } else {
+            (false, Vec::new(), 0, 9)
+        }
     }
 
     fn fs_list(&mut self, root_tok: u64, path: &[u8]) -> (bool, Vec<u8>, i64) {
@@ -5937,6 +5961,70 @@ fn eval_bedrock_call(
                 Value::I64(kind),
                 Value::I64(err),
             ])
+        }
+        BedrockId::FsStatV2 => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "FsStatV2 expected 2 inputs".into(),
+                ));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsStatV2")?;
+            tracker.require_live(ResourceId::FsRoot, rtok)?;
+            let path = extract_bytes(&inputs[1], "FsStatV2", 1)?;
+            let (ok, size, kind, mtime_ms, err) = host.fs_stat_v2(rtok, path);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                Value::Bool(ok),
+                Value::I64(size),
+                Value::I64(kind),
+                Value::I64(mtime_ms),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::ConnPeerAddr => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(
+                    "ConnPeerAddr expected 1 input".into(),
+                ));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Conn, "ConnPeerAddr")?;
+            tracker.require_live(ResourceId::Conn, ctok)?;
+            let (ok, ip, port, err) = host.conn_peer_addr(ctok);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(ip),
+                Value::I64(port),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::GzipCompress => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "GzipCompress expected 2 inputs".into(),
+                ));
+            }
+            let data = extract_bytes(&inputs[0], "GzipCompress", 0)?;
+            let level = extract_i64(&inputs[1], "GzipCompress", 1)?;
+            let (ok, gz, err) = binaric_crypto_rt::gzip_compress(data, level);
+            Ok(vec![Value::Bool(ok), Value::Bytes(gz), Value::I64(err)])
+        }
+        BedrockId::GzipDecompress => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "GzipDecompress expected 2 inputs".into(),
+                ));
+            }
+            let gz = extract_bytes(&inputs[0], "GzipDecompress", 0)?;
+            let max_out = extract_i64(&inputs[1], "GzipDecompress", 1)?;
+            let (ok, data, err) = binaric_crypto_rt::gzip_decompress(gz, max_out);
+            Ok(vec![Value::Bool(ok), Value::Bytes(data), Value::I64(err)])
         }
         BedrockId::FsList => {
             if inputs.len() != 2 {

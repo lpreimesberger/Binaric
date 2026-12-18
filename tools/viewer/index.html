@@ -193,7 +193,8 @@ const CONTRACT_TEXT = {
   "net.accept": "Accepts a connection", "net.resolve": "Looks up a hostname",
   "net.restrict": "Narrows network access", "net.scoped_connect": "Connects within a restricted network",
   "net.scoped_close": "Closes a restricted connection",
-  "conn.read": "Reads from a connection", "conn.write": "Writes to a connection", "conn.close": "Closes a connection",
+  "conn.read": "Reads from a connection", "conn.write": "Writes to a connection", "conn.close": "Closes a connection", "conn.peer_addr": "Finds who is on the other end of a connection",
+  "compress.gzip_compress": "Compresses data (gzip)", "compress.gzip_decompress": "Decompresses gzip data (with a size cap)",
   "listener.close": "Stops listening", "udp.send": "Sends a UDP packet", "udp.recv": "Receives a UDP packet",
   "tls.connect": "Starts an encrypted connection", "tls.accept": "Accepts an encrypted connection",
   "tls.read": "Reads encrypted data", "tls.write": "Writes encrypted data", "tls.close": "Closes an encrypted connection",
@@ -232,7 +233,7 @@ function describeContract(id) {
   if (!k) return id || "";
   const text = own(CONTRACT_TEXT, k.key) || (k.verb.replace(/_/g, " ") + " (" + k.family + ")");
   // v0.15 "/2" total destructors: the resource is released on every path and the cap is never handed back.
-  return k.version === "2" ? text + " (always released; reports ok and an error code)" : text;
+  return k.version === "2" && /close|destroy/.test(k.verb) ? text + " (always released; reports ok and an error code)" : text;
 }
 // Typed channel nodes (ChanTyped) are emitted as kind "bedrock" with `bedrock` = the op name and NO
 // contract_id (it depends on the message type). Rebuild the family from the op name.

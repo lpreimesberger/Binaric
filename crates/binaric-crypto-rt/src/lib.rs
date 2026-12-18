@@ -483,6 +483,91 @@ unsafe fn write_out_buf(data: &[u8], out_ptr: *mut *mut u8, out_len: *mut usize)
     0
 }
 
+/// Largest `max_out` `gzip_decompress` accepts (64 MiB).
+pub const GZIP_MAX_OUT: i64 = 64 * 1024 * 1024;
+
+/// v0.16 `gzip_compress`: `(ok, gz, err)`. `level` outside `0..=9` is `EINVAL` (22). The output
+/// is deterministic: mtime 0, OS byte 255 (unknown), no name or comment.
+pub fn gzip_compress(data: &[u8], level: i64) -> (bool, Vec<u8>, i64) {
+    use flate2::{Compression, GzBuilder};
+    use std::io::Write;
+    if !(0..=9).contains(&level) {
+        return (false, Vec::new(), 22);
+    }
+    let mut enc = GzBuilder::new()
+        .mtime(0)
+        .operating_system(255)
+        .write(Vec::new(), Compression::new(level as u32));
+    if enc.write_all(data).is_err() {
+        return (false, Vec::new(), 5);
+    }
+    match enc.finish() {
+        Ok(v) => (true, v, 0),
+        Err(_) => (false, Vec::new(), 5),
+    }
+}
+
+/// v0.16 `gzip_decompress`: `(ok, data, err)`. `max_out` must be in `0..=GZIP_MAX_OUT`
+/// (else `EINVAL`). Exactly one gzip member is accepted; trailing bytes after it, a corrupt or
+/// truncated stream, or a bad CRC/length are `EINVAL` (22). Output larger than `max_out` is
+/// `EFBIG` (27) with an empty buffer. The output buffer grows with the data and is never
+/// pre-sized from `max_out` or from the (attacker-controlled) stream.
+pub fn gzip_decompress(gz: &[u8], max_out: i64) -> (bool, Vec<u8>, i64) {
+    use flate2::bufread::GzDecoder;
+    use std::io::Read;
+    if !(0..=GZIP_MAX_OUT).contains(&max_out) {
+        return (false, Vec::new(), 22);
+    }
+    let mut dec = GzDecoder::new(gz);
+    let mut out = Vec::new();
+    let limit = max_out as u64 + 1;
+    if (&mut dec).take(limit).read_to_end(&mut out).is_err() {
+        return (false, Vec::new(), 22);
+    }
+    if out.len() as u64 > max_out as u64 {
+        return (false, Vec::new(), 27);
+    }
+    if !dec.get_ref().is_empty() {
+        return (false, Vec::new(), 22);
+    }
+    (true, out, 0)
+}
+
+/// # Safety
+/// `in_ptr` must be valid for `in_len` bytes when `in_len > 0`; `out_ptr` and `out_len` must be
+/// writable. Returns 0 on success or an errno (output untouched).
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_gzip_compress(
+    in_ptr: *const u8,
+    in_len: usize,
+    level: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let data = unsafe { bytes_from_raw(in_ptr, in_len) };
+    match gzip_compress(data, level) {
+        (true, v, _) => unsafe { write_out_buf(&v, out_ptr, out_len) },
+        (false, _, e) => e as i32,
+    }
+}
+
+/// # Safety
+/// As [`binaric_rt_gzip_compress`].
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_gzip_decompress(
+    in_ptr: *const u8,
+    in_len: usize,
+    max_out: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let data = unsafe { bytes_from_raw(in_ptr, in_len) };
+    match gzip_decompress(data, max_out) {
+        (true, v, _) => unsafe { write_out_buf(&v, out_ptr, out_len) },
+        (false, _, e) => e as i32,
+    }
+}
+
 /// # Safety
 /// `ptr` must have been allocated by this crate with length `len` or be null/`len == 0`.
 #[no_mangle]

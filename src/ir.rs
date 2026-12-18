@@ -1732,7 +1732,23 @@ pub enum BedrockId {
     RxDupOf(Carry),
     /// v0.15: the total destructor (`/2`) beside a `Destroy` contract (27 contracts).
     Total(TotalClose),
+    /// v0.16: `fs_stat/2`, `fs_stat` plus an epoch-ms mtime (wire op 137).
+    FsStatV2,
+    /// v0.16: `conn_peer_addr`, the remote address of a connection (wire op 138).
+    ConnPeerAddr,
+    /// v0.16: pure `gzip_compress` (wire op 139).
+    GzipCompress,
+    /// v0.16: pure `gzip_decompress` with a mandatory output cap (wire op 140).
+    GzipDecompress,
 }
+
+/// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
+pub const V016_BEDROCKS: [BedrockId; 4] = [
+    BedrockId::FsStatV2,
+    BedrockId::ConnPeerAddr,
+    BedrockId::GzipCompress,
+    BedrockId::GzipDecompress,
+];
 
 /// Every unparameterized contract, in declaration order; [`BedrockId::ALL`] appends the
 /// carrying family.
@@ -1820,7 +1836,7 @@ const BEDROCK_BASE: &[BedrockId] = &[
     BedrockId::ChanSendAfter,
 ];
 
-const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36 + 6 + TotalClose::COUNT;
+const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36 + 6 + TotalClose::COUNT + 4;
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -1850,6 +1866,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = BedrockId::Total(TotalClose::ALL[t]);
         i += 1;
         t += 1;
+    }
+    let mut v = 0;
+    while v < V016_BEDROCKS.len() {
+        out[i] = V016_BEDROCKS[v];
+        i += 1;
+        v += 1;
     }
     out
 }
@@ -1945,6 +1967,10 @@ impl BedrockId {
             BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].0,
             BedrockId::RxDupOf(c) => RX_DUP_CARRY_NAMES[c.index()].0,
             BedrockId::Total(t) => t.name(),
+            BedrockId::FsStatV2 => "fs_stat/2",
+            BedrockId::ConnPeerAddr => "conn_peer_addr",
+            BedrockId::GzipCompress => "gzip_compress",
+            BedrockId::GzipDecompress => "gzip_decompress",
         }
     }
 
@@ -2045,6 +2071,10 @@ impl BedrockId {
             BedrockId::ChanCarry(op, c) => CHAN_CARRY_NAMES[c.index()][op.index()].1,
             BedrockId::RxDupOf(c) => RX_DUP_CARRY_NAMES[c.index()].1,
             BedrockId::Total(t) => t.contract_id(),
+            BedrockId::FsStatV2 => "binaric.fs.stat/2",
+            BedrockId::ConnPeerAddr => "binaric.conn.peer_addr/1",
+            BedrockId::GzipCompress => "binaric.compress.gzip_compress/1",
+            BedrockId::GzipDecompress => "binaric.compress.gzip_decompress/1",
         }
     }
 
@@ -2072,6 +2102,10 @@ impl BedrockId {
             | BedrockId::FsWrite
             | BedrockId::FsSync
             | BedrockId::FsStat
+            | BedrockId::FsStatV2
+            | BedrockId::ConnPeerAddr
+            | BedrockId::GzipCompress
+            | BedrockId::GzipDecompress
             | BedrockId::FsList
             | BedrockId::FsRemove
             | BedrockId::FsRename
@@ -2394,6 +2428,9 @@ impl BedrockId {
             },
             BedrockId::RxDupOf(c) => vec![Type::Cap(ResourceId::RxOf(*c))],
             BedrockId::Total(t) => vec![Type::Cap(t.target())],
+            BedrockId::FsStatV2 => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
+            BedrockId::ConnPeerAddr => vec![Type::Cap(ResourceId::Conn)],
+            BedrockId::GzipCompress | BedrockId::GzipDecompress => vec![Type::Bytes, Type::I64],
         }
     }
 
@@ -2641,6 +2678,24 @@ impl BedrockId {
                 open_sum(ResourceId::RxOf(*c)),
             ],
             BedrockId::Total(_) => vec![Type::Bool, Type::I64],
+            BedrockId::FsStatV2 => vec![
+                Type::Cap(ResourceId::FsRoot),
+                Type::Bool,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::ConnPeerAddr => vec![
+                Type::Cap(ResourceId::Conn),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::GzipCompress | BedrockId::GzipDecompress => {
+                vec![Type::Bool, Type::Bytes, Type::I64]
+            }
         }
     }
 
@@ -2666,6 +2721,7 @@ impl BedrockId {
             | BedrockId::FsSync
             | BedrockId::FsClose
             | BedrockId::FsStat
+            | BedrockId::FsStatV2
             | BedrockId::FsList
             | BedrockId::FsRemove
             | BedrockId::FsRename
@@ -2680,6 +2736,7 @@ impl BedrockId {
             | BedrockId::ConnRead
             | BedrockId::ConnWrite
             | BedrockId::ConnClose
+            | BedrockId::ConnPeerAddr
             | BedrockId::ListenerClose
             | BedrockId::UdpSend
             | BedrockId::UdpRecv => EffectMask::NET,
@@ -2729,6 +2786,8 @@ impl BedrockId {
             BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => EffectMask::SCHED,
             // v0.15: a total destructor has the effects of its `/1` contract.
             BedrockId::Total(t) => t.base().effect(),
+            // v0.16: compression is pure computation over its inputs.
+            BedrockId::GzipCompress | BedrockId::GzipDecompress => EffectMask::PURE,
         }
     }
 

@@ -24,6 +24,18 @@ const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
 const ELOOP: i64 = 40;
 
+/// Modification time as signed Unix epoch milliseconds (0 when the platform has none).
+fn mtime_epoch_ms(m: &std::fs::Metadata) -> i64 {
+    use std::time::UNIX_EPOCH;
+    match m.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+            Err(e) => i64::try_from(e.duration().as_millis()).map_or(i64::MIN, |v| -v),
+        },
+        Err(_) => 0,
+    }
+}
+
 fn errno_of(err: &std::io::Error) -> i64 {
     err.raw_os_error().map(i64::from).unwrap_or(EINVAL)
 }
@@ -2183,6 +2195,38 @@ impl HostEnv for OsHost {
         }
     }
 
+    fn fs_stat_v2(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64, i64, i64, i64) {
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
+            Err(e) => return (false, 0, 0, 0, e),
+        };
+        let rel = if path.is_empty() {
+            ".".to_string()
+        } else {
+            match validate_rel(path) {
+                Ok(v) => v,
+                Err(e) => return (false, 0, 0, 0, e),
+            }
+        };
+        let target = match resolve_no_symlinks(&root, &rel) {
+            Ok(p) => p,
+            Err(e) => return (false, 0, 0, 0, e),
+        };
+        match std::fs::metadata(&target) {
+            Ok(m) => {
+                let (size, kind) = if m.is_file() {
+                    (m.len() as i64, 1)
+                } else if m.is_dir() {
+                    (0, 2)
+                } else {
+                    (0, 3)
+                };
+                (true, size, kind, mtime_epoch_ms(&m), 0)
+            }
+            Err(e) => (false, 0, 0, 0, errno_of(&e)),
+        }
+    }
+
     fn fs_list(&mut self, root_tok: u64, path: &[u8]) -> (bool, Vec<u8>, i64) {
         let root = match self.root_path(root_tok) {
             Ok(p) => p.to_path_buf(),
@@ -2439,6 +2483,21 @@ impl HostEnv for OsHost {
                 (true, buf, 0)
             }
             Err(e) => (false, Vec::new(), errno_of(&e)),
+        }
+    }
+
+    fn conn_peer_addr(&mut self, conn_tok: u64) -> (bool, Vec<u8>, i64, i64) {
+        let Some(stream) = self.conns.get(&conn_tok) else {
+            return (false, Vec::new(), 0, 9);
+        };
+        match stream.peer_addr() {
+            Ok(a) => (
+                true,
+                a.ip().to_string().into_bytes(),
+                i64::from(a.port()),
+                0,
+            ),
+            Err(e) => (false, Vec::new(), 0, errno_of(&e)),
         }
     }
 

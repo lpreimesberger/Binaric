@@ -386,6 +386,28 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         );
     }
 
+    if allowed(EffectMask::CLOCK, filter) {
+        out.push_str(
+            "Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`), or the pinned value when the run was given `--clock-ms <ms>`. It is the same scale as the `mtime_ms` that `fs_stat/2` returns, so the two can be compared directly.\n\n",
+        );
+    }
+
+    if allowed(EffectMask::FS, filter) {
+        out.push_str(
+            "`fs_stat/2` (surface spelling `fs_stat/2`; bare `fs_stat` stays the `/1` contract): `(cap fs_root, path bytes) -> (cap fs_root, ok bool, size i64, kind i64, mtime_ms i64, err i64)`. `kind` is `1` file, `2` directory, `3` other. `mtime_ms` is the modification time in Unix epoch milliseconds (signed, `0` on error). Same containment rules as `fs_stat` (relative, symlink-free; errno `18` for absolute or escaping paths, `2` for a missing path).\n\n",
+        );
+    }
+
+    if allowed(EffectMask::NET, filter) {
+        out.push_str(
+            "`conn_peer_addr`: `(cap conn) -> (cap conn, ok bool, ip bytes, port i64, err i64)`. `ip` is the remote IP as text (`127.0.0.1`, `::1`) and `port` the remote port; it works on accepted and outbound connections. An invalid or closed connection gives `(conn, false, empty bytes, 0, 9)`.\n\n",
+        );
+    }
+
+    out.push_str(
+        "Gzip (pure, no capability): `gzip_compress` is `(data bytes, level i64) -> (ok bool, gz bytes, err i64)`; `level` must be `0..=9` (else errno `22`) and the output is deterministic (header mtime 0, fixed OS byte), so equal inputs give equal bytes on every engine. `gzip_decompress` is `(gz bytes, max_out i64) -> (ok bool, data bytes, err i64)`; `max_out` is mandatory and must be `0..=67108864` (64 MiB), else errno `22`. Output larger than `max_out` returns `(false, empty bytes, 27)` (`EFBIG`), so a zip bomb is cut off at the cap. Corrupt, truncated or CRC-bad input, or any bytes after the first gzip member, return `(false, empty bytes, 22)` (`EINVAL`): only a single member is accepted.\n\n",
+    );
+
     if allowed(EffectMask::NET.union(EffectMask::CRYPTO), filter) {
         out.push_str(
             "TLS (`tls_*`): `tls_accept` and `tls_connect` return both `(cap conn)` and `(cap tls)` as independent capability chains; closing `(cap conn)` while `(cap tls)` is live tears down the session (`EBUSY`), so use `seq` to order `conn_close/2` after `tls_close/2` (`((%ok1 %conn2) (seq %tls_ok %conn))`). For Binaric's own TLS client (`webpki`), `--tls-ca` must be a CA cert (`CA:TRUE`) that signed a separate leaf cert with matching SAN — a raw self-signed leaf passed as `--tls-ca` fails with `EPROTO`.\n\n",

@@ -158,6 +158,11 @@ pub enum BedrockExtOp {
     TotalKeyDestroyEd25519 = 134,
     TotalKeyDestroyAes256Gcm = 135,
     TotalKeyDestroyHmacSha256 = 136,
+    /// v0.16 additive bedrocks.
+    FsStatV2 = 137,
+    ConnPeerAddr = 138,
+    GzipCompress = 139,
+    GzipDecompress = 140,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -315,6 +320,10 @@ impl BedrockExtOp {
             103 => Some(Self::RxDup),
             104..=109 => Some(RX_DUP_EXT_OPS[(b - BIRC_OP_RX_DUP_CARRY_BASE) as usize]),
             110..=136 => Some(TOTAL_EXT_OPS[(b - BIRC_OP_TOTAL_CLOSE_BASE) as usize]),
+            137 => Some(Self::FsStatV2),
+            138 => Some(Self::ConnPeerAddr),
+            139 => Some(Self::GzipCompress),
+            140 => Some(Self::GzipDecompress),
             _ => None,
         }
     }
@@ -392,6 +401,10 @@ impl BedrockExtOp {
             BedrockId::RxDup => Some(Self::RxDup),
             BedrockId::RxDupOf(c) => Some(RX_DUP_EXT_OPS[c.index()]),
             BedrockId::Total(t) => Some(TOTAL_EXT_OPS[t.index()]),
+            BedrockId::FsStatV2 => Some(Self::FsStatV2),
+            BedrockId::ConnPeerAddr => Some(Self::ConnPeerAddr),
+            BedrockId::GzipCompress => Some(Self::GzipCompress),
+            BedrockId::GzipDecompress => Some(Self::GzipDecompress),
             _ => None,
         }
     }
@@ -499,6 +512,10 @@ impl BedrockExtOp {
             Self::TotalKeyDestroyEd25519 => BedrockId::Total(TotalClose::KeyEd25519),
             Self::TotalKeyDestroyAes256Gcm => BedrockId::Total(TotalClose::KeyAes256Gcm),
             Self::TotalKeyDestroyHmacSha256 => BedrockId::Total(TotalClose::KeyHmacSha256),
+            Self::FsStatV2 => BedrockId::FsStatV2,
+            Self::ConnPeerAddr => BedrockId::ConnPeerAddr,
+            Self::GzipCompress => BedrockId::GzipCompress,
+            Self::GzipDecompress => BedrockId::GzipDecompress,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4270,6 +4287,58 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[2], Value::I64(sz), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(kind), image, pc)?;
             write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsStatV2 => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsStatV2")?;
+            check_live(tracker, ResourceId::FsRoot, rtok)?;
+            let path = read_bytes(regs, inputs[1], image, pc, "FsStatV2 path")?;
+            let (ok, sz, kind, mtime_ms, err) = host.fs_stat_v2(rtok, &path);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: rtok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(sz), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(kind), image, pc)?;
+            write_reg(regs, outputs[4], Value::I64(mtime_ms), image, pc)?;
+            write_reg(regs, outputs[5], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ConnPeerAddr => {
+            let ctok = read_cap(regs, inputs[0], ResourceId::Conn, image, pc, "ConnPeerAddr")?;
+            check_live(tracker, ResourceId::Conn, ctok)?;
+            let (ok, ip, port, err) = host.conn_peer_addr(ctok);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(ip), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(port), image, pc)?;
+            write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
+        }
+        BedrockId::GzipCompress | BedrockId::GzipDecompress => {
+            let data = read_bytes(regs, inputs[0], image, pc, "Gzip data")?;
+            let param = read_i64(regs, inputs[1], image, pc, "Gzip param")?;
+            let (ok, out, err) = if bid == BedrockId::GzipCompress {
+                binaric_crypto_rt::gzip_compress(&data, param)
+            } else {
+                binaric_crypto_rt::gzip_decompress(&data, param)
+            };
+            write_reg(regs, outputs[0], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[1], Value::Bytes(out), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
         }
         BedrockId::FsList => {
             let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsList")?;

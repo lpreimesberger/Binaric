@@ -389,9 +389,10 @@ fn v11_contract_names_codes_laws_and_effects() {
         assert!(BedrockId::ALL.contains(&id));
     }
 
-    // 79 earlier contracts, the timer, the 36 carrying ones, the 7 rx_dup ones and the 27
-    // v0.15 total destructors (`/2`); every one checks its law.
-    assert_eq!(BedrockId::ALL.len(), 79 + 1 + 36 + 7 + 27);
+    // 79 earlier contracts, the timer, the 36 carrying ones, the 7 rx_dup ones, the 27
+    // v0.15 total destructors (`/2`) and the 4 v0.16 additive bedrocks; every one checks its
+    // law.
+    assert_eq!(BedrockId::ALL.len(), 79 + 1 + 36 + 7 + 27 + 4);
     for &id in BedrockId::ALL {
         id.verify_cap_law();
     }

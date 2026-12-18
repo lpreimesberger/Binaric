@@ -115,6 +115,8 @@ extern void binaric_rt_free(uint8_t *ptr, size_t len);
 extern void binaric_rt_vault_cleanup(void);
 extern int32_t binaric_rt_random_bytes(int64_t len, uint8_t **out_ptr, size_t *out_len);
 extern int32_t binaric_rt_sha256(const uint8_t *in_ptr, size_t in_len, uint8_t **out_ptr, size_t *out_len);
+extern int32_t binaric_rt_gzip_compress(const uint8_t *in_ptr, size_t in_len, int64_t level, uint8_t **out_ptr, size_t *out_len);
+extern int32_t binaric_rt_gzip_decompress(const uint8_t *in_ptr, size_t in_len, int64_t max_out, uint8_t **out_ptr, size_t *out_len);
 extern int32_t binaric_rt_keygen_mldsa87(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
 extern int32_t binaric_rt_sign_mldsa87(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
 extern int64_t binaric_rt_verify_mldsa87(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *sig_ptr, size_t sig_len);
@@ -1280,6 +1282,62 @@ int64_t binaric_fs_stat(int64_t rtok, const BinaricBytes *path, int64_t *out_ok,
     return rtok;
 }
 
+int64_t binaric_fs_stat2(int64_t rtok, const BinaricBytes *path, int64_t *out_ok, int64_t *out_sz, int64_t *out_kind, int64_t *out_mtime, int64_t *out_err) {
+    int idx = binaric_cap_require(BINARIC_RES_FS_ROOT, rtok);
+    int dirfd = g_caps[idx].fd;
+    *out_ok = 0; *out_sz = 0; *out_kind = 0; *out_mtime = 0;
+    if (dirfd < 0) { *out_err = g_caps[idx].err ? g_caps[idx].err : 2; return rtok; }
+    int err = 22;
+    size_t plen = 0u;
+    char *cpath = binaric_cstr_from_bytes(path, &plen, &err);
+    if (!cpath) { *out_err = err; return rtok; }
+    const char *rel = plen == 0u ? "." : cpath;
+    int fd = binaric_open_beneath_cstr(dirfd, rel, (uint64_t)(O_PATH | O_NOFOLLOW), 0ULL, &err);
+    free(cpath);
+    if (fd < 0) { *out_err = err; return rtok; }
+    struct stat st;
+    errno = 0;
+    int rc = fstat(fd, &st);
+    int ferr = errno ? errno : 5;
+    close(fd);
+    if (rc != 0) { *out_err = ferr; return rtok; }
+    *out_ok = 1;
+    if (S_ISREG(st.st_mode)) { *out_sz = (int64_t)st.st_size; *out_kind = 1; }
+    else if (S_ISDIR(st.st_mode)) { *out_sz = 0; *out_kind = 2; }
+    else { *out_sz = 0; *out_kind = 3; }
+    *out_mtime = (int64_t)st.st_mtim.tv_sec * 1000 + (int64_t)(st.st_mtim.tv_nsec / 1000000);
+    *out_err = 0;
+    return rtok;
+}
+
+int64_t binaric_conn_peer_addr(int64_t ctok, int64_t *out_ok, const BinaricBytes **out_ip, int64_t *out_port, int64_t *out_err) {
+    int idx = binaric_cap_require(BINARIC_RES_CONN, ctok);
+    int fd = g_caps[idx].fd;
+    *out_ok = 0; *out_ip = &g_empty_bytes; *out_port = 0; *out_err = 9;
+    if (fd < 0) { return ctok; }
+    struct sockaddr_storage ss;
+    socklen_t sl = (socklen_t)sizeof(ss);
+    errno = 0;
+    if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) { *out_err = (int64_t)(errno ? errno : 5); return ctok; }
+    char buf[INET6_ADDRSTRLEN + 1];
+    const char *txt = NULL;
+    int64_t port = 0;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)&ss;
+        txt = inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf));
+        port = (int64_t)ntohs(a->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)&ss;
+        txt = inet_ntop(AF_INET6, &a->sin6_addr, buf, sizeof(buf));
+        port = (int64_t)ntohs(a->sin6_port);
+    } else { *out_err = 97; return ctok; }
+    if (!txt) { *out_err = (int64_t)(errno ? errno : 5); return ctok; }
+    const BinaricBytes *res = binaric_bytes_alloc_copy((const uint8_t *)txt, strlen(txt));
+    if (!res) { *out_err = 12; return ctok; }
+    *out_ok = 1; *out_ip = res; *out_port = port; *out_err = 0;
+    return ctok;
+}
+
 int64_t binaric_fs_list(int64_t rtok, const BinaricBytes *path, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
     int idx = binaric_cap_require(BINARIC_RES_FS_ROOT, rtok);
     int dirfd = g_caps[idx].fd;
@@ -1880,6 +1938,34 @@ const BinaricBytes *binaric_crypto_sha256(const BinaricBytes *data) {
     int copy_err = 0;
     const BinaricBytes *res = binaric_bytes_from_rt_buf(raw, raw_len, &copy_err);
     return copy_err == 0 ? res : &g_empty_bytes;
+}
+
+static void binaric_gzip_run(int decompress, const BinaricBytes *data, int64_t param, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
+    *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 22;
+    if (data && data->len < 0) { return; }
+    size_t in_len = 0u;
+    const uint8_t *in_ptr = binaric_crypto_bytes_ptr(data, &in_len);
+    uint8_t *raw = NULL;
+    size_t raw_len = 0u;
+    int32_t rc = decompress ? binaric_rt_gzip_decompress(in_ptr, in_len, param, &raw, &raw_len)
+                            : binaric_rt_gzip_compress(in_ptr, in_len, param, &raw, &raw_len);
+    if (rc != 0) {
+        if (raw) { binaric_rt_free(raw, raw_len); }
+        *out_err = (int64_t)rc;
+        return;
+    }
+    int copy_err = 0;
+    const BinaricBytes *res = binaric_bytes_from_rt_buf(raw, raw_len, &copy_err);
+    if (copy_err != 0) { *out_err = (int64_t)copy_err; return; }
+    *out_ok = 1; *out_data = res; *out_err = 0;
+}
+
+void binaric_gzip_compress(const BinaricBytes *data, int64_t level, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
+    binaric_gzip_run(0, data, level, out_ok, out_data, out_err);
+}
+
+void binaric_gzip_decompress(const BinaricBytes *data, int64_t max_out, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
+    binaric_gzip_run(1, data, max_out, out_ok, out_data, out_err);
 }
 
 int64_t binaric_crypto_keygen_mldsa87(int64_t rtok, const BinaricSum **out_sum) {

@@ -388,6 +388,27 @@ A small data file per board maps instances to silicon and marks what may never b
 
 **BIRC wire impact:** shipped in v0.7a as `(family: u8, param: u16)` under `FLAG_PARAM_CAPS`; programs without parameterized caps keep their old encoding and hashes.
 
+### § v0.16 additive bedrocks
+
+Four strictly additive contracts for HTTP-server style programs. No existing contract signature, contract id, canonical hash or wire opcode (0..=136) changes; `HASH_FORMAT_VERSION` stays 3. New wire ops are 137..=140, and the contract table grows append-only (the Stage 0 oracle sees only new rows).
+
+| Surface name | Contract id | Op | Effect | Law | Signature |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `fs_stat/2` | `binaric.fs.stat/2` | 137 | `FS` | `Preserve` | `(Cap<FsRoot>, Bytes path) -> (Cap<FsRoot>, Bool ok, I64 size, I64 kind, I64 mtime_ms, I64 err)` |
+| `conn_peer_addr` | `binaric.conn.peer_addr/1` | 138 | `NET` | `Preserve` | `(Cap<Conn>) -> (Cap<Conn>, Bool ok, Bytes ip, I64 port, I64 err)` |
+| `gzip_compress` | `binaric.compress.gzip_compress/1` | 139 | pure | `Preserve` (no cap) | `(Bytes data, I64 level) -> (Bool ok, Bytes gz, I64 err)` |
+| `gzip_decompress` | `binaric.compress.gzip_decompress/1` | 140 | pure | `Preserve` (no cap) | `(Bytes gz, I64 max_out) -> (Bool ok, Bytes data, I64 err)` |
+
+**`fs_stat/2`.** Everything `fs_stat` does, plus `mtime_ms`: the modification time as **signed Unix epoch milliseconds** (`tv_sec * 1000 + tv_nsec / 1_000_000`; `0` on error). `kind` is `1` file, `2` directory, `3` other. Same rooted, symlink-free, relative-path containment as `fs_stat`: an absolute path, a `..` escape or a symlink component is `errno 18` (`EXDEV`), a missing entry is `2`. The surface spelling is `fs_stat/2` (as `fs_close/2`); bare `fs_stat` stays `/1` and is untouched. `RecordingHost` has no clock, so its virtual files report `mtime_ms = 0`.
+
+**`conn_peer_addr`.** The remote address of a connection, accepted or outbound: `ip` is `SocketAddr::ip().to_string()` as UTF-8 (`127.0.0.1`, `::1`; native: `getpeername` + `inet_ntop`), `port` the remote port. A closed or unknown token is `(conn, false, b"", 0, 9)` (`EBADF`). The cap is returned unchanged. `RecordingHost` reports `127.0.0.1` port `0` for every live virtual connection.
+
+**`gzip_compress`.** `level` must be in `0..=9`, else `(false, b"", 22)`. The output is deterministic: header mtime 0, OS byte 255, no name or comment (`GzBuilder::new().mtime(0).operating_system(255)`), so the same input and level give the same bytes on every engine.
+
+**`gzip_decompress`.** `max_out` is mandatory and must be in `0..=64 MiB`, else `(false, b"", 22)`. The decoder reads at most `max_out + 1` bytes into a buffer that grows with the data (never pre-sized from `max_out` or from the stream); more than `max_out` bytes is `(false, b"", 27)` (`EFBIG`), so a zip bomb costs at most `max_out + 1` bytes and is rejected early. A corrupt, truncated or CRC/length-mismatched stream is `22`. **Single member only:** if bytes remain after the first gzip member decodes, the result is `(false, b"", 22)`; concatenated members are rejected, not concatenated.
+
+**One implementation.** Both gzip contracts are `pub fn gzip_compress` / `gzip_decompress` in `crates/binaric-crypto-rt` (`flate2` with the pure-Rust `rust_backend`, no C zlib). The interpreter, the BIRC VM and `binaric-embed` (with its `gzip` feature, i.e. std host builds) call that code, and the LLVM shim reaches it through two `extern "C"` shims, so every engine produces identical bytes. Native code that uses gzip links `libbinaric_crypto_rt` exactly as the crypto contracts do. The `no_std` MCU build of `binaric-embed` (no `gzip` feature) decodes ops 137..=140 and answers the two gzip ops with `(false, b"", 38)` (`ENOSYS`); `fs_stat/2` and `conn_peer_addr` reach the host trait, whose default answers `ENOSYS`.
+
 ---
 
 ## 4. Pure Services: Not Bedrock

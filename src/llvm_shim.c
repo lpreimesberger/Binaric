@@ -1338,6 +1338,47 @@ int64_t binaric_conn_peer_addr(int64_t ctok, int64_t *out_ok, const BinaricBytes
     return ctok;
 }
 
+static int binaric_conn_io_errno(int err) {
+    if (err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT) {
+        return 110;
+    }
+    return err ? err : 5;
+}
+
+int64_t binaric_conn_set_timeouts(int64_t ctok, int64_t read_ms, int64_t write_ms, int64_t *out_ok, int64_t *out_err) {
+    int idx = binaric_cap_require(BINARIC_RES_CONN, ctok);
+    int fd = g_caps[idx].fd;
+    if (read_ms < 0 || read_ms > 86400000 || write_ms < 0 || write_ms > 86400000) {
+        *out_ok = 0; *out_err = 22; return ctok;
+    }
+    if (fd < 0) {
+        *out_ok = 0; *out_err = 9; return ctok;
+    }
+    struct timeval prev_rt;
+    socklen_t prev_rt_len = (socklen_t)sizeof(prev_rt);
+    int have_prev = (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &prev_rt, &prev_rt_len) == 0);
+    struct timeval rt;
+    rt.tv_sec = (time_t)(read_ms / 1000);
+    rt.tv_usec = (suseconds_t)((read_ms % 1000) * 1000);
+    errno = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rt, (socklen_t)sizeof(rt)) != 0) {
+        *out_ok = 0; *out_err = (int64_t)(errno ? errno : 5); return ctok;
+    }
+    struct timeval wt;
+    wt.tv_sec = (time_t)(write_ms / 1000);
+    wt.tv_usec = (suseconds_t)((write_ms % 1000) * 1000);
+    errno = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wt, (socklen_t)sizeof(wt)) != 0) {
+        int err = errno ? errno : 5;
+        if (have_prev) {
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &prev_rt, prev_rt_len);
+        }
+        *out_ok = 0; *out_err = (int64_t)err; return ctok;
+    }
+    *out_ok = 1; *out_err = 0;
+    return ctok;
+}
+
 int64_t binaric_fs_list(int64_t rtok, const BinaricBytes *path, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
     int idx = binaric_cap_require(BINARIC_RES_FS_ROOT, rtok);
     int dirfd = g_caps[idx].fd;
@@ -1727,7 +1768,7 @@ int64_t binaric_conn_read(int64_t ctok, int64_t max_len, int64_t *out_ok, const 
     if (!buf) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 12; return ctok; }
     errno = 0;
     ssize_t n = read(fd, buf, cap);
-    if (n < 0) { int err = errno ? errno : 5; free(buf); *out_ok = 0; *out_data = &g_empty_bytes; *out_err = err; return ctok; }
+    if (n < 0) { int err = binaric_conn_io_errno(errno); free(buf); *out_ok = 0; *out_data = &g_empty_bytes; *out_err = err; return ctok; }
     const BinaricBytes *res = binaric_bytes_alloc_copy(buf, (size_t)n);
     free(buf);
     if (!res) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 12; return ctok; }
@@ -1744,7 +1785,7 @@ int64_t binaric_conn_write(int64_t ctok, const BinaricBytes *data, int64_t *out_
     errno = 0;
     const void *ptr = (b->len > 0 && b->data) ? (const void *)b->data : (const void *)g_empty_byte;
     ssize_t n = write(fd, ptr, (size_t)b->len);
-    if (n < 0) { *out_ok = 0; *out_val = (int64_t)(errno ? errno : 5); return ctok; }
+    if (n < 0) { *out_ok = 0; *out_val = (int64_t)binaric_conn_io_errno(errno); return ctok; }
     *out_ok = 1; *out_val = (int64_t)n;
     return ctok;
 }

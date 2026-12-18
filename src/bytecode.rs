@@ -163,6 +163,8 @@ pub enum BedrockExtOp {
     ConnPeerAddr = 138,
     GzipCompress = 139,
     GzipDecompress = 140,
+    /// v0.17 additive bedrock.
+    ConnSetTimeouts = 141,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -324,6 +326,7 @@ impl BedrockExtOp {
             138 => Some(Self::ConnPeerAddr),
             139 => Some(Self::GzipCompress),
             140 => Some(Self::GzipDecompress),
+            141 => Some(Self::ConnSetTimeouts),
             _ => None,
         }
     }
@@ -405,6 +408,7 @@ impl BedrockExtOp {
             BedrockId::ConnPeerAddr => Some(Self::ConnPeerAddr),
             BedrockId::GzipCompress => Some(Self::GzipCompress),
             BedrockId::GzipDecompress => Some(Self::GzipDecompress),
+            BedrockId::ConnSetTimeouts => Some(Self::ConnSetTimeouts),
             _ => None,
         }
     }
@@ -516,6 +520,7 @@ impl BedrockExtOp {
             Self::ConnPeerAddr => BedrockId::ConnPeerAddr,
             Self::GzipCompress => BedrockId::GzipCompress,
             Self::GzipDecompress => BedrockId::GzipDecompress,
+            Self::ConnSetTimeouts => BedrockId::ConnSetTimeouts,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4327,6 +4332,32 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[2], Value::Bytes(ip), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(port), image, pc)?;
             write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ConnSetTimeouts => {
+            let ctok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::Conn,
+                image,
+                pc,
+                "ConnSetTimeouts",
+            )?;
+            let read_ms = read_i64(regs, inputs[1], image, pc, "ConnSetTimeouts read_ms")?;
+            let write_ms = read_i64(regs, inputs[2], image, pc, "ConnSetTimeouts write_ms")?;
+            check_live(tracker, ResourceId::Conn, ctok)?;
+            let (ok, err) = host.conn_set_timeouts(ctok, read_ms, write_ms);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
         }
         BedrockId::GzipCompress | BedrockId::GzipDecompress => {
             let data = read_bytes(regs, inputs[0], image, pc, "Gzip data")?;

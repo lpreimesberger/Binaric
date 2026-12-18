@@ -145,12 +145,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: c7712a200ca0c598922da613c1c70f16bfc7e17ae5a1a7f596528d6af46bac96
+inventory_stamp: 63429083427c7303931876ae8d8d9e967c96c2c1234eed1e5e78de5a9931c6ec
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-44 primops, 154 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
+44 primops, 155 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -452,6 +452,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.conn.peer_addr/1` | `conn_peer_addr` | `(cap conn)` | `(cap conn) bool bytes i64 i64` | `net` | `preserve` |
 | `binaric.compress.gzip_compress/1` | `gzip_compress` | `bytes i64` | `bool bytes i64` | `[]` | `preserve` |
 | `binaric.compress.gzip_decompress/1` | `gzip_decompress` | `bytes i64` | `bool bytes i64` | `[]` | `preserve` |
+| `binaric.conn.set_timeouts/1` | `conn_set_timeouts` | `(cap conn) i64 i64` | `(cap conn) bool i64` | `net` | `preserve` |
 
 Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error.
 
@@ -460,6 +461,8 @@ Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`
 `fs_stat/2` (surface spelling `fs_stat/2`; bare `fs_stat` stays the `/1` contract): `(cap fs_root, path bytes) -> (cap fs_root, ok bool, size i64, kind i64, mtime_ms i64, err i64)`. `kind` is `1` file, `2` directory, `3` other. `mtime_ms` is the modification time in Unix epoch milliseconds (signed, `0` on error). Same containment rules as `fs_stat` (relative, symlink-free; errno `18` for absolute or escaping paths, `2` for a missing path).
 
 `conn_peer_addr`: `(cap conn) -> (cap conn, ok bool, ip bytes, port i64, err i64)`. `ip` is the remote IP as text (`127.0.0.1`, `::1`) and `port` the remote port; it works on accepted and outbound connections. An invalid or closed connection gives `(conn, false, empty bytes, 0, 9)`.
+
+`conn_set_timeouts`: `(cap conn, read_ms i64, write_ms i64) -> (cap conn, ok bool, err i64)`. Sets per-socket receive and send timeouts (`SO_RCVTIMEO` / `SO_SNDTIMEO`). Both values must be in `0..=86400000` (24 h, else errno `22` without modifying either timeout); `0` clears the timeout (restores blocking mode). Allowed while a TLS session is live on that `conn` (no `EBUSY`). Timeouts return errno `110` (`ETIMEDOUT`) on `conn_read`, `conn_write`, `tls_accept`, `tls_connect`, `tls_read`, and `tls_write`.
 
 Gzip (pure, no capability): `gzip_compress` is `(data bytes, level i64) -> (ok bool, gz bytes, err i64)`; `level` must be `0..=9` (else errno `22`) and the output is deterministic (header mtime 0, fixed OS byte), so equal inputs give equal bytes on every engine. `gzip_decompress` is `(gz bytes, max_out i64) -> (ok bool, data bytes, err i64)`; `max_out` is mandatory and must be `0..=67108864` (64 MiB), else errno `22`. Output larger than `max_out` returns `(false, empty bytes, 27)` (`EFBIG`), so a zip bomb is cut off at the cap. Corrupt, truncated or CRC-bad input, or any bytes after the first gzip member, return `(false, empty bytes, 22)` (`EINVAL`): only a single member is accepted.
 

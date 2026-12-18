@@ -446,6 +446,10 @@ pub trait HostEnv {
     fn conn_peer_addr(&mut self, _conn_tok: u64) -> (bool, Vec<u8>, i64, i64) {
         (false, Vec::new(), 0, 38)
     }
+    /// v0.17 `conn_set_timeouts`: sets read/write timeouts (`0` clears) on a connection; `(ok, err)`.
+    fn conn_set_timeouts(&mut self, _conn_tok: u64, _read_ms: i64, _write_ms: i64) -> (bool, i64) {
+        (false, 38)
+    }
     fn fs_list(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, Vec<u8>, i64) {
         (false, Vec::new(), 38)
     }
@@ -2647,6 +2651,20 @@ impl HostEnv for RecordingHost {
             (true, b"127.0.0.1".to_vec(), 0, 0)
         } else {
             (false, Vec::new(), 0, 9)
+        }
+    }
+
+    /// Deterministic validation for virtual connections: bounds-checks timeouts and token liveness.
+    fn conn_set_timeouts(&mut self, conn_tok: u64, read_ms: i64, write_ms: i64) -> (bool, i64) {
+        if !(0..=crate::ir::MAX_CONN_TIMEOUT_MS).contains(&read_ms)
+            || !(0..=crate::ir::MAX_CONN_TIMEOUT_MS).contains(&write_ms)
+        {
+            return (false, 22);
+        }
+        if self.vnet_conns.contains_key(&conn_tok) {
+            (true, 0)
+        } else {
+            (false, 9)
         }
     }
 
@@ -6001,6 +6019,26 @@ fn eval_bedrock_call(
                 Value::Bool(ok),
                 Value::Bytes(ip),
                 Value::I64(port),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::ConnSetTimeouts => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(
+                    "ConnSetTimeouts expected 3 inputs".into(),
+                ));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Conn, "ConnSetTimeouts")?;
+            let read_ms = extract_i64(&inputs[1], "ConnSetTimeouts", 1)?;
+            let write_ms = extract_i64(&inputs[2], "ConnSetTimeouts", 2)?;
+            tracker.require_live(ResourceId::Conn, ctok)?;
+            let (ok, err) = host.conn_set_timeouts(ctok, read_ms, write_ms);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                Value::Bool(ok),
                 Value::I64(err),
             ])
         }

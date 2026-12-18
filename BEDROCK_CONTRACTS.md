@@ -409,6 +409,20 @@ Four strictly additive contracts for HTTP-server style programs. No existing con
 
 **One implementation.** Both gzip contracts are `pub fn gzip_compress` / `gzip_decompress` in `crates/binaric-crypto-rt` (`flate2` with the pure-Rust `rust_backend`, no C zlib). The interpreter, the BIRC VM and `binaric-embed` (with its `gzip` feature, i.e. std host builds) call that code, and the LLVM shim reaches it through two `extern "C"` shims, so every engine produces identical bytes. Native code that uses gzip links `libbinaric_crypto_rt` exactly as the crypto contracts do. The `no_std` MCU build of `binaric-embed` (no `gzip` feature) decodes ops 137..=140 and answers the two gzip ops with `(false, b"", 38)` (`ENOSYS`); `fs_stat/2` and `conn_peer_addr` reach the host trait, whose default answers `ENOSYS`.
 
+### § v0.17 additive bedrock: `conn_set_timeouts`
+
+Strictly additive. No existing contract signature, contract id, canonical hash or wire opcode (`0..=140`) changes; `HASH_FORMAT_VERSION` stays `3`.
+
+| Surface name | Contract id | Op | Effect | Law | Signature |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `conn_set_timeouts` | `binaric.conn.set_timeouts/1` | 141 | `NET` | `Preserve` | `(Cap<Conn>, I64 read_ms, I64 write_ms) -> (Cap<Conn>, Bool ok, I64 err)` |
+
+- **Semantics & bounds:** Sets `SO_RCVTIMEO` (`read_ms`) and `SO_SNDTIMEO` (`write_ms`) on the underlying TCP socket. Both arguments are validated atomically before modifying socket options: valid values are `0..=86_400_000` (24 h); `0` clears the timeout (restores blocking mode); out-of-range values return `(conn, false, 22)` (`EINVAL`) without changing either timeout. A closed or unknown token returns `(conn, false, 9)` (`EBADF`).
+- **Live TLS sessions:** Allowed while a `Tls` session is live on the connection (no `EBUSY`, matching `conn_peer_addr`), so HTTPS servers can adjust idle/request timeouts mid-session. Applies to `conn_read`, `conn_write`, `tls_accept`, `tls_connect`, `tls_read`, `tls_write`, and `tls_close/2`'s `close_notify` flush on that socket.
+- **Uniform timeout errno:** Blocking TCP reads/writes (`OsHost` and `src/llvm_shim.c`) and TLS (`crates/binaric-crypto-rt/src/tls.rs`) normalize both `WouldBlock` (`EAGAIN`/`EWOULDBLOCK`) and `TimedOut` (`ETIMEDOUT`) to `110` (`ETIMEDOUT`).
+- **Post-timeout TLS cleanup:** When `tls_accept` or `tls_connect` times out, the socket is shut down and `(cap conn)` is returned in `arm 1` so `conn_close/2` cleans up immediately. When `tls_read` or `tls_write` times out, callers should treat the session as finished and close (`tls_close/2`, then `conn_close/2`). Keep `write_ms` bounded so `tls_close/2`'s `close_notify` flush cannot block indefinitely on a stalled peer.
+- **Parity:** `RecordingHost` bounds-checks both arguments and checks virtual connection liveness deterministically. `binaric-embed` decodes wire op `141` and delegates to `EmbedHost::conn_set_timeouts` (defaulting to `(false, 38)` `ENOSYS`).
+
 ---
 
 ## 4. Pure Services: Not Bedrock

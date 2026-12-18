@@ -288,6 +288,8 @@ pub const OP_GZIP_COMPRESS: u8 = 139;
 /// v0.16 pure `gzip_decompress`: `(Bytes, I64 max_out) -> (Bool, Bytes, I64 err)`. Ops
 /// 137-140 always decode; without the `gzip` feature the two gzip ops answer `ENOSYS` (38).
 pub const OP_GZIP_DECOMPRESS: u8 = 140;
+/// v0.17 `conn_set_timeouts`: `(Cap<Conn>, I64 read_ms, I64 write_ms) -> (Cap<Conn>, Bool, I64 err)`.
+pub const OP_CONN_SET_TIMEOUTS: u8 = 141;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -2934,6 +2936,10 @@ pub trait EmbedHost {
     /// v0.16 `conn_peer_addr`: writes the textual IP into `out`; `(ok, written, port, err)`.
     fn conn_peer_addr(&mut self, _conn_tok: u64, _out: &mut [u8]) -> (bool, usize, i64, i64) {
         (false, 0, 0, 38)
+    }
+    /// v0.17 `conn_set_timeouts`: sets per-socket read/write timeouts; `(ok, err)`.
+    fn conn_set_timeouts(&mut self, _conn_tok: u64, _read_ms: i64, _write_ms: i64) -> (bool, i64) {
+        (false, 38)
     }
     fn fs_list(&mut self, _root_tok: u64, _path: &[u8], _out: &mut [u8]) -> (bool, usize, i64) {
         (false, 0, 38)
@@ -5646,6 +5652,12 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             in_len: 2,
             out_len: 3,
             effect: EFFECT_PURE,
+            sum: ExtSumSpec::None,
+        },
+        OP_CONN_SET_TIMEOUTS => BedrockExtSpec {
+            in_len: 3,
+            out_len: 3,
+            effect: EFFECT_NET,
             sum: ExtSumSpec::None,
         },
         other => return Err(EmbedError::BadOpcode(other)),
@@ -8785,6 +8797,32 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[2], ip_slot)?;
             write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(port))?;
             write_slot(scratch, reg_base, nregs, out_regs[4], SlotVal::I64(err))?;
+        }
+        OP_CONN_SET_TIMEOUTS => {
+            let ctok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Conn,
+                pc_u32,
+            )?;
+            let read_ms = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let write_ms = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            ledger.require_live(ResourceId::Conn, ctok)?;
+            let (ok, err) = host.conn_set_timeouts(ctok, read_ms, write_ms);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
         OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS => {
             let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;

@@ -13,6 +13,7 @@ pub const EIO: i64 = 5;
 pub const EINVAL: i64 = 22;
 pub const EPROTO: i64 = 71;
 pub const ECONNRESET: i64 = 104;
+pub const ETIMEDOUT: i64 = 110;
 
 /// Host TLS policy: extra trust roots (on top of Mozilla's) and an optional server identity.
 #[derive(Default)]
@@ -142,6 +143,7 @@ fn errno_of(e: &io::Error) -> i64 {
     match e.kind() {
         io::ErrorKind::UnexpectedEof => ECONNRESET,
         io::ErrorKind::InvalidData => EPROTO,
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ETIMEDOUT,
         _ => {
             if e.get_ref().is_some_and(|i| i.is::<rustls::Error>()) {
                 EPROTO

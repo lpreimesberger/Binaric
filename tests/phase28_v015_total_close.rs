@@ -337,8 +337,8 @@ fn total_contract_table_names_ids_laws_and_wire_ops() {
         assert_eq!(BedrockExtOp::from_u8(110 + i as u8), Some(ext));
         assert_eq!(ext.to_bedrock_id(), id);
     }
-    // 137..=140 are the v0.16 additive bedrocks (tests/phase29_http_bedrocks.rs); 141 is unknown.
-    assert_eq!(BedrockExtOp::from_u8(141), None);
+    // 137..=140 are v0.16 (phase29), 141 is v0.17 conn_set_timeouts (phase30); 142 is unknown.
+    assert_eq!(BedrockExtOp::from_u8(142), None);
     // Spec ids, spot-checked by hand.
     for (name, cid) in [
         ("stream_close/2", "binaric.stream.close/2"),

@@ -3,6 +3,7 @@ use crate::interp::{
 };
 use crate::ir::{
     Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
+    MAX_CONN_TIMEOUT_MS,
 };
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
@@ -23,6 +24,16 @@ const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
 const ELOOP: i64 = 40;
+const ETIMEDOUT: i64 = 110;
+
+/// On blocking TCP sockets, `SO_RCVTIMEO`/`SO_SNDTIMEO` surface as `EAGAIN`/`EWOULDBLOCK`
+/// (`ErrorKind::WouldBlock`) on Linux; normalize both timeout kinds to `ETIMEDOUT` (110).
+fn conn_io_errno(err: &std::io::Error) -> i64 {
+    match err.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ETIMEDOUT,
+        _ => errno_of(err),
+    }
+}
 
 /// Modification time as signed Unix epoch milliseconds (0 when the platform has none).
 fn mtime_epoch_ms(m: &std::fs::Metadata) -> i64 {
@@ -2482,7 +2493,7 @@ impl HostEnv for OsHost {
                 buf.truncate(n);
                 (true, buf, 0)
             }
-            Err(e) => (false, Vec::new(), errno_of(&e)),
+            Err(e) => (false, Vec::new(), conn_io_errno(&e)),
         }
     }
 
@@ -2501,6 +2512,35 @@ impl HostEnv for OsHost {
         }
     }
 
+    /// Allowed while a TLS session is live on `conn_tok` so callers can adjust idle/request
+    /// timeouts mid-session. Validates both bounds atomically before mutating socket options.
+    fn conn_set_timeouts(&mut self, conn_tok: u64, read_ms: i64, write_ms: i64) -> (bool, i64) {
+        if !(0..=MAX_CONN_TIMEOUT_MS).contains(&read_ms)
+            || !(0..=MAX_CONN_TIMEOUT_MS).contains(&write_ms)
+        {
+            return (false, EINVAL);
+        }
+        let Some(stream) = self.conns.get(&conn_tok) else {
+            return (false, 9);
+        };
+        let to_dur = |ms: i64| {
+            if ms == 0 {
+                None
+            } else {
+                Some(Duration::from_millis(ms as u64))
+            }
+        };
+        let prev_read = stream.read_timeout().ok().flatten();
+        if let Err(e) = stream.set_read_timeout(to_dur(read_ms)) {
+            return (false, errno_of(&e));
+        }
+        if let Err(e) = stream.set_write_timeout(to_dur(write_ms)) {
+            let _ = stream.set_read_timeout(prev_read);
+            return (false, errno_of(&e));
+        }
+        (true, 0)
+    }
+
     fn conn_write(&mut self, conn_tok: u64, data: &[u8]) -> (bool, i64) {
         if self.conn_busy(conn_tok) {
             return (false, 16);
@@ -2510,7 +2550,7 @@ impl HostEnv for OsHost {
         };
         match stream.write(data) {
             Ok(n) => (true, n as i64),
-            Err(e) => (false, errno_of(&e)),
+            Err(e) => (false, conn_io_errno(&e)),
         }
     }
 

@@ -1740,6 +1740,8 @@ pub enum BedrockId {
     GzipCompress,
     /// v0.16: pure `gzip_decompress` with a mandatory output cap (wire op 140).
     GzipDecompress,
+    /// v0.17: `conn_set_timeouts`, per-socket read/write timeouts on a connection (wire op 141).
+    ConnSetTimeouts,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -1749,6 +1751,12 @@ pub const V016_BEDROCKS: [BedrockId; 4] = [
     BedrockId::GzipCompress,
     BedrockId::GzipDecompress,
 ];
+
+/// The v0.17 additive bedrocks, appended after [`V016_BEDROCKS`] in [`BedrockId::ALL`].
+pub const V017_BEDROCKS: [BedrockId; 1] = [BedrockId::ConnSetTimeouts];
+
+/// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
+pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
 
 /// Every unparameterized contract, in declaration order; [`BedrockId::ALL`] appends the
 /// carrying family.
@@ -1836,7 +1844,8 @@ const BEDROCK_BASE: &[BedrockId] = &[
     BedrockId::ChanSendAfter,
 ];
 
-const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len() + 36 + 6 + TotalClose::COUNT + 4;
+const BEDROCK_ALL_LEN: usize =
+    BEDROCK_BASE.len() + 36 + 6 + TotalClose::COUNT + V016_BEDROCKS.len() + V017_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -1872,6 +1881,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V016_BEDROCKS[v];
         i += 1;
         v += 1;
+    }
+    let mut v17 = 0;
+    while v17 < V017_BEDROCKS.len() {
+        out[i] = V017_BEDROCKS[v17];
+        i += 1;
+        v17 += 1;
     }
     out
 }
@@ -1971,6 +1986,7 @@ impl BedrockId {
             BedrockId::ConnPeerAddr => "conn_peer_addr",
             BedrockId::GzipCompress => "gzip_compress",
             BedrockId::GzipDecompress => "gzip_decompress",
+            BedrockId::ConnSetTimeouts => "conn_set_timeouts",
         }
     }
 
@@ -2075,6 +2091,7 @@ impl BedrockId {
             BedrockId::ConnPeerAddr => "binaric.conn.peer_addr/1",
             BedrockId::GzipCompress => "binaric.compress.gzip_compress/1",
             BedrockId::GzipDecompress => "binaric.compress.gzip_decompress/1",
+            BedrockId::ConnSetTimeouts => "binaric.conn.set_timeouts/1",
         }
     }
 
@@ -2104,6 +2121,7 @@ impl BedrockId {
             | BedrockId::FsStat
             | BedrockId::FsStatV2
             | BedrockId::ConnPeerAddr
+            | BedrockId::ConnSetTimeouts
             | BedrockId::GzipCompress
             | BedrockId::GzipDecompress
             | BedrockId::FsList
@@ -2430,6 +2448,9 @@ impl BedrockId {
             BedrockId::Total(t) => vec![Type::Cap(t.target())],
             BedrockId::FsStatV2 => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
             BedrockId::ConnPeerAddr => vec![Type::Cap(ResourceId::Conn)],
+            BedrockId::ConnSetTimeouts => {
+                vec![Type::Cap(ResourceId::Conn), Type::I64, Type::I64]
+            }
             BedrockId::GzipCompress | BedrockId::GzipDecompress => vec![Type::Bytes, Type::I64],
         }
     }
@@ -2696,6 +2717,9 @@ impl BedrockId {
             BedrockId::GzipCompress | BedrockId::GzipDecompress => {
                 vec![Type::Bool, Type::Bytes, Type::I64]
             }
+            BedrockId::ConnSetTimeouts => {
+                vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64]
+            }
         }
     }
 
@@ -2737,6 +2761,7 @@ impl BedrockId {
             | BedrockId::ConnWrite
             | BedrockId::ConnClose
             | BedrockId::ConnPeerAddr
+            | BedrockId::ConnSetTimeouts
             | BedrockId::ListenerClose
             | BedrockId::UdpSend
             | BedrockId::UdpRecv => EffectMask::NET,

@@ -308,9 +308,9 @@ fn contract_table_ids_laws_effects_and_wire_ops() {
         BedrockId::GzipDecompress.output_types(),
         vec![Type::Bool, Type::Bytes, Type::I64]
     );
-    // Wire ops 0..=136 are unchanged and 141 is still unknown.
+    // Wire ops 0..=136 are unchanged; 141 is v0.17 conn_set_timeouts (phase30) and 142 is unknown.
     assert!(BedrockExtOp::from_u8(136).is_some());
-    assert!(BedrockExtOp::from_u8(141).is_none());
+    assert!(BedrockExtOp::from_u8(142).is_none());
 }
 
 #[test]

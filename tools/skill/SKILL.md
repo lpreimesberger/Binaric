@@ -145,12 +145,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 63429083427c7303931876ae8d8d9e967c96c2c1234eed1e5e78de5a9931c6ec
+inventory_stamp: adacc7b626fede8373ac5481eed76132541ee404ba1f6b6ff880546f546a0fdb
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-44 primops, 155 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
+44 primops, 157 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -217,6 +217,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `(cap env)` |
 | `(cap proc)` |
 | `(cap child)` |
+| `(cap args)` |
 | `(cap key:ml_dsa_87)` |
 | `(cap key:ed25519)` |
 | `(cap key:aes_256_gcm)` |
@@ -453,10 +454,20 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.compress.gzip_compress/1` | `gzip_compress` | `bytes i64` | `bool bytes i64` | `[]` | `preserve` |
 | `binaric.compress.gzip_decompress/1` | `gzip_decompress` | `bytes i64` | `bool bytes i64` | `[]` | `preserve` |
 | `binaric.conn.set_timeouts/1` | `conn_set_timeouts` | `(cap conn) i64 i64` | `(cap conn) bool i64` | `net` | `preserve` |
+| `binaric.args.count/1` | `args_count` | `(cap args)` | `(cap args) i64` | `io` | `preserve` |
+| `binaric.args.get/1` | `args_get` | `(cap args) i64` | `(cap args) bool bytes` | `io` | `preserve` |
+
+Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
+
+Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--` (stop option parsing), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.
 
 Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error.
 
 Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`), or the pinned value when the run was given `--clock-ms <ms>`. It is the same scale as the `mtime_ms` that `fs_stat/2` returns, so the two can be compared directly.
+
+Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
+
+Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--` (stop option parsing), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.
 
 `fs_stat/2` (surface spelling `fs_stat/2`; bare `fs_stat` stays the `/1` contract): `(cap fs_root, path bytes) -> (cap fs_root, ok bool, size i64, kind i64, mtime_ms i64, err i64)`. `kind` is `1` file, `2` directory, `3` other. `mtime_ms` is the modification time in Unix epoch milliseconds (signed, `0` on error). Same containment rules as `fs_stat` (relative, symlink-free; errno `18` for absolute or escaping paths, `2` for a missing path).
 

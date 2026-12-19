@@ -120,6 +120,8 @@ pub struct ServeConfig {
     pub allow: Option<EffectMask>,
     pub deny: EffectMask,
     pub max_requests: Option<usize>,
+    /// v0.18: read-only program arguments exposed through `Cap<Args>`.
+    pub args: Vec<Vec<u8>>,
 }
 
 impl Default for ServeConfig {
@@ -133,6 +135,7 @@ impl Default for ServeConfig {
             allow: None,
             deny: EffectMask::PURE,
             max_requests: None,
+            args: Vec::new(),
         }
     }
 }
@@ -536,6 +539,7 @@ pub fn init_cloud_demo_store(store: &Store) -> Result<CloudDemoHashes, String> {
 struct CloudHost<'a> {
     kv: &'a mut BTreeMap<String, i64>,
     secrets: &'a BTreeMap<String, String>,
+    args: &'a [Vec<u8>],
     clock_ms: i64,
     lines: Vec<String>,
     http_response: Option<(i64, String)>,
@@ -565,6 +569,17 @@ impl<'a> HostEnv for CloudHost<'a> {
     fn http_respond(&mut self, status: i64, body: &str) {
         self.http_response = Some((status, body.to_string()));
     }
+
+    fn args_count(&mut self, _args_tok: u64) -> i64 {
+        i64::try_from(self.args.len()).unwrap_or(i64::MAX)
+    }
+
+    fn args_get(&mut self, _args_tok: u64, idx: i64) -> Option<Vec<u8>> {
+        if idx < 0 {
+            return None;
+        }
+        self.args.get(idx as usize).cloned()
+    }
 }
 
 pub struct CloudRuntime {
@@ -575,6 +590,7 @@ pub struct CloudRuntime {
     engine: CloudEngine,
     pub kv: BTreeMap<String, i64>,
     pub secrets: BTreeMap<String, String>,
+    pub args: Vec<Vec<u8>>,
     pub fixed_clock_ms: Option<i64>,
 }
 
@@ -599,8 +615,18 @@ impl CloudRuntime {
             engine,
             kv: BTreeMap::new(),
             secrets,
+            args: Vec::new(),
             fixed_clock_ms,
         })
+    }
+
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Vec<u8>>,
+    {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
     }
 
     pub fn cbom(&self) -> &CloudCbom {
@@ -613,6 +639,7 @@ impl CloudRuntime {
         let mut host = CloudHost {
             kv: &mut self.kv,
             secrets: &self.secrets,
+            args: &self.args,
             clock_ms,
             lines: Vec::new(),
             http_response: None,
@@ -923,7 +950,8 @@ pub fn serve_http_on(
         config.engine,
         config.secrets,
         config.fixed_clock_ms,
-    )?;
+    )?
+    .with_args(config.args);
 
     check_policy(runtime.cbom(), config.allow, config.deny)?;
 
@@ -1181,6 +1209,7 @@ mod tests {
                     allow: None,
                     deny: EffectMask::PURE,
                     max_requests: Some(2),
+                    args: Vec::new(),
                 },
             )
         });

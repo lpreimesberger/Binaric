@@ -165,6 +165,9 @@ pub enum BedrockExtOp {
     GzipDecompress = 140,
     /// v0.17 additive bedrock.
     ConnSetTimeouts = 141,
+    /// v0.18 additive bedrocks.
+    ArgsCount = 142,
+    ArgsGet = 143,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -327,6 +330,8 @@ impl BedrockExtOp {
             139 => Some(Self::GzipCompress),
             140 => Some(Self::GzipDecompress),
             141 => Some(Self::ConnSetTimeouts),
+            142 => Some(Self::ArgsCount),
+            143 => Some(Self::ArgsGet),
             _ => None,
         }
     }
@@ -409,6 +414,8 @@ impl BedrockExtOp {
             BedrockId::GzipCompress => Some(Self::GzipCompress),
             BedrockId::GzipDecompress => Some(Self::GzipDecompress),
             BedrockId::ConnSetTimeouts => Some(Self::ConnSetTimeouts),
+            BedrockId::ArgsCount => Some(Self::ArgsCount),
+            BedrockId::ArgsGet => Some(Self::ArgsGet),
             _ => None,
         }
     }
@@ -521,6 +528,8 @@ impl BedrockExtOp {
             Self::GzipCompress => BedrockId::GzipCompress,
             Self::GzipDecompress => BedrockId::GzipDecompress,
             Self::ConnSetTimeouts => BedrockId::ConnSetTimeouts,
+            Self::ArgsCount => BedrockId::ArgsCount,
+            Self::ArgsGet => BedrockId::ArgsGet,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4848,6 +4857,46 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
             write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ArgsCount => {
+            let tok = read_cap(regs, inputs[0], ResourceId::Args, image, pc, "ArgsCount")?;
+            check_live(tracker, ResourceId::Args, tok)?;
+            let n = host.args_count(tok);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Args,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::I64(n), image, pc)?;
+        }
+        BedrockId::ArgsGet => {
+            let tok = read_cap(regs, inputs[0], ResourceId::Args, image, pc, "ArgsGet")?;
+            check_live(tracker, ResourceId::Args, tok)?;
+            let idx = read_i64(regs, inputs[1], image, pc, "ArgsGet idx")?;
+            let value = host.args_get(tok, idx);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Args,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(value.is_some()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(value.unwrap_or_default()),
+                image,
+                pc,
+            )?;
         }
         BedrockId::EnvGet => {
             let etok = read_cap(regs, inputs[0], ResourceId::Env, image, pc, "EnvGet")?;

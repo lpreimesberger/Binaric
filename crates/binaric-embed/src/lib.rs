@@ -290,6 +290,10 @@ pub const OP_GZIP_COMPRESS: u8 = 139;
 pub const OP_GZIP_DECOMPRESS: u8 = 140;
 /// v0.17 `conn_set_timeouts`: `(Cap<Conn>, I64 read_ms, I64 write_ms) -> (Cap<Conn>, Bool, I64 err)`.
 pub const OP_CONN_SET_TIMEOUTS: u8 = 141;
+/// v0.18 `args_count`: `(Cap<Args>) -> (Cap<Args>, I64 count)`.
+pub const OP_ARGS_COUNT: u8 = 142;
+/// v0.18 `args_get`: `(Cap<Args>, I64 idx) -> (Cap<Args>, Bool found, Bytes value)`.
+pub const OP_ARGS_GET: u8 = 143;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -351,6 +355,8 @@ pub enum ResourceId {
     Proc,
     /// One running child process (v0.10; simple wire code 26).
     Child,
+    /// Read-only program arguments (v0.18; simple wire code 27).
+    Args,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -412,6 +418,7 @@ impl ResourceId {
             24 => Ok(Self::Env),
             25 => Ok(Self::Proc),
             26 => Ok(Self::Child),
+            27 => Ok(Self::Args),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -3013,6 +3020,15 @@ pub trait EmbedHost {
     /// v0.9b: task `seq` (spawn number, 0-based per run) failed with `err`. The program's
     /// results are unaffected. Default: no-op.
     fn task_failed(&mut self, _seq: u32, _err: EmbedError) {}
+    /// v0.18 `args_count`: number of program arguments excluding `argv[0]`. Default: `0`.
+    fn args_count(&mut self, _args_tok: u64) -> i64 {
+        0
+    }
+    /// v0.18 `args_get`: copy program argument `idx` into `out` and return its length;
+    /// `None` when out of range or longer than `out`. Default: `None`.
+    fn args_get(&mut self, _args_tok: u64, _idx: i64, _out: &mut [u8]) -> Option<usize> {
+        None
+    }
     /// v0.10 `env_get`: copy the allowlisted variable `name` into `out` and return its
     /// length; `None` when unset, not allowlisted or longer than `out`. Default: `None`.
     fn env_get(&mut self, _env_tok: u64, _name: &[u8], _out: &mut [u8]) -> Option<usize> {
@@ -5658,6 +5674,18 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             in_len: 3,
             out_len: 3,
             effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        OP_ARGS_COUNT => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_IO,
+            sum: ExtSumSpec::None,
+        },
+        OP_ARGS_GET => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_IO,
             sum: ExtSumSpec::None,
         },
         other => return Err(EmbedError::BadOpcode(other)),
@@ -8823,6 +8851,69 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        OP_ARGS_COUNT => {
+            let atok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Args,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Args, atok)?;
+            let n = host.args_count(atok);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Args,
+                    token_id: atok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::I64(n))?;
+        }
+        OP_ARGS_GET => {
+            let atok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Args,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Args, atok)?;
+            let idx = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let off = scratch.str_used;
+            let found = {
+                let (_used, free) = scratch.str_arena.split_at_mut(off);
+                host.args_get(atok, idx, free)
+            };
+            let written = found.unwrap_or(0);
+            if written > scratch.str_limit.saturating_sub(off) {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            let data_slot = finish_arena_bytes(scratch, off, found.is_some(), written);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Args,
+                    token_id: atok,
+                },
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[1],
+                SlotVal::Bool(found.is_some()),
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
         }
         OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS => {
             let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;

@@ -720,6 +720,46 @@ fn lower_region(
                     let _ = writeln!(out, "  {ms_reg} = load i64, ptr %clk{id}_out");
                     vec![cap_reg, ms_reg]
                 }
+                BedrockId::ArgsCount => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ArgsCount expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let cnt_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_args_count(i64 {}, ptr %ac{id}_out)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {cnt_reg} = load i64, ptr %ac{id}_out");
+                    vec![cap_reg, cnt_reg]
+                }
+                BedrockId::ArgsGet => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ArgsGet expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_raw = format!("%ag_ok_raw_{id}");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_args_get(i64 {}, i64 {}, ptr %ag{id}_ok, ptr %ag{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %ag{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load ptr, ptr %ag{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
                 BedrockId::HttpRespond => {
                     if inputs.len() != 3 {
                         return Err(InterpError::RuntimeError(format!(
@@ -2454,6 +2494,13 @@ fn lower_function(
             NodeKind::BedrockCall(BedrockId::ClockNowMs) => {
                 let _ = writeln!(out, "  %clk{id}_out = alloca i64");
             }
+            NodeKind::BedrockCall(BedrockId::ArgsCount) => {
+                let _ = writeln!(out, "  %ac{id}_out = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::ArgsGet) => {
+                let _ = writeln!(out, "  %ag{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %ag{id}_val = alloca ptr");
+            }
             NodeKind::BedrockCall(BedrockId::KvLookup) => {
                 let _ = writeln!(out, "  %kvl{id}_hit = alloca i64");
                 let _ = writeln!(out, "  %kvl{id}_val = alloca i64");
@@ -3444,6 +3491,8 @@ pub fn emit_llvm_module_with_options(
     let _ = writeln!(ir_text, "declare ptr @binaric_i64_to_str(i64)");
     let _ = writeln!(ir_text, "declare i64 @binaric_secret_get(i64, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_clock_now_ms(i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_args_count(i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_args_get(i64, i64, ptr, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_http_respond(i64, i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_bytes_eq(ptr, ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_bytes_concat(ptr, ptr)");
@@ -3766,6 +3815,7 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Sched => 25,
         ResourceId::Tx => 26,
         ResourceId::Rx => 27,
+        ResourceId::Args => 31,
         // Unreachable in practice: emission rejects environment and process caps up front.
         ResourceId::Env => 28,
         ResourceId::Proc => 29,
@@ -4003,6 +4053,26 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
 
     let has_sum_arg = body.args.iter().any(|ty| matches!(ty, Type::Sum(_)));
     let has_linear_results = body.results.iter().any(Type::is_linear);
+    let has_args_cap = body
+        .args
+        .iter()
+        .any(|ty| matches!(ty, Type::Cap(ResourceId::Args)));
+    let mut sig_parts: Vec<&'static str> =
+        Vec::with_capacity(non_cap_args + usize::from(has_args_cap));
+    for ty in &body.args {
+        match ty {
+            Type::I64 => sig_parts.push("<i64>"),
+            Type::Bool => sig_parts.push("<bool>"),
+            Type::Str => sig_parts.push("<str>"),
+            Type::Bytes => sig_parts.push("<bytes>"),
+            Type::Sum(_) => sig_parts.push("<sum>"),
+            Type::Cap(_) | Type::Buf => {}
+        }
+    }
+    if has_args_cap {
+        sig_parts.push("[program-args...]");
+    }
+    let sig_hint = sig_parts.join(" ");
 
     let mut c = String::new();
     if enable_crypto_rt {
@@ -4010,11 +4080,13 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
     }
     c.push_str(include_str!("llvm_shim.c"));
     let _ = writeln!(c, "int main(int argc, char **argv) {{");
-    let _ = writeln!(c, "    (void)argc;");
-    let _ = writeln!(c, "    (void)argv;");
-    let _ = writeln!(c, "    binaric_cap_init();");
-    let _ = writeln!(c, "    if (0) {{ binaric_arena_free_all(); }}");
     if has_sum_arg {
+        let _ = writeln!(c, "    (void)argc;");
+        let _ = writeln!(c, "    (void)argv;");
+        let _ = writeln!(
+            c,
+            "    if (0) {{ binaric_cap_init(); (void)binaric_cap_verify_exit(NULL, NULL, 0); binaric_sched_root_done_and_wait(); binaric_arena_free_all(); }}"
+        );
         let _ = writeln!(
             c,
             "    fprintf(stderr, \"sum arguments are not supported via CLI\\n\");"
@@ -4023,20 +4095,24 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
         let _ = writeln!(c, "}}");
         return c;
     }
+    let _ = writeln!(c, "    const char **pos_argv = NULL;");
+    let _ = writeln!(c, "    int pos_argc = 0;");
+    let has_args_flag = if has_args_cap { 1 } else { 0 };
+    let _ = writeln!(
+        c,
+        "    int cli_rc = binaric_parse_cli(argc, argv, {has_args_flag}, {non_cap_args}, \"{sig_hint}\", &pos_argv, &pos_argc);"
+    );
+    let _ = writeln!(c, "    if (cli_rc != 0) {{ return cli_rc == 2 ? 0 : 1; }}");
+    let _ = writeln!(c, "    (void)pos_argc;");
+    let _ = writeln!(c, "    binaric_cap_init();");
+    let _ = writeln!(c, "    if (0) {{ binaric_arena_free_all(); }}");
     let _ = writeln!(c, "    int64_t args_i64[{num_args} + 1] = {{0}};");
     let _ = writeln!(c, "    const void *args_str[{num_args} + 1] = {{0}};");
     let _ = writeln!(c, "    int64_t outs_i64[{num_res} + 1] = {{0}};");
     let _ = writeln!(c, "    const void *outs_str[{num_res} + 1] = {{0}};");
 
     if non_cap_args > 0 {
-        let _ = writeln!(c, "    if (argc - 1 < {non_cap_args}) {{");
-        let _ = writeln!(
-            c,
-            "        fprintf(stderr, \"expected {non_cap_args} argument(s), got %d\\n\", argc - 1);"
-        );
-        let _ = writeln!(c, "        return 1;");
-        let _ = writeln!(c, "    }}");
-        let _ = writeln!(c, "    int arg_cursor = 1;");
+        let _ = writeln!(c, "    int arg_cursor = 0;");
     }
 
     let mut next_token = 1i64;
@@ -4048,16 +4124,17 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
                 let _ = writeln!(c, "        char *end = NULL;");
                 let _ = writeln!(
                     c,
-                    "        args_i64[{idx}] = (int64_t)strtoll(argv[arg_cursor], &end, 10);"
+                    "        args_i64[{idx}] = (int64_t)strtoll(pos_argv[arg_cursor], &end, 10);"
                 );
                 let _ = writeln!(
                     c,
-                    "        if (argv[arg_cursor][0] == '\\0' || (end && *end != '\\0')) {{"
+                    "        if (pos_argv[arg_cursor][0] == '\\0' || (end && *end != '\\0')) {{"
                 );
                 let _ = writeln!(
                     c,
-                    "            fprintf(stderr, \"invalid i64 argument: %s\\n\", argv[arg_cursor]);"
+                    "            fprintf(stderr, \"invalid i64 argument: %s\\n\", pos_argv[arg_cursor]);"
                 );
+                let _ = writeln!(c, "            free((void *)pos_argv);");
                 let _ = writeln!(c, "            return 1;");
                 let _ = writeln!(c, "        }}");
                 let _ = writeln!(c, "        arg_cursor++;");
@@ -4066,26 +4143,27 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
             Type::Bool => {
                 let _ = writeln!(
                     c,
-                    "    args_i64[{idx}] = (strcmp(argv[arg_cursor++], \"true\") == 0) ? 1 : 0;"
+                    "    args_i64[{idx}] = (strcmp(pos_argv[arg_cursor++], \"true\") == 0) ? 1 : 0;"
                 );
             }
             Type::Str => {
                 let _ = writeln!(
                     c,
-                    "    args_str[{idx}] = binaric_str_from_cstr(argv[arg_cursor++]);"
+                    "    args_str[{idx}] = binaric_str_from_cstr(pos_argv[arg_cursor++]);"
                 );
             }
             Type::Bytes => {
                 let _ = writeln!(c, "    {{");
                 let _ = writeln!(
                     c,
-                    "        const BinaricBytes *parsed = binaric_parse_bytes_arg(argv[arg_cursor]);"
+                    "        const BinaricBytes *parsed = binaric_parse_bytes_arg(pos_argv[arg_cursor]);"
                 );
                 let _ = writeln!(c, "        if (!parsed) {{");
                 let _ = writeln!(
                     c,
-                    "            fprintf(stderr, \"invalid bytes argument: %s\\n\", argv[arg_cursor]);"
+                    "            fprintf(stderr, \"invalid bytes argument: %s\\n\", pos_argv[arg_cursor]);"
                 );
+                let _ = writeln!(c, "            free((void *)pos_argv);");
                 let _ = writeln!(c, "            binaric_arena_free_all();");
                 let _ = writeln!(c, "            return 1;");
                 let _ = writeln!(c, "        }}");
@@ -4107,11 +4185,22 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
         }
     }
 
+    if has_args_cap {
+        let _ = writeln!(
+            c,
+            "    g_prog_argv = (pos_argc > {non_cap_args}) ? (pos_argv + {non_cap_args}) : NULL;"
+        );
+        let _ = writeln!(c, "    g_prog_argc = (int64_t)(pos_argc - {non_cap_args});");
+    }
+
     let _ = writeln!(
         c,
         "    binaric_entry(args_i64, args_str, outs_i64, outs_str);"
     );
     let _ = writeln!(c, "    binaric_sched_root_done_and_wait();");
+    let _ = writeln!(c, "    g_prog_argv = NULL;");
+    let _ = writeln!(c, "    g_prog_argc = 0;");
+    let _ = writeln!(c, "    free((void *)pos_argv);");
 
     if !cap_minted.is_empty() || has_linear_results {
         let _ = writeln!(c, "    int ret_cap_res[64];");

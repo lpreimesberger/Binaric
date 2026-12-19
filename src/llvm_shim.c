@@ -170,6 +170,7 @@ extern void binaric_entry(int64_t *args_i64, const void **args_str, int64_t *out
 #define BINARIC_RES_SCHED 25
 #define BINARIC_RES_TX 26
 #define BINARIC_RES_RX 27
+#define BINARIC_RES_ARGS 31
 
 #ifdef BINARIC_ENABLE_CRYPTO_RT
 extern void binaric_rt_free(uint8_t *ptr, size_t len);
@@ -3674,5 +3675,340 @@ const BinaricBytes *binaric_fastpath_blake3_hash(const BinaricBytes *input) {
     out->len = 32;
     out->data = buf;
     return out;
+}
+
+static const char **g_prog_argv = NULL;
+static int64_t g_prog_argc = 0;
+
+int64_t binaric_args_count(int64_t cap, int64_t *out_count) {
+    binaric_cap_require(BINARIC_RES_ARGS, cap);
+    if (out_count) { *out_count = g_prog_argc; }
+    return cap;
+}
+
+int64_t binaric_args_get(int64_t cap, int64_t idx, int64_t *out_ok, const BinaricBytes **out_val) {
+    binaric_cap_require(BINARIC_RES_ARGS, cap);
+    if (idx < 0 || idx >= g_prog_argc || !g_prog_argv || !g_prog_argv[idx]) {
+        if (out_ok) { *out_ok = 0; }
+        if (out_val) { *out_val = &g_empty_bytes; }
+        return cap;
+    }
+    const char *s = g_prog_argv[idx];
+    size_t len = strlen(s);
+    BinaricBytes *b = (BinaricBytes *)binaric_arena_alloc(sizeof(BinaricBytes));
+    if (!b) {
+        if (out_ok) { *out_ok = 0; }
+        if (out_val) { *out_val = &g_empty_bytes; }
+        return cap;
+    }
+    b->len = (int64_t)len;
+    b->data = len > 0u ? (const uint8_t *)s : g_empty_byte;
+    if (out_ok) { *out_ok = 1; }
+    if (out_val) { *out_val = b; }
+    return cap;
+}
+
+static int binaric_parse_strict_u64(const char *s) {
+    if (!s || s[0] == '\0') { return 0; }
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') { return 0; }
+    }
+    errno = 0;
+    char *end = NULL;
+    (void)strtoull(s, &end, 10);
+    return errno != ERANGE && end && *end == '\0';
+}
+
+static int binaric_parse_strict_i64(const char *s) {
+    if (!s || s[0] == '\0') { return 0; }
+    const char *p = s;
+    if (*p == '-') { p++; }
+    if (*p == '\0') { return 0; }
+    for (; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') { return 0; }
+    }
+    errno = 0;
+    char *end = NULL;
+    (void)strtoll(s, &end, 10);
+    return errno != ERANGE && end && *end == '\0';
+}
+
+static int binaric_match_flag(
+    int argc,
+    char **argv,
+    int *idx,
+    const char *flag,
+    const char **out_val,
+    int *out_missing
+) {
+    const char *arg = argv[*idx];
+    size_t flen = strlen(flag);
+    *out_missing = 0;
+    if (strcmp(arg, flag) == 0) {
+        if (*idx + 1 >= argc) {
+            *out_missing = 1;
+            return 1;
+        }
+        *out_val = argv[++(*idx)];
+        return 1;
+    }
+    if (strncmp(arg, flag, flen) == 0 && arg[flen] == '=') {
+        *out_val = arg + flen + 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int binaric_append_ca(char **acc, const char *path) {
+    size_t plen = strlen(path);
+    if (!*acc) {
+        char *buf = (char *)malloc(plen + 1u);
+        if (!buf) { return 0; }
+        memcpy(buf, path, plen + 1u);
+        *acc = buf;
+        return 1;
+    }
+    size_t alen = strlen(*acc);
+    char *buf = (char *)realloc(*acc, alen + 1u + plen + 1u);
+    if (!buf) { return 0; }
+    buf[alen] = ':';
+    memcpy(buf + alen + 1u, path, plen + 1u);
+    *acc = buf;
+    return 1;
+}
+
+static int binaric_push_pos_arg(const char ***arr, int *count, int *cap, const char *val) {
+    if (*count == *cap) {
+        int ncap = *cap == 0 ? 8 : (*cap * 2);
+        const char **n = (const char **)realloc((void *)(*arr), (size_t)ncap * sizeof(const char *));
+        if (!n) { return 0; }
+        *arr = n;
+        *cap = ncap;
+    }
+    (*arr)[(*count)++] = val;
+    return 1;
+}
+
+static void binaric_print_cli_help(const char *prog, int has_args_cap, const char *sig_hint) {
+    const char *name = (prog && prog[0] != '\0') ? prog : "program";
+    if (sig_hint && sig_hint[0] != '\0') {
+        printf("usage: %s [host-options] [--] %s\n", name, sig_hint);
+    } else {
+        printf("usage: %s [host-options] [--]\n", name);
+    }
+    printf("\nHost options (override matching BINARIC_* environment variables):\n");
+    printf("  --fs-root <dir>         Sandbox root directory (env: BINARIC_FS_ROOT)\n");
+    printf("  --tls-cert <pem>        TLS server certificate chain PEM (env: BINARIC_TLS_CERT)\n");
+    printf("  --tls-key <pem>         TLS server private key PEM (env: BINARIC_TLS_KEY)\n");
+    printf("  --tls-ca <pem>          Extra TLS trust CA PEM, repeatable (env: BINARIC_TLS_CA)\n");
+    printf("  --max-tasks <n>         Maximum concurrent spawned tasks (env: BINARIC_MAX_TASKS)\n");
+    printf("  --chan-max-msgs <n>     Max queued messages per channel (env: BINARIC_CHAN_MAX_MSGS)\n");
+    printf("  --chan-max-bytes <n>    Max queued bytes per channel (env: BINARIC_CHAN_MAX_BYTES)\n");
+    printf("  --clock-ms <ms>         Pin wall clock in epoch ms (env: BINARIC_CLOCK_MS)\n");
+    printf("  --mono-ns <ns>          Pin monotonic clock in ns (env: BINARIC_MONO_NS)\n");
+    printf("  --secret <K=V>          Define secret K (env: BINARIC_SECRET_<K>), repeatable\n");
+    printf("  --trace-out <path>      Append trace JSONL records to path (env: BINARIC_TRACE_OUT)\n");
+    printf("  --                      Stop parsing host options; pass remaining args verbatim\n");
+    if (has_args_cap) {
+        printf("  --binaric-help          Show this host option help and exit\n");
+        printf("  (-h, --help and unknown --flags are forwarded to the program via (cap args))\n");
+    } else {
+        printf("  -h, --help, --binaric-help\n");
+        printf("                          Show this help and exit\n");
+    }
+}
+
+int binaric_parse_cli(
+    int argc,
+    char **argv,
+    int has_args_cap,
+    int expected_pos,
+    const char *sig_hint,
+    const char ***out_pos_argv,
+    int *out_pos_argc
+) {
+    const char **pos_argv = NULL;
+    int pos_argc = 0;
+    int pos_cap = 0;
+    char *tls_ca_acc = NULL;
+    int saw_tls_cert = 0;
+    int saw_tls_key = 0;
+    int end_of_opts = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!end_of_opts) {
+            if (strcmp(arg, "--") == 0) {
+                end_of_opts = 1;
+                continue;
+            }
+            if (strcmp(arg, "--binaric-help") == 0 ||
+                (!has_args_cap && (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0))) {
+                binaric_print_cli_help(argc > 0 ? argv[0] : "program", has_args_cap, sig_hint);
+                free(tls_ca_acc);
+                free((void *)pos_argv);
+                return 2;
+            }
+            const char *val = NULL;
+            int missing = 0;
+            if (binaric_match_flag(argc, argv, &i, "--fs-root", &val, &missing)) {
+                if (missing || val[0] == '\0') {
+                    fprintf(stderr, "--fs-root requires a non-empty directory path\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_FS_ROOT", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--tls-cert", &val, &missing)) {
+                if (missing || val[0] == '\0') {
+                    fprintf(stderr, "--tls-cert requires a non-empty PEM path\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_TLS_CERT", val, 1) != 0) { goto cli_oom; }
+                saw_tls_cert = 1;
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--tls-key", &val, &missing)) {
+                if (missing || val[0] == '\0') {
+                    fprintf(stderr, "--tls-key requires a non-empty PEM path\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_TLS_KEY", val, 1) != 0) { goto cli_oom; }
+                saw_tls_key = 1;
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--tls-ca", &val, &missing)) {
+                if (missing || val[0] == '\0') {
+                    fprintf(stderr, "--tls-ca requires a non-empty PEM path\n");
+                    goto cli_err;
+                }
+                if (!binaric_append_ca(&tls_ca_acc, val)) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--max-tasks", &val, &missing)) {
+                if (missing || !binaric_parse_strict_u64(val)) {
+                    fprintf(stderr, "--max-tasks requires a non-negative integer\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_MAX_TASKS", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--chan-max-msgs", &val, &missing)) {
+                if (missing || !binaric_parse_strict_u64(val)) {
+                    fprintf(stderr, "--chan-max-msgs requires a non-negative integer\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_CHAN_MAX_MSGS", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--chan-max-bytes", &val, &missing)) {
+                if (missing || !binaric_parse_strict_u64(val)) {
+                    fprintf(stderr, "--chan-max-bytes requires a non-negative integer\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_CHAN_MAX_BYTES", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--clock-ms", &val, &missing)) {
+                if (missing || !binaric_parse_strict_i64(val)) {
+                    fprintf(stderr, "--clock-ms requires a signed 64-bit integer\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_CLOCK_MS", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--mono-ns", &val, &missing)) {
+                if (missing || !binaric_parse_strict_i64(val)) {
+                    fprintf(stderr, "--mono-ns requires a signed 64-bit integer\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_MONO_NS", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--secret", &val, &missing)) {
+                if (missing) {
+                    fprintf(stderr, "--secret requires KEY=VALUE\n");
+                    goto cli_err;
+                }
+                const char *eq = strchr(val, '=');
+                if (!eq || eq == val) {
+                    fprintf(stderr, "invalid --secret '%s' (expected KEY=VALUE)\n", val);
+                    goto cli_err;
+                }
+                size_t klen = (size_t)(eq - val);
+                char *ekey = (char *)malloc(15u + klen + 1u);
+                if (!ekey) { goto cli_oom; }
+                memcpy(ekey, "BINARIC_SECRET_", 15u);
+                memcpy(ekey + 15u, val, klen);
+                ekey[15u + klen] = '\0';
+                int rc = setenv(ekey, eq + 1, 1);
+                free(ekey);
+                if (rc != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--trace-out", &val, &missing)) {
+                if (missing || val[0] == '\0') {
+                    fprintf(stderr, "--trace-out requires a non-empty file path\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_TRACE_OUT", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (!has_args_cap && arg[0] == '-' && arg[1] == '-' && arg[2] != '\0') {
+                fprintf(
+                    stderr,
+                    "unknown option '%s' (use '--' before positional arguments starting with '--', or '--help' for usage)\n",
+                    arg
+                );
+                goto cli_err;
+            }
+        }
+        if (!binaric_push_pos_arg(&pos_argv, &pos_argc, &pos_cap, arg)) {
+            goto cli_oom;
+        }
+    }
+
+    if (tls_ca_acc) {
+        if (setenv("BINARIC_TLS_CA", tls_ca_acc, 1) != 0) { goto cli_oom; }
+        free(tls_ca_acc);
+        tls_ca_acc = NULL;
+    }
+    if (saw_tls_cert || saw_tls_key) {
+        const char *cert = getenv("BINARIC_TLS_CERT");
+        const char *key = getenv("BINARIC_TLS_KEY");
+        if (!cert || cert[0] == '\0' || !key || key[0] == '\0') {
+            fprintf(stderr, "--tls-cert and --tls-key must be given together\n");
+            goto cli_err;
+        }
+    }
+    if (!has_args_cap && pos_argc != expected_pos) {
+        fprintf(
+            stderr,
+            "expected %d positional argument(s), got %d (run with --help for usage)\n",
+            expected_pos,
+            pos_argc
+        );
+        goto cli_err;
+    }
+    if (has_args_cap && pos_argc < expected_pos) {
+        fprintf(
+            stderr,
+            "expected at least %d positional argument(s), got %d (run with --binaric-help for host options)\n",
+            expected_pos,
+            pos_argc
+        );
+        goto cli_err;
+    }
+
+    *out_pos_argv = pos_argv;
+    *out_pos_argc = pos_argc;
+    return 0;
+
+cli_oom:
+    fprintf(stderr, "out of memory while parsing CLI arguments\n");
+cli_err:
+    free(tls_ca_acc);
+    free((void *)pos_argv);
+    return 1;
 }
 

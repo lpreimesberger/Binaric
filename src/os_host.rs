@@ -1048,6 +1048,8 @@ pub struct OsHost {
     /// v0.10: the environment snapshot `env_get` reads (allowlisted names that were set
     /// when `with_env_allow` ran). Read-only config, shared with `par` children.
     env_snapshot: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// v0.18: read-only program argument snapshot (`with_args`). Shared with `par` children.
+    args_snapshot: Arc<Vec<Vec<u8>>>,
     /// v0.10: the exec allowlist (`with_exec_allow`). Read-only config, shared.
     exec_allow: Arc<Vec<ExecAllow>>,
     /// v0.10: children's working directory (`with_exec_cwd`); `None` is the host's cwd.
@@ -1167,10 +1169,21 @@ impl OsHost {
             open_group: None,
             next_fork_is_task: false,
             env_snapshot: Arc::new(BTreeMap::new()),
+            args_snapshot: Arc::new(Vec::new()),
             exec_allow: Arc::new(Vec::new()),
             exec_cwd: None,
             children: BTreeMap::new(),
         }
+    }
+
+    /// v0.18: set the read-only program arguments exposed through `Cap<Args>`.
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Vec<u8>>,
+    {
+        self.args_snapshot = Arc::new(args.into_iter().map(Into::into).collect());
+        self
     }
 
     /// v0.10: let `env_get` see `names`. Each listed name is read from this process's
@@ -2900,6 +2913,21 @@ impl HostEnv for OsHost {
         self.collect_task_failures();
     }
 
+    // v0.18 program arguments.
+
+    /// Root cap: like `env_get`, the `Args` token is not checked beyond liveness; authority
+    /// is the read-only snapshot the host was built with.
+    fn args_count(&mut self, _args_tok: u64) -> i64 {
+        i64::try_from(self.args_snapshot.len()).unwrap_or(i64::MAX)
+    }
+
+    fn args_get(&mut self, _args_tok: u64, idx: i64) -> Option<Vec<u8>> {
+        if idx < 0 {
+            return None;
+        }
+        self.args_snapshot.get(idx as usize).cloned()
+    }
+
     // v0.10 environment and processes.
 
     /// Root cap: like `net_connect`, the `Env` token is not checked; authority is the
@@ -3451,6 +3479,7 @@ impl HostEnv for OsHost {
         c.tls_cfg = Arc::clone(&self.tls_cfg);
         c.root_open_err = self.root_open_err;
         c.env_snapshot = Arc::clone(&self.env_snapshot);
+        c.args_snapshot = Arc::clone(&self.args_snapshot);
         c.exec_allow = Arc::clone(&self.exec_allow);
         c.exec_cwd = self.exec_cwd.clone();
 

@@ -269,6 +269,9 @@ pub enum ResourceId {
     /// `Cap<Child>`: one running child process and its stdin/stdout pipes (v0.10). Minted by
     /// `proc_spawn`; destroyed by `child_wait`.
     Child,
+    /// `Cap<Args>`: read-only access to the invocation's program arguments (v0.18).
+    /// A root cap, granted at entry; it cannot be destroyed.
+    Args,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -329,6 +332,7 @@ impl ResourceId {
         ResourceId::Env,
         ResourceId::Proc,
         ResourceId::Child,
+        ResourceId::Args,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -376,6 +380,7 @@ impl ResourceId {
             ResourceId::Env => CapWire::Simple(24),
             ResourceId::Proc => CapWire::Simple(25),
             ResourceId::Child => CapWire::Simple(26),
+            ResourceId::Args => CapWire::Simple(27),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -473,6 +478,7 @@ impl ResourceId {
             24 => Some(ResourceId::Env),
             25 => Some(ResourceId::Proc),
             26 => Some(ResourceId::Child),
+            27 => Some(ResourceId::Args),
             _ => None,
         }
     }
@@ -590,6 +596,7 @@ impl ResourceId {
             ResourceId::Env => "env",
             ResourceId::Proc => "proc",
             ResourceId::Child => "child",
+            ResourceId::Args => "args",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -640,6 +647,7 @@ impl ResourceId {
             "env" => Some(ResourceId::Env),
             "proc" => Some(ResourceId::Proc),
             "child" => Some(ResourceId::Child),
+            "args" => Some(ResourceId::Args),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -1742,6 +1750,10 @@ pub enum BedrockId {
     GzipDecompress,
     /// v0.17: `conn_set_timeouts`, per-socket read/write timeouts on a connection (wire op 141).
     ConnSetTimeouts,
+    /// v0.18: `args_count`, number of program arguments excluding `argv[0]` (wire op 142).
+    ArgsCount,
+    /// v0.18: `args_get`, raw bytes of program argument at 0-based index (wire op 143).
+    ArgsGet,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -1754,6 +1766,9 @@ pub const V016_BEDROCKS: [BedrockId; 4] = [
 
 /// The v0.17 additive bedrocks, appended after [`V016_BEDROCKS`] in [`BedrockId::ALL`].
 pub const V017_BEDROCKS: [BedrockId; 1] = [BedrockId::ConnSetTimeouts];
+
+/// The v0.18 additive bedrocks, appended after [`V017_BEDROCKS`] in [`BedrockId::ALL`].
+pub const V018_BEDROCKS: [BedrockId; 2] = [BedrockId::ArgsCount, BedrockId::ArgsGet];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
 pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
@@ -1844,8 +1859,13 @@ const BEDROCK_BASE: &[BedrockId] = &[
     BedrockId::ChanSendAfter,
 ];
 
-const BEDROCK_ALL_LEN: usize =
-    BEDROCK_BASE.len() + 36 + 6 + TotalClose::COUNT + V016_BEDROCKS.len() + V017_BEDROCKS.len();
+const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
+    + 36
+    + 6
+    + TotalClose::COUNT
+    + V016_BEDROCKS.len()
+    + V017_BEDROCKS.len()
+    + V018_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -1887,6 +1907,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V017_BEDROCKS[v17];
         i += 1;
         v17 += 1;
+    }
+    let mut v18 = 0;
+    while v18 < V018_BEDROCKS.len() {
+        out[i] = V018_BEDROCKS[v18];
+        i += 1;
+        v18 += 1;
     }
     out
 }
@@ -1987,6 +2013,8 @@ impl BedrockId {
             BedrockId::GzipCompress => "gzip_compress",
             BedrockId::GzipDecompress => "gzip_decompress",
             BedrockId::ConnSetTimeouts => "conn_set_timeouts",
+            BedrockId::ArgsCount => "args_count",
+            BedrockId::ArgsGet => "args_get",
         }
     }
 
@@ -2092,6 +2120,8 @@ impl BedrockId {
             BedrockId::GzipCompress => "binaric.compress.gzip_compress/1",
             BedrockId::GzipDecompress => "binaric.compress.gzip_decompress/1",
             BedrockId::ConnSetTimeouts => "binaric.conn.set_timeouts/1",
+            BedrockId::ArgsCount => "binaric.args.count/1",
+            BedrockId::ArgsGet => "binaric.args.get/1",
         }
     }
 
@@ -2122,6 +2152,8 @@ impl BedrockId {
             | BedrockId::FsStatV2
             | BedrockId::ConnPeerAddr
             | BedrockId::ConnSetTimeouts
+            | BedrockId::ArgsCount
+            | BedrockId::ArgsGet
             | BedrockId::GzipCompress
             | BedrockId::GzipDecompress
             | BedrockId::FsList
@@ -2451,6 +2483,8 @@ impl BedrockId {
             BedrockId::ConnSetTimeouts => {
                 vec![Type::Cap(ResourceId::Conn), Type::I64, Type::I64]
             }
+            BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args)],
+            BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::GzipCompress | BedrockId::GzipDecompress => vec![Type::Bytes, Type::I64],
         }
     }
@@ -2720,6 +2754,8 @@ impl BedrockId {
             BedrockId::ConnSetTimeouts => {
                 vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64]
             }
+            BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args), Type::I64],
+            BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::Bool, Type::Bytes],
         }
     }
 
@@ -2732,7 +2768,9 @@ impl BedrockId {
             | BedrockId::TraceEmit
             | BedrockId::StreamClose
             | BedrockId::StdinClose
-            | BedrockId::StderrClose => EffectMask::IO,
+            | BedrockId::StderrClose
+            | BedrockId::ArgsCount
+            | BedrockId::ArgsGet => EffectMask::IO,
             BedrockId::KvGet | BedrockId::KvPut | BedrockId::KvLookup => EffectMask::KV,
             BedrockId::SecretGet | BedrockId::SecretEq => EffectMask::SECRET,
             BedrockId::ClockNowMs | BedrockId::MonoNowNs | BedrockId::SleepMs => EffectMask::CLOCK,

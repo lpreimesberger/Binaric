@@ -676,6 +676,20 @@ pub trait HostEnv {
         let _ = caps;
     }
 
+    // ---- v0.18 program arguments -----------------------------------------------------
+
+    /// `args_count` (v0.18): number of program arguments supplied to this invocation
+    /// (0-indexed, excluding binary path `argv[0]`). Default: `0`.
+    fn args_count(&mut self, _args_tok: u64) -> i64 {
+        0
+    }
+
+    /// `args_get` (v0.18): raw bytes of program argument `idx` (`0 <= idx < count`), or
+    /// `None` when out of range. Default: `None`.
+    fn args_get(&mut self, _args_tok: u64, _idx: i64) -> Option<Vec<u8>> {
+        None
+    }
+
     // ---- v0.10 environment and processes ---------------------------------------------
     //
     // As for channels, the engine allocates `Child` token ids from its `TokenTracker` and
@@ -1714,6 +1728,9 @@ pub struct RecordingHost {
     /// v0.10 `env_get`: the allowlisted environment snapshot (name -> value). A name not in
     /// the map reads as `found = false`.
     pub env: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// v0.18 `args_count`/`args_get`: program arguments supplied to this invocation
+    /// (0-indexed, excluding binary path `argv[0]`).
+    pub args: Vec<Vec<u8>>,
     /// v0.10 scripted processes: absolute exe path -> (canned stdout, exit status). Only
     /// these exes may be spawned (`EACCES` otherwise); nothing really runs.
     pub proc_script: BTreeMap<Vec<u8>, (Vec<u8>, i64)>,
@@ -1873,6 +1890,16 @@ const RECORDING_CHAN_MAX_MSGS: usize = 4096;
 const RECORDING_CHAN_MAX_BYTES: usize = 64 << 20;
 
 impl RecordingHost {
+    /// v0.18: populate the program arguments exposed through `Cap<Args>`.
+    pub fn with_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Vec<u8>>,
+    {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
     fn rec_close_tx(&mut self, tx_tok: u64) -> Result<(), i64> {
         let i = self.chan_tx.remove(&tx_tok).ok_or(9i64)?;
         let c = &mut self.chans[i];
@@ -3138,6 +3165,19 @@ impl HostEnv for RecordingHost {
 
     fn task_failed(&mut self, seq: u64, message: &str) {
         self.task_failures.push((seq, message.to_string()));
+    }
+
+    // v0.18: program arguments.
+
+    fn args_count(&mut self, _args_tok: u64) -> i64 {
+        i64::try_from(self.args.len()).unwrap_or(i64::MAX)
+    }
+
+    fn args_get(&mut self, _args_tok: u64, idx: i64) -> Option<Vec<u8>> {
+        if idx < 0 {
+            return None;
+        }
+        self.args.get(idx as usize).cloned()
     }
 
     // v0.10: environment snapshot and scripted processes (nothing really runs).
@@ -5563,6 +5603,42 @@ fn eval_bedrock_call(
         }
         BedrockId::RxClose => {
             eval_destroy_bedrock(ResourceId::Rx, "RxClose", inputs, host, tracker)
+        }
+        BedrockId::ArgsCount => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(
+                    "ArgsCount expected 1 input".into(),
+                ));
+            }
+            let tok = extract_cap(&inputs[0], ResourceId::Args, "ArgsCount")?;
+            tracker.require_live(ResourceId::Args, tok)?;
+            let n = host.args_count(tok);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Args,
+                    token_id: tok,
+                },
+                Value::I64(n),
+            ])
+        }
+        BedrockId::ArgsGet => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "ArgsGet expected 2 inputs".into(),
+                ));
+            }
+            let tok = extract_cap(&inputs[0], ResourceId::Args, "ArgsGet")?;
+            tracker.require_live(ResourceId::Args, tok)?;
+            let idx = extract_i64(&inputs[1], "ArgsGet", 1)?;
+            let value = host.args_get(tok, idx);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Args,
+                    token_id: tok,
+                },
+                Value::Bool(value.is_some()),
+                Value::Bytes(value.unwrap_or_default()),
+            ])
         }
         BedrockId::EnvGet => {
             if inputs.len() != 2 {

@@ -828,12 +828,45 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         .iter()
         .filter(|t| !matches!(t, Type::Cap(_)))
         .collect();
-    let host_args = if pos_args.len() == body_args.len() {
-        body_args
+    let has_args_cap = body_args
+        .iter()
+        .any(|t| matches!(t, Type::Cap(ResourceId::Args)));
+    let (host_args, prog_args): (Vec<HostArg>, Vec<Vec<u8>>) = if has_args_cap {
+        if pos_args.len() < non_cap_types.len() {
+            let expected_non_cap: Vec<String> = non_cap_types
+                .iter()
+                .map(|t| binaric::sexpr::format_type(t))
+                .collect();
+            return Err(format!(
+                "argument count mismatch for '{path}': got {} arg(s); expected at least {} non-cap arg(s) [{}] followed by [program-args...]\nusage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]",
+                pos_args.len(),
+                non_cap_types.len(),
+                expected_non_cap.join(" "),
+            ));
+        }
+        let mut built = Vec::with_capacity(body_args.len());
+        let mut cursor = 0usize;
+        for ty in body_args {
+            match ty {
+                Type::Cap(res) => built.push(HostArg::Cap(res.clone())),
+                other => {
+                    built.push(parse_host_arg(&pos_args[cursor], other, cursor)?);
+                    cursor += 1;
+                }
+            }
+        }
+        let extra = pos_args[non_cap_types.len()..]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        (built, extra)
+    } else if pos_args.len() == body_args.len() {
+        let built = body_args
             .iter()
             .enumerate()
             .map(|(i, ty)| parse_host_arg(&pos_args[i], ty, i))
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>()?;
+        (built, Vec::new())
     } else if pos_args.len() == non_cap_types.len() {
         let mut built = Vec::with_capacity(body_args.len());
         let mut cursor = 0usize;
@@ -846,7 +879,7 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
                 }
             }
         }
-        built
+        (built, Vec::new())
     } else {
         let expected_all: Vec<String> = body_args.iter().map(binaric::sexpr::format_type).collect();
         let expected_non_cap: Vec<String> = non_cap_types
@@ -864,7 +897,7 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
     };
 
     let (lines, results) = if let Some(dir) = fs_root {
-        let mut host = OsHost::with_fs_root(dir);
+        let mut host = OsHost::with_fs_root(dir).with_args(prog_args);
         let results = match &store_opt {
             Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
             None => exec(&committed, host_args, &mut host, fuel),
@@ -872,7 +905,7 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         (std::mem::take(&mut host.lines), results)
     } else {
-        let mut host = RecordingHost::default();
+        let mut host = RecordingHost::default().with_args(prog_args);
         let results = match &store_opt {
             Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
             None => exec(&committed, host_args, &mut host, fuel),
@@ -1209,7 +1242,9 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
                 break;
             }
             flag if flag.starts_with("--") => {
-                return Err(format!("unknown option '{flag}' for bundle run"));
+                return Err(format!(
+                    "unknown option '{flag}' for bundle run (pass '--' before program arguments)"
+                ));
             }
             arg => {
                 pos_args.push(arg);
@@ -1241,10 +1276,11 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     // Step 11: Default-deny authority check against entry caps.
-    let mut granted: BTreeSet<String> = ["stdout", "stderr", "stdin", "log", "clock", "mono"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let mut granted: BTreeSet<String> =
+        ["stdout", "stderr", "stdin", "log", "clock", "mono", "args"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
     for pin in &granted_pins {
         granted.insert(ResourceId::Pin(*pin).name().into_owned());
     }
@@ -1307,14 +1343,33 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
         .iter()
         .filter(|ty| !matches!(ty, Type::Cap(_)))
         .collect();
-    if pos_args.len() != non_cap_types.len() {
-        return Err(format!(
-            "root expects {} positional value argument(s) ({:?}), got {}",
-            non_cap_types.len(),
-            non_cap_types,
-            pos_args.len()
-        ));
-    }
+    let has_args_cap = body_args
+        .iter()
+        .any(|ty| matches!(ty, Type::Cap(ResourceId::Args)));
+    let prog_args: Vec<Vec<u8>> = if has_args_cap {
+        if pos_args.len() < non_cap_types.len() {
+            return Err(format!(
+                "root expects at least {} positional value argument(s) ({:?}) followed by optional program args, got {}",
+                non_cap_types.len(),
+                non_cap_types,
+                pos_args.len()
+            ));
+        }
+        pos_args[non_cap_types.len()..]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect()
+    } else {
+        if pos_args.len() != non_cap_types.len() {
+            return Err(format!(
+                "root expects {} positional value argument(s) ({:?}), got {}",
+                non_cap_types.len(),
+                non_cap_types,
+                pos_args.len()
+            ));
+        }
+        Vec::new()
+    };
 
     let mut host_args = Vec::with_capacity(body_args.len());
     let mut pos_cursor = 0usize;
@@ -1328,7 +1383,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
         }
     }
 
-    let mut host = OsHost::new();
+    let mut host = OsHost::new().with_args(prog_args);
     host.fs_root_path = fs_root;
     host.root_net_policy = root_net_policy;
     host.secrets = secrets;
@@ -2458,11 +2513,96 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn parse_run_args_with_optional_args_cap(
+    raw_args: &[String],
+    arg_types: &[Type],
+) -> Result<(Vec<HostArg>, Vec<Vec<u8>>), String> {
+    let has_args_cap = arg_types
+        .iter()
+        .any(|ty| matches!(ty, Type::Cap(ResourceId::Args)));
+    let (saw_sep, effective_args): (bool, Vec<&str>) = match raw_args.iter().position(|a| a == "--")
+    {
+        Some(sep_idx) => {
+            let mut v = Vec::with_capacity(raw_args.len() - 1);
+            for (i, a) in raw_args.iter().enumerate() {
+                if i != sep_idx {
+                    v.push(a.as_str());
+                }
+            }
+            (true, v)
+        }
+        None => (false, raw_args.iter().map(String::as_str).collect()),
+    };
+
+    if has_args_cap && !saw_sep && effective_args.len() == arg_types.len() {
+        if let Ok(explicit) = effective_args
+            .iter()
+            .zip(arg_types.iter())
+            .enumerate()
+            .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            return Ok((explicit, Vec::new()));
+        }
+    }
+
+    if has_args_cap {
+        let non_cap_types: Vec<&Type> = arg_types
+            .iter()
+            .filter(|ty| !matches!(ty, Type::Cap(_)))
+            .collect();
+        if effective_args.len() < non_cap_types.len() {
+            return Err(format!(
+                "program expects at least {} non-cap argument(s) ({:?}) followed by optional program args, got {}",
+                non_cap_types.len(),
+                non_cap_types,
+                effective_args.len()
+            ));
+        }
+        let mut host_args = Vec::with_capacity(arg_types.len());
+        let mut cursor = 0usize;
+        for ty in arg_types {
+            match ty {
+                Type::Cap(res) => host_args.push(HostArg::Cap(res.clone())),
+                other => {
+                    host_args.push(parse_host_arg(effective_args[cursor], other, cursor)?);
+                    cursor += 1;
+                }
+            }
+        }
+        let prog_args = effective_args[non_cap_types.len()..]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        return Ok((host_args, prog_args));
+    }
+
+    if effective_args.len() != arg_types.len() {
+        return Err(format!(
+            "program expects {} argument(s) ({:?}), got {}",
+            arg_types.len(),
+            arg_types,
+            effective_args.len()
+        ));
+    }
+    let host_args = effective_args
+        .iter()
+        .zip(arg_types.iter())
+        .enumerate()
+        .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((host_args, Vec::new()))
+}
+
 fn extract_store_dir(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
     let mut store_dir = PathBuf::from(".binaric");
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--" {
+            rest.extend(args[i..].iter().cloned());
+            break;
+        }
         if args[i] == "--store" {
             let dir = args
                 .get(i + 1)
@@ -2696,22 +2836,10 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             let committed = store.get(hash).map_err(|e| e.to_string())?;
             let body_args = &committed.program.regions[&committed.program.body].args;
             let raw_args = &pos[2..];
-            if raw_args.len() != body_args.len() {
-                return Err(format!(
-                    "program expects {} argument(s) ({:?}), got {}",
-                    body_args.len(),
-                    body_args,
-                    raw_args.len()
-                ));
-            }
-            let host_args = raw_args
-                .iter()
-                .zip(body_args.iter())
-                .enumerate()
-                .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
-                .collect::<Result<Vec<_>, _>>()?;
+            let (host_args, prog_args) =
+                parse_run_args_with_optional_args_cap(raw_args, body_args)?;
 
-            let mut host = RecordingHost::default();
+            let mut host = RecordingHost::default().with_args(prog_args);
             let results =
                 exec_with_resolver(&committed, host_args, &mut host, &store, DEFAULT_FUEL)
                     .map_err(|e| e.to_string())?;
@@ -4073,21 +4201,9 @@ fn cmd_bytecode(args: &[String]) -> Result<(), String> {
 
     if let Some(idx) = run_pos {
         let raw_args = &args[idx + 1..];
-        if raw_args.len() != image.arg_types.len() {
-            return Err(format!(
-                "program expects {} argument(s) ({:?}), got {}",
-                image.arg_types.len(),
-                image.arg_types,
-                raw_args.len()
-            ));
-        }
-        let host_args = raw_args
-            .iter()
-            .zip(image.arg_types.iter())
-            .enumerate()
-            .map(|(i, (raw, ty))| parse_host_arg(raw, ty, i))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut host = RecordingHost::default();
+        let (host_args, prog_args) =
+            parse_run_args_with_optional_args_cap(raw_args, &image.arg_types)?;
+        let mut host = RecordingHost::default().with_args(prog_args);
         let results = vm_exec_with_fastpath(
             &image,
             host_args,
@@ -4418,9 +4534,9 @@ fn cloud_help() -> String {
         "  audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>]",
         "      Produce transitive CBOM attestation & enforce effect policies (.bnr bundle, store name, or .sexpr)",
         "  invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>]",
-        "      [--body <text>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
+        "      [--body <text>] [--api-key <k>] [--secret K=V]... [--arg <value>]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
         "  serve <target> [--root <name>] [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp]",
-        "      [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]",
+        "      [--secret K=V]... [--arg <value>]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]",
         "  demo",
         "      Run end-to-end CBOM policy audit, persistent KV/secret invocation, and 3-way equivalence",
     ]
@@ -4651,6 +4767,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             let mut api_key = String::new();
             let mut body = String::new();
             let mut secrets = BTreeMap::new();
+            let mut prog_args: Vec<Vec<u8>> = Vec::new();
             let mut fixed_clock_ms: Option<i64> = None;
             let mut allow: Option<EffectMask> = None;
             let mut deny = EffectMask::PURE;
@@ -4708,6 +4825,13 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                         secrets.insert(k, v);
                         i += 2;
                     }
+                    "--arg" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--arg requires a value".to_string())?;
+                        prog_args.push(raw.as_bytes().to_vec());
+                        i += 2;
+                    }
                     "--clock-ms" => {
                         let raw = rest
                             .get(i + 1)
@@ -4749,7 +4873,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             }
 
             let target = target.ok_or_else(|| {
-                "usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>] [--body <text>] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"
+                "usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>] [--body <text>] [--api-key <k>] [--secret K=V]... [--arg <value>]... [--clock-ms <ms>]"
                     .to_string()
             })?;
             let (committed, root_name, resolver, known_names) =
@@ -4762,7 +4886,8 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                 engine,
                 secrets,
                 fixed_clock_ms,
-            )?;
+            )?
+            .with_args(prog_args);
             check_policy(runtime.cbom(), allow, deny)?;
 
             let req = HttpRequest {
@@ -4827,6 +4952,13 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                         cfg.secrets.insert(k, v);
                         i += 2;
                     }
+                    "--arg" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--arg requires a value".to_string())?;
+                        cfg.args.push(raw.as_bytes().to_vec());
+                        i += 2;
+                    }
                     "--clock-ms" => {
                         let raw = rest
                             .get(i + 1)
@@ -4878,7 +5010,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             }
 
             let target = target.ok_or_else(|| {
-                "usage: binaric cloud serve <target> [--root <name>] [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp] [--secret K=V]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]"
+                "usage: binaric cloud serve <target> [--root <name>] [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp] [--secret K=V]... [--arg <value>]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]"
                     .to_string()
             })?;
             let (committed, root_name, resolver, known_names) =

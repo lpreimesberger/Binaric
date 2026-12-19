@@ -163,7 +163,7 @@ Status: **shipped** / v0.5 / v0.6 / v0.7 / later.
 Notes:
 - `S` is a nominal stream family (`Stdout`, `Stderr`, `Stdin`, later files and sockets), granted by `HostEnv`. Short writes are legal.
 - `stream_read` returns EOF as `ok` with empty `data`.
-- **Dropped:** `exit` *(G)*; `args_get`-as-capability: arguments are immutable, so they arrive as an **entry `Bytes` value** *(G, Ge)*. Framing for vectors (args, `fs_list`, DNS answers) is length-prefixed `Bytes`, **defined by the contract**; "encoded blob" is not a framing.
+- **Dropped:** `exit` *(G)*. Program arguments are exposed as read-only `(Cap<Args>)` via `args_count` and `args_get` (added in v0.18; see below). Framing for vectors (`fs_list`, DNS answers) is length-prefixed `Bytes`, **defined by the contract**; "encoded blob" is not a framing.
 - `sleep_ms` is on the monotonic cap; wall-clock sleep is a footgun *(G)*.
 - `trace_emit` attaches `(subgraph_hash, region, node_id)` from `CrashProvenance`/LLVM provenance to every record at no extra cost *(Ge)*.
 - `random_bytes` is **non-secret** randomness only (request IDs, jitter, UUIDv4), and takes a cap distinct from the one `keygen` takes, so key entropy can never be read out *(Ge)*. `entropy_fill` into a buffer is removed because it would put secret bytes in a copyable value *(G)*. Non-crypto randomness otherwise is a white-box PRNG seeded with explicit `Bytes`.
@@ -889,7 +889,43 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.11: caps over channels, timers** | Carrying channels `Tx:F`/`Rx:F` move one cap per message (`conn listener file child tx rx`) under the new `Hand` law; `chan_send_after` timers; `select` is fan-in, not a primitive |
 | **v0.12-v0.13** | `rx_dup` shared receive queues; typed channels `Tx<T>`/`Rx<T>` (recursive `ResourceId`, hash format 3) |
 | **v0.14: async on the device** | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device; `waiti` halt with interrupt wakeup (v0.14.1); light sleep opt-in, later; hardware events as typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, plus the typed timer `chan_send_after_t`). No `Pending<T>` |
+| **v0.18: CLI flags & `Cap<Args>`** | Native compiled ELF host runtime CLI flags (`--fs-root`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--max-tasks`, `--chan-max-msgs`, `--chan-max-bytes`, `--clock-ms`, `--mono-ns`, `--secret`, `--trace-out`, `--`, `--help`/`--binaric-help`); `Cap<Args>` (wire code 27) with `args_count` (`binaric.args.count/1`, op 142) and `args_get` (`binaric.args.get/1`, op 143) across `interp`, BIRC, `binaric-embed`, LLVM native, `binaric run`, `store run`, and `cloud` |
 | **later** | more `_watch` sources, GPU |
+
+---
+
+## v0.18 additive bedrock: `Cap<Args>`, `args_count`, `args_get`, and native ELF CLI flags
+
+Added without bumping `HASH_FORMAT_VERSION` (append-only after `V017_BEDROCKS`).
+
+### Program arguments (`Cap<Args>`)
+
+`Cap<Args>` (simple cap wire code `27`, name `"args"`, effect bit `IO`) is a read-only, indestructible root cap exposing the invocation's 0-indexed program arguments (excluding the binary path `argv[0]`).
+
+| Contract | Name | Op | Signature | Effects | Law |
+| :--- | :--- | :-: | :--- | :--- | :--- |
+| `binaric.args.count/1` | `args_count` | 142 | `(Cap<Args>) -> (Cap<Args>, I64 count)` | `IO` | `Preserve` |
+| `binaric.args.get/1` | `args_get` | 143 | `(Cap<Args>, I64 idx) -> (Cap<Args>, Bool found, Bytes value)` | `IO` | `Preserve` |
+
+- `args_get` returns `(cap, false, #x"")` when `idx < 0` or `idx >= count` (and in `binaric-embed`, if the argument exceeds remaining string arena space, raises `StringArenaOverflow`).
+- Default-granted on `binaric run` (both `.sexpr` and `.bnr`) and `binaric-runtime` (pass `--` before program flags so the runner stops consuming host flags). `DevicePolicy` still denies `"args"` unless explicitly listed in `policy.caps`.
+- `OsHost` holds an `Arc<Vec<Vec<u8>>>` snapshot shared across `par`/`spawn` tasks; `CloudRuntime` / `cloud invoke` / `cloud serve` accept repeatable `--arg <value>`.
+
+### Native compiled ELF runtime CLI flags
+
+Generated native `main()` parses leading host options **before** `binaric_cap_init()`, overriding the matching `BINARIC_*` environment variables (both `--flag val` and `--flag=val` are accepted):
+
+- `--fs-root <dir>` (`BINARIC_FS_ROOT`)
+- `--tls-cert <pem>` (`BINARIC_TLS_CERT`) and `--tls-key <pem>` (`BINARIC_TLS_KEY`) — must both be set when either flag is passed
+- `--tls-ca <pem>` (`BINARIC_TLS_CA`, repeatable; joined with `:`)
+- `--max-tasks <n>` (`BINARIC_MAX_TASKS`), `--chan-max-msgs <n>` (`BINARIC_CHAN_MAX_MSGS`), `--chan-max-bytes <n>` (`BINARIC_CHAN_MAX_BYTES`)
+- `--clock-ms <ms>` (`BINARIC_CLOCK_MS`), `--mono-ns <ns>` (`BINARIC_MONO_NS`)
+- `--secret <K=V>` (`BINARIC_SECRET_<K>`, repeatable)
+- `--trace-out <path>` (`BINARIC_TRACE_OUT`)
+- `--` stops option parsing and passes all remaining arguments verbatim
+- `--binaric-help` prints host option help and exits `0`
+
+Roots without `(cap args)` also treat `-h`/`--help` as help (exit `0`), reject unknown `--flags`, and require exact positional count. Roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, and trailing arguments to `args_get` (after binding any fixed leading non-cap positional parameters). Single-dash tokens other than `-h` (such as negative `i64` positionals `-42`) are always positional without needing `--`.
 
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 

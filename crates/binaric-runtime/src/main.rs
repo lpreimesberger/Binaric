@@ -487,7 +487,9 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
                 break;
             }
             flag if flag.starts_with("--") => {
-                return Err(format!("unknown option '{flag}' for bundle run"));
+                return Err(format!(
+                    "unknown option '{flag}' for bundle run (pass '--' before program arguments)"
+                ));
             }
             arg => {
                 pos_args.push(arg.to_string());
@@ -520,10 +522,11 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     // Default-deny authority check against the entry capabilities.
-    let mut granted: BTreeSet<String> = ["stdout", "stderr", "stdin", "log", "clock", "mono"]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let mut granted: BTreeSet<String> =
+        ["stdout", "stderr", "stdin", "log", "clock", "mono", "args"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
     for pin in &granted_pins {
         granted.insert(ResourceId::Pin(*pin).name().into_owned());
     }
@@ -583,14 +586,33 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
         .iter()
         .filter(|ty| !matches!(ty, Type::Cap(_)))
         .collect();
-    if pos_args.len() != non_cap_types.len() {
-        return Err(format!(
-            "root expects {} positional value argument(s) ({:?}), got {}",
-            non_cap_types.len(),
-            non_cap_types,
-            pos_args.len()
-        ));
-    }
+    let has_args_cap = body_args
+        .iter()
+        .any(|ty| matches!(ty, Type::Cap(ResourceId::Args)));
+    let prog_args: Vec<Vec<u8>> = if has_args_cap {
+        if pos_args.len() < non_cap_types.len() {
+            return Err(format!(
+                "root expects at least {} positional value argument(s) ({:?}) followed by optional program args, got {}",
+                non_cap_types.len(),
+                non_cap_types,
+                pos_args.len()
+            ));
+        }
+        pos_args[non_cap_types.len()..]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect()
+    } else {
+        if pos_args.len() != non_cap_types.len() {
+            return Err(format!(
+                "root expects {} positional value argument(s) ({:?}), got {}",
+                non_cap_types.len(),
+                non_cap_types,
+                pos_args.len()
+            ));
+        }
+        Vec::new()
+    };
 
     let mut host_args = Vec::with_capacity(body_args.len());
     let mut pos_cursor = 0usize;
@@ -604,7 +626,7 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
         }
     }
 
-    let mut host = OsHost::new();
+    let mut host = OsHost::new().with_args(prog_args);
     host.fs_root_path = fs_root;
     host.root_net_policy = root_net_policy;
     host.secrets = secrets;

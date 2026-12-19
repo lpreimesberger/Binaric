@@ -113,6 +113,74 @@ const BinaricBytes *binaric_clone_str(const BinaricBytes *s) {
     return binaric_clone_bytes(s);
 }
 
+/* --- scoped theta arena reclamation (Decision 12) --------------------------
+ * A long-running `theta` loop would otherwise grow the per-invocation bump
+ * arena every iteration.  These helpers let the native backend reset a loop's
+ * scratch arena each iteration while promoting only the values the loop state
+ * still needs (scalars are carried verbatim; Str/Bytes/Buf/Sum are deep-copied
+ * out of the scratch arena into the next arena *only if* their storage lives
+ * in the scratch arena -- read-only outer values are left untouched). */
+
+BinaricArena *binaric_arena_enter(BinaricArena *slot) {
+    if (slot) { slot->head = NULL; }
+    return binaric_arena_swap(slot);
+}
+
+void binaric_arena_switch(BinaricArena *arena) {
+    (void)binaric_arena_swap(arena);
+}
+
+void binaric_arena_reset_keep_one(BinaricArena *arena) {
+    if (!arena) { return; }
+    if (!arena->head) { return; }
+    BinaricArenaChunk *tail = arena->head->next;
+    arena->head->next = NULL;
+    while (tail) {
+        BinaricArenaChunk *n = tail->next;
+        free(tail);
+        tail = n;
+    }
+    if (arena->head->cap > BINARIC_ARENA_CHUNK_CAP) {
+        /* A single oversized allocation would stay pinned forever; release it. */
+        free(arena->head);
+        arena->head = NULL;
+    } else {
+        /* Steady-state iterations reuse the same chunk: zero malloc/free. */
+        arena->head->used = 0u;
+    }
+}
+
+void binaric_arena_destroy(BinaricArena *arena) {
+    binaric_arena_release_chunks(arena);
+}
+
+int64_t binaric_arena_contains_ptr(const BinaricArena *arena, const void *p) {
+    if (!arena || !p) { return 0; }
+    const BinaricArenaChunk *chunk = arena->head;
+    uintptr_t u = (uintptr_t)p;
+    while (chunk) {
+        uintptr_t lo = (uintptr_t)chunk->data;
+        uintptr_t hi = lo + chunk->cap;
+        if (u >= lo && u < hi) { return 1; }
+        chunk = chunk->next;
+    }
+    return 0;
+}
+
+const BinaricBytes *binaric_promote_bytes(const BinaricArena *from, const BinaricBytes *b) {
+    if (!b) { return &g_empty_bytes; }
+    if (!binaric_arena_contains_ptr(from, b) &&
+        !(b->len > 0 && b->data && binaric_arena_contains_ptr(from, b->data))) {
+        /* Not owned by the scratch arena: keep it untouched (O(1), 0 bytes copied). */
+        return b;
+    }
+    return binaric_clone_bytes(b);
+}
+
+const BinaricBytes *binaric_promote_str(const BinaricArena *from, const BinaricBytes *s) {
+    return binaric_promote_bytes(from, s);
+}
+
 const BinaricBytes *binaric_str_from_cstr(const char *s) {
     if (!s || s[0] == '\0') { return &g_empty_bytes; }
     size_t len = strlen(s);

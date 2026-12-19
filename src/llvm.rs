@@ -238,12 +238,83 @@ fn resolve_src(
     }
 }
 
+/// Recursive static check: does lowering `region` (or any nested Gamma/Theta/Match/Par
+/// region under it) allocate into the current bump arena?  A `theta` whose body only
+/// does pure arithmetic / `bytes_at` / `buf_set` never allocates, so it keeps emitting
+/// the tight zero-overhead loop IR instead of an arena-scoped loop.
+fn region_may_alloc(prog: &Program, region_id: RegionId) -> bool {
+    let Some(region) = prog.regions.get(&region_id) else {
+        return false;
+    };
+    for &nid in &region.nodes {
+        let Some(node) = prog.nodes.get(&nid) else {
+            continue;
+        };
+        match &node.kind {
+            NodeKind::Call { .. } | NodeKind::Spawn { .. } | NodeKind::Inject { .. } => {
+                return true;
+            }
+            NodeKind::BedrockCall(b) => {
+                if b.output_types()
+                    .iter()
+                    .any(|t| matches!(t, Type::Str | Type::Bytes | Type::Sum(_)))
+                {
+                    return true;
+                }
+            }
+            NodeKind::PrimOp(op) => {
+                if matches!(
+                    op,
+                    PrimOp::StrConcat
+                        | PrimOp::I64ToStr
+                        | PrimOp::BytesConcat
+                        | PrimOp::BytesSlice
+                        | PrimOp::BytesOfU8
+                        | PrimOp::StrAsBytes
+                        | PrimOp::StrFromBytes
+                        | PrimOp::BufNew
+                        | PrimOp::BufOfBytes
+                        | PrimOp::BufWrite
+                        | PrimOp::BufFreeze
+                ) {
+                    return true;
+                }
+            }
+            NodeKind::Gamma { branches, .. } => {
+                if region_may_alloc(prog, branches[0]) || region_may_alloc(prog, branches[1]) {
+                    return true;
+                }
+            }
+            NodeKind::Theta { body, .. } => {
+                if region_may_alloc(prog, *body) {
+                    return true;
+                }
+            }
+            NodeKind::Match { arms, .. } => {
+                if arms.iter().any(|&arm| region_may_alloc(prog, arm)) {
+                    return true;
+                }
+            }
+            NodeKind::Par { branches, .. }
+                if branches
+                    .iter()
+                    .any(|&branch| region_may_alloc(prog, branch)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn lower_region(
     prog: &Program,
     fn_hex: &str,
     region_id: RegionId,
     region_args: &[String],
     pools: &mut LiteralPools,
+    helpers: &mut SpawnHelpers,
     out: &mut String,
 ) -> Result<Vec<String>, LlvmError> {
     let short_hex = &fn_hex[..12];
@@ -2090,7 +2161,7 @@ fn lower_region(
                 let _ = writeln!(out, "  br i1 {pred}, label %{true_lbl}, label %{false_lbl}");
 
                 let _ = writeln!(out, "{true_lbl}:");
-                let true_res = lower_region(prog, fn_hex, branches[1], fwd, pools, out)?;
+                let true_res = lower_region(prog, fn_hex, branches[1], fwd, pools, helpers, out)?;
                 if true_res.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} true branch returned {} outputs, expected {}",
@@ -2105,7 +2176,7 @@ fn lower_region(
                 let _ = writeln!(out, "  br label %{merge_lbl}");
 
                 let _ = writeln!(out, "{false_lbl}:");
-                let false_res = lower_region(prog, fn_hex, branches[0], fwd, pools, out)?;
+                let false_res = lower_region(prog, fn_hex, branches[0], fwd, pools, helpers, out)?;
                 if false_res.len() != output_types.len() {
                     return Err(InterpError::RuntimeError(format!(
                         "Gamma {nid:?} false branch returned {} outputs, expected {}",
@@ -2143,30 +2214,191 @@ fn lower_region(
                 for (i, (val, ty)) in inputs.iter().zip(loop_types.iter()).enumerate() {
                     let _ = writeln!(out, "  store {} {val}, ptr %t{id}_state_{i}", llvm_ty(ty));
                 }
-                let _ = writeln!(out, "  br label %{loop_lbl}");
 
-                let _ = writeln!(out, "{loop_lbl}:");
-                let mut loop_args = Vec::with_capacity(loop_types.len());
-                for (i, ty) in loop_types.iter().enumerate() {
-                    let reg = format!("%t{id}_arg_{i}");
-                    let _ = writeln!(out, "  {reg} = load {}, ptr %t{id}_state_{i}", llvm_ty(ty));
-                    loop_args.push(reg);
-                }
+                let may_alloc = region_may_alloc(prog, *body);
+                let has_ptr_state = loop_types.iter().any(needs_deep_clone);
 
-                let body_res = lower_region(prog, fn_hex, *body, &loop_args, pools, out)?;
-                if body_res.len() != 1 + loop_types.len() {
-                    return Err(InterpError::RuntimeError(format!(
-                        "Theta {nid:?} body returned {} results, expected {}",
-                        body_res.len(),
-                        1 + loop_types.len()
-                    ))
-                    .into());
+                if !may_alloc {
+                    // Non-allocating body: keep the exact tight loop IR (zero arena overhead).
+                    let _ = writeln!(out, "  br label %{loop_lbl}");
+
+                    let _ = writeln!(out, "{loop_lbl}:");
+                    let mut loop_args = Vec::with_capacity(loop_types.len());
+                    for (i, ty) in loop_types.iter().enumerate() {
+                        let reg = format!("%t{id}_arg_{i}");
+                        let _ =
+                            writeln!(out, "  {reg} = load {}, ptr %t{id}_state_{i}", llvm_ty(ty));
+                        loop_args.push(reg);
+                    }
+
+                    let body_res =
+                        lower_region(prog, fn_hex, *body, &loop_args, pools, helpers, out)?;
+                    if body_res.len() != 1 + loop_types.len() {
+                        return Err(InterpError::RuntimeError(format!(
+                            "Theta {nid:?} body returned {} results, expected {}",
+                            body_res.len(),
+                            1 + loop_types.len()
+                        ))
+                        .into());
+                    }
+                    let cont = &body_res[0];
+                    for (i, (val, ty)) in body_res[1..].iter().zip(loop_types.iter()).enumerate() {
+                        let _ =
+                            writeln!(out, "  store {} {val}, ptr %t{id}_state_{i}", llvm_ty(ty));
+                    }
+                    let _ = writeln!(out, "  br i1 {cont}, label %{loop_lbl}, label %{exit_lbl}");
+                } else if !has_ptr_state {
+                    // Fast path: allocating body with only scalar loop state -> one scratch arena.
+                    let outer_reg = format!("%t{id}_outer");
+                    let cont_lbl = format!("t{id}_cont");
+                    let exit_finish_lbl = format!("t{id}_exit_finish");
+
+                    let _ = writeln!(
+                        out,
+                        "  {outer_reg} = call ptr @binaric_arena_enter(ptr %t{id}_arena_a)"
+                    );
+                    let _ = writeln!(out, "  br label %{loop_lbl}");
+
+                    let _ = writeln!(out, "{loop_lbl}:");
+                    let mut loop_args = Vec::with_capacity(loop_types.len());
+                    for (i, ty) in loop_types.iter().enumerate() {
+                        let reg = format!("%t{id}_arg_{i}");
+                        let _ =
+                            writeln!(out, "  {reg} = load {}, ptr %t{id}_state_{i}", llvm_ty(ty));
+                        loop_args.push(reg);
+                    }
+
+                    let body_res =
+                        lower_region(prog, fn_hex, *body, &loop_args, pools, helpers, out)?;
+                    if body_res.len() != 1 + loop_types.len() {
+                        return Err(InterpError::RuntimeError(format!(
+                            "Theta {nid:?} body returned {} results, expected {}",
+                            body_res.len(),
+                            1 + loop_types.len()
+                        ))
+                        .into());
+                    }
+                    let cont = &body_res[0];
+                    for (i, (val, ty)) in body_res[1..].iter().zip(loop_types.iter()).enumerate() {
+                        let _ =
+                            writeln!(out, "  store {} {val}, ptr %t{id}_state_{i}", llvm_ty(ty));
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  br i1 {cont}, label %{cont_lbl}, label %{exit_finish_lbl}"
+                    );
+
+                    let _ = writeln!(out, "{cont_lbl}:");
+                    let _ = writeln!(
+                        out,
+                        "  call void @binaric_arena_reset_keep_one(ptr %t{id}_arena_a)"
+                    );
+                    let _ = writeln!(out, "  br label %{loop_lbl}");
+
+                    let _ = writeln!(out, "{exit_finish_lbl}:");
+                    let _ = writeln!(out, "  call void @binaric_arena_switch(ptr {outer_reg})");
+                    let _ = writeln!(
+                        out,
+                        "  call void @binaric_arena_destroy(ptr %t{id}_arena_a)"
+                    );
+                    let _ = writeln!(out, "  br label %{exit_lbl}");
+                } else {
+                    // General path: allocating body with pointer-bearing loop state -> ping-pong.
+                    let outer_reg = format!("%t{id}_outer");
+                    let cont_lbl = format!("t{id}_cont");
+                    let exit_promote_lbl = format!("t{id}_exit_promote");
+
+                    let a_head = format!("%t{id}_ah");
+                    let b_head = format!("%t{id}_bh");
+                    let _ = writeln!(
+                        out,
+                        "  {a_head} = getelementptr inbounds %BinaricArena, ptr %t{id}_arena_a, i32 0, i32 0"
+                    );
+                    let _ = writeln!(out, "  store ptr null, ptr {a_head}");
+                    let _ = writeln!(
+                        out,
+                        "  {b_head} = getelementptr inbounds %BinaricArena, ptr %t{id}_arena_b, i32 0, i32 0"
+                    );
+                    let _ = writeln!(out, "  store ptr null, ptr {b_head}");
+                    let _ = writeln!(out, "  store ptr %t{id}_arena_a, ptr %t{id}_cur");
+                    let _ = writeln!(out, "  store ptr %t{id}_arena_b, ptr %t{id}_nxt");
+                    let _ = writeln!(
+                        out,
+                        "  {outer_reg} = call ptr @binaric_arena_enter(ptr %t{id}_arena_a)"
+                    );
+                    let _ = writeln!(out, "  br label %{loop_lbl}");
+
+                    let _ = writeln!(out, "{loop_lbl}:");
+                    let mut loop_args = Vec::with_capacity(loop_types.len());
+                    for (i, ty) in loop_types.iter().enumerate() {
+                        let reg = format!("%t{id}_arg_{i}");
+                        let _ =
+                            writeln!(out, "  {reg} = load {}, ptr %t{id}_state_{i}", llvm_ty(ty));
+                        loop_args.push(reg);
+                    }
+
+                    let body_res =
+                        lower_region(prog, fn_hex, *body, &loop_args, pools, helpers, out)?;
+                    if body_res.len() != 1 + loop_types.len() {
+                        return Err(InterpError::RuntimeError(format!(
+                            "Theta {nid:?} body returned {} results, expected {}",
+                            body_res.len(),
+                            1 + loop_types.len()
+                        ))
+                        .into());
+                    }
+                    let cont = &body_res[0];
+                    let _ = writeln!(
+                        out,
+                        "  br i1 {cont}, label %{cont_lbl}, label %{exit_promote_lbl}"
+                    );
+
+                    let cur_a = format!("%t{id}_cur_a");
+                    let nxt_a = format!("%t{id}_nxt_a");
+                    let _ = writeln!(out, "{cont_lbl}:");
+                    let _ = writeln!(out, "  {cur_a} = load ptr, ptr %t{id}_cur");
+                    let _ = writeln!(out, "  {nxt_a} = load ptr, ptr %t{id}_nxt");
+                    let _ = writeln!(out, "  call void @binaric_arena_switch(ptr {nxt_a})");
+                    for (i, (val, ty)) in body_res[1..].iter().zip(loop_types.iter()).enumerate() {
+                        emit_promote_loop_state(
+                            out,
+                            &format!("%t{id}_state_{i}"),
+                            &format!("t{id}_cont_s{i}"),
+                            ty,
+                            val,
+                            &cur_a,
+                            helpers,
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  call void @binaric_arena_reset_keep_one(ptr {cur_a})"
+                    );
+                    let _ = writeln!(out, "  store ptr {nxt_a}, ptr %t{id}_cur");
+                    let _ = writeln!(out, "  store ptr {cur_a}, ptr %t{id}_nxt");
+                    let _ = writeln!(out, "  br label %{loop_lbl}");
+
+                    let cur_b = format!("%t{id}_cur_b");
+                    let nxt_b = format!("%t{id}_nxt_b");
+                    let _ = writeln!(out, "{exit_promote_lbl}:");
+                    let _ = writeln!(out, "  {cur_b} = load ptr, ptr %t{id}_cur");
+                    let _ = writeln!(out, "  {nxt_b} = load ptr, ptr %t{id}_nxt");
+                    let _ = writeln!(out, "  call void @binaric_arena_switch(ptr {outer_reg})");
+                    for (i, (val, ty)) in body_res[1..].iter().zip(loop_types.iter()).enumerate() {
+                        emit_promote_loop_state(
+                            out,
+                            &format!("%t{id}_state_{i}"),
+                            &format!("t{id}_exit_s{i}"),
+                            ty,
+                            val,
+                            &cur_b,
+                            helpers,
+                        );
+                    }
+                    let _ = writeln!(out, "  call void @binaric_arena_destroy(ptr {cur_b})");
+                    let _ = writeln!(out, "  call void @binaric_arena_destroy(ptr {nxt_b})");
+                    let _ = writeln!(out, "  br label %{exit_lbl}");
                 }
-                let cont = &body_res[0];
-                for (i, (val, ty)) in body_res[1..].iter().zip(loop_types.iter()).enumerate() {
-                    let _ = writeln!(out, "  store {} {val}, ptr %t{id}_state_{i}", llvm_ty(ty));
-                }
-                let _ = writeln!(out, "  br i1 {cont}, label %{loop_lbl}, label %{exit_lbl}");
 
                 let _ = writeln!(out, "{exit_lbl}:");
                 let mut res = Vec::with_capacity(loop_types.len());
@@ -2314,7 +2546,8 @@ fn lower_region(
                     }
                     arm_args.extend(fwd.iter().cloned());
 
-                    let arm_res = lower_region(prog, fn_hex, arm_rid, &arm_args, pools, out)?;
+                    let arm_res =
+                        lower_region(prog, fn_hex, arm_rid, &arm_args, pools, helpers, out)?;
                     if arm_res.len() != output_types.len() {
                         return Err(InterpError::RuntimeError(format!(
                             "Match {nid:?} arm {arm_idx} returned {} outputs, expected {}",
@@ -2441,6 +2674,7 @@ fn lower_function(
     prog: &Program,
     fn_hash: SubgraphHash,
     pools: &mut LiteralPools,
+    helpers: &mut SpawnHelpers,
 ) -> Result<String, LlvmError> {
     let fn_hex = fn_hash.to_hex();
     let body_rid = prog.body;
@@ -2480,9 +2714,21 @@ fn lower_function(
                     let _ = writeln!(out, "  %m{id}_out_{i} = alloca {}", llvm_ty(ty));
                 }
             }
-            NodeKind::Theta { loop_types, .. } => {
+            NodeKind::Theta { body, loop_types } => {
                 for (i, ty) in loop_types.iter().enumerate() {
                     let _ = writeln!(out, "  %t{id}_state_{i} = alloca {}", llvm_ty(ty));
+                }
+                // Scoped arena reclamation (Decision 12): hoist the scratch-arena
+                // allocas into the entry block so loops never stack-allocate.
+                if region_may_alloc(prog, *body) {
+                    if loop_types.iter().any(needs_deep_clone) {
+                        let _ = writeln!(out, "  %t{id}_arena_a = alloca %BinaricArena");
+                        let _ = writeln!(out, "  %t{id}_arena_b = alloca %BinaricArena");
+                        let _ = writeln!(out, "  %t{id}_cur = alloca ptr");
+                        let _ = writeln!(out, "  %t{id}_nxt = alloca ptr");
+                    } else {
+                        let _ = writeln!(out, "  %t{id}_arena_a = alloca %BinaricArena");
+                    }
                 }
             }
             NodeKind::BedrockCall(BedrockId::KvGet) => {
@@ -2651,7 +2897,9 @@ fn lower_function(
     let root_args: Vec<String> = (0..body_reg.args.len())
         .map(|i| format!("%arg{i}"))
         .collect();
-    let root_res = lower_region(prog, &fn_hex, body_rid, &root_args, pools, &mut out)?;
+    let root_res = lower_region(
+        prog, &fn_hex, body_rid, &root_args, pools, helpers, &mut out,
+    )?;
 
     match body_reg.results.len() {
         0 => {
@@ -2865,6 +3113,65 @@ fn has_cap(ty: &Type) -> bool {
         Type::Cap(_) => true,
         Type::Sum(vs) => vs.iter().flatten().any(has_cap),
         _ => false,
+    }
+}
+
+/// Emit the per-iteration promotion of one `theta` loop-state value out of the
+/// just-finished scratch arena (`from`) into the now-active destination arena.
+/// Scalars (`I64`/`Bool`/`Cap`) are stored verbatim; `Str`/`Bytes`/`Buf` go
+/// through `binaric_promote_bytes` (which returns the pointer untouched unless
+/// it is owned by `from`, so read-only outer values are never copied); `Sum`s
+/// are deep-cloned only when their header lives in `from`.
+fn emit_promote_loop_state(
+    out: &mut String,
+    slot: &str,
+    tmp: &str,
+    ty: &Type,
+    val: &str,
+    from: &str,
+    helpers: &mut SpawnHelpers,
+) {
+    match ty {
+        Type::Str => {
+            let _ = writeln!(
+                out,
+                "  %{tmp} = call ptr @binaric_promote_str(ptr {from}, ptr {val})"
+            );
+            let _ = writeln!(out, "  store ptr %{tmp}, ptr {slot}");
+        }
+        Type::Bytes | Type::Buf => {
+            let _ = writeln!(
+                out,
+                "  %{tmp} = call ptr @binaric_promote_bytes(ptr {from}, ptr {val})"
+            );
+            let _ = writeln!(out, "  store ptr %{tmp}, ptr {slot}");
+        }
+        Type::Sum(_) => {
+            let sid = helpers.ensure_clone_sum(ty);
+            let _ = writeln!(
+                out,
+                "  %{tmp}_c = call i64 @binaric_arena_contains_ptr(ptr {from}, ptr {val})"
+            );
+            let _ = writeln!(out, "  %{tmp}_is = icmp ne i64 %{tmp}_c, 0");
+            let _ = writeln!(out, "  br i1 %{tmp}_is, label %{tmp}_cp, label %{tmp}_keep");
+            let _ = writeln!(out, "{tmp}_cp:");
+            let _ = writeln!(
+                out,
+                "  %{tmp}_cloned = call ptr @binaric_clone_sum_{sid}(ptr {val})"
+            );
+            let _ = writeln!(out, "  br label %{tmp}_merge");
+            let _ = writeln!(out, "{tmp}_keep:");
+            let _ = writeln!(out, "  br label %{tmp}_merge");
+            let _ = writeln!(out, "{tmp}_merge:");
+            let _ = writeln!(
+                out,
+                "  %{tmp}_merged = phi ptr [ %{tmp}_cloned, %{tmp}_cp ], [ {val}, %{tmp}_keep ]"
+            );
+            let _ = writeln!(out, "  store ptr %{tmp}_merged, ptr {slot}");
+        }
+        Type::I64 | Type::Bool | Type::Cap(_) => {
+            let _ = writeln!(out, "  store {} {val}, ptr {slot}", llvm_ty(ty));
+        }
     }
 }
 
@@ -3430,6 +3737,9 @@ pub fn emit_llvm_module_with_options(
     let mut fn_ir_blocks = Vec::with_capacity(functions.len());
     let mut used_fastpath_blake3 = false;
     let mut uses_crypto = false;
+    // Clone/sum helpers must exist before any function is lowered: `theta` loop
+    // promotion asks `ensure_clone_sum` for deep-copy thunks during lowering.
+    let mut spawn_helpers = SpawnHelpers::default();
     for &fn_hash in &functions {
         let prog = if fn_hash == root_hash {
             &root.program
@@ -3452,11 +3762,15 @@ pub fn emit_llvm_module_with_options(
                 }
             }
         } else {
-            fn_ir_blocks.push(lower_function(prog, fn_hash, &mut pools)?);
+            fn_ir_blocks.push(lower_function(
+                prog,
+                fn_hash,
+                &mut pools,
+                &mut spawn_helpers,
+            )?);
         }
     }
 
-    let mut spawn_helpers = SpawnHelpers::default();
     let mut spawn_ir_blocks = Vec::new();
     for &target in &spawn_targets {
         let prog = if target == root_hash {
@@ -3482,6 +3796,7 @@ pub fn emit_llvm_module_with_options(
     let mut ir_text = String::new();
     let _ = writeln!(ir_text, "%BinaricBytes = type {{ i64, ptr }}");
     let _ = writeln!(ir_text, "%BinaricSum = type {{ i64, ptr }}");
+    let _ = writeln!(ir_text, "%BinaricArena = type {{ ptr }}");
     let _ = writeln!(ir_text);
     let _ = writeln!(ir_text, "declare i64 @binaric_stdout_write(i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_kv_get(i64, ptr, ptr)");
@@ -3637,6 +3952,13 @@ pub fn emit_llvm_module_with_options(
     let _ = writeln!(ir_text, "declare ptr @binaric_clone_str(ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_clone_bytes(ptr)");
     let _ = writeln!(ir_text, "declare void @binaric_reclaim_push(ptr, i64, i64)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_arena_enter(ptr)");
+    let _ = writeln!(ir_text, "declare void @binaric_arena_switch(ptr)");
+    let _ = writeln!(ir_text, "declare void @binaric_arena_reset_keep_one(ptr)");
+    let _ = writeln!(ir_text, "declare void @binaric_arena_destroy(ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_arena_contains_ptr(ptr, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_promote_bytes(ptr, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_promote_str(ptr, ptr)");
     if used_fastpath_blake3 {
         let _ = writeln!(ir_text, "declare ptr @binaric_fastpath_blake3_hash(ptr)");
     }

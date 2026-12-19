@@ -1,6 +1,6 @@
 //! v0.9b channels and tasks, front end and wire: `Cap<Sched>`/`Cap<Tx>`/`Cap<Rx>`, the six
 //! channel contracts, `NodeKind::Spawn`, the `[sched]` effect, store/bundle closure over spawn
-//! targets, BIRC ops 53-58 and opcode 34, the `no_std` VM's validation, and LLVM's refusal.
+//! targets, BIRC ops 53-58 and opcode 34, the `no_std` VM's validation, and LLVM lowering.
 //! Real channels and task execution are covered elsewhere (`phase20c`); here every default
 //! host answers `ENOSYS`.
 
@@ -16,7 +16,7 @@ use binaric::interp::{
     exec_with_resolver, EmptyResolver, HostArg, HostEnv, HostResult, RecordingHost,
 };
 use binaric::ir::{BedrockId, CapLaw, EffectMask, NodeKind, ResourceId, SubgraphHash, Type};
-use binaric::llvm::{emit_llvm_module, LlvmError};
+use binaric::llvm::emit_llvm_module;
 use binaric::sexpr::{parse_program, parse_program_with_resolver, print_program};
 use binaric::store::Store;
 use binaric_embed::{
@@ -585,16 +585,32 @@ fn v09b_spawn_unresolvable_target_is_a_task_failure() {
 }
 
 #[test]
-fn v09b_llvm_refuses_channels_and_spawn() {
+fn v09b_llvm_lowers_channels_and_spawn() {
+    use binaric::interp::{InterpError, SubgraphResolver};
+    struct SingleResolver(SubgraphHash, CommittedProgram);
+    impl SubgraphResolver for SingleResolver {
+        fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
+            if hash == self.0 {
+                Ok(self.1.clone())
+            } else {
+                Err(InterpError::RuntimeError(format!(
+                    "unresolved subgraph call #{}",
+                    hash.to_hex()
+                )))
+            }
+        }
+    }
+
     let committed = commit(CHAN_SRC);
-    let err = emit_llvm_module(&committed, &EmptyResolver).unwrap_err();
-    assert!(matches!(err, LlvmError::Unsupported(_)), "{err:?}");
+    let mod_chan = emit_llvm_module(&committed, &EmptyResolver).expect("channels lower to LLVM IR");
+    assert!(mod_chan.ir_text.contains("@binaric_chan_new"));
 
     let task = commit(TASK_SRC);
-    let committed = commit(&spawn_src(SubgraphHash(task.hash)));
-    let err = emit_llvm_module(&committed, &EmptyResolver).unwrap_err();
-    assert!(
-        matches!(&err, LlvmError::Unsupported(m) if m.contains("spawn") || m.contains("sched")),
-        "{err:?}"
-    );
+    let task_hash = SubgraphHash(task.hash);
+    let committed = commit(&spawn_src(task_hash));
+    let mod_spawn = emit_llvm_module(&committed, &SingleResolver(task_hash, task))
+        .expect("spawn lowers to LLVM IR");
+    assert!(mod_spawn
+        .ir_text
+        .contains(&format!("@binaric_spawn_trampoline_{}", task_hash.to_hex())));
 }

@@ -3,9 +3,9 @@ use crate::hash::CommittedProgram;
 use crate::interp::{InterpError, SubgraphResolver};
 use crate::ir::{
     BedrockId, EffectMask, KeyAlg, Lit, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
-    SrcPort, SubgraphHash, Type,
+    SrcPort, SubgraphHash, TotalClose, Type,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -289,10 +289,10 @@ fn lower_region(
                         let _ = writeln!(out, "  {reg} = or i1 false, {lit_str}");
                     }
                     Lit::Str(s) => {
-                        let (str_idx, byte_len) = pools.strs.intern(s);
+                        let (b_idx, _byte_len) = pools.bytes.intern(s.as_bytes());
                         let _ = writeln!(
                             out,
-                            "  {reg} = getelementptr inbounds [{byte_len} x i8], ptr @.str.{str_idx}, i64 0, i64 0"
+                            "  {reg} = getelementptr inbounds %BinaricBytes, ptr @.bytes.{b_idx}, i64 0"
                         );
                     }
                     Lit::Bytes(b) => {
@@ -611,28 +611,6 @@ fn lower_region(
                 }
             }
             NodeKind::BedrockCall(bedrock) => match bedrock {
-                BedrockId::TlsConnect
-                | BedrockId::TlsAccept
-                | BedrockId::TlsRead
-                | BedrockId::TlsWrite
-                | BedrockId::TlsClose => {
-                    return Err(LlvmError::Unsupported(format!(
-                        "{} (sealed TLS) has no native lowering yet; use the interpreter or BIRC",
-                        bedrock.name()
-                    )));
-                }
-                BedrockId::ChanNew
-                | BedrockId::TxDup
-                | BedrockId::RxDup
-                | BedrockId::ChanSend
-                | BedrockId::ChanRecv
-                | BedrockId::TxClose
-                | BedrockId::RxClose => {
-                    return Err(LlvmError::Unsupported(format!(
-                        "{} (channels) has no native lowering; use the interpreter or BIRC",
-                        bedrock.name()
-                    )));
-                }
                 BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
                     return Err(LlvmError::Unsupported(format!(
                         "{} (carrying channels and timers) has no native lowering; use the interpreter or BIRC",
@@ -927,15 +905,7 @@ fn lower_region(
                 // v0.15 total destructors: the shim releases the handle on every path and
                 // returns the errno (0 = ok), so the outputs are `(Bool ok, I64 err)`.
                 BedrockId::Total(which) => {
-                    use crate::ir::TotalClose;
-                    if matches!(
-                        which,
-                        TotalClose::Tls
-                            | TotalClose::Tx
-                            | TotalClose::Rx
-                            | TotalClose::CarryTx(_)
-                            | TotalClose::CarryRx(_)
-                    ) {
+                    if matches!(which, TotalClose::CarryTx(_) | TotalClose::CarryRx(_)) {
                         return Err(LlvmError::Unsupported(format!(
                             "{} has no native lowering (as for its /1 form); use the interpreter or BIRC",
                             bedrock.name()
@@ -968,6 +938,9 @@ fn lower_region(
                 | BedrockId::NetScopedClose
                 | BedrockId::ConnClose
                 | BedrockId::ListenerClose
+                | BedrockId::TlsClose
+                | BedrockId::TxClose
+                | BedrockId::RxClose
                 | BedrockId::KeyDestroyMlDsa87
                 | BedrockId::KeyDestroyEd25519
                 | BedrockId::KeyDestroyAes256Gcm
@@ -1817,6 +1790,188 @@ fn lower_region(
                     let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
                     vec![cap_reg, ok_reg]
                 }
+                BedrockId::TlsConnect => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "TlsConnect expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_tls_connect(i64 {}, ptr {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::TlsAccept => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "TlsAccept expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_tls_accept(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::TlsRead => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "TlsRead expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_tls_read(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, err_reg]
+                }
+                BedrockId::TlsWrite => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "TlsWrite expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let val_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_tls_write(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {val_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, val_reg]
+                }
+                BedrockId::ChanNew => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ChanNew expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_chan_new(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::TxDup => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "TxDup expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_tx_dup(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::RxDup => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "RxDup expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_rx_dup(i64 {}, ptr %bx{id}_sum)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::ChanSend => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ChanSend expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let err_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_chan_send(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, err_reg]
+                }
+                BedrockId::ChanRecv => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ChanRecv expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let data_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_chan_recv(i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, data_reg, err_reg]
+                }
             },
             NodeKind::Call {
                 target,
@@ -2153,10 +2308,59 @@ fn lower_region(
                     "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
                 )));
             }
-            NodeKind::Spawn { .. } => {
-                return Err(LlvmError::Unsupported(format!(
-                    "spawn {nid:?} (detached task) has no native lowering; use the interpreter or BIRC"
-                )));
+            NodeKind::Spawn {
+                target, arg_types, ..
+            } => {
+                if inputs.len() != 1 + arg_types.len() {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Spawn {nid:?} expected {} inputs, got {}",
+                        1 + arg_types.len(),
+                        inputs.len()
+                    ))
+                    .into());
+                }
+                let n_args = arg_types.len();
+                let args_ptr = if n_args == 0 {
+                    "null".to_string()
+                } else {
+                    for (i, (val, ty)) in inputs[1..].iter().zip(arg_types.iter()).enumerate() {
+                        let raw_i64 = match ty {
+                            Type::I64 | Type::Cap(_) => val.clone(),
+                            Type::Bool => {
+                                let ext = format!("%sp{id}_ext_{i}");
+                                let _ = writeln!(out, "  {ext} = zext i1 {val} to i64");
+                                ext
+                            }
+                            Type::Str | Type::Bytes | Type::Buf | Type::Sum(_) => {
+                                let p2i = format!("%sp{id}_p2i_{i}");
+                                let _ = writeln!(out, "  {p2i} = ptrtoint ptr {val} to i64");
+                                p2i
+                            }
+                        };
+                        let slot = format!("%sp{id}_slot_{i}");
+                        let _ = writeln!(
+                            out,
+                            "  {slot} = getelementptr inbounds [{n_args} x i64], ptr %sp{id}_args, i64 0, i64 {i}"
+                        );
+                        let _ = writeln!(out, "  store i64 {raw_i64}, ptr {slot}");
+                    }
+                    format!("%sp{id}_args")
+                };
+                let hex = target.to_hex();
+                let clone_fn = if arg_types.iter().any(needs_deep_clone) {
+                    format!("@binaric_spawn_clone_{hex}")
+                } else {
+                    "null".to_string()
+                };
+                let cap_reg = format!("%n{id}_0");
+                let sum_reg = format!("%n{id}_1");
+                let _ = writeln!(
+                    out,
+                    "  {cap_reg} = call i64 @binaric_spawn(i64 {}, ptr @binaric_spawn_trampoline_{hex}, ptr {clone_fn}, ptr {args_ptr}, i64 {n_args}, ptr %sp{id}_sum)",
+                    inputs[0]
+                );
+                let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %sp{id}_sum");
+                vec![cap_reg, sum_reg]
             }
             NodeKind::ChanTyped { .. } => {
                 return Err(LlvmError::Unsupported(
@@ -2284,7 +2488,12 @@ fn lower_function(
                 | BedrockId::KeygenMlDsa87
                 | BedrockId::KeygenEd25519
                 | BedrockId::KeygenAes256Gcm
-                | BedrockId::KeygenHmacSha256,
+                | BedrockId::KeygenHmacSha256
+                | BedrockId::TlsConnect
+                | BedrockId::TlsAccept
+                | BedrockId::ChanNew
+                | BedrockId::TxDup
+                | BedrockId::RxDup,
             ) => {
                 let _ = writeln!(out, "  %bx{id}_sum = alloca ptr");
             }
@@ -2293,6 +2502,8 @@ fn lower_function(
                 | BedrockId::FsList
                 | BedrockId::NetResolve
                 | BedrockId::ConnRead
+                | BedrockId::TlsRead
+                | BedrockId::ChanRecv
                 | BedrockId::RandomBytes
                 | BedrockId::SignMlDsa87
                 | BedrockId::SignEd25519
@@ -2322,10 +2533,18 @@ fn lower_function(
                 | BedrockId::FsMkdir
                 | BedrockId::ConnWrite
                 | BedrockId::ConnSetTimeouts
+                | BedrockId::TlsWrite
+                | BedrockId::ChanSend
                 | BedrockId::UdpSend,
             ) => {
                 let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_val = alloca i64");
+            }
+            NodeKind::Spawn { arg_types, .. } => {
+                let _ = writeln!(out, "  %sp{id}_sum = alloca ptr");
+                if !arg_types.is_empty() {
+                    let _ = writeln!(out, "  %sp{id}_args = alloca [{} x i64]", arg_types.len());
+                }
             }
             NodeKind::BedrockCall(BedrockId::FsStat) => {
                 let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
@@ -2531,7 +2750,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
 }
 
 /// True when the contract's native lowering calls into `libbinaric_crypto_rt` (the crypto
-/// contracts, and v0.16 gzip, whose single shared implementation lives in that crate).
+/// contracts, sealed TLS, and v0.16 gzip, whose shared implementations live in that crate).
 fn is_crypto_bedrock(b: BedrockId) -> bool {
     matches!(
         b,
@@ -2555,7 +2774,27 @@ fn is_crypto_bedrock(b: BedrockId) -> bool {
             | BedrockId::HmacSha256Sign
             | BedrockId::HmacSha256Verify
             | BedrockId::KeyDestroyHmacSha256
+            | BedrockId::TlsConnect
+            | BedrockId::TlsAccept
+            | BedrockId::TlsRead
+            | BedrockId::TlsWrite
+            | BedrockId::TlsClose
+            | BedrockId::Total(
+                TotalClose::Tls
+                    | TotalClose::KeyMlDsa87
+                    | TotalClose::KeyEd25519
+                    | TotalClose::KeyAes256Gcm
+                    | TotalClose::KeyHmacSha256
+            )
     )
+}
+
+fn tls_cap_in(ty: &Type) -> bool {
+    match ty {
+        Type::Cap(ResourceId::Tls) => true,
+        Type::Sum(vs) => vs.iter().flatten().any(tls_cap_in),
+        _ => false,
+    }
 }
 
 fn prog_uses_crypto(prog: &Program) -> bool {
@@ -2564,6 +2803,372 @@ fn prog_uses_crypto(prog: &Program) -> bool {
             .nodes
             .values()
             .any(|node| matches!(node.kind, NodeKind::BedrockCall(b) if is_crypto_bedrock(b)))
+        || prog
+            .regions
+            .values()
+            .any(|r| r.args.iter().chain(r.results.iter()).any(tls_cap_in))
+}
+
+fn needs_deep_clone(ty: &Type) -> bool {
+    matches!(ty, Type::Str | Type::Bytes | Type::Buf | Type::Sum(_))
+}
+
+fn has_cap(ty: &Type) -> bool {
+    match ty {
+        Type::Cap(_) => true,
+        Type::Sum(vs) => vs.iter().flatten().any(has_cap),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct SpawnHelpers {
+    clone_sums: BTreeMap<Type, usize>,
+    clone_defs: Vec<String>,
+    reclaim_sums: BTreeMap<Type, usize>,
+    reclaim_defs: Vec<String>,
+}
+
+impl SpawnHelpers {
+    fn ensure_clone_sum(&mut self, ty: &Type) -> usize {
+        if let Some(&id) = self.clone_sums.get(ty) {
+            return id;
+        }
+        let Type::Sum(variants) = ty else {
+            unreachable!("ensure_clone_sum expects Type::Sum");
+        };
+        let mut nested_ids = HashMap::new();
+        for fields in variants {
+            for fty in fields {
+                if matches!(fty, Type::Sum(_)) {
+                    let nid = self.ensure_clone_sum(fty);
+                    nested_ids.insert(fty.clone(), nid);
+                }
+            }
+        }
+        let id = self.clone_sums.len();
+        self.clone_sums.insert(ty.clone(), id);
+        let mut ir = String::new();
+        let _ = writeln!(
+            ir,
+            "define private ptr @binaric_clone_sum_{id}(ptr %src) {{"
+        );
+        let _ = writeln!(ir, "entry:");
+        let _ = writeln!(ir, "  %isnull = icmp eq ptr %src, null");
+        let _ = writeln!(ir, "  br i1 %isnull, label %ret_null, label %nonnull");
+        let _ = writeln!(ir, "ret_null:");
+        let _ = writeln!(ir, "  ret ptr null");
+        let _ = writeln!(ir, "nonnull:");
+        let _ = writeln!(
+            ir,
+            "  %tag_p = getelementptr inbounds %BinaricSum, ptr %src, i32 0, i32 0"
+        );
+        let _ = writeln!(ir, "  %tag = load i64, ptr %tag_p");
+        let _ = writeln!(
+            ir,
+            "  %fp_p = getelementptr inbounds %BinaricSum, ptr %src, i32 0, i32 1"
+        );
+        let _ = writeln!(ir, "  %src_fields = load ptr, ptr %fp_p");
+        let cases: Vec<String> = (0..variants.len())
+            .map(|t| format!("i64 {t}, label %tag_{t}"))
+            .collect();
+        let _ = writeln!(ir, "  switch i64 %tag, label %trap [ {} ]", cases.join(" "));
+        let _ = writeln!(ir, "trap:");
+        let _ = writeln!(ir, "  unreachable");
+        for (t, fields) in variants.iter().enumerate() {
+            let nf = fields.len();
+            let _ = writeln!(ir, "tag_{t}:");
+            let _ = writeln!(
+                ir,
+                "  %dst_{t} = call ptr @binaric_sum_alloc(i64 {t}, i64 {nf})"
+            );
+            if nf > 0 {
+                let _ = writeln!(
+                    ir,
+                    "  %dfp_{t} = getelementptr inbounds %BinaricSum, ptr %dst_{t}, i32 0, i32 1"
+                );
+                let _ = writeln!(ir, "  %df_{t} = load ptr, ptr %dfp_{t}");
+                for (fidx, fty) in fields.iter().enumerate() {
+                    let _ = writeln!(
+                        ir,
+                        "  %sp_{t}_{fidx} = getelementptr inbounds i64, ptr %src_fields, i64 {fidx}"
+                    );
+                    let _ = writeln!(ir, "  %sv_{t}_{fidx} = load i64, ptr %sp_{t}_{fidx}");
+                    let cloned = match fty {
+                        Type::Str => {
+                            let _ = writeln!(
+                                ir,
+                                "  %p_{t}_{fidx} = inttoptr i64 %sv_{t}_{fidx} to ptr"
+                            );
+                            let _ = writeln!(
+                                ir,
+                                "  %cp_{t}_{fidx} = call ptr @binaric_clone_str(ptr %p_{t}_{fidx})"
+                            );
+                            let _ = writeln!(
+                                ir,
+                                "  %cv_{t}_{fidx} = ptrtoint ptr %cp_{t}_{fidx} to i64"
+                            );
+                            format!("%cv_{t}_{fidx}")
+                        }
+                        Type::Bytes | Type::Buf => {
+                            let _ = writeln!(
+                                ir,
+                                "  %p_{t}_{fidx} = inttoptr i64 %sv_{t}_{fidx} to ptr"
+                            );
+                            let _ = writeln!(
+                                ir,
+                                "  %cp_{t}_{fidx} = call ptr @binaric_clone_bytes(ptr %p_{t}_{fidx})"
+                            );
+                            let _ = writeln!(
+                                ir,
+                                "  %cv_{t}_{fidx} = ptrtoint ptr %cp_{t}_{fidx} to i64"
+                            );
+                            format!("%cv_{t}_{fidx}")
+                        }
+                        Type::Sum(_) => {
+                            let nid = nested_ids[fty];
+                            let _ = writeln!(
+                                ir,
+                                "  %p_{t}_{fidx} = inttoptr i64 %sv_{t}_{fidx} to ptr"
+                            );
+                            let _ = writeln!(
+                                ir,
+                                "  %cp_{t}_{fidx} = call ptr @binaric_clone_sum_{nid}(ptr %p_{t}_{fidx})"
+                            );
+                            let _ = writeln!(
+                                ir,
+                                "  %cv_{t}_{fidx} = ptrtoint ptr %cp_{t}_{fidx} to i64"
+                            );
+                            format!("%cv_{t}_{fidx}")
+                        }
+                        Type::I64 | Type::Bool | Type::Cap(_) => format!("%sv_{t}_{fidx}"),
+                    };
+                    let _ = writeln!(
+                        ir,
+                        "  %dp_{t}_{fidx} = getelementptr inbounds i64, ptr %df_{t}, i64 {fidx}"
+                    );
+                    let _ = writeln!(ir, "  store i64 {cloned}, ptr %dp_{t}_{fidx}");
+                }
+            }
+            let _ = writeln!(ir, "  ret ptr %dst_{t}");
+        }
+        let _ = writeln!(ir, "}}");
+        self.clone_defs.push(ir);
+        id
+    }
+
+    fn ensure_reclaim_sum(&mut self, ty: &Type) -> usize {
+        if let Some(&id) = self.reclaim_sums.get(ty) {
+            return id;
+        }
+        let Type::Sum(variants) = ty else {
+            unreachable!("ensure_reclaim_sum expects Type::Sum");
+        };
+        let mut nested_ids = HashMap::new();
+        for fields in variants {
+            for fty in fields {
+                if matches!(fty, Type::Sum(_)) && has_cap(fty) {
+                    let nid = self.ensure_reclaim_sum(fty);
+                    nested_ids.insert(fty.clone(), nid);
+                }
+            }
+        }
+        let id = self.reclaim_sums.len();
+        self.reclaim_sums.insert(ty.clone(), id);
+        let mut ir = String::new();
+        let _ = writeln!(
+            ir,
+            "define private void @binaric_reclaim_sum_{id}(ptr %src, ptr %reclaim) {{"
+        );
+        let _ = writeln!(ir, "entry:");
+        let _ = writeln!(ir, "  %isnull = icmp eq ptr %src, null");
+        let _ = writeln!(ir, "  br i1 %isnull, label %done, label %nonnull");
+        let _ = writeln!(ir, "done:");
+        let _ = writeln!(ir, "  ret void");
+        let _ = writeln!(ir, "nonnull:");
+        let _ = writeln!(
+            ir,
+            "  %tag_p = getelementptr inbounds %BinaricSum, ptr %src, i32 0, i32 0"
+        );
+        let _ = writeln!(ir, "  %tag = load i64, ptr %tag_p");
+        let _ = writeln!(
+            ir,
+            "  %fp_p = getelementptr inbounds %BinaricSum, ptr %src, i32 0, i32 1"
+        );
+        let _ = writeln!(ir, "  %src_fields = load ptr, ptr %fp_p");
+        let cases: Vec<String> = (0..variants.len())
+            .map(|t| format!("i64 {t}, label %tag_{t}"))
+            .collect();
+        let _ = writeln!(ir, "  switch i64 %tag, label %trap [ {} ]", cases.join(" "));
+        let _ = writeln!(ir, "trap:");
+        let _ = writeln!(ir, "  unreachable");
+        for (t, fields) in variants.iter().enumerate() {
+            let _ = writeln!(ir, "tag_{t}:");
+            for (fidx, fty) in fields.iter().enumerate() {
+                if !has_cap(fty) {
+                    continue;
+                }
+                let _ = writeln!(
+                    ir,
+                    "  %sp_{t}_{fidx} = getelementptr inbounds i64, ptr %src_fields, i64 {fidx}"
+                );
+                let _ = writeln!(ir, "  %sv_{t}_{fidx} = load i64, ptr %sp_{t}_{fidx}");
+                match fty {
+                    Type::Cap(r) => {
+                        let rcode = res_code(r.clone());
+                        let _ = writeln!(
+                            ir,
+                            "  call void @binaric_reclaim_push(ptr %reclaim, i64 {rcode}, i64 %sv_{t}_{fidx})"
+                        );
+                    }
+                    Type::Sum(_) => {
+                        let nid = nested_ids[fty];
+                        let _ =
+                            writeln!(ir, "  %p_{t}_{fidx} = inttoptr i64 %sv_{t}_{fidx} to ptr");
+                        let _ = writeln!(
+                            ir,
+                            "  call void @binaric_reclaim_sum_{nid}(ptr %p_{t}_{fidx}, ptr %reclaim)"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let _ = writeln!(ir, "  ret void");
+        }
+        let _ = writeln!(ir, "}}");
+        self.reclaim_defs.push(ir);
+        id
+    }
+}
+
+fn emit_spawn_clone_fn(hex: &str, arg_types: &[Type], helpers: &mut SpawnHelpers) -> String {
+    let mut ir = String::new();
+    let _ = writeln!(
+        ir,
+        "define void @binaric_spawn_clone_{hex}(ptr %raw_args) {{"
+    );
+    let _ = writeln!(ir, "entry:");
+    for (i, ty) in arg_types.iter().enumerate() {
+        if !needs_deep_clone(ty) {
+            continue;
+        }
+        let _ = writeln!(
+            ir,
+            "  %slot_{i} = getelementptr inbounds i64, ptr %raw_args, i64 {i}"
+        );
+        let _ = writeln!(ir, "  %raw_{i} = load i64, ptr %slot_{i}");
+        let _ = writeln!(ir, "  %p_{i} = inttoptr i64 %raw_{i} to ptr");
+        match ty {
+            Type::Str => {
+                let _ = writeln!(ir, "  %cp_{i} = call ptr @binaric_clone_str(ptr %p_{i})");
+            }
+            Type::Bytes | Type::Buf => {
+                let _ = writeln!(ir, "  %cp_{i} = call ptr @binaric_clone_bytes(ptr %p_{i})");
+            }
+            Type::Sum(_) => {
+                let sid = helpers.ensure_clone_sum(ty);
+                let _ = writeln!(
+                    ir,
+                    "  %cp_{i} = call ptr @binaric_clone_sum_{sid}(ptr %p_{i})"
+                );
+            }
+            _ => unreachable!(),
+        }
+        let _ = writeln!(ir, "  %ci_{i} = ptrtoint ptr %cp_{i} to i64");
+        let _ = writeln!(ir, "  store i64 %ci_{i}, ptr %slot_{i}");
+    }
+    let _ = writeln!(ir, "  ret void");
+    let _ = writeln!(ir, "}}");
+    ir
+}
+
+fn emit_spawn_trampoline_fn(
+    hex: &str,
+    arg_types: &[Type],
+    result_types: &[Type],
+    helpers: &mut SpawnHelpers,
+) -> String {
+    let mut ir = String::new();
+    let _ = writeln!(
+        ir,
+        "define void @binaric_spawn_trampoline_{hex}(ptr %raw_args, ptr %reclaim) {{"
+    );
+    let _ = writeln!(ir, "entry:");
+    let mut call_args = Vec::with_capacity(arg_types.len());
+    for (i, ty) in arg_types.iter().enumerate() {
+        let _ = writeln!(
+            ir,
+            "  %slot_{i} = getelementptr inbounds i64, ptr %raw_args, i64 {i}"
+        );
+        let _ = writeln!(ir, "  %raw_{i} = load i64, ptr %slot_{i}");
+        let val = match ty {
+            Type::I64 | Type::Cap(_) => format!("%raw_{i}"),
+            Type::Bool => {
+                let _ = writeln!(ir, "  %b_{i} = icmp ne i64 %raw_{i}, 0");
+                format!("%b_{i}")
+            }
+            Type::Str | Type::Bytes | Type::Buf | Type::Sum(_) => {
+                let _ = writeln!(ir, "  %p_{i} = inttoptr i64 %raw_{i} to ptr");
+                format!("%p_{i}")
+            }
+        };
+        call_args.push(format!("{} {val}", llvm_ty(ty)));
+    }
+    let res_vals = match result_types.len() {
+        0 => {
+            let _ = writeln!(
+                ir,
+                "  call void @binaric_fn_{hex}({})",
+                call_args.join(", ")
+            );
+            Vec::new()
+        }
+        1 => {
+            let _ = writeln!(
+                ir,
+                "  %res_0 = call {} @binaric_fn_{hex}({})",
+                llvm_ty(&result_types[0]),
+                call_args.join(", ")
+            );
+            vec!["%res_0".to_string()]
+        }
+        n => {
+            let ret_ty = llvm_ret_ty(result_types);
+            let _ = writeln!(
+                ir,
+                "  %res_all = call {ret_ty} @binaric_fn_{hex}({})",
+                call_args.join(", ")
+            );
+            let mut vals = Vec::with_capacity(n);
+            for i in 0..n {
+                let _ = writeln!(ir, "  %res_{i} = extractvalue {ret_ty} %res_all, {i}");
+                vals.push(format!("%res_{i}"));
+            }
+            vals
+        }
+    };
+    for (val, ty) in res_vals.iter().zip(result_types.iter()) {
+        match ty {
+            Type::Cap(r) => {
+                let rcode = res_code(r.clone());
+                let _ = writeln!(
+                    ir,
+                    "  call void @binaric_reclaim_push(ptr %reclaim, i64 {rcode}, i64 {val})"
+                );
+            }
+            Type::Sum(_) if has_cap(ty) => {
+                let sid = helpers.ensure_reclaim_sum(ty);
+                let _ = writeln!(
+                    ir,
+                    "  call void @binaric_reclaim_sum_{sid}(ptr {val}, ptr %reclaim)"
+                );
+            }
+            _ => {}
+        }
+    }
+    let _ = writeln!(ir, "  ret void");
+    let _ = writeln!(ir, "}}");
+    ir
 }
 
 fn matched_fastpath(
@@ -2634,6 +3239,7 @@ pub fn emit_llvm_module_with_options(
     let mut visited: HashSet<SubgraphHash> = HashSet::new();
     visited.insert(root_hash);
     let mut callees: BTreeMap<SubgraphHash, CommittedProgram> = BTreeMap::new();
+    let mut spawn_targets: BTreeSet<SubgraphHash> = BTreeSet::new();
     let mut queue: VecDeque<SubgraphHash> = VecDeque::new();
     queue.push_back(root_hash);
 
@@ -2655,24 +3261,14 @@ pub fn emit_llvm_module_with_options(
                 "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
             )));
         }
-        if let Some(nid) = curr_prog
-            .nodes
-            .values()
-            .find_map(|n| matches!(n.kind, NodeKind::Spawn { .. }).then_some(n.id))
-        {
-            return Err(LlvmError::Unsupported(format!(
-                "spawn {nid:?} (detached task) has no native lowering; use the interpreter or BIRC"
-            )));
-        }
-        // v0.9b: `Cap<Sched>`/`Cap<Tx>`/`Cap<Rx>` anywhere in the graph (a pass-through
-        // included) has no native runtime.
+        // v0.11: carrying channels (`TxOf`/`RxOf`) have no native runtime.
         if let Some(res) = curr_prog
             .regions
             .values()
             .find_map(|r| r.args.iter().chain(r.results.iter()).find_map(sched_cap_in))
         {
             return Err(LlvmError::Unsupported(format!(
-                "Cap<{}> (channels and tasks) has no native lowering; use the interpreter or BIRC",
+                "Cap<{}> (carrying channels) has no native lowering; use the interpreter or BIRC",
                 res.name()
             )));
         }
@@ -2690,34 +3286,37 @@ pub fn emit_llvm_module_with_options(
             NodeId,
             SubgraphHash,
             Vec<Type>,
-            Vec<Type>,
+            Option<Vec<Type>>,
             crate::ir::EffectMask,
         );
         let calls: Vec<CallSiteSpec> = curr_prog
             .nodes
             .iter()
-            .filter_map(|(&nid, node)| {
-                if let NodeKind::Call {
+            .filter_map(|(&nid, node)| match &node.kind {
+                NodeKind::Call {
                     target,
                     arg_types,
                     result_types,
                     effects,
-                } = &node.kind
-                {
-                    Some((
-                        nid,
-                        *target,
-                        arg_types.clone(),
-                        result_types.clone(),
-                        *effects,
-                    ))
-                } else {
-                    None
-                }
+                } => Some((
+                    nid,
+                    *target,
+                    arg_types.clone(),
+                    Some(result_types.clone()),
+                    *effects,
+                )),
+                NodeKind::Spawn {
+                    target,
+                    arg_types,
+                    effects,
+                } => Some((nid, *target, arg_types.clone(), None, *effects)),
+                _ => None,
             })
             .collect();
 
         for (nid, target, arg_types, result_types, effects) in calls {
+            let is_spawn = result_types.is_none();
+            let kind = if is_spawn { "Spawn" } else { "Call" };
             if target != root_hash && !callees.contains_key(&target) {
                 let resolved = resolver.resolve(target)?;
                 callees.insert(target, resolved);
@@ -2730,7 +3329,7 @@ pub fn emit_llvm_module_with_options(
 
             if callee.hash != target.0 {
                 return Err(InterpError::RuntimeError(format!(
-                    "Call {nid:?} hash mismatch: expected #{}, got #{}",
+                    "{kind} {nid:?} hash mismatch: expected #{}, got #{}",
                     target.to_hex(),
                     callee.hash_hex()
                 ))
@@ -2738,7 +3337,7 @@ pub fn emit_llvm_module_with_options(
             }
             if callee.program.declared_effects != effects {
                 return Err(InterpError::RuntimeError(format!(
-                    "Call {nid:?} effects mismatch: expected {:?}, got {:?}",
+                    "{kind} {nid:?} effects mismatch: expected {:?}, got {:?}",
                     effects, callee.program.declared_effects
                 ))
                 .into());
@@ -2749,23 +3348,28 @@ pub fn emit_llvm_module_with_options(
                 .get(&callee.program.body)
                 .ok_or_else(|| {
                     InterpError::RuntimeError(format!(
-                        "Call {nid:?} callee missing root region {:?}",
+                        "{kind} {nid:?} callee missing root region {:?}",
                         callee.program.body
                     ))
                 })?;
             if callee_body.args != arg_types {
                 return Err(InterpError::RuntimeError(format!(
-                    "Call {nid:?} arg types mismatch: expected {:?}, got {:?}",
+                    "{kind} {nid:?} arg types mismatch: expected {:?}, got {:?}",
                     arg_types, callee_body.args
                 ))
                 .into());
             }
-            if callee_body.results != result_types {
-                return Err(InterpError::RuntimeError(format!(
-                    "Call {nid:?} result types mismatch: expected {:?}, got {:?}",
-                    result_types, callee_body.results
-                ))
-                .into());
+            if let Some(expected_results) = result_types {
+                if callee_body.results != expected_results {
+                    return Err(InterpError::RuntimeError(format!(
+                        "Call {nid:?} result types mismatch: expected {:?}, got {:?}",
+                        expected_results, callee_body.results
+                    ))
+                    .into());
+                }
+            }
+            if is_spawn {
+                spawn_targets.insert(target);
             }
 
             if visited.insert(target) {
@@ -2803,6 +3407,27 @@ pub fn emit_llvm_module_with_options(
         } else {
             fn_ir_blocks.push(lower_function(prog, fn_hash, &mut pools)?);
         }
+    }
+
+    let mut spawn_helpers = SpawnHelpers::default();
+    let mut spawn_ir_blocks = Vec::new();
+    for &target in &spawn_targets {
+        let prog = if target == root_hash {
+            &root.program
+        } else {
+            &callees[&target].program
+        };
+        let body = &prog.regions[&prog.body];
+        let hex = target.to_hex();
+        if body.args.iter().any(needs_deep_clone) {
+            spawn_ir_blocks.push(emit_spawn_clone_fn(&hex, &body.args, &mut spawn_helpers));
+        }
+        spawn_ir_blocks.push(emit_spawn_trampoline_fn(
+            &hex,
+            &body.args,
+            &body.results,
+            &mut spawn_helpers,
+        ));
     }
 
     let entry_ir = emit_entry_wrapper(root)?;
@@ -2945,6 +3570,24 @@ pub fn emit_llvm_module_with_options(
         ir_text,
         "declare i64 @binaric_udp_recv(i64, ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)"
     );
+    let _ = writeln!(ir_text, "declare i64 @binaric_chan_new(i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_tx_dup(i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_rx_dup(i64, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_chan_send(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_chan_recv(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_spawn(i64, ptr, ptr, ptr, i64, ptr)"
+    );
+    let _ = writeln!(ir_text, "declare ptr @binaric_clone_str(ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_clone_bytes(ptr)");
+    let _ = writeln!(ir_text, "declare void @binaric_reclaim_push(ptr, i64, i64)");
     if used_fastpath_blake3 {
         let _ = writeln!(ir_text, "declare ptr @binaric_fastpath_blake3_hash(ptr)");
     }
@@ -3010,6 +3653,16 @@ pub fn emit_llvm_module_with_options(
             ir_text,
             "declare i64 @binaric_crypto_hmac_sha256_verify(i64, ptr, ptr, ptr)"
         );
+        let _ = writeln!(ir_text, "declare i64 @binaric_tls_connect(i64, ptr, ptr)");
+        let _ = writeln!(ir_text, "declare i64 @binaric_tls_accept(i64, ptr)");
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_tls_read(i64, i64, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_tls_write(i64, ptr, ptr, ptr)"
+        );
     }
 
     if !pools.strs.entries.is_empty() {
@@ -3050,6 +3703,16 @@ pub fn emit_llvm_module_with_options(
     for fn_ir in fn_ir_blocks {
         ir_text.push('\n');
         ir_text.push_str(&fn_ir);
+    }
+
+    for helper_ir in spawn_helpers
+        .clone_defs
+        .into_iter()
+        .chain(spawn_helpers.reclaim_defs)
+        .chain(spawn_ir_blocks)
+    {
+        ir_text.push('\n');
+        ir_text.push_str(&helper_ir);
     }
 
     ir_text.push('\n');
@@ -3100,7 +3763,6 @@ fn res_code(r: ResourceId) -> i32 {
         | ResourceId::Dir(n) => 1000 + i32::from(n),
         ResourceId::Ota => 23,
         ResourceId::Tls => 24,
-        // Unreachable in practice: emission rejects channel and scheduler caps up front.
         ResourceId::Sched => 25,
         ResourceId::Tx => 26,
         ResourceId::Rx => 27,
@@ -3120,13 +3782,7 @@ fn res_code(r: ResourceId) -> i32 {
 
 fn sched_cap_in(ty: &Type) -> Option<ResourceId> {
     match ty {
-        Type::Cap(
-            r @ (ResourceId::Sched
-            | ResourceId::Tx
-            | ResourceId::Rx
-            | ResourceId::TxOf(_)
-            | ResourceId::RxOf(_)),
-        ) => Some(r.clone()),
+        Type::Cap(r @ (ResourceId::TxOf(_) | ResourceId::RxOf(_))) => Some(r.clone()),
         Type::Sum(vs) => vs.iter().flatten().find_map(sched_cap_in),
         _ => None,
     }
@@ -3287,7 +3943,7 @@ fn emit_c_print_sum(
                     Type::Str => {
                         let _ = writeln!(
                             c,
-                            "{pad}                binaric_print_quoted_str((const char *)(uintptr_t){raw});"
+                            "{pad}                binaric_print_quoted_str((const BinaricBytes *)(uintptr_t){raw});"
                         );
                     }
                     Type::Bytes => {
@@ -3414,7 +4070,10 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
                 );
             }
             Type::Str => {
-                let _ = writeln!(c, "    args_str[{idx}] = argv[arg_cursor++];");
+                let _ = writeln!(
+                    c,
+                    "    args_str[{idx}] = binaric_str_from_cstr(argv[arg_cursor++]);"
+                );
             }
             Type::Bytes => {
                 let _ = writeln!(c, "    {{");
@@ -3452,6 +4111,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
         c,
         "    binaric_entry(args_i64, args_str, outs_i64, outs_str);"
     );
+    let _ = writeln!(c, "    binaric_sched_root_done_and_wait();");
 
     if !cap_minted.is_empty() || has_linear_results {
         let _ = writeln!(c, "    int ret_cap_res[64];");
@@ -3504,7 +4164,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
             Type::Str => {
                 let _ = writeln!(
                     c,
-                    "    printf(\"%s\\n\", outs_str[{idx}] ? (const char *)outs_str[{idx}] : \"\");"
+                    "    binaric_print_str_line((const BinaricBytes *)outs_str[{idx}]);"
                 );
             }
             Type::Bytes => {
@@ -3641,9 +4301,10 @@ pub fn compile_to_native_with_options(
         .arg("-O2")
         .arg("-Wno-override-module")
         .arg(&ll_path)
-        .arg(&c_path);
+        .arg(&c_path)
+        .arg("-lpthread");
     if let Some(ref lib_path) = crypto_lib {
-        clang.arg(lib_path).arg("-lpthread").arg("-ldl").arg("-lm");
+        clang.arg(lib_path).arg("-ldl").arg("-lm");
     }
     clang.arg("-o").arg(out_path);
     let output = clang.output();
@@ -4139,14 +4800,8 @@ mod tests {
 
         let module = emit_llvm_module(&caller, &resolver).expect("emit llvm module");
         assert_eq!(module.functions.len(), 2);
-        // String constant "count\n\"k\"" is deduplicated in the module
-        assert_eq!(
-            module
-                .ir_text
-                .matches("c\"count\\0A\\22k\\22\\00\"")
-                .count(),
-            1
-        );
+        // String constant "count\n\"k\"" is deduplicated in the module (length-prefixed, no trailing NUL)
+        assert_eq!(module.ir_text.matches("c\"count\\0A\\22k\\22\"").count(), 1);
         // i64::MIN and provenance comments check
         assert!(module.ir_text.contains("; binaric:"));
 

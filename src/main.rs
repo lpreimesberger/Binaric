@@ -215,7 +215,7 @@ fn store_help() -> String {
         "  binaric store list [--store <dir>] [--compact]",
         "  binaric store unbind <name> (alias: rm) [--store <dir>]",
         "  binaric store show <name_or_hash_or_prefix> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...",
-        "  binaric store run <name_or_hash_or_prefix> [args...] [--store <dir>]",
+        "  binaric store run <name_or_hash_or_prefix> [--fuel <n|unlimited>] [--store <dir>] [args...]",
         "  binaric store propagate (<caller>|--all|--match <glob>) <old> <new> [--only-compatible] [--compact] [--store <dir>]",
         "  binaric store migrate [--store <dir>] [--compact]",
         "  binaric store upgrade-layout [--store <dir>]",
@@ -2830,19 +2830,40 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("run") => {
-            let target = pos.get(1).ok_or_else(store_help)?;
+            let mut target: Option<String> = None;
+            let mut fuel: u64 = DEFAULT_FUEL;
+            let mut raw_args: Vec<String> = Vec::new();
+            let mut i = 1usize;
+            while i < pos.len() {
+                if pos[i] == "--" {
+                    raw_args.extend(pos[i..].iter().cloned());
+                    break;
+                }
+                if pos[i] == "--fuel" {
+                    let raw = pos.get(i + 1).ok_or_else(|| {
+                        "--fuel requires a positive integer or 'unlimited'".to_string()
+                    })?;
+                    fuel = parse_fuel_arg(raw)?;
+                    i += 2;
+                } else if target.is_none() {
+                    target = Some(pos[i].clone());
+                    i += 1;
+                } else {
+                    raw_args.push(pos[i].clone());
+                    i += 1;
+                }
+            }
+            let target = target.ok_or_else(store_help)?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-            let hash = store.resolve_name(target).map_err(|e| e.to_string())?;
+            let hash = store.resolve_name(&target).map_err(|e| e.to_string())?;
             let committed = store.get(hash).map_err(|e| e.to_string())?;
             let body_args = &committed.program.regions[&committed.program.body].args;
-            let raw_args = &pos[2..];
             let (host_args, prog_args) =
-                parse_run_args_with_optional_args_cap(raw_args, body_args)?;
+                parse_run_args_with_optional_args_cap(&raw_args, body_args)?;
 
             let mut host = RecordingHost::default().with_args(prog_args);
-            let results =
-                exec_with_resolver(&committed, host_args, &mut host, &store, DEFAULT_FUEL)
-                    .map_err(|e| e.to_string())?;
+            let results = exec_with_resolver(&committed, host_args, &mut host, &store, fuel)
+                .map_err(|e| e.to_string())?;
 
             #[derive(Serialize)]
             struct StoreRunOut {

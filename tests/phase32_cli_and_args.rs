@@ -1039,4 +1039,105 @@ fn v018_cli_runners_policy_and_cloud() {
     let ci_out = String::from_utf8_lossy(&ci.stdout);
     assert!(ci_out.contains("666f6f"), "cloud invoke stdout:\n{ci_out}");
     assert!(ci_out.contains("626172"), "cloud invoke stdout:\n{ci_out}");
+
+    // binaric store run --fuel unlimited runs loops past default 10,000-step budget,
+    // and --fuel after `--` is forwarded literally to (cap args).
+    let loop_path = dir.path.join("count_loop.sexpr");
+    std::fs::write(
+        &loop_path,
+        r#"(program [] ((%n i64)) -> (i64)
+  (%z (const i64 0))
+  (%one (const i64 1))
+  ((%out)
+    (theta ((%i i64 %z))
+      (%ni (prim add %i %one))
+      (%cont (prim lt %ni %n))
+      (results %cont %ni)))
+  (results %out))"#,
+    )
+    .unwrap();
+    let put_loop = Command::new(bin)
+        .args([
+            "store",
+            "put",
+            &loop_path.display().to_string(),
+            "--name",
+            "count_loop",
+            "--store",
+            &store_dir.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        put_loop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&put_loop.stderr)
+    );
+    let sr_def = Command::new(bin)
+        .args([
+            "store",
+            "run",
+            "--store",
+            &store_dir.display().to_string(),
+            "count_loop",
+            "20000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !sr_def.status.success(),
+        "expected default fuel exhaustion for 20000 iterations"
+    );
+    let sr_unl = Command::new(bin)
+        .args([
+            "store",
+            "run",
+            "--store",
+            &store_dir.display().to_string(),
+            "--fuel",
+            "unlimited",
+            "count_loop",
+            "20000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sr_unl.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sr_unl.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&sr_unl.stdout).contains("I64(20000)"),
+        "stdout: {}",
+        String::from_utf8_lossy(&sr_unl.stdout)
+    );
+    let sr_sep = Command::new(bin)
+        .args([
+            "store",
+            "run",
+            "--store",
+            &store_dir.display().to_string(),
+            "echo_args",
+            "--fuel",
+            "unlimited",
+            "--",
+            "--fuel",
+            "literal",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sr_sep.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sr_sep.stderr)
+    );
+    let sep_out = String::from_utf8_lossy(&sr_sep.stdout);
+    assert!(
+        sep_out.contains("2d2d6675656c"),
+        "expected --fuel hex in stdout:\n{sep_out}"
+    );
+    assert!(
+        sep_out.contains("6c69746572616c"),
+        "expected literal hex in stdout:\n{sep_out}"
+    );
 }

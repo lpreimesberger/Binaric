@@ -2719,8 +2719,13 @@ impl<'a> Parser<'a> {
                     active_payload_offset: 0,
                 }));
 
-                self.expect_lparen()?;
-                self.expect_keyword("then")?;
+                if let Err(err) = self
+                    .expect_lparen()
+                    .and_then(|_| self.expect_keyword("then"))
+                {
+                    self.capture_frames.pop();
+                    return Err(err);
+                }
                 let then_res =
                     self.parse_region_contents(then_reg_id, &[], None, RegionCtx::IfThen);
                 if let Err(err) = then_res {
@@ -4171,5 +4176,18 @@ mod tests {
             canonicalize_and_hash(&prog).unwrap().hash,
             canonicalize_and_hash(&reparsed).unwrap().hash
         );
+    }
+
+    #[test]
+    fn malformed_if_inside_theta_returns_parse_error_without_panic() {
+        let src = r#"(program [] ((%flag bool) (%x i64)) -> (i64)
+  ((%out)
+    (theta ((%s i64 %x))
+      (%v (if %flag (results %s)))
+      (%f (const bool false))
+      (results %f %v)))
+  (results %out))"#;
+        let err = parse_program(src).unwrap_err().to_string();
+        assert!(err.contains("expected 'then'"), "unexpected error: {err}");
     }
 }

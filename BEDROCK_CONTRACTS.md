@@ -480,6 +480,19 @@ TLS ships as **sealed contracts implemented in `binaric-crypto-rt`** (rustls, aw
 - **Engines:** interp and BIRC call the host; the `no_std` VM validates the ops and its default host returns `ENOSYS`; LLVM refuses `Cap<Tls>` until the crypto-rt staticlib carries rustls.
 - **Wire:** `Cap<Tls>` is simple cap code 20; BIRC bedrock ops 48-52 (`tls_connect`, `tls_accept`, `tls_read`, `tls_write`, `tls_close`).
 
+### CNSA 2.0 & Hardware-Backed Sealed Keys (v0.19 — Spec)
+
+> **Status: specification drafted** — see [`SEALED_KEYS_v0.19.md`](SEALED_KEYS_v0.19.md) for the normative contract tables, assurance tiers, CBOM policy profile, and pure-Rust TPM 2.0 backend design.
+
+Adds CNSA 2.0 / FIPS 180-4 / FIPS 203 primitives and hardware-agnostic named key slots while keeping all additions strictly additive after `v0.18`:
+
+- **New root capability:** `ResourceId::KeyStore` (`CapWire::Simple(28)`, S-expr `(cap keystore)`, effect `CRYPTO`).
+- **New `KeyAlg` variants (`CAP_FAMILY_KEY = 1`):** `HmacSha384` (`4`), `HmacSha512` (`5`), `MlKem1024` (`6`, FIPS 203 Level 5), `KdfSecret` (`7`, sealed IKM/PRK handle — ML-KEM shared secrets never leave the vault as `Bytes`).
+- **New wire ops `144..=178` (35 contracts, all `CRYPTO`, all new destructors `/2` `DestroyTotal`):**
+  - **Phase 19a (`144..=162`, `V019A_BEDROCKS`):** `sha384`, `sha512`, `hmac_sha384_*`, `hmac_sha512_*`, `ml_kem_1024_*`, `key_destroy_ml_kem_1024/2`, `key_destroy_kdf_secret/2`, and sealed `hkdf_sha384_derive_*` / `hkdf_sha512_derive_*`.
+  - **Phase 19b (`163..=178`, `V019B_BEDROCKS`):** `BedrockId::KeyOpen(KeyAlg)` (`key_open_<alg_name>`) and separate non-destructive `BedrockId::KeyRelease(KeyAlg)` (`key_release_<alg_name>/2`), `KeyProvider` trait + `KeyAssuranceTier`, `software://` and `file://` slots, `--key-slot` / `--key-policy` / `--min-key-tier`, and `--profile cnsa-2.0`.
+  - **Phase 19c:** Pure-Rust TCG TPM 2.0 wire client (`tpm2://` and `tpm2+swtpm://`, zero `libtss2` FFI), `.btpm` sealed blobs (native hardware HMAC + SRK/PCR-sealed PQC/AES/KDF seeds), and `binaric key create|info|attest`.
+
 ---
 
 ## 6. Concurrency and Accelerators

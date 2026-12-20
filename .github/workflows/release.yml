@@ -155,6 +155,11 @@ jobs:
   #
   # `binaric-runtime` lives in its own crate, so it is built with `package`
   # (the root manifest only exposes the `binaric` bin).
+  #
+  # Linux release targets also build `binaric-crypto-rt` (`staticlib`) and
+  # bundle `libbinaric_crypto_rt.a` alongside `binaric` inside
+  # `binaric-<target>.tar.gz`, so `binaric compile` works for crypto/TLS/gzip
+  # programs with only `clang` installed (no Rust toolchain or source checkout).
   # ---------------------------------------------------------------------------
   release-binaries:
     name: release (${{ matrix.target }})
@@ -166,8 +171,10 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            crypto_rt: target/x86_64-unknown-linux-gnu/release/libbinaric_crypto_rt.a
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
+            crypto_rt: target/aarch64-unknown-linux-gnu/release/libbinaric_crypto_rt.a
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: aarch64-apple-darwin
@@ -179,11 +186,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Build `binaric-crypto-rt` staticlib (Linux)
+        if: matrix.crypto_rt != ''
+        env:
+          CARGO_NET_RETRY: 10
+          RUSTUP_MAX_RETRIES: 10
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            cargo build --release -p binaric-crypto-rt --target "${{ matrix.target }}"
+          else
+            if ! command -v cross >/dev/null 2>&1; then
+              cargo install cross --locked
+            fi
+            cross build --release -p binaric-crypto-rt --target "${{ matrix.target }}"
+          fi
+          test -f "${{ matrix.crypto_rt }}"
+          ls -lh "${{ matrix.crypto_rt }}"
+
       - name: Build and upload `binaric` (full CLI)
         uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: binaric
           target: ${{ matrix.target }}
+          include: ${{ matrix.crypto_rt }}
           ref: refs/tags/${{ needs.create-release.outputs.tag }}
           token: ${{ secrets.GITHUB_TOKEN }}
 

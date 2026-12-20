@@ -4601,40 +4601,61 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
     c
 }
 
-fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
-    if let Some(env_path) = std::env::var_os("BINARIC_CRYPTO_RT_LIB") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Ok(p);
+fn resolve_crypto_rt_staticlib(
+    env_path: Option<&std::ffi::OsStr>,
+    exe_dir: Option<&Path>,
+    target_dir: &Path,
+    manifest_dir: &Path,
+    profiles: &[&str],
+) -> Result<PathBuf, LlvmError> {
+    if let Some(val) = env_path {
+        if !val.is_empty() {
+            let p = PathBuf::from(val);
+            if p.is_file() {
+                return Ok(p);
+            }
+            return Err(LlvmError::CompilerFailed(format!(
+                "BINARIC_CRYPTO_RT_LIB is set to '{}', but that file does not exist",
+                p.display()
+            )));
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join("libbinaric_crypto_rt.a"),
-                dir.join("../libbinaric_crypto_rt.a"),
-                dir.join("deps/libbinaric_crypto_rt.a"),
-            ] {
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
+    if let Some(dir) = exe_dir {
+        for candidate in [
+            dir.join("libbinaric_crypto_rt.a"),
+            dir.join("../lib/libbinaric_crypto_rt.a"),
+            dir.join("../libbinaric_crypto_rt.a"),
+            dir.join("deps/libbinaric_crypto_rt.a"),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
             }
         }
     }
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest_dir.join("target"));
-    let profiles: [&str; 2] = if cfg!(debug_assertions) {
-        ["debug", "release"]
-    } else {
-        ["release", "debug"]
-    };
     for prof in profiles {
         let candidate = target_dir.join(prof).join("libbinaric_crypto_rt.a");
         if candidate.is_file() {
             return Ok(candidate);
         }
+    }
+
+    if !manifest_dir.join("Cargo.toml").is_file() {
+        let searched = match exe_dir {
+            Some(dir) => format!(
+                "{}, {}, {}, {}",
+                dir.join("libbinaric_crypto_rt.a").display(),
+                dir.join("../lib/libbinaric_crypto_rt.a").display(),
+                dir.join("../libbinaric_crypto_rt.a").display(),
+                dir.join("deps/libbinaric_crypto_rt.a").display(),
+            ),
+            None => "next to the binaric binary and ../lib/libbinaric_crypto_rt.a".to_string(),
+        };
+        return Err(LlvmError::CompilerFailed(format!(
+            "could not locate libbinaric_crypto_rt.a (required for native compilation of crypto/TLS/gzip ops). \
+             Checked BINARIC_CRYPTO_RT_LIB and [{searched}]. \
+             Keep libbinaric_crypto_rt.a from the release archive alongside binaric, install it into \
+             <prefix>/lib/libbinaric_crypto_rt.a, or set BINARIC_CRYPTO_RT_LIB=/path/to/libbinaric_crypto_rt.a"
+        )));
     }
 
     let mut cmd = Command::new("cargo");
@@ -4645,7 +4666,18 @@ fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
     if !cfg!(debug_assertions) {
         cmd.arg("--release");
     }
-    let out = cmd.output()?;
+    let out = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            LlvmError::CompilerFailed(
+                "could not locate libbinaric_crypto_rt.a and `cargo` is not available on PATH to build it. \
+                 Keep libbinaric_crypto_rt.a alongside binaric, install it into <prefix>/lib/libbinaric_crypto_rt.a, \
+                 or set BINARIC_CRYPTO_RT_LIB=/path/to/libbinaric_crypto_rt.a"
+                    .to_string(),
+            )
+        } else {
+            e.into()
+        }
+    })?;
     if !out.status.success() {
         return Err(LlvmError::CompilerFailed(format!(
             "failed to build binaric-crypto-rt staticlib: {}{}",
@@ -4661,6 +4693,29 @@ fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
         "could not locate libbinaric_crypto_rt.a at {}",
         built.display()
     )))
+}
+
+fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
+    let env_path = std::env::var_os("BINARIC_CRYPTO_RT_LIB");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("target"));
+    let profiles: [&str; 2] = if cfg!(debug_assertions) {
+        ["debug", "release"]
+    } else {
+        ["release", "debug"]
+    };
+    resolve_crypto_rt_staticlib(
+        env_path.as_deref(),
+        exe_dir.as_deref(),
+        &target_dir,
+        manifest_dir,
+        &profiles,
+    )
 }
 
 pub fn compile_to_native(
@@ -5546,5 +5601,84 @@ mod tests {
             }
             let _ = std::fs::remove_file(&bin);
         }
+    }
+
+    #[test]
+    fn resolve_crypto_rt_staticlib_paths_and_errors() {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("binaric_crypto_rt_lookup_{pid}_{seq}"));
+        let bin_dir = root.join("bin");
+        let lib_dir = root.join("lib");
+        let missing_manifest = root.join("no_manifest");
+        let empty_target = root.join("target");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let explicit = root.join("custom_crypto.a");
+        std::fs::write(&explicit, b"stub").unwrap();
+        let got = resolve_crypto_rt_staticlib(
+            Some(explicit.as_os_str()),
+            Some(&bin_dir),
+            &empty_target,
+            &missing_manifest,
+            &["release", "debug"],
+        )
+        .unwrap();
+        assert_eq!(got, explicit);
+
+        let missing_explicit = root.join("does_not_exist.a");
+        let err = resolve_crypto_rt_staticlib(
+            Some(missing_explicit.as_os_str()),
+            Some(&bin_dir),
+            &empty_target,
+            &missing_manifest,
+            &["release", "debug"],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("BINARIC_CRYPTO_RT_LIB"), "unexpected: {msg}");
+
+        // Without the staticlib anywhere and without Cargo.toml, fail cleanly without spawning cargo.
+        let err = resolve_crypto_rt_staticlib(
+            None,
+            Some(&bin_dir),
+            &empty_target,
+            &missing_manifest,
+            &["release", "debug"],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("BINARIC_CRYPTO_RT_LIB"), "unexpected: {msg}");
+        assert!(msg.contains("../lib/"), "unexpected: {msg}");
+
+        // FHS layout: <prefix>/lib/libbinaric_crypto_rt.a
+        let fhs_lib = lib_dir.join("libbinaric_crypto_rt.a");
+        std::fs::write(&fhs_lib, b"fhs").unwrap();
+        // Empty BINARIC_CRYPTO_RT_LIB falls through to executable-relative lookup.
+        let got = resolve_crypto_rt_staticlib(
+            Some(std::ffi::OsStr::new("")),
+            Some(&bin_dir),
+            &empty_target,
+            &missing_manifest,
+            &["release", "debug"],
+        )
+        .unwrap();
+        assert_eq!(got, bin_dir.join("../lib/libbinaric_crypto_rt.a"));
+
+        // Side-by-side layout takes precedence over ../lib/.
+        let beside = bin_dir.join("libbinaric_crypto_rt.a");
+        std::fs::write(&beside, b"beside").unwrap();
+        let got = resolve_crypto_rt_staticlib(
+            None,
+            Some(&bin_dir),
+            &empty_target,
+            &missing_manifest,
+            &["release", "debug"],
+        )
+        .unwrap();
+        assert_eq!(got, beside);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

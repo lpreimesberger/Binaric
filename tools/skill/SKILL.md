@@ -147,12 +147,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: adacc7b626fede8373ac5481eed76132541ee404ba1f6b6ff880546f546a0fdb
+inventory_stamp: 24efcf3139fe545ada1e5584e5481116971aff6875ac326f6a375fed0c48a86f
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-44 primops, 157 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
+44 primops, 176 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -224,6 +224,10 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `(cap key:ed25519)` |
 | `(cap key:aes_256_gcm)` |
 | `(cap key:hmac_sha256)` |
+| `(cap key:hmac_sha384)` |
+| `(cap key:hmac_sha512)` |
+| `(cap key:ml_kem_1024)` |
+| `(cap key:kdf_secret)` |
 | `(cap tx:conn)` |
 | `(cap tx:listener)` |
 | `(cap tx:file)` |
@@ -458,6 +462,25 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.conn.set_timeouts/1` | `conn_set_timeouts` | `(cap conn) i64 i64` | `(cap conn) bool i64` | `net` | `preserve` |
 | `binaric.args.count/1` | `args_count` | `(cap args)` | `(cap args) i64` | `io` | `preserve` |
 | `binaric.args.get/1` | `args_get` | `(cap args) i64` | `(cap args) bool bytes` | `io` | `preserve` |
+| `binaric.crypto.sha384/1` | `sha384` | `bytes` | `bytes` | `crypto` | `preserve` |
+| `binaric.crypto.sha512/1` | `sha512` | `bytes` | `bytes` | `crypto` | `preserve` |
+| `binaric.crypto.keygen_hmac_sha384/1` | `keygen_hmac_sha384` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:hmac_sha384)) (i64))` | `crypto` | `mint key_rng -> (cap key:hmac_sha384)` |
+| `binaric.crypto.hmac_sha384_sign/1` | `hmac_sha384_sign` | `(cap key:hmac_sha384) bytes` | `(cap key:hmac_sha384) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.hmac_sha384_verify/1` | `hmac_sha384_verify` | `(cap key:hmac_sha384) bytes bytes` | `(cap key:hmac_sha384) bool` | `crypto` | `preserve` |
+| `binaric.crypto.key_destroy_hmac_sha384/2` | `key_destroy_hmac_sha384/2` | `(cap key:hmac_sha384)` | `bool i64` | `crypto` | `destroy total key:hmac_sha384` |
+| `binaric.crypto.keygen_hmac_sha512/1` | `keygen_hmac_sha512` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:hmac_sha512)) (i64))` | `crypto` | `mint key_rng -> (cap key:hmac_sha512)` |
+| `binaric.crypto.hmac_sha512_sign/1` | `hmac_sha512_sign` | `(cap key:hmac_sha512) bytes` | `(cap key:hmac_sha512) bool bytes i64` | `crypto` | `preserve` |
+| `binaric.crypto.hmac_sha512_verify/1` | `hmac_sha512_verify` | `(cap key:hmac_sha512) bytes bytes` | `(cap key:hmac_sha512) bool` | `crypto` | `preserve` |
+| `binaric.crypto.key_destroy_hmac_sha512/2` | `key_destroy_hmac_sha512/2` | `(cap key:hmac_sha512)` | `bool i64` | `crypto` | `destroy total key:hmac_sha512` |
+| `binaric.crypto.keygen_ml_kem_1024/1` | `keygen_ml_kem_1024` | `(cap key_rng)` | `(cap key_rng) (sum ((cap key:ml_kem_1024) bytes) (i64))` | `crypto` | `mint key_rng -> (cap key:ml_kem_1024)` |
+| `binaric.crypto.ml_kem_1024_encap/1` | `ml_kem_1024_encap` | `(cap key_rng) bytes` | `(cap key_rng) (sum (bytes (cap key:kdf_secret)) (i64))` | `crypto` | `mint key_rng -> (cap key:kdf_secret)` |
+| `binaric.crypto.ml_kem_1024_decap/1` | `ml_kem_1024_decap` | `(cap key:ml_kem_1024) bytes` | `(cap key:ml_kem_1024) (sum ((cap key:kdf_secret)) (i64))` | `crypto` | `mint key:ml_kem_1024 -> (cap key:kdf_secret)` |
+| `binaric.crypto.key_destroy_ml_kem_1024/2` | `key_destroy_ml_kem_1024/2` | `(cap key:ml_kem_1024)` | `bool i64` | `crypto` | `destroy total key:ml_kem_1024` |
+| `binaric.crypto.key_destroy_kdf_secret/2` | `key_destroy_kdf_secret/2` | `(cap key:kdf_secret)` | `bool i64` | `crypto` | `destroy total key:kdf_secret` |
+| `binaric.crypto.hkdf_sha384_derive_aes256gcm/1` | `hkdf_sha384_derive_aes256gcm` | `(cap key:kdf_secret) bytes bytes` | `(cap key:kdf_secret) (sum ((cap key:aes_256_gcm)) (i64))` | `crypto` | `mint key:kdf_secret -> (cap key:aes_256_gcm)` |
+| `binaric.crypto.hkdf_sha384_derive_hmac_sha384/1` | `hkdf_sha384_derive_hmac_sha384` | `(cap key:kdf_secret) bytes bytes` | `(cap key:kdf_secret) (sum ((cap key:hmac_sha384)) (i64))` | `crypto` | `mint key:kdf_secret -> (cap key:hmac_sha384)` |
+| `binaric.crypto.hkdf_sha512_derive_hmac_sha512/1` | `hkdf_sha512_derive_hmac_sha512` | `(cap key:kdf_secret) bytes bytes` | `(cap key:kdf_secret) (sum ((cap key:hmac_sha512)) (i64))` | `crypto` | `mint key:kdf_secret -> (cap key:hmac_sha512)` |
+| `binaric.crypto.hkdf_sha384_derive_kdf_secret/1` | `hkdf_sha384_derive_kdf_secret` | `(cap key:kdf_secret) bytes bytes` | `(cap key:kdf_secret) (sum ((cap key:kdf_secret)) (i64))` | `crypto` | `mint key:kdf_secret -> (cap key:kdf_secret)` |
 
 Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
 
@@ -480,6 +503,8 @@ Native compiled ELFs accept host runtime flags before positional arguments (over
 Gzip (pure, no capability): `gzip_compress` is `(data bytes, level i64) -> (ok bool, gz bytes, err i64)`; `level` must be `0..=9` (else errno `22`) and the output is deterministic (header mtime 0, fixed OS byte), so equal inputs give equal bytes on every engine. `gzip_decompress` is `(gz bytes, max_out i64) -> (ok bool, data bytes, err i64)`; `max_out` is mandatory and must be `0..=67108864` (64 MiB), else errno `22`. Output larger than `max_out` returns `(false, empty bytes, 27)` (`EFBIG`), so a zip bomb is cut off at the cap. Corrupt, truncated or CRC-bad input, or any bytes after the first gzip member, return `(false, empty bytes, 22)` (`EINVAL`): only a single member is accepted.
 
 TLS (`tls_*`): `tls_accept` and `tls_connect` return both `(cap conn)` and `(cap tls)` as independent capability chains; closing `(cap conn)` while `(cap tls)` is live tears down the session (`EBUSY`), so use `seq` to order `conn_close/2` after `tls_close/2` (`((%ok1 %conn2) (seq %tls_ok %conn))`). For Binaric's own TLS client (`webpki`), `--tls-ca` must be a CA cert (`CA:TRUE`) that signed a separate leaf cert with matching SAN — a raw self-signed leaf passed as `--tls-ca` fails with `EPROTO`.
+
+CNSA 2.0 (`sha384`, `sha512`, `keygen_hmac_sha384/512`, `hmac_sha384/512_sign|verify`, `keygen_ml_kem_1024`, `ml_kem_1024_encap|decap`, `hkdf_*`): keys never leave the vault as `Bytes`. `keygen_ml_kem_1024` returns the public encapsulation key (1568 B); `ml_kem_1024_encap(cap key_rng, ek)` returns `(ct, cap key:kdf_secret)` (ct 1568 B) and a malformed `ek` gives errno `22`; `ml_kem_1024_decap` with a wrong-length `ct` gives `22`, while a forged right-length `ct` succeeds with a different secret (FIPS 203 implicit rejection), so the mismatch only shows up when a derived key fails to open. Shared secrets are `(cap key:kdf_secret)`; the only way to use one is `hkdf_sha384_derive_aes256gcm`, `hkdf_sha384_derive_hmac_sha384`, `hkdf_sha512_derive_hmac_sha512` or `hkdf_sha384_derive_kdf_secret` with `(salt bytes, info bytes)`, each returning a new key cap. Release every key with its `key_destroy_<alg>/2` (`ml_kem_1024`, `kdf_secret`, `hmac_sha384`, `hmac_sha512`). The `no_std` VM answers `ENOSYS` for the keyed ops.
 
 ## Peripheral
 

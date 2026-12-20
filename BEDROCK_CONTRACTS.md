@@ -493,6 +493,26 @@ Adds CNSA 2.0 / FIPS 180-4 / FIPS 203 primitives and hardware-agnostic named key
   - **Phase 19b (`163..=178`, `V019B_BEDROCKS`):** `BedrockId::KeyOpen(KeyAlg)` (`key_open_<alg_name>`) and separate non-destructive `BedrockId::KeyRelease(KeyAlg)` (`key_release_<alg_name>/2`), `KeyProvider` trait + `KeyAssuranceTier`, `software://` and `file://` slots, `--key-slot` / `--key-policy` / `--min-key-tier`, and `--profile cnsa-2.0`.
   - **Phase 19c:** Pure-Rust TCG TPM 2.0 wire client (`tpm2://` and `tpm2+swtpm://`, zero `libtss2` FFI), `.btpm` sealed blobs (native hardware HMAC + SRK/PCR-sealed PQC/AES/KDF seeds), and `binaric key create|info|attest`.
 
+
+#### v0.19a as implemented (ops `144..=162`, `V019A_BEDROCKS`)
+
+Strictly additive: no existing contract id, signature, hash, `KeyAlg` wire parameter (`0..=3`) or wire op (`0..=143`) changed; `HASH_FORMAT_VERSION` is unchanged. All 19 are `CRYPTO`. Destroys are direct `BedrockId::KeyDestroy*` variants (`DestroyTotal`, `/2`, output `(Bool ok, I64 err)`), with no `/1` sibling.
+
+| Contract | Op | Signature | Law |
+| :--- | :-: | :--- | :--- |
+| `binaric.crypto.sha384/1`, `sha512/1` | 144, 145 | `(Bytes) -> (Bytes digest)` | `Preserve` |
+| `binaric.crypto.keygen_hmac_sha384/1` | 146 | `(Cap<KeyRng>) -> (Cap<KeyRng>, Sum[(Cap<Key<HmacSha384>>),(I64)])` | `MintDerived` |
+| `binaric.crypto.hmac_sha384_sign/1`, `hmac_sha384_verify/1` | 147, 148 | sign `(Cap<Key>, Bytes) -> (Cap<Key>, Bool, Bytes tag, I64)`; verify `(Cap<Key>, Bytes msg, Bytes tag) -> (Cap<Key>, Bool)` (constant-time) | `Preserve` |
+| `binaric.crypto.key_destroy_hmac_sha384/2` | 149 | `(Cap<Key<HmacSha384>>) -> (Bool, I64)` | `DestroyTotal` |
+| `keygen_hmac_sha512/1`, `hmac_sha512_sign/1`, `hmac_sha512_verify/1`, `key_destroy_hmac_sha512/2` | 150-153 | same shapes for `HmacSha512` | as above |
+| `binaric.crypto.keygen_ml_kem_1024/1` | 154 | `(Cap<KeyRng>) -> (Cap<KeyRng>, Sum[(Cap<Key<MlKem1024>>, Bytes ek),(I64)])` | `MintDerived` |
+| `binaric.crypto.ml_kem_1024_encap/1` | 155 | `(Cap<KeyRng>, Bytes ek) -> (Cap<KeyRng>, Sum[(Bytes ct, Cap<Key<KdfSecret>>),(I64)])`; bad `ek` gives `22` | `MintDerived` |
+| `binaric.crypto.ml_kem_1024_decap/1` | 156 | `(Cap<Key<MlKem1024>>, Bytes ct) -> (Cap<Key<MlKem1024>>, Sum[(Cap<Key<KdfSecret>>),(I64)])`; wrong-length `ct` gives `22`; a forged right-length `ct` is FIPS 203 implicit rejection (success, different secret) | `MintDerived` |
+| `key_destroy_ml_kem_1024/2`, `key_destroy_kdf_secret/2` | 157, 158 | `(Cap<Key<alg>>) -> (Bool, I64)` | `DestroyTotal` |
+| `hkdf_sha384_derive_aes256gcm/1` (32 B), `hkdf_sha384_derive_hmac_sha384/1` (48 B), `hkdf_sha512_derive_hmac_sha512/1` (64 B), `hkdf_sha384_derive_kdf_secret/1` (48 B) | 159-162 | `(Cap<Key<KdfSecret>>, Bytes salt, Bytes info) -> (Cap<Key<KdfSecret>>, Sum[(Cap<Key<alg>>),(I64)])` | `MintDerived` |
+
+Resource names: `key:hmac_sha384`, `key:hmac_sha512`, `key:ml_kem_1024`, `key:kdf_secret` (hyphen and run-together aliases accepted on input). Raw secret keys and shared secrets never become `Bytes`; only digests, MAC tags, the ML-KEM `ek` and `ct` do. Engines: interp and BIRC share `interp::eval_v019a_bedrock`; LLVM links `libbinaric_crypto_rt.a` (pure-Rust `fips203`, `hkdf`, `sha2`, `hmac`); the `no_std` VM validates every op, serves `sha384`/`sha512` through `EmbedHost`, and answers `ENOSYS` for the keyed ops. The `hkdf` crate does not zeroize its internal PRK.
+
 ---
 
 ## 6. Concurrency and Accelerators

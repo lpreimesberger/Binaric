@@ -2813,6 +2813,93 @@ impl HostEnv for OsHost {
         self.crypto_vault.hmac_sha256_verify(key_tok, msg, tag)
     }
 
+    fn crypto_sha384(&mut self, data: &[u8]) -> Vec<u8> {
+        self.crypto_vault.sha384(data)
+    }
+
+    fn crypto_sha512(&mut self, data: &[u8]) -> Vec<u8> {
+        self.crypto_vault.sha512(data)
+    }
+
+    fn crypto_keygen_hmac_sha384(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        crate::interp::host_unit(self.crypto_vault.keygen_hmac_sha384(new_tok))
+    }
+
+    fn crypto_hmac_sha384_sign(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.hmac_sha384_sign(key_tok, msg) {
+            Ok(tag) => (true, tag, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_hmac_sha384_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        self.crypto_vault.hmac_sha384_verify(key_tok, msg, tag)
+    }
+
+    fn crypto_keygen_hmac_sha512(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        crate::interp::host_unit(self.crypto_vault.keygen_hmac_sha512(new_tok))
+    }
+
+    fn crypto_hmac_sha512_sign(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.hmac_sha512_sign(key_tok, msg) {
+            Ok(tag) => (true, tag, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_hmac_sha512_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        self.crypto_vault.hmac_sha512_verify(key_tok, msg, tag)
+    }
+
+    fn crypto_keygen_mlkem1024(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.keygen_mlkem1024(new_tok) {
+            Ok(ek) => (true, ek, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_mlkem1024_encap(
+        &mut self,
+        _rng_tok: u64,
+        new_tok: u64,
+        ek: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.mlkem1024_encap(new_tok, ek) {
+            Ok(ct) => (true, ct, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_mlkem1024_decap(&mut self, key_tok: u64, new_tok: u64, ct: &[u8]) -> (bool, i64) {
+        crate::interp::host_unit(self.crypto_vault.mlkem1024_decap(key_tok, new_tok, ct))
+    }
+
+    fn crypto_hkdf_derive(
+        &mut self,
+        kind: u8,
+        src_tok: u64,
+        new_tok: u64,
+        salt: &[u8],
+        info: &[u8],
+    ) -> (bool, i64) {
+        use crate::interp::{
+            HKDF_SHA384_AES256GCM, HKDF_SHA384_HMAC_SHA384, HKDF_SHA384_KDF_SECRET,
+            HKDF_SHA512_HMAC_SHA512,
+        };
+        let v = &mut self.crypto_vault;
+        crate::interp::host_unit(match kind {
+            HKDF_SHA384_AES256GCM => v.hkdf_sha384_derive_aes256gcm(src_tok, new_tok, salt, info),
+            HKDF_SHA384_HMAC_SHA384 => {
+                v.hkdf_sha384_derive_hmac_sha384(src_tok, new_tok, salt, info)
+            }
+            HKDF_SHA512_HMAC_SHA512 => {
+                v.hkdf_sha512_derive_hmac_sha512(src_tok, new_tok, salt, info)
+            }
+            HKDF_SHA384_KDF_SECRET => v.hkdf_sha384_derive_kdf_secret(src_tok, new_tok, salt, info),
+            _ => Err(22),
+        })
+    }
+
     // ---- v0.9b channels and tasks ---------------------------------------------------
 
     fn chan_new(&mut self, _sched_tok: u64, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {

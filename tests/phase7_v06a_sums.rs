@@ -165,6 +165,10 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
                 binaric::ir::KeyAlg::Ed25519 => binaric_embed::KeyAlg::Ed25519,
                 binaric::ir::KeyAlg::Aes256Gcm => binaric_embed::KeyAlg::Aes256Gcm,
                 binaric::ir::KeyAlg::HmacSha256 => binaric_embed::KeyAlg::HmacSha256,
+                binaric::ir::KeyAlg::HmacSha384 => binaric_embed::KeyAlg::HmacSha384,
+                binaric::ir::KeyAlg::HmacSha512 => binaric_embed::KeyAlg::HmacSha512,
+                binaric::ir::KeyAlg::MlKem1024 => binaric_embed::KeyAlg::MlKem1024,
+                binaric::ir::KeyAlg::KdfSecret => binaric_embed::KeyAlg::KdfSecret,
             }),
             ResourceId::Pin(n) => {
                 EmbedResourceId::Pin(u8::try_from(*n).expect("embed pins are u8"))

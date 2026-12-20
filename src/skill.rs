@@ -429,6 +429,12 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         );
     }
 
+    if allowed(EffectMask::CRYPTO, filter) {
+        out.push_str(
+            "CNSA 2.0 (`sha384`, `sha512`, `keygen_hmac_sha384/512`, `hmac_sha384/512_sign|verify`, `keygen_ml_kem_1024`, `ml_kem_1024_encap|decap`, `hkdf_*`): keys never leave the vault as `Bytes`. `keygen_ml_kem_1024` returns the public encapsulation key (1568 B); `ml_kem_1024_encap(cap key_rng, ek)` returns `(ct, cap key:kdf_secret)` (ct 1568 B) and a malformed `ek` gives errno `22`; `ml_kem_1024_decap` with a wrong-length `ct` gives `22`, while a forged right-length `ct` succeeds with a different secret (FIPS 203 implicit rejection), so the mismatch only shows up when a derived key fails to open. Shared secrets are `(cap key:kdf_secret)`; the only way to use one is `hkdf_sha384_derive_aes256gcm`, `hkdf_sha384_derive_hmac_sha384`, `hkdf_sha512_derive_hmac_sha512` or `hkdf_sha384_derive_kdf_secret` with `(salt bytes, info bytes)`, each returning a new key cap. Release every key with its `key_destroy_<alg>/2` (`ml_kem_1024`, `kdf_secret`, `hmac_sha384`, `hmac_sha512`). The `no_std` VM answers `ENOSYS` for the keyed ops.\n\n",
+        );
+    }
+
     if allowed(EffectMask::HW, filter) {
         out.push_str("## Peripheral\n\n");
         out.push_str("| contract | name | cap | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");

@@ -53,6 +53,14 @@ pub enum KeyAlg {
     Ed25519,
     Aes256Gcm,
     HmacSha256,
+    /// v0.19a: HMAC-SHA384 (48-byte key and tag).
+    HmacSha384,
+    /// v0.19a: HMAC-SHA512 (64-byte key and tag).
+    HmacSha512,
+    /// v0.19a: ML-KEM-1024 decapsulation key (FIPS 203).
+    MlKem1024,
+    /// v0.19a: opaque sealed IKM / PRK (ML-KEM shared secret or HKDF output).
+    KdfSecret,
 }
 
 impl KeyAlg {
@@ -61,6 +69,10 @@ impl KeyAlg {
         KeyAlg::Ed25519,
         KeyAlg::Aes256Gcm,
         KeyAlg::HmacSha256,
+        KeyAlg::HmacSha384,
+        KeyAlg::HmacSha512,
+        KeyAlg::MlKem1024,
+        KeyAlg::KdfSecret,
     ];
 
     pub const fn wire_param(&self) -> u16 {
@@ -69,6 +81,10 @@ impl KeyAlg {
             KeyAlg::Ed25519 => 1,
             KeyAlg::Aes256Gcm => 2,
             KeyAlg::HmacSha256 => 3,
+            KeyAlg::HmacSha384 => 4,
+            KeyAlg::HmacSha512 => 5,
+            KeyAlg::MlKem1024 => 6,
+            KeyAlg::KdfSecret => 7,
         }
     }
 
@@ -78,6 +94,10 @@ impl KeyAlg {
             1 => Some(KeyAlg::Ed25519),
             2 => Some(KeyAlg::Aes256Gcm),
             3 => Some(KeyAlg::HmacSha256),
+            4 => Some(KeyAlg::HmacSha384),
+            5 => Some(KeyAlg::HmacSha512),
+            6 => Some(KeyAlg::MlKem1024),
+            7 => Some(KeyAlg::KdfSecret),
             _ => None,
         }
     }
@@ -88,6 +108,10 @@ impl KeyAlg {
             KeyAlg::Ed25519 => "ed25519",
             KeyAlg::Aes256Gcm => "aes_256_gcm",
             KeyAlg::HmacSha256 => "hmac_sha256",
+            KeyAlg::HmacSha384 => "hmac_sha384",
+            KeyAlg::HmacSha512 => "hmac_sha512",
+            KeyAlg::MlKem1024 => "ml_kem_1024",
+            KeyAlg::KdfSecret => "kdf_secret",
         }
     }
 }
@@ -337,6 +361,10 @@ impl ResourceId {
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
         ResourceId::Key(KeyAlg::HmacSha256),
+        ResourceId::Key(KeyAlg::HmacSha384),
+        ResourceId::Key(KeyAlg::HmacSha512),
+        ResourceId::Key(KeyAlg::MlKem1024),
+        ResourceId::Key(KeyAlg::KdfSecret),
         ResourceId::TxOf(Carry::Conn),
         ResourceId::TxOf(Carry::Listener),
         ResourceId::TxOf(Carry::File),
@@ -601,6 +629,10 @@ impl ResourceId {
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
             ResourceId::Key(KeyAlg::HmacSha256) => "key:hmac_sha256",
+            ResourceId::Key(KeyAlg::HmacSha384) => "key:hmac_sha384",
+            ResourceId::Key(KeyAlg::HmacSha512) => "key:hmac_sha512",
+            ResourceId::Key(KeyAlg::MlKem1024) => "key:ml_kem_1024",
+            ResourceId::Key(KeyAlg::KdfSecret) => "key:kdf_secret",
             ResourceId::TxOf(Carry::Conn) => "tx:conn",
             ResourceId::TxOf(Carry::Listener) => "tx:listener",
             ResourceId::TxOf(Carry::File) => "tx:file",
@@ -657,6 +689,18 @@ impl ResourceId {
             }
             "key:hmac_sha256" | "key:hmac-sha256" | "key:hmacsha256" => {
                 Some(ResourceId::Key(KeyAlg::HmacSha256))
+            }
+            "key:hmac_sha384" | "key:hmac-sha384" | "key:hmacsha384" => {
+                Some(ResourceId::Key(KeyAlg::HmacSha384))
+            }
+            "key:hmac_sha512" | "key:hmac-sha512" | "key:hmacsha512" => {
+                Some(ResourceId::Key(KeyAlg::HmacSha512))
+            }
+            "key:ml_kem_1024" | "key:ml-kem-1024" | "key:mlkem1024" => {
+                Some(ResourceId::Key(KeyAlg::MlKem1024))
+            }
+            "key:kdf_secret" | "key:kdf-secret" | "key:kdfsecret" => {
+                Some(ResourceId::Key(KeyAlg::KdfSecret))
             }
             other => {
                 let (fam, n) = other.split_once(':')?;
@@ -1754,6 +1798,44 @@ pub enum BedrockId {
     ArgsCount,
     /// v0.18: `args_get`, raw bytes of program argument at 0-based index (wire op 143).
     ArgsGet,
+    /// v0.19a (wire op 144).
+    Sha384,
+    /// v0.19a (wire op 145).
+    Sha512,
+    /// v0.19a (wire op 146).
+    KeygenHmacSha384,
+    /// v0.19a (wire op 147).
+    HmacSha384Sign,
+    /// v0.19a (wire op 148).
+    HmacSha384Verify,
+    /// v0.19a (wire op 149).
+    KeyDestroyHmacSha384,
+    /// v0.19a (wire op 150).
+    KeygenHmacSha512,
+    /// v0.19a (wire op 151).
+    HmacSha512Sign,
+    /// v0.19a (wire op 152).
+    HmacSha512Verify,
+    /// v0.19a (wire op 153).
+    KeyDestroyHmacSha512,
+    /// v0.19a (wire op 154).
+    KeygenMlKem1024,
+    /// v0.19a (wire op 155).
+    MlKem1024Encap,
+    /// v0.19a (wire op 156).
+    MlKem1024Decap,
+    /// v0.19a (wire op 157).
+    KeyDestroyMlKem1024,
+    /// v0.19a (wire op 158).
+    KeyDestroyKdfSecret,
+    /// v0.19a (wire op 159).
+    HkdfSha384DeriveAes256Gcm,
+    /// v0.19a (wire op 160).
+    HkdfSha384DeriveHmacSha384,
+    /// v0.19a (wire op 161).
+    HkdfSha512DeriveHmacSha512,
+    /// v0.19a (wire op 162).
+    HkdfSha384DeriveKdfSecret,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -1769,6 +1851,30 @@ pub const V017_BEDROCKS: [BedrockId; 1] = [BedrockId::ConnSetTimeouts];
 
 /// The v0.18 additive bedrocks, appended after [`V017_BEDROCKS`] in [`BedrockId::ALL`].
 pub const V018_BEDROCKS: [BedrockId; 2] = [BedrockId::ArgsCount, BedrockId::ArgsGet];
+
+/// The v0.19a (CNSA 2.0 primitives) additive bedrocks, wire ops `144..=162`, appended after
+/// [`V018_BEDROCKS`] in [`BedrockId::ALL`].
+pub const V019A_BEDROCKS: [BedrockId; 19] = [
+    BedrockId::Sha384,
+    BedrockId::Sha512,
+    BedrockId::KeygenHmacSha384,
+    BedrockId::HmacSha384Sign,
+    BedrockId::HmacSha384Verify,
+    BedrockId::KeyDestroyHmacSha384,
+    BedrockId::KeygenHmacSha512,
+    BedrockId::HmacSha512Sign,
+    BedrockId::HmacSha512Verify,
+    BedrockId::KeyDestroyHmacSha512,
+    BedrockId::KeygenMlKem1024,
+    BedrockId::MlKem1024Encap,
+    BedrockId::MlKem1024Decap,
+    BedrockId::KeyDestroyMlKem1024,
+    BedrockId::KeyDestroyKdfSecret,
+    BedrockId::HkdfSha384DeriveAes256Gcm,
+    BedrockId::HkdfSha384DeriveHmacSha384,
+    BedrockId::HkdfSha512DeriveHmacSha512,
+    BedrockId::HkdfSha384DeriveKdfSecret,
+];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
 pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
@@ -1865,7 +1971,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + TotalClose::COUNT
     + V016_BEDROCKS.len()
     + V017_BEDROCKS.len()
-    + V018_BEDROCKS.len();
+    + V018_BEDROCKS.len()
+    + V019A_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -1913,6 +2020,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V018_BEDROCKS[v18];
         i += 1;
         v18 += 1;
+    }
+    let mut v19 = 0;
+    while v19 < V019A_BEDROCKS.len() {
+        out[i] = V019A_BEDROCKS[v19];
+        i += 1;
+        v19 += 1;
     }
     out
 }
@@ -2015,6 +2128,25 @@ impl BedrockId {
             BedrockId::ConnSetTimeouts => "conn_set_timeouts",
             BedrockId::ArgsCount => "args_count",
             BedrockId::ArgsGet => "args_get",
+            BedrockId::Sha384 => "sha384",
+            BedrockId::Sha512 => "sha512",
+            BedrockId::KeygenHmacSha384 => "keygen_hmac_sha384",
+            BedrockId::HmacSha384Sign => "hmac_sha384_sign",
+            BedrockId::HmacSha384Verify => "hmac_sha384_verify",
+            BedrockId::KeyDestroyHmacSha384 => "key_destroy_hmac_sha384/2",
+            BedrockId::KeygenHmacSha512 => "keygen_hmac_sha512",
+            BedrockId::HmacSha512Sign => "hmac_sha512_sign",
+            BedrockId::HmacSha512Verify => "hmac_sha512_verify",
+            BedrockId::KeyDestroyHmacSha512 => "key_destroy_hmac_sha512/2",
+            BedrockId::KeygenMlKem1024 => "keygen_ml_kem_1024",
+            BedrockId::MlKem1024Encap => "ml_kem_1024_encap",
+            BedrockId::MlKem1024Decap => "ml_kem_1024_decap",
+            BedrockId::KeyDestroyMlKem1024 => "key_destroy_ml_kem_1024/2",
+            BedrockId::KeyDestroyKdfSecret => "key_destroy_kdf_secret/2",
+            BedrockId::HkdfSha384DeriveAes256Gcm => "hkdf_sha384_derive_aes256gcm",
+            BedrockId::HkdfSha384DeriveHmacSha384 => "hkdf_sha384_derive_hmac_sha384",
+            BedrockId::HkdfSha512DeriveHmacSha512 => "hkdf_sha512_derive_hmac_sha512",
+            BedrockId::HkdfSha384DeriveKdfSecret => "hkdf_sha384_derive_kdf_secret",
         }
     }
 
@@ -2122,6 +2254,31 @@ impl BedrockId {
             BedrockId::ConnSetTimeouts => "binaric.conn.set_timeouts/1",
             BedrockId::ArgsCount => "binaric.args.count/1",
             BedrockId::ArgsGet => "binaric.args.get/1",
+            BedrockId::Sha384 => "binaric.crypto.sha384/1",
+            BedrockId::Sha512 => "binaric.crypto.sha512/1",
+            BedrockId::KeygenHmacSha384 => "binaric.crypto.keygen_hmac_sha384/1",
+            BedrockId::HmacSha384Sign => "binaric.crypto.hmac_sha384_sign/1",
+            BedrockId::HmacSha384Verify => "binaric.crypto.hmac_sha384_verify/1",
+            BedrockId::KeyDestroyHmacSha384 => "binaric.crypto.key_destroy_hmac_sha384/2",
+            BedrockId::KeygenHmacSha512 => "binaric.crypto.keygen_hmac_sha512/1",
+            BedrockId::HmacSha512Sign => "binaric.crypto.hmac_sha512_sign/1",
+            BedrockId::HmacSha512Verify => "binaric.crypto.hmac_sha512_verify/1",
+            BedrockId::KeyDestroyHmacSha512 => "binaric.crypto.key_destroy_hmac_sha512/2",
+            BedrockId::KeygenMlKem1024 => "binaric.crypto.keygen_ml_kem_1024/1",
+            BedrockId::MlKem1024Encap => "binaric.crypto.ml_kem_1024_encap/1",
+            BedrockId::MlKem1024Decap => "binaric.crypto.ml_kem_1024_decap/1",
+            BedrockId::KeyDestroyMlKem1024 => "binaric.crypto.key_destroy_ml_kem_1024/2",
+            BedrockId::KeyDestroyKdfSecret => "binaric.crypto.key_destroy_kdf_secret/2",
+            BedrockId::HkdfSha384DeriveAes256Gcm => "binaric.crypto.hkdf_sha384_derive_aes256gcm/1",
+            BedrockId::HkdfSha384DeriveHmacSha384 => {
+                "binaric.crypto.hkdf_sha384_derive_hmac_sha384/1"
+            }
+            BedrockId::HkdfSha512DeriveHmacSha512 => {
+                "binaric.crypto.hkdf_sha512_derive_hmac_sha512/1"
+            }
+            BedrockId::HkdfSha384DeriveKdfSecret => {
+                "binaric.crypto.hkdf_sha384_derive_kdf_secret/1"
+            }
         }
     }
 
@@ -2175,6 +2332,12 @@ impl BedrockId {
             | BedrockId::AeadOpenAes256Gcm
             | BedrockId::HmacSha256Sign
             | BedrockId::HmacSha256Verify
+            | BedrockId::Sha384
+            | BedrockId::Sha512
+            | BedrockId::HmacSha384Sign
+            | BedrockId::HmacSha384Verify
+            | BedrockId::HmacSha512Sign
+            | BedrockId::HmacSha512Verify
             | BedrockId::OtaApply
             | BedrockId::TlsRead
             | BedrockId::TlsWrite
@@ -2331,6 +2494,55 @@ impl BedrockId {
                 parent: ResourceId::KeyRng,
                 child: Type::Cap(ResourceId::Key(KeyAlg::HmacSha256)),
             },
+            BedrockId::KeygenHmacSha384 => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: Type::Cap(ResourceId::Key(KeyAlg::HmacSha384)),
+            },
+            BedrockId::KeygenHmacSha512 => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: Type::Cap(ResourceId::Key(KeyAlg::HmacSha512)),
+            },
+            BedrockId::KeygenMlKem1024 => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: Type::Cap(ResourceId::Key(KeyAlg::MlKem1024)),
+            },
+            // The success arm is `(Bytes ct, Cap<Key<KdfSecret>>)`: copies before the child.
+            BedrockId::MlKem1024Encap => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+            },
+            BedrockId::MlKem1024Decap => CapLaw::MintDerived {
+                parent: ResourceId::Key(KeyAlg::MlKem1024),
+                child: Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+            },
+            BedrockId::HkdfSha384DeriveAes256Gcm => CapLaw::MintDerived {
+                parent: ResourceId::Key(KeyAlg::KdfSecret),
+                child: Type::Cap(ResourceId::Key(KeyAlg::Aes256Gcm)),
+            },
+            BedrockId::HkdfSha384DeriveHmacSha384 => CapLaw::MintDerived {
+                parent: ResourceId::Key(KeyAlg::KdfSecret),
+                child: Type::Cap(ResourceId::Key(KeyAlg::HmacSha384)),
+            },
+            BedrockId::HkdfSha512DeriveHmacSha512 => CapLaw::MintDerived {
+                parent: ResourceId::Key(KeyAlg::KdfSecret),
+                child: Type::Cap(ResourceId::Key(KeyAlg::HmacSha512)),
+            },
+            BedrockId::HkdfSha384DeriveKdfSecret => CapLaw::MintDerived {
+                parent: ResourceId::Key(KeyAlg::KdfSecret),
+                child: Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+            },
+            BedrockId::KeyDestroyHmacSha384 => CapLaw::DestroyTotal {
+                target: ResourceId::Key(KeyAlg::HmacSha384),
+            },
+            BedrockId::KeyDestroyHmacSha512 => CapLaw::DestroyTotal {
+                target: ResourceId::Key(KeyAlg::HmacSha512),
+            },
+            BedrockId::KeyDestroyMlKem1024 => CapLaw::DestroyTotal {
+                target: ResourceId::Key(KeyAlg::MlKem1024),
+            },
+            BedrockId::KeyDestroyKdfSecret => CapLaw::DestroyTotal {
+                target: ResourceId::Key(KeyAlg::KdfSecret),
+            },
         }
     }
 
@@ -2486,6 +2698,42 @@ impl BedrockId {
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args)],
             BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::GzipCompress | BedrockId::GzipDecompress => vec![Type::Bytes, Type::I64],
+            BedrockId::Sha384 | BedrockId::Sha512 => vec![Type::Bytes],
+            BedrockId::KeygenHmacSha384
+            | BedrockId::KeygenHmacSha512
+            | BedrockId::KeygenMlKem1024 => vec![Type::Cap(ResourceId::KeyRng)],
+            BedrockId::HmacSha384Sign => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha384)), Type::Bytes]
+            }
+            BedrockId::HmacSha512Sign => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha512)), Type::Bytes]
+            }
+            BedrockId::HmacSha384Verify => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::HmacSha384)),
+                Type::Bytes,
+                Type::Bytes,
+            ],
+            BedrockId::HmacSha512Verify => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::HmacSha512)),
+                Type::Bytes,
+                Type::Bytes,
+            ],
+            BedrockId::KeyDestroyHmacSha384 => vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha384))],
+            BedrockId::KeyDestroyHmacSha512 => vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha512))],
+            BedrockId::KeyDestroyMlKem1024 => vec![Type::Cap(ResourceId::Key(KeyAlg::MlKem1024))],
+            BedrockId::KeyDestroyKdfSecret => vec![Type::Cap(ResourceId::Key(KeyAlg::KdfSecret))],
+            BedrockId::MlKem1024Encap => vec![Type::Cap(ResourceId::KeyRng), Type::Bytes],
+            BedrockId::MlKem1024Decap => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::MlKem1024)), Type::Bytes]
+            }
+            BedrockId::HkdfSha384DeriveAes256Gcm
+            | BedrockId::HkdfSha384DeriveHmacSha384
+            | BedrockId::HkdfSha512DeriveHmacSha512
+            | BedrockId::HkdfSha384DeriveKdfSecret => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+                Type::Bytes,
+                Type::Bytes,
+            ],
         }
     }
 
@@ -2756,6 +3004,68 @@ impl BedrockId {
             }
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::Bool, Type::Bytes],
+            BedrockId::Sha384 | BedrockId::Sha512 => vec![Type::Bytes],
+            BedrockId::KeygenHmacSha384 => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_sum(ResourceId::Key(KeyAlg::HmacSha384)),
+            ],
+            BedrockId::KeygenHmacSha512 => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_sum(ResourceId::Key(KeyAlg::HmacSha512)),
+            ],
+            BedrockId::HmacSha384Sign => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::HmacSha384)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::HmacSha512Sign => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::HmacSha512)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::HmacSha384Verify => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha384)), Type::Bool]
+            }
+            BedrockId::HmacSha512Verify => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::HmacSha512)), Type::Bool]
+            }
+            BedrockId::KeyDestroyHmacSha384
+            | BedrockId::KeyDestroyHmacSha512
+            | BedrockId::KeyDestroyMlKem1024
+            | BedrockId::KeyDestroyKdfSecret => vec![Type::Bool, Type::I64],
+            BedrockId::KeygenMlKem1024 => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_pk_sum(ResourceId::Key(KeyAlg::MlKem1024)),
+            ],
+            BedrockId::MlKem1024Encap => vec![
+                Type::Cap(ResourceId::KeyRng),
+                Type::Sum(vec![
+                    vec![Type::Bytes, Type::Cap(ResourceId::Key(KeyAlg::KdfSecret))],
+                    vec![Type::I64],
+                ]),
+            ],
+            BedrockId::MlKem1024Decap => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::MlKem1024)),
+                open_sum(ResourceId::Key(KeyAlg::KdfSecret)),
+            ],
+            BedrockId::HkdfSha384DeriveAes256Gcm => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+                open_sum(ResourceId::Key(KeyAlg::Aes256Gcm)),
+            ],
+            BedrockId::HkdfSha384DeriveHmacSha384 => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+                open_sum(ResourceId::Key(KeyAlg::HmacSha384)),
+            ],
+            BedrockId::HkdfSha512DeriveHmacSha512 => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+                open_sum(ResourceId::Key(KeyAlg::HmacSha512)),
+            ],
+            BedrockId::HkdfSha384DeriveKdfSecret => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
+                open_sum(ResourceId::Key(KeyAlg::KdfSecret)),
+            ],
         }
     }
 
@@ -2820,7 +3130,26 @@ impl BedrockId {
             | BedrockId::KeygenHmacSha256
             | BedrockId::HmacSha256Sign
             | BedrockId::HmacSha256Verify
-            | BedrockId::KeyDestroyHmacSha256 => EffectMask::CRYPTO,
+            | BedrockId::KeyDestroyHmacSha256
+            | BedrockId::Sha384
+            | BedrockId::Sha512
+            | BedrockId::KeygenHmacSha384
+            | BedrockId::HmacSha384Sign
+            | BedrockId::HmacSha384Verify
+            | BedrockId::KeyDestroyHmacSha384
+            | BedrockId::KeygenHmacSha512
+            | BedrockId::HmacSha512Sign
+            | BedrockId::HmacSha512Verify
+            | BedrockId::KeyDestroyHmacSha512
+            | BedrockId::KeygenMlKem1024
+            | BedrockId::MlKem1024Encap
+            | BedrockId::MlKem1024Decap
+            | BedrockId::KeyDestroyMlKem1024
+            | BedrockId::KeyDestroyKdfSecret
+            | BedrockId::HkdfSha384DeriveAes256Gcm
+            | BedrockId::HkdfSha384DeriveHmacSha384
+            | BedrockId::HkdfSha512DeriveHmacSha512
+            | BedrockId::HkdfSha384DeriveKdfSecret => EffectMask::CRYPTO,
             BedrockId::OtaApply => EffectMask::HW,
             // Sealed TLS: network I/O and cryptography both.
             BedrockId::TlsConnect

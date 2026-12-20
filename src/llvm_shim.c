@@ -239,6 +239,21 @@ extern void binaric_entry(int64_t *args_i64, const void **args_str, int64_t *out
 #define BINARIC_RES_TX 26
 #define BINARIC_RES_RX 27
 #define BINARIC_RES_ARGS 31
+#define BINARIC_RES_KEY_HMAC_SHA384 32
+#define BINARIC_RES_KEY_HMAC_SHA512 33
+#define BINARIC_RES_KEY_MLKEM1024 34
+#define BINARIC_RES_KEY_KDF_SECRET 35
+
+/* KeyAlg wire parameter of a key resource code, or -1 when `res` is not a key. */
+static __attribute__((unused)) int binaric_key_alg_of_res(int64_t res) {
+    if (res >= BINARIC_RES_KEY_MLDSA87 && res <= BINARIC_RES_KEY_HMAC_SHA256) {
+        return (int)(res - BINARIC_RES_KEY_MLDSA87);
+    }
+    if (res >= BINARIC_RES_KEY_HMAC_SHA384 && res <= BINARIC_RES_KEY_KDF_SECRET) {
+        return 4 + (int)(res - BINARIC_RES_KEY_HMAC_SHA384);
+    }
+    return -1;
+}
 
 #ifdef BINARIC_ENABLE_CRYPTO_RT
 extern void binaric_rt_free(uint8_t *ptr, size_t len);
@@ -259,6 +274,18 @@ extern int32_t binaric_rt_aead_open(uint64_t key_tok, const uint8_t *aad_ptr, si
 extern int32_t binaric_rt_keygen_hmac_sha256(uint64_t tok);
 extern int32_t binaric_rt_hmac_sha256_sign(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **out_ptr, size_t *out_len);
 extern int64_t binaric_rt_hmac_sha256_verify(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *tag_ptr, size_t tag_len);
+extern int32_t binaric_rt_sha384(const uint8_t *in_ptr, size_t in_len, uint8_t **out_ptr, size_t *out_len);
+extern int32_t binaric_rt_sha512(const uint8_t *in_ptr, size_t in_len, uint8_t **out_ptr, size_t *out_len);
+extern int32_t binaric_rt_keygen_hmac_sha384(uint64_t tok);
+extern int32_t binaric_rt_hmac_sha384_sign(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **out_ptr, size_t *out_len);
+extern int64_t binaric_rt_hmac_sha384_verify(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *tag_ptr, size_t tag_len);
+extern int32_t binaric_rt_keygen_hmac_sha512(uint64_t tok);
+extern int32_t binaric_rt_hmac_sha512_sign(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **out_ptr, size_t *out_len);
+extern int64_t binaric_rt_hmac_sha512_verify(uint64_t key_tok, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *tag_ptr, size_t tag_len);
+extern int32_t binaric_rt_keygen_mlkem1024(uint64_t tok, uint8_t **ek_out_ptr, size_t *ek_out_len);
+extern int32_t binaric_rt_mlkem1024_encap(uint64_t new_tok, const uint8_t *ek_ptr, size_t ek_len, uint8_t **ct_out_ptr, size_t *ct_out_len);
+extern int32_t binaric_rt_mlkem1024_decap(uint64_t key_tok, uint64_t new_tok, const uint8_t *ct_ptr, size_t ct_len);
+extern int32_t binaric_rt_hkdf_derive(uint32_t kind, uint64_t src_tok, uint64_t new_tok, const uint8_t *salt_ptr, size_t salt_len, const uint8_t *info_ptr, size_t info_len);
 extern int32_t binaric_rt_key_destroy(uint64_t key_tok, uint16_t expected_alg);
 extern int32_t binaric_rt_key_destroy_total(uint64_t key_tok, uint16_t expected_alg);
 extern int32_t binaric_rt_tls_connect(uint64_t tok, int32_t fd, const uint8_t *sni_ptr, size_t sni_len);
@@ -1447,11 +1474,11 @@ const BinaricSum *binaric_cap_close(int64_t res, int64_t cap) {
         return binaric_sum_alloc(0, 0);
     }
 #ifdef BINARIC_ENABLE_CRYPTO_RT
-    if (res >= BINARIC_RES_KEY_MLDSA87 && res <= BINARIC_RES_KEY_HMAC_SHA256) {
+    if (binaric_key_alg_of_res(res) >= 0) {
         pthread_mutex_unlock(&g_cap_mu);
         int32_t rc = binaric_rt_key_destroy(
             (uint64_t)cap,
-            (uint16_t)(res - BINARIC_RES_KEY_MLDSA87)
+            (uint16_t)binaric_key_alg_of_res(res)
         );
         if (rc != 0) {
             BinaricSum *err_sum = binaric_sum_alloc(1, 2);
@@ -1555,10 +1582,10 @@ int64_t binaric_cap_close_total(int64_t res, int64_t cap) {
     if (res == 0) { fflush(stdout); }
     else if (res == 7) { fflush(stderr); }
 #ifdef BINARIC_ENABLE_CRYPTO_RT
-    if (res >= BINARIC_RES_KEY_MLDSA87 && res <= BINARIC_RES_KEY_HMAC_SHA256) {
+    if (binaric_key_alg_of_res(res) >= 0) {
         int32_t rc = binaric_rt_key_destroy_total(
             (uint64_t)cap,
-            (uint16_t)(res - BINARIC_RES_KEY_MLDSA87)
+            (uint16_t)binaric_key_alg_of_res(res)
         );
         if (rc != 0 && err == 0) { err = (int64_t)rc; }
     }
@@ -3326,6 +3353,195 @@ int64_t binaric_crypto_hmac_sha256_verify(int64_t ktok, const BinaricBytes *msg,
     const uint8_t *tag_ptr = binaric_crypto_bytes_ptr(tag, &tag_len);
     *out_ok = binaric_rt_hmac_sha256_verify((uint64_t)ktok, msg_ptr, msg_len, tag_ptr, tag_len);
     return ktok;
+}
+
+/* ---- v0.19a CNSA 2.0 primitives ------------------------------------------------------ */
+
+static const BinaricBytes *binaric_crypto_hash_run(int is512, const BinaricBytes *data) {
+    if (data && data->len < 0) { return &g_empty_bytes; }
+    size_t in_len = 0u;
+    const uint8_t *in_ptr = binaric_crypto_bytes_ptr(data, &in_len);
+    uint8_t *raw = NULL;
+    size_t raw_len = 0u;
+    int32_t rc = is512 ? binaric_rt_sha512(in_ptr, in_len, &raw, &raw_len)
+                       : binaric_rt_sha384(in_ptr, in_len, &raw, &raw_len);
+    if (rc != 0) {
+        if (raw) { binaric_rt_free(raw, raw_len); }
+        return &g_empty_bytes;
+    }
+    int copy_err = 0;
+    const BinaricBytes *res = binaric_bytes_from_rt_buf(raw, raw_len, &copy_err);
+    return copy_err == 0 ? res : &g_empty_bytes;
+}
+
+const BinaricBytes *binaric_crypto_sha384(const BinaricBytes *data) { return binaric_crypto_hash_run(0, data); }
+const BinaricBytes *binaric_crypto_sha512(const BinaricBytes *data) { return binaric_crypto_hash_run(1, data); }
+
+#define BINARIC_DEFINE_HMAC_FUNCS(NAME, RES) \
+int64_t binaric_crypto_keygen_##NAME(int64_t rtok, const BinaricSum **out_sum) { \
+    binaric_cap_require(BINARIC_RES_KEY_RNG, rtok); \
+    int64_t ktok = binaric_cap_mint_derived(RES, -1, NULL); \
+    if (ktok < 0) { \
+        *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); \
+        return rtok; \
+    } \
+    int32_t rc = binaric_rt_keygen_##NAME((uint64_t)ktok); \
+    if (rc != 0) { \
+        binaric_cap_release_slot(RES, ktok); \
+        *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc); \
+        return rtok; \
+    } \
+    *out_sum = binaric_make_mint_sum(1, ktok, 0, 0, 0); \
+    return rtok; \
+} \
+int64_t binaric_crypto_##NAME##_sign(int64_t ktok, const BinaricBytes *msg, int64_t *out_ok, const BinaricBytes **out_tag, int64_t *out_err) { \
+    binaric_cap_require(RES, ktok); \
+    if (msg && msg->len < 0) { *out_ok = 0; *out_tag = &g_empty_bytes; *out_err = 22; return ktok; } \
+    size_t msg_len = 0u; \
+    const uint8_t *msg_ptr = binaric_crypto_bytes_ptr(msg, &msg_len); \
+    uint8_t *raw = NULL; \
+    size_t raw_len = 0u; \
+    int32_t rc = binaric_rt_##NAME##_sign((uint64_t)ktok, msg_ptr, msg_len, &raw, &raw_len); \
+    if (rc != 0) { \
+        if (raw) { binaric_rt_free(raw, raw_len); } \
+        *out_ok = 0; *out_tag = &g_empty_bytes; *out_err = (int64_t)rc; \
+        return ktok; \
+    } \
+    int copy_err = 0; \
+    const BinaricBytes *tag = binaric_bytes_from_rt_buf(raw, raw_len, &copy_err); \
+    if (copy_err != 0) { \
+        *out_ok = 0; *out_tag = &g_empty_bytes; *out_err = (int64_t)copy_err; \
+        return ktok; \
+    } \
+    *out_ok = 1; *out_tag = tag; *out_err = 0; \
+    return ktok; \
+} \
+int64_t binaric_crypto_##NAME##_verify(int64_t ktok, const BinaricBytes *msg, const BinaricBytes *tag, int64_t *out_ok) { \
+    binaric_cap_require(RES, ktok); \
+    if ((msg && msg->len < 0) || (tag && tag->len < 0)) { *out_ok = 0; return ktok; } \
+    size_t msg_len = 0u, tag_len = 0u; \
+    const uint8_t *msg_ptr = binaric_crypto_bytes_ptr(msg, &msg_len); \
+    const uint8_t *tag_ptr = binaric_crypto_bytes_ptr(tag, &tag_len); \
+    *out_ok = binaric_rt_##NAME##_verify((uint64_t)ktok, msg_ptr, msg_len, tag_ptr, tag_len); \
+    return ktok; \
+}
+
+BINARIC_DEFINE_HMAC_FUNCS(hmac_sha384, BINARIC_RES_KEY_HMAC_SHA384)
+BINARIC_DEFINE_HMAC_FUNCS(hmac_sha512, BINARIC_RES_KEY_HMAC_SHA512)
+
+int64_t binaric_crypto_keygen_ml_kem_1024(int64_t rtok, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_KEY_RNG, rtok);
+    int64_t ktok = binaric_cap_mint_derived(BINARIC_RES_KEY_MLKEM1024, -1, NULL);
+    if (ktok < 0) {
+        *out_sum = binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, 12);
+        return rtok;
+    }
+    uint8_t *ek_raw = NULL;
+    size_t ek_len = 0u;
+    int32_t rc = binaric_rt_keygen_mlkem1024((uint64_t)ktok, &ek_raw, &ek_len);
+    if (rc != 0) {
+        binaric_cap_release_slot(BINARIC_RES_KEY_MLKEM1024, ktok);
+        if (ek_raw) { binaric_rt_free(ek_raw, ek_len); }
+        *out_sum = binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, (int64_t)rc);
+        return rtok;
+    }
+    int copy_err = 0;
+    const BinaricBytes *ek = binaric_bytes_from_rt_buf(ek_raw, ek_len, &copy_err);
+    if (copy_err != 0) {
+        binaric_rt_key_destroy((uint64_t)ktok, 6u);
+        binaric_cap_release_slot(BINARIC_RES_KEY_MLKEM1024, ktok);
+        *out_sum = binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, (int64_t)copy_err);
+        return rtok;
+    }
+    *out_sum = binaric_make_mint_pk_sum(1, ktok, ek, 0);
+    return rtok;
+}
+
+/* Success arm is `(Bytes ct, Cap<Key<KdfSecret>>)`: the bytes come first. */
+static const BinaricSum *binaric_make_encap_sum(int ok, const BinaricBytes *ct, int64_t child_tok, int64_t err_code) {
+    if (ok) {
+        BinaricSum *s = binaric_sum_alloc(0, 2);
+        if (s && s->fields) {
+            s->fields[0] = (uint64_t)(uintptr_t)(ct ? ct : &g_empty_bytes);
+            s->fields[1] = (uint64_t)child_tok;
+        }
+        return s;
+    }
+    BinaricSum *s = binaric_sum_alloc(1, 1);
+    if (s && s->fields) { s->fields[0] = (uint64_t)err_code; }
+    return s;
+}
+
+int64_t binaric_crypto_ml_kem_1024_encap(int64_t rtok, const BinaricBytes *ek, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_KEY_RNG, rtok);
+    if (ek && ek->len < 0) { *out_sum = binaric_make_encap_sum(0, NULL, 0, 22); return rtok; }
+    size_t ek_len = 0u;
+    const uint8_t *ek_ptr = binaric_crypto_bytes_ptr(ek, &ek_len);
+    int64_t ktok = binaric_cap_mint_derived(BINARIC_RES_KEY_KDF_SECRET, -1, NULL);
+    if (ktok < 0) { *out_sum = binaric_make_encap_sum(0, NULL, 0, 12); return rtok; }
+    uint8_t *ct_raw = NULL;
+    size_t ct_len = 0u;
+    int32_t rc = binaric_rt_mlkem1024_encap((uint64_t)ktok, ek_ptr, ek_len, &ct_raw, &ct_len);
+    if (rc != 0) {
+        binaric_cap_release_slot(BINARIC_RES_KEY_KDF_SECRET, ktok);
+        if (ct_raw) { binaric_rt_free(ct_raw, ct_len); }
+        *out_sum = binaric_make_encap_sum(0, NULL, 0, (int64_t)rc);
+        return rtok;
+    }
+    int copy_err = 0;
+    const BinaricBytes *ct = binaric_bytes_from_rt_buf(ct_raw, ct_len, &copy_err);
+    if (copy_err != 0) {
+        binaric_rt_key_destroy((uint64_t)ktok, 7u);
+        binaric_cap_release_slot(BINARIC_RES_KEY_KDF_SECRET, ktok);
+        *out_sum = binaric_make_encap_sum(0, NULL, 0, (int64_t)copy_err);
+        return rtok;
+    }
+    *out_sum = binaric_make_encap_sum(1, ct, ktok, 0);
+    return rtok;
+}
+
+int64_t binaric_crypto_ml_kem_1024_decap(int64_t ktok, const BinaricBytes *ct, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_KEY_MLKEM1024, ktok);
+    if (ct && ct->len < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 22); return ktok; }
+    size_t ct_len = 0u;
+    const uint8_t *ct_ptr = binaric_crypto_bytes_ptr(ct, &ct_len);
+    int64_t stok = binaric_cap_mint_derived(BINARIC_RES_KEY_KDF_SECRET, -1, NULL);
+    if (stok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ktok; }
+    int32_t rc = binaric_rt_mlkem1024_decap((uint64_t)ktok, (uint64_t)stok, ct_ptr, ct_len);
+    if (rc != 0) {
+        binaric_cap_release_slot(BINARIC_RES_KEY_KDF_SECRET, stok);
+        *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
+        return ktok;
+    }
+    *out_sum = binaric_make_mint_sum(1, stok, 0, 0, 0);
+    return ktok;
+}
+
+/* `kind`: 0 = SHA-384 -> AES-256-GCM, 1 = SHA-384 -> HMAC-SHA384, 2 = SHA-512 -> HMAC-SHA512,
+ * 3 = SHA-384 -> KdfSecret (matches binaric_rt_hkdf_derive). */
+int64_t binaric_crypto_hkdf_derive(int64_t kind, int64_t stok, const BinaricBytes *salt, const BinaricBytes *info, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_KEY_KDF_SECRET, stok);
+    int child_res = BINARIC_RES_KEY_KDF_SECRET;
+    switch (kind) {
+        case 0: child_res = BINARIC_RES_KEY_AES256GCM; break;
+        case 1: child_res = BINARIC_RES_KEY_HMAC_SHA384; break;
+        case 2: child_res = BINARIC_RES_KEY_HMAC_SHA512; break;
+        default: break;
+    }
+    if ((salt && salt->len < 0) || (info && info->len < 0)) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 22); return stok; }
+    size_t salt_len = 0u, info_len = 0u;
+    const uint8_t *salt_ptr = binaric_crypto_bytes_ptr(salt, &salt_len);
+    const uint8_t *info_ptr = binaric_crypto_bytes_ptr(info, &info_len);
+    int64_t ntok = binaric_cap_mint_derived(child_res, -1, NULL);
+    if (ntok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return stok; }
+    int32_t rc = binaric_rt_hkdf_derive((uint32_t)kind, (uint64_t)stok, (uint64_t)ntok, salt_ptr, salt_len, info_ptr, info_len);
+    if (rc != 0) {
+        binaric_cap_release_slot(child_res, ntok);
+        *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
+        return stok;
+    }
+    *out_sum = binaric_make_mint_sum(1, ntok, 0, 0, 0);
+    return stok;
 }
 
 static int binaric_tls_link(int64_t ctok, int64_t ttok) {

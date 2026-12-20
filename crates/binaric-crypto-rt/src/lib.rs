@@ -5,11 +5,14 @@ pub mod tls;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signature as EdSig, Signer as _, SigningKey as EdSk, VerifyingKey as EdPk};
+use fips203::ml_kem_1024;
+use fips203::traits::{Decaps as _, Encaps as _, KeyGen as _, SerDes as _};
 use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::{BTreeMap, HashMap};
 use std::ptr;
 use std::slice;
@@ -23,6 +26,14 @@ pub const KEY_ALG_ML_DSA_87: u16 = 0;
 pub const KEY_ALG_ED25519: u16 = 1;
 pub const KEY_ALG_AES_256_GCM: u16 = 2;
 pub const KEY_ALG_HMAC_SHA256: u16 = 3;
+pub const KEY_ALG_HMAC_SHA384: u16 = 4;
+pub const KEY_ALG_HMAC_SHA512: u16 = 5;
+pub const KEY_ALG_ML_KEM_1024: u16 = 6;
+pub const KEY_ALG_KDF_SECRET: u16 = 7;
+
+/// ML-KEM-1024 (FIPS 203) encapsulation key / ciphertext length in bytes.
+pub const ML_KEM_1024_EK_LEN: usize = ml_kem_1024::EK_LEN;
+pub const ML_KEM_1024_CT_LEN: usize = ml_kem_1024::CT_LEN;
 
 pub const BUNDLE_SIG_CTX: &[u8] = b"binaric-bundle-v1";
 pub const RUNTIME_CRYPTO_CTX: &[u8] = b"binaric-crypto-v1";
@@ -196,12 +207,72 @@ pub fn sha256_digest(msg: &[u8]) -> [u8; 32] {
     out
 }
 
+pub fn sha384_digest(msg: &[u8]) -> [u8; 48] {
+    let digest = Sha384::digest(msg);
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub fn sha512_digest(msg: &[u8]) -> [u8; 64] {
+    let digest = Sha512::digest(msg);
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// HMAC-SHA384 of `msg` under `key` (any key length, RFC 2104).
+pub fn hmac_sha384_tag(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, i64> {
+    let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(key).map_err(|_| 22i64)?;
+    mac.update(msg);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// HMAC-SHA512 of `msg` under `key` (any key length, RFC 2104).
+pub fn hmac_sha512_tag(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, i64> {
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).map_err(|_| 22i64)?;
+    mac.update(msg);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// RFC 5869 HKDF (extract-then-expand) with SHA-256, SHA-384 (`hash_bits` 384) or SHA-512.
+/// `Err(22)` for an unknown hash or when `len` exceeds `255 * HashLen`. An empty `salt` is the
+/// RFC's all-zero salt (HMAC pads short keys with zeros).
+pub fn hkdf_derive(
+    hash_bits: u32,
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    len: usize,
+) -> Result<Zeroizing<Vec<u8>>, i64> {
+    let mut okm = Zeroizing::new(vec![0u8; len]);
+    match hash_bits {
+        256 => Hkdf::<Sha256>::new(Some(salt), ikm)
+            .expand(info, &mut okm)
+            .map_err(|_| 22i64)?,
+        384 => Hkdf::<Sha384>::new(Some(salt), ikm)
+            .expand(info, &mut okm)
+            .map_err(|_| 22i64)?,
+        512 => Hkdf::<Sha512>::new(Some(salt), ikm)
+            .expand(info, &mut okm)
+            .map_err(|_| 22i64)?,
+        _ => return Err(22),
+    }
+    Ok(okm)
+}
+
 #[derive(Zeroize, ZeroizeOnDrop)]
 enum VaultKey {
     MlDsa87(Zeroizing<Vec<u8>>),
     Ed25519(Zeroizing<[u8; 32]>),
     Aes256Gcm(Zeroizing<[u8; 32]>),
     HmacSha256(Zeroizing<[u8; 32]>),
+    HmacSha384(Zeroizing<[u8; 48]>),
+    HmacSha512(Zeroizing<[u8; 64]>),
+    /// ML-KEM-1024 decapsulation key bytes (3168 B, FIPS 203 `dk`).
+    MlKem1024(Zeroizing<Vec<u8>>),
+    /// Opaque sealed IKM / PRK: an ML-KEM shared secret or an HKDF output.
+    KdfSecret(Zeroizing<Vec<u8>>),
 }
 
 impl VaultKey {
@@ -211,6 +282,10 @@ impl VaultKey {
             VaultKey::Ed25519(_) => KEY_ALG_ED25519,
             VaultKey::Aes256Gcm(_) => KEY_ALG_AES_256_GCM,
             VaultKey::HmacSha256(_) => KEY_ALG_HMAC_SHA256,
+            VaultKey::HmacSha384(_) => KEY_ALG_HMAC_SHA384,
+            VaultKey::HmacSha512(_) => KEY_ALG_HMAC_SHA512,
+            VaultKey::MlKem1024(_) => KEY_ALG_ML_KEM_1024,
+            VaultKey::KdfSecret(_) => KEY_ALG_KDF_SECRET,
         }
     }
 }
@@ -423,6 +498,229 @@ impl KeyVault {
         };
         mac.update(msg);
         mac.verify_slice(tag).is_ok()
+    }
+
+    pub fn sha384(&self, data: &[u8]) -> Vec<u8> {
+        sha384_digest(data).to_vec()
+    }
+
+    pub fn sha512(&self, data: &[u8]) -> Vec<u8> {
+        sha512_digest(data).to_vec()
+    }
+
+    pub fn keygen_hmac_sha384(&mut self, tok: u64) -> Result<(), i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let mut raw = Zeroizing::new([0u8; 48]);
+        OsRng.try_fill_bytes(&mut *raw).map_err(|_| 5i64)?;
+        self.keys.insert(tok, VaultKey::HmacSha384(raw));
+        Ok(())
+    }
+
+    pub fn hmac_sha384_sign(&self, key_tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        let Some(VaultKey::HmacSha384(key_bytes)) = self.keys.get(&key_tok) else {
+            return Err(9);
+        };
+        hmac_sha384_tag(&**key_bytes, msg)
+    }
+
+    /// Constant-time tag comparison (`Mac::verify_slice`).
+    pub fn hmac_sha384_verify(&self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        let Some(VaultKey::HmacSha384(key_bytes)) = self.keys.get(&key_tok) else {
+            return false;
+        };
+        let Ok(mut mac) = <Hmac<Sha384> as Mac>::new_from_slice(&**key_bytes) else {
+            return false;
+        };
+        mac.update(msg);
+        mac.verify_slice(tag).is_ok()
+    }
+
+    pub fn keygen_hmac_sha512(&mut self, tok: u64) -> Result<(), i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let mut raw = Zeroizing::new([0u8; 64]);
+        OsRng.try_fill_bytes(&mut *raw).map_err(|_| 5i64)?;
+        self.keys.insert(tok, VaultKey::HmacSha512(raw));
+        Ok(())
+    }
+
+    pub fn hmac_sha512_sign(&self, key_tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        let Some(VaultKey::HmacSha512(key_bytes)) = self.keys.get(&key_tok) else {
+            return Err(9);
+        };
+        hmac_sha512_tag(&**key_bytes, msg)
+    }
+
+    /// Constant-time tag comparison (`Mac::verify_slice`).
+    pub fn hmac_sha512_verify(&self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        let Some(VaultKey::HmacSha512(key_bytes)) = self.keys.get(&key_tok) else {
+            return false;
+        };
+        let Ok(mut mac) = <Hmac<Sha512> as Mac>::new_from_slice(&**key_bytes) else {
+            return false;
+        };
+        mac.update(msg);
+        mac.verify_slice(tag).is_ok()
+    }
+
+    /// ML-KEM-1024 keygen: the decapsulation key stays in the vault under `tok`; only the
+    /// (public) 1568-byte encapsulation key is returned.
+    pub fn keygen_mlkem1024(&mut self, tok: u64) -> Result<Vec<u8>, i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let (ek, dk) = ml_kem_1024::KG::try_keygen().map_err(|_| 5i64)?;
+        let dk_bytes = Zeroizing::new(dk.into_bytes().to_vec());
+        let ek_bytes = ek.into_bytes().to_vec();
+        self.keys.insert(tok, VaultKey::MlKem1024(dk_bytes));
+        Ok(ek_bytes)
+    }
+
+    /// ML-KEM-1024 encapsulation to `ek`: returns the public ciphertext; the 32-byte shared
+    /// secret is stored as a `KdfSecret` under `new_tok` and never returned. A malformed `ek`
+    /// (wrong length or failed FIPS 203 modulus check) is `EINVAL`.
+    pub fn mlkem1024_encap(&mut self, new_tok: u64, ek: &[u8]) -> Result<Vec<u8>, i64> {
+        if self.keys.contains_key(&new_tok) {
+            return Err(17);
+        }
+        let Ok(ek_arr) = <[u8; ml_kem_1024::EK_LEN]>::try_from(ek) else {
+            return Err(22);
+        };
+        let ek = ml_kem_1024::EncapsKey::try_from_bytes(ek_arr).map_err(|_| 22i64)?;
+        let (ssk, ct) = ek.try_encaps().map_err(|_| 5i64)?;
+        let secret = Zeroizing::new(ssk.into_bytes().to_vec());
+        self.keys.insert(new_tok, VaultKey::KdfSecret(secret));
+        Ok(ct.into_bytes().to_vec())
+    }
+
+    /// ML-KEM-1024 decapsulation: the shared secret is stored as a `KdfSecret` under
+    /// `new_tok`. `ct` of the wrong length is `EINVAL`; a valid-length forged ciphertext
+    /// yields FIPS 203 implicit rejection (a pseudorandom secret, no error).
+    pub fn mlkem1024_decap(&mut self, key_tok: u64, new_tok: u64, ct: &[u8]) -> Result<(), i64> {
+        if self.keys.contains_key(&new_tok) {
+            return Err(17);
+        }
+        let Some(VaultKey::MlKem1024(dk_bytes)) = self.keys.get(&key_tok) else {
+            return Err(9);
+        };
+        let Ok(ct_arr) = <[u8; ml_kem_1024::CT_LEN]>::try_from(ct) else {
+            return Err(22);
+        };
+        let mut dk_arr = Zeroizing::new([0u8; ml_kem_1024::DK_LEN]);
+        if dk_bytes.len() != ml_kem_1024::DK_LEN {
+            return Err(22);
+        }
+        dk_arr.copy_from_slice(dk_bytes);
+        let dk = ml_kem_1024::DecapsKey::try_from_bytes(*dk_arr).map_err(|_| 22i64)?;
+        let ct = ml_kem_1024::CipherText::try_from_bytes(ct_arr).map_err(|_| 22i64)?;
+        let ssk = dk.try_decaps(&ct).map_err(|_| 5i64)?;
+        let secret = Zeroizing::new(ssk.into_bytes().to_vec());
+        self.keys.insert(new_tok, VaultKey::KdfSecret(secret));
+        Ok(())
+    }
+
+    /// HKDF expand of the `KdfSecret` behind `src_tok` into `len` bytes. `EBADF` for an
+    /// unknown handle or one that is not a `KdfSecret`.
+    fn hkdf_okm(
+        &self,
+        src_tok: u64,
+        sha512: bool,
+        salt: &[u8],
+        info: &[u8],
+        len: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, i64> {
+        let Some(VaultKey::KdfSecret(ikm)) = self.keys.get(&src_tok) else {
+            return Err(9);
+        };
+        hkdf_derive(if sha512 { 512 } else { 384 }, ikm, salt, info, len)
+    }
+
+    fn hkdf_mint(
+        &mut self,
+        src_tok: u64,
+        new_tok: u64,
+        sha512: bool,
+        salt: &[u8],
+        info: &[u8],
+        out_alg: u16,
+    ) -> Result<(), i64> {
+        if self.keys.contains_key(&new_tok) {
+            return Err(17);
+        }
+        let len = match out_alg {
+            KEY_ALG_AES_256_GCM => 32,
+            KEY_ALG_HMAC_SHA384 | KEY_ALG_KDF_SECRET => 48,
+            KEY_ALG_HMAC_SHA512 => 64,
+            _ => return Err(22),
+        };
+        let okm = self.hkdf_okm(src_tok, sha512, salt, info, len)?;
+        let key = match out_alg {
+            KEY_ALG_AES_256_GCM => {
+                let mut k = Zeroizing::new([0u8; 32]);
+                k.copy_from_slice(&okm);
+                VaultKey::Aes256Gcm(k)
+            }
+            KEY_ALG_HMAC_SHA384 => {
+                let mut k = Zeroizing::new([0u8; 48]);
+                k.copy_from_slice(&okm);
+                VaultKey::HmacSha384(k)
+            }
+            KEY_ALG_HMAC_SHA512 => {
+                let mut k = Zeroizing::new([0u8; 64]);
+                k.copy_from_slice(&okm);
+                VaultKey::HmacSha512(k)
+            }
+            _ => VaultKey::KdfSecret(okm),
+        };
+        self.keys.insert(new_tok, key);
+        Ok(())
+    }
+
+    /// `hkdf_sha384_derive_aes256gcm`: 32-byte OKM becomes an AES-256-GCM key.
+    pub fn hkdf_sha384_derive_aes256gcm(
+        &mut self,
+        src_tok: u64,
+        new_tok: u64,
+        salt: &[u8],
+        info: &[u8],
+    ) -> Result<(), i64> {
+        self.hkdf_mint(src_tok, new_tok, false, salt, info, KEY_ALG_AES_256_GCM)
+    }
+
+    /// `hkdf_sha384_derive_hmac_sha384`: 48-byte OKM becomes an HMAC-SHA384 key.
+    pub fn hkdf_sha384_derive_hmac_sha384(
+        &mut self,
+        src_tok: u64,
+        new_tok: u64,
+        salt: &[u8],
+        info: &[u8],
+    ) -> Result<(), i64> {
+        self.hkdf_mint(src_tok, new_tok, false, salt, info, KEY_ALG_HMAC_SHA384)
+    }
+
+    /// `hkdf_sha512_derive_hmac_sha512`: 64-byte OKM becomes an HMAC-SHA512 key.
+    pub fn hkdf_sha512_derive_hmac_sha512(
+        &mut self,
+        src_tok: u64,
+        new_tok: u64,
+        salt: &[u8],
+        info: &[u8],
+    ) -> Result<(), i64> {
+        self.hkdf_mint(src_tok, new_tok, true, salt, info, KEY_ALG_HMAC_SHA512)
+    }
+
+    /// `hkdf_sha384_derive_kdf_secret`: 48-byte OKM becomes a new `KdfSecret`.
+    pub fn hkdf_sha384_derive_kdf_secret(
+        &mut self,
+        src_tok: u64,
+        new_tok: u64,
+        salt: &[u8],
+        info: &[u8],
+    ) -> Result<(), i64> {
+        self.hkdf_mint(src_tok, new_tok, false, salt, info, KEY_ALG_KDF_SECRET)
     }
 
     pub fn destroy_key(&mut self, key_tok: u64, expected_alg: u16) -> Result<(), i64> {
@@ -890,6 +1188,225 @@ pub unsafe extern "C" fn binaric_rt_hmac_sha256_verify(
     i64::from(guard.hmac_sha256_verify(key_tok, msg, tag))
 }
 
+/// # Safety
+/// `in_ptr` must be valid for `in_len` bytes when `in_len > 0`; `out_ptr` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_sha384(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let data = unsafe { bytes_from_raw(in_ptr, in_len) };
+    let digest = sha384_digest(data);
+    unsafe { write_out_buf(&digest, out_ptr, out_len) }
+}
+
+/// # Safety
+/// As [`binaric_rt_sha384`].
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_sha512(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let data = unsafe { bytes_from_raw(in_ptr, in_len) };
+    let digest = sha512_digest(data);
+    unsafe { write_out_buf(&digest, out_ptr, out_len) }
+}
+
+#[no_mangle]
+pub extern "C" fn binaric_rt_keygen_hmac_sha384(tok: u64) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_hmac_sha384(tok) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` must be valid for `msg_len` bytes when `msg_len > 0`; `out_ptr` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_hmac_sha384_sign(
+    key_tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.hmac_sha384_sign(key_tok, msg) {
+        Ok(tag) => unsafe { write_out_buf(&tag, out_ptr, out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` and `tag_ptr` must be valid for their respective lengths when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_hmac_sha384_verify(
+    key_tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    tag_ptr: *const u8,
+    tag_len: usize,
+) -> i64 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let tag = unsafe { bytes_from_raw(tag_ptr, tag_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 0;
+    };
+    i64::from(guard.hmac_sha384_verify(key_tok, msg, tag))
+}
+
+#[no_mangle]
+pub extern "C" fn binaric_rt_keygen_hmac_sha512(tok: u64) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_hmac_sha512(tok) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` must be valid for `msg_len` bytes when `msg_len > 0`; `out_ptr` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_hmac_sha512_sign(
+    key_tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.hmac_sha512_sign(key_tok, msg) {
+        Ok(tag) => unsafe { write_out_buf(&tag, out_ptr, out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `msg_ptr` and `tag_ptr` must be valid for their respective lengths when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_hmac_sha512_verify(
+    key_tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    tag_ptr: *const u8,
+    tag_len: usize,
+) -> i64 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let tag = unsafe { bytes_from_raw(tag_ptr, tag_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 0;
+    };
+    i64::from(guard.hmac_sha512_verify(key_tok, msg, tag))
+}
+
+/// # Safety
+/// `ek_out_ptr` and `ek_out_len` must be valid, writable non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_keygen_mlkem1024(
+    tok: u64,
+    ek_out_ptr: *mut *mut u8,
+    ek_out_len: *mut usize,
+) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_mlkem1024(tok) {
+        Ok(ek) => unsafe { write_out_buf(&ek, ek_out_ptr, ek_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// Encapsulates to `ek`; the shared secret becomes a `KdfSecret` under `new_tok`.
+///
+/// # Safety
+/// `ek_ptr` must be valid for `ek_len` bytes when `ek_len > 0`; `ct_out_ptr` and `ct_out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_mlkem1024_encap(
+    new_tok: u64,
+    ek_ptr: *const u8,
+    ek_len: usize,
+    ct_out_ptr: *mut *mut u8,
+    ct_out_len: *mut usize,
+) -> i32 {
+    let ek = unsafe { bytes_from_raw(ek_ptr, ek_len) };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.mlkem1024_encap(new_tok, ek) {
+        Ok(ct) => unsafe { write_out_buf(&ct, ct_out_ptr, ct_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// Decapsulates `ct` with the key `key_tok`; the shared secret becomes a `KdfSecret` under `new_tok`.
+///
+/// # Safety
+/// `ct_ptr` must be valid for `ct_len` bytes when `ct_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_mlkem1024_decap(
+    key_tok: u64,
+    new_tok: u64,
+    ct_ptr: *const u8,
+    ct_len: usize,
+) -> i32 {
+    let ct = unsafe { bytes_from_raw(ct_ptr, ct_len) };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.mlkem1024_decap(key_tok, new_tok, ct) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// HKDF derivation of a new key from the `KdfSecret` `src_tok`. `kind`: 0 = SHA-384 to
+/// AES-256-GCM, 1 = SHA-384 to HMAC-SHA384, 2 = SHA-512 to HMAC-SHA512, 3 = SHA-384 to KdfSecret.
+///
+/// # Safety
+/// `salt_ptr` and `info_ptr` must be valid for their respective lengths when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_hkdf_derive(
+    kind: u32,
+    src_tok: u64,
+    new_tok: u64,
+    salt_ptr: *const u8,
+    salt_len: usize,
+    info_ptr: *const u8,
+    info_len: usize,
+) -> i32 {
+    let salt = unsafe { bytes_from_raw(salt_ptr, salt_len) };
+    let info = unsafe { bytes_from_raw(info_ptr, info_len) };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    let r = match kind {
+        0 => guard.hkdf_sha384_derive_aes256gcm(src_tok, new_tok, salt, info),
+        1 => guard.hkdf_sha384_derive_hmac_sha384(src_tok, new_tok, salt, info),
+        2 => guard.hkdf_sha512_derive_hmac_sha512(src_tok, new_tok, salt, info),
+        3 => guard.hkdf_sha384_derive_kdf_secret(src_tok, new_tok, salt, info),
+        _ => Err(22),
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
 /// v0.15 total destroy: frees the handle on every path, then reports the errno.
 #[no_mangle]
 pub extern "C" fn binaric_rt_key_destroy_total(key_tok: u64, expected_alg: u16) -> i32 {
@@ -1136,5 +1653,274 @@ pub unsafe extern "C" fn binaric_rt_tls_close(tok: u64, fd: i32) -> i32 {
 pub extern "C" fn binaric_rt_tls_abort(tok: u64) {
     if let Ok(mut map) = global_tls_sessions().lock() {
         map.remove(&tok);
+    }
+}
+
+#[cfg(test)]
+mod v019a_tests {
+    use super::*;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn sha384_sha512_fips_180_4_vectors() {
+        let two_block = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        assert_eq!(hex(&sha384_digest(b"")), "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+        assert_eq!(hex(&sha384_digest(b"abc")), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+        assert_eq!(hex(&sha384_digest(two_block)), "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039");
+        assert_eq!(hex(&sha512_digest(b"")), "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+        assert_eq!(hex(&sha512_digest(b"abc")), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        assert_eq!(hex(&sha512_digest(two_block)), "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+    }
+
+    /// RFC 4231 test cases 1-3 (HMAC-SHA384 / HMAC-SHA512).
+    #[test]
+    fn hmac_sha384_sha512_rfc4231_vectors() {
+        let cases: [(Vec<u8>, Vec<u8>, &str, &str); 3] = [
+            (
+                vec![0x0b; 20],
+                b"Hi There".to_vec(),
+                "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+                "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+            ),
+            (
+                b"Jefe".to_vec(),
+                b"what do ya want for nothing?".to_vec(),
+                "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649",
+                "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+            ),
+            (
+                vec![0xaa; 20],
+                vec![0xdd; 50],
+                "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27",
+                "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb",
+            ),
+        ];
+        for (key, msg, t384, t512) in cases {
+            assert_eq!(hex(&hmac_sha384_tag(&key, &msg).unwrap()), t384);
+            assert_eq!(hex(&hmac_sha512_tag(&key, &msg).unwrap()), t512);
+        }
+    }
+
+    /// RFC 5869 Appendix A.1-A.3 (SHA-256 cases, verbatim from the RFC).
+    #[test]
+    fn hkdf_sha256_rfc5869_vectors() {
+        let okm = hkdf_derive(
+            256,
+            &[0x0b; 22],
+            &(0..13u8).collect::<Vec<_>>(),
+            &(0xf0..0xfau8).collect::<Vec<_>>(),
+            42,
+        )
+        .unwrap();
+        assert_eq!(
+            hex(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+        let okm = hkdf_derive(
+            256,
+            &(0..0x50u8).collect::<Vec<_>>(),
+            &(0x60..0xb0u8).collect::<Vec<_>>(),
+            &(0xb0..=0xffu8).collect::<Vec<_>>(),
+            82,
+        )
+        .unwrap();
+        assert_eq!(
+            hex(&okm),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+        );
+        let okm = hkdf_derive(256, &[0x0b; 22], &[], &[], 42).unwrap();
+        assert_eq!(
+            hex(&okm),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        );
+    }
+
+    /// RFC 5869 defines no SHA-384/512 vectors. Cross-check: (a) the RFC 5869 A.1 and A.3 inputs
+    /// against values computed with Python's stdlib `hmac`/`hashlib` following the RFC 5869 section 2
+    /// construction (the same independent HMAC the RFC 4231 vectors above validate), and (b) a
+    /// from-scratch extract/expand over this crate's RFC 4231-validated HMAC helpers.
+    #[test]
+    fn hkdf_sha384_sha512_cross_checks() {
+        let salt: Vec<u8> = (0..13u8).collect();
+        let info: Vec<u8> = (0xf0..0xfau8).collect();
+        let a1_384 = hkdf_derive(384, &[0x0b; 22], &salt, &info, 42).unwrap();
+        assert_eq!(
+            hex(&a1_384),
+            "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5"
+        );
+        let a1_512 = hkdf_derive(512, &[0x0b; 22], &salt, &info, 42).unwrap();
+        assert_eq!(
+            hex(&a1_512),
+            "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb"
+        );
+        let a3_384 = hkdf_derive(384, &[0x0b; 22], &[], &[], 42).unwrap();
+        assert_eq!(
+            hex(&a3_384),
+            "c8c96e710f89b0d7990bca68bcdec8cf854062e54c73a7abc743fade9b242daacc1cea5670415b52849c"
+        );
+        let a3_512 = hkdf_derive(512, &[0x0b; 22], &[], &[], 42).unwrap();
+        assert_eq!(
+            hex(&a3_512),
+            "f5fa02b18298a72a8c23898a8703472c6eb179dc204c03425c970e3b164bf90fff22d04836d0e2343bac"
+        );
+
+        type TagFn = fn(&[u8], &[u8]) -> Result<Vec<u8>, i64>;
+        // From-scratch RFC 5869 section 2 over the HMAC helpers, several lengths.
+        fn manual(
+            tag: TagFn,
+            hash_len: usize,
+            ikm: &[u8],
+            salt: &[u8],
+            info: &[u8],
+            len: usize,
+        ) -> Vec<u8> {
+            let salt = if salt.is_empty() {
+                vec![0u8; hash_len]
+            } else {
+                salt.to_vec()
+            };
+            let prk = tag(&salt, ikm).unwrap();
+            let (mut t, mut okm, mut i) = (Vec::new(), Vec::new(), 1u8);
+            while okm.len() < len {
+                let mut m = t.clone();
+                m.extend_from_slice(info);
+                m.push(i);
+                t = tag(&prk, &m).unwrap();
+                okm.extend_from_slice(&t);
+                i += 1;
+            }
+            okm.truncate(len);
+            okm
+        }
+        for len in [1usize, 32, 48, 64, 100, 255] {
+            let got = hkdf_derive(384, b"ikm-bytes", b"salt", b"info", len).unwrap();
+            assert_eq!(
+                &**got,
+                &manual(hmac_sha384_tag, 48, b"ikm-bytes", b"salt", b"info", len)[..]
+            );
+            let got = hkdf_derive(512, b"ikm-bytes", b"", b"info", len).unwrap();
+            assert_eq!(
+                &**got,
+                &manual(hmac_sha512_tag, 64, b"ikm-bytes", b"", b"info", len)[..]
+            );
+        }
+        // Over-long output is EINVAL (255 * HashLen limit).
+        assert_eq!(
+            hkdf_derive(384, b"k", b"", b"", 255 * 48 + 1).err(),
+            Some(22)
+        );
+    }
+
+    #[test]
+    fn vault_hmac_384_512_sign_verify_destroy() {
+        let mut v = KeyVault::new();
+        v.keygen_hmac_sha384(1).unwrap();
+        v.keygen_hmac_sha512(2).unwrap();
+        assert_eq!(v.keygen_hmac_sha384(1), Err(17));
+        let t384 = v.hmac_sha384_sign(1, b"msg").unwrap();
+        let t512 = v.hmac_sha512_sign(2, b"msg").unwrap();
+        assert_eq!((t384.len(), t512.len()), (48, 64));
+        assert!(v.hmac_sha384_verify(1, b"msg", &t384));
+        assert!(v.hmac_sha512_verify(2, b"msg", &t512));
+        assert!(!v.hmac_sha384_verify(1, b"msG", &t384));
+        let mut bad = t512.clone();
+        bad[0] ^= 1;
+        assert!(!v.hmac_sha512_verify(2, b"msg", &bad));
+        assert!(!v.hmac_sha512_verify(2, b"msg", &t512[..63]));
+        // Wrong algorithm for the handle is EBADF / false.
+        assert_eq!(v.hmac_sha384_sign(2, b"x"), Err(9));
+        assert!(!v.hmac_sha384_verify(2, b"msg", &t384));
+        // Total destroy releases even on algorithm mismatch.
+        assert_eq!(v.destroy_key_total(1, KEY_ALG_HMAC_SHA512), Err(22));
+        assert_eq!(v.key_count(), 1);
+        assert_eq!(v.destroy_key_total(2, KEY_ALG_HMAC_SHA512), Ok(()));
+        assert_eq!(v.key_count(), 0);
+        assert_eq!(v.destroy_key_total(2, KEY_ALG_HMAC_SHA512), Err(9));
+    }
+
+    #[test]
+    fn vault_mlkem_roundtrip_and_failures() {
+        let mut v = KeyVault::new();
+        let ek = v.keygen_mlkem1024(1).unwrap();
+        assert_eq!(ek.len(), ML_KEM_1024_EK_LEN);
+        let ct = v.mlkem1024_encap(2, &ek).unwrap();
+        assert_eq!(ct.len(), ML_KEM_1024_CT_LEN);
+        v.mlkem1024_decap(1, 3, &ct).unwrap();
+        // Both sides derive the same HMAC key from the shared secret.
+        v.hkdf_sha384_derive_hmac_sha384(2, 4, b"s", b"i").unwrap();
+        v.hkdf_sha384_derive_hmac_sha384(3, 5, b"s", b"i").unwrap();
+        let tag = v.hmac_sha384_sign(4, b"m").unwrap();
+        assert!(v.hmac_sha384_verify(5, b"m", &tag));
+        // Different info -> different key.
+        v.hkdf_sha384_derive_hmac_sha384(3, 6, b"s", b"other")
+            .unwrap();
+        assert!(!v.hmac_sha384_verify(6, b"m", &tag));
+        // Implicit rejection: tampered valid-length ct succeeds with a different secret.
+        let mut bad = ct.clone();
+        bad[10] ^= 0x55;
+        v.mlkem1024_decap(1, 7, &bad).unwrap();
+        v.hkdf_sha384_derive_hmac_sha384(7, 8, b"s", b"i").unwrap();
+        assert!(!v.hmac_sha384_verify(8, b"m", &tag));
+        // Malformed inputs.
+        assert_eq!(v.mlkem1024_encap(9, &ek[..100]), Err(22));
+        assert_eq!(v.mlkem1024_encap(9, &[0xff; ML_KEM_1024_EK_LEN]), Err(22));
+        assert_eq!(v.mlkem1024_decap(1, 9, &ct[..10]), Err(22));
+        assert_eq!(v.mlkem1024_decap(2, 9, &ct), Err(9));
+        assert_eq!(v.mlkem1024_decap(1, 3, &ct), Err(17));
+        assert_eq!(v.key_count(), 8);
+    }
+
+    #[test]
+    fn vault_hkdf_matches_pure_derivation() {
+        let mut v = KeyVault::new();
+        v.keys
+            .insert(1, VaultKey::KdfSecret(Zeroizing::new(vec![0x0b; 22])));
+        v.hkdf_sha384_derive_hmac_sha384(1, 2, b"salt", b"info")
+            .unwrap();
+        let okm = hkdf_derive(384, &[0x0b; 22], b"salt", b"info", 48).unwrap();
+        assert_eq!(
+            v.hmac_sha384_sign(2, b"m").unwrap(),
+            hmac_sha384_tag(&okm, b"m").unwrap()
+        );
+        v.hkdf_sha512_derive_hmac_sha512(1, 3, b"salt", b"info")
+            .unwrap();
+        let okm = hkdf_derive(512, &[0x0b; 22], b"salt", b"info", 64).unwrap();
+        assert_eq!(
+            v.hmac_sha512_sign(3, b"m").unwrap(),
+            hmac_sha512_tag(&okm, b"m").unwrap()
+        );
+        // AES-256-GCM derived key opens what the pure-derived key sealed.
+        v.hkdf_sha384_derive_aes256gcm(1, 4, b"salt", b"info")
+            .unwrap();
+        let okm = hkdf_derive(384, &[0x0b; 22], b"salt", b"info", 32).unwrap();
+        v.keys.insert(
+            5,
+            VaultKey::Aes256Gcm({
+                let mut k = Zeroizing::new([0u8; 32]);
+                k.copy_from_slice(&okm);
+                k
+            }),
+        );
+        let sealed = v.aead_seal(5, 99, b"aad", b"secret").unwrap();
+        assert_eq!(v.aead_open(4, b"aad", &sealed).unwrap(), b"secret");
+        // Chained kdf_secret: 48-byte OKM re-derivable.
+        v.hkdf_sha384_derive_kdf_secret(1, 6, b"salt", b"info")
+            .unwrap();
+        v.hkdf_sha384_derive_hmac_sha384(6, 7, b"", b"").unwrap();
+        let prk2 = hkdf_derive(384, &[0x0b; 22], b"salt", b"info", 48).unwrap();
+        let okm2 = hkdf_derive(384, &prk2, b"", b"", 48).unwrap();
+        assert_eq!(
+            v.hmac_sha384_sign(7, b"m").unwrap(),
+            hmac_sha384_tag(&okm2, b"m").unwrap()
+        );
+        // Source must be a KdfSecret; duplicate target token is EEXIST.
+        assert_eq!(v.hkdf_sha384_derive_hmac_sha384(2, 20, b"", b""), Err(9));
+        assert_eq!(v.hkdf_sha384_derive_hmac_sha384(1, 2, b"", b""), Err(17));
+        // Destroying a KdfSecret with the wrong alg code still releases it.
+        assert_eq!(v.destroy_key_total(6, KEY_ALG_ML_KEM_1024), Err(22));
+        assert_eq!(v.destroy_key_total(6, KEY_ALG_KDF_SECRET), Err(9));
     }
 }

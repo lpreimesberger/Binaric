@@ -212,6 +212,14 @@ pub enum KeyAlg {
     Ed25519,
     Aes256Gcm,
     HmacSha256,
+    /// v0.19a.
+    HmacSha384,
+    /// v0.19a.
+    HmacSha512,
+    /// v0.19a.
+    MlKem1024,
+    /// v0.19a.
+    KdfSecret,
 }
 
 /// v0.11: the kind of cap a carrying channel moves; the discriminant is its index in wire
@@ -294,6 +302,13 @@ pub const OP_CONN_SET_TIMEOUTS: u8 = 141;
 pub const OP_ARGS_COUNT: u8 = 142;
 /// v0.18 `args_get`: `(Cap<Args>, I64 idx) -> (Cap<Args>, Bool found, Bytes value)`.
 pub const OP_ARGS_GET: u8 = 143;
+/// v0.19a CNSA 2.0 primitives, ops `144..=162` (`sha384` .. `hkdf_sha384_derive_kdf_secret`).
+/// This VM validates them all (arity, effect, sum shapes). `sha384`/`sha512` go to the host
+/// (default: unsupported); every keyed op answers `ENOSYS` (38) with the right output shape and
+/// never holds key material.
+pub const OP_V019A_FIRST: u8 = 144;
+/// Last v0.19a op (inclusive).
+pub const OP_V019A_LAST: u8 = 162;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -429,6 +444,10 @@ impl ResourceId {
             (1, 1) => Ok(Self::Key(KeyAlg::Ed25519)),
             (1, 2) => Ok(Self::Key(KeyAlg::Aes256Gcm)),
             (1, 3) => Ok(Self::Key(KeyAlg::HmacSha256)),
+            (1, 4) => Ok(Self::Key(KeyAlg::HmacSha384)),
+            (1, 5) => Ok(Self::Key(KeyAlg::HmacSha512)),
+            (1, 6) => Ok(Self::Key(KeyAlg::MlKem1024)),
+            (1, 7) => Ok(Self::Key(KeyAlg::KdfSecret)),
             (2, n) if n <= u8::MAX as u16 => Ok(Self::Pin(n as u8)),
             (3, n) if n <= u8::MAX as u16 => Ok(Self::Pwm(n as u8)),
             (4, n) if n <= u8::MAX as u16 => Ok(Self::I2c(n as u8)),
@@ -3094,6 +3113,12 @@ pub trait EmbedHost {
     fn crypto_sha256(&mut self, _data: &[u8], _out: &mut [u8]) -> (bool, usize) {
         (false, 0)
     }
+    fn crypto_sha384(&mut self, _data: &[u8], _out: &mut [u8]) -> (bool, usize) {
+        (false, 0)
+    }
+    fn crypto_sha512(&mut self, _data: &[u8], _out: &mut [u8]) -> (bool, usize) {
+        (false, 0)
+    }
     fn crypto_keygen_mldsa87(
         &mut self,
         _rng_tok: u64,
@@ -5688,9 +5713,91 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_IO,
             sum: ExtSumSpec::None,
         },
+        144 | 145 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        // keygen_hmac_sha{384,512}: `(Cap<KeyRng>) -> (Cap<KeyRng>, Sum[(Cap<Key>), (I64)])`.
+        146 | 150 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(v019a_key(op_byte)),
+        },
+        // hmac_*_sign.
+        147 | 151 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        // hmac_*_verify.
+        148 | 152 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        // key_destroy_*/2: `(Cap<Key>) -> (Bool, I64)`.
+        149 | 153 | 157 | 158 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        154 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::OpenWithBytes(ResourceId::Key(KeyAlg::MlKem1024)),
+        },
+        // ml_kem_1024_encap: `Sum[(Bytes ct, Cap<Key<KdfSecret>>), (I64)]`.
+        155 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Recv(ResourceId::Key(KeyAlg::KdfSecret)),
+        },
+        156 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(ResourceId::Key(KeyAlg::KdfSecret)),
+        },
+        // hkdf_*: `(Cap<KdfSecret>, Bytes, Bytes) -> (Cap<KdfSecret>, Sum[(Cap<Key>), (I64)])`.
+        159..=162 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(v019a_key(op_byte)),
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
+}
+
+/// The key resource a v0.19a op mints (keygen / hkdf) or operates on (sign / verify / destroy).
+const fn v019a_key(op_byte: u8) -> ResourceId {
+    ResourceId::Key(match op_byte {
+        146..=149 | 160 => KeyAlg::HmacSha384,
+        150..=153 | 161 => KeyAlg::HmacSha512,
+        154 | 156 | 157 => KeyAlg::MlKem1024,
+        159 => KeyAlg::Aes256Gcm,
+        _ => KeyAlg::KdfSecret,
+    })
+}
+
+/// Resource of the first input cap of a v0.19a op.
+const fn v019a_in_cap(op_byte: u8) -> ResourceId {
+    match op_byte {
+        146 | 150 | 154 | 155 => ResourceId::KeyRng,
+        147..=149 => ResourceId::Key(KeyAlg::HmacSha384),
+        151..=153 => ResourceId::Key(KeyAlg::HmacSha512),
+        156 | 157 => ResourceId::Key(KeyAlg::MlKem1024),
+        _ => ResourceId::Key(KeyAlg::KdfSecret),
+    }
 }
 
 /// Effect of a v0.15 total destructor (`index` is `op - OP_TOTAL_CLOSE_BASE`), the effect of
@@ -8757,6 +8864,93 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             ledger.destroy_live(target, tok)?;
             write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::I64(err))?;
+        }
+        144 | 145 => {
+            // Sha384 / Sha512 through the host, as Sha256.
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
+            let off = scratch.str_used;
+            let free_len = scratch.str_limit.saturating_sub(off);
+            let (ok, written) = {
+                let (used, free) = scratch.str_arena.split_at_mut(off);
+                let data = resolve_bytes_split(data_slot, image, used, pc_u32)?;
+                if op_byte == 144 {
+                    host.crypto_sha384(data, free)
+                } else {
+                    host.crypto_sha512(data, free)
+                }
+            };
+            if written > free_len {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            if !ok {
+                return Err(EmbedError::BadOpcode(op_byte));
+            }
+            let digest_slot = finish_arena_bytes(scratch, off, true, written);
+            write_slot(scratch, reg_base, nregs, out_regs[0], digest_slot)?;
+        }
+        OP_V019A_FIRST..=OP_V019A_LAST => {
+            // Keyed v0.19a ops: the VM holds no key material, so every one answers `ENOSYS`
+            // with the contract's output shape (caps handed back, destroys release the cap).
+            let in_res = v019a_in_cap(op_byte);
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], in_res, pc_u32)?;
+            ledger.require_live(in_res, tok)?;
+            let cap = SlotVal::Cap {
+                resource: in_res,
+                token_id: tok,
+            };
+            match op_byte {
+                149 | 153 | 157 | 158 => {
+                    ledger.destroy_live(in_res, tok)?;
+                    write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(false))?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[1],
+                        SlotVal::I64(ERRNO_ENOSYS),
+                    )?;
+                }
+                147 | 151 => {
+                    write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+                    write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[2],
+                        SlotVal::ArenaBytes { off: 0, len: 0 },
+                    )?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[3],
+                        SlotVal::I64(ERRNO_ENOSYS),
+                    )?;
+                }
+                148 | 152 => {
+                    write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+                    write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                }
+                _ => {
+                    // keygen / encap / decap / hkdf: the cap comes back, the sum is `Err(ENOSYS)`.
+                    let field_off =
+                        scratch.alloc_sum_fields(&[SlotVal::I64(ERRNO_ENOSYS)], pc_u32)?;
+                    write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[1],
+                        SlotVal::Sum {
+                            sum_idx: meta_a as u16,
+                            tag: 1,
+                            field_off,
+                            field_len: 1,
+                        },
+                    )?;
+                }
+            }
         }
         OP_FS_STAT_V2 => {
             let rtok = read_cap_slot(

@@ -5,7 +5,8 @@ use crate::ir::{
     FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
 use binaric_crypto_rt::{
-    ed25519_verify, mldsa87_verify, sha256_digest, KeyVault, RUNTIME_CRYPTO_CTX,
+    ed25519_verify, mldsa87_verify, sha256_digest, sha384_digest, sha512_digest, KeyVault,
+    RUNTIME_CRYPTO_CTX,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -588,6 +589,62 @@ pub trait HostEnv {
     }
     fn crypto_hmac_sha256_verify(&mut self, _key_tok: u64, _msg: &[u8], _tag: &[u8]) -> bool {
         false
+    }
+    // ---- v0.19a CNSA 2.0 primitives. Hashes are pure; every keyed op defaults to `ENOSYS`.
+    fn crypto_sha384(&mut self, data: &[u8]) -> Vec<u8> {
+        sha384_digest(data).to_vec()
+    }
+    fn crypto_sha512(&mut self, data: &[u8]) -> Vec<u8> {
+        sha512_digest(data).to_vec()
+    }
+    fn crypto_keygen_hmac_sha384(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn crypto_hmac_sha384_sign(&mut self, _key_tok: u64, _msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_hmac_sha384_verify(&mut self, _key_tok: u64, _msg: &[u8], _tag: &[u8]) -> bool {
+        false
+    }
+    fn crypto_keygen_hmac_sha512(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn crypto_hmac_sha512_sign(&mut self, _key_tok: u64, _msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_hmac_sha512_verify(&mut self, _key_tok: u64, _msg: &[u8], _tag: &[u8]) -> bool {
+        false
+    }
+    /// ML-KEM-1024 keygen: `(ok, ek, err)`; the decapsulation key stays host-side.
+    fn crypto_keygen_mlkem1024(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    /// ML-KEM-1024 encapsulation: `(ok, ct, err)`; the shared secret becomes the
+    /// `Key<KdfSecret>` handle `new_tok`.
+    fn crypto_mlkem1024_encap(
+        &mut self,
+        _rng_tok: u64,
+        _new_tok: u64,
+        _ek: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    /// ML-KEM-1024 decapsulation: the shared secret becomes the `Key<KdfSecret>` handle
+    /// `new_tok`. `(ok, err)`.
+    fn crypto_mlkem1024_decap(&mut self, _key_tok: u64, _new_tok: u64, _ct: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Sealed HKDF derivation (`kind` is a [`hkdf_kind`] code) from the `KdfSecret` `src_tok`
+    /// into the new handle `new_tok`. `(ok, err)`.
+    fn crypto_hkdf_derive(
+        &mut self,
+        _kind: u8,
+        _src_tok: u64,
+        _new_tok: u64,
+        _salt: &[u8],
+        _info: &[u8],
+    ) -> (bool, i64) {
+        (false, 38)
     }
     /// `par` fork (v0.9a): a child host owning the host-side state behind exactly `caps`,
     /// moved out of `self`, for a branch that may run on another thread. `None` means this
@@ -3082,6 +3139,81 @@ impl HostEnv for RecordingHost {
         self.crypto_vault.0.hmac_sha256_verify(key_tok, msg, tag)
     }
 
+    fn crypto_keygen_hmac_sha384(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        host_unit(self.crypto_vault.0.keygen_hmac_sha384(new_tok))
+    }
+
+    fn crypto_hmac_sha384_sign(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.hmac_sha384_sign(key_tok, msg) {
+            Ok(tag) => (true, tag, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_hmac_sha384_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        self.crypto_vault.0.hmac_sha384_verify(key_tok, msg, tag)
+    }
+
+    fn crypto_keygen_hmac_sha512(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, i64) {
+        host_unit(self.crypto_vault.0.keygen_hmac_sha512(new_tok))
+    }
+
+    fn crypto_hmac_sha512_sign(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.hmac_sha512_sign(key_tok, msg) {
+            Ok(tag) => (true, tag, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_hmac_sha512_verify(&mut self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        self.crypto_vault.0.hmac_sha512_verify(key_tok, msg, tag)
+    }
+
+    fn crypto_keygen_mlkem1024(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.keygen_mlkem1024(new_tok) {
+            Ok(ek) => (true, ek, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_mlkem1024_encap(
+        &mut self,
+        _rng_tok: u64,
+        new_tok: u64,
+        ek: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.mlkem1024_encap(new_tok, ek) {
+            Ok(ct) => (true, ct, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_mlkem1024_decap(&mut self, key_tok: u64, new_tok: u64, ct: &[u8]) -> (bool, i64) {
+        host_unit(self.crypto_vault.0.mlkem1024_decap(key_tok, new_tok, ct))
+    }
+
+    fn crypto_hkdf_derive(
+        &mut self,
+        kind: u8,
+        src_tok: u64,
+        new_tok: u64,
+        salt: &[u8],
+        info: &[u8],
+    ) -> (bool, i64) {
+        let v = &mut self.crypto_vault.0;
+        host_unit(match kind {
+            HKDF_SHA384_AES256GCM => v.hkdf_sha384_derive_aes256gcm(src_tok, new_tok, salt, info),
+            HKDF_SHA384_HMAC_SHA384 => {
+                v.hkdf_sha384_derive_hmac_sha384(src_tok, new_tok, salt, info)
+            }
+            HKDF_SHA512_HMAC_SHA512 => {
+                v.hkdf_sha512_derive_hmac_sha512(src_tok, new_tok, salt, info)
+            }
+            HKDF_SHA384_KDF_SECRET => v.hkdf_sha384_derive_kdf_secret(src_tok, new_tok, salt, info),
+            _ => Err(22),
+        })
+    }
+
     // v0.9b channels, sequential: this host never forks, so the calling thread is the only
     // runnable one and a receive that would block can never be woken (`EDEADLK`).
 
@@ -4768,6 +4900,27 @@ fn make_mint_pk_sum(
     }
 }
 
+/// v0.19a `hkdf_*` derivation kinds passed to [`HostEnv::crypto_hkdf_derive`].
+pub const HKDF_SHA384_AES256GCM: u8 = 0;
+pub const HKDF_SHA384_HMAC_SHA384: u8 = 1;
+pub const HKDF_SHA512_HMAC_SHA512: u8 = 2;
+pub const HKDF_SHA384_KDF_SECRET: u8 = 3;
+
+/// The [`HostEnv::crypto_hkdf_derive`] kind and minted key algorithm for an `hkdf_*` bedrock.
+pub fn hkdf_kind(id: BedrockId) -> Option<(u8, KeyAlg)> {
+    match id {
+        BedrockId::HkdfSha384DeriveAes256Gcm => Some((HKDF_SHA384_AES256GCM, KeyAlg::Aes256Gcm)),
+        BedrockId::HkdfSha384DeriveHmacSha384 => {
+            Some((HKDF_SHA384_HMAC_SHA384, KeyAlg::HmacSha384))
+        }
+        BedrockId::HkdfSha512DeriveHmacSha512 => {
+            Some((HKDF_SHA512_HMAC_SHA512, KeyAlg::HmacSha512))
+        }
+        BedrockId::HkdfSha384DeriveKdfSecret => Some((HKDF_SHA384_KDF_SECRET, KeyAlg::KdfSecret)),
+        _ => None,
+    }
+}
+
 /// `Result<(), errno>` from a v0.9b host method as the engines' `(ok, err)` pair.
 pub fn host_unit(r: Result<(), i64>) -> (bool, i64) {
     match r {
@@ -5253,6 +5406,28 @@ pub fn eval_total_close(
         TotalClose::CarryRx(c) => host_unit(host.rx_close_carry(c, tok)),
         _ => host.cap_close_total(target.clone(), tok),
     };
+    tracker.destroy_live(target, tok)?;
+    Ok(vec![Value::Bool(ok), Value::I64(err)])
+}
+
+/// A direct `DestroyTotal` bedrock (`key_destroy_*/2` of v0.19a): the cap is released on every
+/// path, then `(ok, err)` is reported.
+fn eval_destroy_total(
+    target: ResourceId,
+    name: &str,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    if inputs.len() != 1 {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected 1 input, got {}",
+            inputs.len()
+        )));
+    }
+    let tok = extract_cap(&inputs[0], target.clone(), name)?;
+    tracker.require_live(target.clone(), tok)?;
+    let (ok, err) = host.cap_close_total(target.clone(), tok);
     tracker.destroy_live(target, tok)?;
     Ok(vec![Value::Bool(ok), Value::I64(err)])
 }
@@ -6730,6 +6905,283 @@ fn eval_bedrock_call(
             host,
             tracker,
         ),
+        BedrockId::Sha384
+        | BedrockId::Sha512
+        | BedrockId::KeygenHmacSha384
+        | BedrockId::KeygenHmacSha512
+        | BedrockId::HmacSha384Sign
+        | BedrockId::HmacSha512Sign
+        | BedrockId::HmacSha384Verify
+        | BedrockId::HmacSha512Verify
+        | BedrockId::KeyDestroyHmacSha384
+        | BedrockId::KeyDestroyHmacSha512
+        | BedrockId::KeyDestroyMlKem1024
+        | BedrockId::KeyDestroyKdfSecret
+        | BedrockId::KeygenMlKem1024
+        | BedrockId::MlKem1024Encap
+        | BedrockId::MlKem1024Decap
+        | BedrockId::HkdfSha384DeriveAes256Gcm
+        | BedrockId::HkdfSha384DeriveHmacSha384
+        | BedrockId::HkdfSha512DeriveHmacSha512
+        | BedrockId::HkdfSha384DeriveKdfSecret => eval_v019a_bedrock(id, inputs, host, tracker),
+    }
+}
+
+/// The v0.19a (CNSA 2.0 primitives) bedrocks, shared by the interpreter and the BIRC VM so the
+/// two engines cannot disagree.
+pub fn eval_v019a_bedrock(
+    id: BedrockId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    match id {
+        BedrockId::Sha384 | BedrockId::Sha512 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{} expected 1 input",
+                    id.name()
+                )));
+            }
+            let data = extract_bytes(&inputs[0], id.name(), 0)?;
+            Ok(vec![Value::Bytes(if id == BedrockId::Sha384 {
+                host.crypto_sha384(data)
+            } else {
+                host.crypto_sha512(data)
+            })])
+        }
+        BedrockId::KeygenHmacSha384 | BedrockId::KeygenHmacSha512 => {
+            let name = id.name();
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 1 input"
+                )));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, name)?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ktok = tracker.alloc_id();
+            let (alg, (ok, err)) = if id == BedrockId::KeygenHmacSha384 {
+                (
+                    KeyAlg::HmacSha384,
+                    host.crypto_keygen_hmac_sha384(rtok, ktok),
+                )
+            } else {
+                (
+                    KeyAlg::HmacSha512,
+                    host.crypto_keygen_hmac_sha512(rtok, ktok),
+                )
+            };
+            let child_res = ResourceId::Key(alg);
+            if ok {
+                tracker.mint_live(child_res.clone(), ktok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                make_mint_sum(child_res, ok, ktok, None, err),
+            ])
+        }
+        BedrockId::HmacSha384Sign | BedrockId::HmacSha512Sign => {
+            let name = id.name();
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 2 inputs"
+                )));
+            }
+            let is384 = id == BedrockId::HmacSha384Sign;
+            let key_res = ResourceId::Key(if is384 {
+                KeyAlg::HmacSha384
+            } else {
+                KeyAlg::HmacSha512
+            });
+            let ktok = extract_cap(&inputs[0], key_res.clone(), name)?;
+            tracker.require_live(key_res.clone(), ktok)?;
+            let msg = extract_bytes(&inputs[1], name, 1)?;
+            let (ok, tag, err) = if is384 {
+                host.crypto_hmac_sha384_sign(ktok, msg)
+            } else {
+                host.crypto_hmac_sha512_sign(ktok, msg)
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(tag),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::HmacSha384Verify | BedrockId::HmacSha512Verify => {
+            let name = id.name();
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 3 inputs"
+                )));
+            }
+            let is384 = id == BedrockId::HmacSha384Verify;
+            let key_res = ResourceId::Key(if is384 {
+                KeyAlg::HmacSha384
+            } else {
+                KeyAlg::HmacSha512
+            });
+            let ktok = extract_cap(&inputs[0], key_res.clone(), name)?;
+            tracker.require_live(key_res.clone(), ktok)?;
+            let msg = extract_bytes(&inputs[1], name, 1)?;
+            let tag = extract_bytes(&inputs[2], name, 2)?;
+            let valid = if is384 {
+                host.crypto_hmac_sha384_verify(ktok, msg, tag)
+            } else {
+                host.crypto_hmac_sha512_verify(ktok, msg, tag)
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                Value::Bool(valid),
+            ])
+        }
+        BedrockId::KeyDestroyHmacSha384
+        | BedrockId::KeyDestroyHmacSha512
+        | BedrockId::KeyDestroyMlKem1024
+        | BedrockId::KeyDestroyKdfSecret => {
+            let alg = match id {
+                BedrockId::KeyDestroyHmacSha384 => KeyAlg::HmacSha384,
+                BedrockId::KeyDestroyHmacSha512 => KeyAlg::HmacSha512,
+                BedrockId::KeyDestroyMlKem1024 => KeyAlg::MlKem1024,
+                _ => KeyAlg::KdfSecret,
+            };
+            eval_destroy_total(ResourceId::Key(alg), id.name(), inputs, host, tracker)
+        }
+        BedrockId::KeygenMlKem1024 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(
+                    "KeygenMlKem1024 expected 1 input".into(),
+                ));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "KeygenMlKem1024")?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ktok = tracker.alloc_id();
+            let (ok, ek, err) = host.crypto_keygen_mlkem1024(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::MlKem1024);
+            if ok {
+                tracker.mint_live(child_res.clone(), ktok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                make_mint_pk_sum(child_res, ok, ktok, ek, err),
+            ])
+        }
+        BedrockId::MlKem1024Encap => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "MlKem1024Encap expected 2 inputs".into(),
+                ));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, "MlKem1024Encap")?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ek = extract_bytes(&inputs[1], "MlKem1024Encap", 1)?;
+            let ktok = tracker.alloc_id();
+            let (ok, ct, err) = host.crypto_mlkem1024_encap(rtok, ktok, ek);
+            let child_res = ResourceId::Key(KeyAlg::KdfSecret);
+            if ok {
+                tracker.mint_live(child_res.clone(), ktok);
+            }
+            let variants = vec![
+                vec![Type::Bytes, Type::Cap(child_res.clone())],
+                vec![Type::I64],
+            ];
+            let sum = if ok {
+                Value::Sum {
+                    variants,
+                    tag: 0,
+                    fields: vec![
+                        Value::Bytes(ct),
+                        Value::Cap {
+                            resource: child_res,
+                            token_id: ktok,
+                        },
+                    ],
+                }
+            } else {
+                Value::Sum {
+                    variants,
+                    tag: 1,
+                    fields: vec![Value::I64(err)],
+                }
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                sum,
+            ])
+        }
+        BedrockId::MlKem1024Decap => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "MlKem1024Decap expected 2 inputs".into(),
+                ));
+            }
+            let key_res = ResourceId::Key(KeyAlg::MlKem1024);
+            let ktok = extract_cap(&inputs[0], key_res.clone(), "MlKem1024Decap")?;
+            tracker.require_live(key_res.clone(), ktok)?;
+            let ct = extract_bytes(&inputs[1], "MlKem1024Decap", 1)?;
+            let newtok = tracker.alloc_id();
+            let (ok, err) = host.crypto_mlkem1024_decap(ktok, newtok, ct);
+            let child_res = ResourceId::Key(KeyAlg::KdfSecret);
+            if ok {
+                tracker.mint_live(child_res.clone(), newtok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                make_mint_sum(child_res, ok, newtok, None, err),
+            ])
+        }
+        BedrockId::HkdfSha384DeriveAes256Gcm
+        | BedrockId::HkdfSha384DeriveHmacSha384
+        | BedrockId::HkdfSha512DeriveHmacSha512
+        | BedrockId::HkdfSha384DeriveKdfSecret => {
+            let name = id.name();
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 3 inputs"
+                )));
+            }
+            let (kind, out_alg) = hkdf_kind(id).expect("hkdf bedrock");
+            let src_res = ResourceId::Key(KeyAlg::KdfSecret);
+            let stok = extract_cap(&inputs[0], src_res.clone(), name)?;
+            tracker.require_live(src_res.clone(), stok)?;
+            let salt = extract_bytes(&inputs[1], name, 1)?;
+            let info = extract_bytes(&inputs[2], name, 2)?;
+            let newtok = tracker.alloc_id();
+            let (ok, err) = host.crypto_hkdf_derive(kind, stok, newtok, salt, info);
+            let child_res = ResourceId::Key(out_alg);
+            if ok {
+                tracker.mint_live(child_res.clone(), newtok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: src_res,
+                    token_id: stok,
+                },
+                make_mint_sum(child_res, ok, newtok, None, err),
+            ])
+        }
+        other => Err(InterpError::RuntimeError(format!(
+            "{} is not a v0.19a bedrock",
+            other.name()
+        ))),
     }
 }
 

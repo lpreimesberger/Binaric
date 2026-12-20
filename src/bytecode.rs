@@ -1,9 +1,9 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    eval_carry_bedrock, eval_chan_typed, eval_total_close, host_unit, make_chan_sum,
-    make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult,
-    InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
+    eval_carry_bedrock, eval_chan_typed, eval_total_close, eval_v019a_bedrock, host_unit,
+    make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv,
+    HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
@@ -168,6 +168,26 @@ pub enum BedrockExtOp {
     /// v0.18 additive bedrocks.
     ArgsCount = 142,
     ArgsGet = 143,
+    /// v0.19a CNSA 2.0 primitives (`144..=162`, `V019A_BEDROCKS` order).
+    Sha384 = 144,
+    Sha512 = 145,
+    KeygenHmacSha384 = 146,
+    HmacSha384Sign = 147,
+    HmacSha384Verify = 148,
+    KeyDestroyHmacSha384 = 149,
+    KeygenHmacSha512 = 150,
+    HmacSha512Sign = 151,
+    HmacSha512Verify = 152,
+    KeyDestroyHmacSha512 = 153,
+    KeygenMlKem1024 = 154,
+    MlKem1024Encap = 155,
+    MlKem1024Decap = 156,
+    KeyDestroyMlKem1024 = 157,
+    KeyDestroyKdfSecret = 158,
+    HkdfSha384DeriveAes256Gcm = 159,
+    HkdfSha384DeriveHmacSha384 = 160,
+    HkdfSha512DeriveHmacSha512 = 161,
+    HkdfSha384DeriveKdfSecret = 162,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -332,6 +352,25 @@ impl BedrockExtOp {
             141 => Some(Self::ConnSetTimeouts),
             142 => Some(Self::ArgsCount),
             143 => Some(Self::ArgsGet),
+            144 => Some(Self::Sha384),
+            145 => Some(Self::Sha512),
+            146 => Some(Self::KeygenHmacSha384),
+            147 => Some(Self::HmacSha384Sign),
+            148 => Some(Self::HmacSha384Verify),
+            149 => Some(Self::KeyDestroyHmacSha384),
+            150 => Some(Self::KeygenHmacSha512),
+            151 => Some(Self::HmacSha512Sign),
+            152 => Some(Self::HmacSha512Verify),
+            153 => Some(Self::KeyDestroyHmacSha512),
+            154 => Some(Self::KeygenMlKem1024),
+            155 => Some(Self::MlKem1024Encap),
+            156 => Some(Self::MlKem1024Decap),
+            157 => Some(Self::KeyDestroyMlKem1024),
+            158 => Some(Self::KeyDestroyKdfSecret),
+            159 => Some(Self::HkdfSha384DeriveAes256Gcm),
+            160 => Some(Self::HkdfSha384DeriveHmacSha384),
+            161 => Some(Self::HkdfSha512DeriveHmacSha512),
+            162 => Some(Self::HkdfSha384DeriveKdfSecret),
             _ => None,
         }
     }
@@ -416,6 +455,25 @@ impl BedrockExtOp {
             BedrockId::ConnSetTimeouts => Some(Self::ConnSetTimeouts),
             BedrockId::ArgsCount => Some(Self::ArgsCount),
             BedrockId::ArgsGet => Some(Self::ArgsGet),
+            BedrockId::Sha384 => Some(Self::Sha384),
+            BedrockId::Sha512 => Some(Self::Sha512),
+            BedrockId::KeygenHmacSha384 => Some(Self::KeygenHmacSha384),
+            BedrockId::HmacSha384Sign => Some(Self::HmacSha384Sign),
+            BedrockId::HmacSha384Verify => Some(Self::HmacSha384Verify),
+            BedrockId::KeyDestroyHmacSha384 => Some(Self::KeyDestroyHmacSha384),
+            BedrockId::KeygenHmacSha512 => Some(Self::KeygenHmacSha512),
+            BedrockId::HmacSha512Sign => Some(Self::HmacSha512Sign),
+            BedrockId::HmacSha512Verify => Some(Self::HmacSha512Verify),
+            BedrockId::KeyDestroyHmacSha512 => Some(Self::KeyDestroyHmacSha512),
+            BedrockId::KeygenMlKem1024 => Some(Self::KeygenMlKem1024),
+            BedrockId::MlKem1024Encap => Some(Self::MlKem1024Encap),
+            BedrockId::MlKem1024Decap => Some(Self::MlKem1024Decap),
+            BedrockId::KeyDestroyMlKem1024 => Some(Self::KeyDestroyMlKem1024),
+            BedrockId::KeyDestroyKdfSecret => Some(Self::KeyDestroyKdfSecret),
+            BedrockId::HkdfSha384DeriveAes256Gcm => Some(Self::HkdfSha384DeriveAes256Gcm),
+            BedrockId::HkdfSha384DeriveHmacSha384 => Some(Self::HkdfSha384DeriveHmacSha384),
+            BedrockId::HkdfSha512DeriveHmacSha512 => Some(Self::HkdfSha512DeriveHmacSha512),
+            BedrockId::HkdfSha384DeriveKdfSecret => Some(Self::HkdfSha384DeriveKdfSecret),
             _ => None,
         }
     }
@@ -530,6 +588,25 @@ impl BedrockExtOp {
             Self::ConnSetTimeouts => BedrockId::ConnSetTimeouts,
             Self::ArgsCount => BedrockId::ArgsCount,
             Self::ArgsGet => BedrockId::ArgsGet,
+            Self::Sha384 => BedrockId::Sha384,
+            Self::Sha512 => BedrockId::Sha512,
+            Self::KeygenHmacSha384 => BedrockId::KeygenHmacSha384,
+            Self::HmacSha384Sign => BedrockId::HmacSha384Sign,
+            Self::HmacSha384Verify => BedrockId::HmacSha384Verify,
+            Self::KeyDestroyHmacSha384 => BedrockId::KeyDestroyHmacSha384,
+            Self::KeygenHmacSha512 => BedrockId::KeygenHmacSha512,
+            Self::HmacSha512Sign => BedrockId::HmacSha512Sign,
+            Self::HmacSha512Verify => BedrockId::HmacSha512Verify,
+            Self::KeyDestroyHmacSha512 => BedrockId::KeyDestroyHmacSha512,
+            Self::KeygenMlKem1024 => BedrockId::KeygenMlKem1024,
+            Self::MlKem1024Encap => BedrockId::MlKem1024Encap,
+            Self::MlKem1024Decap => BedrockId::MlKem1024Decap,
+            Self::KeyDestroyMlKem1024 => BedrockId::KeyDestroyMlKem1024,
+            Self::KeyDestroyKdfSecret => BedrockId::KeyDestroyKdfSecret,
+            Self::HkdfSha384DeriveAes256Gcm => BedrockId::HkdfSha384DeriveAes256Gcm,
+            Self::HkdfSha384DeriveHmacSha384 => BedrockId::HkdfSha384DeriveHmacSha384,
+            Self::HkdfSha512DeriveHmacSha512 => BedrockId::HkdfSha512DeriveHmacSha512,
+            Self::HkdfSha384DeriveKdfSecret => BedrockId::HkdfSha384DeriveKdfSecret,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4721,6 +4798,36 @@ fn exec_vm_bedrock_ext(
                 .map(|&r| read_reg(regs, r, image, pc))
                 .collect::<Result<Vec<_>, _>>()?;
             let outs = eval_total_close(which, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
+        }
+        // v0.19a: one shared implementation with the interpreter.
+        BedrockId::Sha384
+        | BedrockId::Sha512
+        | BedrockId::KeygenHmacSha384
+        | BedrockId::HmacSha384Sign
+        | BedrockId::HmacSha384Verify
+        | BedrockId::KeyDestroyHmacSha384
+        | BedrockId::KeygenHmacSha512
+        | BedrockId::HmacSha512Sign
+        | BedrockId::HmacSha512Verify
+        | BedrockId::KeyDestroyHmacSha512
+        | BedrockId::KeygenMlKem1024
+        | BedrockId::MlKem1024Encap
+        | BedrockId::MlKem1024Decap
+        | BedrockId::KeyDestroyMlKem1024
+        | BedrockId::KeyDestroyKdfSecret
+        | BedrockId::HkdfSha384DeriveAes256Gcm
+        | BedrockId::HkdfSha384DeriveHmacSha384
+        | BedrockId::HkdfSha512DeriveHmacSha512
+        | BedrockId::HkdfSha384DeriveKdfSecret => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_v019a_bedrock(bid, &args, host, tracker)
                 .map_err(|e| vm_err_from_interp(image, pc, e))?;
             for (&dst, val) in outputs.iter().zip(outs) {
                 write_reg(regs, dst, val, image, pc)?;

@@ -29,6 +29,7 @@ Minimal pure function (`double.sexpr` — returns `x * 2`):
 
 Syntax rules:
 - **Every value/operand position** (`prim`/`bedrock`/`call` args, `if`/`select` condition, `gamma`/`theta` inits, `(results ...)`) takes a **bare `%var` or `?hole` only** — never nest sub-expressions like `(const ...)` or inline literals inside another expression; bind every literal and intermediate to a `%var` first.
+- **Statement bindings:** single-output expressions bind as `(%x expr)` (never `((%x) expr)`); multi-output expressions (2+ outputs, including multi-output `if`/`gamma`/`theta`/`match`/`prim`/`bedrock`/`call`) destructure as `((%a %b ...) expr)`.
 - **Literals:** `(const i64 42)`, `(const bool true)` / `(const bool false)`, `(const str "a\"b")`, `(const bytes #x"deadbeef")`. String literal escapes are Rust-style: `\\`, `\"`, `\n`, `\r`, `\t`, `\0`, and `\u{XXXX}` (no `\b`, `\f`, or bare `\uXXXX`; to write a JSON escape like `\u0041`, double the backslash as `"\\u0041"`). In bash/sh, always quote heredocs (`<<'EOF'`) so backslashes aren't collapsed.
 - **Sum return types:** a single `sum` return still needs the outer return-list parens: `-> ((sum (i64) (str)))`, never bare `-> (sum (i64) (str))`.
 - **Every region** (`program`, `if` `then`/`else`, `gamma` `branch`, `theta`, `match` `arm`, `par` `branch`) **must end with `(results ...)`**.

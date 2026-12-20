@@ -354,3 +354,45 @@ fn buf_at_the_program_boundary_is_refused_cleanly() {
         other => panic!("expected Unsupported, got {other:?}"),
     }
 }
+
+#[test]
+fn dead_buf_freeze_discard_matches_interp_natively() {
+    let src = r#"(program [] ((%n i64)) -> (bool bytes)
+  (%zero (const i64 0))
+  ((%ok %b) (prim buf_new %n %zero))
+  ((%res_ok %res_bytes)
+    (if %ok
+      (then
+        (%data (prim buf_freeze %b))
+        (%t (const bool true))
+        (results %t %data))
+      (else
+        (%_drop (prim buf_freeze %b))
+        (%f (const bool false))
+        (%empty (const bytes #x""))
+        (results %f %empty))))
+  (results %res_ok %res_bytes))"#;
+    let out = differential(
+        "dead_buf_freeze",
+        src,
+        &[vec![i(4)], vec![i(0)], vec![i(-1)], vec![i(70_000)]],
+    );
+    if !out.is_empty() {
+        assert_eq!(
+            out[0],
+            vec![HostResult::Bool(true), HostResult::Bytes(vec![0, 0, 0, 0])]
+        );
+        assert_eq!(
+            out[1],
+            vec![HostResult::Bool(true), HostResult::Bytes(vec![])]
+        );
+        assert_eq!(
+            out[2],
+            vec![HostResult::Bool(false), HostResult::Bytes(vec![])]
+        );
+        assert_eq!(
+            out[3],
+            vec![HostResult::Bool(false), HostResult::Bytes(vec![])]
+        );
+    }
+}

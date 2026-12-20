@@ -225,7 +225,11 @@ fn dce_region(work: &mut Program, region_id: RegionId) {
                 .iter()
                 .any(|fields| fields.iter().any(Type::is_linear)),
             NodeKind::Seq { types } => types.iter().any(Type::is_linear),
-            NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => false,
+            NodeKind::PrimOp(op) => {
+                op.input_types().iter().any(Type::is_linear)
+                    || op.output_types().iter().any(Type::is_linear)
+            }
+            NodeKind::Const(_) | NodeKind::Hole(_) => false,
         };
         if intrinsically_live && live.insert(nid) {
             queue.push_back(nid);
@@ -306,8 +310,11 @@ fn cse_region(work: &mut Program, region_id: RegionId) {
             let node = &work.nodes[&nid];
             let key = match &node.kind {
                 NodeKind::Const(lit) => CseKey::Const(lit.clone()),
-                // Never merge two nodes that make a linear value (`Buf`): each is its own buffer.
-                NodeKind::PrimOp(op) if !op.output_types().iter().any(Type::is_linear) => {
+                // Never merge nodes that consume or produce a linear value (`Buf`): each is its own buffer.
+                NodeKind::PrimOp(op)
+                    if !op.input_types().iter().any(Type::is_linear)
+                        && !op.output_types().iter().any(Type::is_linear) =>
+                {
                     CseKey::PrimOp(*op, node.inputs.clone())
                 }
                 NodeKind::Inject { variants, tag }
@@ -2128,6 +2135,63 @@ mod tests {
         assert_eq!(
             committed.program.regions[&body].result_srcs,
             vec![SrcPort::NodeOut(winner, 0), SrcPort::NodeOut(winner, 1)]
+        );
+    }
+
+    #[test]
+    fn dce_preserves_dead_buf_freeze() {
+        use crate::interp::{exec_with_resolver, EmptyResolver, HostArg, HostEnv, HostResult};
+        use crate::sexpr::parse_program;
+
+        struct Pure;
+        impl HostEnv for Pure {
+            fn stdout_write(&mut self, _msg: &str) {}
+        }
+
+        let top_level = r#"(program [] ((%n i64)) -> (bool)
+  (%zero (const i64 0))
+  ((%ok %b) (prim buf_new %n %zero))
+  (%_dead (prim buf_freeze %b))
+  (results %ok))"#;
+        let c1 = canonicalize_and_hash(&parse_program(top_level).unwrap())
+            .expect("dead buf_freeze must survive DCE");
+        assert_eq!(
+            exec_with_resolver(&c1, vec![HostArg::I64(4)], &mut Pure, &EmptyResolver, 1000)
+                .unwrap(),
+            vec![HostResult::Bool(true)]
+        );
+        assert_eq!(
+            exec_with_resolver(&c1, vec![HostArg::I64(-1)], &mut Pure, &EmptyResolver, 1000)
+                .unwrap(),
+            vec![HostResult::Bool(false)]
+        );
+
+        let if_discard = r#"(program [] ((%n i64)) -> (bool bytes)
+  (%zero (const i64 0))
+  ((%ok %b) (prim buf_new %n %zero))
+  ((%res_ok %res_bytes)
+    (if %ok
+      (then
+        (%data (prim buf_freeze %b))
+        (%t (const bool true))
+        (results %t %data))
+      (else
+        (%_drop (prim buf_freeze %b))
+        (%f (const bool false))
+        (%empty (const bytes #x""))
+        (results %f %empty))))
+  (results %res_ok %res_bytes))"#;
+        let c2 = canonicalize_and_hash(&parse_program(if_discard).unwrap())
+            .expect("if-branch dead buf_freeze discard must survive DCE");
+        assert_eq!(
+            exec_with_resolver(&c2, vec![HostArg::I64(4)], &mut Pure, &EmptyResolver, 1000)
+                .unwrap(),
+            vec![HostResult::Bool(true), HostResult::Bytes(vec![0, 0, 0, 0])]
+        );
+        assert_eq!(
+            exec_with_resolver(&c2, vec![HostArg::I64(-1)], &mut Pure, &EmptyResolver, 1000)
+                .unwrap(),
+            vec![HostResult::Bool(false), HostResult::Bytes(vec![])]
         );
     }
 }

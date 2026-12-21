@@ -22,7 +22,11 @@ sha2 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rsa = { version = "0.9", default-features = false, features = ["std"] }
+# rsa 0.10 (fixes GHSA-c38w-74pg-36hr / Marvin; we only use public-key OAEP encrypt) lives on
+# the newer RustCrypto generation (digest 0.11, rand_core 0.10): it brings its own sha2 0.11
+# (used via `rsa::sha2`) and needs a rand_core-0.10 RNG, hence getrandom 0.4's SysRng.
+rsa = { version = "0.10", default-features = false, features = ["std"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 rustls = "0.23"
 webpki-roots = "1"
 

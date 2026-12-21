@@ -190,30 +190,34 @@ pub fn ecc_p384_salt(name_alg: u16, srk_x: &[u8], srk_y: &[u8]) -> Result<Salt, 
 /// encrypted with RSA-OAEP, hash and MGF1 = the SRK nameAlg, label `"SECRET\0"`.
 pub fn rsa_salt(name_alg: u16, modulus: &[u8], exponent: u32) -> Result<Salt, &'static str> {
     use rand_core::RngCore;
-    use rsa::{BigUint, Oaep, RsaPublicKey};
+    use rsa::{BoxedUint, Oaep, PublicKey};
     let dlen = digest_len(name_alg).ok_or("unsupported SRK nameAlg")?;
     let e = if exponent == 0 { 65537 } else { exponent };
-    let pk = RsaPublicKey::new(BigUint::from_bytes_be(modulus), BigUint::from(e))
-        .map_err(|_| "SRK RSA public key is invalid")?;
+    let bits = u32::try_from(modulus.len() * 8).map_err(|_| "SRK RSA modulus too large")?;
+    let n = BoxedUint::from_be_slice(modulus, bits).map_err(|_| "SRK RSA modulus is invalid")?;
+    let e = BoxedUint::from_be_slice(&e.to_be_bytes(), 32)
+        .map_err(|_| "SRK RSA exponent is invalid")?;
+    let pk = PublicKey::new(n, e).map_err(|_| "SRK RSA public key is invalid")?;
     let mut salt = Zeroizing::new(vec![0u8; dlen]);
     rand_core::OsRng
         .try_fill_bytes(&mut salt)
         .map_err(|_| "rng")?;
-    let mut rng = rand_core::OsRng;
+    let mut rng = getrandom04::SysRng;
+    let label = || b"SECRET\0".to_vec();
     let encrypted = match name_alg {
         ALG_SHA256 => pk.encrypt(
             &mut rng,
-            Oaep::new_with_label::<Sha256, _>("SECRET\0"),
+            Oaep::<rsa::sha2::Sha256>::new_with_label(label()),
             &salt,
         ),
         ALG_SHA384 => pk.encrypt(
             &mut rng,
-            Oaep::new_with_label::<Sha384, _>("SECRET\0"),
+            Oaep::<rsa::sha2::Sha384>::new_with_label(label()),
             &salt,
         ),
         _ => pk.encrypt(
             &mut rng,
-            Oaep::new_with_label::<Sha512, _>("SECRET\0"),
+            Oaep::<rsa::sha2::Sha512>::new_with_label(label()),
             &salt,
         ),
     }

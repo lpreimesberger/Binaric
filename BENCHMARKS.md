@@ -453,6 +453,56 @@ Re-ran the full 45-sandbox interleaved matrix (`--guide-mode compact`, `perf01`�
 * **Nested `--help` gap left by `perf03`:** Top-level subcommands handle `--help`, but nested subcommands still failed (`store propagate --help` → `failed to read '--help'`, `store show --help` / `cloud audit --help` / `cloud invoke --help` → `unknown option '--help'`).
 * **Sugar adoption:** `fast_tier` already started using `perf02` nested pure expressions and variadic `str_concat` spontaneously (e.g. `webhook_gate` `rep1` hit **`804 B` `BIRC`** and `1,849 B` source), though most starter-file edits kept existing flat SSA lines (keeping `OutTok` near `v0.19`).
 
+### 5.8 `v0.20b` Compact Notes + Nested Help Re-Benchmark (45 Sandboxes)
+
+Re-ran the full 45-sandbox interleaved matrix (`--guide-mode compact`, commit `2642f59`: inline semantic notes in `--compact`, repeatable/comma-separated `--op`/`--topic`, and nested subcommand `--help`) under `/tmp/binaric-lambda-llm-bench-v020b` ([`benchmarks/results/lambda_llm_trials_v020b.json`](benchmarks/results/lambda_llm_trials_v020b.json)). Consistent single model ID per tier (`fast_tier_all_same_model: true`, `lite_tier_all_same_model: true`), **`0` missing transcripts**, **`0` repo/cross-sandbox accesses**, **`0` `--help` errors**, and **`45 / 45` independent `PASS`** (recovering `lite_tier` Trial E to `3 / 3`).
+
+`BINARIC_GUIDE.md` measured **`6,817 B` (`~1,704 tok`)** for Trials D/F (**`-81.3%`** vs `v0.19`, `-1.4%` vs `v0.20`) and **`7,102 B` (`~1,776 tok`)** for Trial E (**`-80.7%`** vs `v0.19`, `-1.4%` vs `v0.20`) with the terse semantic notes (`0 if missing`, `"" if missing`, `lt: a<b`, `cloud audit`) restored inline.
+
+| Tier / Trial | Arm | Pass | Turns (`mean±sd`, `med`) | Tools (`mean`) | WorkTok (`mean`, `med`) | OutTok (`mean`) | Wall (`mean`) |
+| :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: |
+| `fast_tier` Trial D | Python 3.12 | `3/3` | `5.3±0.6` (`5`) | `8.3` | `13,991` (`13,421`) | `2,814` | `17.7s` |
+| `fast_tier` Trial D | Node.js v22 | `3/3` | `5.0±0.0` (`5`) | `7.0` | `12,337` (`12,297`) | `2,381` | `15.3s` |
+| `fast_tier` Trial D | **Binaric (`v0.20b`)** | **`3/3`** | **`11.0±1.0`** (`11`) | **`15.0`** | **`40,797`** (`37,175`) | `9,667` | `52.0s` |
+| `fast_tier` Trial E | Python 3.12 | `3/3` | `6.3±0.6` (`6`) | `22.0` | `18,946` (`18,344`) | `3,872` | `23.7s` |
+| `fast_tier` Trial E | Node.js v22 | `3/3` | `6.7±0.6` (`7`) | `22.0` | `19,684` (`19,633`) | `3,624` | `23.0s` |
+| `fast_tier` Trial E | **Binaric (`v0.20b`)** | **`3/3`** | **`9.7±0.6`** (`10`) | **`13.7`** | **`39,145`** (`38,772`) | **`8,429`** | **`43.3s`** |
+| `fast_tier` Trial F | Python 3.12 | `3/3` | `5.0±0.0` (`5`) | `7.0` | `13,057` (`13,063`) | `2,969` | `18.7s` |
+| `fast_tier` Trial F | Node.js v22 | `3/3` | `5.3±0.6` (`5`) | `7.3` | `14,871` (`14,170`) | `3,660` | `20.3s` |
+| `fast_tier` Trial F | **Binaric (`v0.20b`)** | **`3/3`** | `23.3±6.7` (`20`) | `29.3` | `78,838` (`71,081`) | `14,043` | `97.0s` |
+| `lite_tier` Trial D | Python 3.12 | `3/3` | `7.7±1.2` (`7`) | `7.7` | `21,737` (`19,177`) | `2,879` | `10.3s` |
+| `lite_tier` Trial D | Node.js v22 | `3/3` | `10.0±1.0` (`10`) | `10.0` | `31,952` (`36,161`) | `5,734` | `19.0s` |
+| `lite_tier` Trial D | **Binaric (`v0.20b`)** | **`3/3`** | `33.0±13.1` (`35`) | `36.7` | `113,182` (`107,469`) | **`11,277`** | **`44.3s`** |
+| `lite_tier` Trial E | Python 3.12 | `3/3` | `14.7±2.9` (`13`) | `14.7` | `36,068` (`33,823`) | `2,079` | `14.3s` |
+| `lite_tier` Trial E | Node.js v22 | `3/3` | `18.0±0.0` (`18`) | `18.0` | `45,919` (`43,362`) | `1,927` | `16.3s` |
+| `lite_tier` Trial E | **Binaric (`v0.20b`)** | **`3/3`** | `92.7±53.4` (`100`) | `93.0` | `302,979` (`342,250`) | `35,373` | `141.7s` |
+
+**`v0.19 -> v0.20 -> v0.20b` tier ratio comparison (Binaric / baseline, `<1` favours Binaric):**
+
+| Tier | Comparison | Geomean Turns (`v0.19 -> v0.20 -> v0.20b`) | Geomean WorkTok (`v0.19 -> v0.20 -> v0.20b`) | Pooled Turns (`v0.19 -> v0.20 -> v0.20b`) | Pooled WorkTok (`v0.19 -> v0.20 -> v0.20b`) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `fast_tier` | Binaric / Python | `2.00x -> 2.68x -> 2.45x` | `3.52x -> 3.68x -> 3.31x` | `2.04x -> 2.75x -> 2.64x` | `3.52x -> 3.70x -> 3.45x` |
+| `fast_tier` | Binaric / Node | `1.97x -> 2.66x -> 2.41x` | `3.38x -> 3.02x -> 3.27x` | `2.00x -> 2.75x -> 2.59x` | `3.36x -> 2.94x -> 3.39x` |
+| `lite_tier` | Binaric / Python | `3.33x -> 2.21x -> 5.21x` | `4.44x -> 3.03x -> 6.61x` | `3.63x -> 2.24x -> 5.63x` | `4.69x -> 3.05x -> 7.20x` |
+| `lite_tier` | Binaric / Node | `2.85x -> 2.07x -> 4.12x` | `3.89x -> 2.73x -> 4.83x` | `3.26x -> 2.03x -> 4.49x` | `4.26x -> 2.63x -> 5.34x` |
+
+Per-trial `fast_tier` `Binaric / Python` `WorkTok` ratios: Trial D **`3.63x -> 3.73x -> 2.92x`**, Trial E **`2.67x -> 2.30x -> 2.07x`** (`1.99x` vs Node!), Trial F `4.49x -> 5.81x -> 6.04x`.
+
+**Deployed `fast_tier` runtime profile (medians across `rep1..rep3`):**
+
+| Trial / Deployed Lambda | Arm | Boot Median (reps) | Peak RSS Median | Payload / Supply-Chain |
+| :--- | :--- | :--- | ---: | :--- |
+| Trial D (`api_handler` v2) | Node.js v22 / Python 3.12 | `45.373 ms` / `40.214 ms` | `55,972 KB` / `20,808 KB` | Runtime tests only |
+| Trial D (`api_handler` v2) | **Binaric (`v0.20b`)** | **`4.918 ms`** (`5.051, 4.780, 4.918`) | **`7,936 KB`** | **`1,314–1,324 B` `BIRC`** · CBOM `PASS` (`8.2x` vs Python, `9.2x` vs Node) |
+| Trial F (`webhook_gate`) | Node.js v22 / Python 3.12 | `45.518 ms` / `41.230 ms` | `55,780 KB` / `21,456 KB` | Runtime tests only |
+| Trial F (`webhook_gate`) | **Binaric (`v0.20b`)** | **`3.617 ms`** (`3.881, 3.587, 3.617`) | **`7,540 KB`** | **`825–983 B` `BIRC`** · CBOM `PASS` (`11.4x` vs Python, `12.6x` vs Node) |
+
+**Audit Findings (`15` Binaric transcripts, `90` failed `run_command` steps total: `12` `fast_tier`, `78` `lite_tier`):**
+* **Best-ever `fast_tier` Trial D & Trial E:** With inline semantic notes restored, Trial D dropped **`46,825 -> 49,324 -> 40,797` `WorkTok`** (`-12.9%` vs `v0.19`, `-17.3%` vs `v0.20`; turns tightened to `11.0±1.0`), and Trial E dropped **`51,331 -> 46,317 -> 39,145` `WorkTok`** (`-23.7%` vs `v0.19`, `-15.5%` vs `v0.20`; **`9.7±0.6` turns**, **`13.7` work tool calls vs `22.0` Python/Node = `-37.7%`**, `0` skill lookups, and only `1` failed command across all 3 reps).
+* **Nested `--help` fixed (`0` errors):** Zero `failed to read '--help'` or `unknown option '--help'` errors occurred across all 45 transcripts. `fast_tier` also recorded `0` `ir_unbound_var`, `0` `ir_linearity`, and `0` `effect_error` failures (`12` total, matching `v0.19`).
+* **Why `fast_tier` Trial F still regressed (`23.3±6.7` turns, `78,838` `WorkTok`):** `fast_tier` `binaric skill` calls fell **`23 -> 17`** (`-26%`: Trial D `5 -> 2`, Trial E `1 -> 0`, Trial F `17 -> 15`), plus `6` on `lite_tier` (`23` total across all 15 Binaric runs). Even though `kv_get`/`secret_get`/`secret_eq`/`clock_now_ms`/`http_respond` notes were already inline in `BINARIC_GUIDE.md`, all three Trial F reps followed the footer pointer (`More: binaric skill --op <name> | --topic <project|pkg|session|cloud|key> | --guide`) to pull `--topic cloud`, `--guide`, and chained `&& binaric skill --op ...` checks before writing `webhook_gate.sexpr` (two reps also wrote a bare `(if ...)` statement without binding `(%r (if ...))`).
+* **`lite_tier` variance & anomalies:** Pass rate returned to **`45 / 45` (`100%`)**, while `lite_tier` Trial E retry variance swung wide (`36`, `100`, `142` turns; `59` of `78` `lite_tier` failed commands, dominated by `verify_fail` and `ir_parse_syntax` loops in `gen_private.py` / `python3 -c` edit scripts), pushing its mean back to `v0.19` levels (`302,979` vs `308,514` `WorkTok`) alongside faster Python/Node `lite_tier` baselines. Three audit anomalies worth noting: `lite_tier/trial_d/binaric/rep2` hit one `42,517`-token mid-run prompt cache miss; `lite_tier/trial_d/binaric/rep1` invoked `~/.local/bin/binaric` (`20` calls) rather than `target/release/binaric`; and two `lite_tier` Trial E reps wrote temporary scratch files directly under `/tmp/` (`/tmp/fmt.bnr`, `/tmp/bump_io.sexpr`, `/tmp/private_01.sexpr`) with zero access to the repo tree or other sandboxes.
+
 ---
 
 ## Pillar 6 — Embedded / ESP32-Class `#![no_std]` XIP `BIRC` VM, Bare-Metal RV32 QEMU Execution & Subgraph OTA Hot-Swap

@@ -207,7 +207,7 @@ fn usage() -> String {
         "  binaric embed <demo|export|help> ...",
         "  binaric fastpaths",
         "  binaric key <create|info|attest|help> ...",
-        "  binaric skill [--guide] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
+        "  binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
     ]
     .join("\n")
 }

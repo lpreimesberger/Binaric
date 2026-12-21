@@ -26,6 +26,10 @@ pub const FORM_HEADS: &[&str] = &[
 ];
 
 const SKILL_TEMPLATE: &str = include_str!("../tools/skill/SKILL.md");
+const COMPACT_TEMPLATE: &str = include_str!("../tools/skill/COMPACT.md");
+
+/// Topics for `--topic`, in the order the error message lists them.
+const TOPICS: &[&str] = &["project", "pkg", "session", "cloud", "key"];
 
 const FIXTURES: &[(&str, &str)] = &[
     (
@@ -84,9 +88,14 @@ const EFFECTS: &[(EffectMask, &str)] = &[
 ];
 
 pub fn usage() -> String {
-    "usage: binaric skill [--guide] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]\n\
+    "usage: binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]\n\
      \n\
      --guide       stable page, inventory, and fixtures (the default)\n\
+     --compact     terse authoring card: syntax, laws, one-line op signatures, two fixtures\n\
+                   (with --effects, only the ops, resources and fixtures those effects need)\n\
+     --op          signature, cap law, effects and notes for one primop, bedrock (`fs_close/2`),\n\
+                   peripheral or typed-channel op; a contract id works too\n\
+     --topic       one full section: project, pkg, session, cloud, or key\n\
      --inventory   inventory only\n\
      --stamp       BLAKE3 of the unfiltered inventory body\n\
      --effects     comma-separated effect names, or `pure`. Filters bedrock and periph.\n\
@@ -101,6 +110,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut effects: Option<String> = None;
     let mut file: Option<String> = None;
     let mut guide = false;
+    let mut compact = false;
+    let mut op: Option<String> = None;
+    let mut topic: Option<String> = None;
     let mut inventory = false;
     let mut stamp = false;
     let mut write = false;
@@ -109,6 +121,23 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--guide" => guide = true,
+            "--compact" => compact = true,
+            "--op" => {
+                i += 1;
+                op = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "usage: --op <name>".to_string())?,
+                );
+            }
+            "--topic" => {
+                i += 1;
+                topic = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "usage: --topic <name>".to_string())?,
+                );
+            }
             "--inventory" => inventory = true,
             "--stamp" => stamp = true,
             "--write" => write = true,
@@ -133,11 +162,25 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             other if other.starts_with("--effects=") => {
                 effects = Some(other["--effects=".len()..].to_string());
             }
+            other if other.starts_with("--op=") => {
+                op = Some(other["--op=".len()..].to_string());
+            }
+            other if other.starts_with("--topic=") => {
+                topic = Some(other["--topic=".len()..].to_string());
+            }
             other => return Err(format!("unknown argument {other}\n{}", usage())),
         }
         i += 1;
     }
-    if !guide && !inventory && !stamp && !write && !check {
+    if !guide
+        && !compact
+        && op.is_none()
+        && topic.is_none()
+        && !inventory
+        && !stamp
+        && !write
+        && !check
+    {
         guide = true;
     }
     let filter = match &effects {
@@ -148,6 +191,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         return Err(
             "--write and --check always use the full inventory; omit --effects".to_string(),
         );
+    }
+    if let Some(name) = &op {
+        print_text(&op_markdown(name)?);
+    }
+    if let Some(name) = &topic {
+        print_text(&topic_markdown(name)?);
+    }
+    if compact {
+        print_text(&compact_markdown(filter));
     }
     if stamp {
         println!("{}", inventory_stamp());
@@ -767,6 +819,354 @@ fn cover_resources(r: ResourceId) {
         | ResourceId::TxT(_)
         | ResourceId::RxT(_) => {}
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tiered guide: `--compact`, `--op`, `--topic`. Everything here is read-only and derives from
+// the same enums and tables as `inventory_body`, so it cannot drift from `--inventory`.
+// ---------------------------------------------------------------------------------------------
+
+/// Types as bare text: `(cap kv) str`, or `()` when empty.
+fn plain_tys(types: &[Type]) -> String {
+    if types.is_empty() {
+        "()".to_string()
+    } else {
+        types.iter().map(format_type).collect::<Vec<_>>().join(" ")
+    }
+}
+
+fn plain_law(law: CapLaw) -> String {
+    format_cap_law(law).replace('`', "")
+}
+
+fn plain_effects(mask: EffectMask) -> String {
+    let names = format_effect_names(mask);
+    if names.is_empty() {
+        "[]".to_string()
+    } else {
+        names.join(" ")
+    }
+}
+
+/// Terse authoring card. With a filter, ops, resources and fixtures shrink to what the effects need.
+pub fn compact_markdown(filter: Option<EffectMask>) -> String {
+    COMPACT_TEMPLATE
+        .replace("{{INVENTORY}}", &compact_inventory(filter))
+        .replace("{{FIXTURES}}", &compact_fixtures(filter))
+}
+
+fn compact_inventory(filter: Option<EffectMask>) -> String {
+    let mut out = String::new();
+    out.push_str("## Ops\n");
+    let caps: Vec<String> = resource_rows(filter);
+    out.push_str(&format!("Caps: {}\n", caps.join(" ")));
+
+    out.push_str("Pure prims, `(prim <name> ..)`, grouped by `in -> out`:\n");
+    let mut groups: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for op in PrimOp::ALL {
+        let sig = format!(
+            "{} -> {}",
+            plain_tys(op.input_types()),
+            plain_tys(op.output_types())
+        );
+        match groups.iter_mut().find(|(s, _)| *s == sig) {
+            Some((_, names)) => names.push(op.name()),
+            None => groups.push((sig, vec![op.name()])),
+        }
+    }
+    for (sig, names) in &groups {
+        out.push_str(&format!("{sig}: {}\n", names.join(" ")));
+    }
+    out.push_str(
+        "bytes_slice is (b, start, count), count a length. div/rem return (ok, v). buf_new returns (ok, buf).\n",
+    );
+
+    out.push_str("Bedrock, `(bedrock <name> ..)`, `name in -> out`, grouped by effect; a trailing [..] is a non-preserve cap law:\n");
+    let mut by_effect: Vec<(String, Vec<String>)> = Vec::new();
+    for id in BedrockId::ALL {
+        if !allowed(id.effect(), filter) {
+            continue;
+        }
+        let mut line = format!(
+            "{} {} -> {}",
+            id.name(),
+            plain_tys(&id.input_types()),
+            plain_tys(&id.output_types())
+        );
+        if id.cap_law() != CapLaw::Preserve {
+            line.push_str(&format!("  [{}]", plain_law(id.cap_law())));
+        }
+        let key = plain_effects(id.effect());
+        match by_effect.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, lines)) => lines.push(line),
+            None => by_effect.push((key, vec![line])),
+        }
+    }
+    for (effect, lines) in &by_effect {
+        if effect == "[]" {
+            out.push_str("[] (pure)\n");
+        } else {
+            out.push_str(&format!("[{effect}]\n"));
+        }
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if allowed(EffectMask::HW, filter) {
+        out.push_str("[hw] periph ops: see `--op <name>`\n");
+    }
+    out
+}
+
+fn compact_fixtures(filter: Option<EffectMask>) -> String {
+    let want: &[&str] = if allowed(EffectMask::IO, filter) {
+        &["write_hi.sexpr", "if_flag.sexpr"]
+    } else {
+        &["par_pure.sexpr"]
+    };
+    let mut out = String::from("## Examples\n");
+    for name in want {
+        if let Some((_, src)) = FIXTURES.iter().find(|(n, _)| n == name) {
+            out.push_str(&format!("### {name}\n{}", src.trim_end_matches('\n')));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Exact lookup for one op, across primops, bedrocks, peripheral ops and typed-channel ops.
+pub fn op_markdown(query: &str) -> Result<String, String> {
+    let q = query.trim();
+    let mut out = String::new();
+    let full = inventory_body(None);
+    let notes = |name: &str| -> String {
+        let mut seen: Vec<&str> = Vec::new();
+        for par in full.split("\n\n") {
+            let par = par.trim();
+            if par.is_empty() || par.starts_with('|') || par.starts_with('#') {
+                continue;
+            }
+            if contains_word(par, name) && !seen.contains(&par) {
+                seen.push(par);
+            }
+        }
+        seen.join("\n\n")
+    };
+    let mut push =
+        |kind: &str, name: &str, contract: Option<String>, body: String, extra: String| {
+            out.push_str(&format!("{name} ({kind})\n"));
+            if let Some(c) = contract {
+                out.push_str(&format!("contract: {c}\n"));
+            }
+            out.push_str(&body);
+            if !extra.is_empty() {
+                out.push_str(&format!("notes: {extra}\n"));
+            }
+            out.push('\n');
+        };
+    for op in PrimOp::ALL {
+        if op.name() == q {
+            push(
+                "primop",
+                q,
+                None,
+                format!(
+                    "sig: {} -> {}\neffects: []\ncap law: preserve\n",
+                    plain_tys(op.input_types()),
+                    plain_tys(op.output_types())
+                ),
+                primop_note(*op).replace('`', ""),
+            );
+        }
+    }
+    for id in BedrockId::ALL {
+        if id.name() == q || id.contract_id() == q {
+            push(
+                "bedrock",
+                id.name(),
+                Some(id.contract_id().to_string()),
+                format!(
+                    "sig: {} -> {}\neffects: {}\ncap law: {}\n",
+                    plain_tys(&id.input_types()),
+                    plain_tys(&id.output_types()),
+                    plain_effects(id.effect()),
+                    plain_law(id.cap_law())
+                ),
+                notes(id.name()),
+            );
+        }
+    }
+    for op in PeriphOp::ALL {
+        if op.name() == q || op.contract_id() == q {
+            push(
+                "peripheral",
+                op.name(),
+                Some(op.contract_id().to_string()),
+                format!(
+                    "cap: {}\nsig: {} -> {}\neffects: {}\ncap law: {}\n",
+                    pattern_cap(op.cap(0)),
+                    pattern_types(&op.input_types(0)).replace('`', ""),
+                    pattern_types(&op.output_types(0)).replace('`', ""),
+                    plain_effects(op.effect()),
+                    plain_law(op.cap_law())
+                ),
+                notes(op.name()),
+            );
+        }
+    }
+    // Typed-channel rows come straight from the inventory table, so `T` placeholders stay exact.
+    let typed_rows: Vec<&str> = full
+        .lines()
+        .skip_while(|l| *l != "## Typed Channels")
+        .filter(|l| l.contains(&format!("| `{q}` |")))
+        .collect();
+    let typed_base: Vec<&str> = full
+        .lines()
+        .skip_while(|l| *l != "## Typed Channels")
+        .filter(|l| l.starts_with(&format!("| `{q}#")))
+        .collect();
+    let rows: Vec<&str> = typed_rows.into_iter().chain(typed_base).collect();
+    if !rows.is_empty() {
+        out.push_str(&format!("{q} (typed-channel op, `(typed {q} <T> ..)`)\n"));
+        out.push_str("| contract | name | T | in | out | effects | cap law |\n");
+        let mut seen: Vec<&str> = Vec::new();
+        for row in rows {
+            if !seen.contains(&row) {
+                seen.push(row);
+                out.push_str(row);
+                out.push('\n');
+            }
+        }
+        out.push('\n');
+    }
+    if out.is_empty() {
+        return Err(unknown_op_message(q));
+    }
+    Ok(out.trim_end().to_string() + "\n")
+}
+
+fn all_op_names() -> Vec<String> {
+    let mut names: Vec<String> = PrimOp::ALL.iter().map(|o| o.name().to_string()).collect();
+    names.extend(BedrockId::ALL.iter().map(|i| i.name().to_string()));
+    names.extend(PeriphOp::ALL.iter().map(|o| o.name().to_string()));
+    names.extend(ChanTypedOp::ALL_KINDS.iter().map(|o| o.name().to_string()));
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let sub = prev[j] + usize::from(ca != cb);
+            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn unknown_op_message(query: &str) -> String {
+    if FORM_HEADS.contains(&query) {
+        return format!(
+            "'{query}' is a node form, not an op; see the syntax section of `binaric skill --compact`"
+        );
+    }
+    let q = query.to_ascii_lowercase();
+    let mut scored: Vec<(usize, String)> = all_op_names()
+        .into_iter()
+        .filter_map(|name| {
+            let low = name.to_ascii_lowercase();
+            let dist = edit_distance(&q, &low);
+            let substr = !q.is_empty() && (low.contains(&q) || q.contains(&low));
+            if substr {
+                Some((dist.min(2), name))
+            } else if dist <= 3 {
+                Some((dist + 1, name))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort();
+    scored.truncate(5);
+    if scored.is_empty() {
+        format!("unknown op '{query}' (no close matches; `binaric skill --compact` lists the ops)")
+    } else {
+        let names: Vec<String> = scored.into_iter().map(|(_, n)| n).collect();
+        format!("unknown op '{query}'; close matches: {}", names.join(", "))
+    }
+}
+
+/// One focused section of the full guide.
+pub fn topic_markdown(topic: &str) -> Result<String, String> {
+    let doc = guide_markdown(None)?;
+    let heading = |prefix: &str| -> String {
+        let mut out = String::new();
+        let mut on = false;
+        for line in doc.lines() {
+            if line.starts_with("## ") {
+                if on {
+                    break;
+                }
+                on = line.starts_with(prefix);
+            }
+            if on {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    };
+    let paragraphs = |starts: &[&str]| -> String {
+        let mut out = String::new();
+        for par in doc.split("\n\n") {
+            let par = par.trim();
+            if starts.iter().any(|s| par.starts_with(s)) && !out.contains(par) {
+                out.push_str(par);
+                out.push_str("\n\n");
+            }
+        }
+        out
+    };
+    let lines = |starts: &[&str]| -> String {
+        let mut out = String::new();
+        for line in doc.lines() {
+            if starts.iter().any(|s| line.starts_with(s)) && !out.contains(line) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    };
+    let body = match topic {
+        "project" => heading("## Project Manifest"),
+        "pkg" => heading("## Packages"),
+        "session" => lines(&["3. A hole", "- `binaric session"]),
+        "cloud" => {
+            let mut s = lines(&["- `binaric cloud"]);
+            s.push('\n');
+            s.push_str(&paragraphs(&["On `cloud invoke`"]));
+            s
+        }
+        "key" => paragraphs(&["Key store (", "ECDSA P-384 (", "CNSA 2.0 ("]),
+        other => {
+            return Err(format!(
+                "unknown topic '{other}' (topics: {})",
+                TOPICS.join(", ")
+            ))
+        }
+    };
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(format!("topic '{topic}' is empty in SKILL.md"));
+    }
+    Ok(format!("# topic: {topic}\n\n{body}\n"))
 }
 
 fn contains_word(hay: &str, word: &str) -> bool {

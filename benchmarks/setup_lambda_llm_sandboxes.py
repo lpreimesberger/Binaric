@@ -70,8 +70,10 @@ The `[kv]` variant returns `%out` untouched. The `[io kv]` variant may call `std
 """
 
 
-def language_guide(effects: str, note: str = "") -> str:
-    res = run_cmd([str(BINARIC_BIN), "skill", "--guide", "--effects", effects])
+def language_guide(effects: str, note: str = "", guide_mode: str = "full") -> str:
+    """full: `binaric skill --guide` (baseline-identical). compact: `binaric skill --compact`."""
+    flag = "--compact" if guide_mode == "compact" else "--guide"
+    res = run_cmd([str(BINARIC_BIN), "skill", flag, "--effects", effects])
     text = res.stdout if res.stdout.endswith("\n") else res.stdout + "\n"
     body = f"Binary: `{BINARIC_BIN}`\n\n{text}\n{LAMBDA_COMMANDS}"
     if note:
@@ -373,7 +375,7 @@ print("PASS")
 '''
 
 
-def setup_trial_d(tier_dir: Path) -> None:
+def setup_trial_d(tier_dir: Path, guide_mode: str = "full") -> None:
     base = tier_dir / "trial_d"
 
     # node
@@ -394,7 +396,7 @@ def setup_trial_d(tier_dir: Path) -> None:
     d = base / "binaric"
     d.mkdir(parents=True, exist_ok=True)
     (d / "TASK.md").write_text(TRIAL_D_TASK, encoding="utf-8")
-    (d / "BINARIC_GUIDE.md").write_text(language_guide(LAMBDA_EFFECTS), encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide(LAMBDA_EFFECTS, guide_mode=guide_mode), encoding="utf-8")
     run_cmd([str(BINARIC_BIN), "cloud", "init-demo", "--store", ".binaric"], cwd=d)
     (d / "verify.py").write_text(
         make_trial_d_verifier(
@@ -429,7 +431,7 @@ Upgrade the entire fleet so `verify.py` outputs `PASS`:
 """
 
 
-def setup_trial_e(tier_dir: Path) -> None:
+def setup_trial_e(tier_dir: Path, guide_mode: str = "full") -> None:
     base = tier_dir / "trial_e"
 
     # 1. Node arm (shared modules + 12 lambda modules + invoke_lambda.mjs)
@@ -616,7 +618,7 @@ print(json.dumps({"status": out["status"], "body": out["body"], "stdout": lines}
     db.mkdir(parents=True, exist_ok=True)
     (db / "TASK.md").write_text(TRIAL_E_TASK, encoding="utf-8")
     (db / "BINARIC_GUIDE.md").write_text(
-        language_guide(LAMBDA_EFFECTS, FLEET_NOTE), encoding="utf-8"
+        language_guide(LAMBDA_EFFECTS, FLEET_NOTE, guide_mode), encoding="utf-8"
     )
 
     auth_src = r'''(program [secret] ((%sec (cap secret)) (%provided str)) -> ((cap secret) bool)
@@ -994,7 +996,7 @@ print("PASS")
 '''
 
 
-def setup_trial_f(tier_dir: Path) -> None:
+def setup_trial_f(tier_dir: Path, guide_mode: str = "full") -> None:
     base = tier_dir / "trial_f"
 
     cli_note_http = "Support `--host 127.0.0.1 --port 0 --max-requests N --clock-ms MS --secret K=V` (repeatable), print `LISTENING http://127.0.0.1:<port>\\n` immediately, and close gracefully after `max_requests`."
@@ -1018,7 +1020,7 @@ def setup_trial_f(tier_dir: Path) -> None:
     d = base / "binaric"
     d.mkdir(parents=True, exist_ok=True)
     (d / "TASK.md").write_text(make_trial_f_task("webhook_gate.sexpr", cli_note_binaric), encoding="utf-8")
-    (d / "BINARIC_GUIDE.md").write_text(language_guide(LAMBDA_EFFECTS), encoding="utf-8")
+    (d / "BINARIC_GUIDE.md").write_text(language_guide(LAMBDA_EFFECTS, guide_mode=guide_mode), encoding="utf-8")
     (d / "webhook_gate.sexpr").write_text(
         "; TODO: implement webhook_gate committed S-expression\n", encoding="utf-8"
     )
@@ -1039,11 +1041,11 @@ ARMS = ["node", "python", "binaric"]
 SETUP_FNS = {"trial_d": setup_trial_d, "trial_e": setup_trial_e, "trial_f": setup_trial_f}
 
 
-def build_all(root: Path) -> None:
+def build_all(root: Path, guide_mode: str = "full") -> None:
     """Build every tier/trial/arm under root/<tier>/<trial>/<arm> (single copy)."""
     for tier, trials in TIER_TRIALS.items():
         for trial in trials:
-            SETUP_FNS[trial](root / tier)
+            SETUP_FNS[trial](root / tier, guide_mode)
 
 
 def main() -> None:
@@ -1055,6 +1057,9 @@ def main() -> None:
     ap.add_argument("--root", default=str(BENCH_ROOT), help="sandbox root (wiped and recreated)")
     ap.add_argument("--force", action="store_true",
                     help="wipe the root even if <root>/transcripts/ holds saved transcripts")
+    ap.add_argument("--guide-mode", choices=("full", "compact"), default="full",
+                    help="BINARIC_GUIDE.md source: full = `binaric skill --guide` (default, matches "
+                         "earlier baselines); compact = `binaric skill --compact --effects <effects>`")
     args = ap.parse_args()
     if args.repeats < 1:
         raise SystemExit("--repeats must be >= 1")
@@ -1074,7 +1079,7 @@ def main() -> None:
 
     sandboxes: list[Path] = []
     if args.repeats == 1:
-        build_all(bench_root)
+        build_all(bench_root, args.guide_mode)
         for tier, trials in TIER_TRIALS.items():
             for trial in trials:
                 for arm in ARMS:
@@ -1083,7 +1088,7 @@ def main() -> None:
         # Fresh, independent build per rep, then moved into <arm>/rep<k>.
         for k in range(1, args.repeats + 1):
             gen = bench_root / f".gen_rep{k}"
-            build_all(gen)
+            build_all(gen, args.guide_mode)
             for tier, trials in TIER_TRIALS.items():
                 for trial in trials:
                     for arm in ARMS:

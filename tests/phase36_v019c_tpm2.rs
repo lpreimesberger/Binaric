@@ -1,0 +1,1746 @@
+//! v0.19c pure-Rust TPM 2.0 `KeyProvider`, `.btpm` blobs and `binaric key`
+//! (SEALED_KEYS_v0.19.md section 5).
+//!
+//! Every suite test runs against its own ephemeral `swtpm` (Unix socket, temp state dir, killed
+//! in `Drop`) and skips with a printed reason when `swtpm` is not installed. The `#[ignore]`d
+//! `live_tpm2` test drives a real TPM and is gated on `BINARIC_TPM2_TEST_DEVICE`; it only ever
+//! uses transient objects, GetCapability, PCR_Read, policy sessions and sequence HMAC.
+//!
+//! Native-HMAC keys are generated inside the TPM, so their tags cannot be predicted: engines are
+//! compared with each other, and the HMAC sequence mechanics (all chunk boundaries) are checked
+//! against host HMACs through keys imported with the test-only `Tpm::create_hmac(.., Some(key))`.
+
+use binaric::bytecode::{compile_to_bytecode, vm_exec};
+use binaric::hash::{canonicalize_and_hash, CommittedProgram};
+use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, HostResult, RecordingHost};
+use binaric::ir::ResourceId;
+use binaric::llvm::compile_to_native;
+use binaric::os_host::OsHost;
+use binaric::sexpr::{parse_program, print_program};
+use binaric_crypto_rt::tpm2::{
+    self, Btpm, CreateRequest, Endpoint, Tpm, ALG_SHA256, ALG_SHA384, ALG_SHA512,
+    HR_LOADED_SESSION, HR_SAVED_SESSION, HR_TRANSIENT,
+};
+use binaric_crypto_rt::{
+    KeyAssuranceTier, KeyFlags, KeyVault, KEY_ALG_AES_256_GCM, KEY_ALG_HMAC_SHA256,
+    KEY_ALG_HMAC_SHA384, KEY_ALG_HMAC_SHA512, KEY_ALG_KDF_SECRET, KEY_ALG_ML_DSA_87,
+    KEY_ALG_ML_KEM_1024,
+};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const FUEL: u64 = 5_000_000;
+
+// ---------------------------------------------------------------------------------------------
+// plumbing
+// ---------------------------------------------------------------------------------------------
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        // Short: a Unix socket path must fit in 108 bytes.
+        let path = std::env::temp_dir().join(format!("bp36_{label}_{}_{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+    fn file(&self, name: &str, data: &[u8]) -> String {
+        let p = self.path.join(name);
+        std::fs::write(&p, data).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+    fn p(&self, name: &str) -> String {
+        self.path.join(name).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    tpm2::hex_decode(s).expect("hex")
+}
+
+fn hex(b: &[u8]) -> String {
+    tpm2::hex_encode(b)
+}
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_binaric")
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn commit(src: &str) -> CommittedProgram {
+    let prog = parse_program(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+    canonicalize_and_hash(&prog).unwrap_or_else(|e| panic!("check failed: {e}\n{src}"))
+}
+
+fn cli_lines(results: &[HostResult]) -> Vec<String> {
+    results
+        .iter()
+        .filter_map(|r| match r {
+            HostResult::I64(v) => Some(v.to_string()),
+            HostResult::Bool(b) => Some(b.to_string()),
+            HostResult::Bytes(b) => Some(format!("#x\"{}\"", hex(b))),
+            HostResult::Cap(_) => None,
+            other => panic!("unsupported ELF result {other:?}"),
+        })
+        .collect()
+}
+
+fn cli_arg(a: &HostArg) -> Option<String> {
+    match a {
+        HostArg::I64(v) => Some(v.to_string()),
+        HostArg::Bool(b) => Some(b.to_string()),
+        HostArg::Bytes(b) => Some(format!("#x\"{}\"", hex(b))),
+        HostArg::Cap(_) => None,
+        other => panic!("unsupported ELF arg {other:?}"),
+    }
+}
+
+fn flags(slots: &[(&str, &str)], min_tier: Option<&str>) -> KeyFlags {
+    let mut f = KeyFlags::default();
+    for (n, u) in slots {
+        f.add_slot_arg(&format!("{n}={u}")).unwrap();
+    }
+    if let Some(t) = min_tier {
+        f.set_min_tier_arg(t).unwrap();
+    }
+    f
+}
+
+fn flag_args(f: &KeyFlags) -> Vec<String> {
+    let mut v = Vec::new();
+    for (n, u) in &f.slots {
+        v.push("--key-slot".to_string());
+        v.push(format!("{n}={u}"));
+    }
+    if let Some(t) = f.min_tier {
+        v.push("--min-key-tier".to_string());
+        v.push(t.name().to_string());
+    }
+    v
+}
+
+fn run_elf(elf: &Path, args: &[HostArg], f: &KeyFlags) -> Output {
+    let mut cmd = Command::new(elf);
+    for a in flag_args(f) {
+        cmd.arg(a);
+    }
+    for a in args {
+        if let Some(s) = cli_arg(a) {
+            cmd.arg(s);
+        }
+    }
+    cmd.output().expect("run native ELF")
+}
+
+/// Interpreter on two hosts, the BIRC VM and a native ELF must agree.
+fn engines(
+    dir: &TempDir,
+    name: &str,
+    src: &str,
+    args: &[HostArg],
+    f: &KeyFlags,
+) -> Vec<HostResult> {
+    let committed = commit(src);
+    let reparsed = parse_program(&print_program(&parse_program(src).unwrap())).unwrap();
+    assert_eq!(
+        canonicalize_and_hash(&reparsed).unwrap().hash,
+        committed.hash
+    );
+
+    let mut rec = RecordingHost::default();
+    f.apply(&mut rec.crypto_vault.0).unwrap();
+    let r_interp = exec_with_resolver(&committed, args.to_vec(), &mut rec, &EmptyResolver, FUEL)
+        .unwrap_or_else(|e| panic!("{name}: interp failed: {e}"));
+    assert_eq!(
+        rec.crypto_vault.0.key_count(),
+        0,
+        "{name}: leaked key handles"
+    );
+
+    let mut os = OsHost::new();
+    f.apply(&mut os.crypto_vault).unwrap();
+    let r_os = exec_with_resolver(&committed, args.to_vec(), &mut os, &EmptyResolver, FUEL)
+        .unwrap_or_else(|e| panic!("{name}: OsHost interp failed: {e}"));
+    assert_eq!(r_os, r_interp, "{name}: OsHost vs RecordingHost");
+
+    let img = compile_to_bytecode(&committed);
+    let mut birc = RecordingHost::default();
+    f.apply(&mut birc.crypto_vault.0).unwrap();
+    let r_birc = vm_exec(&img, args.to_vec(), &mut birc, &EmptyResolver, FUEL)
+        .unwrap_or_else(|e| panic!("{name}: BIRC VM failed: {e}"));
+    assert_eq!(r_birc, r_interp, "{name}: BIRC vs interp");
+
+    let elf = dir.path.join(format!("{name}_elf"));
+    compile_to_native(&committed, &EmptyResolver, &elf)
+        .unwrap_or_else(|e| panic!("{name}: compile_to_native failed: {e}"));
+    let out = run_elf(&elf, args, f);
+    assert!(
+        out.status.success(),
+        "{name}: ELF exited {:?}\nstderr: {}",
+        out.status.code(),
+        stderr(&out)
+    );
+    let lines: Vec<String> = stdout(&out).lines().map(str::to_string).collect();
+    assert_eq!(lines, cli_lines(&r_interp), "{name}: native ELF vs interp");
+    r_interp
+}
+
+/// Interpreter only (programs whose results are random per run).
+fn interp_only(name: &str, src: &str, args: &[HostArg], f: &KeyFlags) -> Vec<HostResult> {
+    let committed = commit(src);
+    let mut rec = RecordingHost::default();
+    f.apply(&mut rec.crypto_vault.0).unwrap();
+    let r = exec_with_resolver(&committed, args.to_vec(), &mut rec, &EmptyResolver, FUEL)
+        .unwrap_or_else(|e| panic!("{name}: interp failed: {e}"));
+    assert_eq!(
+        rec.crypto_vault.0.key_count(),
+        0,
+        "{name}: leaked key handles"
+    );
+    r
+}
+
+fn ks_arg() -> HostArg {
+    HostArg::Cap(ResourceId::KeyStore)
+}
+
+fn bytes_of(r: &HostResult) -> Vec<u8> {
+    match r {
+        HostResult::Bytes(b) => b.clone(),
+        o => panic!("expected bytes, got {o:?}"),
+    }
+}
+
+fn i64_of(r: &HostResult) -> i64 {
+    match r {
+        HostResult::I64(v) => *v,
+        o => panic!("expected i64, got {o:?}"),
+    }
+}
+
+fn bool_of(r: &HostResult) -> bool {
+    match r {
+        HostResult::Bool(v) => *v,
+        o => panic!("expected bool, got {o:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// swtpm harness
+// ---------------------------------------------------------------------------------------------
+
+fn swtpm_present() -> bool {
+    Command::new("swtpm")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+enum Wire {
+    Unix(String),
+    Tcp(u16),
+}
+
+struct Swtpm {
+    child: Child,
+    dir: TempDir,
+    wire: Wire,
+    tpm: Arc<Tpm>,
+}
+
+impl Swtpm {
+    /// `None` (with a printed reason) when `swtpm` is not installed.
+    fn start(label: &str) -> Option<Self> {
+        if !swtpm_present() {
+            eprintln!("SKIP {label}: `swtpm` is not installed or not on PATH");
+            return None;
+        }
+        Some(Self::spawn(label, false))
+    }
+
+    fn start_tcp(label: &str) -> Option<Self> {
+        if !swtpm_present() {
+            eprintln!("SKIP {label}: `swtpm` is not installed or not on PATH");
+            return None;
+        }
+        Some(Self::spawn(label, true))
+    }
+
+    fn spawn(label: &str, tcp: bool) -> Self {
+        let dir = TempDir::new(label);
+        let state = dir.path.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let mut cmd = Command::new("swtpm");
+        cmd.arg("socket").arg("--tpm2");
+        cmd.arg("--tpmstate")
+            .arg(format!("dir={}", state.display()));
+        cmd.args(["--flags", "not-need-init"]);
+        let wire = if tcp {
+            let free = || {
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port()
+            };
+            let (p, c) = (free(), free());
+            cmd.arg("--server")
+                .arg(format!("type=tcp,bindaddr=127.0.0.1,port={p}"));
+            cmd.arg("--ctrl")
+                .arg(format!("type=tcp,bindaddr=127.0.0.1,port={c}"));
+            Wire::Tcp(p)
+        } else {
+            let s = dir.p("s");
+            cmd.arg("--server").arg(format!("type=unixio,path={s}"));
+            cmd.arg("--ctrl")
+                .arg(format!("type=unixio,path={}", dir.p("c")));
+            Wire::Unix(s)
+        };
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn swtpm");
+        let ep = match &wire {
+            Wire::Unix(s) => Endpoint::Unix(s.clone()),
+            Wire::Tcp(p) => Endpoint::Tcp(format!("127.0.0.1:{p}")),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let tpm = loop {
+            match Tpm::connect(ep.clone(), true) {
+                Ok(t) => break t,
+                Err(e) => {
+                    if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+                        let _ = child.kill();
+                        panic!("swtpm did not come up: {e}");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        Swtpm {
+            child,
+            dir,
+            wire,
+            tpm,
+        }
+    }
+
+    fn uri(&self) -> String {
+        match &self.wire {
+            Wire::Unix(s) => format!("tpm2+swtpm://{s}"),
+            Wire::Tcp(p) => format!("tpm2+swtpm://127.0.0.1:{p}"),
+        }
+    }
+
+    fn slot_uri(&self, blob: &str) -> String {
+        format!("{}?blob={blob}", self.uri())
+    }
+
+    /// `(transient objects, loaded sessions, saved sessions)` currently in the TPM.
+    fn handles(&self) -> (usize, usize, usize) {
+        let n = |first| self.tpm.list_handles(first).unwrap().len();
+        (n(HR_TRANSIENT), n(HR_LOADED_SESSION), n(HR_SAVED_SESSION))
+    }
+
+    fn assert_no_handles(&self, what: &str) {
+        assert_eq!(self.handles(), (0, 0, 0), "{what}: leaked TPM handles");
+    }
+
+    /// `binaric key create` against this TPM. Returns the blob path.
+    fn create(&self, dir: &TempDir, slot: &str, alg: &str, extra: &[&str]) -> String {
+        let out = dir.p(&format!("{slot}.btpm"));
+        let o = Command::new(bin())
+            .args(["key", "create", "--slot", slot, "--alg", alg, "--backend"])
+            .arg(self.uri())
+            .args(["--out", &out])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "key create {alg}: {}", stderr(&o));
+        out
+    }
+
+    /// Extends `pcr` in every allocated bank (swtpm only; the harness never runs on hardware).
+    fn pcr_extend(&self, pcr: u32) {
+        let caps = self.tpm.caps().unwrap();
+        let mut params = Vec::new();
+        let banks: Vec<(u16, usize)> = caps
+            .pcr_banks
+            .keys()
+            .filter_map(|a| match *a {
+                0x0004 => Some((*a, 20)),
+                0x000B => Some((*a, 32)),
+                0x000C => Some((*a, 48)),
+                0x000D => Some((*a, 64)),
+                _ => None,
+            })
+            .collect();
+        params.extend((banks.len() as u32).to_be_bytes());
+        for (alg, n) in banks {
+            params.extend(alg.to_be_bytes());
+            params.extend(vec![0xA5u8; n]);
+        }
+        let mut f = Vec::new();
+        f.extend(0x8002u16.to_be_bytes());
+        f.extend(0u32.to_be_bytes());
+        f.extend(0x182u32.to_be_bytes()); // TPM2_PCR_Extend
+        f.extend(pcr.to_be_bytes());
+        f.extend(9u32.to_be_bytes());
+        f.extend(0x4000_0009u32.to_be_bytes()); // TPM_RS_PW
+        f.extend([0, 0, 0, 0, 0]);
+        f.extend(params);
+        let n = f.len() as u32;
+        f[2..6].copy_from_slice(&n.to_be_bytes());
+        let r = self.tpm.transact(&f).unwrap();
+        assert_eq!(
+            u32::from_be_bytes([r[6], r[7], r[8], r[9]]),
+            0,
+            "PCR_Extend"
+        );
+    }
+}
+
+impl Drop for Swtpm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = &self.dir;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// programs
+// ---------------------------------------------------------------------------------------------
+
+/// Results: `(ks, open_err, sign_ok, tag, verify_ok, forged_verify, release_ok)`.
+fn hmac_program(slot: &str, alg: &str) -> String {
+    format!(
+        r#"(program [crypto] ((%ks (cap keystore)) (%msg bytes)) -> ((cap keystore) i64 bool bytes bool bool bool)
+  (%slot (const str "{slot}"))
+  (%f (const bool false))
+  (%z (const i64 0))
+  (%eb (const bytes #x""))
+  ((%ks1 %op1) (bedrock key_open_{alg} %ks %slot))
+  ((%r_ks %err %sok %tag %vok %bad %rl)
+    (match %op1
+      (arm 0 (%k)
+        ((%k1 %sok0 %tag0 %serr) (bedrock {alg}_sign %k %msg))
+        ((%k2 %vok0) (bedrock {alg}_verify %k1 %msg %tag0))
+        ((%k3 %bad0) (bedrock {alg}_verify %k2 %msg %msg))
+        ((%rok %rerr) (bedrock key_release_{alg}/2 %k3))
+        (results %ks1 %z %sok0 %tag0 %vok0 %bad0 %rok))
+      (arm 1 (%e)
+        (results %ks1 %e %f %eb %f %f %f))))
+  (results %r_ks %err %sok %tag %vok %bad %rl))"#
+    )
+}
+
+/// `(ks, destroy_ok, destroy_err, reopen_err, sign_ok, tag, release_ok)`.
+fn destroy_then_reopen_program(slot: &str, alg: &str) -> String {
+    format!(
+        r#"(program [crypto] ((%ks (cap keystore)) (%msg bytes)) -> ((cap keystore) bool i64 i64 bool bytes bool)
+  (%slot (const str "{slot}"))
+  (%f (const bool false))
+  (%z (const i64 0))
+  (%eb (const bytes #x""))
+  ((%ks1 %op1) (bedrock key_open_{alg} %ks %slot))
+  ((%r_ks %d_ok %d_err %o2e %sok %tag %rl)
+    (match %op1
+      (arm 0 (%k)
+        ((%dok %derr) (bedrock key_destroy_{alg}/2 %k))
+        ((%ks2 %op2) (bedrock key_open_{alg} %ks1 %slot))
+        ((%q_ks %q_e %q_sok %q_tag %q_rl)
+          (match %op2
+            (arm 0 (%kb)
+              ((%kb1 %sok2 %tag2 %serr2) (bedrock {alg}_sign %kb %msg))
+              ((%rok2 %rerr2) (bedrock key_release_{alg}/2 %kb1))
+              (results %ks2 %z %sok2 %tag2 %rok2))
+            (arm 1 (%e2x)
+              (results %ks2 %e2x %f %eb %f))))
+        (results %q_ks %dok %derr %q_e %q_sok %q_tag %q_rl))
+      (arm 1 (%e1x)
+        (results %ks1 %f %z %e1x %f %eb %f))))
+  (results %r_ks %d_ok %d_err %o2e %sok %tag %rl))"#
+    )
+}
+
+/// `(ks, open_err, pk, sign_ok, verify_ok, release_ok)`.
+fn sign_verify_program(slot: &str) -> String {
+    format!(
+        r#"(program [crypto] ((%ks (cap keystore)) (%msg bytes)) -> ((cap keystore) i64 bytes bool bool bool)
+  (%slot (const str "{slot}"))
+  (%f (const bool false))
+  (%z (const i64 0))
+  (%eb (const bytes #x""))
+  ((%ks1 %op1) (bedrock key_open_ml_dsa_87 %ks %slot))
+  ((%r_ks %err %pk %sok %vok %rl)
+    (match %op1
+      (arm 0 (%k %pk0)
+        ((%k1 %sok0 %sig %serr) (bedrock sign_mldsa87 %k %msg))
+        (%vok0 (bedrock verify_mldsa87 %pk0 %msg %sig))
+        ((%rok %rerr) (bedrock key_release_ml_dsa_87/2 %k1))
+        (results %ks1 %z %pk0 %sok0 %vok0 %rok))
+      (arm 1 (%e)
+        (results %ks1 %e %eb %f %f %f))))
+  (results %r_ks %err %pk %sok %vok %rl))"#
+    )
+}
+
+/// `(ks, nc, open_err, seal_ok, open_and_equal)`.
+fn aes_program(slot: &str) -> String {
+    format!(
+        r#"(program [crypto] ((%ks (cap keystore)) (%nc (cap nonce_counter))) -> ((cap keystore) (cap nonce_counter) i64 bool bool)
+  (%slot (const str "{slot}"))
+  (%f (const bool false))
+  (%z (const i64 0))
+  (%aad (const bytes #x"616164"))
+  (%pt (const bytes #x"7365637265742d7061796c6f6164"))
+  ((%ks1 %op1) (bedrock key_open_aes_256_gcm %ks %slot))
+  ((%r_nc %err %sok %ook)
+    (match %op1
+      (arm 0 (%k)
+        ((%k1 %nc1 %s_ok %sealed %s_err) (bedrock aead_seal_aes256gcm %k %nc %aad %pt))
+        ((%k2 %o_ok %pt2 %o_err) (bedrock aead_open_aes256gcm %k1 %aad %sealed))
+        (%eq (prim bytes_eq %pt2 %pt))
+        (%all (prim and %o_ok %eq))
+        ((%rok %rerr) (bedrock key_release_aes_256_gcm/2 %k2))
+        (results %nc1 %z %s_ok %all))
+      (arm 1 (%e)
+        (results %nc %e %f %f))))
+  (results %ks1 %r_nc %err %sok %ook))"#
+    )
+}
+
+fn destroy(tag: &str, var: &str, kind: &str) -> String {
+    format!("((%{tag}_ok %{tag}_er) (bedrock key_destroy_{kind}/2 {var}))")
+}
+
+fn release_kem(tag: &str, var: &str) -> String {
+    format!("((%{tag}_ok %{tag}_er) (bedrock key_release_ml_kem_1024/2 {var}))")
+}
+
+/// Opens the KEM slot, encapsulates to its `ek`, decapsulates with the opened key, derives an
+/// AES-256-GCM key on both sides with HKDF-SHA-384, seals on one side and opens on the other.
+/// `(ks, rng, nc, open_err, ek_len, seal_ok, open_and_equal)`.
+fn kem_program(slot: &str) -> String {
+    let (x1, x2, x3, x4, x5) = (
+        destroy("x1", "%ak_s1", "aes256gcm"),
+        destroy("x2", "%ak_r1", "aes256gcm"),
+        destroy("x3", "%ss_s1", "kdf_secret"),
+        destroy("x4", "%ss_r1", "kdf_secret"),
+        release_kem("x5", "%dk1"),
+    );
+    let (y1, y2, y3, y4) = (
+        destroy("y1", "%ak_s", "aes256gcm"),
+        destroy("y2", "%ss_s1", "kdf_secret"),
+        destroy("y3", "%ss_r1", "kdf_secret"),
+        release_kem("y4", "%dk1"),
+    );
+    let (z1, z2, z3) = (
+        destroy("z1", "%ss_s1", "kdf_secret"),
+        destroy("z2", "%ss_r", "kdf_secret"),
+        release_kem("z3", "%dk1"),
+    );
+    let (w1, w2) = (
+        destroy("w1", "%ss_s", "kdf_secret"),
+        release_kem("w2", "%dk1"),
+    );
+    let v1 = release_kem("v1", "%dk");
+    format!(
+        r#"(program [crypto] ((%ks (cap keystore)) (%rng (cap key_rng)) (%nc (cap nonce_counter))) -> ((cap keystore) (cap key_rng) (cap nonce_counter) i64 i64 bool bool)
+  (%slot (const str "{slot}"))
+  (%f (const bool false))
+  (%t (const bool true))
+  (%z (const i64 0))
+  (%salt (const bytes #x"73616c74"))
+  (%info (const bytes #x"696e666f"))
+  (%aad (const bytes #x"616164"))
+  (%pt (const bytes #x"7365637265742d7061796c6f6164"))
+  ((%ks1 %op1) (bedrock key_open_ml_kem_1024 %ks %slot))
+  ((%o_rng %o_nc %o_err %o_ek %o_seal %o_open)
+    (match %op1
+      (arm 0 (%dk %ek)
+        (%ek_len (prim bytes_len %ek))
+        ((%rng2 %enc) (bedrock ml_kem_1024_encap %rng %ek))
+        ((%e_nc %e_seal %e_open)
+          (match %enc
+            (arm 0 (%ct %ss_s)
+              ((%dk1 %dec) (bedrock ml_kem_1024_decap %dk %ct))
+              ((%d_nc %d_seal %d_open)
+                (match %dec
+                  (arm 0 (%ss_r)
+                    ((%ss_s1 %h1) (bedrock hkdf_sha384_derive_aes256gcm %ss_s %salt %info))
+                    ((%h_nc %h_seal %h_open)
+                      (match %h1
+                        (arm 0 (%ak_s)
+                          ((%ss_r1 %h2) (bedrock hkdf_sha384_derive_aes256gcm %ss_r %salt %info))
+                          ((%i_nc %i_seal %i_open)
+                            (match %h2
+                              (arm 0 (%ak_r)
+                                ((%ak_s1 %nc1 %s_ok %sealed %s_err) (bedrock aead_seal_aes256gcm %ak_s %nc %aad %pt))
+                                ((%ak_r1 %o_ok %pt2 %o_err2) (bedrock aead_open_aes256gcm %ak_r %aad %sealed))
+                                (%eq (prim bytes_eq %pt2 %pt))
+                                (%open_all (prim and %o_ok %eq))
+                                {x1}
+                                {x2}
+                                {x3}
+                                {x4}
+                                {x5}
+                                (results %nc1 %s_ok %open_all))
+                              (arm 1 (%e)
+                                {y1}
+                                {y2}
+                                {y3}
+                                {y4}
+                                (results %nc %f %f))))
+                          (results %i_nc %i_seal %i_open))
+                        (arm 1 (%e)
+                          {z1}
+                          {z2}
+                          {z3}
+                          (results %nc %f %f))))
+                    (results %h_nc %h_seal %h_open))
+                  (arm 1 (%e)
+                    {w1}
+                    {w2}
+                    (results %nc %f %f))))
+              (results %d_nc %d_seal %d_open))
+            (arm 1 (%e)
+              {v1}
+              (results %nc %f %f))))
+        (results %rng2 %e_nc %z %ek_len %e_seal %e_open))
+      (arm 1 (%e)
+        (results %rng %nc %e %z %f %f))))
+  (results %ks1 %o_rng %o_nc %o_err %o_ek %o_seal %o_open))"#
+    )
+}
+
+/// Opens twice, signing each time (any HMAC alg). `(ks, sok1, tag1, rel1, err1, sok2, tag2, rel2, err2)`.
+fn open_twice_program(slot: &str, a1: &str, a2: &str) -> String {
+    format!(
+        r#"(program [crypto] ((%ks (cap keystore)) (%msg bytes)) -> ((cap keystore) bool bytes bool i64 bool bytes bool i64)
+  (%slot (const str "{slot}"))
+  (%f (const bool false))
+  (%z (const i64 0))
+  (%eb (const bytes #x""))
+  ((%ks1 %op1) (bedrock key_open_{a1} %ks %slot))
+  ((%r_ks %s1 %t1 %rl1 %e1 %s2 %t2 %rl2 %e2)
+    (match %op1
+      (arm 0 (%k)
+        ((%k1 %sok1 %tag1 %serr1) (bedrock {a1}_sign %k %msg))
+        ((%rok1 %rerr1) (bedrock key_release_{a1}/2 %k1))
+        ((%ks2 %op2) (bedrock key_open_{a2} %ks1 %slot))
+        ((%q_ks %q_s2 %q_t2 %q_rl2 %q_e2)
+          (match %op2
+            (arm 0 (%kb)
+              ((%kb1 %sok2 %tag2 %serr2) (bedrock {a2}_sign %kb %msg))
+              ((%rok2 %rerr2) (bedrock key_release_{a2}/2 %kb1))
+              (results %ks2 %sok2 %tag2 %rok2 %z))
+            (arm 1 (%e2x)
+              (results %ks2 %f %eb %f %e2x))))
+        (results %q_ks %sok1 %tag1 %rok1 %z %q_s2 %q_t2 %q_rl2 %q_e2))
+      (arm 1 (%e1x)
+        (results %ks1 %f %eb %f %e1x %f %eb %f %z))))
+  (results %r_ks %s1 %t1 %rl1 %e1 %s2 %t2 %rl2 %e2))"#
+    )
+}
+
+fn msg_arg(n: usize) -> HostArg {
+    HostArg::Bytes((0..n).map(|i| (i * 7 + 3) as u8).collect())
+}
+
+// ---------------------------------------------------------------------------------------------
+// swtpm suite
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn native_hmac_create_info_attest_and_every_engine_agree() {
+    let Some(tpm) = Swtpm::start("hmac") else {
+        return;
+    };
+    let dir = TempDir::new("hmac_w");
+    for (alg, tag_len) in [
+        ("hmac_sha256", 32),
+        ("hmac_sha384", 48),
+        ("hmac_sha512", 64),
+    ] {
+        let blob = tpm.create(&dir, alg, alg, &[]);
+
+        // info: no TPM involved (the swtpm is not even addressed).
+        let o = Command::new(bin())
+            .args(["key", "info", &blob])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        let info: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(info["alg"], alg);
+        assert_eq!(info["tier"], "hw-native");
+        assert_eq!(info["emulated"], true);
+        assert_eq!(info["srk_profile"], "ecc-p384-sha384-aes256");
+        assert!(info.get("pubkey_len").is_some_and(|v| v.is_null()));
+
+        // attest.
+        let o = Command::new(bin())
+            .args(["key", "attest", &blob, "--backend"])
+            .arg(tpm.uri())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{alg} attest: {}{}",
+            stdout(&o),
+            stderr(&o)
+        );
+        let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(rep["status"], "ok");
+        assert_eq!(rep["hmac_self_test"], true);
+        assert_eq!(rep["transient_handles_after"], 0);
+        tpm.assert_no_handles("attest");
+
+        // engines: a >4 KiB message exercises several SequenceUpdate chunks (991 B each).
+        let uri = tpm.slot_uri(&blob);
+        let f = flags(&[(alg, &uri)], None);
+        for (n, len) in [("small", 3usize), ("multi", 4500)] {
+            let r = engines(
+                &dir,
+                &format!("{alg}_{n}"),
+                &hmac_program(alg, alg),
+                &[ks_arg(), msg_arg(len)],
+                &f,
+            );
+            assert_eq!(i64_of(&r[1]), 0, "{alg}/{n}: open");
+            assert!(bool_of(&r[2]), "{alg}/{n}: sign");
+            assert_eq!(bytes_of(&r[3]).len(), tag_len);
+            assert!(bool_of(&r[4]), "{alg}/{n}: verify");
+            assert!(!bool_of(&r[5]), "{alg}/{n}: forged tag must not verify");
+            assert!(bool_of(&r[6]), "{alg}/{n}: release");
+            tpm.assert_no_handles(&format!("{alg}/{n}"));
+        }
+
+        // The `binaric run` CLI path (the ELF path is covered by `engines`).
+        let src = dir.file("p.sexpr", hmac_program(alg, alg).as_bytes());
+        let o = Command::new(bin())
+            .args([
+                "run",
+                &src,
+                "--key-slot",
+                &format!("{alg}={uri}"),
+                "#x\"616263\"",
+            ])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{alg} binaric run: {}", stderr(&o));
+        tpm.assert_no_handles("binaric run");
+    }
+}
+
+#[test]
+fn sequence_hmac_matches_host_hmac_at_every_chunk_boundary() {
+    let Some(sw) = Swtpm::start("kat") else {
+        return;
+    };
+    let dir = TempDir::new("kat_w");
+    // Known keys imported through the library API (test-only): the TPM must reproduce the host
+    // tags for lengths straddling the 991-byte chunk size.
+    let tpm = &sw.tpm;
+    let chunk = tpm.caps().unwrap().seq_chunk();
+    assert_eq!(chunk, 1024 - 33);
+    let (srk_profile, srk) = tpm.create_srk_auto().unwrap();
+    assert_eq!(srk_profile, "ecc-p384-sha384-aes256");
+    for (hash, alg, klen) in [
+        (ALG_SHA256, "hmac_sha256", 32usize),
+        (ALG_SHA384, "hmac_sha384", 48),
+        (ALG_SHA512, "hmac_sha512", 64),
+    ] {
+        let key: Vec<u8> = (0..klen).map(|i| (i * 11 + 5) as u8).collect();
+        let kfile = dir.file(&format!("{alg}.key"), hex(&key).as_bytes());
+        let mut host = KeyVault::new();
+        host.configure_slot("k", &format!("file://{kfile}"))
+            .unwrap();
+        let alg_code = match alg {
+            "hmac_sha256" => KEY_ALG_HMAC_SHA256,
+            "hmac_sha384" => KEY_ALG_HMAC_SHA384,
+            _ => KEY_ALG_HMAC_SHA512,
+        };
+        host.key_open(1, alg_code, "k").unwrap();
+
+        let created = tpm.create_hmac(&srk, hash, None, Some(&key)).unwrap();
+        let obj = tpm.load(&srk, &created.private, &created.public).unwrap();
+        for len in [
+            0usize,
+            1,
+            64,
+            128,
+            chunk - 1,
+            chunk,
+            chunk + 1,
+            2 * chunk,
+            2 * chunk + 1,
+            4500,
+        ] {
+            let msg: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let got = tpm.hmac(&obj, hash, &msg, None).unwrap();
+            let want = match alg {
+                "hmac_sha256" => host.hmac_sha256_sign(1, &msg),
+                "hmac_sha384" => host.hmac_sha384_sign(1, &msg),
+                _ => host.hmac_sha512_sign(1, &msg),
+            }
+            .unwrap();
+            assert_eq!(got, want, "{alg} len {len}");
+        }
+        drop(obj);
+    }
+    drop(srk);
+    sw.assert_no_handles("kat");
+}
+
+#[test]
+fn sealed_hmac_import_matches_the_file_slot_known_answers() {
+    // `--import file://` seals caller-chosen bytes (hw-sealed), so its tags equal the file://
+    // slot's: the same Python-derived vectors as phase 35.
+    let Some(tpm) = Swtpm::start("import") else {
+        return;
+    };
+    let dir = TempDir::new("import_w");
+    let key48 = "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c";
+    let tag384 = "e955b6568a73668519c9ecb845acf3fe9dd19fa76e4348b559696daef9829dbb748e33ffb163aadbd3440dde4b285f6b";
+    let kf = dir.file("k.key", key48.as_bytes());
+    let blob = tpm.create(
+        &dir,
+        "imp",
+        "hmac_sha384",
+        &["--import", &format!("file://{kf}")],
+    );
+    let b = Btpm::read(&blob).unwrap();
+    assert_eq!(b.tier, "hw-sealed");
+    // No plaintext on disk: neither the hex nor the raw key nor any 16-byte window of it.
+    let on_disk = std::fs::read(&blob).unwrap();
+    assert_no_secret(&on_disk, &unhex(key48));
+
+    let f = flags(&[("imp", &tpm.slot_uri(&blob))], None);
+    let r = engines(
+        &dir,
+        "imp",
+        &hmac_program("imp", "hmac_sha384"),
+        &[ks_arg(), HostArg::Bytes(b"abc".to_vec())],
+        &f,
+    );
+    assert_eq!(i64_of(&r[1]), 0);
+    assert_eq!(hex(&bytes_of(&r[3])), tag384);
+    tpm.assert_no_handles("sealed hmac");
+
+    // Sealed HMAC is refused by a hw-native floor, accepted by hw-sealed.
+    let f = flags(&[("imp", &tpm.slot_uri(&blob))], Some("hw-native"));
+    let r = interp_only(
+        "imp_native_floor",
+        &open_twice_program("imp", "hmac_sha384", "hmac_sha384"),
+        &[ks_arg(), HostArg::Bytes(b"abc".to_vec())],
+        &f,
+    );
+    assert_eq!(i64_of(&r[4]), 13);
+}
+
+/// Neither `secret`, its hex, nor any 16-byte window of either appears in `haystack`.
+fn assert_no_secret(haystack: &[u8], secret: &[u8]) {
+    let has = |needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+    let h = hex(secret);
+    assert!(!has(secret) && !has(h.as_bytes()), "secret on disk");
+    for w in secret.windows(16) {
+        assert!(!has(w), "secret window on disk");
+    }
+    for w in h.as_bytes().windows(32) {
+        assert!(!has(w), "secret hex window on disk");
+    }
+}
+
+#[test]
+fn detector_would_catch_a_plaintext_secret() {
+    let secret: Vec<u8> = (0..32u8)
+        .map(|i| i.wrapping_mul(9).wrapping_add(1))
+        .collect();
+    let leaky = format!("{{\"seed\": \"{}\"}}", hex(&secret));
+    let r = std::panic::catch_unwind(|| assert_no_secret(leaky.as_bytes(), &secret));
+    assert!(r.is_err(), "the checker must flag a hex secret");
+}
+
+#[test]
+fn sealed_algs_open_sign_encap_seal_on_every_engine() {
+    let Some(tpm) = Swtpm::start("sealed") else {
+        return;
+    };
+    let dir = TempDir::new("sealed_w");
+
+    // ml_dsa_87: imported seed -> the public key must equal the seed's, tags verify.
+    let seed32: Vec<u8> = (0..32u8).map(|i| 0x80 + i).collect();
+    let sf = dir.file("ml.key", hex(&seed32).as_bytes());
+    let blob = tpm.create(
+        &dir,
+        "dsa",
+        "ml_dsa_87",
+        &["--import", &format!("file://{sf}")],
+    );
+    let b = Btpm::read(&blob).unwrap();
+    assert_eq!(b.tier, "hw-sealed");
+    assert_no_secret(&std::fs::read(&blob).unwrap(), &seed32);
+    let expect_pk =
+        binaric_crypto_rt::mldsa87_keygen_from_seed(&seed32.clone().try_into().unwrap()).0;
+    assert_eq!(b.pubkey_hex.as_deref(), Some(hex(&expect_pk).as_str()));
+    let f = flags(&[("dsa", &tpm.slot_uri(&blob))], None);
+    let r = engines(
+        &dir,
+        "dsa",
+        &sign_verify_program("dsa"),
+        &[ks_arg(), HostArg::Bytes(b"abc".to_vec())],
+        &f,
+    );
+    assert_eq!(i64_of(&r[1]), 0);
+    assert_eq!(bytes_of(&r[2]), expect_pk);
+    assert!(bool_of(&r[3]) && bool_of(&r[4]) && bool_of(&r[5]));
+    tpm.assert_no_handles("ml_dsa_87");
+
+    // Freshly generated ML-DSA key: signs and verifies against the blob's public key.
+    let blob = tpm.create(&dir, "dsa2", "ml_dsa_87", &[]);
+    let pk = unhex(Btpm::read(&blob).unwrap().pubkey_hex.as_deref().unwrap());
+    let f = flags(&[("dsa2", &tpm.slot_uri(&blob))], None);
+    let r = engines(
+        &dir,
+        "dsa2",
+        &sign_verify_program("dsa2"),
+        &[ks_arg(), HostArg::Bytes(b"abc".to_vec())],
+        &f,
+    );
+    assert_eq!(bytes_of(&r[2]), pk);
+    assert!(bool_of(&r[4]));
+
+    // ml_kem_1024 (random encapsulation: only the flags are compared across runs).
+    let blob = tpm.create(&dir, "kem", "ml_kem_1024", &[]);
+    let b = Btpm::read(&blob).unwrap();
+    assert_eq!(b.pubkey_hex.as_ref().unwrap().len(), 1568 * 2);
+    assert_eq!(b.tier, "hw-sealed");
+    let f = flags(&[("kem", &tpm.slot_uri(&blob))], None);
+    let kem_args = [
+        ks_arg(),
+        HostArg::Cap(ResourceId::KeyRng),
+        HostArg::Cap(ResourceId::NonceCounter),
+    ];
+    let r = interp_only("kem_interp", &kem_program("kem"), &kem_args, &f);
+    // (ks, rng, nc, open_err, ek_len, seal_ok, open_and_equal): the cap results are skipped by
+    // the interpreter's result list only in the ELF's stdout.
+    let tail: Vec<&HostResult> = r.iter().rev().take(4).collect();
+    assert_eq!(i64_of(tail[3]), 0, "open_err");
+    assert_eq!(i64_of(tail[2]), 1568, "ek length");
+    assert!(bool_of(tail[1]) && bool_of(tail[0]), "seal and open");
+    tpm.assert_no_handles("ml_kem_1024");
+    // The same program through the native ELF.
+    let committed = commit(&kem_program("kem"));
+    let elf = dir.path.join("kem_elf");
+    compile_to_native(&committed, &EmptyResolver, &elf).unwrap();
+    let out = run_elf(&elf, &kem_args, &f);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).lines().collect::<Vec<_>>(),
+        ["0", "1568", "true", "true"]
+    );
+    tpm.assert_no_handles("ml_kem_1024 elf");
+
+    // aes_256_gcm: sealed key, seal + open on every engine.
+    let blob = tpm.create(&dir, "aes", "aes_256_gcm", &[]);
+    let f = flags(&[("aes", &tpm.slot_uri(&blob))], None);
+    let r = engines(
+        &dir,
+        "aes",
+        &aes_program("aes"),
+        &[ks_arg(), HostArg::Cap(ResourceId::NonceCounter)],
+        &f,
+    );
+    let tail: Vec<&HostResult> = r.iter().rev().take(3).collect();
+    assert_eq!(i64_of(tail[2]), 0);
+    assert!(bool_of(tail[1]) && bool_of(tail[0]));
+
+    // kdf_secret: opens (vault level; the only consumer is HKDF).
+    let blob = tpm.create(&dir, "kdf", "kdf_secret", &[]);
+    let mut v = KeyVault::new();
+    v.configure_slot("kdf", &tpm.slot_uri(&blob)).unwrap();
+    v.key_open(1, KEY_ALG_KDF_SECRET, "kdf").unwrap();
+    v.release_key(1, KEY_ALG_KDF_SECRET).unwrap();
+    tpm.assert_no_handles("sealed set");
+}
+
+#[test]
+fn open_release_loop_and_destroy_leak_no_handles() {
+    let Some(tpm) = Swtpm::start("leak") else {
+        return;
+    };
+    let dir = TempDir::new("leak_w");
+    let nat = tpm.create(&dir, "nat", "hmac_sha384", &[]);
+    let kem = tpm.create(&dir, "kem", "ml_kem_1024", &[]);
+    let mut v = KeyVault::new();
+    v.configure_slot("nat", &tpm.slot_uri(&nat)).unwrap();
+    v.configure_slot("kem", &tpm.slot_uri(&kem)).unwrap();
+
+    for i in 0..20u64 {
+        v.key_open(10 + i, KEY_ALG_HMAC_SHA384, "nat").unwrap();
+        // A native key keeps exactly its own handle loaded while open.
+        assert_eq!(tpm.handles(), (1, 0, 0), "native open #{i}");
+        let tag = v.hmac_sha384_sign(10 + i, b"loop").unwrap();
+        assert!(v.hmac_sha384_verify(10 + i, b"loop", &tag));
+        v.release_key(10 + i, KEY_ALG_HMAC_SHA384).unwrap();
+        tpm.assert_no_handles(&format!("native release #{i}"));
+
+        let ek = v.key_open(100 + i, KEY_ALG_ML_KEM_1024, "kem").unwrap();
+        assert_eq!(ek.len(), 1568);
+        // A sealed key's TPM handles are flushed before open returns.
+        tpm.assert_no_handles(&format!("sealed open #{i}"));
+        v.release_key(100 + i, KEY_ALG_ML_KEM_1024).unwrap();
+    }
+    assert_eq!(v.key_count(), 0);
+
+    // Two simultaneous native handles (swtpm has no resource manager: 3 object slots).
+    v.key_open(1, KEY_ALG_HMAC_SHA384, "nat").unwrap();
+    v.key_open(2, KEY_ALG_HMAC_SHA384, "nat").unwrap();
+    assert_eq!(tpm.handles().0, 2);
+    // A third concurrent native key does not fit (SRK + 2 children fill the 3 slots): EIO,
+    // and nothing is left half-loaded.
+    assert_eq!(v.key_open(3, KEY_ALG_HMAC_SHA384, "nat"), Err(5));
+    assert_eq!(tpm.handles().0, 2);
+    let t1 = v.hmac_sha384_sign(1, b"m").unwrap();
+    assert_eq!(
+        t1,
+        v.hmac_sha384_sign(2, b"m").unwrap(),
+        "same key behind both handles"
+    );
+    // key_destroy_*/2 on a TPM handle: EPERM, but the handle is flushed (never leaked).
+    assert_eq!(v.destroy_key_total(1, KEY_ALG_HMAC_SHA384), Err(1));
+    assert_eq!(tpm.handles().0, 1);
+    // A vault dropped with a live native handle flushes it (the Drop guard).
+    drop(v);
+    tpm.assert_no_handles("vault drop");
+
+    // The blob still opens after the destroy attempts.
+    let mut v = KeyVault::new();
+    v.configure_slot("nat", &tpm.slot_uri(&nat)).unwrap();
+    v.key_open(1, KEY_ALG_HMAC_SHA384, "nat").unwrap();
+    assert_eq!(
+        v.hmac_sha384_sign(1, b"m").unwrap(),
+        t1,
+        "same key after reopen"
+    );
+    v.flush_key(1);
+    tpm.assert_no_handles("flush_key");
+}
+
+#[test]
+fn key_destroy_2_on_a_tpm_handle_is_false_eperm_in_every_engine() {
+    let Some(tpm) = Swtpm::start("destroy") else {
+        return;
+    };
+    let dir = TempDir::new("destroy_w");
+    for alg in ["hmac_sha384", "hmac_sha256"] {
+        let blob = tpm.create(&dir, alg, alg, &[]);
+        let f = flags(&[(alg, &tpm.slot_uri(&blob))], None);
+        let r = engines(
+            &dir,
+            &format!("d_{alg}"),
+            &destroy_then_reopen_program(alg, alg),
+            &[ks_arg(), HostArg::Bytes(b"abc".to_vec())],
+            &f,
+        );
+        assert!(!bool_of(&r[1]), "destroy/2 is false");
+        assert_eq!(i64_of(&r[2]), 1, "EPERM");
+        assert_eq!(i64_of(&r[3]), 0, "blob still opens");
+        assert!(bool_of(&r[4]) && bool_of(&r[6]));
+        assert_eq!(
+            bytes_of(&r[5]).len(),
+            if alg == "hmac_sha384" { 48 } else { 32 }
+        );
+        tpm.assert_no_handles("destroy");
+    }
+}
+
+#[test]
+fn min_key_tier_accepts_native_hmac_and_rejects_sealed_algs() {
+    let Some(tpm) = Swtpm::start("tier") else {
+        return;
+    };
+    let dir = TempDir::new("tier_w");
+    let hm = tpm.create(&dir, "hm", "hmac_sha384", &[]);
+    let dsa = tpm.create(&dir, "dsa", "ml_dsa_87", &[]);
+    let f = flags(
+        &[("hm", &tpm.slot_uri(&hm)), ("dsa", &tpm.slot_uri(&dsa))],
+        Some("hw-native"),
+    );
+    let msg = HostArg::Bytes(b"abc".to_vec());
+    let r = interp_only(
+        "tier_hm",
+        &open_twice_program("hm", "hmac_sha384", "hmac_sha384"),
+        &[ks_arg(), msg.clone()],
+        &f,
+    );
+    assert!(bool_of(&r[1]) && bool_of(&r[5]), "native hmac accepted");
+    let r = interp_only(
+        "tier_dsa",
+        &sign_verify_program("dsa"),
+        &[ks_arg(), msg.clone()],
+        &f,
+    );
+    assert_eq!(
+        i64_of(&r[1]),
+        13,
+        "sealed ml_dsa_87 below hw-native: EACCES"
+    );
+    // The same slot opens under a hw-sealed floor.
+    let f = flags(&[("dsa", &tpm.slot_uri(&dsa))], Some("hw-sealed"));
+    let r = interp_only(
+        "tier_dsa2",
+        &sign_verify_program("dsa"),
+        &[ks_arg(), msg],
+        &f,
+    );
+    assert_eq!(i64_of(&r[1]), 0);
+    tpm.assert_no_handles("tier");
+    // Provider tiers as reported by the store.
+    let mut v = KeyVault::new();
+    v.configure_slot("hm", &tpm.slot_uri(&hm)).unwrap();
+    v.set_min_tier(KeyAssuranceTier::HardwareNative);
+    assert!(v.key_open(1, KEY_ALG_HMAC_SHA384, "hm").is_ok());
+}
+
+#[test]
+fn pcr_binding_opens_until_the_pcr_changes_then_fails_cleanly() {
+    let Some(tpm) = Swtpm::start("pcr") else {
+        return;
+    };
+    let dir = TempDir::new("pcr_w");
+    let sealed = tpm.create(&dir, "bound", "ml_kem_1024", &["--pcr", "7"]);
+    let native = tpm.create(&dir, "boundh", "hmac_sha384", &["--pcr", "7,0"]);
+    let b = Btpm::read(&sealed).unwrap();
+    assert_eq!(b.pcr_selection, vec![7]);
+    assert!(matches!(b.pcr_bank.as_deref(), Some("sha384" | "sha256")));
+    assert_eq!(
+        Btpm::read(&native).unwrap().pcr_selection,
+        vec![0, 7],
+        "sorted"
+    );
+
+    let mut v = KeyVault::new();
+    v.configure_slot("bound", &tpm.slot_uri(&sealed)).unwrap();
+    v.configure_slot("boundh", &tpm.slot_uri(&native)).unwrap();
+    let ek = v.key_open(1, KEY_ALG_ML_KEM_1024, "bound").unwrap();
+    assert_eq!(ek.len(), 1568);
+    v.release_key(1, KEY_ALG_ML_KEM_1024).unwrap();
+    v.key_open(2, KEY_ALG_HMAC_SHA384, "boundh").unwrap();
+    let t = v.hmac_sha384_sign(2, b"m").unwrap();
+    v.release_key(2, KEY_ALG_HMAC_SHA384).unwrap();
+    tpm.assert_no_handles("bound open");
+    let attest = |blob: &str| {
+        Command::new(bin())
+            .args(["key", "attest", blob, "--backend"])
+            .arg(tpm.uri())
+            .output()
+            .unwrap()
+    };
+    let o = attest(&sealed);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["pcr_policy_matches_live_pcrs"], true);
+    assert!(rep["pcr_values"]["7"].is_string());
+
+    tpm.pcr_extend(7);
+
+    assert_eq!(
+        v.key_open(3, KEY_ALG_ML_KEM_1024, "bound"),
+        Err(13),
+        "sealed: EACCES"
+    );
+    assert_eq!(
+        v.key_open(4, KEY_ALG_HMAC_SHA384, "boundh"),
+        Err(13),
+        "native: EACCES"
+    );
+    tpm.assert_no_handles("after PCR change");
+    assert_eq!(v.key_count(), 0);
+    let o = attest(&sealed);
+    assert!(!o.status.success(), "attest must fail after the PCR change");
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["status"], "pcr-mismatch");
+    assert_eq!(rep["pcr_policy_matches_live_pcrs"], false);
+    tpm.assert_no_handles("attest after PCR change");
+
+    // A blob created now binds to the new value and opens; the old one stays refused.
+    let fresh = tpm.create(&dir, "fresh", "ml_kem_1024", &["--pcr", "7"]);
+    v.configure_slot("fresh", &tpm.slot_uri(&fresh)).unwrap();
+    assert!(v.key_open(5, KEY_ALG_ML_KEM_1024, "fresh").is_ok());
+    v.release_key(5, KEY_ALG_ML_KEM_1024).unwrap();
+    assert_ne!(t.len(), 0);
+    tpm.assert_no_handles("fresh");
+}
+
+#[test]
+fn malformed_blobs_and_bindings_map_to_the_specified_errnos() {
+    let Some(tpm) = Swtpm::start("bad") else {
+        return;
+    };
+    let dir = TempDir::new("bad_w");
+    let good = tpm.create(&dir, "g", "ml_kem_1024", &[]);
+    let hm = tpm.create(&dir, "h", "hmac_sha384", &[]);
+    let text = std::fs::read_to_string(&good).unwrap();
+    let mut v = KeyVault::new();
+    let open = |v: &mut KeyVault, name: &str, body: &str, alg: u16| -> Result<usize, i64> {
+        let p = dir.file(&format!("{name}.btpm"), body.as_bytes());
+        v.configure_slot(name, &format!("{}?blob={p}", tpm.uri()))
+            .unwrap();
+        v.key_open(77, alg, name).map(|pk| pk.len())
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mutate = |f: &dyn Fn(&mut serde_json::Value)| -> String {
+        let mut j = json.clone();
+        f(&mut j);
+        j.to_string()
+    };
+    // The sanity case: a copy named for its slot opens.
+    let same = mutate(&|j| j["slot"] = "c0".into());
+    assert_eq!(open(&mut v, "c0", &same, KEY_ALG_ML_KEM_1024), Ok(1568));
+    v.release_key(77, KEY_ALG_ML_KEM_1024).unwrap();
+
+    let cases: Vec<(&str, String)> = vec![
+        ("garbage", "not json".to_string()),
+        ("empty", String::new()),
+        (
+            "schema2",
+            mutate(&|j| {
+                j["schema_version"] = 2.into();
+                j["slot"] = "schema2".into()
+            }),
+        ),
+        (
+            "unknown_field",
+            mutate(&|j| {
+                j["slot"] = "unknown_field".into();
+                j["extra"] = 1.into()
+            }),
+        ),
+        (
+            "bad_alg",
+            mutate(&|j| {
+                j["slot"] = "bad_alg".into();
+                j["alg"] = "ed25519".into()
+            }),
+        ),
+        (
+            "unk_alg",
+            mutate(&|j| {
+                j["slot"] = "unk_alg".into();
+                j["alg"] = "rot13".into()
+            }),
+        ),
+        (
+            "bad_hex",
+            mutate(&|j| {
+                j["slot"] = "bad_hex".into();
+                j["tpm2b_private_hex"] = "zz".into()
+            }),
+        ),
+        (
+            "odd_hex",
+            mutate(&|j| {
+                j["slot"] = "odd_hex".into();
+                j["tpm2b_public_hex"] = "abc".into()
+            }),
+        ),
+        (
+            "bad_tier",
+            mutate(&|j| {
+                j["slot"] = "bad_tier".into();
+                j["tier"] = "hw-native".into()
+            }),
+        ),
+        (
+            "bad_srk",
+            mutate(&|j| {
+                j["slot"] = "bad_srk".into();
+                j["srk_profile"] = "x".into()
+            }),
+        ),
+        (
+            "pcr_unsorted",
+            mutate(&|j| {
+                j["slot"] = "pcr_unsorted".into();
+                j["pcr_selection"] = serde_json::json!([7, 0]);
+                j["pcr_bank"] = "sha256".into()
+            }),
+        ),
+        (
+            "pcr_no_bank",
+            mutate(&|j| {
+                j["slot"] = "pcr_no_bank".into();
+                j["pcr_selection"] = serde_json::json!([7])
+            }),
+        ),
+        (
+            "no_pubkey",
+            mutate(&|j| {
+                j["slot"] = "no_pubkey".into();
+                j.as_object_mut().unwrap().remove("pubkey_hex");
+            }),
+        ),
+        (
+            "short_pubkey",
+            mutate(&|j| {
+                j["slot"] = "short_pubkey".into();
+                j["pubkey_hex"] = "00".into()
+            }),
+        ),
+        ("bad_slot_name", mutate(&|j| j["slot"] = "bad/name".into())),
+        (
+            "size_prefix",
+            mutate(&|j| {
+                j["slot"] = "size_prefix".into();
+                j["tpm2b_public_hex"] = "0001ff".into()
+            }),
+        ),
+        (
+            "pubkey_lie",
+            mutate(&|j| {
+                j["slot"] = "pubkey_lie".into();
+                j["pubkey_hex"] = "00".repeat(1568).into()
+            }),
+        ),
+    ];
+    for (name, body) in &cases {
+        assert_eq!(
+            open(&mut v, name, body, KEY_ALG_ML_KEM_1024),
+            Err(22),
+            "{name}: malformed blob must be EINVAL"
+        );
+    }
+    // Truncated private blob is rejected by the TPM at Load (parameter error -> EINVAL).
+    let trunc = mutate(&|j| {
+        j["slot"] = "trunc".into();
+        let p = j["tpm2b_private_hex"].as_str().unwrap().to_string();
+        // Flip a body byte: the integrity HMAC no longer matches.
+        let mut b = unhex(&p);
+        let last = b.len() - 1;
+        b[last] ^= 0xFF;
+        j["tpm2b_private_hex"] = hex(&b).into();
+    });
+    assert_eq!(
+        open(&mut v, "trunc", &trunc, KEY_ALG_ML_KEM_1024),
+        Err(22),
+        "tampered private blob"
+    );
+    tpm.assert_no_handles("malformed");
+
+    // Spec section 3.2: algorithm mismatch / wrong slot binding is EACCES; missing file is EIO.
+    let wrong_alg = mutate(&|j| j["slot"] = "wrong_alg".into());
+    assert_eq!(
+        open(&mut v, "wrong_alg", &wrong_alg, KEY_ALG_ML_DSA_87),
+        Err(13)
+    );
+    let other_slot = mutate(&|j| j["slot"] = "someone_else".into());
+    assert_eq!(
+        open(&mut v, "renamed", &other_slot, KEY_ALG_ML_KEM_1024),
+        Err(13)
+    );
+    v.configure_slot(
+        "gone",
+        &format!("{}?blob={}", tpm.uri(), dir.p("nope.btpm")),
+    )
+    .unwrap();
+    assert_eq!(v.key_open(78, KEY_ALG_ML_KEM_1024, "gone"), Err(5));
+    // hw blob on an emulated backend kind it was not made for.
+    let hw = mutate(&|j| {
+        j["slot"] = "hwflag".into();
+        j["emulated"] = false.into()
+    });
+    assert_eq!(open(&mut v, "hwflag", &hw, KEY_ALG_ML_KEM_1024), Err(13));
+    // Unsupported algorithms of the TPM backend.
+    assert_eq!(
+        open(&mut v, "ed", &text, binaric_crypto_rt::KEY_ALG_ED25519),
+        Err(38)
+    );
+    // A dead endpoint is EIO, not a hang or a panic.
+    let dead_blob = dir.file(
+        "dead.btpm",
+        mutate(&|j| j["slot"] = "dead".into()).as_bytes(),
+    );
+    let dead = format!("tpm2+swtpm://{}?blob={dead_blob}", dir.p("no-such-socket"));
+    v.configure_slot("dead", &dead).unwrap();
+    assert_eq!(v.key_open(79, KEY_ALG_ML_KEM_1024, "dead"), Err(5));
+    // Bad URIs are rejected when the slot is configured.
+    for u in [
+        "tpm2:///dev/tpmrm0",
+        "tpm2:///dev/tpmrm0?blob=",
+        "tpm2:///dev/tpmrm0?x=y",
+        "tpm2+swtpm://nohost?blob=/a",
+        "tpm2://rel?blob=/a",
+    ] {
+        assert_eq!(v.configure_slot("u", u), Err(22), "{u}");
+    }
+    // The `info` command: no TPM needed, malformed blob is a clear error.
+    let bad = dir.file("junk.btpm", b"{");
+    let o = Command::new(bin())
+        .args(["key", "info", &bad])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("invalid .btpm"), "{}", stderr(&o));
+    let _ = hm;
+}
+
+#[test]
+fn srk_profiles_rsa_fallback_works_and_is_deterministic() {
+    let Some(sw) = Swtpm::start("rsa") else {
+        return;
+    };
+    let tpm = &sw.tpm;
+    // The RSA-2048 fallback profile: seal under one primary, load and unseal under a second
+    // CreatePrimary of the same template (CreatePrimary is deterministic).
+    let a = tpm.create_primary("rsa2048-sha256-aes128").unwrap();
+    let sealed = tpm.create_sealed(&a, &[0x42; 32], None).unwrap();
+    drop(a);
+    let b = tpm.create_primary("rsa2048-sha256-aes128").unwrap();
+    let obj = tpm.load(&b, &sealed.private, &sealed.public).unwrap();
+    assert_eq!(&tpm.unseal(&obj, None).unwrap()[..], &[0x42; 32]);
+    drop(obj);
+    drop(b);
+    // The middle ECC profile as well.
+    let c = tpm.create_primary("ecc-p384-sha256-aes256").unwrap();
+    let s2 = tpm.create_sealed(&c, &[7; 64], None).unwrap();
+    let o2 = tpm.load(&c, &s2.private, &s2.public).unwrap();
+    assert_eq!(&tpm.unseal(&o2, None).unwrap()[..], &[7; 64]);
+    drop(o2);
+    drop(c);
+    // A blob made under one profile does not load under another.
+    let c = tpm.create_primary("ecc-p384-sha384-aes256").unwrap();
+    assert!(tpm.load(&c, &s2.private, &s2.public).is_err());
+    drop(c);
+    sw.assert_no_handles("srk profiles");
+}
+
+#[test]
+fn tcp_endpoint_create_attest_and_run() {
+    let Some(tpm) = Swtpm::start_tcp("tcp") else {
+        return;
+    };
+    let dir = TempDir::new("tcp_w");
+    let blob = tpm.create(&dir, "tcpk", "hmac_sha512", &[]);
+    let o = Command::new(bin())
+        .args(["key", "attest", &blob, "--backend"])
+        .arg(tpm.uri())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let f = flags(&[("tcpk", &tpm.slot_uri(&blob))], None);
+    let r = engines(
+        &dir,
+        "tcp",
+        &hmac_program("tcpk", "hmac_sha512"),
+        &[ks_arg(), msg_arg(1500)],
+        &f,
+    );
+    assert!(bool_of(&r[2]) && bool_of(&r[4]));
+    tpm.assert_no_handles("tcp");
+    // attest without --backend on an emulated blob is refused with guidance.
+    let o = Command::new(bin())
+        .args(["key", "attest", &blob])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("--backend"), "{}", stderr(&o));
+}
+
+#[test]
+fn file_backend_create_and_cli_surface() {
+    let dir = TempDir::new("cli_w");
+    let key = dir.p("fresh.key");
+    let o = Command::new(bin())
+        .args([
+            "key",
+            "create",
+            "--slot",
+            "f",
+            "--alg",
+            "hmac_sha384",
+            "--backend",
+        ])
+        .arg(format!("file://{key}"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let text = std::fs::read_to_string(&key).unwrap();
+    assert_eq!(text.trim().len(), 96, "48 bytes of hex");
+    // It is a 19b file:// slot.
+    let mut v = KeyVault::new();
+    v.configure_slot("f", &format!("file://{key}")).unwrap();
+    v.key_open(1, KEY_ALG_HMAC_SHA384, "f").unwrap();
+    v.release_key(1, KEY_ALG_HMAC_SHA384).unwrap();
+    // Never overwrites.
+    let o = Command::new(bin())
+        .args([
+            "key",
+            "create",
+            "--slot",
+            "f",
+            "--alg",
+            "hmac_sha384",
+            "--backend",
+        ])
+        .arg(format!("file://{key}"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    // Help and usage mention the command; bad invocations fail.
+    let o = Command::new(bin()).args(["key", "help"]).output().unwrap();
+    assert!(o.status.success() && stdout(&o).contains("binaric key create"));
+    let o = Command::new(bin()).output().unwrap();
+    assert!(stderr(&o).contains("binaric key <create|info|attest|help>"));
+    for args in [
+        vec!["key", "create", "--slot", "s"],
+        vec![
+            "key",
+            "create",
+            "--slot",
+            "s",
+            "--alg",
+            "ed25519",
+            "--backend",
+            "tpm2:///dev/null",
+            "--out",
+            "/tmp/x",
+        ],
+        vec!["key", "create", "--bogus", "1"],
+        vec!["key", "info"],
+        vec!["key", "frobnicate"],
+    ] {
+        let o = Command::new(bin()).args(&args).output().unwrap();
+        assert!(!o.status.success(), "{args:?} must fail");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// live hardware (ignored by default)
+// ---------------------------------------------------------------------------------------------
+
+/// Drives a real TPM. Transient objects only; never extends a PCR, writes NV, evicts or
+/// attempts a failing authorization. Run:
+/// `BINARIC_TPM2_TEST_DEVICE=/dev/tpmrm0 cargo test --test phase36_v019c_tpm2 live_tpm2 -- --ignored --nocapture`
+#[test]
+#[ignore = "needs BINARIC_TPM2_TEST_DEVICE (a real TPM resource manager)"]
+fn live_tpm2() {
+    let Ok(device) = std::env::var("BINARIC_TPM2_TEST_DEVICE") else {
+        eprintln!("SKIP live_tpm2: BINARIC_TPM2_TEST_DEVICE is not set");
+        return;
+    };
+    let dir = TempDir::new("live");
+    let backend = format!("tpm2://{device}");
+    let tpm = Tpm::connect(Endpoint::Device(device.clone()), false).expect("open the TPM device");
+    let caps = tpm.caps().expect("GetCapability").clone();
+    eprintln!(
+        "live: family 0x{:08x}, sha256 {}, sha384 {}, sha512 {}, ecc P-384 {}, input_buffer {}, max_digest {}, pcr banks {:?}",
+        caps.family,
+        caps.has_alg(ALG_SHA256),
+        caps.has_alg(ALG_SHA384),
+        caps.has_alg(ALG_SHA512),
+        caps.curves.contains(&4),
+        caps.input_buffer,
+        caps.max_digest,
+        caps.pcr_banks.keys().collect::<Vec<_>>(),
+    );
+    assert_eq!(caps.family, 0x322E_3000, "TPM 2.0 family");
+    let before = (
+        tpm.list_handles(HR_TRANSIENT).unwrap(),
+        tpm.list_handles(HR_LOADED_SESSION).unwrap(),
+        tpm.list_handles(HR_SAVED_SESSION).unwrap(),
+    );
+
+    let mk = |slot: &str, alg: &str, pcrs: Vec<u8>| {
+        let blob = tpm2::create_blob(&CreateRequest {
+            slot,
+            alg,
+            backend: &backend,
+            pcrs,
+            import: None,
+        })
+        .unwrap_or_else(|e| panic!("create {alg}: {e}"));
+        let path = dir.p(&format!("{slot}.btpm"));
+        tpm2::write_blob(&path, &blob).unwrap();
+        eprintln!(
+            "live: created {alg}: tier {}, srk {}, bank {:?}",
+            blob.tier, blob.srk_profile, blob.pcr_bank
+        );
+        (blob, path)
+    };
+    let (h384, h384_path) = mk("live-h384", "hmac_sha384", vec![]);
+    let (h256, h256_path) = mk("live-h256", "hmac_sha256", vec![]);
+    let (kem, kem_path) = mk("live-kem", "ml_kem_1024", vec![7]);
+    let (dsa, dsa_path) = mk("live-dsa", "ml_dsa_87", vec![]);
+
+    // The tier follows exactly what GetCapability says.
+    let want384 = if caps.hmac_native(ALG_SHA384) {
+        "hw-native"
+    } else {
+        "hw-sealed"
+    };
+    assert_eq!(h384.tier, want384, "hmac_sha384 tier vs capability");
+    let want256 = if caps.hmac_native(ALG_SHA256) {
+        "hw-native"
+    } else {
+        "hw-sealed"
+    };
+    assert_eq!(h256.tier, want256);
+    assert_eq!(kem.tier, "hw-sealed");
+    assert_eq!(dsa.tier, "hw-sealed");
+    assert_eq!(kem.pcr_selection, vec![7]);
+    assert!(tpm2::SRK_PROFILES.contains(&kem.srk_profile.as_str()));
+
+    // Slots are bound under the names the blobs carry.
+    let bind = || {
+        let mut nv = KeyVault::new();
+        for (blob, path) in [
+            (&h384, &h384_path),
+            (&h256, &h256_path),
+            (&kem, &kem_path),
+            (&dsa, &dsa_path),
+        ] {
+            nv.configure_slot(&blob.slot, &format!("{backend}?blob={path}"))
+                .unwrap();
+        }
+        nv
+    };
+    let mut v = bind();
+    let base_live = tpm2::live_handle_count();
+
+    // attest on every blob.
+    for blob in [&h384, &h256, &kem, &dsa] {
+        let rep = tpm2::attest(blob, Some(&backend)).expect("attest");
+        eprintln!("live: attest {} -> {}", blob.slot, rep["status"]);
+        assert_eq!(rep["status"], "ok", "{rep}");
+    }
+
+    // HMAC: sign + verify, multi-chunk (3000 B), forged tag rejected.
+    for (slot, code, tier) in [
+        ("live-h384", KEY_ALG_HMAC_SHA384, &h384.tier),
+        ("live-h256", KEY_ALG_HMAC_SHA256, &h256.tier),
+    ] {
+        v.key_open(1, code, slot).unwrap();
+        let big: Vec<u8> = (0..3000).map(|i| (i % 253) as u8).collect();
+        let (tag, ok) = if code == KEY_ALG_HMAC_SHA384 {
+            let t = v.hmac_sha384_sign(1, &big).unwrap();
+            let ok = v.hmac_sha384_verify(1, &big, &t) && !v.hmac_sha384_verify(1, b"x", &t);
+            (t, ok)
+        } else {
+            let t = v.hmac_sha256_sign(1, &big).unwrap();
+            let ok = v.hmac_sha256_verify(1, &big, &t) && !v.hmac_sha256_verify(1, b"x", &t);
+            (t, ok)
+        };
+        assert!(ok, "{slot}: sign/verify");
+        eprintln!("live: {slot} ({tier}) tag {} bytes", tag.len());
+        // A native key keeps exactly its own object loaded; a sealed one holds nothing. (The
+        // kernel resource manager context-saves objects, so count client-side: GetCapability
+        // does not list them.)
+        let held = if tier == "hw-native" { 1 } else { 0 };
+        assert_eq!(tpm2::live_handle_count(), base_live + held, "{slot}");
+        v.release_key(1, code).unwrap();
+    }
+
+    // --min-key-tier hw-native: native opens, a sealed fallback is refused (13).
+    v.set_min_tier(KeyAssuranceTier::HardwareNative);
+    let r384 = v.key_open(2, KEY_ALG_HMAC_SHA384, "live-h384");
+    if h384.tier == "hw-native" {
+        assert!(r384.is_ok());
+        v.release_key(2, KEY_ALG_HMAC_SHA384).unwrap();
+    } else {
+        assert_eq!(
+            r384,
+            Err(13),
+            "sealed hmac_sha384 fallback under hw-native floor"
+        );
+        eprintln!(
+            "live: hmac_sha384 is sealed on this chip and the hw-native floor refused it (13)"
+        );
+    }
+    assert_eq!(v.key_open(3, KEY_ALG_ML_KEM_1024, "live-kem"), Err(13));
+    let mut v = bind(); // fresh vault without the floor
+
+    // ML-DSA-87 sign + verify against the opened public key.
+    let pk = v.key_open(4, KEY_ALG_ML_DSA_87, "live-dsa").unwrap();
+    assert_eq!(hex(&pk), dsa.pubkey_hex.clone().unwrap());
+    let sig = v.sign_mldsa87(4, b"live message").unwrap();
+    assert!(v.verify_mldsa87(&pk, b"live message", &sig));
+    v.release_key(4, KEY_ALG_ML_DSA_87).unwrap();
+
+    // ML-KEM-1024 (PCR 7 policy): encap, decap, HKDF, AEAD round trip.
+    let ek = v.key_open(5, KEY_ALG_ML_KEM_1024, "live-kem").unwrap();
+    let ct = v.mlkem1024_encap(6, &ek).unwrap();
+    v.mlkem1024_decap(5, 7, &ct).unwrap();
+    v.hkdf_sha384_derive_aes256gcm(6, 8, b"salt", b"info")
+        .unwrap();
+    v.hkdf_sha384_derive_aes256gcm(7, 9, b"salt", b"info")
+        .unwrap();
+    let sealed = v.aead_seal(8, 100, b"aad", b"live payload").unwrap();
+    assert_eq!(v.aead_open(9, b"aad", &sealed).unwrap(), b"live payload");
+    for t in [8u64, 9] {
+        v.destroy_key_total(t, KEY_ALG_AES_256_GCM).unwrap();
+    }
+    for t in [6u64, 7] {
+        v.destroy_key_total(t, KEY_ALG_KDF_SECRET).unwrap();
+    }
+    v.release_key(5, KEY_ALG_ML_KEM_1024).unwrap();
+
+    // 10x open/release, native and sealed.
+    for i in 0..10u64 {
+        v.key_open(200 + i, KEY_ALG_ML_KEM_1024, "live-kem")
+            .unwrap();
+        v.release_key(200 + i, KEY_ALG_ML_KEM_1024).unwrap();
+        v.key_open(300 + i, KEY_ALG_HMAC_SHA384, "live-h384")
+            .unwrap();
+        v.hmac_sha384_sign(300 + i, b"loop").unwrap();
+        v.release_key(300 + i, KEY_ALG_HMAC_SHA384).unwrap();
+    }
+    assert_eq!(v.key_count(), 0);
+    drop(v);
+
+    // Nothing may be left behind.
+    let after = (
+        tpm.list_handles(HR_TRANSIENT).unwrap(),
+        tpm.list_handles(HR_LOADED_SESSION).unwrap(),
+        tpm.list_handles(HR_SAVED_SESSION).unwrap(),
+    );
+    eprintln!("live: handles before {before:?} after {after:?}");
+    assert_eq!(
+        after, before,
+        "transient objects / sessions leaked on the real TPM"
+    );
+    assert!(after.0.is_empty() && after.1.is_empty() && after.2.is_empty());
+    assert_eq!(
+        tpm2::live_handle_count(),
+        base_live,
+        "client-side handle count"
+    );
+    assert_eq!(
+        tpm2::flush_failure_count(),
+        0,
+        "every FlushContext found its handle"
+    );
+}

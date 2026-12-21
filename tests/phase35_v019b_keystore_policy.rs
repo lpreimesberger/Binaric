@@ -629,7 +629,7 @@ fn open_error_codes_are_the_specified_ones() {
             ("g", &uri),
             ("short", &format!("file://{short}")),
             ("missing", &format!("file://{}/nope", dir.path.display())),
-            ("hw", "tpm2://0x81000001"),
+            ("hw", "pkcs11://slot0"),
         ],
         None,
     );
@@ -665,7 +665,7 @@ fn open_error_codes_are_the_specified_ones() {
     assert_eq!(
         code("e_tpm", "hw", "hmac_sha384", &f),
         38,
-        "ENOSYS (no tpm2 provider yet)"
+        "ENOSYS (reserved pkcs11 provider)"
     );
     // A global floor above the file provider's tier refuses the open.
     let f2 = flags(&[("g", &uri)], Some("hw-sealed"));

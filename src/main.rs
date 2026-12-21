@@ -153,6 +153,7 @@ fn run_cli() -> Result<(), String> {
         Some("embed") => run_embed_cli(&args[2..]),
         Some("fastpaths") => cmd_fastpaths(&args[2..]),
         Some("skill") => binaric::skill::run_cli(&args[2..]),
+        Some("key") => cmd_key(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -205,9 +206,134 @@ fn usage() -> String {
         "  binaric cloud <demo|init-demo|audit|invoke|serve|help> ...",
         "  binaric embed <demo|export|help> ...",
         "  binaric fastpaths",
+        "  binaric key <create|info|attest|help> ...",
         "  binaric skill [--guide] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
     ]
     .join("\n")
+}
+
+fn key_help() -> String {
+    [
+        "binaric key commands (v0.19c sealed keys; pure-Rust TPM 2.0 client, no libtss2):",
+        "  binaric key create --slot <name> --alg <alg> --backend <uri> --out <blob.btpm> [--pcr 0,7] [--import file://<path>]",
+        "      <alg>: ml_dsa_87 | ml_kem_1024 | aes_256_gcm | kdf_secret | hmac_sha256 | hmac_sha384 | hmac_sha512",
+        "      <uri>: tpm2:///dev/tpmrm0 | tpm2+swtpm://<host>:<port> | tpm2+swtpm:///<unix-socket>",
+        "             | file://<path> (software tier: writes a fresh hex key to <path>, mode 0600; no --out)",
+        "      HMAC keys are generated inside the TPM (hw-native) when it supports the hash, else sealed (hw-sealed).",
+        "      --pcr binds the object to the live values of those PCRs (sha384 bank if allocated, else sha256).",
+        "      --import seals existing file:// key material instead of generating (always hw-sealed).",
+        "  binaric key info <blob.btpm>                      (no TPM access)",
+        "  binaric key attest <blob.btpm> [--backend <uri>]  (loads the object, checks PCR policy, self-tests; JSON; no secrets)",
+        "Use a blob with: binaric run ... --key-slot <name>=<uri>?blob=<blob.btpm> [--min-key-tier hw-native]",
+    ]
+    .join("\n")
+}
+
+fn cmd_key(args: &[String]) -> Result<(), String> {
+    use binaric_crypto_rt::tpm2;
+    match args.first().map(String::as_str) {
+        None | Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", key_help());
+            Ok(())
+        }
+        Some("create") => {
+            let (mut slot, mut alg, mut backend, mut out, mut import) =
+                (None, None, None, None, None);
+            let mut pcrs: Vec<u8> = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                let flag = args[i].as_str();
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?
+                    .clone();
+                match flag {
+                    "--slot" => slot = Some(val),
+                    "--alg" => alg = Some(val),
+                    "--backend" => backend = Some(val),
+                    "--out" | "-o" => out = Some(val),
+                    "--import" => import = Some(val),
+                    "--pcr" => pcrs = tpm2::parse_pcr_list(&val)?,
+                    other => return Err(format!("unknown option '{other}' for key create")),
+                }
+                i += 2;
+            }
+            let slot = slot.ok_or("key create requires --slot <name>")?;
+            let alg = alg.ok_or("key create requires --alg <alg>")?;
+            let backend = backend.ok_or("key create requires --backend <uri>")?;
+            if let Some(path) = backend.strip_prefix("file://") {
+                if out.is_some() || import.is_some() || !pcrs.is_empty() {
+                    return Err(
+                        "--out, --import and --pcr do not apply to a file:// backend".to_string(),
+                    );
+                }
+                tpm2::create_file_slot(path, &alg)?;
+                println!(
+                    "{}",
+                    serde_json::json!({"slot": slot, "alg": alg, "tier": "software", "file": path})
+                );
+                return Ok(());
+            }
+            let out = out.ok_or("key create requires --out <blob.btpm>")?;
+            let blob = tpm2::create_blob(&tpm2::CreateRequest {
+                slot: &slot,
+                alg: &alg,
+                backend: &backend,
+                pcrs,
+                import: import.as_deref(),
+            })?;
+            tpm2::write_blob(&out, &blob)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "slot": blob.slot, "alg": blob.alg, "tier": blob.tier,
+                    "srk_profile": blob.srk_profile, "pcr_selection": blob.pcr_selection,
+                    "emulated": blob.emulated, "out": out,
+                })
+            );
+            Ok(())
+        }
+        Some("info") => {
+            let path = args.get(1).ok_or("usage: binaric key info <blob.btpm>")?;
+            if args.len() > 2 {
+                return Err("usage: binaric key info <blob.btpm>".to_string());
+            }
+            let blob = tpm2::Btpm::read(path).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&blob.info()).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("attest") => {
+            let path = args
+                .get(1)
+                .ok_or("usage: binaric key attest <blob.btpm> [--backend <uri>]")?;
+            let mut backend = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--backend" => {
+                        backend = Some(args.get(i + 1).ok_or("--backend requires a uri")?.as_str());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}' for key attest")),
+                }
+            }
+            let blob = tpm2::Btpm::read(path).map_err(|e| e.to_string())?;
+            let report = tpm2::attest(&blob, backend)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            if report["status"] == "ok" {
+                Ok(())
+            } else {
+                Err(format!("attestation failed: status {}", report["status"]))
+            }
+        }
+        Some(other) => Err(format!("unknown key command '{other}'\n{}", key_help())),
+    }
 }
 
 fn store_help() -> String {

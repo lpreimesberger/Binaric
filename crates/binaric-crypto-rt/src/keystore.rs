@@ -152,6 +152,15 @@ pub struct OpenedKey {
     pub public_key: Vec<u8>,
 }
 
+/// A key whose operations execute inside hardware (`HardwareNative`): the raw key never enters
+/// host RAM. Dropping it releases the hardware handle (`TPM2_FlushContext`).
+pub trait NativeHmac: Send + Sync {
+    /// The HMAC `KeyAlg` wire code this key serves.
+    fn alg(&self) -> u16;
+    /// MAC of `msg`; `Err(errno)` on failure.
+    fn tag(&self, msg: &[u8]) -> Result<Vec<u8>, i64>;
+}
+
 fn fixed<const N: usize>(seed: &[u8]) -> Result<Zeroizing<[u8; N]>, i64> {
     let mut out = Zeroizing::new([0u8; N]);
     if seed.len() != N {
@@ -162,6 +171,14 @@ fn fixed<const N: usize>(seed: &[u8]) -> Result<Zeroizing<[u8; N]>, i64> {
 }
 
 impl OpenedKey {
+    /// A hardware-resident HMAC key (no key bytes in RAM).
+    pub fn native_hmac(key: Box<dyn NativeHmac>) -> Self {
+        Self {
+            key: VaultKey::Native(key),
+            public_key: Vec::new(),
+        }
+    }
+
     /// Expands `seed` into the key of `alg`: the 32-byte FIPS 204 `xi` (`ml_dsa_87`), the
     /// 32-byte Ed25519 seed, the raw AES-256 / HMAC key, the 64-byte FIPS 203 `d || z`
     /// (`ml_kem_1024`), or a 32..=64-byte KDF secret. Any other length is `EINVAL`.
@@ -220,8 +237,8 @@ impl OpenedKey {
     }
 }
 
-/// A key backend, selected by URI scheme. Phase 19c plugs `tpm2://` in here; until then the
-/// reserved hardware schemes are served by [`UnavailableKeyProvider`].
+/// A key backend, selected by URI scheme. `tpm2://` is served by [`crate::tpm2::Tpm2KeyProvider`];
+/// the other reserved hardware schemes by [`UnavailableKeyProvider`].
 pub trait KeyProvider: Send + Sync {
     /// URI schemes (the part before `://`) this provider serves.
     fn schemes(&self) -> &'static [&'static str];
@@ -372,9 +389,9 @@ impl KeyProvider for SoftwareKeyProvider {
     }
 }
 
-/// The reserved hardware / remote schemes (`tpm2`, `tpm2+swtpm`, `pkcs11`, `enclave`, `kms`):
-/// accepted by configuration, but every open answers `ENOSYS` until a real provider is
-/// registered over them. Phase 19c replaces the `tpm2` entries.
+/// The reserved hardware / remote schemes (`pkcs11`, `enclave`, `kms`): accepted by
+/// configuration, but every open answers `ENOSYS` until a real provider is registered over
+/// them. (`tpm2` and `tpm2+swtpm` are served by [`crate::tpm2::Tpm2KeyProvider`] since 19c.)
 pub struct UnavailableKeyProvider {
     schemes: &'static [&'static str],
 }
@@ -423,12 +440,9 @@ impl Default for KeyStore {
         };
         s.register_provider(Arc::new(SoftwareKeyProvider::default()));
         s.register_provider(Arc::new(UnavailableKeyProvider::new(&[
-            "tpm2",
-            "tpm2+swtpm",
-            "pkcs11",
-            "enclave",
-            "kms",
+            "pkcs11", "enclave", "kms",
         ])));
+        s.register_provider(Arc::new(crate::tpm2::Tpm2KeyProvider::default()));
         s
     }
 }

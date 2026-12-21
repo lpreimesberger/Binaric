@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod keystore;
+pub mod tpm2;
 pub use keystore::{
     key_alg_from_name, parse_key_material, seed_len_range, valid_slot_name, KeyAssuranceTier,
     KeyFlags, KeyOrigin, KeyPolicyFile, KeyPolicySlot, KeyProvider, KeySlotConfig, KeyStore,
-    OpenedKey, SoftwareKeyProvider, UnavailableKeyProvider, MAX_KEY_FILE_BYTES,
+    NativeHmac, OpenedKey, SoftwareKeyProvider, UnavailableKeyProvider, MAX_KEY_FILE_BYTES,
 };
 
 pub const ALG_ED25519: u16 = 1;
@@ -354,6 +355,9 @@ enum VaultKey {
     MlKem1024(Zeroizing<Vec<u8>>),
     /// Opaque sealed IKM / PRK: an ML-KEM shared secret or an HKDF output.
     KdfSecret(Zeroizing<Vec<u8>>),
+    /// A hardware-resident HMAC key (v0.19c TPM native): no key bytes in RAM; dropping it
+    /// flushes the hardware handle.
+    Native(#[zeroize(skip)] Box<dyn NativeHmac>),
 }
 
 impl VaultKey {
@@ -367,6 +371,7 @@ impl VaultKey {
             VaultKey::HmacSha512(_) => KEY_ALG_HMAC_SHA512,
             VaultKey::MlKem1024(_) => KEY_ALG_ML_KEM_1024,
             VaultKey::KdfSecret(_) => KEY_ALG_KDF_SECRET,
+            VaultKey::Native(n) => n.alg(),
         }
     }
 }
@@ -670,6 +675,9 @@ impl KeyVault {
     }
 
     pub fn hmac_sha256_sign(&self, key_tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        if let Some(VaultKey::Native(n)) = self.keys.get(&key_tok) {
+            return native_tag(&**n, KEY_ALG_HMAC_SHA256, msg);
+        }
         let Some(VaultKey::HmacSha256(key_bytes)) = self.keys.get(&key_tok) else {
             return Err(9);
         };
@@ -679,6 +687,9 @@ impl KeyVault {
     }
 
     pub fn hmac_sha256_verify(&self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        if let Some(VaultKey::Native(n)) = self.keys.get(&key_tok) {
+            return native_tag(&**n, KEY_ALG_HMAC_SHA256, msg).is_ok_and(|t| ct_eq(&t, tag));
+        }
         let Some(VaultKey::HmacSha256(key_bytes)) = self.keys.get(&key_tok) else {
             return false;
         };
@@ -708,6 +719,9 @@ impl KeyVault {
     }
 
     pub fn hmac_sha384_sign(&self, key_tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        if let Some(VaultKey::Native(n)) = self.keys.get(&key_tok) {
+            return native_tag(&**n, KEY_ALG_HMAC_SHA384, msg);
+        }
         let Some(VaultKey::HmacSha384(key_bytes)) = self.keys.get(&key_tok) else {
             return Err(9);
         };
@@ -716,6 +730,9 @@ impl KeyVault {
 
     /// Constant-time tag comparison (`Mac::verify_slice`).
     pub fn hmac_sha384_verify(&self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        if let Some(VaultKey::Native(n)) = self.keys.get(&key_tok) {
+            return native_tag(&**n, KEY_ALG_HMAC_SHA384, msg).is_ok_and(|t| ct_eq(&t, tag));
+        }
         let Some(VaultKey::HmacSha384(key_bytes)) = self.keys.get(&key_tok) else {
             return false;
         };
@@ -737,6 +754,9 @@ impl KeyVault {
     }
 
     pub fn hmac_sha512_sign(&self, key_tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        if let Some(VaultKey::Native(n)) = self.keys.get(&key_tok) {
+            return native_tag(&**n, KEY_ALG_HMAC_SHA512, msg);
+        }
         let Some(VaultKey::HmacSha512(key_bytes)) = self.keys.get(&key_tok) else {
             return Err(9);
         };
@@ -745,6 +765,9 @@ impl KeyVault {
 
     /// Constant-time tag comparison (`Mac::verify_slice`).
     pub fn hmac_sha512_verify(&self, key_tok: u64, msg: &[u8], tag: &[u8]) -> bool {
+        if let Some(VaultKey::Native(n)) = self.keys.get(&key_tok) {
+            return native_tag(&**n, KEY_ALG_HMAC_SHA512, msg).is_ok_and(|t| ct_eq(&t, tag));
+        }
         let Some(VaultKey::HmacSha512(key_bytes)) = self.keys.get(&key_tok) else {
             return false;
         };
@@ -943,6 +966,26 @@ impl KeyVault {
             None => Err(9),
         }
     }
+}
+
+/// Tag from a hardware-resident key (`EBADF` 9 when the handle serves another algorithm).
+fn native_tag(n: &dyn NativeHmac, alg: u16, msg: &[u8]) -> Result<Vec<u8>, i64> {
+    if n.alg() != alg {
+        return Err(9);
+    }
+    n.tag(msg)
+}
+
+/// Constant-time equality for tags (length is public).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        acc |= x ^ y;
+    }
+    std::hint::black_box(acc) == 0
 }
 
 fn global_vault() -> &'static Mutex<KeyVault> {

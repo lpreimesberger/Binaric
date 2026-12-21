@@ -1202,6 +1202,9 @@ struct Parser<'a> {
     capture_frames: Vec<CaptureFrame>,
     theta_explicit_outputs: HashMap<NodeId, usize>,
     debug_var_names: DebugVarNames,
+    /// Synthetic nodes (inline literals / nested pure exprs) awaiting insertion into the current
+    /// region before the statement that consumes them.
+    pending_synth: Vec<NodeId>,
 }
 
 impl<'a> Parser<'a> {
@@ -1217,6 +1220,7 @@ impl<'a> Parser<'a> {
             capture_frames: Vec::new(),
             theta_explicit_outputs: HashMap::new(),
             debug_var_names: DebugVarNames::default(),
+            pending_synth: Vec::new(),
         }
     }
 
@@ -1543,35 +1547,142 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_val(&mut self) -> Result<(String, usize, usize), ParseError> {
-        let tok = self.next("value (%var or ?hole)")?;
+    /// Allocates a synthetic `Const` in `region_id`, queued ahead of the consuming statement.
+    fn synth_const(&mut self, region_id: RegionId, lit: Lit) -> (SrcPort, Type) {
+        let ty = match &lit {
+            Lit::I64(_) => Type::I64,
+            Lit::Bool(_) => Type::Bool,
+            Lit::Str(_) => Type::Str,
+            Lit::Bytes(_) => Type::Bytes,
+        };
+        let nid = self.alloc_node_id();
+        self.nodes.insert(
+            nid,
+            Node {
+                id: nid,
+                region: region_id,
+                kind: NodeKind::Const(lit),
+                inputs: Vec::new(),
+            },
+        );
+        self.pending_synth.push(nid);
+        (SrcPort::NodeOut(nid, 0), ty)
+    }
+
+    /// Parses a value operand: a `%var`, `?hole`, an inline literal (integer, `true`/`false`,
+    /// `"str"`, `#x"bytes"`), or a nested pure single-output expression (`const`, non-linear
+    /// single-output `prim`, `select`). Literals and nested expressions desugar into synthetic
+    /// nodes appended to `region_id` before the consuming node (canonical CSE merges duplicates).
+    /// Returns `(display name, source, type, line, col)`.
+    fn parse_operand(
+        &mut self,
+        region_id: RegionId,
+        scope: &Scope,
+    ) -> Result<(String, SrcPort, Type, usize, usize), ParseError> {
+        let tok = self
+            .peek()
+            .cloned()
+            .ok_or_else(|| self.eof_err("value (%var, ?hole, literal or pure expression)"))?;
+        let (line, col) = (tok.line, tok.col);
         match tok.kind {
             TokenKind::Atom(s) if is_valid_var(&s) || is_valid_hole_id(&s) => {
-                Ok((s, tok.line, tok.col))
+                self.pos += 1;
+                let (src, ty) = self.resolve_val(scope, &s, line, col)?;
+                Ok((s, src, ty, line, col))
             }
-            TokenKind::Atom(s) => Err(ParseError::at(
-                tok.line,
-                tok.col,
-                format!(
-                    "invalid value '{s}': expected bare %var or ?hole (bind literals/expressions to a %var first, e.g. (%k (const ...)))"
-                ),
-            )),
-            TokenKind::LParen => Err(ParseError::at(
-                tok.line,
-                tok.col,
-                "expected bare %var or ?hole, found '(' (expressions cannot be nested in value position — bind to a %var first)"
-                    .to_string(),
-            )),
-            TokenKind::Str(_) | TokenKind::HexBytes(_) => Err(ParseError::at(
-                tok.line,
-                tok.col,
-                "expected bare %var or ?hole, found literal (bind literals with (%tmp (const ...)) first)"
-                    .to_string(),
-            )),
+            TokenKind::Atom(s) => {
+                let lit = match s.as_str() {
+                    "true" => Lit::Bool(true),
+                    "false" => Lit::Bool(false),
+                    _ => match s.parse::<i64>() {
+                        Ok(v) => Lit::I64(v),
+                        Err(_) => {
+                            return Err(ParseError::at(
+                                line,
+                                col,
+                                format!(
+                                    "invalid value '{s}': expected %var, ?hole, or an inline literal (integer, true/false, \"str\", #x\"hex\")"
+                                ),
+                            ));
+                        }
+                    },
+                };
+                self.pos += 1;
+                let (src, ty) = self.synth_const(region_id, lit);
+                Ok((s, src, ty, line, col))
+            }
+            TokenKind::Str(v) => {
+                self.pos += 1;
+                let (src, ty) = self.synth_const(region_id, Lit::Str(v));
+                Ok(("<str literal>".to_string(), src, ty, line, col))
+            }
+            TokenKind::HexBytes(v) => {
+                self.pos += 1;
+                let (src, ty) = self.synth_const(region_id, Lit::Bytes(v));
+                Ok(("<bytes literal>".to_string(), src, ty, line, col))
+            }
+            TokenKind::LParen => {
+                let head = match self.tokens.get(self.pos + 1).map(|t| &t.kind) {
+                    Some(TokenKind::Atom(h)) => h.clone(),
+                    _ => {
+                        return Err(ParseError::at(
+                            line,
+                            col,
+                            "expected an expression operator after '(' in value position"
+                                .to_string(),
+                        ));
+                    }
+                };
+                let rule = |what: &str| {
+                    ParseError::at(
+                        line,
+                        col,
+                        format!(
+                            "`{what}` cannot be nested in a value position: effectful, linear or multi-output expressions must be bound first with (%v ...) or ((%a %b) ...)"
+                        ),
+                    )
+                };
+                match head.as_str() {
+                    "const" | "select" => {}
+                    "prim" => {
+                        if let Some(TokenKind::Atom(op_name)) =
+                            self.tokens.get(self.pos + 2).map(|t| &t.kind)
+                        {
+                            if let Some(op) = prim_op_from_name(op_name) {
+                                let linear = op
+                                    .input_types()
+                                    .iter()
+                                    .chain(op.output_types())
+                                    .any(|t| t.is_linear());
+                                if linear || op.output_types().len() != 1 {
+                                    return Err(rule(&format!("prim {op_name}")));
+                                }
+                            }
+                        }
+                    }
+                    "bedrock" | "periph" | "typed" | "call" | "if" | "gamma" | "theta"
+                    | "match" | "par" | "spawn" | "seq" | "inject" => {
+                        return Err(rule(&head));
+                    }
+                    _ => {}
+                }
+                let nid = self.parse_expr_into_node(region_id, scope)?;
+                let ty = self.nodes[&nid].output_types().remove(0);
+                self.pending_synth.push(nid);
+                Ok((
+                    "<expr>".to_string(),
+                    SrcPort::NodeOut(nid, 0),
+                    ty,
+                    line,
+                    col,
+                ))
+            }
             other => Err(ParseError::at(
-                tok.line,
-                tok.col,
-                format!("expected bare %var or ?hole, found {other:?}"),
+                line,
+                col,
+                format!(
+                    "expected value (%var, ?hole, literal or pure expression), found {other:?}"
+                ),
             )),
         }
     }
@@ -1797,7 +1908,11 @@ impl<'a> Parser<'a> {
         Err(self.eof_err("')'"))
     }
 
-    fn parse_cap_binds(&mut self, outer_scope: &Scope) -> Result<Vec<CapBind>, ParseError> {
+    fn parse_cap_binds(
+        &mut self,
+        region_id: RegionId,
+        outer_scope: &Scope,
+    ) -> Result<Vec<CapBind>, ParseError> {
         self.expect_lparen()?;
         let mut out = Vec::new();
         while let Some(tok) = self.peek() {
@@ -1808,8 +1923,8 @@ impl<'a> Parser<'a> {
             self.expect_lparen()?;
             let (var, line, col) = self.expect_var()?;
             let ty = self.parse_type()?;
-            let (val_name, vline, vcol) = self.expect_val()?;
-            let (src, actual_ty) = self.resolve_val(outer_scope, &val_name, vline, vcol)?;
+            let (val_name, src, actual_ty, vline, vcol) =
+                self.parse_operand(region_id, outer_scope)?;
             if actual_ty != ty {
                 return Err(ParseError::at(
                     vline,
@@ -1880,6 +1995,20 @@ impl<'a> Parser<'a> {
         expected_results: Option<&[Type]>,
         ctx: RegionCtx,
     ) -> Result<ParsedRegion, ParseError> {
+        // Synthetic nodes queued for the enclosing region must not leak into this one.
+        let outer_pending = std::mem::take(&mut self.pending_synth);
+        let res = self.parse_region_contents_inner(region_id, bindings, expected_results, ctx);
+        self.pending_synth = outer_pending;
+        res
+    }
+
+    fn parse_region_contents_inner(
+        &mut self,
+        region_id: RegionId,
+        bindings: &[(String, Type, usize, usize)],
+        expected_results: Option<&[Type]>,
+        ctx: RegionCtx,
+    ) -> Result<ParsedRegion, ParseError> {
         let mut scope: Scope = HashMap::new();
         for (i, (var, ty, line, col)) in bindings.iter().enumerate() {
             if scope
@@ -1930,8 +2059,8 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             break;
                         }
-                        let (val_name, vline, vcol) = self.expect_val()?;
-                        let (src, actual_ty) = self.resolve_val(&scope, &val_name, vline, vcol)?;
+                        let (_val_name, src, actual_ty, vline, vcol) =
+                            self.parse_operand(region_id, &scope)?;
                         let idx = srcs.len();
                         if let Some(exp) = expected_results {
                             let expected_ty = exp.get(idx).ok_or_else(|| {
@@ -1989,6 +2118,7 @@ impl<'a> Parser<'a> {
                         }
                         inferred_types = exp.to_vec();
                     }
+                    region_nodes.append(&mut self.pending_synth);
                     result_srcs = srcs;
                     break;
                 }
@@ -2005,6 +2135,7 @@ impl<'a> Parser<'a> {
                     }
                     let nid = self.parse_expr_into_node(region_id, &scope)?;
                     self.expect_rparen()?;
+                    region_nodes.append(&mut self.pending_synth);
                     self.bind_node_outputs(
                         nid,
                         &lhs_vars,
@@ -2048,6 +2179,7 @@ impl<'a> Parser<'a> {
                     let lhs_var = self.expect_var()?;
                     let nid = self.parse_expr_into_node(region_id, &scope)?;
                     self.expect_rparen()?;
+                    region_nodes.append(&mut self.pending_synth);
                     self.bind_node_outputs(
                         nid,
                         &[lhs_var],
@@ -2137,7 +2269,9 @@ impl<'a> Parser<'a> {
     ) -> Result<NodeId, ParseError> {
         let open = self.expect_lparen()?;
         let (head, hline, hcol) = self.expect_atom("expression operator")?;
-        let nid = self.alloc_node_id();
+        // Allocated after the node's own operands so synthetic operand nodes get lower ids,
+        // mirroring hand-flattened SSA statement order (the printed form is id-ordered).
+        let nid: NodeId;
 
         let (kind, inputs) = match head.as_str() {
             "const" => {
@@ -2201,68 +2335,80 @@ impl<'a> Parser<'a> {
                     }
                 };
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (NodeKind::Const(lit), Vec::new())
             }
             "prim" => {
                 let (op_str, oline, ocol) = self.expect_atom("prim_op")?;
-                let op = match op_str.as_str() {
-                    "add" => PrimOp::Add,
-                    "sub" => PrimOp::Sub,
-                    "mul" => PrimOp::Mul,
-                    "bitand" => PrimOp::BitAnd,
-                    "eq" => PrimOp::Eq,
-                    "lt" => PrimOp::Lt,
-                    "str_eq" => PrimOp::StrEq,
-                    "str_concat" => PrimOp::StrConcat,
-                    "i64_to_str" => PrimOp::I64ToStr,
-                    "not" => PrimOp::Not,
-                    "and" => PrimOp::And,
-                    "or" => PrimOp::Or,
-                    "bytes_len" => PrimOp::BytesLen,
-                    "bytes_eq" => PrimOp::BytesEq,
-                    "bytes_concat" => PrimOp::BytesConcat,
-                    "bytes_at" => PrimOp::BytesAt,
-                    "bytes_slice" => PrimOp::BytesSlice,
-                    "bytes_of_u8" => PrimOp::BytesOfU8,
-                    "str_as_bytes" => PrimOp::StrAsBytes,
-                    "str_from_bytes" => PrimOp::StrFromBytes,
-                    "bitor" => PrimOp::BitOr,
-                    "bitxor" => PrimOp::BitXor,
-                    "bitnot" => PrimOp::BitNot,
-                    "shl" => PrimOp::Shl,
-                    "shr_u" => PrimOp::ShrU,
-                    "shr_s" => PrimOp::ShrS,
-                    "buf_new" => PrimOp::BufNew,
-                    "buf_of_bytes" => PrimOp::BufOfBytes,
-                    "buf_len" => PrimOp::BufLen,
-                    "buf_get" => PrimOp::BufGet,
-                    "buf_set" => PrimOp::BufSet,
-                    "buf_write" => PrimOp::BufWrite,
-                    "buf_read" => PrimOp::BufRead,
-                    "buf_freeze" => PrimOp::BufFreeze,
-                    "div_s" => PrimOp::DivS,
-                    "rem_s" => PrimOp::RemS,
-                    "div_u" => PrimOp::DivU,
-                    "rem_u" => PrimOp::RemU,
-                    "lt_u" => PrimOp::LtU,
-                    "rotl" => PrimOp::Rotl,
-                    "rotr" => PrimOp::Rotr,
-                    "clz" => PrimOp::Clz,
-                    "ctz" => PrimOp::Ctz,
-                    "popcnt" => PrimOp::Popcnt,
-                    other => {
-                        return Err(ParseError::at(
-                            oline,
-                            ocol,
-                            format!("unknown prim_op '{other}'"),
-                        ));
-                    }
-                };
+                let op = prim_op_from_name(op_str.as_str()).ok_or_else(|| {
+                    ParseError::at(oline, ocol, format!("unknown prim_op '{op_str}'"))
+                })?;
                 let expected_tys = op.input_types();
                 let mut inputs = Vec::with_capacity(expected_tys.len());
+                if matches!(op, PrimOp::StrConcat | PrimOp::BytesConcat) {
+                    // Variadic sugar: >= 2 operands, left-folded into binary nodes.
+                    let elem_ty = expected_tys[0].clone();
+                    let mut operands: Vec<SrcPort> = Vec::new();
+                    while let Some(tok) = self.peek() {
+                        if tok.kind == TokenKind::RParen {
+                            break;
+                        }
+                        let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
+                        if actual_ty != elem_ty {
+                            return Err(ParseError::at(
+                                l,
+                                c,
+                                format!(
+                                    "prim '{op_str}' arg {} expects {elem_ty:?}, got {actual_ty:?}",
+                                    operands.len()
+                                ),
+                            ));
+                        }
+                        operands.push(src);
+                    }
+                    if operands.len() < 2 {
+                        return Err(ParseError::at(
+                            hline,
+                            hcol,
+                            format!(
+                                "prim '{op_str}' arity mismatch: expected at least 2 operands, got {}",
+                                operands.len()
+                            ),
+                        ));
+                    }
+                    self.expect_rparen()?;
+                    let last = operands.pop().expect("at least 2 operands");
+                    let mut acc = operands[0];
+                    for src in operands.into_iter().skip(1) {
+                        let sid = self.alloc_node_id();
+                        self.nodes.insert(
+                            sid,
+                            Node {
+                                id: sid,
+                                region: region_id,
+                                kind: NodeKind::PrimOp(op),
+                                inputs: vec![acc, src],
+                            },
+                        );
+                        self.pending_synth.push(sid);
+                        acc = SrcPort::NodeOut(sid, 0);
+                    }
+                    nid = self.alloc_node_id();
+                    inputs.push(acc);
+                    inputs.push(last);
+                    self.nodes.insert(
+                        nid,
+                        Node {
+                            id: nid,
+                            region: region_id,
+                            kind: NodeKind::PrimOp(op),
+                            inputs,
+                        },
+                    );
+                    return Ok(nid);
+                }
                 for (idx, expected_ty) in expected_tys.iter().enumerate() {
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     if actual_ty != *expected_ty {
                         let buf_hint = if op_str.starts_with("buf_")
                             && matches!(
@@ -2282,6 +2428,7 @@ impl<'a> Parser<'a> {
                     inputs.push(src);
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (NodeKind::PrimOp(op), inputs)
             }
             "bedrock" => {
@@ -2296,8 +2443,7 @@ impl<'a> Parser<'a> {
                 let expected_tys = id.input_types();
                 let mut inputs = Vec::with_capacity(expected_tys.len());
                 for (idx, expected_ty) in expected_tys.into_iter().enumerate() {
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     if actual_ty != expected_ty {
                         return Err(ParseError::at(
                             l,
@@ -2308,6 +2454,7 @@ impl<'a> Parser<'a> {
                     inputs.push(src);
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (NodeKind::BedrockCall(id), inputs)
             }
             "seq" => {
@@ -2317,8 +2464,7 @@ impl<'a> Parser<'a> {
                     if tok.kind == TokenKind::RParen {
                         break;
                     }
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, ty, _l, _c) = self.parse_operand(region_id, scope)?;
                     inputs.push(src);
                     types.push(ty);
                 }
@@ -2330,6 +2476,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (NodeKind::Seq { types }, inputs)
             }
             "periph" => {
@@ -2348,8 +2495,7 @@ impl<'a> Parser<'a> {
                 let expected_tys = op.input_types(param);
                 let mut inputs = Vec::with_capacity(expected_tys.len());
                 for (idx, expected_ty) in expected_tys.into_iter().enumerate() {
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     if actual_ty != expected_ty {
                         return Err(ParseError::at(
                             l,
@@ -2360,6 +2506,7 @@ impl<'a> Parser<'a> {
                     inputs.push(src);
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (NodeKind::PeriphCall { op, param }, inputs)
             }
             "typed" => {
@@ -2388,8 +2535,7 @@ impl<'a> Parser<'a> {
                 let expected_tys = crate::ir::chan_typed_input_types(op, &msg_ty);
                 let mut inputs = Vec::with_capacity(expected_tys.len());
                 for (idx, expected_ty) in expected_tys.into_iter().enumerate() {
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     if actual_ty != expected_ty {
                         return Err(ParseError::at(
                             l,
@@ -2402,6 +2548,7 @@ impl<'a> Parser<'a> {
                     inputs.push(src);
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (NodeKind::ChanTyped { op, msg_ty }, inputs)
             }
             "call" => {
@@ -2475,8 +2622,7 @@ impl<'a> Parser<'a> {
                     if tok.kind == TokenKind::RParen {
                         break;
                     }
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     let idx = inputs.len();
                     let expected_ty = arg_types.get(idx).ok_or_else(|| {
                         ParseError::at(
@@ -2510,6 +2656,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (
                     NodeKind::Call {
                         target,
@@ -2585,8 +2732,7 @@ impl<'a> Parser<'a> {
                     if tok.kind == TokenKind::RParen {
                         break;
                     }
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     let idx = inputs.len();
                     let expected_ty = expected.get(idx).ok_or_else(|| {
                         ParseError::at(
@@ -2625,6 +2771,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (
                     NodeKind::Spawn {
                         target,
@@ -2635,8 +2782,8 @@ impl<'a> Parser<'a> {
                 )
             }
             "gamma" => {
-                let (pred_name, pline, pcol) = self.expect_val()?;
-                let (pred_src, pred_ty) = self.resolve_val(scope, &pred_name, pline, pcol)?;
+                let (_pred_name, pred_src, pred_ty, pline, pcol) =
+                    self.parse_operand(region_id, scope)?;
                 if pred_ty != Type::Bool {
                     return Err(ParseError::at(
                         pline,
@@ -2644,7 +2791,7 @@ impl<'a> Parser<'a> {
                         format!("gamma predicate expects Bool, got {pred_ty:?}"),
                     ));
                 }
-                let cap_binds = self.parse_cap_binds(scope)?;
+                let cap_binds = self.parse_cap_binds(region_id, scope)?;
                 let mut seen_cap_vars = HashSet::new();
                 let mut forwarded_types = Vec::with_capacity(cap_binds.len());
                 let mut inputs = Vec::with_capacity(1 + cap_binds.len());
@@ -2661,6 +2808,7 @@ impl<'a> Parser<'a> {
                     inputs.push(src);
                 }
 
+                nid = self.alloc_node_id();
                 self.expect_arrow()?;
                 let output_types = self.parse_type_list()?;
 
@@ -2699,8 +2847,8 @@ impl<'a> Parser<'a> {
                 )
             }
             "if" => {
-                let (pred_name, pline, pcol) = self.expect_val()?;
-                let (pred_src, pred_ty) = self.resolve_val(scope, &pred_name, pline, pcol)?;
+                let (_pred_name, pred_src, pred_ty, pline, pcol) =
+                    self.parse_operand(region_id, scope)?;
                 if pred_ty != Type::Bool {
                     return Err(ParseError::at(
                         pline,
@@ -2709,6 +2857,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
 
+                nid = self.alloc_node_id();
                 let then_reg_id = self.alloc_region_id();
                 let else_reg_id = self.alloc_region_id();
                 self.capture_frames.push(CaptureFrame::Auto(IfCaptureFrame {
@@ -2817,8 +2966,8 @@ impl<'a> Parser<'a> {
                 )
             }
             "select" => {
-                let (cond_name, cline, ccol) = self.expect_val()?;
-                let (cond_src, cond_ty) = self.resolve_val(scope, &cond_name, cline, ccol)?;
+                let (_cond_name, cond_src, cond_ty, cline, ccol) =
+                    self.parse_operand(region_id, scope)?;
                 if cond_ty != Type::Bool {
                     return Err(ParseError::at(
                         cline,
@@ -2826,10 +2975,10 @@ impl<'a> Parser<'a> {
                         format!("select condition expects Bool, got {cond_ty:?}"),
                     ));
                 }
-                let (then_name, tline, tcol) = self.expect_val()?;
-                let (then_src, then_ty) = self.resolve_val(scope, &then_name, tline, tcol)?;
-                let (else_name, eline, ecol) = self.expect_val()?;
-                let (else_src, else_ty) = self.resolve_val(scope, &else_name, eline, ecol)?;
+                let (then_name, then_src, then_ty, _tline, _tcol) =
+                    self.parse_operand(region_id, scope)?;
+                let (else_name, else_src, else_ty, eline, ecol) =
+                    self.parse_operand(region_id, scope)?;
                 self.expect_rparen()?;
 
                 if then_ty != else_ty {
@@ -2854,6 +3003,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
 
+                nid = self.alloc_node_id();
                 let then_reg_id = self.alloc_region_id();
                 let else_reg_id = self.alloc_region_id();
                 let forwarded_types = vec![then_ty.clone(), else_ty];
@@ -2890,8 +3040,9 @@ impl<'a> Parser<'a> {
                 )
             }
             "theta" => {
-                let cap_binds = self.parse_cap_binds(scope)?;
+                let cap_binds = self.parse_cap_binds(region_id, scope)?;
                 let explicit_count = cap_binds.len();
+                nid = self.alloc_node_id();
                 let body_id = self.alloc_region_id();
                 let mut loop_types = Vec::with_capacity(explicit_count);
                 let mut inputs = Vec::with_capacity(explicit_count);
@@ -2986,8 +3137,7 @@ impl<'a> Parser<'a> {
                     if tok.kind == TokenKind::RParen {
                         break;
                     }
-                    let (v, l, c) = self.expect_val()?;
-                    let (src, actual_ty) = self.resolve_val(scope, &v, l, c)?;
+                    let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     let idx = inputs.len();
                     let expected_ty = field_tys.get(idx).ok_or_else(|| {
                         ParseError::at(
@@ -3023,11 +3173,12 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.expect_rparen()?;
+                nid = self.alloc_node_id();
                 (NodeKind::Inject { variants, tag }, inputs)
             }
             "match" => {
-                let (scrut_name, sline, scol) = self.expect_val()?;
-                let (scrut_src, scrut_ty) = self.resolve_val(scope, &scrut_name, sline, scol)?;
+                let (_scrut_name, scrut_src, scrut_ty, sline, scol) =
+                    self.parse_operand(region_id, scope)?;
                 let Type::Sum(variants) = scrut_ty else {
                     return Err(ParseError::at(
                         sline,
@@ -3036,6 +3187,7 @@ impl<'a> Parser<'a> {
                     ));
                 };
                 let num_variants = variants.len();
+                nid = self.alloc_node_id();
                 let is_sugar = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
                     && matches!(
                         self.tokens.get(self.pos + 1).map(|t| &t.kind),
@@ -3167,7 +3319,7 @@ impl<'a> Parser<'a> {
                         inputs,
                     )
                 } else {
-                    let cap_binds = self.parse_cap_binds(scope)?;
+                    let cap_binds = self.parse_cap_binds(region_id, scope)?;
                     let mut seen_cap_vars = HashSet::new();
                     let mut forwarded_types = Vec::with_capacity(cap_binds.len());
                     let mut inputs = Vec::with_capacity(1 + cap_binds.len());
@@ -3218,6 +3370,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "par" => {
+                nid = self.alloc_node_id();
                 let mut branches = Vec::new();
                 let mut branch_inputs = Vec::new();
                 let mut branch_outputs = Vec::new();
@@ -3229,7 +3382,8 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         Some(_) => {
-                            let (rid, in_tys, out_tys, srcs) = self.parse_par_branch(nid, scope)?;
+                            let (rid, in_tys, out_tys, srcs) =
+                                self.parse_par_branch(nid, region_id, scope)?;
                             branches.push(rid);
                             branch_inputs.push(in_tys);
                             branch_outputs.push(out_tys);
@@ -3311,6 +3465,7 @@ impl<'a> Parser<'a> {
     fn parse_par_branch(
         &mut self,
         par_nid: NodeId,
+        region_id: RegionId,
         scope: &Scope,
     ) -> Result<ParsedParBranch, ParseError> {
         self.expect_lparen()?;
@@ -3324,7 +3479,7 @@ impl<'a> Parser<'a> {
 
         let reg_id = self.alloc_region_id();
         let (in_tys, out_tys, srcs, nodes, result_srcs) = if is_explicit {
-            let cap_binds = self.parse_cap_binds(scope)?;
+            let cap_binds = self.parse_cap_binds(region_id, scope)?;
             let mut seen = HashSet::new();
             let mut in_tys = Vec::with_capacity(cap_binds.len());
             let mut srcs = Vec::with_capacity(cap_binds.len());
@@ -3526,6 +3681,56 @@ impl<'a> Parser<'a> {
 
         Ok((tag_idx, reg_id, tline, tcol))
     }
+}
+
+fn prim_op_from_name(name: &str) -> Option<PrimOp> {
+    Some(match name {
+        "add" => PrimOp::Add,
+        "sub" => PrimOp::Sub,
+        "mul" => PrimOp::Mul,
+        "bitand" => PrimOp::BitAnd,
+        "eq" => PrimOp::Eq,
+        "lt" => PrimOp::Lt,
+        "str_eq" => PrimOp::StrEq,
+        "str_concat" => PrimOp::StrConcat,
+        "i64_to_str" => PrimOp::I64ToStr,
+        "not" => PrimOp::Not,
+        "and" => PrimOp::And,
+        "or" => PrimOp::Or,
+        "bytes_len" => PrimOp::BytesLen,
+        "bytes_eq" => PrimOp::BytesEq,
+        "bytes_concat" => PrimOp::BytesConcat,
+        "bytes_at" => PrimOp::BytesAt,
+        "bytes_slice" => PrimOp::BytesSlice,
+        "bytes_of_u8" => PrimOp::BytesOfU8,
+        "str_as_bytes" => PrimOp::StrAsBytes,
+        "str_from_bytes" => PrimOp::StrFromBytes,
+        "bitor" => PrimOp::BitOr,
+        "bitxor" => PrimOp::BitXor,
+        "bitnot" => PrimOp::BitNot,
+        "shl" => PrimOp::Shl,
+        "shr_u" => PrimOp::ShrU,
+        "shr_s" => PrimOp::ShrS,
+        "buf_new" => PrimOp::BufNew,
+        "buf_of_bytes" => PrimOp::BufOfBytes,
+        "buf_len" => PrimOp::BufLen,
+        "buf_get" => PrimOp::BufGet,
+        "buf_set" => PrimOp::BufSet,
+        "buf_write" => PrimOp::BufWrite,
+        "buf_read" => PrimOp::BufRead,
+        "buf_freeze" => PrimOp::BufFreeze,
+        "div_s" => PrimOp::DivS,
+        "rem_s" => PrimOp::RemS,
+        "div_u" => PrimOp::DivU,
+        "rem_u" => PrimOp::RemU,
+        "lt_u" => PrimOp::LtU,
+        "rotl" => PrimOp::Rotl,
+        "rotr" => PrimOp::Rotr,
+        "clz" => PrimOp::Clz,
+        "ctz" => PrimOp::Ctz,
+        "popcnt" => PrimOp::Popcnt,
+        _ => return None,
+    })
 }
 
 fn is_valid_var(s: &str) -> bool {
@@ -3883,27 +4088,30 @@ mod tests {
     }
 
     #[test]
-    fn nested_expr_and_literal_in_value_position_explain_bare_var_rule() {
-        let nested = r#"(program [] ((%x i64)) -> (i64)
+    fn inline_literals_and_pure_exprs_desugar_but_effectful_nesting_is_refused() {
+        let ok = r#"(program [] ((%x i64)) -> (i64)
   (%r (prim add %x (const i64 1)))
   (results %r))"#;
-        let err = parse_program(nested).unwrap_err().to_string();
-        assert!(err.contains("bare %var"), "{err}");
-        assert!(err.contains("bind"), "{err}");
-
-        let int_lit = r#"(program [] ((%x i64)) -> (i64)
+        assert!(parse_program(ok).is_ok());
+        let ok = r#"(program [] ((%x i64)) -> (i64)
   (%r (prim add %x 1))
   (results %r))"#;
-        let err = parse_program(int_lit).unwrap_err().to_string();
-        assert!(err.contains("bare %var"), "{err}");
-        assert!(err.contains("bind"), "{err}");
+        assert!(parse_program(ok).is_ok());
 
-        let str_lit = r#"(program [] ((%s str)) -> (bool)
-  (%r (prim str_eq %s "hi"))
+        let bad_literal = r#"(program [] ((%x i64)) -> (i64)
+  (%r (prim add %x 1.5))
   (results %r))"#;
-        let err = parse_program(str_lit).unwrap_err().to_string();
-        assert!(err.contains("bare %var"), "{err}");
-        assert!(err.contains("bind"), "{err}");
+        let err = parse_program(bad_literal).unwrap_err().to_string();
+        assert!(err.contains("inline literal"), "{err}");
+
+        let nested_bedrock = r#"(program [io] ((%o (cap stdout))) -> ((cap stdout))
+  (%r (prim str_eq "a" (bedrock stdout_write %o "a")))
+  (results %o))"#;
+        let err = parse_program(nested_bedrock).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be nested in a value position"),
+            "{err}"
+        );
     }
 
     #[test]

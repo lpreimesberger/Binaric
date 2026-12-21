@@ -3,7 +3,7 @@ Author `.sexpr` only (never JS/Python/Rust; `.binaric/` is the object store). Wr
 
 ## Syntax
 `(program [effects] ((%a T)...) -> (T...) stmt... (results %v...))`
-Bind `(%x expr)`; 2+ outputs `((%a %b) expr)`. Operands are bare `%var` or `?hole`, never nested exprs: bind every literal first. Every region ends with `(results ...)`. One sum return still needs parens: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
+Bind `(%x expr)`; 2+ outputs `((%a %b) expr)`. Operands: `%var`, `?hole`, inline literals (`42 true "s" #x"ab"`) or nested pure 1-output exprs `(prim eq (prim add %x 1) 5)`; `str_concat`/`bytes_concat` take 2+ operands. Bind `bedrock`/`call`/`if`/`theta`/`match`/`par`, `buf_*` and multi-output prims (`bytes_at`, `div_*`) first. Every region ends with `(results ...)`. One sum return still needs parens: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
 - `(const i64 42)` `(const bool true)` `(const str "a\n")` `(const bytes #x"ab")`
 - `(prim add %a %b)` `(bedrock stdout_write %out %msg)` `(periph <op> ..)` `(typed <op> <T> ..)`
 - `(call @name %args..)` or `(call #<64hex> ..)`: callee body is in the store (put callees before callers); the call graph is acyclic, so loop with `theta`, not recursion.

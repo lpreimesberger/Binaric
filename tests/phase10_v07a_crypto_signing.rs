@@ -138,6 +138,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             KeyAlg::HmacSha512 => EmbedKeyAlg::HmacSha512,
             KeyAlg::MlKem1024 => EmbedKeyAlg::MlKem1024,
             KeyAlg::KdfSecret => EmbedKeyAlg::KdfSecret,
+            KeyAlg::EcdsaP384 => EmbedKeyAlg::EcdsaP384,
         }),
         ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
         ResourceId::Pwm(n) => {

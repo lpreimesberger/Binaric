@@ -122,6 +122,7 @@ fn to_embed_res(r: &ResourceId) -> EmbedRes {
             KeyAlg::HmacSha512 => EmbedKeyAlg::HmacSha512,
             KeyAlg::MlKem1024 => EmbedKeyAlg::MlKem1024,
             KeyAlg::KdfSecret => EmbedKeyAlg::KdfSecret,
+            KeyAlg::EcdsaP384 => EmbedKeyAlg::EcdsaP384,
         }),
         other => panic!("unsupported embed cap {other:?}"),
     }
@@ -438,10 +439,12 @@ const ALGS: [(&str, KeyAlg); 8] = [
 fn registry_names_ids_laws_effects_and_wire_ops() {
     assert_eq!(HASH_FORMAT_VERSION, 3, "HASH_FORMAT_VERSION must not move");
     assert_eq!(V019B_BEDROCKS.len(), 16);
-    let tail = &BedrockId::ALL[BedrockId::ALL.len() - 16..];
+    // v0.20a appended 7 more after the v0.19b block.
+    let v19b_end = BedrockId::ALL.len() - 7;
+    let tail = &BedrockId::ALL[v19b_end - 16..v19b_end];
     assert_eq!(tail, &V019B_BEDROCKS[..]);
     assert_eq!(
-        &BedrockId::ALL[BedrockId::ALL.len() - 35..BedrockId::ALL.len() - 16],
+        &BedrockId::ALL[v19b_end - 35..v19b_end - 16],
         &V019A_BEDROCKS[..]
     );
     for (n, (an, alg)) in ALGS.iter().enumerate() {
@@ -484,7 +487,8 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
         );
     }
     assert_eq!(BedrockExtOp::from_u8(178).map(|o| o as u8), Some(178));
-    assert!(BedrockExtOp::from_u8(179).is_none());
+    // 179..=185 are v0.20a (phase37).
+    assert!(BedrockExtOp::from_u8(186).is_none());
     // The cap: wire 28, S-expr `(cap keystore)`, linear, never defaulted.
     assert_eq!(ResourceId::KeyStore.name(), "keystore");
     assert_eq!(ResourceId::KeyStore.wire_repr(), CapWire::Simple(28));
@@ -502,12 +506,15 @@ fn cnsa2_rejection_predicate_covers_exactly_the_legacy_families() {
     for &id in BedrockId::ALL {
         let cid = id.contract_id();
         let legacy = cid.starts_with("binaric.crypto.")
-            && (cid.contains("sha256") || cid.contains("ed25519"));
-        assert_eq!(id.cnsa2_rejects(), legacy, "{cid}");
+            && (cid.contains("sha256") || cid.contains("ed25519") || cid.contains("ecdsa_p384"));
+        // v0.20a: `tls_accept_with_key` (binaric.net.*) is rejected by name (non-CNSA key type).
+        let tls_key = cid == "binaric.net.tls_accept_with_key/1";
+        assert_eq!(id.cnsa2_rejects(), legacy || tls_key, "{cid}");
         n += usize::from(legacy);
     }
-    // sha256 + (keygen, sign, verify, destroy, destroy/2, key_open, key_release) x 2 algs.
-    assert_eq!(n, 15);
+    // sha256 + (keygen, sign, verify, destroy, destroy/2, key_open, key_release) x 2 algs
+    // + the 6 ecdsa_p384 crypto contracts (v0.20a).
+    assert_eq!(n, 21);
 }
 
 #[test]

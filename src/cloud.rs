@@ -500,7 +500,7 @@ pub fn check_crypto_profile(cbom: &CloudCbom, profile: CryptoProfile) -> Result<
         })
         .collect();
     Err(format!(
-        "profile cnsa-2.0 violation: {} rejected contract(s) (CNSA 2.0 admits only sha384/512, hmac_sha384/512, ml_dsa_87, ml_kem_1024, kdf_secret/hkdf, aes_256_gcm and random_bytes):\n{}",
+        "profile cnsa-2.0 violation: {} rejected contract(s) (CNSA 2.0 admits only sha384/512, hmac_sha384/512, ml_dsa_87, ml_kem_1024, kdf_secret/hkdf, aes_256_gcm and random_bytes; ecdsa_p384 and tls_accept_with_key are WebPKI interop only):\n{}",
         lines.len(),
         lines.join("\n")
     ))

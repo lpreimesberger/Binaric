@@ -1052,3 +1052,39 @@ Roots without `(cap args)` also treat `-h`/`--help` as help (exit `0`), reject u
 **The byte primops are the first commit**, ahead of BLAKE3 or any contract: a reference graph can't be written before they exist, and BLAKE3's identity *is* that graph *(G)*. They also give `I64ToStr` a path to becoming a plain `Call` once the set is complete.
 
 The v0.5 set is enough for a useful CLI/Lambda tool (read input, parse and transform bytes, compare a secret safely, log), and it exercises multi-output primops, the new cap-preserving triples and the versioned-contract mechanism before any minting machinery lands.
+
+## v0.20a additive bedrock: ECDSA P-384 and `tls_accept_with_key`
+
+Added without bumping `HASH_FORMAT_VERSION` (append-only after `V019B_BEDROCKS`; ops `0..=178` and `KeyAlg` wire params `0..=7` are unchanged). `KeyAlg::EcdsaP384` has wire param `8`, name `ecdsa_p384`, resource `(cap key:ecdsa_p384)` (native resource code `37`).
+
+| Contract | Name | Op | Signature | Effects | Law |
+| :--- | :--- | :-: | :--- | :--- | :--- |
+| `binaric.crypto.keygen_ecdsa_p384/1` | `keygen_ecdsa_p384` | 179 | `(Cap<KeyRng>) -> (Cap<KeyRng>, Sum<(Cap<Key:ecdsa_p384>, Bytes pk) \| (I64)>)` | `CRYPTO` | `MintDerived` |
+| `binaric.crypto.sign_ecdsa_p384/1` | `sign_ecdsa_p384` | 180 | `(Cap<Key:ecdsa_p384>, Bytes msg) -> (Cap<Key:ecdsa_p384>, Bool ok, Bytes sig, I64 errno)` | `CRYPTO` | `Preserve` |
+| `binaric.crypto.verify_ecdsa_p384/1` | `verify_ecdsa_p384` | 181 | `(Bytes pk, Bytes msg, Bytes sig) -> (Bool)` | `CRYPTO` | `Preserve` |
+| `binaric.crypto.key_destroy_ecdsa_p384/2` | `key_destroy_ecdsa_p384/2` | 182 | `(Cap<Key:ecdsa_p384>) -> (Bool, I64)` | `CRYPTO` | `DestroyTotal` |
+| `binaric.crypto.key_open_ecdsa_p384/1` | `key_open_ecdsa_p384` | 183 | `(Cap<KeyStore>, Str slot) -> (Cap<KeyStore>, Sum<(Cap<Key:ecdsa_p384>, Bytes pk) \| (I64)>)` | `CRYPTO` | `Preserve` + mint |
+| `binaric.crypto.key_release_ecdsa_p384/2` | `key_release_ecdsa_p384/2` | 184 | `(Cap<Key:ecdsa_p384>) -> (Bool, I64)` | `CRYPTO` | `DestroyTotal` |
+| `binaric.net.tls_accept_with_key/1` | `tls_accept_with_key` | 185 | `(Cap<Conn>, Cap<Key:ecdsa_p384>, Bytes chain_pem) -> (Cap<Conn>, Cap<Key:ecdsa_p384>, Sum<(Cap<Tls>) \| (I64)>)` | `NET\|CRYPTO` | `MintDerived` (`Conn -> Tls`) |
+
+The v0.19b `KeyOpen(alg)` / `KeyRelease(alg)` variants are generic; `KeyOpen(EcdsaP384)` and `KeyRelease(EcdsaP384)` are listed explicitly in `V020A_BEDROCKS` as ops 183 and 184 so `V019B_BEDROCKS` (ops 163..=178) is untouched.
+
+### Formats
+
+* Public key: 97 bytes, uncompressed SEC1 (`0x04 || X || Y`, 48-byte big-endian coordinates).
+* Signature: 96 bytes, raw `r || s` (48 bytes each, big-endian, left-padded), over SHA-384 of the message. ECDSA is RFC 6979 deterministic for software and sealed keys (RFC 6979 A.2.6, P-384/SHA-384, is a unit test). Signing does not normalize to low-S; verification accepts any valid `(r, s)` with `0 < r, s < n`. A TPM-native key signs with the chip's own random nonce, so its signatures differ run to run; verify against the public key as usual.
+* Private scalar (`file://`, sealed): 48 bytes (raw or 96 hex chars) in `1..n-1`; `0`, `>= n` or the wrong length is `EINVAL` (22) at `key_open`.
+* `verify_ecdsa_p384` is total: a wrong-length key or signature, a compressed or off-curve point, `r = 0`, `s = 0` or `r, s >= n` all give `false` (never a trap).
+* `key_destroy_ecdsa_p384/2` on a `keygen_*` key destroys it, `(true, 0)`; on an opened (slot) key it refuses to erase the slot, `(false, 1)`. `key_release_ecdsa_p384/2` always gives `(true, 0)`.
+
+### `tls_accept_with_key`
+
+A TLS 1.3 server handshake (rustls, `aws_lc_rs`) whose `CertificateVerify` is signed by a vault-held ECDSA P-384 key; the private key is never exported (it stays in the software vault, a sealed blob, or the TPM). `chain_pem` is the leaf-first certificate chain. Errors in the `i64` arm, with `Cap<Conn>` and `Cap<Key>` always handed back: `9` unknown conn, `16` the conn already has a live `Tls`, `22` empty or unparsable chain or a leaf public key that is not the key's, `71` handshake failure (as `tls_accept`). The signing handle is revoked as soon as the handshake ends, so the returned `Cap<Tls>` holds no reference to the key (TLS 1.3 servers sign only `CertificateVerify`); the program still owns the key and releases it. `conn_close` while the `Tls` lives is `EBUSY`, as for `tls_accept`. The `no_std` embed VM answers `ENOSYS` (as for every TLS and keyed op).
+
+### Providers
+
+`tpm2://` `ecdsa_p384`: `hw-native` (a TPM2_Sign with a non-duplicable P-384 key) when `GetCapability` reports ECC, curve P-384, ECDSA and SHA-384 (swtpm does); otherwise `hw-sealed` (a 48-byte scalar sealed under the SRK, used in host RAM; this is also what `--import` makes). Each native signature is re-verified host-side before it is returned (`EIO` on mismatch). `--auth` works as for the other native keys.
+
+### cnsa-2.0
+
+ECDSA P-384 and `tls_accept_with_key` are WebPKI interoperability, not CNSA 2.0 (which signs with ML-DSA-87). `--profile cnsa-2.0` rejects every v0.20a contract: the six `ecdsa_p384` crypto contracts through the existing allowlist, `binaric.net.tls_accept_with_key/1` explicitly.

@@ -16,7 +16,7 @@ fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-87", 
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-1024", "default-rng"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = { version = "0.12", features = ["reset"] }
-p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "std"] }
+p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 zeroize = { version = "1", features = ["derive"] }

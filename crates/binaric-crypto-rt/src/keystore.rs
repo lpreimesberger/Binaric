@@ -12,9 +12,10 @@
 //! (38) provider not available on this host.
 
 use crate::{
-    ed25519_keygen_from_seed, mldsa87_keygen_from_seed, mlkem1024_keygen_from_seed, VaultKey,
-    KEY_ALG_AES_256_GCM, KEY_ALG_ED25519, KEY_ALG_HMAC_SHA256, KEY_ALG_HMAC_SHA384,
-    KEY_ALG_HMAC_SHA512, KEY_ALG_KDF_SECRET, KEY_ALG_ML_DSA_87, KEY_ALG_ML_KEM_1024,
+    ecdsa_p384_pubkey_from_scalar, ed25519_keygen_from_seed, mldsa87_keygen_from_seed,
+    mlkem1024_keygen_from_seed, VaultKey, KEY_ALG_AES_256_GCM, KEY_ALG_ECDSA_P384, KEY_ALG_ED25519,
+    KEY_ALG_HMAC_SHA256, KEY_ALG_HMAC_SHA384, KEY_ALG_HMAC_SHA512, KEY_ALG_KDF_SECRET,
+    KEY_ALG_ML_DSA_87, KEY_ALG_ML_KEM_1024,
 };
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
@@ -96,6 +97,7 @@ pub fn key_alg_from_name(name: &str) -> Option<u16> {
         "hmac_sha512" => Some(KEY_ALG_HMAC_SHA512),
         "ml_kem_1024" => Some(KEY_ALG_ML_KEM_1024),
         "kdf_secret" => Some(KEY_ALG_KDF_SECRET),
+        "ecdsa_p384" => Some(KEY_ALG_ECDSA_P384),
         _ => None,
     }
 }
@@ -106,7 +108,7 @@ pub const fn seed_len_range(alg: u16) -> Option<(usize, usize)> {
         KEY_ALG_ML_DSA_87 | KEY_ALG_ED25519 | KEY_ALG_AES_256_GCM | KEY_ALG_HMAC_SHA256 => {
             Some((32, 32))
         }
-        KEY_ALG_HMAC_SHA384 => Some((48, 48)),
+        KEY_ALG_HMAC_SHA384 | KEY_ALG_ECDSA_P384 => Some((48, 48)),
         KEY_ALG_HMAC_SHA512 | KEY_ALG_ML_KEM_1024 => Some((64, 64)),
         KEY_ALG_KDF_SECRET => Some((32, 64)),
         _ => None,
@@ -164,6 +166,17 @@ pub trait NativeHmac: Send + Sync {
     fn tag(&self, msg: &[u8]) -> Result<Vec<u8>, i64>;
 }
 
+/// v0.20a: a hardware-resident ECDSA P-384 key (`HardwareNative`): the private scalar never
+/// enters host RAM. It signs a host-computed SHA-384 digest; dropping the last reference
+/// releases the hardware handle (`TPM2_FlushContext`). Also the signing interface behind
+/// `tls_accept_with_key` (software keys implement it too, via [`crate::SoftEcdsaP384`]).
+pub trait P384Signer: Send + Sync {
+    /// The 97-byte uncompressed SEC1 public key (`0x04 || x || y`).
+    fn public_key(&self) -> Vec<u8>;
+    /// ECDSA over `digest` (the SHA-384 of the message): 96-byte raw `r || s` (48 B BE each).
+    fn sign_digest(&self, digest: &[u8; 48]) -> Result<Vec<u8>, i64>;
+}
+
 fn fixed<const N: usize>(seed: &[u8]) -> Result<Zeroizing<[u8; N]>, i64> {
     let mut out = Zeroizing::new([0u8; N]);
     if seed.len() != N {
@@ -174,6 +187,15 @@ fn fixed<const N: usize>(seed: &[u8]) -> Result<Zeroizing<[u8; N]>, i64> {
 }
 
 impl OpenedKey {
+    /// A hardware-resident ECDSA P-384 key (no scalar in RAM).
+    pub fn native_ecdsa_p384(key: Arc<dyn P384Signer>) -> Self {
+        let public_key = key.public_key();
+        Self {
+            key: VaultKey::NativeEcdsaP384(key),
+            public_key,
+        }
+    }
+
     /// A hardware-resident HMAC key (no key bytes in RAM).
     pub fn native_hmac(key: Box<dyn NativeHmac>) -> Self {
         Self {
@@ -235,6 +257,15 @@ impl OpenedKey {
                 key: VaultKey::KdfSecret(Zeroizing::new(seed.to_vec())),
                 public_key: Vec::new(),
             },
+            KEY_ALG_ECDSA_P384 => {
+                // 48 B big-endian scalar, strictly in 1..n-1 (else EINVAL, never a panic).
+                let sk = fixed::<48>(seed)?;
+                let pk = ecdsa_p384_pubkey_from_scalar(&sk)?;
+                Self {
+                    key: VaultKey::EcdsaP384(sk),
+                    public_key: pk,
+                }
+            }
             _ => return Err(EINVAL),
         })
     }

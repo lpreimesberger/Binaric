@@ -308,9 +308,9 @@ fn contract_table_ids_laws_effects_and_wire_ops() {
         BedrockId::GzipDecompress.output_types(),
         vec![Type::Bool, Type::Bytes, Type::I64]
     );
-    // Wire ops 0..=136 are unchanged; 141 is v0.17 (phase30), 142..=143 are v0.18 (phase32), and 179 is unknown (163..=178 are v0.19b, phase35) (144..=162 are v0.19a, phase34).
+    // Wire ops 0..=136 are unchanged; 141 is v0.17 (phase30), 142..=143 are v0.18 (phase32), and 186 is unknown (163..=178 are v0.19b, phase35; 179..=185 are v0.20a, phase37) (144..=162 are v0.19a, phase34).
     assert!(BedrockExtOp::from_u8(136).is_some());
-    assert!(BedrockExtOp::from_u8(179).is_none());
+    assert!(BedrockExtOp::from_u8(186).is_none());
 }
 
 #[test]
@@ -955,75 +955,112 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
-/// Connects to `port` (retrying until the listener is up) and returns the local port the
-/// kernel gave this end.
-fn connect_with_retry(port: u16) -> (TcpStream, u16) {
-    for _ in 0..400 {
-        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-            let local = s.local_addr().unwrap().port();
-            // Retrying a loopback connect to a not-yet-bound ephemeral port can make the kernel
-            // pick that same port as the source: a TCP self-connect (simultaneous open) that
-            // "succeeds" and then steals the port from the program's listener. Drop and retry.
-            if local == port {
-                drop(s);
-                std::thread::sleep(Duration::from_millis(25));
-                continue;
-            }
-            return (s, local);
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("never connected to 127.0.0.1:{port}");
-}
-
 #[test]
 fn conn_peer_addr_on_an_accepted_conn_is_the_clients_exact_port() {
     let dir = TempDir::new("peer_accept");
     let prog = commit(PEER_ACCEPT);
-
-    // Interpreter and BIRC VM against the real OS host.
-    for engine in ["interp", "vm"] {
-        let port = free_port();
-        let client = std::thread::spawn(move || {
-            let (stream, local) = connect_with_retry(port);
-            std::thread::sleep(Duration::from_millis(200));
-            drop(stream);
-            local
-        });
-        let args = vec![HostArg::Cap(ResourceId::Net), HostArg::I64(i64::from(port))];
-        let mut host = OsHost::new();
-        let r = if engine == "interp" {
-            exec_with_resolver(&prog, args, &mut host, &EmptyResolver, FUEL).unwrap()
-        } else {
-            let img = compile_to_bytecode(&prog);
-            vm_exec(&img, args, &mut host, &EmptyResolver, FUEL).unwrap()
-        };
-        let local = client.join().unwrap();
-        assert!(expect_bool(&r[1]), "{engine}: {r:?}");
-        assert_eq!(expect_bytes(&r[2]), b"127.0.0.1", "{engine}");
-        assert_eq!(expect_i64(&r[3]), i64::from(local), "{engine}: exact port");
-        assert_eq!(expect_i64(&r[4]), 0, "{engine}");
-    }
-
-    // Native ELF: the same program, the test is the client.
     let elf = build_elf(&dir, "peer_accept", &prog);
+
+    // `free_port()` releases the port before the program binds it, so a test running in
+    // parallel can take it in between (the program's bind fails, or our client reaches someone
+    // else's listener). Each round therefore retries with a fresh port; only a round that
+    // fails every attempt fails the test.
+    for engine in ["interp", "vm", "native"] {
+        let mut last = String::new();
+        let ok = (0..5).any(|_| match peer_accept_round(engine, &prog, &elf) {
+            Ok(()) => true,
+            Err(e) => {
+                last = e;
+                false
+            }
+        });
+        assert!(ok, "{engine}: every attempt failed; last: {last}");
+    }
+}
+
+/// One accept round on a fresh port: `Err` describes why it didn't line up.
+fn peer_accept_round(engine: &str, prog: &CommittedProgram, elf: &Path) -> Result<(), String> {
     let port = free_port();
     let args = vec![HostArg::Cap(ResourceId::Net), HostArg::I64(i64::from(port))];
-    let child = spawn_elf(&elf, &args, &[]);
-    let (stream, local) = connect_with_retry(port);
-    std::thread::sleep(Duration::from_millis(200));
-    drop(stream);
-    let lines = finish_elf(child);
-    assert_eq!(
-        lines,
-        vec![
+    if engine == "native" {
+        let mut child = spawn_elf(elf, &args, &[]);
+        let Some((stream, local)) = try_connect(port) else {
+            let _ = child.kill(); // it may still be blocked in accept
+            let _ = child.wait_with_output();
+            return Err(format!("native: never connected to {port}"));
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        drop(stream);
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        let want = vec![
             "true".to_string(),
             hex_bytes(b"127.0.0.1"),
             local.to_string(),
-            "0".to_string()
-        ],
-        "native"
-    );
+            "0".to_string(),
+        ];
+        return if out.status.success() && lines == want {
+            Ok(())
+        } else {
+            Err(format!(
+                "native: status {:?}, lines {lines:?}, want {want:?}",
+                out.status.code()
+            ))
+        };
+    }
+    let client = std::thread::spawn(move || {
+        let (stream, local) = try_connect(port)?;
+        std::thread::sleep(Duration::from_millis(200));
+        drop(stream);
+        Some(local)
+    });
+    let mut host = OsHost::new();
+    let r = if engine == "interp" {
+        exec_with_resolver(prog, args, &mut host, &EmptyResolver, FUEL)
+            .map_err(|e| format!("{engine}: {e:?}"))?
+    } else {
+        vm_exec(
+            &compile_to_bytecode(prog),
+            args,
+            &mut host,
+            &EmptyResolver,
+            FUEL,
+        )
+        .map_err(|e| format!("{engine}: {e:?}"))?
+    };
+    let local = client
+        .join()
+        .map_err(|_| "client thread panicked".to_string())?
+        .ok_or_else(|| format!("{engine}: never connected to {port}"))?;
+    if expect_bool(&r[1])
+        && expect_bytes(&r[2]) == b"127.0.0.1"
+        && expect_i64(&r[3]) == i64::from(local)
+        && expect_i64(&r[4]) == 0
+    {
+        Ok(())
+    } else {
+        Err(format!("{engine}: {r:?}, client port {local}"))
+    }
+}
+
+/// Connects to `port` (retrying ~3 s until the listener is up, skipping a loopback
+/// self-connect onto the unbound port) and returns the stream and this end's local port, or
+/// `None` if it never came up.
+fn try_connect(port: u16) -> Option<(TcpStream, u16)> {
+    for _ in 0..120 {
+        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+            let local = s.local_addr().ok()?.port();
+            if local != port {
+                return Some((s, local));
+            }
+            drop(s);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    None
 }
 
 #[test]

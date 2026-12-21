@@ -1771,6 +1771,24 @@ fn lower_region(
                     let _ = writeln!(out, "  {bool_reg} = icmp ne i64 {raw_reg}, 0");
                     vec![bool_reg]
                 }
+                BedrockId::VerifyEcdsaP384 => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "VerifyEcdsaP384 expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let raw_reg = format!("%bx{id}_vraw");
+                    let bool_reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {raw_reg} = call i64 @binaric_crypto_verify_ecdsa_p384(ptr {}, ptr {}, ptr {})",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {bool_reg} = icmp ne i64 {raw_reg}, 0");
+                    vec![bool_reg]
+                }
                 BedrockId::KeygenAes256Gcm => {
                     if inputs.len() != 1 {
                         return Err(InterpError::RuntimeError(format!(
@@ -1921,7 +1939,8 @@ fn lower_region(
                 }
                 BedrockId::KeygenHmacSha384
                 | BedrockId::KeygenHmacSha512
-                | BedrockId::KeygenMlKem1024 => {
+                | BedrockId::KeygenMlKem1024
+                | BedrockId::KeygenEcdsaP384 => {
                     if inputs.len() != 1 {
                         return Err(InterpError::RuntimeError(format!(
                             "{} expected 1 input, got {}",
@@ -1941,7 +1960,9 @@ fn lower_region(
                     let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
                     vec![cap_reg, sum_reg]
                 }
-                BedrockId::HmacSha384Sign | BedrockId::HmacSha512Sign => {
+                BedrockId::HmacSha384Sign
+                | BedrockId::HmacSha512Sign
+                | BedrockId::SignEcdsaP384 => {
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
                             "{} expected 2 inputs, got {}",
@@ -1996,7 +2017,8 @@ fn lower_region(
                 BedrockId::KeyDestroyHmacSha384
                 | BedrockId::KeyDestroyHmacSha512
                 | BedrockId::KeyDestroyMlKem1024
-                | BedrockId::KeyDestroyKdfSecret => {
+                | BedrockId::KeyDestroyKdfSecret
+                | BedrockId::KeyDestroyEcdsaP384 => {
                     if inputs.len() != 1 {
                         return Err(InterpError::RuntimeError(format!(
                             "{} expected 1 input, got {}",
@@ -2141,6 +2163,25 @@ fn lower_region(
                     );
                     let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
                     vec![cap_reg, sum_reg]
+                }
+                // v0.20a `tls_accept_with_key`: `(Conn, Key<EcdsaP384>, pem) -> (Conn, Key, Sum)`.
+                BedrockId::TlsAcceptWithKey => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "TlsAcceptWithKey expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_2");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_tls_accept_with_key(i64 {}, i64 {}, ptr {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, inputs[1].clone(), sum_reg]
                 }
                 BedrockId::TlsRead => {
                     if inputs.len() != 2 {
@@ -2990,6 +3031,7 @@ fn lower_function(
                 | BedrockId::KeygenHmacSha384
                 | BedrockId::KeygenHmacSha512
                 | BedrockId::KeygenMlKem1024
+                | BedrockId::KeygenEcdsaP384
                 | BedrockId::MlKem1024Encap
                 | BedrockId::MlKem1024Decap
                 | BedrockId::HkdfSha384DeriveAes256Gcm
@@ -2999,6 +3041,7 @@ fn lower_function(
                 | BedrockId::KeyOpen(_)
                 | BedrockId::TlsConnect
                 | BedrockId::TlsAccept
+                | BedrockId::TlsAcceptWithKey
                 | BedrockId::ChanNew
                 | BedrockId::TxDup
                 | BedrockId::RxDup,
@@ -3019,6 +3062,7 @@ fn lower_function(
                 | BedrockId::HmacSha256Sign
                 | BedrockId::HmacSha384Sign
                 | BedrockId::HmacSha512Sign
+                | BedrockId::SignEcdsaP384
                 | BedrockId::GzipCompress
                 | BedrockId::GzipDecompress,
             ) => {
@@ -3311,8 +3355,13 @@ fn is_crypto_bedrock(b: BedrockId) -> bool {
             | BedrockId::HkdfSha384DeriveKdfSecret
             | BedrockId::KeyOpen(_)
             | BedrockId::KeyRelease(_)
+            | BedrockId::KeygenEcdsaP384
+            | BedrockId::SignEcdsaP384
+            | BedrockId::VerifyEcdsaP384
+            | BedrockId::KeyDestroyEcdsaP384
             | BedrockId::TlsConnect
             | BedrockId::TlsAccept
+            | BedrockId::TlsAcceptWithKey
             | BedrockId::TlsRead
             | BedrockId::TlsWrite
             | BedrockId::TlsClose
@@ -4244,6 +4293,18 @@ pub fn emit_llvm_module_with_options(
         );
         let _ = writeln!(
             ir_text,
+            "declare i64 @binaric_crypto_keygen_ecdsa_p384(i64, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_sign_ecdsa_p384(i64, ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_verify_ecdsa_p384(ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
             "declare i64 @binaric_crypto_keygen_aes256gcm(i64, ptr)"
         );
         let _ = writeln!(
@@ -4305,6 +4366,10 @@ pub fn emit_llvm_module_with_options(
         let _ = writeln!(ir_text, "declare i64 @binaric_crypto_key_release(i64, i64)");
         let _ = writeln!(ir_text, "declare i64 @binaric_tls_connect(i64, ptr, ptr)");
         let _ = writeln!(ir_text, "declare i64 @binaric_tls_accept(i64, ptr)");
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_tls_accept_with_key(i64, i64, ptr, ptr)"
+        );
         let _ = writeln!(
             ir_text,
             "declare i64 @binaric_tls_read(i64, i64, ptr, ptr, ptr)"
@@ -4406,6 +4471,7 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Key(KeyAlg::MlKem1024) => 34,
         ResourceId::Key(KeyAlg::KdfSecret) => 35,
         ResourceId::KeyStore => 36,
+        ResourceId::Key(KeyAlg::EcdsaP384) => 37,
         // Unreachable in practice: emission rejects hardware caps up front.
         ResourceId::Pin(n)
         | ResourceId::Pwm(n)

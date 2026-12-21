@@ -313,6 +313,7 @@ fn embed_res_to_std_shallow(r: binaric_embed::ResourceId) -> ResourceId {
             binaric_embed::KeyAlg::HmacSha512 => crate::ir::KeyAlg::HmacSha512,
             binaric_embed::KeyAlg::MlKem1024 => crate::ir::KeyAlg::MlKem1024,
             binaric_embed::KeyAlg::KdfSecret => crate::ir::KeyAlg::KdfSecret,
+            binaric_embed::KeyAlg::EcdsaP384 => crate::ir::KeyAlg::EcdsaP384,
         }),
         binaric_embed::ResourceId::Pin(n) => ResourceId::Pin(u16::from(n)),
         binaric_embed::ResourceId::Pwm(n) => ResourceId::Pwm(u16::from(n)),

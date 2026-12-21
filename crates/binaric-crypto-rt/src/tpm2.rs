@@ -45,12 +45,13 @@
 
 use crate::keystore::{
     key_alg_from_name, parse_key_material, seed_len_range, valid_slot_name, KeyAssuranceTier,
-    KeyProvider, KeySlotConfig, NativeHmac, OpenedKey, EACCES, EINVAL, EIO, ENOSYS,
+    KeyProvider, KeySlotConfig, NativeHmac, OpenedKey, P384Signer, EACCES, EINVAL, EIO, ENOSYS,
 };
 use crate::tpm2_sess as sess;
 use crate::{
-    KEY_ALG_AES_256_GCM, KEY_ALG_HMAC_SHA256, KEY_ALG_HMAC_SHA384, KEY_ALG_HMAC_SHA512,
-    KEY_ALG_KDF_SECRET, KEY_ALG_ML_DSA_87, KEY_ALG_ML_KEM_1024,
+    ecdsa_p384_keygen, KEY_ALG_AES_256_GCM, KEY_ALG_ECDSA_P384, KEY_ALG_HMAC_SHA256,
+    KEY_ALG_HMAC_SHA384, KEY_ALG_HMAC_SHA512, KEY_ALG_KDF_SECRET, KEY_ALG_ML_DSA_87,
+    KEY_ALG_ML_KEM_1024,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,7 @@ const CC_POLICY_PCR: u32 = 0x0000_017F;
 const CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
 const CC_POLICY_AUTH_VALUE: u32 = 0x0000_016B;
 const CC_GET_CAPABILITY: u32 = 0x0000_017A;
+const CC_SIGN: u32 = 0x0000_015D;
 
 pub const RH_OWNER: u32 = 0x4000_0001;
 pub const RH_NULL: u32 = 0x4000_0007;
@@ -100,6 +102,9 @@ pub const ALG_SHA512: u16 = 0x000D;
 pub const ALG_NULL: u16 = 0x0010;
 pub const ALG_ECC: u16 = 0x0023;
 pub const ALG_CFB: u16 = 0x0043;
+pub const ALG_ECDSA: u16 = 0x0018;
+/// `TPM_ST_HASHCHECK`: the tag of the (null) validation ticket of an unrestricted `TPM2_Sign`.
+const ST_HASHCHECK: u16 = 0x8024;
 
 pub const ECC_NIST_P384: u16 = 0x0004;
 
@@ -838,6 +843,16 @@ impl Caps {
         self.has_alg(ALG_KEYEDHASH) && self.has_alg(ALG_HMAC) && self.has_alg(hash)
     }
 
+    /// Whether `TPM2_Create` can make a native ECDSA P-384 / SHA-384 signing key here (the
+    /// TPM must implement ECC, the NIST P-384 curve, ECDSA and SHA-384). Otherwise
+    /// `ecdsa_p384` falls back to a sealed scalar (`hw-sealed`).
+    pub fn ecdsa_p384_native(&self) -> bool {
+        self.has_alg(ALG_ECC)
+            && self.curves.contains(&ECC_NIST_P384)
+            && self.has_alg(ALG_ECDSA)
+            && self.has_alg(ALG_SHA384)
+    }
+
     /// Whether the SRK profile's template can plausibly be created (the TPM has the algorithms
     /// and curve; the final word is `CreatePrimary` itself).
     pub fn srk_plausible(&self, profile: &str) -> bool {
@@ -1426,6 +1441,94 @@ impl Tpm {
         self.create_object(parent, &t.0, key.unwrap_or(&[]), auth_value.unwrap_or(&[]))
     }
 
+    /// Creates a native ECDSA P-384 / SHA-384 signing key under `parent` (v0.20a): an
+    /// unrestricted, non-decrypting signing key the TPM generates (`sensitiveDataOrigin`, the
+    /// scalar never leaves it). With an authValue (`Some`): `userWithAuth` (without a policy)
+    /// and no `noDA`, as for [`Tpm::create_hmac_auth`]; the authValue rides in
+    /// `inSensitive.userAuth` under the decrypt session.
+    pub fn create_ecdsa_p384_auth(
+        self: &Arc<Self>,
+        parent: &Handle,
+        policy: Option<&[u8]>,
+        auth_value: Option<&[u8]>,
+    ) -> TpmResult<Created> {
+        let mut attrs = OA_FIXED_TPM | OA_FIXED_PARENT | OA_SENSITIVE_DATA_ORIGIN | OA_SIGN;
+        if auth_value.is_none() {
+            attrs |= OA_NO_DA;
+        }
+        if policy.is_none() {
+            attrs |= OA_USER_WITH_AUTH;
+        }
+        let mut t = W::new();
+        t.u16(ALG_ECC).u16(ALG_SHA256).u32(attrs);
+        t.b2(policy.unwrap_or(&[]));
+        // TPMS_ECC_PARMS: no symmetric, scheme ECDSA / SHA-384, NIST P-384, no KDF.
+        t.u16(ALG_NULL);
+        t.u16(ALG_ECDSA).u16(ALG_SHA384);
+        t.u16(ECC_NIST_P384);
+        t.u16(ALG_NULL);
+        // unique: empty x and y (the TPM fills them in).
+        t.b2(&[]).b2(&[]);
+        self.create_object(parent, &t.0, &[], auth_value.unwrap_or(&[]))
+    }
+
+    /// `TPM2_Sign` of a host-computed SHA-384 `digest` with a native ECDSA P-384 key, with a
+    /// null validation ticket (the key is unrestricted). Returns the normalized 96-byte raw
+    /// `r || s` (each TPM2B left-padded to 48 bytes).
+    pub fn sign_ecdsa_p384(
+        self: &Arc<Self>,
+        key: &Handle,
+        digest: &[u8; 48],
+        gate: UseGate<'_>,
+    ) -> TpmResult<Vec<u8>> {
+        let mut w = W::new();
+        w.b2(digest);
+        w.u16(ALG_ECDSA).u16(ALG_SHA384); // inScheme: the key's own scheme
+        w.u16(ST_HASHCHECK).u32(RH_NULL).b2(&[]); // null validation ticket
+        let p = match gate {
+            UseGate::Legacy(auth) => {
+                let (session, entry) = self.authorize(auth)?;
+                let result = self.run(CC_SIGN, &[key.h], &[entry], &w.0);
+                if let Some(mut s) = session {
+                    if matches!(result, Ok(_) | Err(TpmError::Integrity(_))) {
+                        s.disarm();
+                    }
+                }
+                let resp = result?;
+                let (_, p) = resp.split(0)?;
+                Zeroizing::new(p.to_vec())
+            }
+            UseGate::Session(s) => {
+                self.prepare_use(s)?;
+                let r = self.run_enc(
+                    CC_SIGN,
+                    &[key.h],
+                    &[&key.name],
+                    &[],
+                    &w.0,
+                    s,
+                    false,
+                    false,
+                    0,
+                );
+                s.spent = true;
+                r?.1
+            }
+        };
+        let mut r = R::new(&p);
+        if r.u16()? != ALG_ECDSA || r.u16()? != ALG_SHA384 {
+            return Err(TpmError::Malformed("unexpected TPMT_SIGNATURE scheme"));
+        }
+        let (rr, ss) = (r.b2()?, r.b2()?);
+        if rr.len() > 48 || ss.len() > 48 || rr.is_empty() || ss.is_empty() {
+            return Err(TpmError::Malformed("ECDSA signature component size"));
+        }
+        let mut out = vec![0u8; 96];
+        out[48 - rr.len()..48].copy_from_slice(rr);
+        out[96 - ss.len()..].copy_from_slice(ss);
+        Ok(out)
+    }
+
     /// `TPM2_Load` of a `(TPM2B_PRIVATE, TPM2B_PUBLIC)` pair under `parent`.
     pub fn load(
         self: &Arc<Self>,
@@ -1884,7 +1987,7 @@ impl Tpm {
         msg: &[u8],
         auth: Option<&ObjAuth>,
     ) -> TpmResult<Vec<u8>> {
-        self.hmac_run(key, hash, msg, HmacGate::Legacy(auth))
+        self.hmac_run(key, hash, msg, UseGate::Legacy(auth))
     }
 
     /// [`Tpm::hmac`] for an authValue-protected key: `HMAC_Start` is authorized by `s` (from
@@ -1896,7 +1999,7 @@ impl Tpm {
         msg: &[u8],
         s: &mut EncSession,
     ) -> TpmResult<Vec<u8>> {
-        self.hmac_run(key, hash, msg, HmacGate::Session(s))
+        self.hmac_run(key, hash, msg, UseGate::Session(s))
     }
 
     fn hmac_run(
@@ -1904,13 +2007,13 @@ impl Tpm {
         key: &Handle,
         hash: u16,
         msg: &[u8],
-        gate: HmacGate<'_>,
+        gate: UseGate<'_>,
     ) -> TpmResult<Vec<u8>> {
         let chunk = self.caps()?.seq_chunk();
         let mut w = W::new();
         w.b2(&[]).u16(hash); // sequence auth (empty), hash alg
         let mut seq = match gate {
-            HmacGate::Legacy(auth) => {
+            UseGate::Legacy(auth) => {
                 let (session, entry) = self.authorize(auth)?;
                 let resp = self.run(CC_HMAC_START, &[key.h], &[entry], &w.0)?;
                 if let Some(mut s) = session {
@@ -1919,7 +2022,7 @@ impl Tpm {
                 let (hs, _) = resp.split(1)?;
                 Handle::new(self, hs[0])
             }
-            HmacGate::Session(s) => {
+            UseGate::Session(s) => {
                 self.prepare_use(s)?;
                 let (hs, _) = self.run_enc(
                     CC_HMAC_START,
@@ -1982,8 +2085,8 @@ impl Tpm {
     }
 }
 
-/// How `HMAC_Start` is authorized.
-enum HmacGate<'a> {
+/// How a key's command (`HMAC_Start`, `Sign`) is authorized.
+pub enum UseGate<'a> {
     /// Password session (no policy) or an unsalted PCR policy session: empty authValue.
     Legacy(Option<&'a ObjAuth>),
     /// A salted session carrying the authValue.
@@ -2420,6 +2523,7 @@ fn tpm_alg_supported(alg: u16) -> bool {
             | KEY_ALG_ML_KEM_1024
             | KEY_ALG_AES_256_GCM
             | KEY_ALG_KDF_SECRET
+            | KEY_ALG_ECDSA_P384
             | KEY_ALG_HMAC_SHA256
             | KEY_ALG_HMAC_SHA384
             | KEY_ALG_HMAC_SHA512
@@ -2427,14 +2531,58 @@ fn tpm_alg_supported(alg: u16) -> bool {
 }
 
 fn alg_has_pubkey(alg: u16) -> bool {
-    matches!(alg, KEY_ALG_ML_DSA_87 | KEY_ALG_ML_KEM_1024)
+    matches!(
+        alg,
+        KEY_ALG_ML_DSA_87 | KEY_ALG_ML_KEM_1024 | KEY_ALG_ECDSA_P384
+    )
 }
 
 fn alg_pubkey_len(alg: u16) -> usize {
     match alg {
         KEY_ALG_ML_DSA_87 => 2592,
+        KEY_ALG_ECDSA_P384 => 97,
         _ => 1568,
     }
+}
+
+/// The 97-byte uncompressed SEC1 public key of a `TPM2B_PUBLIC` holding an ECC P-384 key
+/// (`TPMS_ECC_PARMS` then `TPMS_ECC_POINT`); `None` for anything else or an invalid point.
+fn ecc_p384_pubkey_of_public(tpm2b: &[u8]) -> Option<Vec<u8>> {
+    let mut r = R::new(tpm2b);
+    let inner = r.b2().ok()?;
+    if r.left() != 0 {
+        return None;
+    }
+    let mut r = R::new(inner);
+    if r.u16().ok()? != ALG_ECC {
+        return None;
+    }
+    r.u16().ok()?; // nameAlg
+    r.u32().ok()?; // objectAttributes
+    r.b2().ok()?; // authPolicy
+    if r.u16().ok()? != ALG_NULL {
+        return None; // symmetric
+    }
+    if r.u16().ok()? != ALG_ECDSA {
+        return None; // scheme
+    }
+    r.u16().ok()?; // scheme hash
+    if r.u16().ok()? != ECC_NIST_P384 {
+        return None;
+    }
+    if r.u16().ok()? != ALG_NULL {
+        return None; // kdf
+    }
+    let (x, y) = (r.b2().ok()?, r.b2().ok()?);
+    if r.left() != 0 || x.len() > 48 || y.len() > 48 || x.is_empty() || y.is_empty() {
+        return None;
+    }
+    let mut pk = vec![0u8; 97];
+    pk[0] = 0x04;
+    pk[49 - x.len()..49].copy_from_slice(x);
+    pk[97 - y.len()..].copy_from_slice(y);
+    p384::ecdsa::VerifyingKey::from_sec1_bytes(&pk).ok()?;
+    Some(pk)
 }
 
 /// `(type, nameAlg, attributes, authPolicy)` of a `TPM2B_PUBLIC`.
@@ -2472,7 +2620,10 @@ impl Btpm {
         let Some(tier) = KeyAssuranceTier::from_name(&self.tier) else {
             return bad("tier must be hw-native or hw-sealed");
         };
-        match (tier, hmac_params(alg).is_some()) {
+        match (
+            tier,
+            hmac_params(alg).is_some() || alg == KEY_ALG_ECDSA_P384,
+        ) {
             (KeyAssuranceTier::HardwareNative, true) | (KeyAssuranceTier::HardwareSealed, _) => {}
             _ => return bad("tier is not valid for this alg"),
         }
@@ -2531,7 +2682,21 @@ impl Btpm {
         let Some((ty, name, attrs, policy)) = parse_public_header(&public) else {
             return bad("tpm2b_public is not a TPMT_PUBLIC");
         };
-        if ty != ALG_KEYEDHASH || name != ALG_SHA256 {
+        if alg == KEY_ALG_ECDSA_P384 && tier == KeyAssuranceTier::HardwareNative {
+            if ty != ALG_ECC || name != ALG_SHA256 {
+                return bad("a native ecdsa_p384 object must be a SHA-256-named ECC object");
+            }
+            if attrs & OA_SIGN == 0 || attrs & (OA_RESTRICTED | OA_DECRYPT) != 0 {
+                return bad("a native ecdsa_p384 object must be an unrestricted signing key");
+            }
+            match (
+                ecc_p384_pubkey_of_public(&public),
+                self.pubkey_hex.as_deref().and_then(hex_decode),
+            ) {
+                (Some(a), Some(b)) if a == b => {}
+                _ => return bad("pubkey_hex is not the public key of the ECC object"),
+            }
+        } else if ty != ALG_KEYEDHASH || name != ALG_SHA256 {
             return bad("object must be a SHA-256-named keyed-hash object");
         }
         if attrs & (OA_FIXED_TPM | OA_FIXED_PARENT) != (OA_FIXED_TPM | OA_FIXED_PARENT) {
@@ -2692,6 +2857,44 @@ impl NativeHmac for TpmHmacKey {
             }
         }
         .map_err(|e| e.errno())
+    }
+}
+
+/// A native ECDSA P-384 key resident in the TPM for the life of the vault handle (and of any
+/// `tls_accept_with_key` handshake that borrowed it). Signs a host-computed SHA-384 digest with
+/// `TPM2_Sign`; the signature is re-verified host-side against the public key before it is
+/// returned (a TPM fault never yields a bad signature).
+struct TpmEcdsaKey {
+    key: Handle,
+    public_key: Vec<u8>,
+    gate: KeyGate,
+}
+
+impl P384Signer for TpmEcdsaKey {
+    fn public_key(&self) -> Vec<u8> {
+        self.public_key.clone()
+    }
+
+    fn sign_digest(&self, digest: &[u8; 48]) -> Result<Vec<u8>, i64> {
+        use p384::ecdsa::signature::hazmat::PrehashVerifier;
+        let sig = match &self.gate {
+            KeyGate::Plain(auth) => {
+                self.key
+                    .tpm
+                    .sign_ecdsa_p384(&self.key, digest, UseGate::Legacy(auth.as_ref()))
+            }
+            KeyGate::Authed(m) => {
+                let mut s = m.lock().map_err(|_| EIO)?;
+                self.key
+                    .tpm
+                    .sign_ecdsa_p384(&self.key, digest, UseGate::Session(&mut s))
+            }
+        }
+        .map_err(|e| e.errno())?;
+        let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(&self.public_key).map_err(|_| EIO)?;
+        let parsed = p384::ecdsa::Signature::from_slice(&sig).map_err(|_| EIO)?;
+        vk.verify_prehash(digest, &parsed).map_err(|_| EIO)?;
+        Ok(sig)
     }
 }
 
@@ -2900,13 +3103,21 @@ fn open_blob(
     if !caps.srk_plausible(&blob.srk_profile) {
         return Err(EIO);
     }
-    let native = hmac_params(alg).filter(|_| blob.tier_value() == KeyAssuranceTier::HardwareNative);
+    let is_native = blob.tier_value() == KeyAssuranceTier::HardwareNative;
+    let native = hmac_params(alg).filter(|_| is_native);
+    let native_ecdsa = alg == KEY_ALG_ECDSA_P384 && is_native;
     let (object, mut gate) = {
         let srk = tpm
             .create_primary_pinned(&blob.srk_profile, blob.srk_pin().as_deref())
             .map_err(|e| e.errno())?;
-        let gate = make_gate(tpm, &srk, blob, native.is_some(), auth_value)
-            .map_err(|e| explain(slot, &e))?;
+        let gate = make_gate(
+            tpm,
+            &srk,
+            blob,
+            native.is_some() || native_ecdsa,
+            auth_value,
+        )
+        .map_err(|e| explain(slot, &e))?;
         let object = tpm
             .load(&srk, &blob.private_bytes(), &blob.public_bytes())
             .map_err(|e| e.errno())?;
@@ -2916,6 +3127,23 @@ fn open_blob(
     if let Gate::Plain { auth: Some(a), .. } = &gate {
         // Fail at open (not at first use) when the PCRs moved.
         tpm.check_policy(a).map_err(|e| e.errno())?;
+    }
+    if native_ecdsa {
+        let public_key = ecc_p384_pubkey_of_public(&blob.public_bytes()).ok_or(EINVAL)?;
+        if let Gate::Authed(s) = &mut gate {
+            // Authorized lazily, like a native HMAC key: probe once now so a wrong passphrase
+            // (or a lockout) fails the open rather than the first signature.
+            tpm.sign_ecdsa_p384(&object, &[0u8; 48], UseGate::Session(s))
+                .map_err(|e| explain(slot, &e))?;
+        }
+        return Ok(OpenedKey::native_ecdsa_p384(Arc::new(TpmEcdsaKey {
+            key: object,
+            public_key,
+            gate: match gate {
+                Gate::Plain { auth, .. } => KeyGate::Plain(auth),
+                Gate::Authed(s) => KeyGate::Authed(Mutex::new(s)),
+            },
+        })));
     }
     if let Some((hash, _)) = native {
         if let Gate::Authed(s) = &mut gate {
@@ -2969,6 +3197,19 @@ pub struct CreateRequest<'a> {
 }
 
 /// Default generated length of a sealed secret.
+/// A fresh sealed secret for `alg` (`ecdsa_p384`: a scalar in `1..n-1`).
+fn fresh_seed(alg: u16) -> Result<Zeroizing<Vec<u8>>, String> {
+    if alg == KEY_ALG_ECDSA_P384 {
+        let (_, scalar) = ecdsa_p384_keygen().map_err(|_| "OS RNG failure".to_string())?;
+        return Ok(Zeroizing::new(scalar.to_vec()));
+    }
+    let mut s = Zeroizing::new(vec![0u8; default_seed_len(alg)]);
+    OsRng
+        .try_fill_bytes(&mut s)
+        .map_err(|_| "OS RNG failure".to_string())?;
+    Ok(s)
+}
+
 fn default_seed_len(alg: u16) -> usize {
     match alg {
         KEY_ALG_KDF_SECRET => 48,
@@ -3055,8 +3296,18 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
     let native = hmac_params(alg)
         .filter(|(hash, _)| imported.is_none() && caps.hmac_native(*hash))
         .map(|(hash, _)| hash);
+    // v0.20a: a TPM that has ECC P-384, ECDSA and SHA-384 holds the signing key natively; any
+    // other (and any `--import`) falls back to a sealed 48-byte scalar (`hw-sealed`).
+    let native_ecdsa = alg == KEY_ALG_ECDSA_P384 && imported.is_none() && caps.ecdsa_p384_native();
 
-    let (created, tier, pubkey) = if let Some(hash) = native {
+    let (created, tier, pubkey) = if native_ecdsa {
+        let c = tpm
+            .create_ecdsa_p384_auth(&srk, policy_digest.as_deref(), auth_value)
+            .map_err(|e| e.to_string())?;
+        let pk = ecc_p384_pubkey_of_public(&c.public)
+            .ok_or("the TPM returned an unusable ECC P-384 public key")?;
+        (c, KeyAssuranceTier::HardwareNative, Some(hex_encode(&pk)))
+    } else if let Some(hash) = native {
         let c = tpm
             .create_hmac_auth(&srk, hash, policy_digest.as_deref(), None, auth_value)
             .map_err(|e| e.to_string())?;
@@ -3064,13 +3315,7 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
     } else {
         let seed = match imported {
             Some(s) => s,
-            None => {
-                let mut s = Zeroizing::new(vec![0u8; default_seed_len(alg)]);
-                OsRng
-                    .try_fill_bytes(&mut s)
-                    .map_err(|_| "OS RNG failure".to_string())?;
-                s
-            }
+            None => fresh_seed(alg)?,
         };
         let opened =
             OpenedKey::from_seed(alg, &seed).map_err(|e| format!("bad seed (errno {e})"))?;
@@ -3117,10 +3362,7 @@ pub fn write_blob(path: &str, blob: &Btpm) -> Result<(), String> {
 /// hex to a new file (mode 0600, never overwritten), the software-tier slot format of 19b.
 pub fn create_file_slot(path: &str, alg: &str) -> Result<(), String> {
     let alg = key_alg_from_name(alg).ok_or_else(|| format!("unknown alg '{alg}'"))?;
-    let mut seed = Zeroizing::new(vec![0u8; default_seed_len(alg)]);
-    OsRng
-        .try_fill_bytes(&mut seed)
-        .map_err(|_| "OS RNG failure".to_string())?;
+    let seed = fresh_seed(alg)?;
     let mut hex = Zeroizing::new(hex_encode(&seed));
     hex.push('\n');
     let mut opts = std::fs::OpenOptions::new();
@@ -3191,6 +3433,7 @@ pub fn attest(
         "emulated": blob.emulated,
         "tpm_family_indicator": format!("0x{:08x}", caps.family),
         "tpm_sha384": caps.has_alg(ALG_SHA384),
+        "tpm_ecdsa_p384_native": caps.ecdsa_p384_native(),
         "tpm_sha512": caps.has_alg(ALG_SHA512),
         "pcr_selection": blob.pcr_selection,
         "pcr_bank": blob.pcr_bank,
@@ -3308,7 +3551,38 @@ pub fn attest(
             return Ok(report);
         }
     }
-    if native {
+    if native && alg == KEY_ALG_ECDSA_P384 {
+        use p384::ecdsa::signature::hazmat::PrehashVerifier;
+        let pk = ecc_p384_pubkey_of_public(&blob.public_bytes())
+            .ok_or("the blob's ECC public area is not a P-384 key")?;
+        let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(&pk)
+            .map_err(|_| "bad P-384 public key".to_string())?;
+        let d = crate::sha384_digest(b"binaric key attest self-test");
+        let mut run = |dg: &[u8; 48]| match &mut gate {
+            Gate::Plain { auth, .. } => {
+                tpm.sign_ecdsa_p384(&object, dg, UseGate::Legacy(auth.as_ref()))
+            }
+            Gate::Authed(s) => tpm.sign_ecdsa_p384(&object, dg, UseGate::Session(s)),
+        };
+        // One authorization attempt at a time: a wrong passphrase must fail once, not twice.
+        let sig = match run(&d) {
+            Ok(v) => v,
+            Err(e) => return classify(report, e),
+        };
+        let parsed = p384::ecdsa::Signature::from_slice(&sig).map_err(|e| e.to_string())?;
+        let verifies = vk.verify_prehash(&d, &parsed).is_ok();
+        let mut bad = d;
+        bad[0] ^= 1;
+        let rejects_other = vk.verify_prehash(&bad, &parsed).is_err();
+        let matches_blob = blob.pubkey_hex.as_deref().and_then(hex_decode).as_deref() == Some(&pk);
+        let ok = verifies && rejects_other && matches_blob;
+        report["ecdsa_self_test"] = ok.into();
+        report["pubkey_matches"] = matches_blob.into();
+        if let Some(h) = blob.pubkey_sha256_hex() {
+            report["pubkey_sha256"] = h.into();
+        }
+        report["status"] = if ok { "ok" } else { "fail" }.into();
+    } else if native {
         let (hash, len) = hmac_params(alg).ok_or("bad hmac alg")?;
         let msg = b"binaric key attest self-test";
         let long = vec![0x5Au8; 2500];

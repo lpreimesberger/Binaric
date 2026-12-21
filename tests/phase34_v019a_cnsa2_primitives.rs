@@ -106,6 +106,7 @@ fn to_embed_res(r: &ResourceId) -> EmbedRes {
             KeyAlg::HmacSha512 => EmbedKeyAlg::HmacSha512,
             KeyAlg::MlKem1024 => EmbedKeyAlg::MlKem1024,
             KeyAlg::KdfSecret => EmbedKeyAlg::KdfSecret,
+            KeyAlg::EcdsaP384 => EmbedKeyAlg::EcdsaP384,
         }),
         other => panic!("unsupported embed cap {other:?}"),
     }
@@ -397,10 +398,12 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     assert_eq!(HASH_FORMAT_VERSION, 3, "HASH_FORMAT_VERSION must not move");
     assert_eq!(V019A_BEDROCKS.len(), 19);
     // Appended after v0.18 in `BedrockId::ALL`, in table order.
-    let tail = &BedrockId::ALL[BedrockId::ALL.len() - 35..BedrockId::ALL.len() - 16];
+    // The v0.19b block (16) and the v0.20a block (7) follow.
+    let v19a_end = BedrockId::ALL.len() - 23;
+    let tail = &BedrockId::ALL[v19a_end - 19..v19a_end];
     assert_eq!(tail, &V019A_BEDROCKS[..]);
     assert_eq!(
-        &BedrockId::ALL[BedrockId::ALL.len() - 37..BedrockId::ALL.len() - 35],
+        &BedrockId::ALL[v19a_end - 21..v19a_end - 19],
         &V018_BEDROCKS[..]
     );
     for (n, (id, name, cid, op)) in TABLE.iter().enumerate() {
@@ -512,8 +515,9 @@ fn key_alg_wire_params_names_and_sexpr_round_trip() {
         (KeyAlg::HmacSha512, 5, "hmac_sha512"),
         (KeyAlg::MlKem1024, 6, "ml_kem_1024"),
         (KeyAlg::KdfSecret, 7, "kdf_secret"),
+        (KeyAlg::EcdsaP384, 8, "ecdsa_p384"),
     ];
-    assert_eq!(KeyAlg::ALL.len(), 8);
+    assert_eq!(KeyAlg::ALL.len(), 9);
     for (n, (alg, wire, name)) in want.iter().enumerate() {
         assert_eq!(KeyAlg::ALL[n], *alg);
         assert_eq!(alg.wire_param(), *wire);
@@ -524,7 +528,7 @@ fn key_alg_wire_params_names_and_sexpr_round_trip() {
         assert_eq!(res.name(), format!("key:{name}"));
         assert_eq!(ResourceId::from_name(&res.name()), Some(res.clone()));
     }
-    assert_eq!(KeyAlg::from_wire_param(8), None);
+    assert_eq!(KeyAlg::from_wire_param(9), None);
     for (alias, alg) in [
         ("key:hmac-sha384", KeyAlg::HmacSha384),
         ("key:hmacsha384", KeyAlg::HmacSha384),

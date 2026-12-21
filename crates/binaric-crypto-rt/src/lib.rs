@@ -10,6 +10,8 @@ use fips203::traits::{Decaps as _, Encaps as _, KeyGen as _, SerDes as _};
 use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use hmac::{Hmac, Mac};
+use p384::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+use p384::ecdsa::{Signature as P384Sig, SigningKey as P384Sk, VerifyingKey as P384Pk};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::{BTreeMap, HashMap};
@@ -24,7 +26,8 @@ mod tpm2_sess;
 pub use keystore::{
     key_alg_from_name, parse_key_material, seed_len_range, valid_slot_name, KeyAssuranceTier,
     KeyFlags, KeyOrigin, KeyPolicyFile, KeyPolicySlot, KeyProvider, KeySlotConfig, KeyStore,
-    NativeHmac, OpenedKey, SoftwareKeyProvider, UnavailableKeyProvider, MAX_KEY_FILE_BYTES,
+    NativeHmac, OpenedKey, P384Signer, SoftwareKeyProvider, UnavailableKeyProvider,
+    MAX_KEY_FILE_BYTES,
 };
 
 pub const ALG_ED25519: u16 = 1;
@@ -38,6 +41,8 @@ pub const KEY_ALG_HMAC_SHA384: u16 = 4;
 pub const KEY_ALG_HMAC_SHA512: u16 = 5;
 pub const KEY_ALG_ML_KEM_1024: u16 = 6;
 pub const KEY_ALG_KDF_SECRET: u16 = 7;
+/// v0.20a: ECDSA over NIST P-384 / SHA-384 (`ES384`).
+pub const KEY_ALG_ECDSA_P384: u16 = 8;
 
 /// ML-KEM-1024 (FIPS 203) encapsulation key / ciphertext length in bytes.
 pub const ML_KEM_1024_EK_LEN: usize = ml_kem_1024::EK_LEN;
@@ -154,6 +159,97 @@ pub fn ed25519_verify(pk_bytes: &[u8], msg: &[u8], sig_bytes: &[u8]) -> bool {
     };
     let sig = EdSig::from_bytes(&sig_arr);
     pk.verify_strict(msg, &sig).is_ok()
+}
+
+// ---- v0.20a ECDSA P-384 (ES384) ----------------------------------------------------------
+
+pub const ECDSA_P384_SCALAR_LEN: usize = 48;
+/// Uncompressed SEC1: `0x04 || x(48 BE) || y(48 BE)`.
+pub const ECDSA_P384_PUBKEY_LEN: usize = 97;
+/// Raw `r(48 BE) || s(48 BE)` (the RFC 7515 `ES384` JWS signature form).
+pub const ECDSA_P384_SIG_LEN: usize = 96;
+
+/// The 97-byte uncompressed SEC1 public key of `scalar`; `EINVAL` unless the scalar lies in
+/// `1..n-1`.
+pub fn ecdsa_p384_pubkey_from_scalar(scalar: &[u8; 48]) -> Result<Vec<u8>, i64> {
+    let sk = P384Sk::from_slice(scalar).map_err(|_| 22i64)?;
+    Ok(sk
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec())
+}
+
+/// A fresh key: `(97-byte public key, 48-byte scalar)`. The scalar is drawn from the OS RNG
+/// and rejection-sampled into `1..n-1`.
+pub fn ecdsa_p384_keygen() -> Result<(Vec<u8>, Zeroizing<[u8; 48]>), i64> {
+    let mut scalar = Zeroizing::new([0u8; 48]);
+    for _ in 0..64 {
+        OsRng.try_fill_bytes(&mut *scalar).map_err(|_| 5i64)?;
+        if let Ok(pk) = ecdsa_p384_pubkey_from_scalar(&scalar) {
+            return Ok((pk, scalar));
+        }
+    }
+    Err(5)
+}
+
+/// ECDSA over a precomputed SHA-384 `digest`. Deterministic (RFC 6979, HMAC-SHA-384 DRBG). The
+/// `p384`/`ecdsa` 0.16 signer does NOT low-S normalize: `s` is whatever the algorithm yields
+/// (JWS / WebPKI do not require low-S). 96-byte raw `r || s`.
+pub fn ecdsa_p384_sign_digest(scalar: &[u8; 48], digest: &[u8; 48]) -> Result<Vec<u8>, i64> {
+    let sk = P384Sk::from_slice(scalar).map_err(|_| 22i64)?;
+    let sig: P384Sig = sk.sign_prehash(digest).map_err(|_| 5i64)?;
+    Ok(sig.to_bytes().to_vec())
+}
+
+/// `ES384`: ECDSA over `SHA-384(msg)`, 96-byte raw `r || s`.
+pub fn ecdsa_p384_sign(scalar: &[u8; 48], msg: &[u8]) -> Result<Vec<u8>, i64> {
+    ecdsa_p384_sign_digest(scalar, &sha384_digest(msg))
+}
+
+/// Verifies a 96-byte raw `r || s` over `SHA-384(msg)` against a 97-byte uncompressed SEC1 key.
+/// Total: any malformed length, tag, off-curve point, or `r` / `s` outside `1..n-1` is `false`.
+/// High-S signatures are accepted (not malleability-hardened; JWS does not require low-S).
+pub fn ecdsa_p384_verify(pk_bytes: &[u8], msg: &[u8], sig_bytes: &[u8]) -> bool {
+    if pk_bytes.len() != ECDSA_P384_PUBKEY_LEN
+        || pk_bytes[0] != 0x04
+        || sig_bytes.len() != ECDSA_P384_SIG_LEN
+    {
+        return false;
+    }
+    let Ok(pk) = P384Pk::from_sec1_bytes(pk_bytes) else {
+        return false;
+    };
+    let Ok(sig) = P384Sig::from_slice(sig_bytes) else {
+        return false;
+    };
+    pk.verify_prehash(&sha384_digest(msg), &sig).is_ok()
+}
+
+/// A software ECDSA P-384 signer holding its own zeroizing copy of the scalar (used by the TLS
+/// path; the copy dies with the last reference).
+pub struct SoftEcdsaP384 {
+    scalar: Zeroizing<[u8; 48]>,
+    public_key: Vec<u8>,
+}
+
+impl SoftEcdsaP384 {
+    pub fn new(scalar: &[u8; 48]) -> Result<Self, i64> {
+        let public_key = ecdsa_p384_pubkey_from_scalar(scalar)?;
+        Ok(Self {
+            scalar: Zeroizing::new(*scalar),
+            public_key,
+        })
+    }
+}
+
+impl P384Signer for SoftEcdsaP384 {
+    fn public_key(&self) -> Vec<u8> {
+        self.public_key.clone()
+    }
+    fn sign_digest(&self, digest: &[u8; 48]) -> Result<Vec<u8>, i64> {
+        ecdsa_p384_sign_digest(&self.scalar, digest)
+    }
 }
 
 fn ed25519_domain_msg(ctx: &[u8], digest: &[u8; 32]) -> Vec<u8> {
@@ -356,6 +452,11 @@ enum VaultKey {
     MlKem1024(Zeroizing<Vec<u8>>),
     /// Opaque sealed IKM / PRK: an ML-KEM shared secret or an HKDF output.
     KdfSecret(Zeroizing<Vec<u8>>),
+    /// v0.20a: 48-byte big-endian ECDSA P-384 private scalar, in `1..n-1`.
+    EcdsaP384(Zeroizing<[u8; 48]>),
+    /// v0.20a: a hardware-resident ECDSA P-384 key (TPM native): no scalar in RAM; dropping the
+    /// last reference flushes the hardware handle.
+    NativeEcdsaP384(#[zeroize(skip)] Arc<dyn P384Signer>),
     /// A hardware-resident HMAC key (v0.19c TPM native): no key bytes in RAM; dropping it
     /// flushes the hardware handle.
     Native(#[zeroize(skip)] Box<dyn NativeHmac>),
@@ -372,6 +473,7 @@ impl VaultKey {
             VaultKey::HmacSha512(_) => KEY_ALG_HMAC_SHA512,
             VaultKey::MlKem1024(_) => KEY_ALG_ML_KEM_1024,
             VaultKey::KdfSecret(_) => KEY_ALG_KDF_SECRET,
+            VaultKey::EcdsaP384(_) | VaultKey::NativeEcdsaP384(_) => KEY_ALG_ECDSA_P384,
             VaultKey::Native(n) => n.alg(),
         }
     }
@@ -594,6 +696,45 @@ impl KeyVault {
 
     pub fn verify_ed25519(&self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         ed25519_verify(pk, msg, sig)
+    }
+
+    /// v0.20a `keygen_ecdsa_p384`: a fresh key under `tok`; returns the 97-byte public key.
+    pub fn keygen_ecdsa_p384(&mut self, tok: u64) -> Result<Vec<u8>, i64> {
+        if self.keys.contains_key(&tok) {
+            return Err(17);
+        }
+        let (pk, scalar) = ecdsa_p384_keygen()?;
+        self.keys.insert(tok, VaultKey::EcdsaP384(scalar));
+        Ok(pk)
+    }
+
+    /// v0.20a `sign_ecdsa_p384`: 96-byte raw `r || s` over `SHA-384(msg)`. `EBADF` for an
+    /// unknown handle or one of another algorithm.
+    pub fn sign_ecdsa_p384(&self, tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        match self.keys.get(&tok) {
+            Some(VaultKey::EcdsaP384(scalar)) => ecdsa_p384_sign(scalar, msg),
+            Some(VaultKey::NativeEcdsaP384(n)) => n.sign_digest(&sha384_digest(msg)),
+            _ => Err(9),
+        }
+    }
+
+    pub fn verify_ecdsa_p384(&self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        ecdsa_p384_verify(pk, msg, sig)
+    }
+
+    /// v0.20a `tls_accept_with_key`: a signing handle onto the live key `tok`, with its public
+    /// key. A software key is copied into a fresh zeroizing signer; a hardware key is shared.
+    /// The caller revokes the handle when the handshake ends. `EBADF` (9) unless `tok` is a
+    /// live ECDSA P-384 key.
+    pub fn ecdsa_p384_signer(&self, tok: u64) -> Result<(Vec<u8>, Arc<dyn P384Signer>), i64> {
+        match self.keys.get(&tok) {
+            Some(VaultKey::EcdsaP384(scalar)) => {
+                let s = SoftEcdsaP384::new(scalar)?;
+                Ok((s.public_key(), Arc::new(s)))
+            }
+            Some(VaultKey::NativeEcdsaP384(n)) => Ok((n.public_key(), Arc::clone(n))),
+            _ => Err(9),
+        }
     }
 
     pub fn keygen_aes256gcm(&mut self, tok: u64) -> Result<(), i64> {
@@ -1324,6 +1465,65 @@ pub unsafe extern "C" fn binaric_rt_verify_ed25519(
     i64::from(ed25519_verify(pk, msg, sig))
 }
 
+/// v0.20a: new ECDSA P-384 key under `tok`; the 97-byte public key comes back through the out
+/// pair.
+///
+/// # Safety
+/// `pk_out_ptr` and `pk_out_len` must be valid, writable non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_keygen_ecdsa_p384(
+    tok: u64,
+    pk_out_ptr: *mut *mut u8,
+    pk_out_len: *mut usize,
+) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.keygen_ecdsa_p384(tok) {
+        Ok(pk) => unsafe { write_out_buf(&pk, pk_out_ptr, pk_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// v0.20a: 96-byte raw `r || s` over `SHA-384(msg)`.
+///
+/// # Safety
+/// `msg_ptr` must be valid for `msg_len` bytes when `msg_len > 0`; `sig_out_ptr` and `sig_out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_sign_ecdsa_p384(
+    tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig_out_ptr: *mut *mut u8,
+    sig_out_len: *mut usize,
+) -> i32 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.sign_ecdsa_p384(tok, msg) {
+        Ok(sig) => unsafe { write_out_buf(&sig, sig_out_ptr, sig_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// # Safety
+/// `pk_ptr`, `msg_ptr`, and `sig_ptr` must be valid for their respective lengths when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_verify_ecdsa_p384(
+    pk_ptr: *const u8,
+    pk_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig_ptr: *const u8,
+    sig_len: usize,
+) -> i64 {
+    let pk = unsafe { bytes_from_raw(pk_ptr, pk_len) };
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let sig = unsafe { bytes_from_raw(sig_ptr, sig_len) };
+    i64::from(ecdsa_p384_verify(pk, msg, sig))
+}
+
 #[no_mangle]
 pub extern "C" fn binaric_rt_keygen_aes256gcm(tok: u64) -> i32 {
     let Ok(mut guard) = global_vault().lock() else {
@@ -1890,6 +2090,73 @@ pub unsafe extern "C" fn binaric_rt_tls_accept(tok: u64, fd: i32) -> i32 {
     }
 }
 
+/// v0.20a `tls_accept_with_key`: server handshake over `fd` with the vault key `key_tok` and
+/// the PEM certificate chain `pem`. Returns 0 or an errno (22 empty / invalid PEM or the leaf's
+/// public key is not the key's, 9 unknown key, handshake errnos as `tls_accept`). The signing
+/// handle is revoked as soon as the handshake ends.
+///
+/// # Safety
+/// `fd` must be a valid open stream socket owned by the caller for the duration of the call;
+/// `pem_ptr` must be valid for `pem_len` bytes when `pem_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_tls_accept_with_key(
+    tok: u64,
+    fd: i32,
+    key_tok: u64,
+    pem_ptr: *const u8,
+    pem_len: usize,
+) -> i32 {
+    #[cfg(not(unix))]
+    {
+        let _ = (tok, fd, key_tok, pem_ptr, pem_len);
+        return 38;
+    }
+    #[cfg(unix)]
+    {
+        if fd < 0 {
+            return 9;
+        }
+        let pem = unsafe { bytes_from_raw(pem_ptr, pem_len) };
+        let signer = {
+            let Ok(guard) = global_vault().lock() else {
+                return 5;
+            };
+            match guard.ecdsa_p384_signer(key_tok) {
+                Ok((_, s)) => s,
+                Err(e) => return e as i32,
+            }
+        };
+        let ident = match tls::SealedP384Identity::new(pem, signer) {
+            Ok(i) => i,
+            Err(e) => return e as i32,
+        };
+        let mut sess = match tls::TlsSession::server(ident.config()) {
+            Ok(s) => s,
+            Err(e) => return e as i32,
+        };
+        let res = unsafe {
+            with_borrowed_stream(fd, |stream| {
+                let r = sess.handshake(stream);
+                if r.is_err() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                r
+            })
+        };
+        ident.revoke();
+        match res {
+            Ok(()) => {
+                let Ok(mut map) = global_tls_sessions().lock() else {
+                    return 5;
+                };
+                map.insert(tok, Arc::new(Mutex::new(sess)));
+                0
+            }
+            Err(e) => e as i32,
+        }
+    }
+}
+
 /// # Safety
 /// `fd` must be a valid open stream socket owned by the caller for the duration of the call;
 /// `out_ptr` and `out_len` must be valid, writable non-null pointers.
@@ -2018,6 +2285,80 @@ pub unsafe extern "C" fn binaric_rt_tls_close(tok: u64, fd: i32) -> i32 {
 pub extern "C" fn binaric_rt_tls_abort(tok: u64) {
     if let Ok(mut map) = global_tls_sessions().lock() {
         map.remove(&tok);
+    }
+}
+
+#[cfg(test)]
+mod v020a_tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// RFC 6979 Appendix A.2.6 (ECDSA, 384 Bits (Prime Field), message "sample", SHA-384).
+    #[test]
+    fn rfc6979_a_2_6_p384_sha384_known_answer() {
+        let x = unhex(
+            "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5",
+        );
+        let ux = unhex(
+            "ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc13",
+        );
+        let uy = unhex(
+            "8015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720",
+        );
+        let r = unhex(
+            "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46",
+        );
+        let s = unhex(
+            "99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8",
+        );
+        let scalar: [u8; 48] = x.as_slice().try_into().unwrap();
+        let pk = ecdsa_p384_pubkey_from_scalar(&scalar).unwrap();
+        assert_eq!(pk.len(), 97);
+        assert_eq!(pk[0], 0x04);
+        assert_eq!(&pk[1..49], ux.as_slice());
+        assert_eq!(&pk[49..], uy.as_slice());
+        let sig = ecdsa_p384_sign(&scalar, b"sample").unwrap();
+        assert_eq!(&sig[..48], r.as_slice());
+        assert_eq!(&sig[48..], s.as_slice());
+        assert!(ecdsa_p384_verify(&pk, b"sample", &sig));
+        // Deterministic: signing twice gives identical bytes.
+        assert_eq!(sig, ecdsa_p384_sign(&scalar, b"sample").unwrap());
+    }
+
+    #[test]
+    fn ecdsa_p384_total_verify_and_scalar_bounds() {
+        let (pk, sk) = ecdsa_p384_keygen().unwrap();
+        let sig = ecdsa_p384_sign(&sk, b"m").unwrap();
+        assert!(ecdsa_p384_verify(&pk, b"m", &sig));
+        assert!(!ecdsa_p384_verify(&pk, b"n", &sig));
+        assert!(!ecdsa_p384_verify(&pk[..96], b"m", &sig));
+        assert!(!ecdsa_p384_verify(&pk, b"m", &sig[..95]));
+        let mut compressed = pk[..49].to_vec();
+        compressed[0] = 0x02 | (pk[96] & 1);
+        assert!(!ecdsa_p384_verify(&compressed, b"m", &sig));
+        let mut off = pk.clone();
+        off[96] ^= 1;
+        assert!(!ecdsa_p384_verify(&off, b"m", &sig));
+        let mut zero_r = sig.clone();
+        zero_r[..48].fill(0);
+        assert!(!ecdsa_p384_verify(&pk, b"m", &zero_r));
+        let mut zero_s = sig.clone();
+        zero_s[48..].fill(0);
+        assert!(!ecdsa_p384_verify(&pk, b"m", &zero_s));
+        let mut big_s = sig.clone();
+        big_s[48..].fill(0xff);
+        assert!(!ecdsa_p384_verify(&pk, b"m", &big_s));
+        assert!(ecdsa_p384_pubkey_from_scalar(&[0u8; 48]).is_err());
+        assert!(ecdsa_p384_pubkey_from_scalar(&[0xffu8; 48]).is_err());
+        let mut one = [0u8; 48];
+        one[47] = 1;
+        assert!(ecdsa_p384_pubkey_from_scalar(&one).is_ok());
     }
 }
 

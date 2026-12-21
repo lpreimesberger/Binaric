@@ -1,10 +1,10 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    eval_carry_bedrock, eval_chan_typed, eval_total_close, eval_v019a_bedrock, eval_v019b_bedrock,
-    host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn,
-    HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker,
-    TraceRecord, Value,
+    eval_carry_bedrock, eval_chan_typed, eval_tls_accept_with_key, eval_total_close,
+    eval_v019a_bedrock, eval_v019b_bedrock, host_unit, make_chan_sum, make_child_wait_sum,
+    resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult, InterpError, RunCx,
+    SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
@@ -207,6 +207,16 @@ pub enum BedrockExtOp {
     KeyReleaseHmacSha512 = 176,
     KeyReleaseMlKem1024 = 177,
     KeyReleaseKdfSecret = 178,
+    /// v0.20a (`179..=185`): `keygen_ecdsa_p384`, `sign_ecdsa_p384`, `verify_ecdsa_p384`,
+    /// `key_destroy_ecdsa_p384/2`, `key_open_ecdsa_p384`, `key_release_ecdsa_p384/2`,
+    /// `tls_accept_with_key`.
+    KeygenEcdsaP384 = 179,
+    SignEcdsaP384 = 180,
+    VerifyEcdsaP384 = 181,
+    KeyDestroyEcdsaP384 = 182,
+    KeyOpenEcdsaP384 = 183,
+    KeyReleaseEcdsaP384 = 184,
+    TlsAcceptWithKey = 185,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -406,6 +416,13 @@ impl BedrockExtOp {
             176 => Some(Self::KeyReleaseHmacSha512),
             177 => Some(Self::KeyReleaseMlKem1024),
             178 => Some(Self::KeyReleaseKdfSecret),
+            179 => Some(Self::KeygenEcdsaP384),
+            180 => Some(Self::SignEcdsaP384),
+            181 => Some(Self::VerifyEcdsaP384),
+            182 => Some(Self::KeyDestroyEcdsaP384),
+            183 => Some(Self::KeyOpenEcdsaP384),
+            184 => Some(Self::KeyReleaseEcdsaP384),
+            185 => Some(Self::TlsAcceptWithKey),
             _ => None,
         }
     }
@@ -525,6 +542,13 @@ impl BedrockExtOp {
             BedrockId::KeyRelease(KeyAlg::HmacSha512) => Some(Self::KeyReleaseHmacSha512),
             BedrockId::KeyRelease(KeyAlg::MlKem1024) => Some(Self::KeyReleaseMlKem1024),
             BedrockId::KeyRelease(KeyAlg::KdfSecret) => Some(Self::KeyReleaseKdfSecret),
+            BedrockId::KeygenEcdsaP384 => Some(Self::KeygenEcdsaP384),
+            BedrockId::SignEcdsaP384 => Some(Self::SignEcdsaP384),
+            BedrockId::VerifyEcdsaP384 => Some(Self::VerifyEcdsaP384),
+            BedrockId::KeyDestroyEcdsaP384 => Some(Self::KeyDestroyEcdsaP384),
+            BedrockId::KeyOpen(KeyAlg::EcdsaP384) => Some(Self::KeyOpenEcdsaP384),
+            BedrockId::KeyRelease(KeyAlg::EcdsaP384) => Some(Self::KeyReleaseEcdsaP384),
+            BedrockId::TlsAcceptWithKey => Some(Self::TlsAcceptWithKey),
             _ => None,
         }
     }
@@ -674,6 +698,13 @@ impl BedrockExtOp {
             Self::KeyReleaseHmacSha512 => BedrockId::KeyRelease(KeyAlg::HmacSha512),
             Self::KeyReleaseMlKem1024 => BedrockId::KeyRelease(KeyAlg::MlKem1024),
             Self::KeyReleaseKdfSecret => BedrockId::KeyRelease(KeyAlg::KdfSecret),
+            Self::KeygenEcdsaP384 => BedrockId::KeygenEcdsaP384,
+            Self::SignEcdsaP384 => BedrockId::SignEcdsaP384,
+            Self::VerifyEcdsaP384 => BedrockId::VerifyEcdsaP384,
+            Self::KeyDestroyEcdsaP384 => BedrockId::KeyDestroyEcdsaP384,
+            Self::KeyOpenEcdsaP384 => BedrockId::KeyOpen(KeyAlg::EcdsaP384),
+            Self::KeyReleaseEcdsaP384 => BedrockId::KeyRelease(KeyAlg::EcdsaP384),
+            Self::TlsAcceptWithKey => BedrockId::TlsAcceptWithKey,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4889,7 +4920,11 @@ fn exec_vm_bedrock_ext(
         | BedrockId::HkdfSha384DeriveAes256Gcm
         | BedrockId::HkdfSha384DeriveHmacSha384
         | BedrockId::HkdfSha512DeriveHmacSha512
-        | BedrockId::HkdfSha384DeriveKdfSecret => {
+        | BedrockId::HkdfSha384DeriveKdfSecret
+        | BedrockId::KeygenEcdsaP384
+        | BedrockId::SignEcdsaP384
+        | BedrockId::VerifyEcdsaP384
+        | BedrockId::KeyDestroyEcdsaP384 => {
             let args = inputs
                 .iter()
                 .map(|&r| read_reg(regs, r, image, pc))
@@ -4907,6 +4942,17 @@ fn exec_vm_bedrock_ext(
                 .map(|&r| read_reg(regs, r, image, pc))
                 .collect::<Result<Vec<_>, _>>()?;
             let outs = eval_v019b_bedrock(bid, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
+        }
+        BedrockId::TlsAcceptWithKey => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_tls_accept_with_key(&args, host, tracker)
                 .map_err(|e| vm_err_from_interp(image, pc, e))?;
             for (&dst, val) in outputs.iter().zip(outs) {
                 write_reg(regs, dst, val, image, pc)?;

@@ -2584,6 +2584,36 @@ impl HostEnv for OsHost {
         })
     }
 
+    fn tls_accept_with_key(
+        &mut self,
+        conn_tok: u64,
+        key_tok: u64,
+        chain_pem: &[u8],
+        new_tok: u64,
+    ) -> (bool, i64) {
+        // A Conn error (EBADF / EBUSY) wins over key and PEM errors, as for `tls_accept`.
+        if !self.conns.contains_key(&conn_tok) {
+            return (false, 9);
+        }
+        if self.conn_busy(conn_tok) {
+            return (false, 16);
+        }
+        let signer = match self.crypto_vault.ecdsa_p384_signer(key_tok) {
+            Ok((_, s)) => s,
+            Err(e) => return (false, e),
+        };
+        let ident = match binaric_crypto_rt::tls::SealedP384Identity::new(chain_pem, signer) {
+            Ok(i) => i,
+            Err(e) => return (false, e),
+        };
+        // The signing handle is revoked as soon as the handshake ends, success or not: the
+        // session then keeps no reference that could outlive the key (TLS 1.3 servers sign
+        // only `CertificateVerify`).
+        let r = self.tls_start(conn_tok, new_tok, |_| TlsSession::server(ident.config()));
+        ident.revoke();
+        r
+    }
+
     fn tls_read(&mut self, tls_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {
         if max_len < 0 {
             return (false, Vec::new(), 22);
@@ -2898,6 +2928,20 @@ impl HostEnv for OsHost {
             HKDF_SHA384_KDF_SECRET => v.hkdf_sha384_derive_kdf_secret(src_tok, new_tok, salt, info),
             _ => Err(22),
         })
+    }
+
+    fn crypto_keygen_ecdsa_p384(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.keygen_ecdsa_p384(new_tok) {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_ecdsa_p384(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.sign_ecdsa_p384(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
     }
 
     fn crypto_key_open(

@@ -220,6 +220,8 @@ pub enum KeyAlg {
     MlKem1024,
     /// v0.19a.
     KdfSecret,
+    /// v0.20a.
+    EcdsaP384,
 }
 
 /// v0.11: the kind of cap a carrying channel moves; the discriminant is its index in wire
@@ -316,6 +318,14 @@ pub const OP_V019A_LAST: u8 = 162;
 pub const OP_V019B_FIRST: u8 = 163;
 /// Last v0.19b op (inclusive).
 pub const OP_V019B_LAST: u8 = 178;
+/// v0.20a ECDSA P-384 and sealed-key TLS, ops `179..=185` (`keygen_ecdsa_p384`,
+/// `sign_ecdsa_p384`, `verify_ecdsa_p384`, `key_destroy_ecdsa_p384/2`, `key_open_ecdsa_p384`,
+/// `key_release_ecdsa_p384/2`, `tls_accept_with_key`). This VM validates them (arity, effect,
+/// sum shapes) and answers `ENOSYS` (38) with the right output shape at run time; it never
+/// holds key material and never signs.
+pub const OP_V020A_FIRST: u8 = 179;
+/// Last v0.20a op (inclusive).
+pub const OP_V020A_LAST: u8 = 185;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -458,6 +468,7 @@ impl ResourceId {
             (1, 5) => Ok(Self::Key(KeyAlg::HmacSha512)),
             (1, 6) => Ok(Self::Key(KeyAlg::MlKem1024)),
             (1, 7) => Ok(Self::Key(KeyAlg::KdfSecret)),
+            (1, 8) => Ok(Self::Key(KeyAlg::EcdsaP384)),
             (2, n) if n <= u8::MAX as u16 => Ok(Self::Pin(n as u8)),
             (3, n) if n <= u8::MAX as u16 => Ok(Self::Pwm(n as u8)),
             (4, n) if n <= u8::MAX as u16 => Ok(Self::I2c(n as u8)),
@@ -5801,6 +5812,41 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_CRYPTO,
             sum: ExtSumSpec::None,
         },
+        // v0.20a keygen_ecdsa_p384 / key_open_ecdsa_p384: `-> (Cap, Sum[(Cap<Key>, Bytes), (I64)])`.
+        179 | 183 => BedrockExtSpec {
+            in_len: if op_byte == 179 { 1 } else { 2 },
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::OpenWithBytes(ResourceId::Key(KeyAlg::EcdsaP384)),
+        },
+        // sign_ecdsa_p384: `(Cap<Key>, Bytes) -> (Cap<Key>, Bool, Bytes, I64)`.
+        180 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        // verify_ecdsa_p384: `(Bytes, Bytes, Bytes) -> (Bool)`.
+        181 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 1,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        // key_destroy_ecdsa_p384/2, key_release_ecdsa_p384/2: `(Cap<Key>) -> (Bool, I64)`.
+        182 | 184 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        // tls_accept_with_key: `(Cap<Conn>, Cap<Key>, Bytes) -> (Cap<Conn>, Cap<Key>, Sum[(Cap<Tls>), (I64)])`.
+        185 => BedrockExtSpec {
+            in_len: 3,
+            out_len: 3,
+            effect: EFFECT_NET | EFFECT_CRYPTO,
+            sum: ExtSumSpec::Open(ResourceId::Tls),
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -9043,6 +9089,130 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                     out_regs[1],
                     SlotVal::I64(ERRNO_ENOSYS),
                 )?;
+            }
+        }
+        OP_V020A_FIRST..=OP_V020A_LAST => {
+            // The VM holds no key material and no TLS: every v0.20a op answers `ENOSYS` with
+            // the contract's output shape (caps handed back; destroy / release free the cap).
+            let key_res = ResourceId::Key(KeyAlg::EcdsaP384);
+            match op_byte {
+                179 | 183 => {
+                    let in_res = if op_byte == 179 {
+                        ResourceId::KeyRng
+                    } else {
+                        ResourceId::KeyStore
+                    };
+                    let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], in_res, pc_u32)?;
+                    ledger.require_live(in_res, tok)?;
+                    let field_off =
+                        scratch.alloc_sum_fields(&[SlotVal::I64(ERRNO_ENOSYS)], pc_u32)?;
+                    let sum = SlotVal::Sum {
+                        sum_idx: meta_a as u16,
+                        tag: 1,
+                        field_off,
+                        field_len: 1,
+                    };
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[0],
+                        SlotVal::Cap {
+                            resource: in_res,
+                            token_id: tok,
+                        },
+                    )?;
+                    write_slot(scratch, reg_base, nregs, out_regs[1], sum)?;
+                }
+                180 => {
+                    let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], key_res, pc_u32)?;
+                    ledger.require_live(key_res, tok)?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[0],
+                        SlotVal::Cap {
+                            resource: key_res,
+                            token_id: tok,
+                        },
+                    )?;
+                    write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[2],
+                        SlotVal::ArenaBytes { off: 0, len: 0 },
+                    )?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[3],
+                        SlotVal::I64(ERRNO_ENOSYS),
+                    )?;
+                }
+                181 => {
+                    write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(false))?;
+                }
+                182 | 184 => {
+                    let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], key_res, pc_u32)?;
+                    ledger.require_live(key_res, tok)?;
+                    ledger.destroy_live(key_res, tok)?;
+                    write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(false))?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[1],
+                        SlotVal::I64(ERRNO_ENOSYS),
+                    )?;
+                }
+                _ => {
+                    // 185 tls_accept_with_key: Conn and Key come back, the sum is `Err(ENOSYS)`.
+                    let ctok = read_cap_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        in_regs[0],
+                        ResourceId::Conn,
+                        pc_u32,
+                    )?;
+                    ledger.require_live(ResourceId::Conn, ctok)?;
+                    let ktok =
+                        read_cap_slot(scratch, reg_base, nregs, in_regs[1], key_res, pc_u32)?;
+                    ledger.require_live(key_res, ktok)?;
+                    let field_off =
+                        scratch.alloc_sum_fields(&[SlotVal::I64(ERRNO_ENOSYS)], pc_u32)?;
+                    let sum = SlotVal::Sum {
+                        sum_idx: meta_a as u16,
+                        tag: 1,
+                        field_off,
+                        field_len: 1,
+                    };
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[0],
+                        SlotVal::Cap {
+                            resource: ResourceId::Conn,
+                            token_id: ctok,
+                        },
+                    )?;
+                    write_slot(
+                        scratch,
+                        reg_base,
+                        nregs,
+                        out_regs[1],
+                        SlotVal::Cap {
+                            resource: key_res,
+                            token_id: ktok,
+                        },
+                    )?;
+                    write_slot(scratch, reg_base, nregs, out_regs[2], sum)?;
+                }
             }
         }
         OP_FS_STAT_V2 => {

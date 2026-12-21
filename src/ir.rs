@@ -61,6 +61,9 @@ pub enum KeyAlg {
     MlKem1024,
     /// v0.19a: opaque sealed IKM / PRK (ML-KEM shared secret or HKDF output).
     KdfSecret,
+    /// v0.20a: ECDSA over NIST P-384 with SHA-384 (`ES384`), WebPKI / ACME interop only.
+    /// 48 B private scalar, 97 B uncompressed SEC1 public key, 96 B raw `r || s` signature.
+    EcdsaP384,
 }
 
 impl KeyAlg {
@@ -73,6 +76,7 @@ impl KeyAlg {
         KeyAlg::HmacSha512,
         KeyAlg::MlKem1024,
         KeyAlg::KdfSecret,
+        KeyAlg::EcdsaP384,
     ];
 
     pub const fn wire_param(&self) -> u16 {
@@ -85,6 +89,7 @@ impl KeyAlg {
             KeyAlg::HmacSha512 => 5,
             KeyAlg::MlKem1024 => 6,
             KeyAlg::KdfSecret => 7,
+            KeyAlg::EcdsaP384 => 8,
         }
     }
 
@@ -98,14 +103,18 @@ impl KeyAlg {
             5 => Some(KeyAlg::HmacSha512),
             6 => Some(KeyAlg::MlKem1024),
             7 => Some(KeyAlg::KdfSecret),
+            8 => Some(KeyAlg::EcdsaP384),
             _ => None,
         }
     }
 
     /// `true` for the algorithms whose `key_open_*` also returns the public key
-    /// (`ml_dsa_87`, `ed25519`, `ml_kem_1024`).
+    /// (`ml_dsa_87`, `ed25519`, `ml_kem_1024`, `ecdsa_p384`).
     pub const fn is_asymmetric(&self) -> bool {
-        matches!(self, KeyAlg::MlDsa87 | KeyAlg::Ed25519 | KeyAlg::MlKem1024)
+        matches!(
+            self,
+            KeyAlg::MlDsa87 | KeyAlg::Ed25519 | KeyAlg::MlKem1024 | KeyAlg::EcdsaP384
+        )
     }
 
     pub const fn name(&self) -> &'static str {
@@ -118,6 +127,7 @@ impl KeyAlg {
             KeyAlg::HmacSha512 => "hmac_sha512",
             KeyAlg::MlKem1024 => "ml_kem_1024",
             KeyAlg::KdfSecret => "kdf_secret",
+            KeyAlg::EcdsaP384 => "ecdsa_p384",
         }
     }
 }
@@ -376,6 +386,7 @@ impl ResourceId {
         ResourceId::Key(KeyAlg::HmacSha512),
         ResourceId::Key(KeyAlg::MlKem1024),
         ResourceId::Key(KeyAlg::KdfSecret),
+        ResourceId::Key(KeyAlg::EcdsaP384),
         ResourceId::TxOf(Carry::Conn),
         ResourceId::TxOf(Carry::Listener),
         ResourceId::TxOf(Carry::File),
@@ -647,6 +658,7 @@ impl ResourceId {
             ResourceId::Key(KeyAlg::HmacSha512) => "key:hmac_sha512",
             ResourceId::Key(KeyAlg::MlKem1024) => "key:ml_kem_1024",
             ResourceId::Key(KeyAlg::KdfSecret) => "key:kdf_secret",
+            ResourceId::Key(KeyAlg::EcdsaP384) => "key:ecdsa_p384",
             ResourceId::TxOf(Carry::Conn) => "tx:conn",
             ResourceId::TxOf(Carry::Listener) => "tx:listener",
             ResourceId::TxOf(Carry::File) => "tx:file",
@@ -716,6 +728,9 @@ impl ResourceId {
             }
             "key:kdf_secret" | "key:kdf-secret" | "key:kdfsecret" => {
                 Some(ResourceId::Key(KeyAlg::KdfSecret))
+            }
+            "key:ecdsa_p384" | "key:ecdsa-p384" | "key:ecdsap384" => {
+                Some(ResourceId::Key(KeyAlg::EcdsaP384))
             }
             other => {
                 let (fam, n) = other.split_once(':')?;
@@ -1856,6 +1871,16 @@ pub enum BedrockId {
     KeyOpen(KeyAlg),
     /// v0.19b `key_release_<alg>/2` (wire ops `171..=178`): `(Cap<Key<alg>>) -> (Bool, I64)`.
     KeyRelease(KeyAlg),
+    /// v0.20a (wire op 179): `keygen_ecdsa_p384`.
+    KeygenEcdsaP384,
+    /// v0.20a (wire op 180): `sign_ecdsa_p384` over SHA-384(msg), raw 96 B `r || s`.
+    SignEcdsaP384,
+    /// v0.20a (wire op 181): `verify_ecdsa_p384`, total (malformed inputs give `false`).
+    VerifyEcdsaP384,
+    /// v0.20a (wire op 182): `key_destroy_ecdsa_p384/2`.
+    KeyDestroyEcdsaP384,
+    /// v0.20a (wire op 185): TLS server handshake with a vault / TPM key, no PEM key on disk.
+    TlsAcceptWithKey,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -1916,6 +1941,20 @@ pub const V019B_BEDROCKS: [BedrockId; 16] = [
     BedrockId::KeyRelease(KeyAlg::HmacSha512),
     BedrockId::KeyRelease(KeyAlg::MlKem1024),
     BedrockId::KeyRelease(KeyAlg::KdfSecret),
+];
+
+/// The v0.20a (narrow ECDSA P-384 + sealed-key TLS) additive bedrocks, wire ops `179..=185`,
+/// appended after [`V019B_BEDROCKS`] in [`BedrockId::ALL`]. `key_open_ecdsa_p384` /
+/// `key_release_ecdsa_p384/2` are the `KeyAlg::EcdsaP384` members of the v0.19b families; their
+/// wire ops are `183` / `184` (the `163..=178` block is not renumbered).
+pub const V020A_BEDROCKS: [BedrockId; 7] = [
+    BedrockId::KeygenEcdsaP384,
+    BedrockId::SignEcdsaP384,
+    BedrockId::VerifyEcdsaP384,
+    BedrockId::KeyDestroyEcdsaP384,
+    BedrockId::KeyOpen(KeyAlg::EcdsaP384),
+    BedrockId::KeyRelease(KeyAlg::EcdsaP384),
+    BedrockId::TlsAcceptWithKey,
 ];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
@@ -2015,7 +2054,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V017_BEDROCKS.len()
     + V018_BEDROCKS.len()
     + V019A_BEDROCKS.len()
-    + V019B_BEDROCKS.len();
+    + V019B_BEDROCKS.len()
+    + V020A_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2075,6 +2115,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V019B_BEDROCKS[v19b];
         i += 1;
         v19b += 1;
+    }
+    let mut v20a = 0;
+    while v20a < V020A_BEDROCKS.len() {
+        out[i] = V020A_BEDROCKS[v20a];
+        i += 1;
+        v20a += 1;
     }
     out
 }
@@ -2204,6 +2250,7 @@ impl BedrockId {
             BedrockId::KeyOpen(KeyAlg::HmacSha512) => "key_open_hmac_sha512",
             BedrockId::KeyOpen(KeyAlg::MlKem1024) => "key_open_ml_kem_1024",
             BedrockId::KeyOpen(KeyAlg::KdfSecret) => "key_open_kdf_secret",
+            BedrockId::KeyOpen(KeyAlg::EcdsaP384) => "key_open_ecdsa_p384",
             BedrockId::KeyRelease(KeyAlg::MlDsa87) => "key_release_ml_dsa_87/2",
             BedrockId::KeyRelease(KeyAlg::Ed25519) => "key_release_ed25519/2",
             BedrockId::KeyRelease(KeyAlg::Aes256Gcm) => "key_release_aes_256_gcm/2",
@@ -2212,6 +2259,12 @@ impl BedrockId {
             BedrockId::KeyRelease(KeyAlg::HmacSha512) => "key_release_hmac_sha512/2",
             BedrockId::KeyRelease(KeyAlg::MlKem1024) => "key_release_ml_kem_1024/2",
             BedrockId::KeyRelease(KeyAlg::KdfSecret) => "key_release_kdf_secret/2",
+            BedrockId::KeyRelease(KeyAlg::EcdsaP384) => "key_release_ecdsa_p384/2",
+            BedrockId::KeygenEcdsaP384 => "keygen_ecdsa_p384",
+            BedrockId::SignEcdsaP384 => "sign_ecdsa_p384",
+            BedrockId::VerifyEcdsaP384 => "verify_ecdsa_p384",
+            BedrockId::KeyDestroyEcdsaP384 => "key_destroy_ecdsa_p384/2",
+            BedrockId::TlsAcceptWithKey => "tls_accept_with_key",
         }
     }
 
@@ -2352,6 +2405,7 @@ impl BedrockId {
             BedrockId::KeyOpen(KeyAlg::HmacSha512) => "binaric.crypto.key_open_hmac_sha512/1",
             BedrockId::KeyOpen(KeyAlg::MlKem1024) => "binaric.crypto.key_open_ml_kem_1024/1",
             BedrockId::KeyOpen(KeyAlg::KdfSecret) => "binaric.crypto.key_open_kdf_secret/1",
+            BedrockId::KeyOpen(KeyAlg::EcdsaP384) => "binaric.crypto.key_open_ecdsa_p384/1",
             BedrockId::KeyRelease(KeyAlg::MlDsa87) => "binaric.crypto.key_release_ml_dsa_87/2",
             BedrockId::KeyRelease(KeyAlg::Ed25519) => "binaric.crypto.key_release_ed25519/2",
             BedrockId::KeyRelease(KeyAlg::Aes256Gcm) => "binaric.crypto.key_release_aes_256_gcm/2",
@@ -2360,6 +2414,12 @@ impl BedrockId {
             BedrockId::KeyRelease(KeyAlg::HmacSha512) => "binaric.crypto.key_release_hmac_sha512/2",
             BedrockId::KeyRelease(KeyAlg::MlKem1024) => "binaric.crypto.key_release_ml_kem_1024/2",
             BedrockId::KeyRelease(KeyAlg::KdfSecret) => "binaric.crypto.key_release_kdf_secret/2",
+            BedrockId::KeyRelease(KeyAlg::EcdsaP384) => "binaric.crypto.key_release_ecdsa_p384/2",
+            BedrockId::KeygenEcdsaP384 => "binaric.crypto.keygen_ecdsa_p384/1",
+            BedrockId::SignEcdsaP384 => "binaric.crypto.sign_ecdsa_p384/1",
+            BedrockId::VerifyEcdsaP384 => "binaric.crypto.verify_ecdsa_p384/1",
+            BedrockId::KeyDestroyEcdsaP384 => "binaric.crypto.key_destroy_ecdsa_p384/2",
+            BedrockId::TlsAcceptWithKey => "binaric.net.tls_accept_with_key/1",
         }
     }
 
@@ -2632,6 +2692,18 @@ impl BedrockId {
             BedrockId::KeyRelease(alg) => CapLaw::DestroyTotal {
                 target: ResourceId::Key(*alg),
             },
+            BedrockId::KeygenEcdsaP384 => CapLaw::MintDerived {
+                parent: ResourceId::KeyRng,
+                child: Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
+            },
+            BedrockId::SignEcdsaP384 | BedrockId::VerifyEcdsaP384 => CapLaw::Preserve,
+            BedrockId::KeyDestroyEcdsaP384 => CapLaw::DestroyTotal {
+                target: ResourceId::Key(KeyAlg::EcdsaP384),
+            },
+            BedrockId::TlsAcceptWithKey => CapLaw::MintDerived {
+                parent: ResourceId::Conn,
+                child: Type::Cap(ResourceId::Tls),
+            },
         }
     }
 
@@ -2825,6 +2897,19 @@ impl BedrockId {
             ],
             BedrockId::KeyOpen(_) => vec![Type::Cap(ResourceId::KeyStore), Type::Str],
             BedrockId::KeyRelease(alg) => vec![Type::Cap(ResourceId::Key(*alg))],
+            BedrockId::KeygenEcdsaP384 => vec![Type::Cap(ResourceId::KeyRng)],
+            BedrockId::SignEcdsaP384 => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)), Type::Bytes]
+            }
+            BedrockId::VerifyEcdsaP384 => vec![Type::Bytes, Type::Bytes, Type::Bytes],
+            BedrockId::KeyDestroyEcdsaP384 => {
+                vec![Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384))]
+            }
+            BedrockId::TlsAcceptWithKey => vec![
+                Type::Cap(ResourceId::Conn),
+                Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
+                Type::Bytes,
+            ],
         }
     }
 
@@ -3166,6 +3251,23 @@ impl BedrockId {
                 },
             ],
             BedrockId::KeyRelease(_) => vec![Type::Bool, Type::I64],
+            BedrockId::KeygenEcdsaP384 => vec![
+                Type::Cap(ResourceId::KeyRng),
+                open_pk_sum(ResourceId::Key(KeyAlg::EcdsaP384)),
+            ],
+            BedrockId::SignEcdsaP384 => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::VerifyEcdsaP384 => vec![Type::Bool],
+            BedrockId::KeyDestroyEcdsaP384 => vec![Type::Bool, Type::I64],
+            BedrockId::TlsAcceptWithKey => vec![
+                Type::Cap(ResourceId::Conn),
+                Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
+                open_sum(ResourceId::Tls),
+            ],
         }
     }
 
@@ -3251,11 +3353,16 @@ impl BedrockId {
             | BedrockId::HkdfSha512DeriveHmacSha512
             | BedrockId::HkdfSha384DeriveKdfSecret
             | BedrockId::KeyOpen(_)
-            | BedrockId::KeyRelease(_) => EffectMask::CRYPTO,
+            | BedrockId::KeyRelease(_)
+            | BedrockId::KeygenEcdsaP384
+            | BedrockId::SignEcdsaP384
+            | BedrockId::VerifyEcdsaP384
+            | BedrockId::KeyDestroyEcdsaP384 => EffectMask::CRYPTO,
             BedrockId::OtaApply => EffectMask::HW,
             // Sealed TLS: network I/O and cryptography both.
             BedrockId::TlsConnect
             | BedrockId::TlsAccept
+            | BedrockId::TlsAcceptWithKey
             | BedrockId::TlsRead
             | BedrockId::TlsWrite
             | BedrockId::TlsClose => EffectMask(EffectMask::NET.0 | EffectMask::CRYPTO.0),
@@ -3316,7 +3423,7 @@ impl BedrockId {
 /// ALLOWLIST over `binaric.crypto.*`: a crypto contract is admitted only if it belongs to a CNSA
 /// 2.0 family (SHA-384/512, HMAC-SHA-384/512, ML-DSA-87, ML-KEM-1024, KDF secrets / HKDF-SHA-384/512,
 /// AES-256-GCM, `random_bytes`) and names no legacy primitive. Anything else under
-/// `binaric.crypto.` (today `sha256`, `hmac_sha256*`, `ed25519*`; tomorrow any new non-CNSA
+/// `binaric.crypto.` (today `sha256`, `hmac_sha256*`, `ed25519*`, `ecdsa_p384*`; tomorrow any new non-CNSA
 /// algorithm) is rejected, so the profile fails closed. Non-crypto contracts are out of scope
 /// (TLS negotiation is governed by the host rustls policy, SEALED_KEYS_v0.19.md section 4.4).
 pub fn cnsa2_rejects_contract(contract_id: &str) -> bool {
@@ -3332,6 +3439,12 @@ pub fn cnsa2_rejects_contract(contract_id: &str) -> bool {
         "random_bytes",
     ];
     const LEGACY: &[&str] = &["sha256", "ed25519"];
+    // v0.20a: `tls_accept_with_key` lives under `binaric.net.*` (outside the crypto allowlist
+    // scope) but its key type is ECDSA P-384, which is not a CNSA 2.0 algorithm: reject it by
+    // name so the profile cannot be bypassed through the TLS door.
+    if contract_id == "binaric.net.tls_accept_with_key/1" {
+        return true;
+    }
     let Some(name) = contract_id.strip_prefix("binaric.crypto.") else {
         return false;
     };

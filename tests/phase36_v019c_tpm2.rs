@@ -2082,6 +2082,28 @@ fn live_tpm2() {
     assert!(v.verify_mldsa87(&pk, b"live message", &sig));
     v.release_key(4, KEY_ALG_ML_DSA_87).unwrap();
 
+    // v0.20a ECDSA P-384: hw-native only if the chip has P-384 + ECDSA + SHA-384, else sealed.
+    {
+        let (ec, ec_path) = mk("live-ec", "ecdsa_p384", vec![]);
+        let want = if caps.ecdsa_p384_native() {
+            "hw-native"
+        } else {
+            "hw-sealed"
+        };
+        assert_eq!(ec.tier, want, "ecdsa_p384 tier vs capability");
+        eprintln!("live: ecdsa_p384 tier {} (capability says {want})", ec.tier);
+        v.configure_slot("live-ec", &format!("{backend}?blob={ec_path}"))
+            .unwrap();
+        let pk = v.key_open(9, 8, "live-ec").unwrap();
+        assert_eq!(pk.len(), 97);
+        assert_eq!(hex(&pk), ec.pubkey_hex.clone().unwrap());
+        let sig = v.sign_ecdsa_p384(9, b"live ecdsa").unwrap();
+        assert_eq!(sig.len(), 96);
+        assert!(v.verify_ecdsa_p384(&pk, b"live ecdsa", &sig));
+        assert!(!v.verify_ecdsa_p384(&pk, b"live ecdsb", &sig));
+        v.release_key(9, 8).unwrap();
+    }
+
     // ML-KEM-1024 (PCR 7 policy): encap, decap, HKDF, AEAD round trip.
     let ek = v.key_open(5, KEY_ALG_ML_KEM_1024, "live-kem").unwrap();
     let ct = v.mlkem1024_encap(6, &ek).unwrap();

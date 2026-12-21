@@ -516,6 +516,21 @@ pub trait HostEnv {
     fn tls_accept(&mut self, _conn_tok: u64, _new_tok: u64) -> (bool, i64) {
         (false, 38)
     }
+    /// v0.20a sealed-key TLS server handshake over `conn_tok`: the identity is the PEM
+    /// certificate chain `chain_pem` plus the ECDSA P-384 key behind `key_tok` (the private key
+    /// never leaves the vault / TPM). Like `tls_accept`: on success session `new_tok` is bound
+    /// to the connection and the `Conn` is busy until the session closes; the key is NOT
+    /// retained by the session. Errors: `EINVAL` 22 (empty / invalid PEM, or the leaf's public
+    /// key is not the key's), `EBADF` 9. Default: `ENOSYS`.
+    fn tls_accept_with_key(
+        &mut self,
+        _conn_tok: u64,
+        _key_tok: u64,
+        _chain_pem: &[u8],
+        _new_tok: u64,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
     /// Up to `max_len` plaintext bytes; `(false, [], errno)` on failure.
     fn tls_read(&mut self, _tls_tok: u64, _max_len: i64) -> (bool, Vec<u8>, i64) {
         (false, Vec::new(), 38)
@@ -645,6 +660,17 @@ pub trait HostEnv {
         _info: &[u8],
     ) -> (bool, i64) {
         (false, 38)
+    }
+    // ---- v0.20a ECDSA P-384 (ES384): 97 B SEC1 public keys, 96 B raw `r || s` signatures.
+    fn crypto_keygen_ecdsa_p384(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    fn crypto_sign_ecdsa_p384(&mut self, _key_tok: u64, _msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    /// Pure and total: malformed inputs are `false`.
+    fn crypto_verify_ecdsa_p384(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        binaric_crypto_rt::ecdsa_p384_verify(pk, msg, sig)
     }
     /// v0.19b `key_open_<alg>`: opens the configured slot `slot` as algorithm `alg` into the
     /// new handle `new_tok`; `(ok, public key (asymmetric algs, else empty), errno)`. Errno per
@@ -3230,6 +3256,20 @@ impl HostEnv for RecordingHost {
             HKDF_SHA384_KDF_SECRET => v.hkdf_sha384_derive_kdf_secret(src_tok, new_tok, salt, info),
             _ => Err(22),
         })
+    }
+
+    fn crypto_keygen_ecdsa_p384(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.keygen_ecdsa_p384(new_tok) {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_ecdsa_p384(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.sign_ecdsa_p384(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
     }
 
     fn crypto_key_open(
@@ -6963,10 +7003,15 @@ fn eval_bedrock_call(
         | BedrockId::HkdfSha384DeriveAes256Gcm
         | BedrockId::HkdfSha384DeriveHmacSha384
         | BedrockId::HkdfSha512DeriveHmacSha512
-        | BedrockId::HkdfSha384DeriveKdfSecret => eval_v019a_bedrock(id, inputs, host, tracker),
+        | BedrockId::HkdfSha384DeriveKdfSecret
+        | BedrockId::KeygenEcdsaP384
+        | BedrockId::SignEcdsaP384
+        | BedrockId::VerifyEcdsaP384
+        | BedrockId::KeyDestroyEcdsaP384 => eval_v019a_bedrock(id, inputs, host, tracker),
         BedrockId::KeyOpen(_) | BedrockId::KeyRelease(_) => {
             eval_v019b_bedrock(id, inputs, host, tracker)
         }
+        BedrockId::TlsAcceptWithKey => eval_tls_accept_with_key(inputs, host, tracker),
     }
 }
 
@@ -7028,6 +7073,44 @@ pub fn eval_v019b_bedrock(
             other.name()
         ))),
     }
+}
+
+/// v0.20a `tls_accept_with_key`, shared by the interpreter and the BIRC VM. Both the `Conn` and
+/// the `Key<EcdsaP384>` caps come back on every path; the session holds no reference to the key.
+pub fn eval_tls_accept_with_key(
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let name = BedrockId::TlsAcceptWithKey.name();
+    if inputs.len() != 3 {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected 3 inputs, got {}",
+            inputs.len()
+        )));
+    }
+    let key_res = ResourceId::Key(KeyAlg::EcdsaP384);
+    let ctok = extract_cap(&inputs[0], ResourceId::Conn, name)?;
+    tracker.require_live(ResourceId::Conn, ctok)?;
+    let ktok = extract_cap(&inputs[1], key_res.clone(), name)?;
+    tracker.require_live(key_res.clone(), ktok)?;
+    let chain = extract_bytes(&inputs[2], name, 2)?;
+    let ttok = tracker.alloc_id();
+    let (ok, err) = host.tls_accept_with_key(ctok, ktok, chain, ttok);
+    if ok {
+        tracker.mint_live(ResourceId::Tls, ttok);
+    }
+    Ok(vec![
+        Value::Cap {
+            resource: ResourceId::Conn,
+            token_id: ctok,
+        },
+        Value::Cap {
+            resource: key_res,
+            token_id: ktok,
+        },
+        make_mint_sum(ResourceId::Tls, ok, ttok, None, err),
+    ])
 }
 
 /// The v0.19a (CNSA 2.0 primitives) bedrocks, shared by the interpreter and the BIRC VM so the
@@ -7147,14 +7230,76 @@ pub fn eval_v019a_bedrock(
                 Value::Bool(valid),
             ])
         }
+        // v0.20a ECDSA P-384.
+        BedrockId::KeygenEcdsaP384 => {
+            let name = id.name();
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 1 input"
+                )));
+            }
+            let rtok = extract_cap(&inputs[0], ResourceId::KeyRng, name)?;
+            tracker.require_live(ResourceId::KeyRng, rtok)?;
+            let ktok = tracker.alloc_id();
+            let (ok, pk, err) = host.crypto_keygen_ecdsa_p384(rtok, ktok);
+            let child_res = ResourceId::Key(KeyAlg::EcdsaP384);
+            if ok {
+                tracker.mint_live(child_res.clone(), ktok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyRng,
+                    token_id: rtok,
+                },
+                make_mint_pk_sum(child_res, ok, ktok, pk, err),
+            ])
+        }
+        BedrockId::SignEcdsaP384 => {
+            let name = id.name();
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 2 inputs"
+                )));
+            }
+            let key_res = ResourceId::Key(KeyAlg::EcdsaP384);
+            let ktok = extract_cap(&inputs[0], key_res.clone(), name)?;
+            tracker.require_live(key_res.clone(), ktok)?;
+            let msg = extract_bytes(&inputs[1], name, 1)?;
+            let (ok, sig, err) = host.crypto_sign_ecdsa_p384(ktok, msg);
+            Ok(vec![
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(sig),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::VerifyEcdsaP384 => {
+            let name = id.name();
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 3 inputs"
+                )));
+            }
+            let pk = extract_bytes(&inputs[0], name, 0)?;
+            let msg = extract_bytes(&inputs[1], name, 1)?;
+            let sig = extract_bytes(&inputs[2], name, 2)?;
+            Ok(vec![Value::Bool(
+                host.crypto_verify_ecdsa_p384(pk, msg, sig),
+            )])
+        }
         BedrockId::KeyDestroyHmacSha384
         | BedrockId::KeyDestroyHmacSha512
         | BedrockId::KeyDestroyMlKem1024
-        | BedrockId::KeyDestroyKdfSecret => {
+        | BedrockId::KeyDestroyKdfSecret
+        | BedrockId::KeyDestroyEcdsaP384 => {
             let alg = match id {
                 BedrockId::KeyDestroyHmacSha384 => KeyAlg::HmacSha384,
                 BedrockId::KeyDestroyHmacSha512 => KeyAlg::HmacSha512,
                 BedrockId::KeyDestroyMlKem1024 => KeyAlg::MlKem1024,
+                BedrockId::KeyDestroyEcdsaP384 => KeyAlg::EcdsaP384,
                 _ => KeyAlg::KdfSecret,
             };
             eval_destroy_total(ResourceId::Key(alg), id.name(), inputs, host, tracker)

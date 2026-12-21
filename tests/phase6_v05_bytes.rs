@@ -163,6 +163,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
             binaric::ir::KeyAlg::HmacSha512 => binaric_embed::KeyAlg::HmacSha512,
             binaric::ir::KeyAlg::MlKem1024 => binaric_embed::KeyAlg::MlKem1024,
             binaric::ir::KeyAlg::KdfSecret => binaric_embed::KeyAlg::KdfSecret,
+            binaric::ir::KeyAlg::EcdsaP384 => binaric_embed::KeyAlg::EcdsaP384,
         }),
         ResourceId::Pin(n) => EmbedResourceId::Pin(u8::try_from(n).expect("embed pins are u8")),
         ResourceId::Pwm(n) => {
@@ -237,6 +238,7 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
             binaric_embed::KeyAlg::HmacSha512 => binaric::ir::KeyAlg::HmacSha512,
             binaric_embed::KeyAlg::MlKem1024 => binaric::ir::KeyAlg::MlKem1024,
             binaric_embed::KeyAlg::KdfSecret => binaric::ir::KeyAlg::KdfSecret,
+            binaric_embed::KeyAlg::EcdsaP384 => binaric::ir::KeyAlg::EcdsaP384,
         }),
         EmbedResourceId::Pin(n) => ResourceId::Pin(u16::from(n)),
         EmbedResourceId::Pwm(n) => ResourceId::Pwm(u16::from(n)),

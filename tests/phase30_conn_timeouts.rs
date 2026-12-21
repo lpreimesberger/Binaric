@@ -227,7 +227,7 @@ fn contract_table_and_sexpr_roundtrip() {
         BedrockExtOp::from_bedrock_id(BedrockId::ConnSetTimeouts).unwrap() as u8,
         141
     );
-    assert!(BedrockExtOp::from_u8(179).is_none());
+    assert!(BedrockExtOp::from_u8(186).is_none());
 
     let c1 = commit(SET_TIMEOUTS_DIRECT);
     let printed = print_program(&c1.program);

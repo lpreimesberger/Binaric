@@ -244,6 +244,7 @@ extern void binaric_entry(int64_t *args_i64, const void **args_str, int64_t *out
 #define BINARIC_RES_KEY_MLKEM1024 34
 #define BINARIC_RES_KEY_KDF_SECRET 35
 #define BINARIC_RES_KEYSTORE 36
+#define BINARIC_RES_KEY_ECDSA_P384 37
 
 /* v0.19b: set once any --key-slot / --key-policy / --allow-keystore host flag was parsed. The
  * generated main refuses to start a program whose entry wants (cap keystore) otherwise. */
@@ -254,6 +255,7 @@ int binaric_keystore_granted(void) { return g_keystore_granted; }
 static __attribute__((unused)) int binaric_key_res_of_alg(int64_t alg) {
     if (alg >= 0 && alg <= 3) { return BINARIC_RES_KEY_MLDSA87 + (int)alg; }
     if (alg >= 4 && alg <= 7) { return BINARIC_RES_KEY_HMAC_SHA384 + (int)(alg - 4); }
+    if (alg == 8) { return BINARIC_RES_KEY_ECDSA_P384; }
     return -1;
 }
 
@@ -265,6 +267,7 @@ static __attribute__((unused)) int binaric_key_alg_of_res(int64_t res) {
     if (res >= BINARIC_RES_KEY_HMAC_SHA384 && res <= BINARIC_RES_KEY_KDF_SECRET) {
         return 4 + (int)(res - BINARIC_RES_KEY_HMAC_SHA384);
     }
+    if (res == BINARIC_RES_KEY_ECDSA_P384) { return 8; }
     return -1;
 }
 
@@ -309,6 +312,10 @@ extern int32_t binaric_rt_key_load_policy(const uint8_t *path_ptr, size_t path_l
 extern int32_t binaric_rt_key_open(uint16_t alg, uint64_t tok, const uint8_t *slot_ptr, size_t slot_len, uint8_t **pk_out, size_t *pk_len);
 extern int32_t binaric_rt_tls_connect(uint64_t tok, int32_t fd, const uint8_t *sni_ptr, size_t sni_len);
 extern int32_t binaric_rt_tls_accept(uint64_t tok, int32_t fd);
+extern int32_t binaric_rt_keygen_ecdsa_p384(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
+extern int32_t binaric_rt_sign_ecdsa_p384(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
+extern int64_t binaric_rt_verify_ecdsa_p384(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *sig_ptr, size_t sig_len);
+extern int32_t binaric_rt_tls_accept_with_key(uint64_t tok, int32_t fd, uint64_t key_tok, const uint8_t *pem_ptr, size_t pem_len);
 extern int32_t binaric_rt_tls_read(uint64_t tok, int32_t fd, int64_t max_len, uint8_t **out_ptr, size_t *out_len);
 extern int32_t binaric_rt_tls_write(uint64_t tok, int32_t fd, const uint8_t *data_ptr, size_t data_len, int64_t *out_written);
 extern int32_t binaric_rt_tls_close(uint64_t tok, int32_t fd);
@@ -3251,6 +3258,68 @@ int64_t binaric_crypto_verify_ed25519(const BinaricBytes *pk, const BinaricBytes
     return binaric_rt_verify_ed25519(pk_ptr, pk_len, msg_ptr, msg_len, sig_ptr, sig_len);
 }
 
+/* ---- v0.20a ECDSA P-384 (ES384): 97 B SEC1 public keys, 96 B raw r||s signatures ------------ */
+
+int64_t binaric_crypto_keygen_ecdsa_p384(int64_t rtok, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_KEY_RNG, rtok);
+    int64_t ktok = binaric_cap_mint_derived(BINARIC_RES_KEY_ECDSA_P384, -1, NULL);
+    if (ktok < 0) {
+        *out_sum = binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, 12);
+        return rtok;
+    }
+    uint8_t *pk_raw = NULL;
+    size_t pk_len = 0u;
+    int32_t rc = binaric_rt_keygen_ecdsa_p384((uint64_t)ktok, &pk_raw, &pk_len);
+    if (rc != 0) {
+        binaric_cap_release_slot(BINARIC_RES_KEY_ECDSA_P384, ktok);
+        if (pk_raw) { binaric_rt_free(pk_raw, pk_len); }
+        *out_sum = binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, (int64_t)rc);
+        return rtok;
+    }
+    int copy_err = 0;
+    const BinaricBytes *pk = binaric_bytes_from_rt_buf(pk_raw, pk_len, &copy_err);
+    if (copy_err != 0) {
+        binaric_rt_key_destroy((uint64_t)ktok, 8u);
+        binaric_cap_release_slot(BINARIC_RES_KEY_ECDSA_P384, ktok);
+        *out_sum = binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, (int64_t)copy_err);
+        return rtok;
+    }
+    *out_sum = binaric_make_mint_pk_sum(1, ktok, pk, 0);
+    return rtok;
+}
+
+int64_t binaric_crypto_sign_ecdsa_p384(int64_t ktok, const BinaricBytes *msg, int64_t *out_ok, const BinaricBytes **out_sig, int64_t *out_err) {
+    binaric_cap_require(BINARIC_RES_KEY_ECDSA_P384, ktok);
+    if (msg && msg->len < 0) { *out_ok = 0; *out_sig = &g_empty_bytes; *out_err = 22; return ktok; }
+    size_t msg_len = 0u;
+    const uint8_t *msg_ptr = binaric_crypto_bytes_ptr(msg, &msg_len);
+    uint8_t *raw = NULL;
+    size_t raw_len = 0u;
+    int32_t rc = binaric_rt_sign_ecdsa_p384((uint64_t)ktok, msg_ptr, msg_len, &raw, &raw_len);
+    if (rc != 0) {
+        if (raw) { binaric_rt_free(raw, raw_len); }
+        *out_ok = 0; *out_sig = &g_empty_bytes; *out_err = (int64_t)rc;
+        return ktok;
+    }
+    int copy_err = 0;
+    const BinaricBytes *sig = binaric_bytes_from_rt_buf(raw, raw_len, &copy_err);
+    if (copy_err != 0) {
+        *out_ok = 0; *out_sig = &g_empty_bytes; *out_err = (int64_t)copy_err;
+        return ktok;
+    }
+    *out_ok = 1; *out_sig = sig; *out_err = 0;
+    return ktok;
+}
+
+int64_t binaric_crypto_verify_ecdsa_p384(const BinaricBytes *pk, const BinaricBytes *msg, const BinaricBytes *sig) {
+    if ((pk && pk->len < 0) || (msg && msg->len < 0) || (sig && sig->len < 0)) { return 0; }
+    size_t pk_len = 0u, msg_len = 0u, sig_len = 0u;
+    const uint8_t *pk_ptr = binaric_crypto_bytes_ptr(pk, &pk_len);
+    const uint8_t *msg_ptr = binaric_crypto_bytes_ptr(msg, &msg_len);
+    const uint8_t *sig_ptr = binaric_crypto_bytes_ptr(sig, &sig_len);
+    return binaric_rt_verify_ecdsa_p384(pk_ptr, pk_len, msg_ptr, msg_len, sig_ptr, sig_len);
+}
+
 int64_t binaric_crypto_keygen_aes256gcm(int64_t rtok, const BinaricSum **out_sum) {
     binaric_cap_require(BINARIC_RES_KEY_RNG, rtok);
     int64_t ktok = binaric_cap_mint_derived(BINARIC_RES_KEY_AES256GCM, -1, NULL);
@@ -3568,7 +3637,7 @@ int64_t binaric_crypto_hkdf_derive(int64_t kind, int64_t stok, const BinaricByte
 int64_t binaric_crypto_key_open(int64_t alg, int64_t stok, const BinaricBytes *slot, const BinaricSum **out_sum) {
     binaric_cap_require(BINARIC_RES_KEYSTORE, stok);
     int res = binaric_key_res_of_alg(alg);
-    int asym = (alg == 0 || alg == 1 || alg == 6);
+    int asym = (alg == 0 || alg == 1 || alg == 6 || alg == 8);
     if (res < 0 || (slot && slot->len < 0)) {
         *out_sum = asym ? binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, 22) : binaric_make_mint_sum(0, 0, 0, 0, 22);
         return stok;
@@ -3687,6 +3756,36 @@ int64_t binaric_tls_accept(int64_t ctok, const BinaricSum **out_sum) {
     int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
     if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
     int32_t rc = binaric_rt_tls_accept((uint64_t)ttok, fd);
+    if (rc != 0) {
+        binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
+        *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
+        return ctok;
+    }
+    if (!binaric_tls_link(ctok, ttok)) {
+        binaric_rt_tls_abort((uint64_t)ttok);
+        binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
+        *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 9);
+        return ctok;
+    }
+    *out_sum = binaric_make_mint_sum(1, ttok, 0, 0, 0);
+    return ctok;
+}
+
+/* v0.20a tls_accept_with_key: returns (Conn, Key, Sum[(Tls),(I64)]); both caps come back on every
+ * path. The Tls session keeps no reference to the key (the runtime revokes its signing handle
+ * when the handshake ends). */
+int64_t binaric_tls_accept_with_key(int64_t ctok, int64_t ktok, const BinaricBytes *chain_pem, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_KEY_ECDSA_P384, ktok);
+    int busy = 0;
+    int fd = binaric_cap_get_conn_fd(ctok, &busy);
+    if (busy) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 16); return ctok; }
+    if (fd < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 9); return ctok; }
+    if (chain_pem && chain_pem->len < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 22); return ctok; }
+    size_t pem_len = 0u;
+    const uint8_t *pem_ptr = binaric_crypto_bytes_ptr(chain_pem, &pem_len);
+    int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
+    if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
+    int32_t rc = binaric_rt_tls_accept_with_key((uint64_t)ttok, fd, (uint64_t)ktok, pem_ptr, pem_len);
     if (rc != 0) {
         binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);

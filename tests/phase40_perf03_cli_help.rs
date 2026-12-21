@@ -136,3 +136,65 @@ fn bare_help_does_not_shadow_a_real_file() {
     assert!(!text(&out.stdout).contains("usage: binaric check"));
     assert!(out.status.success(), "{}", text(&out.stderr));
 }
+
+#[test]
+fn nested_subcommand_help_succeeds_without_touching_files() {
+    let dir = TempDir::new();
+    let nested: &[(&[&str], bool)] = &[
+        (&["store", "put"], true),
+        (&["store", "show"], true),
+        (&["store", "propagate"], true),
+        (&["store", "run"], true),
+        (&["store", "list"], true),
+        (&["store", "export"], true),
+        (&["store", "import"], true),
+        (&["store", "--store", ".binaric", "show"], true),
+        (&["cloud", "audit"], true),
+        (&["cloud", "invoke"], true),
+        (&["cloud", "serve"], true),
+        (&["project", "check"], true),
+        (&["project", "test"], true),
+        (&["project", "build"], true),
+        (&["project", "import-dir"], true),
+        (&["bundle", "verify"], true),
+        (&["bundle", "inspect"], true),
+        (&["bundle", "keygen"], true),
+        (&["bundle", "sign"], true),
+        (&["key", "create"], true),
+        (&["key", "info"], true),
+        (&["key", "attest"], true),
+        (&["session", "show"], true),
+        (&["git", "init"], true),
+        (&["ota", "sign"], true),
+        (&["pkg", "get"], false),
+    ];
+    for (prefix, concise) in nested {
+        for flag in ["--help", "-h"] {
+            let mut argv: Vec<&str> = prefix.to_vec();
+            argv.push(flag);
+            let out = bin(dir.0.as_path(), &argv);
+            let (so, se) = (text(&out.stdout), text(&out.stderr));
+            assert!(out.status.success(), "{argv:?}: {so}\n{se}");
+            assert!(!so.trim().is_empty(), "{argv:?}: empty stdout");
+            if *concise {
+                assert!(so.lines().count() < 10, "{argv:?} too verbose:\n{so}");
+            }
+            for s in [&so, &se] {
+                assert!(!s.contains("No such file or directory"), "{argv:?}: {s}");
+                assert!(!s.contains("unknown option"), "{argv:?}: {s}");
+            }
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.0.as_path()).unwrap().count(),
+        0,
+        "nested help must not create files"
+    );
+
+    // Missing file on `store put` prints a concise 1-line usage hint instead of store_help().
+    let out = bin(dir.0.as_path(), &["store", "put"]);
+    assert!(!out.status.success());
+    let se = text(&out.stderr);
+    assert!(se.lines().count() < 5, "{se}");
+    assert!(se.contains("usage: binaric store put"), "{se}");
+}

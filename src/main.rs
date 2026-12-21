@@ -186,14 +186,69 @@ fn sub_error(cmd: &str, got: Option<&str>, subs: &str) -> String {
     }
 }
 
-/// Concise per-command help for commands that take a file or no arguments.
-/// Dispatcher commands (store, cloud, ...) handle `help`/`--help` themselves.
+fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
+    match (cmd, sub) {
+        ("store", "put") => Some("usage: binaric store put <file.sexpr|-> [--name <name>] [--compact] [--store <dir>]"),
+        ("store", "list") => Some("usage: binaric store list [--compact] [--store <dir>]"),
+        ("store", "show") => Some("usage: binaric store show <name|hash> [--graph-json] [--trust <file.bpub.json>]... [--store <dir>] (prints canonical .sexpr by default)"),
+        ("store", "run") => Some("usage: binaric store run <name|hash> [--fuel <n|unlimited>] [--store <dir>] [--] [args...]"),
+        ("store", "propagate") => Some("usage: binaric store propagate (<caller>|--all|--match <glob>) (<old_hash>|<name>@prev) <new> [--only-compatible] [--compact] [--store <dir>]"),
+        ("store", "unbind" | "rm") => Some("usage: binaric store unbind <name> [--store <dir>]"),
+        ("store", "migrate") => Some("usage: binaric store migrate [--compact] [--store <dir>]"),
+        ("store", "upgrade-layout") => Some("usage: binaric store upgrade-layout [--store <dir>]"),
+        ("store", "gc") => Some("usage: binaric store gc [--dry-run] [--prune-history] [--store <dir>]"),
+        ("store", "export") => Some("usage: binaric store export (<name>... | --all) -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]"),
+        ("store", "import") => Some("usage: binaric store import <file.bnr> [--as <ns>] [--trust <file.bpub>]... [--require-signed] [--strict] [--store <dir>]"),
+        ("store", "init-blake3") => Some("usage: binaric store init-blake3 [--store <dir>]"),
+        ("store", "demo-cloud") => Some("usage: binaric store demo-cloud [--store <dir>]"),
+        ("cloud", "demo") => Some("usage: binaric cloud demo"),
+        ("cloud", "init-demo") => Some("usage: binaric cloud init-demo [--store <dir>]"),
+        ("cloud", "audit") => Some("usage: binaric cloud audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>] [--profile <default|cnsa-2.0>]"),
+        ("cloud", "invoke") => Some("usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query k=v] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"),
+        ("cloud", "serve") => Some("usage: binaric cloud serve <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--host <ip>] [--port <p>] [--max-requests <n>] [--secret K=V]... [--clock-ms <ms>]"),
+        ("project", "check") => Some("usage: binaric project check [--path <binaric.json>] [--profile <default|cnsa-2.0>]"),
+        ("project", "test") => Some("usage: binaric project test [--path <binaric.json>]"),
+        ("project", "build") => Some("usage: binaric project build [--target <name> | --all] [--path <binaric.json>]"),
+        ("project", "import-dir") => Some("usage: binaric project import-dir <dir> [--store <dir>]"),
+        ("project", "export-sexpr") => Some("usage: binaric project export-sexpr <out_dir> [--store <dir>]"),
+        ("project", "sbom") => Some("usage: binaric project sbom [--path <binaric.json>] [-o <out.json>]"),
+        ("bundle", "keygen") => Some("usage: binaric bundle keygen [--alg ml-dsa-87|ed25519] -o <prefix>"),
+        ("bundle", "sign") => Some("usage: binaric bundle sign <in.bnr> --key <k.bkey.json|env:VAR|-> [-o <out.bnr>]"),
+        ("bundle", "verify") => Some("usage: binaric bundle verify <file.bnr> [--trust <file.bpub>]... [--require-signed] [--strict] [--profile <default|cnsa-2.0>]"),
+        ("bundle", "inspect") => Some("usage: binaric bundle inspect <file.bnr> [--graph-json] [--sexpr] [--trust <file.bpub>]..."),
+        ("key", "create") => Some("usage: binaric key create --slot <name> --alg <alg> --backend <uri> --out <blob.btpm> [--pcr 0,7]"),
+        ("key", "info") => Some("usage: binaric key info <blob.btpm>"),
+        ("key", "attest") => Some("usage: binaric key attest <blob.btpm> [--backend <uri>]"),
+        ("session", "new") => Some("usage: binaric session new <file.json> <effects> <arg_types> <res_types>"),
+        ("session", "from-demo") => Some("usage: binaric session from-demo <file.json>"),
+        ("session", "show") => Some("usage: binaric session show <file.json> [--graph-json] [--compact]"),
+        ("session", "apply") => Some("usage: binaric session apply <file.json> <op_json> [--compact]"),
+        ("session", "apply-batch") => Some("usage: binaric session apply-batch <file.json> <ops_file|-> [--compact]"),
+        ("session", "inspect") => Some("usage: binaric session inspect <file.json> <hole_id>"),
+        ("session", "run") => Some("usage: binaric session run <file.json> [args...]"),
+        ("git", "init") => Some("usage: binaric git init [--store <dir>]"),
+        ("git", "textconv") => Some("usage: binaric git textconv <file.bnr|file.bin>"),
+        ("ota", "sign") => Some("usage: binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>"),
+        ("ota", "verify") => Some("usage: binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]"),
+        _ => None,
+    }
+}
+
+fn store_sub_usage(sub: &str) -> String {
+    match nested_subcommand_help("store", sub) {
+        Some(u) => format!("{u} (run 'binaric store help' for all commands)"),
+        None => store_help(),
+    }
+}
+
+/// Concise per-command help for commands that take a file or no arguments, plus
+/// nested `--help`/`-h` before `--` on dispatcher commands.
 fn early_help(cmd: &str, rest: &[String]) -> Option<String> {
+    let end = rest
+        .iter()
+        .position(|a| a == "--" || a == "--run")
+        .unwrap_or(rest.len());
     let flag_before_sep = |first_only: bool| {
-        let end = rest
-            .iter()
-            .position(|a| a == "--" || a == "--run")
-            .unwrap_or(rest.len());
         let scan = if first_only {
             &rest[..end.min(1)]
         } else {
@@ -202,6 +257,66 @@ fn early_help(cmd: &str, rest: &[String]) -> Option<String> {
         scan.iter().any(|a| a == "--help" || a == "-h")
     };
     let help_word = || rest.first().is_some_and(|a| a == "help") && !Path::new("help").exists();
+    if matches!(
+        cmd,
+        "store"
+            | "cloud"
+            | "project"
+            | "bundle"
+            | "key"
+            | "session"
+            | "git"
+            | "ota"
+            | "device"
+            | "embed"
+            | "pkg"
+    ) {
+        if !rest[..end].iter().any(|a| a == "--help" || a == "-h") {
+            return None;
+        }
+        // Skip `--store <dir>` / `--store=<dir>` so `store --store .binaric show --help` resolves `show`.
+        let mut sub: Option<&str> = None;
+        let mut idx = 0usize;
+        while idx < end {
+            let a = rest[idx].as_str();
+            if a == "--store" {
+                idx += 2;
+                continue;
+            }
+            if a.starts_with("--store=") {
+                idx += 1;
+                continue;
+            }
+            if a.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            sub = Some(a);
+            break;
+        }
+        if let Some(sub) = sub {
+            if sub != "help" {
+                if let Some(text) = nested_subcommand_help(cmd, sub) {
+                    return Some(text.to_string());
+                }
+            }
+        }
+        let fallback = match cmd {
+            "store" => store_help(),
+            "cloud" => cloud_help(),
+            "project" => project_help(),
+            "bundle" => bundle_help(),
+            "key" => key_help(),
+            "session" => session_help(),
+            "git" => git_help(),
+            "ota" => ota_help(),
+            "device" => "usage: binaric device <check|...> (run 'binaric device help' for details)".to_string(),
+            "embed" => "usage: binaric embed <demo|export|help> ...".to_string(),
+            "pkg" => "usage: binaric pkg <record|catalog-add|catalog-export|import-local|search|get|sync|status|check-update|help> ...".to_string(),
+            _ => unreachable!(),
+        };
+        return Some(fallback);
+    }
     let text: &[&str] = match cmd {
         "check" => &[
             "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...",
@@ -247,8 +362,8 @@ fn early_help(cmd: &str, rest: &[String]) -> Option<String> {
             "  Compare interpreter, BIRC and native backends on built-in programs.",
         ],
         "skill" => &[
-            "usage: binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
-            "  Print the authoring skill guide. Try: --compact --effects io,kv  |  --op <name>  |  --topic <name>.",
+            "usage: binaric skill [--guide] [--compact] [--op <name>[,...]] [--topic <name>[,...]] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
+            "  Print the authoring skill guide. --op/--topic accept repeated or comma-separated names.",
         ],
         _ => return None,
     };
@@ -2976,10 +3091,10 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                     file = Some(pos[i].as_str());
                     i += 1;
                 } else {
-                    return Err(store_help());
+                    return Err(store_sub_usage("put"));
                 }
             }
-            let file = file.ok_or_else(store_help)?;
+            let file = file.ok_or_else(|| store_sub_usage("put"))?;
             let src = if file == "-" {
                 let mut buf = String::new();
                 io::stdin()
@@ -3070,7 +3185,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
         }
         Some("unbind") | Some("rm") => {
             if pos.len() != 2 {
-                return Err(store_help());
+                return Err(store_sub_usage("unbind"));
             }
             let name = &pos[1];
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
@@ -3112,9 +3227,12 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let target = rem.first().copied().ok_or_else(store_help)?;
+            let target = rem
+                .first()
+                .copied()
+                .ok_or_else(|| store_sub_usage("show"))?;
             if rem.len() > 1 {
-                return Err(store_help());
+                return Err(store_sub_usage("show"));
             }
             let trusted = load_trusted_keys(&trust_paths)?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
@@ -3186,7 +3304,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                     i += 1;
                 }
             }
-            let target = target.ok_or_else(store_help)?;
+            let target = target.ok_or_else(|| store_sub_usage("run"))?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
             let hash = store.resolve_name(&target).map_err(|e| e.to_string())?;
             let committed = store.get(hash).map_err(|e| e.to_string())?;
@@ -3257,10 +3375,16 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 if use_all && pattern.is_some() {
                     return Err("cannot combine --all and --match".to_string());
                 }
-                let old_ref = rem.first().copied().ok_or_else(store_help)?;
-                let new_ref = rem.get(1).copied().ok_or_else(store_help)?;
+                let old_ref = rem
+                    .first()
+                    .copied()
+                    .ok_or_else(|| store_sub_usage("propagate"))?;
+                let new_ref = rem
+                    .get(1)
+                    .copied()
+                    .ok_or_else(|| store_sub_usage("propagate"))?;
                 if rem.len() > 2 {
-                    return Err(store_help());
+                    return Err(store_sub_usage("propagate"));
                 }
                 let old_hash = store.resolve_name(old_ref).map_err(|e| e.to_string())?;
                 let new_hash = store.resolve_name(new_ref).map_err(|e| e.to_string())?;
@@ -3315,11 +3439,20 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 }
                 Ok(())
             } else {
-                let caller = rem.first().copied().ok_or_else(store_help)?;
-                let old_ref = rem.get(1).copied().ok_or_else(store_help)?;
-                let new_ref = rem.get(2).copied().ok_or_else(store_help)?;
+                let caller = rem
+                    .first()
+                    .copied()
+                    .ok_or_else(|| store_sub_usage("propagate"))?;
+                let old_ref = rem
+                    .get(1)
+                    .copied()
+                    .ok_or_else(|| store_sub_usage("propagate"))?;
+                let new_ref = rem
+                    .get(2)
+                    .copied()
+                    .ok_or_else(|| store_sub_usage("propagate"))?;
                 if rem.len() > 3 {
-                    return Err(store_help());
+                    return Err(store_sub_usage("propagate"));
                 }
                 let old_hash = store.resolve_name(old_ref).map_err(|e| e.to_string())?;
                 let new_hash = store.resolve_name(new_ref).map_err(|e| e.to_string())?;
@@ -3464,7 +3597,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 return Err("cannot combine --all with explicit root names".to_string());
             }
             if !export_all && root_names.is_empty() {
-                return Err(store_help());
+                return Err(store_sub_usage("export"));
             }
             let out_path = out_path.ok_or_else(|| {
                 "usage: binaric store export (<name>... | --all) -o <out.bnr> [--strip] [--meta <text>] [--store <dir>]"

@@ -93,7 +93,8 @@ pub fn usage() -> String {
      --guide       stable page, inventory, and fixtures (the default)\n\
      --compact     terse authoring card: syntax, laws, one-line op signatures, two fixtures\n\
                    (with --effects, only the ops, resources and fixtures those effects need)\n\
-     --op          signature, cap law, effects and notes for one primop, bedrock (`fs_close/2`),\n\
+     --op          signature, cap law, effects and notes for one or more ops (repeatable/comma-separated),\n\
+     --topic       full section for one or more topics (repeatable/comma-separated),\n\
                    peripheral or typed-channel op; a contract id works too\n\
      --topic       one full section: project, pkg, session, cloud, or key\n\
      --inventory   inventory only\n\
@@ -111,8 +112,16 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut file: Option<String> = None;
     let mut guide = false;
     let mut compact = false;
-    let mut op: Option<String> = None;
-    let mut topic: Option<String> = None;
+    let mut ops: Vec<String> = Vec::new();
+    let mut topics: Vec<String> = Vec::new();
+    let push_csv = |dst: &mut Vec<String>, raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                dst.push(trimmed.to_string());
+            }
+        }
+    };
     let mut inventory = false;
     let mut stamp = false;
     let mut write = false;
@@ -124,25 +133,26 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             "--compact" => compact = true,
             "--op" => {
                 i += 1;
-                op = Some(
-                    args.get(i)
-                        .cloned()
-                        .ok_or_else(|| "usage: --op <name>".to_string())?,
-                );
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "usage: --op <name>".to_string())?;
+                push_csv(&mut ops, raw);
             }
             "--topic" => {
                 i += 1;
-                topic = Some(
-                    args.get(i)
-                        .cloned()
-                        .ok_or_else(|| "usage: --topic <name>".to_string())?,
-                );
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "usage: --topic <name>".to_string())?;
+                push_csv(&mut topics, raw);
             }
             "--inventory" => inventory = true,
             "--stamp" => stamp = true,
             "--write" => write = true,
             "--check" => check = true,
-            "--help" | "-h" => return Err(usage()),
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(());
+            }
             "--effects" => {
                 i += 1;
                 effects = Some(
@@ -163,10 +173,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 effects = Some(other["--effects=".len()..].to_string());
             }
             other if other.starts_with("--op=") => {
-                op = Some(other["--op=".len()..].to_string());
+                push_csv(&mut ops, &other["--op=".len()..]);
             }
             other if other.starts_with("--topic=") => {
-                topic = Some(other["--topic=".len()..].to_string());
+                push_csv(&mut topics, &other["--topic=".len()..]);
             }
             other => return Err(format!("unknown argument {other}\n{}", usage())),
         }
@@ -174,8 +184,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     }
     if !guide
         && !compact
-        && op.is_none()
-        && topic.is_none()
+        && ops.is_empty()
+        && topics.is_empty()
         && !inventory
         && !stamp
         && !write
@@ -192,11 +202,19 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             "--write and --check always use the full inventory; omit --effects".to_string(),
         );
     }
-    if let Some(name) = &op {
-        print_text(&op_markdown(name)?);
+    if !ops.is_empty() {
+        let mut chunks = Vec::with_capacity(ops.len());
+        for name in &ops {
+            chunks.push(op_markdown(name)?);
+        }
+        print_text(&chunks.join("\n"));
     }
-    if let Some(name) = &topic {
-        print_text(&topic_markdown(name)?);
+    if !topics.is_empty() {
+        let mut chunks = Vec::with_capacity(topics.len());
+        for name in &topics {
+            chunks.push(topic_markdown(name)?);
+        }
+        print_text(&chunks.join("\n"));
     }
     if compact {
         print_text(&compact_markdown(filter));
@@ -877,11 +895,9 @@ fn compact_inventory(filter: Option<EffectMask>) -> String {
     for (sig, names) in &groups {
         out.push_str(&format!("{sig}: {}\n", names.join(" ")));
     }
-    out.push_str(
-        "bytes_slice is (b, start, count), count a length. div/rem return (ok, v). buf_new returns (ok, buf).\n",
-    );
+    out.push_str("lt: a<b. bytes_slice(b,start,len). div/rem:(ok,v). buf_new:(ok,buf).\n");
 
-    out.push_str("Bedrock, `(bedrock <name> ..)`, `name in -> out`, grouped by effect; a trailing [..] is a non-preserve cap law:\n");
+    out.push_str("Bedrock, `(bedrock <name> ..)`, `name in -> out`; [..] = non-preserve law:\n");
     let mut by_effect: Vec<(String, Vec<String>)> = Vec::new();
     for id in BedrockId::ALL {
         if !allowed(id.effect(), filter) {
@@ -895,6 +911,9 @@ fn compact_inventory(filter: Option<EffectMask>) -> String {
         );
         if id.cap_law() != CapLaw::Preserve {
             line.push_str(&format!("  [{}]", plain_law(id.cap_law())));
+        }
+        if let Some(note) = compact_bedrock_note(*id) {
+            line.push_str(&format!("  ; {note}"));
         }
         let key = plain_effects(id.effect());
         match by_effect.iter_mut().find(|(k, _)| *k == key) {
@@ -917,6 +936,20 @@ fn compact_inventory(filter: Option<EffectMask>) -> String {
         out.push_str("[hw] periph ops: see `--op <name>`\n");
     }
     out
+}
+
+fn compact_bedrock_note(id: BedrockId) -> Option<&'static str> {
+    match id {
+        BedrockId::StdoutWrite => Some("buffered"),
+        BedrockId::KvGet => Some("0 if missing"),
+        BedrockId::KvPut => Some("(cap,key,val)"),
+        BedrockId::KvLookup => Some("(found,val)"),
+        BedrockId::SecretGet => Some("\"\" if missing"),
+        BedrockId::SecretEq => Some("const-time; bytes"),
+        BedrockId::ClockNowMs => Some("epoch ms"),
+        BedrockId::HttpRespond => Some("(cap,status,body)"),
+        _ => None,
+    }
 }
 
 fn compact_fixtures(filter: Option<EffectMask>) -> String {

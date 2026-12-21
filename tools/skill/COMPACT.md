@@ -8,11 +8,11 @@ Bind `(%x expr)`; 2+ outputs `((%a %b) expr)`. Operands: `%var`, `?hole`, inline
 - `(prim add %a %b)` `(bedrock stdout_write %out %msg)` `(periph <op> ..)` `(typed <op> <T> ..)`
 - `(call @name %args..)` or `(call #<64hex> ..)`: callee body is in the store (put callees before callers); the call graph is acyclic, so loop with `theta`, not recursion.
 - `(if %c (then .. (results %r)) (else .. (results %r)))`; `(select %c %a %b)` picks between two same-typed non-linear values.
-- `(gamma %c ((%in T %src)..) -> (T..) (branch false (..) -> (T..) .. (results ..)) (branch true ..))`: false branch first; `if` is gamma with else first.
-- `(theta ((%s T %init)..) body.. (results %cont %s0..))` runs at least once; `%cont` true repeats; outputs only the state vars (final iteration). Linear values must be in the state list.
-- `(match %sum (arm 0 (%f..) .. (results ..)) (arm 1 ..))`: all arms return the same types. `(inject (sum () (i64)) 1 %v)` builds a variant.
-- `((%a %b) (par (branch .. (results ..)) (branch ..)))`: branches take disjoint inputs. `(spawn @f [eff] (argtypes) %sched %args..)` returns `(cap sched)` and a sum.
-- `((%x1 %y1) (seq %x %y))` orders independent caps; returns them after every producer finished.
+- `(gamma %c ((%in T %src)..) -> (T..) (branch false (..) .. (results ..)) (branch true ..))`: false first (`if` = else first).
+- `(theta ((%s T %init)..) body.. (results %cont %s0..))`: runs >=1x; `%cont` true repeats; returns state vars (linear must be in state).
+- `(match %sum (arm 0 (%f..) .. (results ..)) (arm 1 ..))`; `(inject (sum () (i64)) 1 %v)`.
+- `((%a %b) (par (branch .. (results ..)) (branch ..)))`: disjoint inputs. `(spawn @f [eff] (T..) %sched %args..)` -> `(cap sched)` + sum.
+- `((%x1 %y1) (seq %x %y))` orders independent caps.
 
 ## Laws
 - `(cap R)` and `buf` are linear: use each exactly once (thread through ops, return, destroy, or `buf_freeze`). `if`/`match` capture any outer var used in any branch into all branches; each must consume or return it.
@@ -25,7 +25,7 @@ Bind `(%x expr)`; 2+ outputs `((%a %b) expr)`. Operands: `%var`, `?hole`, inline
 `binaric check f.sexpr`
 `binaric run f.sexpr [--fs-root d] [--fuel n|unlimited] [args..]` (stdout lines on stdout, `results=[..]` on stderr; caps auto-supplied)
 `binaric store put f.sexpr --name n` then `binaric store run n [args..]`
-`binaric project import-dir <dir>`; `binaric cloud audit|invoke|serve`
+`binaric project import-dir <dir>`; `binaric cloud audit <t> [--allow e] [--deny e]`; `cloud invoke|serve`
 
 {{INVENTORY}}
 {{FIXTURES}}

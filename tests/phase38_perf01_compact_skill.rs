@@ -51,6 +51,17 @@ fn compact_lambda_card_fits_budget_and_is_complete() {
         "More: binaric skill --op <name> | --topic <project|pkg|session|cloud|key> | --guide"
     ));
     assert!(card.contains("write_hi.sexpr") && card.contains("if_flag.sexpr"));
+    for hint in [
+        "0 if missing",
+        "\"\" if missing",
+        "const-time",
+        "(cap,status,body)",
+        "epoch ms",
+        "lt: a<b",
+        "--allow",
+    ] {
+        assert!(card.contains(hint), "compact card missing hint: {hint}");
+    }
     for unrelated in [
         "gpio",
         "spi",
@@ -97,6 +108,26 @@ fn op_unknown_name_suggests_matches() {
     let msg = err(&["--op=zzzzqqqq"]);
     assert!(msg.contains("unknown op"), "{msg}");
     assert!(err(&["--op", "select"]).contains("node form"));
+}
+
+#[test]
+fn op_lookup_accepts_repeated_and_comma_separated() {
+    let repeated = ok(&[
+        "--op",
+        "kv_get",
+        "--op",
+        "secret_get",
+        "--op",
+        "http_respond",
+    ]);
+    for name in ["kv_get", "secret_get", "http_respond"] {
+        assert!(repeated.contains(name), "missing {name} in:\n{repeated}");
+    }
+    let csv = ok(&["--op", "kv_get,secret_get"]);
+    assert!(
+        csv.contains("kv_get") && csv.contains("secret_get"),
+        "{csv}"
+    );
 }
 
 #[test]

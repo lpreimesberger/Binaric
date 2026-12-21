@@ -1227,10 +1227,10 @@ fn malformed_blobs_and_bindings_map_to_the_specified_errnos() {
         ("garbage", "not json".to_string()),
         ("empty", String::new()),
         (
-            "schema3",
+            "schema4",
             mutate(&|j| {
-                j["schema_version"] = 3.into();
-                j["slot"] = "schema3".into()
+                j["schema_version"] = 4.into();
+                j["slot"] = "schema4".into()
             }),
         ),
         (
@@ -1658,10 +1658,11 @@ fn tapped_import_cycle(
         backend: &sw.uri(),
         pcrs,
         import: Some(&format!("file://{imp}")),
+        auth: None,
     })
     .expect("create with import");
     let created = test_hooks::take_tap();
-    assert_eq!(blob.schema_version, 2);
+    assert_eq!(blob.schema_version, 3);
     assert_eq!(blob.tier, "hw-sealed", "an imported key is always sealed");
     let path = dir.p(&format!("{slot}.btpm"));
     tpm2::write_blob(&path, &blob).unwrap();
@@ -1773,6 +1774,7 @@ fn tampered_encrypted_responses_are_eio_and_leave_nothing_behind() {
             backend: &sw.uri(),
             pcrs,
             import: Some(&format!("file://{imp}")),
+            auth: None,
         })
         .unwrap();
         let path = dir.p(&format!("{slot}.btpm"));
@@ -1830,7 +1832,7 @@ fn srk_pin_mismatch_is_eacces_and_v1_blobs_open_unpinned() {
     let good = sw.create(&dir, "pinned", "ml_kem_1024", &[]);
     let text = std::fs::read_to_string(&good).unwrap();
     let j: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(j["schema_version"], 2);
+    assert_eq!(j["schema_version"], 3);
     let pin = j["srk_name_hex"].as_str().unwrap().to_string();
     assert_eq!(pin.len(), 2 * (2 + 48), "SHA-384 SRK Name");
     assert!(pin.starts_with("000c"));
@@ -1900,6 +1902,7 @@ fn srk_pin_mismatch_is_eacces_and_v1_blobs_open_unpinned() {
     let mut v1 = j.clone();
     v1["schema_version"] = 1.into();
     v1.as_object_mut().unwrap().remove("srk_name_hex");
+    v1.as_object_mut().unwrap().remove("auth_required");
     let v1_path = put(&mut v, "legacy", &v1);
     assert_eq!(info(&v1_path)["srk_pinned"], false);
     assert_eq!(
@@ -1942,6 +1945,10 @@ fn live_tpm2() {
         caps.pcr_banks.keys().collect::<Vec<_>>(),
     );
     assert_eq!(caps.family, 0x322E_3000, "TPM 2.0 family");
+    // Hard safety rule of this test: no wrong or missing authorization ever reaches this TPM.
+    // The dictionary-attack failed-tries counter must be identical at the end.
+    let da_before = tpm.lockout_counter().expect("TPM_PT_LOCKOUT_COUNTER");
+    eprintln!("live: TPM_PT_LOCKOUT_COUNTER before = {da_before}");
     let before = (
         tpm.list_handles(HR_TRANSIENT).unwrap(),
         tpm.list_handles(HR_LOADED_SESSION).unwrap(),
@@ -1955,6 +1962,7 @@ fn live_tpm2() {
             backend: &backend,
             pcrs,
             import: None,
+            auth: None,
         })
         .unwrap_or_else(|e| panic!("create {alg}: {e}"));
         let path = dir.p(&format!("{slot}.btpm"));
@@ -2007,7 +2015,7 @@ fn live_tpm2() {
 
     // attest on every blob.
     for blob in [&h384, &h256, &kem, &dsa] {
-        let rep = tpm2::attest(blob, Some(&backend)).expect("attest");
+        let rep = tpm2::attest(blob, Some(&backend), None).expect("attest");
         eprintln!(
             "live: attest {} -> {} (srk_pinned {}, param_encryption {})",
             blob.slot, rep["status"], rep["srk_pinned"], rep["param_encryption"]
@@ -2105,6 +2113,76 @@ fn live_tpm2() {
     assert_eq!(v.key_count(), 0);
     drop(v);
 
+    // v0.19e: one sealed key WITH an authValue and one without, opened with the CORRECT
+    // passphrase only (a wrong or missing one would be a counted try on this machine's TPM).
+    {
+        let pass_file = dir.file("live.pass", b"live passphrase for the authValue test\n");
+        let src = tpm2::AuthSource::File(pass_file.clone());
+        let mk_auth = |slot: &str, alg: &str, auth: Option<tpm2::AuthSource>| {
+            let blob = tpm2::create_blob(&CreateRequest {
+                slot,
+                alg,
+                backend: &backend,
+                pcrs: vec![],
+                import: None,
+                auth,
+            })
+            .unwrap_or_else(|e| panic!("create {alg}: {e}"));
+            let path = dir.p(&format!("{slot}.btpm"));
+            tpm2::write_blob(&path, &blob).unwrap();
+            eprintln!(
+                "live: created {alg} slot {slot}: schema {}, auth_required {:?}, tier {}",
+                blob.schema_version, blob.auth_required, blob.tier
+            );
+            (blob, path)
+        };
+        let (with_auth, with_path) = mk_auth("live-auth", "ml_dsa_87", Some(src.clone()));
+        let (no_auth, no_path) = mk_auth("live-plain", "aes_256_gcm", None);
+        assert_eq!(with_auth.auth_required, Some(true));
+        assert_eq!(no_auth.auth_required, Some(false));
+        let mut va = KeyVault::new();
+        va.configure_slot(
+            "live-auth",
+            &format!("{backend}?blob={with_path}&auth=file:{pass_file}"),
+        )
+        .unwrap();
+        va.configure_slot("live-plain", &format!("{backend}?blob={no_path}"))
+            .unwrap();
+        for blob in [&with_auth, &no_auth] {
+            let rep = tpm2::attest(
+                blob,
+                Some(&backend),
+                if blob.auth_needed() { Some(&src) } else { None },
+            )
+            .expect("attest");
+            eprintln!(
+                "live: attest {} -> {} (auth_required {}, param_encryption {})",
+                blob.slot, rep["status"], rep["auth_required"], rep["param_encryption"]
+            );
+            assert_eq!(rep["status"], "ok", "{rep}");
+        }
+        let pk = va.key_open(400, KEY_ALG_ML_DSA_87, "live-auth").unwrap();
+        assert_eq!(hex(&pk), with_auth.pubkey_hex.clone().unwrap());
+        let sig = va.sign_mldsa87(400, b"authenticated live message").unwrap();
+        assert!(va.verify_mldsa87(&pk, b"authenticated live message", &sig));
+        va.release_key(400, KEY_ALG_ML_DSA_87).unwrap();
+        va.key_open(401, KEY_ALG_AES_256_GCM, "live-plain").unwrap();
+        va.release_key(401, KEY_ALG_AES_256_GCM).unwrap();
+        for i in 0..3u64 {
+            va.key_open(410 + i, KEY_ALG_ML_DSA_87, "live-auth")
+                .unwrap();
+            va.release_key(410 + i, KEY_ALG_ML_DSA_87).unwrap();
+        }
+        assert_eq!(va.key_count(), 0);
+        eprintln!("live: authValue key opened, signed, released with the correct passphrase");
+    }
+    let da_after = tpm.lockout_counter().expect("TPM_PT_LOCKOUT_COUNTER");
+    eprintln!("live: TPM_PT_LOCKOUT_COUNTER after = {da_after}");
+    assert_eq!(
+        da_after, da_before,
+        "the live run must not touch the DA counter"
+    );
+
     // Nothing may be left behind.
     let after = (
         tpm.list_handles(HR_TRANSIENT).unwrap(),
@@ -2131,5 +2209,816 @@ fn live_tpm2() {
         tpm2::flush_failure_count(),
         0,
         "every FlushContext found its handle"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.19e: authValue-protected objects (key create --auth, &auth= slots, require_auth)
+// ---------------------------------------------------------------------------------------------
+
+const PASS: &[u8] = b"correct horse battery staple";
+const WRONG: &[u8] = b"incorrect horse battery staple";
+const CC_HMAC_START: u32 = 0x15B;
+const CC_CREATE: u32 = 0x153;
+const RS_PW: u32 = 0x4000_0009;
+
+struct Pass {
+    right: String,
+    wrong: String,
+}
+
+fn pass_files(dir: &TempDir) -> Pass {
+    Pass {
+        right: dir.file("pw.right", &[PASS, b"\n"].concat()),
+        wrong: dir.file("pw.wrong", WRONG),
+    }
+}
+
+fn auth_uri(sw: &Swtpm, blob: &str, passfile: &str) -> String {
+    format!("{}?blob={blob}&auth=file:{passfile}", sw.uri())
+}
+
+fn da_counter(sw: &Swtpm) -> u32 {
+    sw.tpm.lockout_counter().expect("TPM_PT_LOCKOUT_COUNTER")
+}
+
+/// The authValue of `PASS` (what the blob's object carries inside the TPM).
+fn pass_auth_value() -> Vec<u8> {
+    tpm2::derive_auth_value(ALG_SHA256, PASS).to_vec()
+}
+
+fn auth_vault(slot: &str, uri: &str) -> KeyVault {
+    let mut v = KeyVault::new();
+    v.configure_slot(slot, uri).unwrap();
+    v
+}
+
+/// One use of a freshly opened key (a tag for HMAC keys), then release.
+fn use_and_release(v: &mut KeyVault, id: u64, code: u16, slot: &str) -> Result<(), i64> {
+    v.key_open(id, code, slot)?;
+    if code == KEY_ALG_HMAC_SHA256 {
+        let t = v.hmac_sha256_sign(id, b"authenticated message").unwrap();
+        assert_eq!(t.len(), 32);
+    }
+    v.release_key(id, code).unwrap();
+    Ok(())
+}
+
+/// The shared matrix: create with `--auth`, open with the right passphrase on every engine,
+/// refuse without one (no TPM contact) and with a wrong one (counted by the TPM, nothing
+/// leaked), 20 open/release cycles, and, for PCR-bound blobs, refusal after a PCR change
+/// without any authorization attempt.
+fn auth_matrix(label: &str, alg: &str, code: u16, pcrs: &[&str]) {
+    let Some(sw) = Swtpm::start(label) else {
+        return;
+    };
+    let dir = TempDir::new(label);
+    let pw = pass_files(&dir);
+    let slot = label;
+    let mut extra: Vec<String> = vec!["--auth".into(), format!("file:{}", pw.right)];
+    extra.extend(pcrs.iter().map(|s| s.to_string()));
+    let extra_ref: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let blob = sw.create(&dir, slot, alg, &extra_ref);
+
+    // The blob: schema 3, auth_required, lockout-protected, no trace of the secret.
+    let b = Btpm::read(&blob).unwrap();
+    assert_eq!(b.schema_version, 3);
+    assert_eq!(b.auth_required, Some(true));
+    assert!(b.auth_needed());
+    let raw = std::fs::read(&blob).unwrap();
+    assert_no_secret(&raw, PASS);
+    assert_no_secret(&raw, &pass_auth_value());
+    let info = Command::new(bin())
+        .args(["key", "info", &blob])
+        .output()
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["auth_required"], true);
+    sw.assert_no_handles("after create");
+    let c0 = da_counter(&sw);
+
+    // Right passphrase: every engine (interpreter, OsHost, BIRC VM, native ELF) agrees.
+    let uri_ok = auth_uri(&sw, &blob, &pw.right);
+    let f = flags(&[(slot, &uri_ok)], None);
+    match alg {
+        "ml_dsa_87" => {
+            let r = engines(
+                &dir,
+                "dsa",
+                &sign_verify_program(slot),
+                &[ks_arg(), HostArg::Bytes(b"abc".to_vec())],
+                &f,
+            );
+            assert_eq!(i64_of(&r[1]), 0);
+            assert_eq!(bytes_of(&r[2]), unhex(b.pubkey_hex.as_deref().unwrap()));
+            assert!(bool_of(&r[3]) && bool_of(&r[4]) && bool_of(&r[5]));
+        }
+        "aes_256_gcm" => {
+            let r = engines(
+                &dir,
+                "aes",
+                &aes_program(slot),
+                &[ks_arg(), HostArg::Cap(ResourceId::NonceCounter)],
+                &f,
+            );
+            let tail: Vec<&HostResult> = r.iter().rev().take(3).collect();
+            assert_eq!(i64_of(tail[2]), 0);
+            assert!(bool_of(tail[1]) && bool_of(tail[0]));
+        }
+        "hmac_sha256" => {
+            let r = engines(
+                &dir,
+                "hmac",
+                &hmac_program(slot, alg),
+                &[ks_arg(), msg_arg(100)],
+                &f,
+            );
+            assert_eq!(i64_of(&r[1]), 0);
+            assert!(
+                bool_of(&r[2]) && bool_of(&r[4]) && !bool_of(&r[5]) && bool_of(&r[6]),
+                "{r:?}"
+            );
+        }
+        "ml_kem_1024" => {
+            let kem_args = [
+                ks_arg(),
+                HostArg::Cap(ResourceId::KeyRng),
+                HostArg::Cap(ResourceId::NonceCounter),
+            ];
+            let r = interp_only("kem", &kem_program(slot), &kem_args, &f);
+            let tail: Vec<&HostResult> = r.iter().rev().take(4).collect();
+            assert_eq!(i64_of(tail[3]), 0);
+            assert!(bool_of(tail[1]) && bool_of(tail[0]));
+            let elf = dir.path.join("kem_elf");
+            compile_to_native(&commit(&kem_program(slot)), &EmptyResolver, &elf).unwrap();
+            let out = run_elf(&elf, &kem_args, &f);
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert_eq!(
+                stdout(&out).lines().collect::<Vec<_>>(),
+                ["0", "1568", "true", "true"]
+            );
+        }
+        _ => unreachable!(),
+    }
+    sw.assert_no_handles("right auth, every engine");
+    assert_eq!(da_counter(&sw), c0, "a correct passphrase never counts");
+
+    // No auth source configured: EACCES, and the TPM is never contacted (no frame at all).
+    let mut v = auth_vault(slot, &sw.slot_uri(&blob));
+    test_hooks::start_tap();
+    assert_eq!(v.key_open(1, code, slot).map(|p| p.len()), Err(13));
+    let frames = test_hooks::take_tap();
+    assert!(frames.is_empty(), "no TPM traffic without a passphrase");
+    assert_eq!(da_counter(&sw), c0, "missing auth must not count");
+    // An auth source that cannot be read is refused the same way (env var not set).
+    let mut v2 = auth_vault(
+        slot,
+        &format!(
+            "{}?blob={blob}&auth=env:BINARIC_TEST_PW_NOT_SET_XYZ",
+            sw.uri()
+        ),
+    );
+    assert_eq!(v2.key_open(1, code, slot).map(|p| p.len()), Err(13));
+    assert_eq!(da_counter(&sw), c0);
+    sw.assert_no_handles("missing auth");
+
+    // Wrong passphrase: EACCES, the TPM counts exactly one failed try, nothing leaks.
+    let mut vw = auth_vault(slot, &auth_uri(&sw, &blob, &pw.wrong));
+    assert_eq!(vw.key_open(1, code, slot).map(|p| p.len()), Err(13));
+    assert_eq!(da_counter(&sw), c0 + 1, "one wrong try, one count");
+    assert_eq!(vw.key_count(), 0);
+    sw.assert_no_handles("wrong auth");
+
+    // The right one still works afterwards; 20 open/release cycles leak nothing.
+    let mut vr = auth_vault(slot, &uri_ok);
+    for i in 0..20u64 {
+        use_and_release(&mut vr, 100 + i, code, slot).unwrap();
+    }
+    assert_eq!(vr.key_count(), 0);
+    sw.assert_no_handles("20 cycles");
+    assert_eq!(da_counter(&sw), c0 + 1);
+
+    if !pcrs.is_empty() {
+        // Native keys keep a salted policy session open: it must refuse after a PCR change too.
+        let mut held = auth_vault(slot, &uri_ok);
+        let held_open = code == KEY_ALG_HMAC_SHA256;
+        if held_open {
+            held.key_open(7, code, slot).unwrap();
+            assert!(held.hmac_sha256_sign(7, b"before").is_ok());
+        }
+        sw.pcr_extend(7);
+        let before = da_counter(&sw);
+        assert_eq!(
+            vr.key_open(8, code, slot).map(|p| p.len()),
+            Err(13),
+            "PCR moved"
+        );
+        assert_eq!(
+            da_counter(&sw),
+            before,
+            "a PCR mismatch is caught before any authorization"
+        );
+        if held_open {
+            assert!(
+                held.hmac_sha256_sign(7, b"after").is_err(),
+                "the open key's policy session must stop working after the PCR change"
+            );
+            held.release_key(7, code).unwrap();
+        }
+        let o = Command::new(bin())
+            .args(["key", "attest", &blob, "--backend"])
+            .arg(sw.uri())
+            .args(["--auth", &format!("file:{}", pw.right)])
+            .output()
+            .unwrap();
+        let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(rep["status"], "pcr-mismatch", "{rep}");
+        assert_eq!(da_counter(&sw), before);
+        sw.assert_no_handles("PCR change");
+    }
+}
+
+#[test]
+fn auth_sealed_ml_dsa_87_open_refuse_and_count() {
+    auth_matrix("a_dsa", "ml_dsa_87", KEY_ALG_ML_DSA_87, &[]);
+}
+
+#[test]
+fn auth_sealed_aes_256_gcm_open_refuse_and_count() {
+    auth_matrix("a_aes", "aes_256_gcm", KEY_ALG_AES_256_GCM, &[]);
+}
+
+#[test]
+fn auth_native_hmac_sha256_open_refuse_and_count() {
+    auth_matrix("a_hmac", "hmac_sha256", KEY_ALG_HMAC_SHA256, &[]);
+}
+
+#[test]
+fn auth_pcr_bound_ml_kem_1024_open_refuse_and_count() {
+    auth_matrix("a_kem", "ml_kem_1024", KEY_ALG_ML_KEM_1024, &["--pcr", "7"]);
+}
+
+#[test]
+fn auth_pcr_bound_native_hmac_policy_session_open_refuse_and_count() {
+    auth_matrix(
+        "a_phmac",
+        "hmac_sha256",
+        KEY_ALG_HMAC_SHA256,
+        &["--pcr", "7"],
+    );
+}
+
+#[test]
+fn wire_tap_passphrase_and_auth_value_never_cross_the_interface() {
+    let Some(sw) = Swtpm::start("atap") else {
+        return;
+    };
+    let dir = TempDir::new("atap_w");
+    let pw = pass_files(&dir);
+    let secrets: Vec<Vec<u8>> = vec![PASS.to_vec(), pass_auth_value()];
+    let cases = [
+        ("t_dsa", "ml_dsa_87", KEY_ALG_ML_DSA_87, vec![]),
+        ("t_hmac", "hmac_sha256", KEY_ALG_HMAC_SHA256, vec![]),
+        ("t_kem", "ml_kem_1024", KEY_ALG_ML_KEM_1024, vec![7u8]),
+        ("t_phmac", "hmac_sha256", KEY_ALG_HMAC_SHA256, vec![7u8]),
+    ];
+    for (slot, alg, code, pcrs) in cases {
+        // Create (in-process, tapped).
+        test_hooks::start_tap();
+        let blob = tpm2::create_blob(&CreateRequest {
+            slot,
+            alg,
+            backend: &sw.uri(),
+            pcrs,
+            import: None,
+            auth: Some(tpm2::AuthSource::File(pw.right.clone())),
+        })
+        .expect("create with auth");
+        let created = test_hooks::take_tap();
+        assert_eq!(blob.auth_required, Some(true));
+        // The authValue travels inside the decrypt session: one Create, with a session that
+        // is not the password session for the object, and no secret anywhere.
+        assert!(created
+            .iter()
+            .any(|f| f.cmd[6..10] == CC_CREATE.to_be_bytes()));
+        for s in &secrets {
+            assert!(
+                !frames_leak(&created, s),
+                "{slot}: secret on the wire at create"
+            );
+        }
+        // The same frames DO leak when the cipher is off: the detector works.
+        test_hooks::set_encryption_disabled(true);
+        let r = tpm2::create_blob(&CreateRequest {
+            slot: "t_off",
+            alg,
+            backend: &sw.uri(),
+            pcrs: vec![],
+            import: None,
+            auth: Some(tpm2::AuthSource::File(pw.right.clone())),
+        });
+        test_hooks::set_encryption_disabled(false);
+        assert!(
+            r.is_err(),
+            "with parameter encryption off an authValue is refused, never sent in clear"
+        );
+
+        // Open (tapped): sealed seeds and authValue both stay off the wire, and the object is
+        // never authorized by the password session.
+        let path = dir.p(&format!("{slot}.btpm"));
+        tpm2::write_blob(&path, &blob).unwrap();
+        let mut v = auth_vault(slot, &auth_uri(&sw, &path, &pw.right));
+        test_hooks::start_tap();
+        let r = v.key_open(1, code, slot);
+        let mut opened = test_hooks::take_tap();
+        assert!(r.is_ok(), "{slot}: open failed {r:?}");
+        if code == KEY_ALG_HMAC_SHA256 {
+            test_hooks::start_tap();
+            v.hmac_sha256_sign(1, b"m").unwrap();
+            opened.extend(test_hooks::take_tap());
+        }
+        v.release_key(1, code).unwrap();
+        for s in &secrets {
+            assert!(
+                !frames_leak(&opened, s),
+                "{slot}: secret on the wire at open"
+            );
+        }
+        let used: Vec<_> = opened
+            .iter()
+            .filter(|f| {
+                let cc = u32::from_be_bytes([f.cmd[6], f.cmd[7], f.cmd[8], f.cmd[9]]);
+                cc == CC_UNSEAL || cc == CC_HMAC_START
+            })
+            .collect();
+        assert!(!used.is_empty(), "{slot}: no authorized command observed");
+        for f in used {
+            let first_auth = u32::from_be_bytes([f.cmd[18], f.cmd[19], f.cmd[20], f.cmd[21]]);
+            assert_ne!(
+                first_auth, RS_PW,
+                "{slot}: password session used for an authValue"
+            );
+            assert!(
+                matches!(first_auth >> 24, 0x02 | 0x03),
+                "{slot}: an HMAC / policy session expected"
+            );
+        }
+
+        // Attest (in-process, tapped).
+        test_hooks::start_tap();
+        let rep = tpm2::attest(
+            &blob,
+            Some(&sw.uri()),
+            Some(&tpm2::AuthSource::File(pw.right.clone())),
+        )
+        .unwrap();
+        let attested = test_hooks::take_tap();
+        assert_eq!(rep["status"], "ok", "{rep}");
+        for s in &secrets {
+            assert!(
+                !frames_leak(&attested, s),
+                "{slot}: secret on the wire at attest"
+            );
+        }
+        sw.assert_no_handles(slot);
+    }
+    // The detector itself.
+    let fake = [test_hooks::Frame {
+        cmd: [&b"xx"[..], PASS].concat(),
+        resp: vec![],
+    }];
+    assert!(frames_leak(&fake, PASS));
+    assert!(frames_leak(
+        &[test_hooks::Frame {
+            cmd: pass_auth_value(),
+            resp: vec![]
+        }],
+        &pass_auth_value()
+    ));
+}
+
+#[test]
+fn cli_auth_sources_attest_statuses_and_literal_rejection() {
+    let Some(sw) = Swtpm::start("acli") else {
+        return;
+    };
+    let dir = TempDir::new("acli_w");
+    let pw = pass_files(&dir);
+    let make = |slot: &str, auth: &str, stdin_data: Option<&[u8]>, env: Option<(&str, &[u8])>| {
+        let out = dir.p(&format!("{slot}.btpm"));
+        let mut cmd = Command::new(bin());
+        cmd.args([
+            "key",
+            "create",
+            "--slot",
+            slot,
+            "--alg",
+            "aes_256_gcm",
+            "--backend",
+        ])
+        .arg(sw.uri())
+        .args(["--out", &out, "--auth", auth]);
+        if let Some((k, v)) = env {
+            use std::os::unix::ffi::OsStrExt;
+            cmd.env(k, std::ffi::OsStr::from_bytes(v));
+        }
+        let o = if let Some(data) = stdin_data {
+            use std::io::Write;
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut ch = cmd.spawn().unwrap();
+            ch.stdin.take().unwrap().write_all(data).unwrap();
+            ch.wait_with_output().unwrap()
+        } else {
+            cmd.output().unwrap()
+        };
+        (o, out)
+    };
+    // env:, file: and stdin all produce the same authValue for the same passphrase.
+    let (o, env_blob) = make(
+        "c_env",
+        "env:BINARIC_TEST_PW",
+        None,
+        Some(("BINARIC_TEST_PW", PASS)),
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["auth_required"], true);
+    let (o, stdin_blob) = make("c_stdin", "-", Some(&[PASS, b"\n"].concat()), None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (o, _) = make("c_file", &format!("file:{}", pw.right), None, None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    // A literal passphrase, a bad env name, an empty passphrase and a missing variable are refused.
+    for bad in ["hunter2", "env:", "env:A=B", "file:", "pass:hunter2"] {
+        let (o, _) = make("c_bad", bad, None, None);
+        assert!(!o.status.success(), "--auth {bad} must be refused");
+    }
+    let (o, _) = make("c_empty", "-", Some(b"\n"), None);
+    assert!(!o.status.success(), "empty passphrase refused");
+    let (o, _) = make("c_unset", "env:BINARIC_TEST_PW_UNSET_QQ", None, None);
+    assert!(!o.status.success(), "unset variable refused");
+    assert!(stderr(&o).contains("not set"));
+    assert_eq!(da_counter(&sw), 0);
+
+    // attest: env, stdin and file all open all three blobs (same passphrase).
+    let attest =
+        |blob: &str, auth: Option<&str>, stdin_data: Option<&[u8]>, env: Option<(&str, &[u8])>| {
+            use std::io::Write;
+            let mut cmd = Command::new(bin());
+            cmd.args(["key", "attest", blob, "--backend"]).arg(sw.uri());
+            if let Some(a) = auth {
+                cmd.args(["--auth", a]);
+            }
+            if let Some((k, v)) = env {
+                use std::os::unix::ffi::OsStrExt;
+                cmd.env(k, std::ffi::OsStr::from_bytes(v));
+            }
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut ch = cmd.spawn().unwrap();
+            let mut si = ch.stdin.take().unwrap();
+            si.write_all(stdin_data.unwrap_or(b"")).ok();
+            drop(si);
+            let o = ch.wait_with_output().unwrap();
+            let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+            (o.status.success(), rep)
+        };
+    let (ok, rep) = attest(
+        &env_blob,
+        Some("env:BINARIC_TEST_PW"),
+        None,
+        Some(("BINARIC_TEST_PW", PASS)),
+    );
+    assert!(
+        ok && rep["status"] == "ok" && rep["auth_required"] == true,
+        "{rep}"
+    );
+    let (ok, rep) = attest(&stdin_blob, Some("-"), Some(PASS), None);
+    assert!(ok && rep["status"] == "ok", "{rep}");
+    assert_eq!(da_counter(&sw), 0);
+    // No auth: reported, TPM auth untouched.
+    let (ok, rep) = attest(&env_blob, None, None, None);
+    assert!(!ok && rep["status"] == "auth-required", "{rep}");
+    assert_eq!(da_counter(&sw), 0);
+    // Wrong auth: reported, exactly one counted try.
+    let (ok, rep) = attest(&env_blob, Some(&format!("file:{}", pw.wrong)), None, None);
+    assert!(!ok && rep["status"] == "auth-fail", "{rep}");
+    assert_eq!(da_counter(&sw), 1);
+    sw.assert_no_handles("cli");
+
+    // A native ELF reads its passphrase from the environment of the process that runs it.
+    let nat = {
+        let out = dir.p("c_nat.btpm");
+        let o = Command::new(bin())
+            .args([
+                "key",
+                "create",
+                "--slot",
+                "c_nat",
+                "--alg",
+                "hmac_sha256",
+                "--backend",
+            ])
+            .arg(sw.uri())
+            .args(["--out", &out, "--auth", "env:BINARIC_TEST_PW"])
+            .env(
+                "BINARIC_TEST_PW",
+                std::ffi::OsStr::new(std::str::from_utf8(PASS).unwrap()),
+            )
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        out
+    };
+    let uri = format!("{}?blob={nat}&auth=env:BINARIC_TEST_PW", sw.uri());
+    let f = flags(&[("c_nat", &uri)], None);
+    let elf = dir.path.join("c_nat_elf");
+    compile_to_native(
+        &commit(&hmac_program("c_nat", "hmac_sha256")),
+        &EmptyResolver,
+        &elf,
+    )
+    .unwrap();
+    let args = [ks_arg(), msg_arg(33)];
+    let mut cmd = Command::new(&elf);
+    for a in flag_args(&f) {
+        cmd.arg(a);
+    }
+    for a in &args {
+        if let Some(x) = cli_arg(a) {
+            cmd.arg(x);
+        }
+    }
+    let good = cmd
+        .env(
+            "BINARIC_TEST_PW",
+            std::ffi::OsStr::new(std::str::from_utf8(PASS).unwrap()),
+        )
+        .output()
+        .unwrap();
+    assert!(good.status.success(), "{}", stderr(&good));
+    assert_eq!(
+        stdout(&good).lines().next(),
+        Some("0"),
+        "ELF opened with env auth"
+    );
+    // Without the variable: EACCES (13) from the ELF, with a message, and no counted try.
+    let c = da_counter(&sw);
+    let mut cmd = Command::new(&elf);
+    for a in flag_args(&f) {
+        cmd.arg(a);
+    }
+    for a in &args {
+        if let Some(x) = cli_arg(a) {
+            cmd.arg(x);
+        }
+    }
+    let missing = cmd.env_remove("BINARIC_TEST_PW").output().unwrap();
+    assert_eq!(
+        stdout(&missing).lines().next(),
+        Some("13"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(stderr(&missing).contains("not set"), "{}", stderr(&missing));
+    assert_eq!(da_counter(&sw), c);
+    sw.assert_no_handles("cli native");
+}
+
+#[test]
+fn dictionary_attack_lockout_is_eacces_with_a_clear_message_and_da_lockout_status() {
+    let Some(sw) = Swtpm::start("alock") else {
+        return;
+    };
+    let dir = TempDir::new("alock_w");
+    let pw = pass_files(&dir);
+    let blob = sw.create(
+        &dir,
+        "lk",
+        "hmac_sha256",
+        &["--auth", &format!("file:{}", pw.right)],
+    );
+    let mut vw = auth_vault("lk", &auth_uri(&sw, &blob, &pw.wrong));
+    let mut tries = 0;
+    while !sw.tpm.in_lockout().unwrap() {
+        tries += 1;
+        assert!(tries <= 40, "the TPM never locked out");
+        assert_eq!(
+            vw.key_open(1, KEY_ALG_HMAC_SHA256, "lk").map(|p| p.len()),
+            Err(13)
+        );
+    }
+    eprintln!(
+        "lockout after {tries} wrong tries, counter {}",
+        da_counter(&sw)
+    );
+    let counter = da_counter(&sw);
+    // Now even the right passphrase is refused (13), without an authorization being sent.
+    let mut vr = auth_vault("lk", &auth_uri(&sw, &blob, &pw.right));
+    test_hooks::start_tap();
+    assert_eq!(
+        vr.key_open(2, KEY_ALG_HMAC_SHA256, "lk").map(|p| p.len()),
+        Err(13)
+    );
+    let frames = test_hooks::take_tap();
+    assert!(
+        !frames.iter().any(|f| {
+            let cc = u32::from_be_bytes([f.cmd[6], f.cmd[7], f.cmd[8], f.cmd[9]]);
+            cc == CC_HMAC_START || cc == CC_UNSEAL
+        }),
+        "no authorization may be sent during lockout"
+    );
+    assert_eq!(da_counter(&sw), counter, "lockout refusals are not counted");
+    sw.assert_no_handles("lockout");
+    // The native ELF prints the distinct message.
+    let f = flags(&[("lk", &auth_uri(&sw, &blob, &pw.right))], None);
+    let elf = dir.path.join("lk_elf");
+    compile_to_native(
+        &commit(&hmac_program("lk", "hmac_sha256")),
+        &EmptyResolver,
+        &elf,
+    )
+    .unwrap();
+    let out = run_elf(&elf, &[ks_arg(), msg_arg(8)], &f);
+    assert_eq!(stdout(&out).lines().next(), Some("13"));
+    assert!(
+        stderr(&out).contains("dictionary-attack lockout"),
+        "message: {}",
+        stderr(&out)
+    );
+    // attest reports it.
+    let o = Command::new(bin())
+        .args(["key", "attest", &blob, "--backend"])
+        .arg(sw.uri())
+        .args(["--auth", &format!("file:{}", pw.right)])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["status"], "da-lockout", "{rep}");
+    assert_eq!(da_counter(&sw), counter);
+    sw.assert_no_handles("lockout attest");
+}
+
+#[test]
+fn require_auth_policy_floor_and_legacy_schemas() {
+    let Some(sw) = Swtpm::start("areq") else {
+        return;
+    };
+    let dir = TempDir::new("areq_w");
+    let pw = pass_files(&dir);
+    let plain = sw.create(&dir, "vault", "ml_dsa_87", &[]);
+    let authed_dir = TempDir::new("areq_a");
+    let authed = sw.create(
+        &authed_dir,
+        "vault",
+        "ml_dsa_87",
+        &["--auth", &format!("file:{}", pw.right)],
+    );
+    let policy = |blob: &str, uri_auth: bool| {
+        let uri = if uri_auth {
+            auth_uri(&sw, blob, &pw.right)
+        } else {
+            sw.slot_uri(blob)
+        };
+        serde_json::json!({"slots": [{
+            "name": "vault", "uri": uri, "alg": "ml_dsa_87", "require_auth": true
+        }]})
+        .to_string()
+    };
+    let load = |body: &str| -> (KeyVault, String) {
+        let p = dir.file("policy.json", body.as_bytes());
+        let mut v = KeyVault::new();
+        v.load_policy_file(&p)
+            .map(|_| ())
+            .unwrap_or_else(|e| panic!("{e}"));
+        (v, p)
+    };
+    // A no-auth blob swapped into a require_auth slot: EACCES, TPM untouched.
+    let (mut v, _) = load(&policy(&plain, false));
+    test_hooks::start_tap();
+    assert_eq!(
+        v.key_open(1, KEY_ALG_ML_DSA_87, "vault").map(|p| p.len()),
+        Err(13)
+    );
+    assert!(test_hooks::take_tap().is_empty());
+    // Even with an auth source configured (it is ignored by a no-auth blob).
+    let (mut v, _) = load(&policy(&plain, true));
+    assert_eq!(
+        v.key_open(1, KEY_ALG_ML_DSA_87, "vault").map(|p| p.len()),
+        Err(13)
+    );
+    // The protected blob opens.
+    let (mut v, _) = load(&policy(&authed, true));
+    assert_eq!(
+        v.key_open(1, KEY_ALG_ML_DSA_87, "vault").map(|p| p.len()),
+        Ok(2592)
+    );
+    v.release_key(1, KEY_ALG_ML_DSA_87).unwrap();
+    // Without the flag a no-auth blob opens as before.
+    let mut v = auth_vault("vault", &sw.slot_uri(&plain));
+    assert!(v.key_open(1, KEY_ALG_ML_DSA_87, "vault").is_ok());
+    v.release_key(1, KEY_ALG_ML_DSA_87).unwrap();
+    // require_auth on a backend that has no auth is a configuration error.
+    let mut v = KeyVault::new();
+    let p = dir.file(
+        "bad_policy.json",
+        br#"{"slots":[{"name":"f","uri":"software://ephemeral/x","alg":"aes_256_gcm","require_auth":true}]}"#,
+    );
+    assert!(v.load_policy_file(&p).is_err());
+    sw.assert_no_handles("require_auth");
+
+    // Legacy schema 2 (no auth_required) still opens and says auth_required=false.
+    let j: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&plain).unwrap()).unwrap();
+    assert_eq!(j["schema_version"], 3);
+    assert_eq!(j["auth_required"], false);
+    let mut v2 = j.clone();
+    v2["schema_version"] = 2.into();
+    v2.as_object_mut().unwrap().remove("auth_required");
+    let v2p = dir.file("v2.btpm", v2.to_string().as_bytes());
+    let b = Btpm::read(&v2p).unwrap();
+    assert!(!b.auth_needed());
+    let info = Command::new(bin())
+        .args(["key", "info", &v2p])
+        .output()
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["auth_required"], false);
+    assert_eq!(info["schema_version"], 2);
+    let mut v = auth_vault("vault", &sw.slot_uri(&v2p));
+    assert!(v.key_open(1, KEY_ALG_ML_DSA_87, "vault").is_ok());
+    v.release_key(1, KEY_ALG_ML_DSA_87).unwrap();
+
+    // Strict schema 3 validator.
+    let ja: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&authed).unwrap()).unwrap();
+    assert!(Btpm::parse(ja.to_string().as_bytes()).is_ok());
+    assert!(Btpm::parse(j.to_string().as_bytes()).is_ok());
+    let case = |name: &str, mut b: serde_json::Value, f: &dyn Fn(&mut serde_json::Value)| {
+        f(&mut b);
+        let e = Btpm::parse(b.to_string().as_bytes()).expect_err(name);
+        assert_eq!(e.errno, 22, "{name}: {e}");
+    };
+    case("v3 without auth_required", ja.clone(), &|b| {
+        b.as_object_mut().unwrap().remove("auth_required");
+    });
+    case("auth_required not a bool", ja.clone(), &|b| {
+        b["auth_required"] = "yes".into()
+    });
+    case("v2 with auth_required", j.clone(), &|b| {
+        b["schema_version"] = 2.into()
+    });
+    case("v1 with auth_required", j.clone(), &|b| {
+        b["schema_version"] = 1.into();
+        b.as_object_mut().unwrap().remove("srk_name_hex");
+    });
+    case("auth object flagged false", ja.clone(), &|b| {
+        b["auth_required"] = false.into()
+    });
+    case("noDA object flagged true", j.clone(), &|b| {
+        b["auth_required"] = true.into()
+    });
+    case("unknown field", ja.clone(), &|b| {
+        b["passphrase"] = "x".into()
+    });
+}
+
+#[test]
+fn auth_session_unit_vectors_and_uri_forms() {
+    use tpm2::AuthSource;
+    assert_eq!(
+        AuthSource::parse("env:X", false),
+        Ok(AuthSource::Env("X".into()))
+    );
+    assert_eq!(
+        AuthSource::parse("file:/p", false),
+        Ok(AuthSource::File("/p".into()))
+    );
+    assert_eq!(
+        AuthSource::parse("file:///p", false),
+        Ok(AuthSource::File("/p".into()))
+    );
+    assert_eq!(AuthSource::parse("-", true), Ok(AuthSource::Stdin));
+    for bad in ["-", "hunter2", "env:", "env:A=B", "file:", ""] {
+        assert!(AuthSource::parse(bad, false).is_err(), "{bad}");
+    }
+    let u = tpm2::parse_backend("tpm2+swtpm:///run/s?blob=/a.btpm&auth=env:PW").unwrap();
+    assert_eq!(u.auth, Some(AuthSource::Env("PW".into())));
+    assert_eq!(u.blob.as_deref(), Some("/a.btpm"));
+    for bad in [
+        "tpm2:///dev/tpmrm0?blob=/a&auth=hunter2",
+        "tpm2:///dev/tpmrm0?blob=/a&auth=-",
+        "tpm2:///dev/tpmrm0?blob=/a&auth=env:A&auth=env:B",
+    ] {
+        assert!(tpm2::parse_backend(bad).is_err(), "{bad}");
+    }
+    // authValue = SHA-256(passphrase), the nameAlg digest size.
+    let av = tpm2::derive_auth_value(ALG_SHA256, b"abc");
+    assert_eq!(
+        hex(&av),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }

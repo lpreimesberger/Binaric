@@ -215,16 +215,20 @@ fn usage() -> String {
 fn key_help() -> String {
     [
         "binaric key commands (v0.19c sealed keys; pure-Rust TPM 2.0 client, no libtss2):",
-        "  binaric key create --slot <name> --alg <alg> --backend <uri> --out <blob.btpm> [--pcr 0,7] [--import file://<path>]",
+        "  binaric key create --slot <name> --alg <alg> --backend <uri> --out <blob.btpm> [--pcr 0,7] [--import file://<path>] [--auth <src>]",
         "      <alg>: ml_dsa_87 | ml_kem_1024 | aes_256_gcm | kdf_secret | hmac_sha256 | hmac_sha384 | hmac_sha512",
         "      <uri>: tpm2:///dev/tpmrm0 | tpm2+swtpm://<host>:<port> | tpm2+swtpm:///<unix-socket>",
         "             | file://<path> (software tier: writes a fresh hex key to <path>, mode 0600; no --out)",
         "      HMAC keys are generated inside the TPM (hw-native) when it supports the hash, else sealed (hw-sealed).",
         "      --pcr binds the object to the live values of those PCRs (sha384 bank if allocated, else sha256).",
         "      --import seals existing file:// key material instead of generating (always hw-sealed).",
+        "      --auth <src> protects the object with a passphrase (authValue = SHA-256 of it; never stored, never sent in clear,",
+        "             lockout-protected by the TPM). <src>: env:VAR | file:PATH | - (stdin); a literal passphrase is not accepted.",
         "  binaric key info <blob.btpm>                      (no TPM access)",
-        "  binaric key attest <blob.btpm> [--backend <uri>]  (loads the object, checks PCR policy, self-tests; JSON; no secrets)",
-        "Use a blob with: binaric run ... --key-slot <name>=<uri>?blob=<blob.btpm> [--min-key-tier hw-native]",
+        "  binaric key attest <blob.btpm> [--backend <uri>] [--auth <src>]  (loads the object, checks PCR policy, self-tests; JSON; no secrets;",
+        "      status: ok | fail | pcr-mismatch | srk-mismatch | auth-required | auth-fail | da-lockout)",
+        "Use a blob with: binaric run ... --key-slot <name>=<uri>?blob=<blob.btpm>[&auth=env:VAR|file:PATH] [--min-key-tier hw-native]",
+        "      (a blob made with --auth needs the &auth=... part; without it open fails with errno 13 and never touches the TPM's auth)",
     ]
     .join("\n")
 }
@@ -240,6 +244,7 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
             let (mut slot, mut alg, mut backend, mut out, mut import) =
                 (None, None, None, None, None);
             let mut pcrs: Vec<u8> = Vec::new();
+            let mut auth: Option<tpm2::AuthSource> = None;
             let mut i = 1usize;
             while i < args.len() {
                 let flag = args[i].as_str();
@@ -254,6 +259,7 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
                     "--out" | "-o" => out = Some(val),
                     "--import" => import = Some(val),
                     "--pcr" => pcrs = tpm2::parse_pcr_list(&val)?,
+                    "--auth" => auth = Some(tpm2::AuthSource::parse(&val, true)?),
                     other => return Err(format!("unknown option '{other}' for key create")),
                 }
                 i += 2;
@@ -262,9 +268,10 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
             let alg = alg.ok_or("key create requires --alg <alg>")?;
             let backend = backend.ok_or("key create requires --backend <uri>")?;
             if let Some(path) = backend.strip_prefix("file://") {
-                if out.is_some() || import.is_some() || !pcrs.is_empty() {
+                if out.is_some() || import.is_some() || !pcrs.is_empty() || auth.is_some() {
                     return Err(
-                        "--out, --import and --pcr do not apply to a file:// backend".to_string(),
+                        "--out, --import, --pcr and --auth do not apply to a file:// backend"
+                            .to_string(),
                     );
                 }
                 tpm2::create_file_slot(path, &alg)?;
@@ -281,6 +288,7 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
                 backend: &backend,
                 pcrs,
                 import: import.as_deref(),
+                auth,
             })?;
             tpm2::write_blob(&out, &blob)?;
             println!(
@@ -288,6 +296,7 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
                 serde_json::json!({
                     "slot": blob.slot, "alg": blob.alg, "tier": blob.tier,
                     "srk_profile": blob.srk_profile, "pcr_selection": blob.pcr_selection,
+                    "auth_required": blob.auth_needed(),
                     "emulated": blob.emulated, "out": out,
                 })
             );
@@ -308,8 +317,9 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
         Some("attest") => {
             let path = args
                 .get(1)
-                .ok_or("usage: binaric key attest <blob.btpm> [--backend <uri>]")?;
+                .ok_or("usage: binaric key attest <blob.btpm> [--backend <uri>] [--auth <src>]")?;
             let mut backend = None;
+            let mut auth: Option<tpm2::AuthSource> = None;
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -317,11 +327,16 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
                         backend = Some(args.get(i + 1).ok_or("--backend requires a uri")?.as_str());
                         i += 2;
                     }
+                    "--auth" => {
+                        let v = args.get(i + 1).ok_or("--auth requires a source")?;
+                        auth = Some(tpm2::AuthSource::parse(v, true)?);
+                        i += 2;
+                    }
                     other => return Err(format!("unknown option '{other}' for key attest")),
                 }
             }
             let blob = tpm2::Btpm::read(path).map_err(|e| e.to_string())?;
-            let report = tpm2::attest(&blob, backend)?;
+            let report = tpm2::attest(&blob, backend, auth.as_ref())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?

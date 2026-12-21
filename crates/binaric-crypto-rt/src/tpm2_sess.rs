@@ -233,6 +233,23 @@ pub fn session_key(
     kdfa(auth_hash, salt, "ATH", nonce_tpm, nonce_caller, bits)
 }
 
+/// The key of a session's command / response HMAC and of its CFB parameter cipher:
+/// `sessionKey || authValue` (Part 1 section 19.6.? "HMAC computation" and 21.3). `authValue` is
+/// the authValue of the entity the session authorizes (empty for an encrypt-only session or an
+/// entity with no auth). The TPM removes trailing zero octets of every authValue before use as
+/// (part of) a key (Part 1 "Authorization Values"; `MemoryRemoveTrailingZeros` in the reference
+/// implementation), so they are removed here too.
+pub fn keyed(session_key: &[u8], auth_value: &[u8]) -> Zeroizing<Vec<u8>> {
+    let n = auth_value
+        .iter()
+        .rposition(|b| *b != 0)
+        .map_or(0, |i| i + 1);
+    let mut k = Zeroizing::new(Vec::with_capacity(session_key.len() + n));
+    k.extend_from_slice(session_key);
+    k.extend_from_slice(&auth_value[..n]);
+    k
+}
+
 /// AES-CFB (128-bit feedback) over the first-parameter buffer, key and IV from
 /// `KDFa(authHash, sessionKey || authValue, "CFB", nonceNewer, nonceOlder, keyBits + 128)`
 /// (Part 1 section 21.3). `encrypt` selects direction. The authValue of an extra
@@ -309,6 +326,14 @@ mod tests {
             &b[..32],
             &kdfa(ALG_SHA256, b"key", "CFB", b"u", b"v", 256)[..]
         );
+    }
+
+    #[test]
+    fn keyed_appends_the_auth_value_without_its_trailing_zeros() {
+        assert_eq!(&keyed(b"sk", &[])[..], b"sk");
+        assert_eq!(&keyed(b"sk", &[1, 2, 0, 0])[..], &[b's', b'k', 1, 2]);
+        assert_eq!(&keyed(b"sk", &[0, 0])[..], b"sk");
+        assert_eq!(&keyed(b"", &[0, 7])[..], &[0, 7]);
     }
 
     #[test]

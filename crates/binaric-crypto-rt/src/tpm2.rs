@@ -8,7 +8,7 @@
 //!
 //! `Startup` (emulators only), `GetCapability`, `CreatePrimary` (owner hierarchy, transient,
 //! empty auth), `Create`, `Load`, `Unseal`, `FlushContext`, `HMAC_Start` + `SequenceUpdate` +
-//! `SequenceComplete`, `PCR_Read`, `StartAuthSession` (policy and trial), `PolicyPCR` and
+//! `SequenceComplete`, `PCR_Read`, `StartAuthSession` (policy and trial), `PolicyPCR`, `PolicyAuthValue` and
 //! `PolicyGetDigest`. Nothing here ever writes NV, evicts, extends a PCR, changes an
 //! authorization value or touches the dictionary-attack parameters.
 //!
@@ -34,6 +34,14 @@
 //! secret run through KDFe (ECC SRK) or an RSA-OAEP secret (RSA SRK). The SRK Name is pinned
 //! in `.btpm` schema 2 (`srk_name_hex`) and a mismatch is `EACCES`. The session fails closed:
 //! there is no fallback to clear parameters. Design and limits: BEDROCK_CONTRACTS.md.
+//!
+//! # authValues (v0.19e)
+//!
+//! `key create --auth` protects an object with `H(passphrase)`. The value travels only inside
+//! `inSensitive.userAuth` (under the decrypt session) and afterwards only as part of the HMAC /
+//! CFB key (`sessionKey || authValue`) of a salted HMAC or policy session; a password session is
+//! never used for such an object. Wrong passphrase and DA lockout are `EACCES` (`TPM_RC_AUTH_FAIL`,
+//! `TPM_RC_BAD_AUTH`, `TPM_RC_LOCKOUT`).
 
 use crate::keystore::{
     key_alg_from_name, parse_key_material, seed_len_range, valid_slot_name, KeyAssuranceTier,
@@ -74,6 +82,7 @@ const CC_PCR_READ: u32 = 0x0000_017E;
 const CC_START_AUTH_SESSION: u32 = 0x0000_0176;
 const CC_POLICY_PCR: u32 = 0x0000_017F;
 const CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
+const CC_POLICY_AUTH_VALUE: u32 = 0x0000_016B;
 const CC_GET_CAPABILITY: u32 = 0x0000_017A;
 
 pub const RH_OWNER: u32 = 0x4000_0001;
@@ -104,6 +113,11 @@ const PT_INPUT_BUFFER: u32 = 0x10D;
 const PT_MAX_COMMAND_SIZE: u32 = 0x11E;
 const PT_MAX_DIGEST: u32 = 0x120;
 const PT_FAMILY: u32 = 0x100;
+/// `TPM_PT_PERMANENT`: bit 9 is `inLockout`.
+const PT_PERMANENT: u32 = 0x200;
+/// `TPM_PT_LOCKOUT_COUNTER`: the dictionary-attack `failedTries` counter.
+const PT_LOCKOUT_COUNTER: u32 = 0x20E;
+const PERMANENT_IN_LOCKOUT: u32 = 1 << 9;
 
 pub const HR_TRANSIENT: u32 = 0x8000_0000;
 pub const HR_LOADED_SESSION: u32 = 0x0200_0000;
@@ -202,6 +216,16 @@ impl TpmError {
             | TpmError::Malformed(_)
             | TpmError::Integrity(_) => EIO,
         }
+    }
+
+    /// `TPM_RC_LOCKOUT`: the dictionary-attack lockout is active.
+    pub fn is_lockout(&self) -> bool {
+        matches!(self, TpmError::Rc { rc: 0x921, .. })
+    }
+
+    /// `TPM_RC_AUTH_FAIL` / `TPM_RC_BAD_AUTH`: the authValue was wrong.
+    pub fn is_auth_failure(&self) -> bool {
+        matches!(self, TpmError::Rc { rc, .. } if is_fmt1(*rc) && matches!(fmt1_base(*rc), 0x8E | 0xA2))
     }
 
     /// The raw response code, when there is one.
@@ -346,6 +370,136 @@ fn is_template_unsupported(rc: u32) -> bool {
 }
 
 type TpmResult<T> = Result<T, TpmError>;
+
+// ---------------------------------------------------------------------------------------------
+// authorization passphrase sources
+// ---------------------------------------------------------------------------------------------
+
+/// Largest passphrase read from any source.
+pub const MAX_PASSPHRASE_BYTES: usize = 1024;
+
+/// Where an object's passphrase comes from. Never a literal: a passphrase on a command line or
+/// in a slot URI would sit in `ps`, shell history and the blob's neighbours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthSource {
+    /// `env:VAR`: the environment variable's bytes, verbatim.
+    Env(String),
+    /// `file:PATH`: the file's bytes (a regular file of at most 1024 bytes); one trailing
+    /// `\n` or `\r\n` is removed.
+    File(String),
+    /// `-`: standard input to EOF (CLI only), one trailing newline removed.
+    Stdin,
+}
+
+/// A failed [`AuthSource::read`]: the errno the open path answers with and a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSourceError {
+    pub errno: i64,
+    pub msg: String,
+}
+
+impl std::fmt::Display for AuthSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl AuthSource {
+    /// Parses `env:VAR`, `file:PATH` or (when `allow_stdin`) `-`. Anything else, notably a
+    /// literal passphrase, is rejected.
+    pub fn parse(spec: &str, allow_stdin: bool) -> Result<AuthSource, String> {
+        if spec == "-" {
+            return if allow_stdin {
+                Ok(AuthSource::Stdin)
+            } else {
+                Err("an auth source of '-' (stdin) is only valid on the command line".into())
+            };
+        }
+        if let Some(var) = spec.strip_prefix("env:") {
+            if var.is_empty() || var.contains('=') || var.contains('\0') || var.contains('&') {
+                return Err("env: auth source requires a valid environment variable name".into());
+            }
+            return Ok(AuthSource::Env(var.to_string()));
+        }
+        if let Some(path) = spec.strip_prefix("file:") {
+            let path = path.strip_prefix("//").unwrap_or(path);
+            if path.is_empty() || path.contains('\0') {
+                return Err("file: auth source requires a path".into());
+            }
+            return Ok(AuthSource::File(path.to_string()));
+        }
+        Err("auth source must be env:VAR, file:PATH or - (stdin); a literal passphrase is never accepted".into())
+    }
+
+    /// Reads the passphrase (zeroizing). Empty is rejected: it would equal "no auth".
+    pub fn read(&self) -> Result<Zeroizing<Vec<u8>>, AuthSourceError> {
+        let err = |errno, msg: String| AuthSourceError { errno, msg };
+        let mut buf = match self {
+            AuthSource::Env(var) => {
+                use std::os::unix::ffi::OsStringExt;
+                match std::env::var_os(var) {
+                    Some(v) => Zeroizing::new(v.into_vec()),
+                    None => {
+                        return Err(err(
+                            EACCES,
+                            format!("auth source env:{var}: environment variable is not set"),
+                        ))
+                    }
+                }
+            }
+            AuthSource::File(path) => {
+                let f = std::fs::File::open(path)
+                    .map_err(|e| err(EIO, format!("auth source file:{path}: {e}")))?;
+                let meta = f
+                    .metadata()
+                    .map_err(|e| err(EIO, format!("auth source file:{path}: {e}")))?;
+                if !meta.is_file() || meta.len() > MAX_PASSPHRASE_BYTES as u64 {
+                    return Err(err(
+                        EINVAL,
+                        format!(
+                            "auth source file:{path}: not a regular file of at most 1024 bytes"
+                        ),
+                    ));
+                }
+                let mut b = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_BYTES + 1));
+                f.take(MAX_PASSPHRASE_BYTES as u64 + 1)
+                    .read_to_end(&mut b)
+                    .map_err(|e| err(EIO, format!("auth source file:{path}: {e}")))?;
+                b
+            }
+            AuthSource::Stdin => {
+                let mut b = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_BYTES + 1));
+                std::io::stdin()
+                    .take(MAX_PASSPHRASE_BYTES as u64 + 1)
+                    .read_to_end(&mut b)
+                    .map_err(|e| err(EIO, format!("auth source stdin: {e}")))?;
+                b
+            }
+        };
+        if !matches!(self, AuthSource::Env(_)) && buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        if buf.len() > MAX_PASSPHRASE_BYTES {
+            return Err(err(EINVAL, "passphrase is longer than 1024 bytes".into()));
+        }
+        if buf.is_empty() {
+            return Err(err(EINVAL, "passphrase is empty".into()));
+        }
+        Ok(buf)
+    }
+}
+
+/// The authValue of an object from its passphrase: `H_nameAlg(passphrase)`, which is exactly
+/// the digest size of the object's nameAlg (the TPM rejects a longer authValue). No slow KDF:
+/// an attacker cannot test guesses offline (the value never leaves the TPM and is not stored in
+/// the blob); every guess is a TPM authorization the dictionary-attack protection counts and
+/// rate-limits.
+pub fn derive_auth_value(name_alg: u16, passphrase: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(sess::hash(name_alg, &[passphrase]))
+}
 
 // ---------------------------------------------------------------------------------------------
 // bounded marshal / unmarshal
@@ -562,10 +716,14 @@ pub struct BackendUri {
     pub emulated: bool,
     /// `?blob=<path>`.
     pub blob: Option<String>,
+    /// `&auth=env:VAR` / `&auth=file:PATH`: where the blob's passphrase is read at open (never a
+    /// literal; `-` is not valid in a URI).
+    pub auth: Option<AuthSource>,
 }
 
 /// Parses the full URI (`tpm2:///dev/tpmrm0?blob=/p.btpm`, `tpm2+swtpm://127.0.0.1:2321?blob=..`,
-/// `tpm2+swtpm:///run/swtpm.sock?blob=..`). `EINVAL` on anything else.
+/// `tpm2+swtpm:///run/swtpm.sock?blob=..`, each optionally with `&auth=env:VAR|file:PATH`).
+/// `EINVAL` on anything else (a literal `auth=` value included).
 pub fn parse_backend(uri: &str) -> Result<BackendUri, i64> {
     let (scheme, rest) = uri.split_once("://").ok_or(EINVAL)?;
     parse_backend_parts(scheme, rest)
@@ -585,10 +743,14 @@ fn parse_backend_parts(scheme: &str, rest: &str) -> Result<BackendUri, i64> {
         None => (rest, None),
     };
     let mut blob = None;
+    let mut auth = None;
     if let Some(q) = query {
         for kv in q.split('&') {
             match kv.split_once('=') {
                 Some(("blob", v)) if !v.is_empty() && blob.is_none() => blob = Some(v.to_string()),
+                Some(("auth", v)) if auth.is_none() => {
+                    auth = Some(AuthSource::parse(v, false).map_err(|_| EINVAL)?);
+                }
                 _ => return Err(EINVAL),
             }
         }
@@ -614,6 +776,7 @@ fn parse_backend_parts(scheme: &str, rest: &str) -> Result<BackendUri, i64> {
         endpoint,
         emulated,
         blob,
+        auth,
     })
 }
 
@@ -881,7 +1044,19 @@ impl Tpm {
 
     fn run(&self, cc: u32, handles: &[u32], auth: &[AuthEntry], params: &[u8]) -> TpmResult<Resp> {
         let cmd = build_cmd(cc, handles, auth, params);
-        parse_frame(self.transact(&cmd)?, cc)
+        // `TPM_RC_RETRY`: the TPM could not start the command (it could not persist the
+        // dictionary-attack counter yet, for instance). It executed nothing, so the identical
+        // frame is simply sent again, as every TSS does.
+        let mut attempt = 0u32;
+        loop {
+            match parse_frame(self.transact(&cmd)?, cc) {
+                Err(TpmError::Rc { rc: 0x922, .. }) if attempt < 8 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+                }
+                r => return r,
+            }
+        }
     }
 
     // ---- capabilities ----------------------------------------------------------------------
@@ -920,6 +1095,43 @@ impl Tpm {
             }
         }
         Err(TpmError::Malformed("handle list does not terminate"))
+    }
+
+    /// One `TPM_PT_*` property value (`GetCapability(TPM_CAP_TPM_PROPERTIES)`).
+    fn property(&self, prop: u32) -> TpmResult<u32> {
+        let (_, data) = self.get_capability(CAP_PROPERTIES, prop, 1)?;
+        let mut r = R::new(&data);
+        let n = r.count(8)?;
+        for _ in 0..n {
+            let p = r.u32()?;
+            let v = r.u32()?;
+            if p == prop {
+                return Ok(v);
+            }
+        }
+        Err(TpmError::Unsupported(format!("TPM property 0x{prop:x}")))
+    }
+
+    /// `TPM_PT_LOCKOUT_COUNTER`: the dictionary-attack failed-tries counter. A failed
+    /// authorization against a DA-protected object increments it.
+    pub fn lockout_counter(&self) -> TpmResult<u32> {
+        self.property(PT_LOCKOUT_COUNTER)
+    }
+
+    /// Whether the dictionary-attack lockout is active (`TPM_PT_PERMANENT.inLockout`).
+    pub fn in_lockout(&self) -> TpmResult<bool> {
+        Ok(self.property(PT_PERMANENT)? & PERMANENT_IN_LOCKOUT != 0)
+    }
+
+    /// Fails with `TPM_RC_LOCKOUT` (without sending any authorization) while the lockout is on.
+    fn require_not_locked(&self) -> TpmResult<()> {
+        if self.in_lockout()? {
+            return Err(TpmError::Rc {
+                rc: 0x921,
+                cc: CC_GET_CAPABILITY,
+            });
+        }
+        Ok(())
     }
 
     /// Probes (once) and returns the capabilities.
@@ -1074,18 +1286,28 @@ impl Tpm {
         parent: &Handle,
         public: &[u8],
         data: &[u8],
+        user_auth: &[u8],
     ) -> TpmResult<Created> {
         let mut sens = W::new();
-        sens.b2(&[]).b2(data); // userAuth (empty), data
+        sens.b2(user_auth).b2(data); // userAuth, data
         let mut w = W::new();
         w.b2(&sens.0);
         w.b2(public);
         w.b2(&[]); // outsideInfo
         w.u32(0); // creationPCR
-        let mut enc = if data.is_empty() {
+        let mut enc = if data.is_empty() && user_auth.is_empty() {
             None // nothing secret on the wire: the TPM generates the key
         } else {
-            self.start_enc_session(parent)?
+            // The decrypt attribute covers the whole inSensitive buffer: userAuth and data.
+            let s = self.start_enc_session(parent)?;
+            if s.is_none() && !user_auth.is_empty() {
+                // Fail closed: an authValue never crosses the interface in clear, not even
+                // with the test-only switch that turns parameter encryption off.
+                return Err(TpmError::Unsupported(
+                    "refusing to send an authValue without parameter encryption".into(),
+                ));
+            }
+            s
         };
         let params = match enc.as_mut() {
             Some(s) => {
@@ -1098,6 +1320,7 @@ impl Tpm {
                     s,
                     true,
                     false,
+                    0,
                 )?;
                 p
             }
@@ -1127,12 +1350,30 @@ impl Tpm {
         data: &[u8],
         policy: Option<&[u8]>,
     ) -> TpmResult<Created> {
+        self.create_sealed_auth(parent, data, policy, None)
+    }
+
+    /// [`Tpm::create_sealed`] with an authValue (`Some`): the object then has `userWithAuth`
+    /// (without a policy) and does NOT have `noDA`, so the TPM's dictionary-attack protection
+    /// throttles guessing. With a policy, `policy` must already include `PolicyAuthValue`
+    /// ([`Tpm::trial_policy_digest_auth`]). The authValue rides in `inSensitive.userAuth`
+    /// under the decrypt session.
+    pub fn create_sealed_auth(
+        self: &Arc<Self>,
+        parent: &Handle,
+        data: &[u8],
+        policy: Option<&[u8]>,
+        auth_value: Option<&[u8]>,
+    ) -> TpmResult<Created> {
         if data.is_empty() || data.len() > 128 {
             return Err(TpmError::Unsupported(
                 "sealed data must be 1..=128 bytes".into(),
             ));
         }
-        let mut attrs = OA_FIXED_TPM | OA_FIXED_PARENT | OA_NO_DA;
+        let mut attrs = OA_FIXED_TPM | OA_FIXED_PARENT;
+        if auth_value.is_none() {
+            attrs |= OA_NO_DA;
+        }
         if policy.is_none() {
             attrs |= OA_USER_WITH_AUTH;
         }
@@ -1141,7 +1382,7 @@ impl Tpm {
         t.b2(policy.unwrap_or(&[]));
         t.u16(ALG_NULL); // TPMT_KEYEDHASH_SCHEME: sealed data, no scheme
         t.b2(&[]); // unique
-        self.create_object(parent, &t.0, data)
+        self.create_object(parent, &t.0, data, auth_value.unwrap_or(&[]))
     }
 
     /// Creates a keyed-hash HMAC key of `hash` under `parent`. With `key == None` the TPM
@@ -1154,7 +1395,23 @@ impl Tpm {
         policy: Option<&[u8]>,
         key: Option<&[u8]>,
     ) -> TpmResult<Created> {
-        let mut attrs = OA_FIXED_TPM | OA_FIXED_PARENT | OA_SIGN | OA_NO_DA;
+        self.create_hmac_auth(parent, hash, policy, key, None)
+    }
+
+    /// [`Tpm::create_hmac`] with an authValue (`Some`): `userWithAuth` (without a policy), no
+    /// `noDA`; see [`Tpm::create_sealed_auth`].
+    pub fn create_hmac_auth(
+        self: &Arc<Self>,
+        parent: &Handle,
+        hash: u16,
+        policy: Option<&[u8]>,
+        key: Option<&[u8]>,
+        auth_value: Option<&[u8]>,
+    ) -> TpmResult<Created> {
+        let mut attrs = OA_FIXED_TPM | OA_FIXED_PARENT | OA_SIGN;
+        if auth_value.is_none() {
+            attrs |= OA_NO_DA;
+        }
         if key.is_none() {
             attrs |= OA_SENSITIVE_DATA_ORIGIN;
         }
@@ -1166,7 +1423,7 @@ impl Tpm {
         t.b2(policy.unwrap_or(&[]));
         t.u16(ALG_HMAC).u16(hash);
         t.b2(&[]);
-        self.create_object(parent, &t.0, key.unwrap_or(&[]))
+        self.create_object(parent, &t.0, key.unwrap_or(&[]), auth_value.unwrap_or(&[]))
     }
 
     /// `TPM2_Load` of a `(TPM2B_PRIVATE, TPM2B_PUBLIC)` pair under `parent`.
@@ -1197,14 +1454,80 @@ impl Tpm {
         if test_hooks::encryption_disabled() {
             return Ok(None);
         }
+        self.start_session_loop(srk, SE_HMAC, &[]).map(Some)
+    }
+
+    /// Starts the salted session that AUTHORIZES an object protected by `auth_value` and also
+    /// encrypts its secret response parameters: a `TPM_SE_HMAC` session, or, with `policy`, a
+    /// `TPM_SE_POLICY` session that has run `PolicyPCR` and then `PolicyAuthValue`. In both
+    /// cases the authValue is never sent: it only keys the command / response HMACs and the
+    /// CFB cipher (`sessionKey || authValue`, Part 1 sections 19.6 and 21.3), on top of the
+    /// salted `sessionKey`, so a bus observer cannot even mount an offline guess against the
+    /// HMACs. Fails closed (never an unsalted fallback, and the test-only switch that turns
+    /// parameter encryption off does not apply).
+    ///
+    /// With `policy` (`PcrPolicy` and the object's authPolicy digest) the session's digest must
+    /// equal `digest` before this returns (`PolicyMismatch` otherwise, no authorization made).
+    /// A policy session's digest is spent by each successful authorization, so before the next
+    /// use the same `PolicyPCR` + `PolicyAuthValue` pair is replayed and compared again (a
+    /// PCR change since open is caught there, again before any authorization is attempted).
+    pub fn start_auth_session(
+        self: &Arc<Self>,
+        srk: &Handle,
+        policy: Option<(&PcrPolicy, &[u8])>,
+        auth_value: &[u8],
+    ) -> TpmResult<EncSession> {
+        if auth_value.is_empty() {
+            return Err(TpmError::Unsupported("empty authValue".into()));
+        }
+        let kind = if policy.is_some() { SE_POLICY } else { SE_HMAC };
+        let mut s = self.start_session_loop(srk, kind, auth_value)?;
+        if let Some((pol, digest)) = policy {
+            s.policy = Some((pol.clone(), digest.to_vec()));
+            self.arm_policy(&s)?;
+        }
+        Ok(s)
+    }
+
+    /// Runs `PolicyPCR` then `PolicyAuthValue` on `s` and requires the resulting digest to be
+    /// the object's.
+    fn arm_policy(&self, s: &EncSession) -> TpmResult<()> {
+        let Some((pol, digest)) = &s.policy else {
+            return Ok(());
+        };
+        let mut pp = W::new();
+        pp.b2(&[]).raw(&Self::pcr_selection(pol.bank, &pol.pcrs));
+        self.run(CC_POLICY_PCR, &[s.handle.h], &[], &pp.0)?;
+        self.run(CC_POLICY_AUTH_VALUE, &[s.handle.h], &[], &[])?;
+        if self.policy_digest(&s.handle)? != *digest {
+            return Err(TpmError::PolicyMismatch);
+        }
+        Ok(())
+    }
+
+    /// Re-arms a policy session whose previous authorization consumed its digest.
+    fn prepare_use(&self, s: &mut EncSession) -> TpmResult<()> {
+        if s.policy.is_some() && s.spent {
+            self.arm_policy(s)?;
+            s.spent = false;
+        }
+        Ok(())
+    }
+
+    fn start_session_loop(
+        self: &Arc<Self>,
+        srk: &Handle,
+        kind: u8,
+        auth_value: &[u8],
+    ) -> TpmResult<EncSession> {
         let pubinfo = srk
             .srk
             .clone()
             .ok_or_else(|| TpmError::Unsupported("session salt needs an SRK handle".into()))?;
         let mut last = TpmError::Unsupported("no AES-CFB parameter cipher".into());
         for bits in [256u16, 128] {
-            match self.start_enc_session_with(srk, &pubinfo, bits) {
-                Ok(s) => return Ok(Some(s)),
+            match self.start_enc_session_with(srk, &pubinfo, bits, kind, auth_value) {
+                Ok(s) => return Ok(s),
                 Err(TpmError::Rc { rc, cc }) if is_template_unsupported(rc) => {
                     last = TpmError::Rc { rc, cc };
                 }
@@ -1219,6 +1542,8 @@ impl Tpm {
         srk: &Handle,
         pubinfo: &SrkPub,
         sym_bits: u16,
+        kind: u8,
+        auth_value: &[u8],
     ) -> TpmResult<EncSession> {
         let salt = match &pubinfo.key {
             SrkKey::Ecc { x, y } => sess::ecc_p384_salt(pubinfo.name_alg, x, y),
@@ -1235,7 +1560,7 @@ impl Tpm {
             .map_err(|_| TpmError::Io("rng".into()))?;
         let mut w = W::new();
         w.b2(&nonce_caller).b2(&salt.encrypted);
-        w.u8(SE_HMAC);
+        w.u8(kind);
         w.u16(ALG_AES).u16(sym_bits).u16(ALG_CFB);
         w.u16(ENC_AUTH_HASH);
         let resp = self.run(CC_START_AUTH_SESSION, &[srk.h, RH_NULL], &[], &w.0)?;
@@ -1249,6 +1574,9 @@ impl Tpm {
         Ok(EncSession {
             handle: session,
             key,
+            auth: Zeroizing::new(auth_value.to_vec()),
+            policy: None,
+            spent: false,
             nonce_tpm,
             sym_bits,
             salt_method,
@@ -1271,7 +1599,11 @@ impl Tpm {
         s: &mut EncSession,
         decrypt: bool,
         encrypt: bool,
+        nresp_handles: usize,
     ) -> TpmResult<(Vec<u32>, Zeroizing<Vec<u8>>)> {
+        // HMAC and CFB key: sessionKey || authValue (authValue empty unless `s` also
+        // authorizes an authValue-protected entity: then it is the only authorization).
+        let hkey = sess::keyed(&s.key, &s.auth);
         let mut nonce_caller = [0u8; 32];
         OsRng
             .try_fill_bytes(&mut nonce_caller)
@@ -1284,7 +1616,7 @@ impl Tpm {
             // command key: nonceNewer = nonceCaller, nonceOlder = nonceTPM
             if !sess::cfb_param(
                 ENC_AUTH_HASH,
-                &s.key,
+                &hkey,
                 &nonce_caller,
                 &s.nonce_tpm,
                 s.sym_bits,
@@ -1304,7 +1636,7 @@ impl Tpm {
         let cp_hash = sess::hash(ENC_AUTH_HASH, &cp);
         let cmd_hmac = sess::hmac(
             ENC_AUTH_HASH,
-            &s.key,
+            &hkey,
             &[&cp_hash, &nonce_caller, &s.nonce_tpm, &[attrs]],
         );
         let mut all: Vec<AuthEntry> = auth
@@ -1323,7 +1655,7 @@ impl Tpm {
             hmac: cmd_hmac,
         });
         let resp = self.run(cc, handles, &all, &cparams)?;
-        let (hs, rparams, rauth) = resp.split_full(0)?;
+        let (hs, rparams, rauth) = resp.split_full(nresp_handles)?;
         // One response entry per command session, in order; ours is the last.
         let mut r = R::new(rauth);
         let mut ours = None;
@@ -1332,15 +1664,17 @@ impl Tpm {
         }
         let (nonce_new, rattrs, rhmac) = ours.ok_or(TpmError::Malformed("no session response"))?;
         if r.left() != 0 || nonce_new.len() < 16 {
+            self.flush_response_handles(&hs);
             return Err(TpmError::Integrity("bad session response structure"));
         }
         let rp_hash = sess::hash(ENC_AUTH_HASH, &[&0u32.to_be_bytes(), &ccb, rparams]);
         if !sess::hmac_verify(
             ENC_AUTH_HASH,
-            &s.key,
+            &hkey,
             &[&rp_hash, nonce_new, &nonce_caller, &[rattrs]],
             rhmac,
         ) {
+            self.flush_response_handles(&hs);
             return Err(TpmError::Integrity("response HMAC mismatch"));
         }
         s.nonce_tpm = nonce_new.to_vec();
@@ -1350,7 +1684,7 @@ impl Tpm {
             // response key: nonceNewer = nonceTPM (new), nonceOlder = nonceCaller
             if !sess::cfb_param(
                 ENC_AUTH_HASH,
-                &s.key,
+                &hkey,
                 &s.nonce_tpm,
                 &nonce_caller,
                 s.sym_bits,
@@ -1362,6 +1696,13 @@ impl Tpm {
             }
         }
         Ok((hs, out))
+    }
+
+    /// Best-effort flush of handles a response created but whose integrity check failed.
+    fn flush_response_handles(&self, hs: &[u32]) {
+        for h in hs {
+            let _ = self.flush_raw(*h);
+        }
     }
 
     // ---- policy ----------------------------------------------------------------------------
@@ -1381,6 +1722,7 @@ impl Tpm {
         self: &Arc<Self>,
         pol: &PcrPolicy,
         trial: bool,
+        with_auth_value: bool,
     ) -> TpmResult<(Handle, Vec<u8>)> {
         let mut nonce = [0u8; 16];
         OsRng
@@ -1397,6 +1739,10 @@ impl Tpm {
         let mut pp = W::new();
         pp.b2(&[]).raw(&Self::pcr_selection(pol.bank, &pol.pcrs));
         self.run(CC_POLICY_PCR, &[session.h], &[], &pp.0)?;
+        if with_auth_value {
+            // After PolicyPCR: policyDigest = H(policyDigest || TPM_CC_PolicyAuthValue).
+            self.run(CC_POLICY_AUTH_VALUE, &[session.h], &[], &[])?;
+        }
         Ok((session, nonce.to_vec()))
     }
 
@@ -1409,14 +1755,25 @@ impl Tpm {
     /// The authPolicy digest a `PolicyPCR` over `pol` currently produces (trial session; the
     /// object created with it unseals only while those PCRs keep their values).
     pub fn trial_policy_digest(self: &Arc<Self>, pol: &PcrPolicy) -> TpmResult<Vec<u8>> {
-        let (session, _) = self.start_policy(pol, true)?;
+        self.trial_policy_digest_auth(pol, false)
+    }
+
+    /// [`Tpm::trial_policy_digest`], optionally followed by `PolicyAuthValue` (the policy of an
+    /// object that needs both the PCRs and its authValue: `PolicyPCR` first, `PolicyAuthValue`
+    /// second).
+    pub fn trial_policy_digest_auth(
+        self: &Arc<Self>,
+        pol: &PcrPolicy,
+        with_auth_value: bool,
+    ) -> TpmResult<Vec<u8>> {
+        let (session, _) = self.start_policy(pol, true, with_auth_value)?;
         self.policy_digest(&session)
     }
 
     /// Whether the live PCRs satisfy `auth` right now (a policy session is opened, compared and
     /// flushed; no authorization is attempted). `Err(PolicyMismatch)` when they do not.
     pub fn check_policy(self: &Arc<Self>, auth: &ObjAuth) -> TpmResult<()> {
-        let (session, _) = self.start_policy(&auth.pol, false)?;
+        let (session, _) = self.start_policy(&auth.pol, false, auth.with_auth_value)?;
         if self.policy_digest(&session)? == auth.digest {
             Ok(())
         } else {
@@ -1434,7 +1791,13 @@ impl Tpm {
         let Some(a) = auth else {
             return Ok((None, AuthEntry::password()));
         };
-        let (session, nonce) = self.start_policy(&a.pol, false)?;
+        if a.with_auth_value {
+            // Objects with an authValue are only ever authorized through a salted session.
+            return Err(TpmError::Unsupported(
+                "an authValue-protected object needs an authorization session".into(),
+            ));
+        }
+        let (session, nonce) = self.start_policy(&a.pol, false, false)?;
         if self.policy_digest(&session)? != a.digest {
             return Err(TpmError::PolicyMismatch);
         }
@@ -1470,6 +1833,7 @@ impl Tpm {
                     s,
                     false,
                     true,
+                    0,
                 )
                 .map(|(_, p)| p),
             None => self.run(CC_UNSEAL, &[obj.h], &[entry], &[]).and_then(|r| {
@@ -1487,6 +1851,30 @@ impl Tpm {
         Ok(Zeroizing::new(R::new(&p).b2()?.to_vec()))
     }
 
+    /// `TPM2_Unseal` of an authValue-protected object, authorized by `s` (from
+    /// [`Tpm::start_auth_session`]): `s` is the only session, carries the authValue in its HMAC
+    /// key, and encrypts `outData`. The response HMAC is verified before decryption.
+    pub fn unseal_authorized(
+        self: &Arc<Self>,
+        obj: &Handle,
+        s: &mut EncSession,
+    ) -> TpmResult<Zeroizing<Vec<u8>>> {
+        self.prepare_use(s)?;
+        let (_, p) = self.run_enc(
+            CC_UNSEAL,
+            &[obj.h],
+            &[&obj.name],
+            &[],
+            &[],
+            s,
+            false,
+            true,
+            0,
+        )?;
+        s.spent = true;
+        Ok(Zeroizing::new(R::new(&p).b2()?.to_vec()))
+    }
+
     /// Streaming HMAC through the TPM: `HMAC_Start`, chunked `SequenceUpdate`,
     /// `SequenceComplete`. `msg` may be any length.
     pub fn hmac(
@@ -1496,16 +1884,58 @@ impl Tpm {
         msg: &[u8],
         auth: Option<&ObjAuth>,
     ) -> TpmResult<Vec<u8>> {
+        self.hmac_run(key, hash, msg, HmacGate::Legacy(auth))
+    }
+
+    /// [`Tpm::hmac`] for an authValue-protected key: `HMAC_Start` is authorized by `s` (from
+    /// [`Tpm::start_auth_session`]); the session is reused across calls (`continueSession`).
+    pub fn hmac_authorized(
+        self: &Arc<Self>,
+        key: &Handle,
+        hash: u16,
+        msg: &[u8],
+        s: &mut EncSession,
+    ) -> TpmResult<Vec<u8>> {
+        self.hmac_run(key, hash, msg, HmacGate::Session(s))
+    }
+
+    fn hmac_run(
+        self: &Arc<Self>,
+        key: &Handle,
+        hash: u16,
+        msg: &[u8],
+        gate: HmacGate<'_>,
+    ) -> TpmResult<Vec<u8>> {
         let chunk = self.caps()?.seq_chunk();
-        let (session, entry) = self.authorize(auth)?;
         let mut w = W::new();
         w.b2(&[]).u16(hash); // sequence auth (empty), hash alg
-        let resp = self.run(CC_HMAC_START, &[key.h], &[entry], &w.0)?;
-        if let Some(mut s) = session {
-            s.disarm();
-        }
-        let (hs, _) = resp.split(1)?;
-        let mut seq = Handle::new(self, hs[0]);
+        let mut seq = match gate {
+            HmacGate::Legacy(auth) => {
+                let (session, entry) = self.authorize(auth)?;
+                let resp = self.run(CC_HMAC_START, &[key.h], &[entry], &w.0)?;
+                if let Some(mut s) = session {
+                    s.disarm();
+                }
+                let (hs, _) = resp.split(1)?;
+                Handle::new(self, hs[0])
+            }
+            HmacGate::Session(s) => {
+                self.prepare_use(s)?;
+                let (hs, _) = self.run_enc(
+                    CC_HMAC_START,
+                    &[key.h],
+                    &[&key.name],
+                    &[],
+                    &w.0,
+                    s,
+                    false,
+                    false,
+                    1,
+                )?;
+                s.spent = true;
+                Handle::new(self, hs[0])
+            }
+        };
         let mut rest = msg;
         while rest.len() > chunk {
             let (head, tail) = rest.split_at(chunk);
@@ -1552,6 +1982,14 @@ impl Tpm {
     }
 }
 
+/// How `HMAC_Start` is authorized.
+enum HmacGate<'a> {
+    /// Password session (no policy) or an unsalted PCR policy session: empty authValue.
+    Legacy(Option<&'a ObjAuth>),
+    /// A salted session carrying the authValue.
+    Session(&'a mut EncSession),
+}
+
 /// `(TPM2B_PRIVATE, TPM2B_PUBLIC)`, each with its size prefix.
 #[derive(Debug, Clone)]
 pub struct Created {
@@ -1571,6 +2009,8 @@ pub struct PcrPolicy {
 pub struct ObjAuth {
     pub pol: PcrPolicy,
     pub digest: Vec<u8>,
+    /// The policy continues with `PolicyAuthValue` (the object also has an authValue).
+    pub with_auth_value: bool,
 }
 
 static LIVE_HANDLES: AtomicUsize = AtomicUsize::new(0);
@@ -1635,11 +2075,19 @@ impl Drop for Handle {
     }
 }
 
-/// A salted, unbound HMAC session used for parameter encryption. Flushed on drop.
+/// A salted, unbound HMAC or policy session used for parameter encryption and, when it carries
+/// an authValue ([`Tpm::start_auth_session`]), for authorization. Flushed on drop.
 pub struct EncSession {
     handle: Handle,
-    /// `sessionKey` (the authValue of an extra, non-authorizing session is empty).
+    /// `sessionKey`.
     key: Zeroizing<Vec<u8>>,
+    /// authValue of the entity this session authorizes (trailing zeros not yet removed; see
+    /// [`sess::keyed`]); empty for an encrypt-only session.
+    auth: Zeroizing<Vec<u8>>,
+    /// Policy session: the PCR policy and the authPolicy digest it must reproduce.
+    policy: Option<(PcrPolicy, Vec<u8>)>,
+    /// A policy session's digest was consumed by an authorization (re-arm before the next).
+    spent: bool,
     nonce_tpm: Vec<u8>,
     sym_bits: u16,
     salt_method: &'static str,
@@ -1857,8 +2305,9 @@ fn srk_template(profile: &str) -> Option<Vec<u8>> {
 // .btpm blobs
 // ---------------------------------------------------------------------------------------------
 
-/// The `.btpm` on-disk blob (JSON, `schema_version` 2; 1 is read-only legacy, without the SRK pin). Holds only TPM-wrapped objects and
-/// public data; never a plaintext key or seed. Unknown fields are rejected.
+/// The `.btpm` on-disk blob (JSON, `schema_version` 3; 1 and 2 are read-only legacy: 1 has no
+/// SRK pin, 1 and 2 have no `auth_required` and mean `false`). Holds only TPM-wrapped objects
+/// and public data; never a plaintext key, seed or authValue. Unknown fields are rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Btpm {
@@ -1874,6 +2323,11 @@ pub struct Btpm {
     /// and refuses (`EACCES`) before salting a session to a key with any other Name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srk_name_hex: Option<String>,
+    /// The object has an authValue (made with `key create --auth`) that must be supplied at
+    /// open. Required in schema 3, forbidden in 1 and 2 (read as `false`). The authValue itself
+    /// is never stored anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_required: Option<bool>,
     /// Sorted, deduplicated PCR indices (empty = no policy).
     pub pcr_selection: Vec<u8>,
     /// PCR bank hash the policy was built over (`sha256` / `sha384`); present iff
@@ -2006,7 +2460,7 @@ impl Btpm {
     /// Strict validation (`EINVAL` on any violation).
     pub fn validate(&self) -> Result<(), BlobError> {
         let bad = |m: &str| Err(BlobError::new(EINVAL, format!("invalid .btpm: {m}")));
-        if self.schema_version != 1 && self.schema_version != 2 {
+        if !(1..=3).contains(&self.schema_version) {
             return bad(&format!("unknown schema_version {}", self.schema_version));
         }
         if !valid_slot_name(&self.slot) {
@@ -2028,7 +2482,7 @@ impl Btpm {
         match (self.schema_version, &self.srk_name_hex) {
             (1, None) => {}
             (1, Some(_)) => return bad("srk_name_hex is not part of schema_version 1"),
-            (_, None) => return bad("schema_version 2 requires srk_name_hex"),
+            (_, None) => return bad("schema_version 2 and 3 require srk_name_hex"),
             (_, Some(h)) => {
                 let alg = if self.srk_profile.contains("sha384") {
                     ALG_SHA384
@@ -2041,6 +2495,11 @@ impl Btpm {
                     _ => return bad("srk_name_hex is not the Name of this SRK profile's nameAlg"),
                 }
             }
+        }
+        match (self.schema_version, self.auth_required) {
+            (1 | 2, None) | (3, Some(_)) => {}
+            (3, None) => return bad("schema_version 3 requires auth_required"),
+            _ => return bad("auth_required is only part of schema_version 3"),
         }
         if self.pcr_selection.windows(2).any(|w| w[0] >= w[1])
             || self.pcr_selection.iter().any(|p| *p > MAX_PCR)
@@ -2081,6 +2540,22 @@ impl Btpm {
         if policy.is_empty() != self.pcr_selection.is_empty() {
             return bad("object authPolicy and pcr_selection disagree");
         }
+        if self.schema_version == 3 {
+            // Objects made without auth always have noDA; objects made with auth never do. A
+            // blob whose flag disagrees with its object would make the client send an
+            // authorization the TPM counts as a failed try.
+            let no_da = attrs & OA_NO_DA != 0;
+            if self.auth_needed() {
+                if no_da {
+                    return bad("auth_required but the object has noDA (no lockout protection)");
+                }
+                if policy.is_empty() && attrs & OA_USER_WITH_AUTH == 0 {
+                    return bad("auth_required but the object lacks userWithAuth");
+                }
+            } else if !no_da {
+                return bad("the object is DA-protected, so auth_required must be true");
+            }
+        }
         Ok(())
     }
 
@@ -2100,6 +2575,11 @@ impl Btpm {
         hex_decode(&self.tpm2b_private_hex).unwrap_or_default()
     }
 
+    /// Whether opening needs the passphrase (`false` for schema 1 and 2).
+    pub fn auth_needed(&self) -> bool {
+        self.auth_required == Some(true)
+    }
+
     /// The pinned SRK Name (`None` for a schema 1 blob).
     pub fn srk_pin(&self) -> Option<Vec<u8>> {
         self.srk_name_hex.as_deref().and_then(hex_decode)
@@ -2115,6 +2595,7 @@ impl Btpm {
                 pcrs: self.pcr_selection.clone(),
             },
             digest,
+            with_auth_value: self.auth_needed(),
         })
     }
 
@@ -2160,6 +2641,7 @@ impl Btpm {
             "srk_profile": self.srk_profile,
             "srk_pinned": self.srk_name_hex.is_some(),
             "srk_name_hex": self.srk_name_hex,
+            "auth_required": self.auth_needed(),
             "pcr_selection": self.pcr_selection,
             "pcr_bank": self.pcr_bank,
             "emulated": self.emulated,
@@ -2176,12 +2658,22 @@ impl Btpm {
 // the provider
 // ---------------------------------------------------------------------------------------------
 
+/// How a loaded native key is authorized at each `HMAC_Start`.
+enum KeyGate {
+    /// Empty authValue: password session or unsalted PCR policy session per use.
+    Plain(Option<ObjAuth>),
+    /// A salted HMAC (or policy) session started at open, carrying the authValue, kept for the
+    /// life of the key and serialized by the mutex. A PCR change after open makes the TPM
+    /// answer `TPM_RC_PCR_CHANGED` (`EACCES`).
+    Authed(Mutex<EncSession>),
+}
+
 /// A native-HMAC key resident in the TPM for the life of the vault handle.
 struct TpmHmacKey {
     key: Handle,
     alg: u16,
     hash: u16,
-    auth: Option<ObjAuth>,
+    gate: KeyGate,
 }
 
 impl NativeHmac for TpmHmacKey {
@@ -2190,10 +2682,16 @@ impl NativeHmac for TpmHmacKey {
     }
 
     fn tag(&self, msg: &[u8]) -> Result<Vec<u8>, i64> {
-        self.key
-            .tpm
-            .hmac(&self.key, self.hash, msg, self.auth.as_ref())
-            .map_err(|e| e.errno())
+        match &self.gate {
+            KeyGate::Plain(auth) => self.key.tpm.hmac(&self.key, self.hash, msg, auth.as_ref()),
+            KeyGate::Authed(m) => {
+                let mut s = m.lock().map_err(|_| EIO)?;
+                self.key
+                    .tpm
+                    .hmac_authorized(&self.key, self.hash, msg, &mut s)
+            }
+        }
+        .map_err(|e| e.errno())
     }
 }
 
@@ -2241,6 +2739,10 @@ impl KeyProvider for Tpm2KeyProvider {
         Ok(())
     }
 
+    fn supports_require_auth(&self) -> bool {
+        true
+    }
+
     /// The tier recorded in the slot's blob. An unreadable or malformed blob reports the
     /// highest tier so the floor check never masks the real `EIO` / `EINVAL` from `open`.
     fn tier(&self, slot: &KeySlotConfig) -> KeyAssuranceTier {
@@ -2277,54 +2779,168 @@ impl KeyProvider for Tpm2KeyProvider {
         if blob.alg_code() != Some(alg) || blob.slot != slot.name || blob.emulated != uri.emulated {
             return Err(EACCES);
         }
+        if slot.require_auth && !blob.auth_needed() {
+            eprintln!(
+                "binaric: key slot '{}': policy requires an authValue-protected blob (require_auth) but this blob has none; refusing (errno 13)",
+                slot.name
+            );
+            return Err(EACCES);
+        }
+        // The passphrase is resolved before the TPM is touched: a blob that needs one and has
+        // none configured is refused without any authorization attempt (nothing for the
+        // dictionary-attack counter to count).
+        let auth_value = if blob.auth_needed() {
+            let Some(src) = &uri.auth else {
+                eprintln!(
+                    "binaric: key slot '{}': the blob needs a passphrase but the slot has no auth source; add &auth=env:VAR or &auth=file:PATH to the slot uri (errno 13)",
+                    slot.name
+                );
+                return Err(EACCES);
+            };
+            let pass = src.read().map_err(|e| {
+                eprintln!("binaric: key slot '{}': {e} (errno {})", slot.name, e.errno);
+                e.errno
+            })?;
+            Some(derive_auth_value(blob_name_alg(&blob), &pass))
+        } else {
+            None
+        };
         let tpm = self.connection(&uri)?;
-        open_blob(&tpm, &blob, alg)
+        open_blob(
+            &tpm,
+            &blob,
+            alg,
+            auth_value.as_deref().map(Vec::as_slice),
+            &slot.name,
+        )
+    }
+}
+
+/// nameAlg of the blob's object (SHA-256 for every blob this client makes).
+fn blob_name_alg(blob: &Btpm) -> u16 {
+    parse_public_header(&blob.public_bytes()).map_or(ALG_SHA256, |h| h.1)
+}
+
+/// Logs the reason of an authorization failure (the errno alone cannot tell lockout from a
+/// wrong passphrase) and maps the error.
+fn explain(slot: &str, e: &TpmError) -> i64 {
+    if e.is_lockout() {
+        eprintln!(
+            "binaric: key slot '{slot}': the TPM is in dictionary-attack lockout (TPM_RC_LOCKOUT); it refuses authorization until its recovery time passes or the TPM owner resets the lockout (errno 13)"
+        );
+    } else if e.is_auth_failure() {
+        eprintln!(
+            "binaric: key slot '{slot}': the TPM rejected the passphrase (TPM_RC_AUTH_FAIL); the failed try counts toward the dictionary-attack lockout (errno 13)"
+        );
+    }
+    e.errno()
+}
+
+/// How a loaded object is used.
+enum Gate {
+    /// Empty authValue: an unsalted PCR policy session (if any), plus a separate salted
+    /// encrypt-only session for a sealed seed.
+    Plain {
+        auth: Option<ObjAuth>,
+        enc: Option<EncSession>,
+    },
+    /// An authValue: one salted session authorizes and encrypts.
+    Authed(EncSession),
+}
+
+/// Builds the gate for `blob` while `srk` is loaded. With an authValue: refuses while the TPM
+/// is in lockout (no authorization is sent), starts the salted HMAC / policy session and, for a
+/// PCR-bound object, rejects (`PolicyMismatch`) before any authorization when the session's
+/// policy digest differs from the object's.
+fn make_gate(
+    tpm: &Arc<Tpm>,
+    srk: &Handle,
+    blob: &Btpm,
+    native: bool,
+    auth_value: Option<&[u8]>,
+) -> TpmResult<Gate> {
+    match auth_value {
+        Some(av) => {
+            tpm.require_not_locked()?;
+            let auth = blob.obj_auth();
+            let s = tpm.start_auth_session(
+                srk,
+                auth.as_ref().map(|a| (&a.pol, a.digest.as_slice())),
+                av,
+            )?;
+            Ok(Gate::Authed(s))
+        }
+        None => {
+            // A native key never leaves the TPM: no secret to protect, no session slot spent.
+            let enc = if native {
+                None
+            } else {
+                tpm.start_enc_session(srk)?
+            };
+            Ok(Gate::Plain {
+                auth: blob.obj_auth(),
+                enc,
+            })
+        }
     }
 }
 
 /// Recreates the SRK (checking it against the blob's pin), loads the blob's object and turns
 /// it into an [`OpenedKey`]. A sealed seed comes back through a salted parameter-encryption
-/// session.
-fn open_blob(tpm: &Arc<Tpm>, blob: &Btpm, alg: u16) -> Result<OpenedKey, i64> {
+/// session; with `auth_value` that same salted session authorizes the use (the authValue only
+/// ever keys its HMACs) and every failure path flushes it.
+fn open_blob(
+    tpm: &Arc<Tpm>,
+    blob: &Btpm,
+    alg: u16,
+    auth_value: Option<&[u8]>,
+    slot: &str,
+) -> Result<OpenedKey, i64> {
     let caps = tpm.caps().map_err(|e| e.errno())?;
     if !caps.srk_plausible(&blob.srk_profile) {
         return Err(EIO);
     }
     let native = hmac_params(alg).filter(|_| blob.tier_value() == KeyAssuranceTier::HardwareNative);
-    let (object, mut enc) = {
+    let (object, mut gate) = {
         let srk = tpm
             .create_primary_pinned(&blob.srk_profile, blob.srk_pin().as_deref())
             .map_err(|e| e.errno())?;
-        // A native key never leaves the TPM: no secret to protect, no session slot spent.
-        let enc = if native.is_some() {
-            None
-        } else {
-            tpm.start_enc_session(&srk).map_err(|e| e.errno())?
-        };
+        let gate = make_gate(tpm, &srk, blob, native.is_some(), auth_value)
+            .map_err(|e| explain(slot, &e))?;
         let object = tpm
             .load(&srk, &blob.private_bytes(), &blob.public_bytes())
             .map_err(|e| e.errno())?;
-        (object, enc)
+        (object, gate)
         // `srk` flushed here; only the child (and the session) stay loaded.
     };
-    let auth = blob.obj_auth();
-    if let Some(a) = &auth {
+    if let Gate::Plain { auth: Some(a), .. } = &gate {
         // Fail at open (not at first use) when the PCRs moved.
         tpm.check_policy(a).map_err(|e| e.errno())?;
     }
     if let Some((hash, _)) = native {
+        if let Gate::Authed(s) = &mut gate {
+            // A native key is authorized lazily, at its first tag. Probe once now, so a wrong
+            // passphrase (or a lockout) fails the open exactly as it does for a sealed key.
+            tpm.hmac_authorized(&object, hash, b"", s)
+                .map_err(|e| explain(slot, &e))?;
+        }
         return Ok(OpenedKey::native_hmac(Box::new(TpmHmacKey {
             key: object,
             alg,
             hash,
-            auth,
+            gate: match gate {
+                Gate::Plain { auth, .. } => KeyGate::Plain(auth),
+                Gate::Authed(s) => KeyGate::Authed(Mutex::new(s)),
+            },
         })));
     }
-    let seed = tpm
-        .unseal(&object, auth.as_ref(), enc.as_mut())
-        .map_err(|e| e.errno())?;
+    let seed = match &mut gate {
+        Gate::Plain { auth, enc } => tpm.unseal(&object, auth.as_ref(), enc.as_mut()),
+        Gate::Authed(s) => tpm.unseal_authorized(&object, s),
+    }
+    .map_err(|e| explain(slot, &e))?;
     drop(object); // flushed before any host-side expansion
-    drop(enc);
+    drop(gate);
     let opened = OpenedKey::from_seed(alg, &seed)?;
     if let Some(expected) = blob.pubkey_hex.as_deref().and_then(hex_decode) {
         if expected != opened.public_key {
@@ -2347,6 +2963,9 @@ pub struct CreateRequest<'a> {
     pub pcrs: Vec<u8>,
     /// `file://<path>`: seal this existing key material instead of generating a fresh one.
     pub import: Option<&'a str>,
+    /// Protect the object with an authValue derived from this passphrase source (never stored in
+    /// the blob). `None`: empty authValue and `noDA`, as before.
+    pub auth: Option<AuthSource>,
 }
 
 /// Default generated length of a sealed secret.
@@ -2395,6 +3014,15 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
             req.backend
         )
     })?;
+    // The passphrase is read (and checked) before the TPM is touched, and zeroized on drop.
+    let auth_value = match &req.auth {
+        Some(src) => {
+            let pass = src.read().map_err(|e| e.to_string())?;
+            Some(derive_auth_value(ALG_SHA256, &pass))
+        }
+        None => None,
+    };
+    let auth_value = auth_value.as_deref().map(Vec::as_slice);
     let tpm = Tpm::from_uri(&uri).map_err(|e| e.to_string())?;
     let caps = tpm.caps().map_err(|e| e.to_string())?.clone();
     let (profile, srk) = tpm.create_srk_auto().map_err(|e| e.to_string())?;
@@ -2412,7 +3040,10 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
                 bank: b,
                 pcrs: pcrs.clone(),
             };
-            Some(tpm.trial_policy_digest(&p).map_err(|e| e.to_string())?)
+            Some(
+                tpm.trial_policy_digest_auth(&p, auth_value.is_some())
+                    .map_err(|e| e.to_string())?,
+            )
         }
         None => None,
     };
@@ -2427,7 +3058,7 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
 
     let (created, tier, pubkey) = if let Some(hash) = native {
         let c = tpm
-            .create_hmac(&srk, hash, policy_digest.as_deref(), None)
+            .create_hmac_auth(&srk, hash, policy_digest.as_deref(), None, auth_value)
             .map_err(|e| e.to_string())?;
         (c, KeyAssuranceTier::HardwareNative, None)
     } else {
@@ -2444,7 +3075,7 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
         let opened =
             OpenedKey::from_seed(alg, &seed).map_err(|e| format!("bad seed (errno {e})"))?;
         let c = tpm
-            .create_sealed(&srk, &seed, policy_digest.as_deref())
+            .create_sealed_auth(&srk, &seed, policy_digest.as_deref(), auth_value)
             .map_err(|e| e.to_string())?;
         let pk = alg_has_pubkey(alg).then(|| hex_encode(&opened.public_key));
         (c, KeyAssuranceTier::HardwareSealed, pk)
@@ -2453,12 +3084,13 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
     drop(srk);
 
     let blob = Btpm {
-        schema_version: 2,
+        schema_version: 3,
         slot: req.slot.to_string(),
         alg: req.alg.to_string(),
         tier: tier.name().to_string(),
         srk_profile: profile.to_string(),
         srk_name_hex: Some(hex_encode(&srk_name)),
+        auth_required: Some(auth_value.is_some()),
         pcr_selection: pcrs,
         pcr_bank: bank.map(|b| bank_name(b).to_string()),
         emulated: uri.emulated,
@@ -2524,7 +3156,11 @@ pub fn parse_pcr_list(s: &str) -> Result<Vec<u8>, String> {
 
 /// Loads the blob's object on the TPM and reports; never prints key material. Without
 /// `backend` a non-emulated blob uses `tpm2:///dev/tpmrm0`; an emulated blob needs one.
-pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, String> {
+pub fn attest(
+    blob: &Btpm,
+    backend: Option<&str>,
+    auth: Option<&AuthSource>,
+) -> Result<serde_json::Value, String> {
     let uri = match backend {
         Some(b) => parse_backend(b).map_err(|_| format!("invalid backend '{b}'"))?,
         None if !blob.emulated => parse_backend("tpm2:///dev/tpmrm0").map_err(|_| "uri")?,
@@ -2558,15 +3194,16 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         "tpm_sha512": caps.has_alg(ALG_SHA512),
         "pcr_selection": blob.pcr_selection,
         "pcr_bank": blob.pcr_bank,
+        "auth_required": blob.auth_needed(),
     });
     if !srk_ok {
         report["status"] = "fail".into();
         report["error"] = "the TPM cannot create this blob's SRK profile".into();
         return Ok(report);
     }
-    let auth = blob.obj_auth();
+    let obj_auth = blob.obj_auth();
     let mut pcr_values = serde_json::Map::new();
-    if let Some(a) = &auth {
+    if let Some(a) = &obj_auth {
         for p in &a.pol.pcrs {
             let v = tpm.pcr_read(a.pol.bank, *p).map_err(|e| e.to_string())?;
             pcr_values.insert(p.to_string(), hex_encode(&v).into());
@@ -2574,6 +3211,39 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         report["pcr_values"] = pcr_values.into();
     }
     report["srk_pinned"] = blob.srk_name_hex.is_some().into();
+    // The passphrase is resolved before any authorization: a blob that needs one and has none
+    // is reported without the TPM's auth being touched.
+    let auth_value = if blob.auth_needed() {
+        let Some(src) = auth else {
+            report["status"] = "auth-required".into();
+            report["error"] =
+                "the blob needs a passphrase; pass --auth env:VAR|file:PATH|- (no authorization was attempted)"
+                    .into();
+            return Ok(report);
+        };
+        let pass = src.read().map_err(|e| e.to_string())?;
+        Some(derive_auth_value(blob_name_alg(blob), &pass))
+    } else {
+        None
+    };
+    // Authorization failures are reported, not raised: the status says why.
+    let classify = |mut report: serde_json::Value,
+                    e: TpmError|
+     -> Result<serde_json::Value, String> {
+        if e.is_lockout() {
+            report["status"] = "da-lockout".into();
+            report["error"] = "the TPM is in dictionary-attack lockout; it refuses authorization until the recovery time passes or the owner resets the lockout".into();
+        } else if e.is_auth_failure() {
+            report["status"] = "auth-fail".into();
+            report["error"] = "the TPM rejected the passphrase; the failed try counts toward the dictionary-attack lockout".into();
+        } else if matches!(e, TpmError::PolicyMismatch) {
+            report["status"] = "pcr-mismatch".into();
+            report["pcr_policy_matches_live_pcrs"] = false.into();
+        } else {
+            return Err(e.to_string());
+        }
+        Ok(report)
+    };
     let srk = match tpm.create_primary_pinned(&blob.srk_profile, blob.srk_pin().as_deref()) {
         Ok(s) => s,
         Err(TpmError::SrkMismatch) => {
@@ -2588,8 +3258,31 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
     if blob.srk_name_hex.is_some() {
         report["srk_name_matches"] = true.into();
     }
-    let mut enc = tpm.start_enc_session(&srk).map_err(|e| e.to_string())?;
-    report["param_encryption"] = match &enc {
+    let native = blob.tier_value() == KeyAssuranceTier::HardwareNative;
+    let mut gate = match make_gate(
+        &tpm,
+        &srk,
+        blob,
+        native,
+        auth_value.as_deref().map(Vec::as_slice),
+    ) {
+        Ok(g) => g,
+        Err(e) => return classify(report, e),
+    };
+    // Native keys without auth never use a session, but attest still reports what a sealed
+    // open would use.
+    let enc_probe = if native && matches!(gate, Gate::Plain { .. }) {
+        tpm.start_enc_session(&srk).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let enc_ref = match (&gate, &enc_probe) {
+        (Gate::Authed(s), _) => Some(s),
+        (Gate::Plain { enc: Some(s), .. }, _) => Some(s),
+        (_, Some(s)) => Some(s),
+        _ => None,
+    };
+    report["param_encryption"] = match enc_ref {
         Some(s) => serde_json::json!({
             "cipher": s.cipher(),
             "auth_hash": "sha256",
@@ -2602,10 +3295,12 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         .map_err(|e| format!("object does not load under this TPM's SRK: {e}"))?;
     drop(srk);
     report["object_loads"] = true.into();
-    if let Some(a) = &auth {
+    if let Some(a) = &obj_auth {
         // The TPM's own PolicyPCR digest over the live PCRs versus the object's authPolicy:
         // no authorization is ever attempted with a policy that cannot match.
-        let live = tpm.trial_policy_digest(&a.pol).map_err(|e| e.to_string())?;
+        let live = tpm
+            .trial_policy_digest_auth(&a.pol, a.with_auth_value)
+            .map_err(|e| e.to_string())?;
         let ok = live == a.digest;
         report["pcr_policy_matches_live_pcrs"] = ok.into();
         if !ok {
@@ -2613,26 +3308,39 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
             return Ok(report);
         }
     }
-    if blob.tier_value() == KeyAssuranceTier::HardwareNative {
+    if native {
         let (hash, len) = hmac_params(alg).ok_or("bad hmac alg")?;
         let msg = b"binaric key attest self-test";
-        let a = tpm
-            .hmac(&object, hash, msg, auth.as_ref())
-            .map_err(|e| e.to_string())?;
-        let b = tpm
-            .hmac(&object, hash, msg, auth.as_ref())
-            .map_err(|e| e.to_string())?;
         let long = vec![0x5Au8; 2500];
-        let c = tpm
-            .hmac(&object, hash, &long, auth.as_ref())
-            .map_err(|e| e.to_string())?;
+        let mut run = |m: &[u8]| match &mut gate {
+            Gate::Plain { auth, .. } => tpm.hmac(&object, hash, m, auth.as_ref()),
+            Gate::Authed(s) => tpm.hmac_authorized(&object, hash, m, s),
+        };
+        // One authorization attempt at a time: a wrong passphrase must fail once, not thrice.
+        let a = match run(msg) {
+            Ok(v) => v,
+            Err(e) => return classify(report, e),
+        };
+        let b = match run(msg) {
+            Ok(v) => v,
+            Err(e) => return classify(report, e),
+        };
+        let c = match run(&long) {
+            Ok(v) => v,
+            Err(e) => return classify(report, e),
+        };
         let ok = a == b && a.len() == len && c.len() == len && a != c;
         report["hmac_self_test"] = ok.into();
         report["status"] = if ok { "ok" } else { "fail" }.into();
     } else {
-        let seed = tpm
-            .unseal(&object, auth.as_ref(), enc.as_mut())
-            .map_err(|e| e.to_string())?;
+        let seed = match &mut gate {
+            Gate::Plain { auth, enc } => tpm.unseal(&object, auth.as_ref(), enc.as_mut()),
+            Gate::Authed(s) => tpm.unseal_authorized(&object, s),
+        };
+        let seed = match seed {
+            Ok(s) => s,
+            Err(e) => return classify(report, e),
+        };
         let opened = OpenedKey::from_seed(alg, &seed)
             .map_err(|e| format!("unsealed seed is malformed (errno {e})"))?;
         let pk_ok = match blob.pubkey_hex.as_deref().and_then(hex_decode) {
@@ -2647,7 +3355,8 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         report["status"] = if pk_ok { "ok" } else { "fail" }.into();
     }
     drop(object);
-    drop(enc);
+    drop(gate);
+    drop(enc_probe);
     report["transient_handles_after"] = tpm
         .list_handles(HR_TRANSIENT)
         .map(|h| h.len())

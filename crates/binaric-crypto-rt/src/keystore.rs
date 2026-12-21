@@ -132,6 +132,9 @@ pub struct KeySlotConfig {
     pub alg: Option<u16>,
     /// Per-slot assurance floor; the effective floor is `max(this, --min-key-tier)`.
     pub min_tier: KeyAssuranceTier,
+    /// Policy floor (`"require_auth": true` in `--key-policy`): the provider must refuse a
+    /// backing blob that is not protected by an authValue (`EACCES`).
+    pub require_auth: bool,
 }
 
 impl KeySlotConfig {
@@ -254,6 +257,12 @@ pub trait KeyProvider: Send + Sync {
     /// into a session handle). Called with the slot already checked against the algorithm and
     /// tier floors.
     fn open(&self, slot: &KeySlotConfig, alg: u16) -> Result<OpenedKey, i64>;
+
+    /// Whether this backend can honor a slot's `require_auth` floor (only TPM slots can). A
+    /// manifest that sets it on any other backend is rejected at load.
+    fn supports_require_auth(&self) -> bool {
+        false
+    }
 
     /// Called whenever a session handle opened from `slot` is released, destroyed or reclaimed
     /// (the `TPM2_FlushContext` / HSM session-close hook). The RAM copy is zeroized by the
@@ -491,12 +500,28 @@ impl KeyStore {
         alg: Option<u16>,
         min_tier: KeyAssuranceTier,
     ) -> Result<(), i64> {
+        self.configure_slot_ext(name, uri, alg, min_tier, false)
+    }
+
+    /// [`KeyStore::configure_slot`] with the `require_auth` floor (`EINVAL` when the slot's
+    /// backend cannot enforce it).
+    pub fn configure_slot_ext(
+        &mut self,
+        name: &str,
+        uri: &str,
+        alg: Option<u16>,
+        min_tier: KeyAssuranceTier,
+        require_auth: bool,
+    ) -> Result<(), i64> {
         if !valid_slot_name(name) {
             return Err(EINVAL);
         }
         let (scheme, rest) = split_uri(uri).ok_or(EINVAL)?;
         let provider = self.providers.get(scheme).ok_or(EINVAL)?;
         provider.validate(scheme, rest)?;
+        if require_auth && !provider.supports_require_auth() {
+            return Err(EINVAL);
+        }
         if self.slots.contains_key(name) {
             return Err(EEXIST);
         }
@@ -507,6 +532,7 @@ impl KeyStore {
                 uri: uri.to_string(),
                 alg,
                 min_tier,
+                require_auth,
             },
         );
         self.granted = true;
@@ -595,13 +621,19 @@ impl KeyStore {
                     s.name, s.uri
                 )
             })?;
-            staged.push((s.name.clone(), s.uri.clone(), alg, tier));
+            if s.require_auth && !provider.supports_require_auth() {
+                return Err(format!(
+                    "key policy: slot '{}': require_auth is only valid for tpm2 slots",
+                    s.name
+                ));
+            }
+            staged.push((s.name.clone(), s.uri.clone(), alg, tier, s.require_auth));
         }
         if let Some(f) = floor {
             self.raise_min_tier(f);
         }
-        for (name, uri, alg, tier) in staged {
-            self.configure_slot(&name, &uri, Some(alg), tier)
+        for (name, uri, alg, tier, require_auth) in staged {
+            self.configure_slot_ext(&name, &uri, Some(alg), tier, require_auth)
                 .map_err(|e| format!("key policy: slot '{name}': errno {e}"))?;
         }
         self.granted = true;
@@ -630,7 +662,9 @@ impl KeyStore {
 ///   "min_key_tier": "software",
 ///   "slots": [
 ///     { "name": "jwt-2026-q1", "uri": "file:///etc/binaric/jwt.key", "alg": "hmac_sha384" },
-///     { "name": "dev-kem", "uri": "software://ephemeral/dev", "alg": "ml_kem_1024", "tier": "software" }
+///     { "name": "dev-kem", "uri": "software://ephemeral/dev", "alg": "ml_kem_1024", "tier": "software" },
+///     { "name": "vault", "uri": "tpm2:///dev/tpmrm0?blob=/etc/binaric/vault.btpm&auth=file:/run/secrets/vault.pass",
+///       "alg": "ml_dsa_87", "tier": "hw-sealed", "require_auth": true }
 ///   ]
 /// }
 /// ```
@@ -656,6 +690,11 @@ pub struct KeyPolicySlot {
     /// Optional per-slot assurance floor; the slot opens only on a backend at least this strong.
     #[serde(default)]
     pub tier: Option<String>,
+    /// Optional `true`: refuse (`EACCES` at open) any TPM blob that is not protected by an
+    /// authValue (`auth_required` false or absent), so a no-auth blob cannot be swapped in for
+    /// a protected one. TPM slots only; default `false`.
+    #[serde(default)]
+    pub require_auth: bool,
 }
 
 /// The key-store host flags, parsed identically by `binaric run`, `binaric-runtime` and (through

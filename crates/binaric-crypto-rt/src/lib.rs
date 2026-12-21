@@ -9,7 +9,6 @@ use fips203::ml_kem_1024;
 use fips203::traits::{Decaps as _, Encaps as _, KeyGen as _, SerDes as _};
 use fips204::ml_dsa_87;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
-use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -235,9 +234,77 @@ pub fn hmac_sha512_tag(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, i64> {
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
+/// Overwrite `v` with zeros (volatile, so the stores are not elided) and then `forget` it.
+///
+/// Soundness of wipe-then-forget for `hmac::Hmac<D>`: in hmac 0.12.1 / digest 0.10.7 /
+/// block-buffer 0.10.4 / sha2 0.10.9, `Hmac<D>` is `CoreWrapper<HmacCore<D>>`, which is
+/// `{ core: HmacCore<D>, buffer: BlockBuffer<BlockSize, Eager> }`; `HmacCore<D>` is
+/// `{ digest, opad_digest, (reset feature) ipad_digest }` of `Sha{384,512}VarCore`
+/// (`{ state: [u64; 8], block_len: u128 }`), and `BlockBuffer` is
+/// `{ buffer: GenericArray<u8, BlockSize>, pos: u8, PhantomData }`. It is all inline plain
+/// data: no heap pointers, no `Drop` impl anywhere in the chain, so skipping the destructor
+/// leaks nothing, and all-zero bytes are never observed again because the value is forgotten.
+/// The HMAC core state (ipad/opad digests) is derived from, and equivalent to, the key.
+fn wipe_forget<T>(v: &mut T) {
+    // Wipe in place (not by value) so no moved-from copy is left behind in the caller's frame.
+    let p = v as *mut T as *mut u8;
+    for i in 0..core::mem::size_of::<T>() {
+        unsafe { core::ptr::write_volatile(p.add(i), 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// RFC 5869 extract-then-expand on a concrete HMAC. Keeps the PRK, every T(i) block and every
+/// PRK/IKM-keyed HMAC state in wiped memory (the `hkdf` crate leaves them behind).
+fn hkdf_hmac<M>(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Result<Zeroizing<Vec<u8>>, i64>
+where
+    M: Mac + hmac::digest::KeyInit + hmac::digest::FixedOutputReset,
+{
+    let hash_len = <M as hmac::digest::OutputSizeUser>::output_size();
+    if len > 255 * hash_len {
+        return Err(22);
+    }
+    // Extract: PRK = HMAC(salt or HashLen zeros, IKM).
+    let zero_salt = vec![0u8; hash_len];
+    let salt = if salt.is_empty() {
+        &zero_salt[..]
+    } else {
+        salt
+    };
+    let mut mac = <M as Mac>::new_from_slice(salt).map_err(|_| 22i64)?;
+    Mac::update(&mut mac, ikm);
+    let mut out = mac.finalize_reset().into_bytes();
+    wipe_forget(&mut mac); // its buffered block holds IKM bytes
+    core::mem::forget(mac);
+    let mut prk = Zeroizing::new(vec![0u8; hash_len]);
+    prk.copy_from_slice(&out);
+    zeroize::Zeroize::zeroize(out.as_mut_slice());
+
+    // Expand: T(i) = HMAC(PRK, T(i-1) | info | i).
+    let mut okm = Zeroizing::new(Vec::with_capacity(len + hash_len));
+    let mut t = Zeroizing::new(Vec::with_capacity(hash_len));
+    let mut mac = <M as Mac>::new_from_slice(&prk).map_err(|_| 22i64)?;
+    let mut i: u8 = 1;
+    while okm.len() < len {
+        Mac::update(&mut mac, &t);
+        Mac::update(&mut mac, info);
+        Mac::update(&mut mac, &[i]);
+        let mut block = mac.finalize_reset().into_bytes();
+        t.clear();
+        t.extend_from_slice(&block);
+        okm.extend_from_slice(&block);
+        zeroize::Zeroize::zeroize(block.as_mut_slice());
+        i = i.wrapping_add(1);
+    }
+    wipe_forget(&mut mac);
+    core::mem::forget(mac);
+    okm.truncate(len);
+    Ok(okm)
+}
+
 /// RFC 5869 HKDF (extract-then-expand) with SHA-256, SHA-384 (`hash_bits` 384) or SHA-512.
 /// `Err(22)` for an unknown hash or when `len` exceeds `255 * HashLen`. An empty `salt` is the
-/// RFC's all-zero salt (HMAC pads short keys with zeros).
+/// RFC's all-zero salt of `HashLen` bytes.
 pub fn hkdf_derive(
     hash_bits: u32,
     ikm: &[u8],
@@ -245,20 +312,12 @@ pub fn hkdf_derive(
     info: &[u8],
     len: usize,
 ) -> Result<Zeroizing<Vec<u8>>, i64> {
-    let mut okm = Zeroizing::new(vec![0u8; len]);
     match hash_bits {
-        256 => Hkdf::<Sha256>::new(Some(salt), ikm)
-            .expand(info, &mut okm)
-            .map_err(|_| 22i64)?,
-        384 => Hkdf::<Sha384>::new(Some(salt), ikm)
-            .expand(info, &mut okm)
-            .map_err(|_| 22i64)?,
-        512 => Hkdf::<Sha512>::new(Some(salt), ikm)
-            .expand(info, &mut okm)
-            .map_err(|_| 22i64)?,
-        _ => return Err(22),
+        256 => hkdf_hmac::<Hmac<Sha256>>(ikm, salt, info, len),
+        384 => hkdf_hmac::<Hmac<Sha384>>(ikm, salt, info, len),
+        512 => hkdf_hmac::<Hmac<Sha512>>(ikm, salt, info, len),
+        _ => Err(22),
     }
-    Ok(okm)
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -1812,6 +1871,43 @@ mod v019a_tests {
             hkdf_derive(384, b"k", b"", b"", 255 * 48 + 1).err(),
             Some(22)
         );
+    }
+
+    #[test]
+    fn hkdf_matches_hkdf_crate() {
+        use hkdf::Hkdf;
+        let mut rng = OsRng;
+        for round in 0..24usize {
+            let mut ikm = vec![0u8; 1 + round * 7];
+            let mut salt = vec![0u8; (round % 4) * 40];
+            let mut info = vec![0u8; round * 3];
+            for b in [&mut ikm, &mut salt, &mut info] {
+                rng.fill_bytes(b);
+            }
+            let len = [1usize, 32, 48, 64, 65, 200, 500][round % 7];
+            let mut want = vec![0u8; len];
+            Hkdf::<Sha384>::new(Some(&salt), &ikm)
+                .expand(&info, &mut want)
+                .unwrap();
+            assert_eq!(
+                &**hkdf_derive(384, &ikm, &salt, &info, len).unwrap(),
+                &want[..]
+            );
+            Hkdf::<Sha512>::new(Some(&salt), &ikm)
+                .expand(&info, &mut want)
+                .unwrap();
+            assert_eq!(
+                &**hkdf_derive(512, &ikm, &salt, &info, len).unwrap(),
+                &want[..]
+            );
+            Hkdf::<Sha256>::new(Some(&salt), &ikm)
+                .expand(&info, &mut want)
+                .unwrap();
+            assert_eq!(
+                &**hkdf_derive(256, &ikm, &salt, &info, len).unwrap(),
+                &want[..]
+            );
+        }
     }
 
     #[test]

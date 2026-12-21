@@ -2,7 +2,7 @@
 """
 Pillar 5 Sandbox Generator: Real-World Cloud Lambda LLM Benchmark (v0.3).
 
-Creates 15 isolated sandboxes under /tmp/binaric-lambda-llm-bench/<tier>/<trial>/<arm>:
+Creates 15 isolated sandboxes under <root>/<tier>/<trial>/<arm> (with --repeats N>1: <root>/<tier>/<trial>/<arm>/rep<k>):
   - fast_tier (flash):  Trial D (node, python, binaric), Trial E (node, python, binaric), Trial F (node, python, binaric)
   - lite_tier (flash_lite): Trial D (node, python, binaric), Trial E (node, python, binaric)
 
@@ -1031,34 +1031,72 @@ def setup_trial_f(tier_dir: Path) -> None:
     )
 
 
+TIER_TRIALS = {
+    "fast_tier": ["trial_d", "trial_e", "trial_f"],
+    "lite_tier": ["trial_d", "trial_e"],
+}
+ARMS = ["node", "python", "binaric"]
+SETUP_FNS = {"trial_d": setup_trial_d, "trial_e": setup_trial_e, "trial_f": setup_trial_f}
+
+
+def build_all(root: Path) -> None:
+    """Build every tier/trial/arm under root/<tier>/<trial>/<arm> (single copy)."""
+    for tier, trials in TIER_TRIALS.items():
+        for trial in trials:
+            SETUP_FNS[trial](root / tier)
+
+
 def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="N=1: <root>/<tier>/<trial>/<arm> (legacy). N>1: <root>/<tier>/<trial>/<arm>/rep<k>, k=1..N")
+    ap.add_argument("--root", default=str(BENCH_ROOT), help="sandbox root (wiped and recreated)")
+    ap.add_argument("--force", action="store_true",
+                    help="wipe the root even if <root>/transcripts/ holds saved transcripts")
+    args = ap.parse_args()
+    if args.repeats < 1:
+        raise SystemExit("--repeats must be >= 1")
+    bench_root = Path(args.root)
+
     if not BINARIC_BIN.exists():
         raise RuntimeError(f"missing release binary at {BINARIC_BIN}; run `cargo build --release` first")
-    if BENCH_ROOT.exists():
-        shutil.rmtree(BENCH_ROOT)
-    BENCH_ROOT.mkdir(parents=True, exist_ok=True)
-
-    flash_dir = BENCH_ROOT / "fast_tier"
-    setup_trial_d(flash_dir)
-    setup_trial_e(flash_dir)
-    setup_trial_f(flash_dir)
-
-    lite_dir = BENCH_ROOT / "lite_tier"
-    setup_trial_d(lite_dir)
-    setup_trial_e(lite_dir)
+    saved = bench_root / "transcripts"
+    if saved.is_dir() and any(saved.iterdir()) and not args.force:
+        raise SystemExit(
+            f"refusing to wipe {bench_root}: {saved} holds saved transcripts. "
+            "Move them out first, or pass --force."
+        )
+    if bench_root.exists():
+        shutil.rmtree(bench_root)
+    bench_root.mkdir(parents=True, exist_ok=True)
 
     sandboxes: list[Path] = []
-    for trial in ["trial_d", "trial_e", "trial_f"]:
-        for arm in ["node", "python", "binaric"]:
-            sandboxes.append(flash_dir / trial / arm)
-    for trial in ["trial_d", "trial_e"]:
-        for arm in ["node", "python", "binaric"]:
-            sandboxes.append(lite_dir / trial / arm)
+    if args.repeats == 1:
+        build_all(bench_root)
+        for tier, trials in TIER_TRIALS.items():
+            for trial in trials:
+                for arm in ARMS:
+                    sandboxes.append(bench_root / tier / trial / arm)
+    else:
+        # Fresh, independent build per rep, then moved into <arm>/rep<k>.
+        for k in range(1, args.repeats + 1):
+            gen = bench_root / f".gen_rep{k}"
+            build_all(gen)
+            for tier, trials in TIER_TRIALS.items():
+                for trial in trials:
+                    for arm in ARMS:
+                        dst = bench_root / tier / trial / arm / f"rep{k}"
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(gen / tier / trial / arm), str(dst))
+                        sandboxes.append(dst)
+            shutil.rmtree(gen)
 
-    print("=== PILLAR 5 SANDBOX PRE-FLIGHT VERIFICATION (all 15 must fail initially) ===")
+    print(f"=== PILLAR 5 SANDBOX PRE-FLIGHT VERIFICATION (all {len(sandboxes)} must fail initially) ===")
     for sb in sandboxes:
         res = run_cmd([PYTHON_BIN, "verify.py"], cwd=sb, check=False)
-        rel = sb.relative_to(BENCH_ROOT)
+        rel = sb.relative_to(bench_root)
         if res.returncode == 0:
             raise RuntimeError(f"Sandbox {rel} unexpectedly passed BEFORE edits!")
         first_line = (res.stdout + res.stderr).strip().splitlines()[0]
@@ -1068,6 +1106,7 @@ def main() -> None:
             txt = guide.read_text(encoding="utf-8")
             guide_info = f" | guide={len(txt)}B (~{round(len(txt) / 4)} tok)"
         print(f"  [ready] {str(rel):<30} -> fails as expected: {first_line[:52]}{guide_info}")
+    print(f"OK: {len(sandboxes)} sandboxes under {bench_root} all fail verify.py initially")
 
 
 if __name__ == "__main__":

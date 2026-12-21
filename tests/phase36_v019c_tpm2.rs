@@ -1227,10 +1227,39 @@ fn malformed_blobs_and_bindings_map_to_the_specified_errnos() {
         ("garbage", "not json".to_string()),
         ("empty", String::new()),
         (
-            "schema2",
+            "schema3",
             mutate(&|j| {
-                j["schema_version"] = 2.into();
-                j["slot"] = "schema2".into()
+                j["schema_version"] = 3.into();
+                j["slot"] = "schema3".into()
+            }),
+        ),
+        (
+            "v1_with_pin",
+            mutate(&|j| {
+                j["schema_version"] = 1.into();
+                j["slot"] = "v1_with_pin".into()
+            }),
+        ),
+        (
+            "v2_without_pin",
+            mutate(&|j| {
+                j["slot"] = "v2_without_pin".into();
+                j.as_object_mut().unwrap().remove("srk_name_hex");
+            }),
+        ),
+        (
+            "v2_short_pin",
+            mutate(&|j| {
+                j["slot"] = "v2_short_pin".into();
+                j["srk_name_hex"] = "000c00".into()
+            }),
+        ),
+        (
+            "v2_wrong_alg_pin",
+            mutate(&|j| {
+                j["slot"] = "v2_wrong_alg_pin".into();
+                // a SHA-256-shaped Name on a SHA-384 SRK profile
+                j["srk_name_hex"] = format!("000b{}", "11".repeat(32)).into()
             }),
         ),
         (
@@ -1420,15 +1449,32 @@ fn srk_profiles_rsa_fallback_works_and_is_deterministic() {
     let sealed = tpm.create_sealed(&a, &[0x42; 32], None).unwrap();
     drop(a);
     let b = tpm.create_primary("rsa2048-sha256-aes128").unwrap();
+    let mut enc = tpm.start_enc_session(&b).unwrap().unwrap();
+    assert_eq!(enc.salt_method(), "rsa-oaep");
     let obj = tpm.load(&b, &sealed.private, &sealed.public).unwrap();
-    assert_eq!(&tpm.unseal(&obj, None).unwrap()[..], &[0x42; 32]);
+    assert_eq!(
+        &tpm.unseal(&obj, None, Some(&mut enc)).unwrap()[..],
+        &[0x42; 32]
+    );
+    // The session continues: a second unseal with rolled nonces works too.
+    assert_eq!(
+        &tpm.unseal(&obj, None, Some(&mut enc)).unwrap()[..],
+        &[0x42; 32]
+    );
+    drop(enc);
     drop(obj);
     drop(b);
     // The middle ECC profile as well.
     let c = tpm.create_primary("ecc-p384-sha256-aes256").unwrap();
     let s2 = tpm.create_sealed(&c, &[7; 64], None).unwrap();
+    let mut enc = tpm.start_enc_session(&c).unwrap().unwrap();
+    assert_eq!(enc.salt_method(), "ecdh-p384+kdfe");
     let o2 = tpm.load(&c, &s2.private, &s2.public).unwrap();
-    assert_eq!(&tpm.unseal(&o2, None).unwrap()[..], &[7; 64]);
+    assert_eq!(
+        &tpm.unseal(&o2, None, Some(&mut enc)).unwrap()[..],
+        &[7; 64]
+    );
+    drop(enc);
     drop(o2);
     drop(c);
     // A blob made under one profile does not load under another.
@@ -1545,6 +1591,334 @@ fn file_backend_create_and_cli_surface() {
 /// Drives a real TPM. Transient objects only; never extends a PCR, writes NV, evicts or
 /// attempts a failing authorization. Run:
 /// `BINARIC_TPM2_TEST_DEVICE=/dev/tpmrm0 cargo test --test phase36_v019c_tpm2 live_tpm2 -- --ignored --nocapture`
+// ---------------------------------------------------------------------------------------------
+// v0.19d: salted parameter-encryption session, response verification, SRK pinning
+// ---------------------------------------------------------------------------------------------
+use binaric_crypto_rt::tpm2::test_hooks;
+
+const CC_UNSEAL: u32 = 0x15E;
+const CC_START_AUTH_SESSION: u32 = 0x176;
+
+/// Whether `secret`, its hex, or any 16-byte window of either appears in any recorded frame.
+fn frames_leak(frames: &[test_hooks::Frame], secret: &[u8]) -> bool {
+    let h = hex(secret);
+    let mut needles: Vec<Vec<u8>> = vec![secret.to_vec(), h.as_bytes().to_vec()];
+    needles.extend(secret.windows(16).map(<[u8]>::to_vec));
+    needles.extend(h.as_bytes().windows(32).map(<[u8]>::to_vec));
+    frames.iter().any(|f| {
+        [&f.cmd, &f.resp].iter().any(|b| {
+            needles
+                .iter()
+                .any(|n| b.windows(n.len()).any(|w| w == &n[..]))
+        })
+    })
+}
+
+/// Offset of the first nonceTPM byte of the last session entry of a response frame.
+fn last_session_nonce_offset(resp: &[u8]) -> usize {
+    let psize = u32::from_be_bytes([resp[10], resp[11], resp[12], resp[13]]) as usize;
+    let mut i = 14 + psize;
+    let mut last = i + 2;
+    while i < resp.len() {
+        last = i + 2;
+        let n = usize::from(u16::from_be_bytes([resp[i], resp[i + 1]]));
+        i += 2 + n + 1;
+        let h = usize::from(u16::from_be_bytes([resp[i], resp[i + 1]]));
+        i += 2 + h;
+    }
+    last
+}
+
+fn known_secret(seed: u8, n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(seed) | 0x80)
+        .collect()
+}
+
+/// Imports `secret` for `alg` through the in-process admin path, then opens it through the
+/// provider; returns `(frames during create, frames during open, open result)`.
+fn tapped_import_cycle(
+    sw: &Swtpm,
+    dir: &TempDir,
+    slot: &str,
+    alg: &str,
+    code: u16,
+    secret: &[u8],
+    pcrs: Vec<u8>,
+) -> (
+    Vec<test_hooks::Frame>,
+    Vec<test_hooks::Frame>,
+    Result<usize, i64>,
+) {
+    let imp = dir.file(&format!("{slot}.seed"), hex(secret).as_bytes());
+    test_hooks::start_tap();
+    let blob = tpm2::create_blob(&CreateRequest {
+        slot,
+        alg,
+        backend: &sw.uri(),
+        pcrs,
+        import: Some(&format!("file://{imp}")),
+    })
+    .expect("create with import");
+    let created = test_hooks::take_tap();
+    assert_eq!(blob.schema_version, 2);
+    assert_eq!(blob.tier, "hw-sealed", "an imported key is always sealed");
+    let path = dir.p(&format!("{slot}.btpm"));
+    tpm2::write_blob(&path, &blob).unwrap();
+    let mut v = KeyVault::new();
+    v.configure_slot(slot, &sw.slot_uri(&path)).unwrap();
+    test_hooks::start_tap();
+    let opened = v.key_open(1, code, slot).map(|pk| pk.len());
+    let open_frames = test_hooks::take_tap();
+    if opened.is_ok() {
+        v.release_key(1, code).unwrap();
+    }
+    (created, open_frames, opened)
+}
+
+#[test]
+fn wire_tap_secrets_never_cross_the_interface_with_the_session_and_do_without_it() {
+    let Some(sw) = Swtpm::start("tap") else {
+        return;
+    };
+    let dir = TempDir::new("tap_w");
+    let cases = [
+        (
+            "tap_dsa",
+            "ml_dsa_87",
+            KEY_ALG_ML_DSA_87,
+            known_secret(1, 32),
+            vec![],
+        ),
+        (
+            "tap_hmac",
+            "hmac_sha256",
+            KEY_ALG_HMAC_SHA256,
+            known_secret(2, 32),
+            vec![],
+        ),
+        (
+            "tap_kem",
+            "ml_kem_1024",
+            KEY_ALG_ML_KEM_1024,
+            known_secret(3, 64),
+            vec![7],
+        ),
+    ];
+    for (slot, alg, code, secret, pcrs) in cases {
+        // Detector self-test on synthetic frames.
+        let fake = test_hooks::Frame {
+            cmd: vec![0; 4],
+            resp: [&[1, 2][..], &secret].concat(),
+        };
+        assert!(
+            frames_leak(&[fake], &secret),
+            "the detector must see a clear secret"
+        );
+
+        // Session on: create and open leak nothing, and a session really was used.
+        let (cf, of, r) = tapped_import_cycle(&sw, &dir, slot, alg, code, &secret, pcrs.clone());
+        r.unwrap_or_else(|e| panic!("{alg}: open failed with {e}"));
+        assert!(
+            !frames_leak(&cf, &secret),
+            "{alg}: secret on the wire during create"
+        );
+        assert!(
+            !frames_leak(&of, &secret),
+            "{alg}: secret on the wire during open"
+        );
+        for frames in [&cf, &of] {
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| f.cmd.len() > 9 && f.cmd[6..10] == CC_START_AUTH_SESSION.to_be_bytes()),
+                "{alg}: no salted session was started"
+            );
+        }
+        assert!(
+            of.iter().any(|f| f.cmd[6..10] == CC_UNSEAL.to_be_bytes()),
+            "{alg}: open never unsealed"
+        );
+
+        // Session off (test-only switch): the same operations expose the secret.
+        test_hooks::set_encryption_disabled(true);
+        let slot2 = format!("{slot}_clr");
+        let (cf, of, r) = tapped_import_cycle(&sw, &dir, &slot2, alg, code, &secret, pcrs);
+        test_hooks::set_encryption_disabled(false);
+        r.unwrap_or_else(|e| panic!("{alg} (clear): open failed with {e}"));
+        assert!(
+            frames_leak(&cf, &secret),
+            "{alg}: detector missed the clear create"
+        );
+        assert!(
+            frames_leak(&of, &secret),
+            "{alg}: detector missed the clear unseal"
+        );
+    }
+    sw.assert_no_handles("wire tap");
+}
+
+#[test]
+fn tampered_encrypted_responses_are_eio_and_leave_nothing_behind() {
+    let Some(sw) = Swtpm::start("tamper") else {
+        return;
+    };
+    let dir = TempDir::new("tamper_w");
+    for (slot, pcrs) in [("tm_plain", vec![]), ("tm_pcr", vec![7u8])] {
+        let secret = known_secret(9, 32);
+        let imp = dir.file(&format!("{slot}.seed"), hex(&secret).as_bytes());
+        let blob = tpm2::create_blob(&CreateRequest {
+            slot,
+            alg: "ml_dsa_87",
+            backend: &sw.uri(),
+            pcrs,
+            import: Some(&format!("file://{imp}")),
+        })
+        .unwrap();
+        let path = dir.p(&format!("{slot}.btpm"));
+        tpm2::write_blob(&path, &blob).unwrap();
+        let mut v = KeyVault::new();
+        v.configure_slot(slot, &sw.slot_uri(&path)).unwrap();
+        v.key_open(1, KEY_ALG_ML_DSA_87, slot).unwrap(); // untampered baseline
+        v.release_key(1, KEY_ALG_ML_DSA_87).unwrap();
+
+        // The first encrypted byte of outData, the last byte of the response HMAC, and the
+        // first byte of the encryption session's own nonceTPM (the last session entry).
+        for (what, at) in [
+            ("ciphertext", Some(16usize)),
+            ("hmac", None),
+            ("nonce", Some(0)),
+        ] {
+            test_hooks::set_response_tamper(Some(Box::new(move |cc, resp| {
+                if cc == CC_UNSEAL {
+                    let i = match at {
+                        Some(0) => last_session_nonce_offset(resp),
+                        Some(i) => i,
+                        None => resp.len() - 1,
+                    };
+                    if i < resp.len() {
+                        resp[i] ^= 0x01;
+                    }
+                }
+            })));
+            test_hooks::start_tap();
+            let r = v.key_open(2, KEY_ALG_ML_DSA_87, slot);
+            let frames = test_hooks::take_tap();
+            test_hooks::set_response_tamper(None);
+            assert_eq!(
+                r.map(|p| p.len()),
+                Err(5),
+                "{slot}/{what}: tampered Unseal must be EIO"
+            );
+            assert!(!frames_leak(&frames, &secret), "{slot}/{what}: leaked");
+            assert_eq!(v.key_count(), 0, "{slot}/{what}: key left open");
+            sw.assert_no_handles(&format!("{slot}/{what}"));
+        }
+        // And the slot still opens afterwards (the failure did not poison anything).
+        v.key_open(3, KEY_ALG_ML_DSA_87, slot).unwrap();
+        v.release_key(3, KEY_ALG_ML_DSA_87).unwrap();
+    }
+    sw.assert_no_handles("tamper");
+}
+
+#[test]
+fn srk_pin_mismatch_is_eacces_and_v1_blobs_open_unpinned() {
+    let Some(sw) = Swtpm::start("pin") else {
+        return;
+    };
+    let dir = TempDir::new("pin_w");
+    let good = sw.create(&dir, "pinned", "ml_kem_1024", &[]);
+    let text = std::fs::read_to_string(&good).unwrap();
+    let j: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["schema_version"], 2);
+    let pin = j["srk_name_hex"].as_str().unwrap().to_string();
+    assert_eq!(pin.len(), 2 * (2 + 48), "SHA-384 SRK Name");
+    assert!(pin.starts_with("000c"));
+
+    let info = |path: &str| -> serde_json::Value {
+        let o = Command::new(bin())
+            .args(["key", "info", path])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    assert_eq!(info(&good)["srk_pinned"], true);
+    assert_eq!(info(&good)["srk_name_hex"], pin);
+
+    let mut v = KeyVault::new();
+    let put = |v: &mut KeyVault, slot: &str, j: &serde_json::Value| -> String {
+        let mut j = j.clone();
+        j["slot"] = slot.into();
+        let p = dir.file(&format!("{slot}.btpm"), j.to_string().as_bytes());
+        v.configure_slot(slot, &sw.slot_uri(&p)).unwrap();
+        p
+    };
+
+    // A same-shaped but different Name: refused with EACCES before any session is started.
+    let mut forged = j.clone();
+    let mut bytes = unhex(&pin);
+    bytes[10] ^= 0x01;
+    forged["srk_name_hex"] = hex(&bytes).into();
+    let forged_path = put(&mut v, "forged", &forged);
+    test_hooks::start_tap();
+    let r = v.key_open(1, KEY_ALG_ML_KEM_1024, "forged");
+    let frames = test_hooks::take_tap();
+    assert_eq!(r.map(|p| p.len()), Err(13), "pin mismatch must be EACCES");
+    assert!(
+        !frames
+            .iter()
+            .any(|f| f.cmd[6..10] == CC_START_AUTH_SESSION.to_be_bytes()),
+        "no salt may be sent to an unpinned SRK"
+    );
+    sw.assert_no_handles("forged pin");
+
+    // attest reports it too (and the CLI exits non-zero).
+    let o = Command::new(bin())
+        .args(["key", "attest", &forged_path, "--backend", &sw.uri()])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["status"], "srk-mismatch", "{rep}");
+    assert_eq!(rep["srk_pinned"], true);
+
+    // The genuine blob attests with the session cipher reported.
+    let o = Command::new(bin())
+        .args(["key", "attest", &good, "--backend", &sw.uri()])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["status"], "ok");
+    assert_eq!(rep["srk_pinned"], true);
+    assert_eq!(rep["srk_name_matches"], true);
+    assert_eq!(rep["param_encryption"]["cipher"], "aes-256-cfb");
+    assert_eq!(rep["param_encryption"]["salt"], "ecdh-p384+kdfe");
+
+    // A schema 1 blob (no pin) still opens, and says it is unpinned.
+    let mut v1 = j.clone();
+    v1["schema_version"] = 1.into();
+    v1.as_object_mut().unwrap().remove("srk_name_hex");
+    let v1_path = put(&mut v, "legacy", &v1);
+    assert_eq!(info(&v1_path)["srk_pinned"], false);
+    assert_eq!(
+        v.key_open(2, KEY_ALG_ML_KEM_1024, "legacy")
+            .map(|p| p.len()),
+        Ok(1568)
+    );
+    v.release_key(2, KEY_ALG_ML_KEM_1024).unwrap();
+    let o = Command::new(bin())
+        .args(["key", "attest", &v1_path, "--backend", &sw.uri()])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let rep: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rep["srk_pinned"], false);
+    assert_eq!(rep["status"], "ok");
+    sw.assert_no_handles("pin");
+}
+
 #[test]
 #[ignore = "needs BINARIC_TPM2_TEST_DEVICE (a real TPM resource manager)"]
 fn live_tpm2() {
@@ -1634,8 +2008,18 @@ fn live_tpm2() {
     // attest on every blob.
     for blob in [&h384, &h256, &kem, &dsa] {
         let rep = tpm2::attest(blob, Some(&backend)).expect("attest");
-        eprintln!("live: attest {} -> {}", blob.slot, rep["status"]);
+        eprintln!(
+            "live: attest {} -> {} (srk_pinned {}, param_encryption {})",
+            blob.slot, rep["status"], rep["srk_pinned"], rep["param_encryption"]
+        );
         assert_eq!(rep["status"], "ok", "{rep}");
+        assert_eq!(rep["srk_pinned"], true, "{rep}");
+        assert_eq!(rep["srk_name_matches"], true, "{rep}");
+        assert!(
+            ["aes-256-cfb", "aes-128-cfb"]
+                .contains(&rep["param_encryption"]["cipher"].as_str().unwrap_or("")),
+            "no salted encryption session: {rep}"
+        );
     }
 
     // HMAC: sign + verify, multi-chunk (3000 B), forged tag rejected.
@@ -1737,6 +2121,11 @@ fn live_tpm2() {
         tpm2::live_handle_count(),
         base_live,
         "client-side handle count"
+    );
+    eprintln!(
+        "live: client live_handle_count {} (baseline {base_live}), flush_failure_count {}",
+        tpm2::live_handle_count(),
+        tpm2::flush_failure_count()
     );
     assert_eq!(
         tpm2::flush_failure_count(),

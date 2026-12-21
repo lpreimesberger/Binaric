@@ -19,4 +19,5 @@ thiserror = "2"
 zeroize = "1"
 
 [dev-dependencies]
+binaric-crypto-rt = { path = "crates/binaric-crypto-rt", features = ["test-hooks"] }
 rcgen = "0.14"

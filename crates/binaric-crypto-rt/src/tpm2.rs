@@ -19,21 +19,27 @@
 //!
 //! | TPM condition | errno |
 //! | --- | --- |
-//! | authorization / policy / PCR / lockout / hierarchy / disabled (`AUTH_FAIL`, `BAD_AUTH`, `POLICY_FAIL`, `POLICY`, `PCR`, `PCR_CHANGED`, `LOCKOUT`, ...) or a PCR policy that does not match the live PCRs | `EACCES` (13) |
+//! | SRK Name differs from the blob's pin, authorization / policy / PCR / lockout / hierarchy / disabled (`AUTH_FAIL`, `BAD_AUTH`, `POLICY_FAIL`, `POLICY`, `PCR`, `PCR_CHANGED`, `LOCKOUT`, ...) or a PCR policy that does not match the live PCRs | `EACCES` (13) |
 //! | any other format-1 (parameter / handle / session) error: bad value, size, scheme, hash, curve, integrity, ... | `EINVAL` (22) |
 //! | `COMMAND_CODE` (command not implemented) | `ENOSYS` (38) |
-//! | transport I/O failure, malformed / oversize / truncated response, resource exhaustion, `FAILURE`, `RETRY`, any other warning | `EIO` (5) |
+//! | session integrity failure (response HMAC mismatch), transport I/O failure, malformed / oversize / truncated response, resource exhaustion, `FAILURE`, `RETRY`, any other warning | `EIO` (5) |
 //!
-//! # Known protocol gap
+//! # Parameter encryption (v0.19d)
 //!
-//! Sealed seeds cross the TPM interface in the clear (`Create` input and `Unseal` output): no
-//! salted / encrypted session protects the parameters. A bus-level attacker (or a malicious
-//! resource manager) can read them.
+//! Sealed secrets never cross the TPM interface in the clear. `Create` (sealing a seed or an
+//! imported HMAC key, `inSensitive`) and `Unseal` (`outData`) carry an extra salted, unbound
+//! HMAC session (`StartAuthSession(tpmKey = SRK, bind = TPM_RH_NULL, TPM_SE_HMAC, AES-CFB,
+//! SHA-256)`) with the `decrypt` / `encrypt` attribute, and the response HMAC is verified on
+//! every reply: a mismatch is `EIO` and nothing is decrypted. The salt is an ephemeral ECDH
+//! secret run through KDFe (ECC SRK) or an RSA-OAEP secret (RSA SRK). The SRK Name is pinned
+//! in `.btpm` schema 2 (`srk_name_hex`) and a mismatch is `EACCES`. The session fails closed:
+//! there is no fallback to clear parameters. Design and limits: BEDROCK_CONTRACTS.md.
 
 use crate::keystore::{
     key_alg_from_name, parse_key_material, seed_len_range, valid_slot_name, KeyAssuranceTier,
     KeyProvider, KeySlotConfig, NativeHmac, OpenedKey, EACCES, EINVAL, EIO, ENOSYS,
 };
+use crate::tpm2_sess as sess;
 use crate::{
     KEY_ALG_AES_256_GCM, KEY_ALG_HMAC_SHA256, KEY_ALG_HMAC_SHA384, KEY_ALG_HMAC_SHA512,
     KEY_ALG_KDF_SECRET, KEY_ALG_ML_DSA_87, KEY_ALG_ML_KEM_1024,
@@ -103,8 +109,15 @@ pub const HR_TRANSIENT: u32 = 0x8000_0000;
 pub const HR_LOADED_SESSION: u32 = 0x0200_0000;
 pub const HR_SAVED_SESSION: u32 = 0x0300_0000;
 
+const SE_HMAC: u8 = 0x00;
 const SE_POLICY: u8 = 0x01;
 const SE_TRIAL: u8 = 0x03;
+
+const ATTR_CONTINUE: u8 = 0x01;
+const ATTR_DECRYPT: u8 = 0x20;
+const ATTR_ENCRYPT: u8 = 0x40;
+/// authHash of the parameter-encryption session.
+const ENC_AUTH_HASH: u16 = ALG_SHA256;
 
 /// Largest frame (command or response) accepted in either direction.
 pub const MAX_FRAME: usize = 8192;
@@ -150,6 +163,12 @@ pub enum TpmError {
     PolicyMismatch,
     /// The TPM does not offer what the operation needs.
     Unsupported(String),
+    /// A response failed session integrity verification (HMAC, tag, nonce or attributes):
+    /// the reply was altered or did not come from the session's TPM. Nothing was decrypted.
+    Integrity(&'static str),
+    /// The recreated SRK's Name differs from the one pinned in the blob: an unknown or
+    /// substituted storage key. No salt was ever sent to it.
+    SrkMismatch,
 }
 
 impl std::fmt::Display for TpmError {
@@ -162,6 +181,10 @@ impl std::fmt::Display for TpmError {
             }
             TpmError::PolicyMismatch => write!(f, "PCR policy does not match the live PCR values"),
             TpmError::Unsupported(s) => write!(f, "TPM does not support: {s}"),
+            TpmError::Integrity(w) => write!(f, "TPM response failed session integrity: {w}"),
+            TpmError::SrkMismatch => {
+                write!(f, "SRK Name does not match the one pinned in the blob")
+            }
         }
     }
 }
@@ -172,9 +195,12 @@ impl TpmError {
     /// The `key_open_*` errno (see the module docs for the table).
     pub fn errno(&self) -> i64 {
         match self {
-            TpmError::PolicyMismatch => EACCES,
+            TpmError::PolicyMismatch | TpmError::SrkMismatch => EACCES,
             TpmError::Rc { rc, .. } => rc_errno(*rc),
-            TpmError::Unsupported(_) | TpmError::Io(_) | TpmError::Malformed(_) => EIO,
+            TpmError::Unsupported(_)
+            | TpmError::Io(_)
+            | TpmError::Malformed(_)
+            | TpmError::Integrity(_) => EIO,
         }
     }
 
@@ -407,6 +433,8 @@ struct AuthEntry {
     handle: u32,
     nonce: Vec<u8>,
     attrs: u8,
+    /// Empty for password and policy sessions; the command HMAC for an HMAC session.
+    hmac: Vec<u8>,
 }
 
 impl AuthEntry {
@@ -415,6 +443,7 @@ impl AuthEntry {
             handle: RS_PW,
             nonce: Vec::new(),
             attrs: 0,
+            hmac: Vec::new(),
         }
     }
 }
@@ -434,7 +463,7 @@ fn build_cmd(cc: u32, handles: &[u32], auth: &[AuthEntry], params: &[u8]) -> Zer
     if !auth.is_empty() {
         let mut a = W::new();
         for e in auth {
-            a.u32(e.handle).b2(&e.nonce).u8(e.attrs).b2(&[]); // empty HMAC / password
+            a.u32(e.handle).b2(&e.nonce).u8(e.attrs).b2(&e.hmac);
         }
         w.u32(a.0.len() as u32);
         w.raw(&a.0);
@@ -452,6 +481,22 @@ struct Resp {
 }
 
 impl Resp {
+    /// `(response handles, parameter area, response authorization area)`.
+    fn split_full(&self, nhandles: usize) -> TpmResult<(Vec<u32>, &[u8], &[u8])> {
+        if self.tag != ST_SESSIONS {
+            return Err(TpmError::Integrity("response carries no session area"));
+        }
+        let mut r = R::new(&self.body);
+        let mut hs = Vec::with_capacity(nhandles);
+        for _ in 0..nhandles {
+            hs.push(r.u32()?);
+        }
+        let n = r.u32()? as usize;
+        let p = r.take(n)?;
+        let a = r.take(r.left())?;
+        Ok((hs, p, a))
+    }
+
     /// `(response handles, parameter area)`.
     fn split(&self, nhandles: usize) -> TpmResult<(Vec<u32>, &[u8])> {
         let mut r = R::new(&self.body);
@@ -771,6 +816,14 @@ impl Tpm {
     /// One command frame out, one response frame back. The response is size-checked against
     /// [`MAX_FRAME`] before any body is read.
     pub fn transact(&self, cmd: &[u8]) -> TpmResult<Zeroizing<Vec<u8>>> {
+        #[allow(unused_mut)]
+        let mut resp = self.transact_raw(cmd)?;
+        #[cfg(feature = "test-hooks")]
+        test_hooks::observe(cmd, &mut resp);
+        Ok(resp)
+    }
+
+    fn transact_raw(&self, cmd: &[u8]) -> TpmResult<Zeroizing<Vec<u8>>> {
         if cmd.len() < 10 || cmd.len() > MAX_FRAME {
             return Err(TpmError::Malformed("command frame size out of bounds"));
         }
@@ -968,8 +1021,28 @@ impl Tpm {
             &[AuthEntry::password()],
             &w.0,
         )?;
-        let (hs, _) = resp.split(1)?;
-        Ok(Handle::new(self, hs[0]))
+        let (hs, p) = resp.split(1)?;
+        // The Name is computed from the returned public area, never taken from the reply.
+        let public = R::new(p).b2()?;
+        let srk = SrkPub::parse(profile, public)?;
+        let mut h = Handle::new(self, hs[0]);
+        h.name = srk.name.clone();
+        h.srk = Some(Arc::new(srk));
+        Ok(h)
+    }
+
+    /// [`Tpm::create_primary`], then require the SRK's Name to equal `pin` (when given)
+    /// before the handle is returned: nothing is ever salted to an unpinned SRK.
+    pub fn create_primary_pinned(
+        self: &Arc<Self>,
+        profile: &str,
+        pin: Option<&[u8]>,
+    ) -> TpmResult<Handle> {
+        let h = self.create_primary(profile)?;
+        match pin {
+            Some(p) if p != h.name.as_slice() => Err(TpmError::SrkMismatch),
+            _ => Ok(h),
+        }
     }
 
     /// Creates the first SRK profile this TPM accepts, or the given one. Returns
@@ -993,8 +1066,9 @@ impl Tpm {
     }
 
     /// `TPM2_Create` under `parent`. `public` is the full `TPMT_PUBLIC`, `data` the sensitive
-    /// data (empty for `sensitiveDataOrigin` objects). Returns `(TPM2B_PRIVATE, TPM2B_PUBLIC)`
-    /// each including its size prefix.
+    /// data (empty for `sensitiveDataOrigin` objects). Non-empty `data` travels inside a
+    /// salted parameter-encryption session (`decrypt` on `inSensitive`). Returns
+    /// `(TPM2B_PRIVATE, TPM2B_PUBLIC)` each including its size prefix.
     fn create_object(
         self: &Arc<Self>,
         parent: &Handle,
@@ -1008,9 +1082,32 @@ impl Tpm {
         w.b2(public);
         w.b2(&[]); // outsideInfo
         w.u32(0); // creationPCR
-        let resp = self.run(CC_CREATE, &[parent.h], &[AuthEntry::password()], &w.0)?;
-        let (_, p) = resp.split(0)?;
-        let mut r = R::new(p);
+        let mut enc = if data.is_empty() {
+            None // nothing secret on the wire: the TPM generates the key
+        } else {
+            self.start_enc_session(parent)?
+        };
+        let params = match enc.as_mut() {
+            Some(s) => {
+                let (_, p) = self.run_enc(
+                    CC_CREATE,
+                    &[parent.h],
+                    &[&parent.name],
+                    &[AuthEntry::password()],
+                    &w.0,
+                    s,
+                    true,
+                    false,
+                )?;
+                p
+            }
+            None => {
+                let resp = self.run(CC_CREATE, &[parent.h], &[AuthEntry::password()], &w.0)?;
+                let (_, p) = resp.split(0)?;
+                Zeroizing::new(p.to_vec())
+            }
+        };
+        let mut r = R::new(&params);
         let private = r.b2()?;
         let public = r.b2()?;
         let mut pr = W::new();
@@ -1083,7 +1180,188 @@ impl Tpm {
         w.raw(private).raw(public);
         let resp = self.run(CC_LOAD, &[parent.h], &[AuthEntry::password()], &w.0)?;
         let (hs, _) = resp.split(1)?;
-        Ok(Handle::new(self, hs[0]))
+        let mut h = Handle::new(self, hs[0]);
+        h.name = name_of_public(public).ok_or(TpmError::Malformed("unnameable public area"))?;
+        Ok(h)
+    }
+
+    // ---- parameter-encryption session -----------------------------------------------------
+
+    /// Starts the salted, unbound HMAC session that encrypts secret parameters
+    /// (`StartAuthSession(tpmKey = srk, bind = TPM_RH_NULL, TPM_SE_HMAC)`, AES-256-CFB when the
+    /// TPM accepts it, else AES-128-CFB, authHash SHA-256). `srk` must be a primary from
+    /// [`Tpm::create_primary`]. Fails closed: there is no clear-parameter fallback. Returns
+    /// `None` only under the `test-hooks` feature when a test switched encryption off.
+    pub fn start_enc_session(self: &Arc<Self>, srk: &Handle) -> TpmResult<Option<EncSession>> {
+        #[cfg(feature = "test-hooks")]
+        if test_hooks::encryption_disabled() {
+            return Ok(None);
+        }
+        let pubinfo = srk
+            .srk
+            .clone()
+            .ok_or_else(|| TpmError::Unsupported("session salt needs an SRK handle".into()))?;
+        let mut last = TpmError::Unsupported("no AES-CFB parameter cipher".into());
+        for bits in [256u16, 128] {
+            match self.start_enc_session_with(srk, &pubinfo, bits) {
+                Ok(s) => return Ok(Some(s)),
+                Err(TpmError::Rc { rc, cc }) if is_template_unsupported(rc) => {
+                    last = TpmError::Rc { rc, cc };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    fn start_enc_session_with(
+        self: &Arc<Self>,
+        srk: &Handle,
+        pubinfo: &SrkPub,
+        sym_bits: u16,
+    ) -> TpmResult<EncSession> {
+        let salt = match &pubinfo.key {
+            SrkKey::Ecc { x, y } => sess::ecc_p384_salt(pubinfo.name_alg, x, y),
+            SrkKey::Rsa { n, e } => sess::rsa_salt(pubinfo.name_alg, n, *e),
+        }
+        .map_err(|e| TpmError::Unsupported(format!("session salt: {e}")))?;
+        let salt_method = match pubinfo.key {
+            SrkKey::Ecc { .. } => "ecdh-p384+kdfe",
+            SrkKey::Rsa { .. } => "rsa-oaep",
+        };
+        let mut nonce_caller = [0u8; 32];
+        OsRng
+            .try_fill_bytes(&mut nonce_caller)
+            .map_err(|_| TpmError::Io("rng".into()))?;
+        let mut w = W::new();
+        w.b2(&nonce_caller).b2(&salt.encrypted);
+        w.u8(SE_HMAC);
+        w.u16(ALG_AES).u16(sym_bits).u16(ALG_CFB);
+        w.u16(ENC_AUTH_HASH);
+        let resp = self.run(CC_START_AUTH_SESSION, &[srk.h, RH_NULL], &[], &w.0)?;
+        let (hs, p) = resp.split(1)?;
+        let session = Handle::new(self, hs[0]);
+        let nonce_tpm = R::new(p).b2()?.to_vec();
+        if nonce_tpm.len() < 16 {
+            return Err(TpmError::Integrity("session nonce shorter than 16 bytes"));
+        }
+        let key = sess::session_key(ENC_AUTH_HASH, &salt.salt, &nonce_tpm, &nonce_caller);
+        Ok(EncSession {
+            handle: session,
+            key,
+            nonce_tpm,
+            sym_bits,
+            salt_method,
+        })
+    }
+
+    /// Runs a command carrying `s` as an extra HMAC session (after the authorization
+    /// sessions in `auth`), `decrypt` / `encrypt` selecting parameter encryption of the first
+    /// command / response parameter (a `TPM2B`). Verifies the response HMAC before anything is
+    /// decrypted; any mismatch is [`TpmError::Integrity`]. Returns the response handles and
+    /// the (decrypted) parameter area.
+    #[allow(clippy::too_many_arguments)]
+    fn run_enc(
+        &self,
+        cc: u32,
+        handles: &[u32],
+        names: &[&[u8]],
+        auth: &[AuthEntry],
+        params: &[u8],
+        s: &mut EncSession,
+        decrypt: bool,
+        encrypt: bool,
+    ) -> TpmResult<(Vec<u32>, Zeroizing<Vec<u8>>)> {
+        let mut nonce_caller = [0u8; 32];
+        OsRng
+            .try_fill_bytes(&mut nonce_caller)
+            .map_err(|_| TpmError::Io("rng".into()))?;
+        let mut attrs = ATTR_CONTINUE;
+        let mut cparams = Zeroizing::new(params.to_vec());
+        if decrypt {
+            attrs |= ATTR_DECRYPT;
+            let n = first_tpm2b_len(&cparams)?;
+            // command key: nonceNewer = nonceCaller, nonceOlder = nonceTPM
+            if !sess::cfb_param(
+                ENC_AUTH_HASH,
+                &s.key,
+                &nonce_caller,
+                &s.nonce_tpm,
+                s.sym_bits,
+                true,
+                &mut cparams[2..2 + n],
+            ) {
+                return Err(TpmError::Unsupported("AES-CFB parameter cipher".into()));
+            }
+        }
+        if encrypt {
+            attrs |= ATTR_ENCRYPT;
+        }
+        let ccb = cc.to_be_bytes();
+        let mut cp: Vec<&[u8]> = vec![&ccb];
+        cp.extend_from_slice(names);
+        cp.push(&cparams);
+        let cp_hash = sess::hash(ENC_AUTH_HASH, &cp);
+        let cmd_hmac = sess::hmac(
+            ENC_AUTH_HASH,
+            &s.key,
+            &[&cp_hash, &nonce_caller, &s.nonce_tpm, &[attrs]],
+        );
+        let mut all: Vec<AuthEntry> = auth
+            .iter()
+            .map(|e| AuthEntry {
+                handle: e.handle,
+                nonce: e.nonce.clone(),
+                attrs: e.attrs,
+                hmac: e.hmac.clone(),
+            })
+            .collect();
+        all.push(AuthEntry {
+            handle: s.handle.h,
+            nonce: nonce_caller.to_vec(),
+            attrs,
+            hmac: cmd_hmac,
+        });
+        let resp = self.run(cc, handles, &all, &cparams)?;
+        let (hs, rparams, rauth) = resp.split_full(0)?;
+        // One response entry per command session, in order; ours is the last.
+        let mut r = R::new(rauth);
+        let mut ours = None;
+        for _ in 0..all.len() {
+            ours = Some((r.b2()?, r.u8()?, r.b2()?));
+        }
+        let (nonce_new, rattrs, rhmac) = ours.ok_or(TpmError::Malformed("no session response"))?;
+        if r.left() != 0 || nonce_new.len() < 16 {
+            return Err(TpmError::Integrity("bad session response structure"));
+        }
+        let rp_hash = sess::hash(ENC_AUTH_HASH, &[&0u32.to_be_bytes(), &ccb, rparams]);
+        if !sess::hmac_verify(
+            ENC_AUTH_HASH,
+            &s.key,
+            &[&rp_hash, nonce_new, &nonce_caller, &[rattrs]],
+            rhmac,
+        ) {
+            return Err(TpmError::Integrity("response HMAC mismatch"));
+        }
+        s.nonce_tpm = nonce_new.to_vec();
+        let mut out = Zeroizing::new(rparams.to_vec());
+        if encrypt {
+            let n = first_tpm2b_len(&out)?;
+            // response key: nonceNewer = nonceTPM (new), nonceOlder = nonceCaller
+            if !sess::cfb_param(
+                ENC_AUTH_HASH,
+                &s.key,
+                &s.nonce_tpm,
+                &nonce_caller,
+                s.sym_bits,
+                false,
+                &mut out[2..2 + n],
+            ) {
+                out.fill(0);
+                return Err(TpmError::Unsupported("AES-CFB parameter cipher".into()));
+            }
+        }
+        Ok((hs, out))
     }
 
     // ---- policy ----------------------------------------------------------------------------
@@ -1164,25 +1442,49 @@ impl Tpm {
             handle: session.h,
             nonce,
             attrs: 0, // continueSession = 0: the TPM closes the session with the command
+            hmac: Vec::new(),
         };
         Ok((Some(session), entry))
     }
 
     // ---- use -------------------------------------------------------------------------------
 
-    /// `TPM2_Unseal`.
+    /// `TPM2_Unseal`. With `enc` (a session from [`Tpm::start_enc_session`] made while the
+    /// object's parent was loaded) `outData` is returned encrypted and the response HMAC is
+    /// verified; `None` is reachable only under the `test-hooks` feature.
     pub fn unseal(
         self: &Arc<Self>,
         obj: &Handle,
         auth: Option<&ObjAuth>,
+        enc: Option<&mut EncSession>,
     ) -> TpmResult<Zeroizing<Vec<u8>>> {
         let (session, entry) = self.authorize(auth)?;
-        let resp = self.run(CC_UNSEAL, &[obj.h], &[entry], &[])?;
+        let result = match enc {
+            Some(s) => self
+                .run_enc(
+                    CC_UNSEAL,
+                    &[obj.h],
+                    &[&obj.name],
+                    &[entry],
+                    &[],
+                    s,
+                    false,
+                    true,
+                )
+                .map(|(_, p)| p),
+            None => self.run(CC_UNSEAL, &[obj.h], &[entry], &[]).and_then(|r| {
+                let (_, p) = r.split(0)?;
+                Ok(Zeroizing::new(p.to_vec()))
+            }),
+        };
         if let Some(mut s) = session {
-            s.disarm();
+            // The TPM consumed the policy session whenever it executed the command.
+            if matches!(result, Ok(_) | Err(TpmError::Integrity(_))) {
+                s.disarm();
+            }
         }
-        let (_, p) = resp.split(0)?;
-        Ok(Zeroizing::new(R::new(p).b2()?.to_vec()))
+        let p = result?;
+        Ok(Zeroizing::new(R::new(&p).b2()?.to_vec()))
     }
 
     /// Streaming HMAC through the TPM: `HMAC_Start`, chunked `SequenceUpdate`,
@@ -1292,6 +1594,10 @@ pub struct Handle {
     tpm: Arc<Tpm>,
     h: u32,
     armed: bool,
+    /// The object's Name (primaries and loaded objects; empty for sessions and sequences).
+    name: Vec<u8>,
+    /// Public key facts of an SRK, for salting a session to it.
+    srk: Option<Arc<SrkPub>>,
 }
 
 impl Handle {
@@ -1301,7 +1607,13 @@ impl Handle {
             tpm: Arc::clone(tpm),
             h,
             armed: true,
+            name: Vec::new(),
+            srk: None,
         }
+    }
+    /// The object's Name (`nameAlg || H(publicArea)`), empty for sessions.
+    pub fn name(&self) -> &[u8] {
+        &self.name
     }
     /// The raw TPM handle value.
     pub fn raw(&self) -> u32 {
@@ -1320,6 +1632,189 @@ impl Drop for Handle {
             FLUSH_FAILURES.fetch_add(1, Ordering::SeqCst);
         }
         LIVE_HANDLES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A salted, unbound HMAC session used for parameter encryption. Flushed on drop.
+pub struct EncSession {
+    handle: Handle,
+    /// `sessionKey` (the authValue of an extra, non-authorizing session is empty).
+    key: Zeroizing<Vec<u8>>,
+    nonce_tpm: Vec<u8>,
+    sym_bits: u16,
+    salt_method: &'static str,
+}
+
+impl EncSession {
+    /// `aes-256-cfb` or `aes-128-cfb`.
+    pub fn cipher(&self) -> &'static str {
+        if self.sym_bits == 256 {
+            "aes-256-cfb"
+        } else {
+            "aes-128-cfb"
+        }
+    }
+    /// `ecdh-p384+kdfe` or `rsa-oaep`.
+    pub fn salt_method(&self) -> &'static str {
+        self.salt_method
+    }
+}
+
+enum SrkKey {
+    Ecc { x: Vec<u8>, y: Vec<u8> },
+    Rsa { n: Vec<u8>, e: u32 },
+}
+
+/// Public facts of a created SRK.
+pub struct SrkPub {
+    name_alg: u16,
+    name: Vec<u8>,
+    key: SrkKey,
+}
+
+/// Name of a `TPM2B_PUBLIC`: `nameAlg || H_nameAlg(TPMT_PUBLIC)` (Part 1 section 16).
+fn name_of_public(tpm2b: &[u8]) -> Option<Vec<u8>> {
+    let mut r = R::new(tpm2b);
+    let inner = r.b2().ok()?;
+    if r.left() != 0 || inner.len() < 4 {
+        return None;
+    }
+    let alg = u16::from_be_bytes([inner[2], inner[3]]);
+    let d = sess::hash(alg, &[inner]);
+    if d.is_empty() {
+        return None;
+    }
+    let mut n = alg.to_be_bytes().to_vec();
+    n.extend_from_slice(&d);
+    Some(n)
+}
+
+impl SrkPub {
+    /// Parses the `TPMT_PUBLIC` bytes `inner` of an SRK made from `profile`'s template.
+    fn parse(profile: &str, inner: &[u8]) -> TpmResult<SrkPub> {
+        let bad = TpmError::Malformed("SRK public area");
+        let mut sized = W::new();
+        sized.b2(inner);
+        let name = name_of_public(&sized.0).ok_or(TpmError::Malformed("SRK public area name"))?;
+        let mut r = R::new(inner);
+        let ty = r.u16()?;
+        let name_alg = r.u16()?;
+        r.u32()?;
+        r.b2()?; // authPolicy
+        if r.u16()? != ALG_AES {
+            return Err(bad);
+        }
+        r.u16()?;
+        r.u16()?;
+        if r.u16()? != ALG_NULL {
+            return Err(bad);
+        }
+        let key = match (profile.starts_with("ecc"), ty) {
+            (true, ALG_ECC) => {
+                if r.u16()? != ECC_NIST_P384 || r.u16()? != ALG_NULL {
+                    return Err(bad);
+                }
+                let x = r.b2()?.to_vec();
+                let y = r.b2()?.to_vec();
+                SrkKey::Ecc { x, y }
+            }
+            (false, ALG_RSA) => {
+                r.u16()?; // keyBits
+                let e = r.u32()?;
+                SrkKey::Rsa {
+                    n: r.b2()?.to_vec(),
+                    e,
+                }
+            }
+            _ => return Err(bad),
+        };
+        Ok(SrkPub {
+            name_alg,
+            name,
+            key,
+        })
+    }
+}
+
+/// Length of the buffer of the leading `TPM2B` of `p` (bounds-checked).
+fn first_tpm2b_len(p: &[u8]) -> TpmResult<usize> {
+    if p.len() < 2 {
+        return Err(TpmError::Malformed("no leading TPM2B parameter"));
+    }
+    let n = usize::from(u16::from_be_bytes([p[0], p[1]]));
+    if 2 + n > p.len() {
+        return Err(TpmError::Malformed("leading TPM2B overruns parameters"));
+    }
+    Ok(n)
+}
+
+/// TEST ONLY (cargo feature `test-hooks`): a thread-local wire tap, response tamper and
+/// session-off switch for the swtpm suite. The feature is enabled solely through the root
+/// crate's `[dev-dependencies]`, so `cargo build` of the CLI or `libbinaric_crypto_rt.a`
+/// never contains this module; the hooks are inert unless a test arms them on its own thread.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use std::cell::RefCell;
+
+    /// One raw command / response exchange.
+    #[derive(Clone)]
+    pub struct Frame {
+        pub cmd: Vec<u8>,
+        pub resp: Vec<u8>,
+    }
+
+    type Tamper = Box<dyn FnMut(u32, &mut Vec<u8>)>;
+
+    #[derive(Default)]
+    struct State {
+        tap: Option<Vec<Frame>>,
+        no_encryption: bool,
+        tamper: Option<Tamper>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    /// Starts recording every frame exchanged on this thread.
+    pub fn start_tap() {
+        STATE.with(|s| s.borrow_mut().tap = Some(Vec::new()));
+    }
+
+    /// Stops recording and returns the frames.
+    pub fn take_tap() -> Vec<Frame> {
+        STATE.with(|s| s.borrow_mut().tap.take().unwrap_or_default())
+    }
+
+    /// Makes [`super::Tpm::start_enc_session`] return `None`: secrets then travel in clear.
+    pub fn set_encryption_disabled(off: bool) {
+        STATE.with(|s| s.borrow_mut().no_encryption = off);
+    }
+
+    /// `f(command code, response frame)` may alter every response (after the tap sees the
+    /// original). `None` removes it.
+    pub fn set_response_tamper(f: Option<Tamper>) {
+        STATE.with(|s| s.borrow_mut().tamper = f);
+    }
+
+    pub(super) fn encryption_disabled() -> bool {
+        STATE.with(|s| s.borrow().no_encryption)
+    }
+
+    pub(super) fn observe(cmd: &[u8], resp: &mut Vec<u8>) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(t) = s.tap.as_mut() {
+                t.push(Frame {
+                    cmd: cmd.to_vec(),
+                    resp: resp.clone(),
+                });
+            }
+            let cc = u32::from_be_bytes([cmd[6], cmd[7], cmd[8], cmd[9]]);
+            if let Some(f) = s.tamper.as_mut() {
+                f(cc, resp);
+            }
+        });
     }
 }
 
@@ -1362,7 +1857,7 @@ fn srk_template(profile: &str) -> Option<Vec<u8>> {
 // .btpm blobs
 // ---------------------------------------------------------------------------------------------
 
-/// The `.btpm` on-disk blob (JSON, `schema_version` 1). Holds only TPM-wrapped objects and
+/// The `.btpm` on-disk blob (JSON, `schema_version` 2; 1 is read-only legacy, without the SRK pin). Holds only TPM-wrapped objects and
 /// public data; never a plaintext key or seed. Unknown fields are rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1374,6 +1869,11 @@ pub struct Btpm {
     /// `hw-native` or `hw-sealed`.
     pub tier: String,
     pub srk_profile: String,
+    /// Name (`nameAlg || H(public area)`, hex) of the SRK the object was created under.
+    /// Required in schema 2 and forbidden in schema 1. Every open / attest recreates the SRK
+    /// and refuses (`EACCES`) before salting a session to a key with any other Name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srk_name_hex: Option<String>,
     /// Sorted, deduplicated PCR indices (empty = no policy).
     pub pcr_selection: Vec<u8>,
     /// PCR bank hash the policy was built over (`sha256` / `sha384`); present iff
@@ -1506,7 +2006,7 @@ impl Btpm {
     /// Strict validation (`EINVAL` on any violation).
     pub fn validate(&self) -> Result<(), BlobError> {
         let bad = |m: &str| Err(BlobError::new(EINVAL, format!("invalid .btpm: {m}")));
-        if self.schema_version != 1 {
+        if self.schema_version != 1 && self.schema_version != 2 {
             return bad(&format!("unknown schema_version {}", self.schema_version));
         }
         if !valid_slot_name(&self.slot) {
@@ -1524,6 +2024,23 @@ impl Btpm {
         }
         if !SRK_PROFILES.contains(&self.srk_profile.as_str()) {
             return bad("unknown srk_profile");
+        }
+        match (self.schema_version, &self.srk_name_hex) {
+            (1, None) => {}
+            (1, Some(_)) => return bad("srk_name_hex is not part of schema_version 1"),
+            (_, None) => return bad("schema_version 2 requires srk_name_hex"),
+            (_, Some(h)) => {
+                let alg = if self.srk_profile.contains("sha384") {
+                    ALG_SHA384
+                } else {
+                    ALG_SHA256
+                };
+                let dlen = sess::digest_len(alg).unwrap_or(32);
+                match hex_decode(h) {
+                    Some(b) if b.len() == 2 + dlen && b[..2] == alg.to_be_bytes() => {}
+                    _ => return bad("srk_name_hex is not the Name of this SRK profile's nameAlg"),
+                }
+            }
         }
         if self.pcr_selection.windows(2).any(|w| w[0] >= w[1])
             || self.pcr_selection.iter().any(|p| *p > MAX_PCR)
@@ -1583,6 +2100,11 @@ impl Btpm {
         hex_decode(&self.tpm2b_private_hex).unwrap_or_default()
     }
 
+    /// The pinned SRK Name (`None` for a schema 1 blob).
+    pub fn srk_pin(&self) -> Option<Vec<u8>> {
+        self.srk_name_hex.as_deref().and_then(hex_decode)
+    }
+
     /// `ObjAuth` for the blob's PCR policy (`None` when unbound).
     pub fn obj_auth(&self) -> Option<ObjAuth> {
         let bank = bank_alg(self.pcr_bank.as_deref()?)?;
@@ -1636,6 +2158,8 @@ impl Btpm {
             "alg": self.alg,
             "tier": self.tier,
             "srk_profile": self.srk_profile,
+            "srk_pinned": self.srk_name_hex.is_some(),
+            "srk_name_hex": self.srk_name_hex,
             "pcr_selection": self.pcr_selection,
             "pcr_bank": self.pcr_bank,
             "emulated": self.emulated,
@@ -1758,28 +2282,37 @@ impl KeyProvider for Tpm2KeyProvider {
     }
 }
 
-/// Recreates the SRK, loads the blob's object and turns it into an [`OpenedKey`].
+/// Recreates the SRK (checking it against the blob's pin), loads the blob's object and turns
+/// it into an [`OpenedKey`]. A sealed seed comes back through a salted parameter-encryption
+/// session.
 fn open_blob(tpm: &Arc<Tpm>, blob: &Btpm, alg: u16) -> Result<OpenedKey, i64> {
     let caps = tpm.caps().map_err(|e| e.errno())?;
     if !caps.srk_plausible(&blob.srk_profile) {
         return Err(EIO);
     }
-    let object = {
+    let native = hmac_params(alg).filter(|_| blob.tier_value() == KeyAssuranceTier::HardwareNative);
+    let (object, mut enc) = {
         let srk = tpm
-            .create_primary(&blob.srk_profile)
+            .create_primary_pinned(&blob.srk_profile, blob.srk_pin().as_deref())
             .map_err(|e| e.errno())?;
-        tpm.load(&srk, &blob.private_bytes(), &blob.public_bytes())
-            .map_err(|e| e.errno())?
-        // `srk` flushed here; only the child stays loaded.
+        // A native key never leaves the TPM: no secret to protect, no session slot spent.
+        let enc = if native.is_some() {
+            None
+        } else {
+            tpm.start_enc_session(&srk).map_err(|e| e.errno())?
+        };
+        let object = tpm
+            .load(&srk, &blob.private_bytes(), &blob.public_bytes())
+            .map_err(|e| e.errno())?;
+        (object, enc)
+        // `srk` flushed here; only the child (and the session) stay loaded.
     };
     let auth = blob.obj_auth();
     if let Some(a) = &auth {
         // Fail at open (not at first use) when the PCRs moved.
         tpm.check_policy(a).map_err(|e| e.errno())?;
     }
-    if let Some((hash, _)) =
-        hmac_params(alg).filter(|_| blob.tier_value() == KeyAssuranceTier::HardwareNative)
-    {
+    if let Some((hash, _)) = native {
         return Ok(OpenedKey::native_hmac(Box::new(TpmHmacKey {
             key: object,
             alg,
@@ -1787,8 +2320,11 @@ fn open_blob(tpm: &Arc<Tpm>, blob: &Btpm, alg: u16) -> Result<OpenedKey, i64> {
             auth,
         })));
     }
-    let seed = tpm.unseal(&object, auth.as_ref()).map_err(|e| e.errno())?;
+    let seed = tpm
+        .unseal(&object, auth.as_ref(), enc.as_mut())
+        .map_err(|e| e.errno())?;
     drop(object); // flushed before any host-side expansion
+    drop(enc);
     let opened = OpenedKey::from_seed(alg, &seed)?;
     if let Some(expected) = blob.pubkey_hex.as_deref().and_then(hex_decode) {
         if expected != opened.public_key {
@@ -1913,14 +2449,16 @@ pub fn create_blob(req: &CreateRequest<'_>) -> Result<Btpm, String> {
         let pk = alg_has_pubkey(alg).then(|| hex_encode(&opened.public_key));
         (c, KeyAssuranceTier::HardwareSealed, pk)
     };
+    let srk_name = srk.name().to_vec();
     drop(srk);
 
     let blob = Btpm {
-        schema_version: 1,
+        schema_version: 2,
         slot: req.slot.to_string(),
         alg: req.alg.to_string(),
         tier: tier.name().to_string(),
         srk_profile: profile.to_string(),
+        srk_name_hex: Some(hex_encode(&srk_name)),
         pcr_selection: pcrs,
         pcr_bank: bank.map(|b| bank_name(b).to_string()),
         emulated: uri.emulated,
@@ -2013,6 +2551,7 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         "tier": blob.tier,
         "srk_profile": blob.srk_profile,
         "srk_profile_available": srk_ok,
+        "schema_version": blob.schema_version,
         "emulated": blob.emulated,
         "tpm_family_indicator": format!("0x{:08x}", caps.family),
         "tpm_sha384": caps.has_alg(ALG_SHA384),
@@ -2034,9 +2573,30 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         }
         report["pcr_values"] = pcr_values.into();
     }
-    let srk = tpm
-        .create_primary(&blob.srk_profile)
-        .map_err(|e| e.to_string())?;
+    report["srk_pinned"] = blob.srk_name_hex.is_some().into();
+    let srk = match tpm.create_primary_pinned(&blob.srk_profile, blob.srk_pin().as_deref()) {
+        Ok(s) => s,
+        Err(TpmError::SrkMismatch) => {
+            report["status"] = "srk-mismatch".into();
+            report["error"] =
+                "this TPM's SRK Name differs from the one pinned in the blob; no session was started"
+                    .into();
+            return Ok(report);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if blob.srk_name_hex.is_some() {
+        report["srk_name_matches"] = true.into();
+    }
+    let mut enc = tpm.start_enc_session(&srk).map_err(|e| e.to_string())?;
+    report["param_encryption"] = match &enc {
+        Some(s) => serde_json::json!({
+            "cipher": s.cipher(),
+            "auth_hash": "sha256",
+            "salt": s.salt_method(),
+        }),
+        None => "disabled".into(),
+    };
     let object = tpm
         .load(&srk, &blob.private_bytes(), &blob.public_bytes())
         .map_err(|e| format!("object does not load under this TPM's SRK: {e}"))?;
@@ -2071,7 +2631,7 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         report["status"] = if ok { "ok" } else { "fail" }.into();
     } else {
         let seed = tpm
-            .unseal(&object, auth.as_ref())
+            .unseal(&object, auth.as_ref(), enc.as_mut())
             .map_err(|e| e.to_string())?;
         let opened = OpenedKey::from_seed(alg, &seed)
             .map_err(|e| format!("unsealed seed is malformed (errno {e})"))?;
@@ -2087,6 +2647,7 @@ pub fn attest(blob: &Btpm, backend: Option<&str>) -> Result<serde_json::Value, S
         report["status"] = if pk_ok { "ok" } else { "fail" }.into();
     }
     drop(object);
+    drop(enc);
     report["transient_handles_after"] = tpm
         .list_handles(HR_TRANSIENT)
         .map(|h| h.len())

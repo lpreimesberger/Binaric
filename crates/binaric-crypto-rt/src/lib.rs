@@ -20,6 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod keystore;
 pub mod tpm2;
+mod tpm2_sess;
 pub use keystore::{
     key_alg_from_name, parse_key_material, seed_len_range, valid_slot_name, KeyAssuranceTier,
     KeyFlags, KeyOrigin, KeyPolicyFile, KeyPolicySlot, KeyProvider, KeySlotConfig, KeyStore,

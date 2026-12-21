@@ -2900,6 +2900,23 @@ impl HostEnv for OsHost {
         })
     }
 
+    fn crypto_key_open(
+        &mut self,
+        _store_tok: u64,
+        new_tok: u64,
+        alg: crate::ir::KeyAlg,
+        slot: &str,
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.key_open(new_tok, alg.wire_param(), slot) {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_key_release(&mut self, alg: crate::ir::KeyAlg, tok: u64) -> (bool, i64) {
+        crate::interp::host_unit(self.crypto_vault.release_key(tok, alg.wire_param()))
+    }
+
     // ---- v0.9b channels and tasks ---------------------------------------------------
 
     fn chan_new(&mut self, _sched_tok: u64, tx_tok: u64, rx_tok: u64) -> Result<(), i64> {

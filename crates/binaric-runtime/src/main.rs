@@ -21,11 +21,12 @@ use std::process;
 
 use binaric::bundle::{is_bundle_bytes, load_pubkey_file, Bundle, VerifiedSignature};
 use binaric::bytecode::{compile_to_bytecode, vm_exec_with_fastpath};
-use binaric::cloud::{serve_http, CloudEngine, ServeConfig};
+use binaric::cloud::{enforce_crypto_profile, serve_http, CloudEngine, CryptoProfile, ServeConfig};
 use binaric::device::DevicePolicy;
 use binaric::interp::{exec_with_resolver, HostArg, HostResult, NetPolicy};
 use binaric::ir::{EffectMask, ResourceId, Type};
 use binaric::os_host::OsHost;
+use binaric_crypto_rt::KeyFlags;
 
 const DEFAULT_FUEL: u64 = 10_000;
 
@@ -95,6 +96,11 @@ fn help() -> String {
         "        --kv <path|:memory:>      Grant a KV store",
         "        --allow-http              Grant outbound HTTP",
         "        --allow-crypto            Grant crypto capability families",
+        "        --key-slot <name>=<uri>   Bind a Cap<KeyStore> slot (software://ephemeral/<label> | file://<path>), repeatable",
+        "        --key-policy <keys.json>  Key-slot manifest (slots with name, uri, alg, optional tier; optional min_key_tier)",
+        "        --min-key-tier <tier>     Minimum key assurance: software (default), hw-sealed, hw-native",
+        "        --allow-keystore          Grant Cap<KeyStore> with no slots configured",
+        "        --profile <p>             default | cnsa-2.0 (reject sha256, hmac_sha256 and ed25519 contracts)",
         "        --tls-ca <pem>            Trust a custom TLS root CA PEM (repeatable)",
         "        --tls-cert <pem>          Server/client TLS certificate chain PEM (with --tls-key)",
         "        --tls-key <pem>           Server/client TLS private key PEM (with --tls-cert)",
@@ -165,6 +171,7 @@ fn grant_hint(cap: &str) -> &'static str {
         c if c.starts_with("pin:") => "--allow-pin <n>",
         "env" => "--allow-env <NAME>",
         "proc" => "--allow-exec <abs-path>",
+        "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
         _ => "(no grant flag supported in this runtime)",
     }
 }
@@ -382,10 +389,22 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut pos_args: Vec<String> = Vec::new();
+    let mut key_flags = KeyFlags::default();
+    let mut profile = CryptoProfile::Default;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--key-slot" => key_flags.add_slot_arg(&take_value(args, &mut i, "--key-slot")?)?,
+            "--key-policy" => key_flags.policy = Some(take_value(args, &mut i, "--key-policy")?),
+            "--min-key-tier" => {
+                key_flags.set_min_tier_arg(&take_value(args, &mut i, "--min-key-tier")?)?
+            }
+            "--allow-keystore" => {
+                key_flags.allow = true;
+                i += 1;
+            }
+            "--profile" => profile = CryptoProfile::parse(&take_value(args, &mut i, "--profile")?)?,
             "--root" => root_name = Some(take_value(args, &mut i, "--root")?),
             "--engine" => engine = parse_cloud_engine(&take_value(args, &mut i, "--engine")?)?,
             "--fs-root" => fs_root = Some(PathBuf::from(take_value(args, &mut i, "--fs-root")?)),
@@ -566,6 +585,10 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     if !allow_exec.is_empty() {
         granted.insert("proc".to_string());
     }
+    // v0.19b: `Cap<KeyStore>` is granted only by a key-slot flag.
+    if key_flags.grants_keystore() {
+        granted.insert("keystore".to_string());
+    }
 
     let mut missing: Vec<String> = Vec::new();
     let mut seen_missing = BTreeSet::new();
@@ -580,6 +603,8 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
             missing.join(", ")
         ));
     }
+
+    enforce_crypto_profile(committed, root_name.as_deref(), &bundle, None, profile)?;
 
     let body_args = &committed.program.regions[&committed.program.body].args;
     let non_cap_types: Vec<&Type> = body_args
@@ -627,6 +652,7 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     }
 
     let mut host = OsHost::new().with_args(prog_args);
+    key_flags.apply(&mut host.crypto_vault)?;
     host.fs_root_path = fs_root;
     host.root_net_policy = root_net_policy;
     host.secrets = secrets;

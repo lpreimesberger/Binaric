@@ -8,8 +8,9 @@ use binaric::bundle::{
 };
 use binaric::bytecode::{compile_to_bytecode, vm_exec, vm_exec_with_fastpath};
 use binaric::cloud::{
-    audit_cloud_function, check_policy, format_effect_names, init_cloud_demo_store,
-    parse_query_string, serve_http, CloudCbom, CloudEngine, CloudRuntime, HttpRequest, ServeConfig,
+    audit_cloud_function, check_crypto_profile, check_policy, enforce_crypto_profile,
+    format_effect_names, init_cloud_demo_store, parse_query_string, serve_http, CloudCbom,
+    CloudEngine, CloudRuntime, CryptoProfile, HttpRequest, ServeConfig,
 };
 use binaric::device::DevicePolicy;
 use binaric::diff::{
@@ -42,6 +43,7 @@ use binaric::sexpr::{
     CallTargetResolver,
 };
 use binaric::store::Store;
+use binaric_crypto_rt::KeyFlags;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -183,10 +185,10 @@ fn usage() -> String {
         "  binaric version",
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...",
-        "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]",
+        "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [args...]",
         "  binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--strict] [--no-fastpath] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--strict] [--no-fastpath] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -748,6 +750,49 @@ fn cmd_check(
     Ok(())
 }
 
+/// Consumes `--key-slot`, `--key-policy`, `--min-key-tier`, `--allow-keystore` and `--profile`
+/// at `rest[*i]`; returns `Ok(true)` (with `*i` advanced) when it was one of them.
+fn take_key_or_profile_flag(
+    rest: &[String],
+    i: &mut usize,
+    keys: &mut KeyFlags,
+    profile: &mut CryptoProfile,
+) -> Result<bool, String> {
+    let need = |flag: &str| -> Result<&String, String> {
+        rest.get(*i + 1)
+            .ok_or_else(|| format!("{flag} requires a value"))
+    };
+    match rest[*i].as_str() {
+        "--key-slot" => {
+            let v = need("--key-slot")?;
+            keys.add_slot_arg(v)?;
+            *i += 2;
+        }
+        "--key-policy" => {
+            keys.policy = Some(need("--key-policy")?.clone());
+            *i += 2;
+        }
+        "--min-key-tier" => {
+            keys.set_min_tier_arg(need("--min-key-tier")?)?;
+            *i += 2;
+        }
+        "--allow-keystore" => {
+            keys.allow = true;
+            *i += 1;
+        }
+        "--profile" => {
+            *profile = CryptoProfile::parse(need("--profile")?)?;
+            *i += 2;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn keystore_denied_message() -> String {
+    "permission denied: program requires (cap keystore); pass --key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore".to_string()
+}
+
 fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
     let p = Path::new(path);
     if p.is_dir() {
@@ -764,8 +809,13 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
     let mut fs_root: Option<PathBuf> = None;
     let mut fuel: u64 = DEFAULT_FUEL;
     let mut pos_args: Vec<String> = Vec::new();
+    let mut key_flags = KeyFlags::default();
+    let mut profile = CryptoProfile::Default;
     let mut i = 0usize;
     while i < rest.len() {
+        if take_key_or_profile_flag(rest, &mut i, &mut key_flags, &mut profile)? {
+            continue;
+        }
         match rest[i].as_str() {
             "--store" => {
                 let dir = rest
@@ -896,8 +946,24 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         ));
     };
 
+    // v0.19b: `(cap keystore)` is default-deny; any key-slot flag grants it.
+    let wants_keystore = body_args
+        .iter()
+        .any(|t| matches!(t, Type::Cap(ResourceId::KeyStore)));
+    if wants_keystore && !key_flags.grants_keystore() {
+        return Err(keystore_denied_message());
+    }
+    {
+        let resolver: &dyn SubgraphResolver = match &store_opt {
+            Some(store) => store,
+            None => &EmptyResolver,
+        };
+        enforce_crypto_profile(&committed, None, resolver, None, profile)?;
+    }
+
     let (lines, results) = if let Some(dir) = fs_root {
         let mut host = OsHost::with_fs_root(dir).with_args(prog_args);
+        key_flags.apply(&mut host.crypto_vault)?;
         let results = match &store_opt {
             Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
             None => exec(&committed, host_args, &mut host, fuel),
@@ -906,6 +972,7 @@ fn cmd_run(path: &str, rest: &[String]) -> Result<(), String> {
         (std::mem::take(&mut host.lines), results)
     } else {
         let mut host = RecordingHost::default().with_args(prog_args);
+        key_flags.apply(&mut host.crypto_vault.0)?;
         let results = match &store_opt {
             Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
             None => exec(&committed, host_args, &mut host, fuel),
@@ -933,6 +1000,7 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "public_rng" | "key_rng" | "nonce_counter" => "--allow-crypto",
         "env" => "--allow-env <NAME>",
         "proc" => "--allow-exec <abs-path>",
+        "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
         c if c.starts_with("pin:") => "--allow-pin <n>",
         c if c.starts_with("pwm:")
             || c.starts_with("i2c:")
@@ -1040,9 +1108,14 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     let mut allow_exec: Vec<PathBuf> = Vec::new();
     let mut exec_cwd: Option<PathBuf> = None;
     let mut pos_args: Vec<&str> = Vec::new();
+    let mut key_flags = KeyFlags::default();
+    let mut profile = CryptoProfile::Default;
 
     let mut i = 0;
     while i < args.len() {
+        if take_key_or_profile_flag(args, &mut i, &mut key_flags, &mut profile)? {
+            continue;
+        }
         match args[i].as_str() {
             "--root" => {
                 let r = args
@@ -1323,6 +1396,10 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     if !allow_exec.is_empty() {
         granted.insert("proc".to_string());
     }
+    // v0.19b: `Cap<KeyStore>` is granted only by a key-slot flag.
+    if key_flags.grants_keystore() {
+        granted.insert("keystore".to_string());
+    }
 
     let mut missing: Vec<String> = Vec::new();
     let mut seen_missing = BTreeSet::new();
@@ -1337,6 +1414,8 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
             missing.join(", ")
         ));
     }
+
+    enforce_crypto_profile(committed, root_name.as_deref(), &bundle, None, profile)?;
 
     let body_args = &committed.program.regions[&committed.program.body].args;
     let non_cap_types: Vec<&Type> = body_args
@@ -1384,6 +1463,7 @@ fn cmd_run_bundle(raw: &[u8], args: &[String]) -> Result<(), String> {
     }
 
     let mut host = OsHost::new().with_args(prog_args);
+    key_flags.apply(&mut host.crypto_vault)?;
     host.fs_root_path = fs_root;
     host.root_net_policy = root_net_policy;
     host.secrets = secrets;
@@ -2301,7 +2381,7 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
 fn project_help() -> String {
     [
         "binaric project commands:",
-        "  binaric project check [path] [--strict]",
+        "  binaric project check [path] [--strict] [--profile <default|cnsa-2.0>]",
         "  binaric project test [path]",
         "  binaric project build [target] [--all] [--path <manifest>]",
         "  binaric project import-dir <dir> [--store <dir>]",
@@ -2314,6 +2394,8 @@ fn project_help() -> String {
         "  transitive closure, audits cloud/bundle/elf targets against allow/deny effects,",
         "  and runs DevicePolicy::check_bundle for birc targets. --strict additionally",
         "  fails on unpropagated (superseded) call targets and annotation mismatches.",
+        "  --profile cnsa-2.0 rejects any root whose call closure uses sha256, hmac_sha256",
+        "  or ed25519 contracts.",
         "",
         "binaric project test:",
         "  Runs each test under a pure, default-deny RecordingHost: interp and BIRC must",
@@ -2350,12 +2432,20 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
         Some("check") => {
             let mut path = PathBuf::from("binaric.json");
             let mut strict = false;
+            let mut profile = CryptoProfile::Default;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--strict" => {
                         strict = true;
                         i += 1;
+                    }
+                    "--profile" => {
+                        let raw = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--profile requires default or cnsa-2.0".to_string())?;
+                        profile = CryptoProfile::parse(raw)?;
+                        i += 2;
                     }
                     other if other.starts_with('-') => {
                         return Err(format!("unknown flag '{other}'\n{}", project_help()))
@@ -2368,7 +2458,7 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
             }
             let manifest = binaric::project::load_manifest(&path)?;
             let base_dir = binaric::project::project_base_dir(&path);
-            binaric::project::project_check(&manifest, &base_dir, strict)
+            binaric::project::project_check_with_profile(&manifest, &base_dir, strict, profile)
         }
         Some("test") => {
             let mut path = PathBuf::from("binaric.json");
@@ -3349,7 +3439,7 @@ fn bundle_help() -> String {
         "      Generate a bundle signing keypair (<prefix>.bkey.json & <prefix>.bpub.json; defaults to ml-dsa-87)",
         "  sign <file.bnr> --key <file.bkey.json|env:VAR|-> [-o <out.bnr>]",
         "      Sign a .bnr bundle in place or to -o <out.bnr>",
-        "  verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed] [--strict]",
+        "  verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed] [--strict] [--profile <default|cnsa-2.0>]",
         "      Verify header, hygiene, object hashes, canonical fixed points, closure, IMPORTS, SIGNATURES, and PROVENANCE",
         "  inspect <file.bnr> [--graph-json | --sexpr <name_or_hash>] [--trust <file.bpub.json>]... [--require-signed] [--strict]",
         "      Print roots/IMPORTS/metadata, canonical graph JSON schema v1, or S-expr for one subgraph",
@@ -3593,6 +3683,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             let mut trust_paths: Vec<PathBuf> = Vec::new();
             let mut require_signed = false;
             let mut strict = false;
+            let mut profile = CryptoProfile::Default;
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -3611,6 +3702,13 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                         strict = true;
                         i += 1;
                     }
+                    "--profile" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--profile requires default or cnsa-2.0".to_string())?;
+                        profile = CryptoProfile::parse(p)?;
+                        i += 2;
+                    }
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown option '{flag}' for bundle verify"));
                     }
@@ -3626,7 +3724,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 }
             }
             let path = path.ok_or_else(|| {
-                "usage: binaric bundle verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed] [--strict]".to_string()
+                "usage: binaric bundle verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed] [--strict] [--profile <default|cnsa-2.0>]".to_string()
             })?;
             let p = Path::new(&path);
             if p.is_dir() {
@@ -3635,6 +3733,26 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             let raw = fs::read(p).map_err(|e| format!("failed to read '{path}': {e}"))?;
             let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
             let signers = verify_bundle_trust(&bundle, &trust_paths, require_signed, strict)?;
+            if profile != CryptoProfile::Default {
+                let mut violations = Vec::new();
+                for root in &bundle.roots {
+                    let (_meta, committed, _imports) = bundle
+                        .select_root(Some(root.name.as_str()))
+                        .map_err(|e| e.to_string())?;
+                    if let Err(msg) = enforce_crypto_profile(
+                        committed,
+                        Some(root.name.as_str()),
+                        &bundle,
+                        None,
+                        profile,
+                    ) {
+                        violations.push(format!("root '{}': {msg}", root.name));
+                    }
+                }
+                if !violations.is_empty() {
+                    return Err(violations.join("\n"));
+                }
+            }
 
             #[derive(Serialize)]
             struct VerifiedSignerOut {
@@ -3653,6 +3771,8 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 signature_status: String,
                 provenance_status: String,
                 verified_signers: Vec<VerifiedSignerOut>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                profile: Option<&'static str>,
             }
             let out = VerifyOut {
                 status: "PASS",
@@ -3671,6 +3791,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                         pubkey_sha256: s.pubkey_sha256,
                     })
                     .collect(),
+                profile: (profile != CryptoProfile::Default).then(|| profile.name()),
             };
             println!(
                 "{}",
@@ -4552,7 +4673,7 @@ fn cloud_help() -> String {
         "usage: binaric cloud <subcommand> [options]",
         "  init-demo [--store <dir>]",
         "      Initialize auth_check, bump_counter, format_hit_json, and api_handler (default store: .binaric)",
-        "  audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>]",
+        "  audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>] [--profile <default|cnsa-2.0>]",
         "      Produce transitive CBOM attestation & enforce effect policies (.bnr bundle, store name, or .sexpr)",
         "  invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query <k=v&...>]",
         "      [--body <text>] [--api-key <k>] [--secret K=V]... [--arg <value>]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
@@ -4707,6 +4828,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
             let mut root_opt: Option<String> = None;
             let mut allow: Option<EffectMask> = None;
             let mut deny = EffectMask::PURE;
+            let mut profile = CryptoProfile::Default;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -4732,6 +4854,13 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                         deny = deny.union(parse_effect_flag(raw)?);
                         i += 2;
                     }
+                    "--profile" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--profile requires default or cnsa-2.0".to_string())?;
+                        profile = CryptoProfile::parse(raw)?;
+                        i += 2;
+                    }
                     flag if flag.starts_with("--") => {
                         return Err(format!("unknown option '{flag}' for cloud audit"));
                     }
@@ -4747,7 +4876,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                 }
             }
             let target = target.ok_or_else(|| {
-                "usage: binaric cloud audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>]"
+                "usage: binaric cloud audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>] [--profile <default|cnsa-2.0>]"
                     .to_string()
             })?;
             let (committed, root_name, resolver, known_names) =
@@ -4759,6 +4888,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                 Some(&known_names),
             )?;
             check_policy(&cbom, allow, deny)?;
+            check_crypto_profile(&cbom, profile)?;
 
             #[derive(Serialize)]
             struct AuditOut {

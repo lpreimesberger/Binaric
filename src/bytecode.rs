@@ -1,9 +1,10 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    eval_carry_bedrock, eval_chan_typed, eval_total_close, eval_v019a_bedrock, host_unit,
-    make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv,
-    HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
+    eval_carry_bedrock, eval_chan_typed, eval_total_close, eval_v019a_bedrock, eval_v019b_bedrock,
+    host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn,
+    HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker,
+    TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
@@ -188,6 +189,24 @@ pub enum BedrockExtOp {
     HkdfSha384DeriveHmacSha384 = 160,
     HkdfSha512DeriveHmacSha512 = 161,
     HkdfSha384DeriveKdfSecret = 162,
+    /// v0.19b `key_open_<alg>` (`163..=170`) and `key_release_<alg>/2` (`171..=178`), in
+    /// `KeyAlg::ALL` order (`V019B_BEDROCKS`).
+    KeyOpenMlDsa87 = 163,
+    KeyOpenEd25519 = 164,
+    KeyOpenAes256Gcm = 165,
+    KeyOpenHmacSha256 = 166,
+    KeyOpenHmacSha384 = 167,
+    KeyOpenHmacSha512 = 168,
+    KeyOpenMlKem1024 = 169,
+    KeyOpenKdfSecret = 170,
+    KeyReleaseMlDsa87 = 171,
+    KeyReleaseEd25519 = 172,
+    KeyReleaseAes256Gcm = 173,
+    KeyReleaseHmacSha256 = 174,
+    KeyReleaseHmacSha384 = 175,
+    KeyReleaseHmacSha512 = 176,
+    KeyReleaseMlKem1024 = 177,
+    KeyReleaseKdfSecret = 178,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -371,6 +390,22 @@ impl BedrockExtOp {
             160 => Some(Self::HkdfSha384DeriveHmacSha384),
             161 => Some(Self::HkdfSha512DeriveHmacSha512),
             162 => Some(Self::HkdfSha384DeriveKdfSecret),
+            163 => Some(Self::KeyOpenMlDsa87),
+            164 => Some(Self::KeyOpenEd25519),
+            165 => Some(Self::KeyOpenAes256Gcm),
+            166 => Some(Self::KeyOpenHmacSha256),
+            167 => Some(Self::KeyOpenHmacSha384),
+            168 => Some(Self::KeyOpenHmacSha512),
+            169 => Some(Self::KeyOpenMlKem1024),
+            170 => Some(Self::KeyOpenKdfSecret),
+            171 => Some(Self::KeyReleaseMlDsa87),
+            172 => Some(Self::KeyReleaseEd25519),
+            173 => Some(Self::KeyReleaseAes256Gcm),
+            174 => Some(Self::KeyReleaseHmacSha256),
+            175 => Some(Self::KeyReleaseHmacSha384),
+            176 => Some(Self::KeyReleaseHmacSha512),
+            177 => Some(Self::KeyReleaseMlKem1024),
+            178 => Some(Self::KeyReleaseKdfSecret),
             _ => None,
         }
     }
@@ -474,6 +509,22 @@ impl BedrockExtOp {
             BedrockId::HkdfSha384DeriveHmacSha384 => Some(Self::HkdfSha384DeriveHmacSha384),
             BedrockId::HkdfSha512DeriveHmacSha512 => Some(Self::HkdfSha512DeriveHmacSha512),
             BedrockId::HkdfSha384DeriveKdfSecret => Some(Self::HkdfSha384DeriveKdfSecret),
+            BedrockId::KeyOpen(KeyAlg::MlDsa87) => Some(Self::KeyOpenMlDsa87),
+            BedrockId::KeyOpen(KeyAlg::Ed25519) => Some(Self::KeyOpenEd25519),
+            BedrockId::KeyOpen(KeyAlg::Aes256Gcm) => Some(Self::KeyOpenAes256Gcm),
+            BedrockId::KeyOpen(KeyAlg::HmacSha256) => Some(Self::KeyOpenHmacSha256),
+            BedrockId::KeyOpen(KeyAlg::HmacSha384) => Some(Self::KeyOpenHmacSha384),
+            BedrockId::KeyOpen(KeyAlg::HmacSha512) => Some(Self::KeyOpenHmacSha512),
+            BedrockId::KeyOpen(KeyAlg::MlKem1024) => Some(Self::KeyOpenMlKem1024),
+            BedrockId::KeyOpen(KeyAlg::KdfSecret) => Some(Self::KeyOpenKdfSecret),
+            BedrockId::KeyRelease(KeyAlg::MlDsa87) => Some(Self::KeyReleaseMlDsa87),
+            BedrockId::KeyRelease(KeyAlg::Ed25519) => Some(Self::KeyReleaseEd25519),
+            BedrockId::KeyRelease(KeyAlg::Aes256Gcm) => Some(Self::KeyReleaseAes256Gcm),
+            BedrockId::KeyRelease(KeyAlg::HmacSha256) => Some(Self::KeyReleaseHmacSha256),
+            BedrockId::KeyRelease(KeyAlg::HmacSha384) => Some(Self::KeyReleaseHmacSha384),
+            BedrockId::KeyRelease(KeyAlg::HmacSha512) => Some(Self::KeyReleaseHmacSha512),
+            BedrockId::KeyRelease(KeyAlg::MlKem1024) => Some(Self::KeyReleaseMlKem1024),
+            BedrockId::KeyRelease(KeyAlg::KdfSecret) => Some(Self::KeyReleaseKdfSecret),
             _ => None,
         }
     }
@@ -607,6 +658,22 @@ impl BedrockExtOp {
             Self::HkdfSha384DeriveHmacSha384 => BedrockId::HkdfSha384DeriveHmacSha384,
             Self::HkdfSha512DeriveHmacSha512 => BedrockId::HkdfSha512DeriveHmacSha512,
             Self::HkdfSha384DeriveKdfSecret => BedrockId::HkdfSha384DeriveKdfSecret,
+            Self::KeyOpenMlDsa87 => BedrockId::KeyOpen(KeyAlg::MlDsa87),
+            Self::KeyOpenEd25519 => BedrockId::KeyOpen(KeyAlg::Ed25519),
+            Self::KeyOpenAes256Gcm => BedrockId::KeyOpen(KeyAlg::Aes256Gcm),
+            Self::KeyOpenHmacSha256 => BedrockId::KeyOpen(KeyAlg::HmacSha256),
+            Self::KeyOpenHmacSha384 => BedrockId::KeyOpen(KeyAlg::HmacSha384),
+            Self::KeyOpenHmacSha512 => BedrockId::KeyOpen(KeyAlg::HmacSha512),
+            Self::KeyOpenMlKem1024 => BedrockId::KeyOpen(KeyAlg::MlKem1024),
+            Self::KeyOpenKdfSecret => BedrockId::KeyOpen(KeyAlg::KdfSecret),
+            Self::KeyReleaseMlDsa87 => BedrockId::KeyRelease(KeyAlg::MlDsa87),
+            Self::KeyReleaseEd25519 => BedrockId::KeyRelease(KeyAlg::Ed25519),
+            Self::KeyReleaseAes256Gcm => BedrockId::KeyRelease(KeyAlg::Aes256Gcm),
+            Self::KeyReleaseHmacSha256 => BedrockId::KeyRelease(KeyAlg::HmacSha256),
+            Self::KeyReleaseHmacSha384 => BedrockId::KeyRelease(KeyAlg::HmacSha384),
+            Self::KeyReleaseHmacSha512 => BedrockId::KeyRelease(KeyAlg::HmacSha512),
+            Self::KeyReleaseMlKem1024 => BedrockId::KeyRelease(KeyAlg::MlKem1024),
+            Self::KeyReleaseKdfSecret => BedrockId::KeyRelease(KeyAlg::KdfSecret),
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4828,6 +4895,18 @@ fn exec_vm_bedrock_ext(
                 .map(|&r| read_reg(regs, r, image, pc))
                 .collect::<Result<Vec<_>, _>>()?;
             let outs = eval_v019a_bedrock(bid, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
+        }
+        // v0.19b: `key_open_<alg>` / `key_release_<alg>/2`, shared with the interpreter.
+        BedrockId::KeyOpen(_) | BedrockId::KeyRelease(_) => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_v019b_bedrock(bid, &args, host, tracker)
                 .map_err(|e| vm_err_from_interp(image, pc, e))?;
             for (&dst, val) in outputs.iter().zip(outs) {
                 write_reg(regs, dst, val, image, pc)?;

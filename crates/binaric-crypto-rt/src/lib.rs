@@ -18,6 +18,13 @@ use std::slice;
 use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+mod keystore;
+pub use keystore::{
+    key_alg_from_name, parse_key_material, seed_len_range, valid_slot_name, KeyAssuranceTier,
+    KeyFlags, KeyOrigin, KeyPolicyFile, KeyPolicySlot, KeyProvider, KeySlotConfig, KeyStore,
+    OpenedKey, SoftwareKeyProvider, UnavailableKeyProvider, MAX_KEY_FILE_BYTES,
+};
+
 pub const ALG_ED25519: u16 = 1;
 pub const ALG_ML_DSA_87: u16 = 2;
 
@@ -59,6 +66,21 @@ pub fn mldsa87_keygen_from_seed(seed: &[u8; 32]) -> (Vec<u8>, Zeroizing<Vec<u8>>
     let pk_bytes = pk.into_bytes().to_vec();
     let sk_bytes = Zeroizing::new(sk.into_bytes().to_vec());
     (pk_bytes, sk_bytes)
+}
+
+/// ML-KEM-1024 key pair from the 64-byte FIPS 203 seed `d || z`: `(ek, dk)`. Deterministic.
+pub fn mlkem1024_keygen_from_seed(seed: &[u8; 64]) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+    let mut d = [0u8; 32];
+    let mut z = [0u8; 32];
+    d.copy_from_slice(&seed[..32]);
+    z.copy_from_slice(&seed[32..]);
+    let (ek, dk) = ml_kem_1024::KG::keygen_from_seed(d, z);
+    d.zeroize();
+    z.zeroize();
+    (
+        ek.into_bytes().to_vec(),
+        Zeroizing::new(dk.into_bytes().to_vec()),
+    )
 }
 
 pub fn mldsa87_sign(sk_bytes: &[u8], msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, String> {
@@ -353,6 +375,11 @@ impl VaultKey {
 pub struct KeyVault {
     keys: BTreeMap<u64, VaultKey>,
     nonces: BTreeMap<u64, ([u8; 4], u64)>,
+    /// Handles minted by `key_open_*`, by token, with the slot they were opened from. A token
+    /// absent here is [`KeyOrigin::Ephemeral`]. Moves with its key through `split_off`/`absorb`.
+    persistent: BTreeMap<u64, String>,
+    /// Slot table, assurance floor and providers, shared by every vault forked from this one.
+    store: Arc<Mutex<KeyStore>>,
 }
 
 impl Drop for KeyVault {
@@ -372,6 +399,11 @@ impl KeyVault {
     }
 
     pub fn clear(&mut self) {
+        let slots: Vec<String> = self.persistent.values().cloned().collect();
+        self.persistent.clear();
+        for slot in slots {
+            self.flush_slot(&slot);
+        }
         self.keys.clear();
         for state in self.nonces.values_mut() {
             state.0.zeroize();
@@ -384,9 +416,13 @@ impl KeyVault {
     /// vault (`par` fork). Tokens this vault does not hold are skipped.
     pub fn split_off(&mut self, key_toks: &[u64], nonce_toks: &[u64]) -> KeyVault {
         let mut out = KeyVault::new();
+        out.store = Arc::clone(&self.store);
         for t in key_toks {
             if let Some(k) = self.keys.remove(t) {
                 out.keys.insert(*t, k);
+                if let Some(slot) = self.persistent.remove(t) {
+                    out.persistent.insert(*t, slot);
+                }
             }
         }
         for t in nonce_toks {
@@ -402,6 +438,100 @@ impl KeyVault {
     pub fn absorb(&mut self, mut other: KeyVault) {
         self.keys.append(&mut other.keys);
         self.nonces.append(&mut other.nonces);
+        self.persistent.append(&mut other.persistent);
+    }
+
+    // ---- v0.19b key store -------------------------------------------------------------
+
+    /// Runs `f` on the shared key store (slot table, floor, providers).
+    pub fn with_store<R>(&self, f: impl FnOnce(&mut KeyStore) -> R) -> R {
+        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    /// `--key-slot <name>=<uri>`: binds a slot and grants the keystore. `EINVAL` bad name or
+    /// URI (including an unknown scheme), `EEXIST` duplicate name.
+    pub fn configure_slot(&mut self, name: &str, uri: &str) -> Result<(), i64> {
+        self.with_store(|s| s.configure_slot(name, uri, None, KeyAssuranceTier::Software))
+    }
+
+    /// `--min-key-tier`: raises the assurance floor (never lowers it).
+    pub fn set_min_tier(&mut self, tier: KeyAssuranceTier) {
+        self.with_store(|s| s.raise_min_tier(tier));
+    }
+
+    /// `--allow-keystore`: grants `Cap<KeyStore>` with no slots configured.
+    pub fn allow_keystore(&mut self) {
+        self.with_store(|s| s.allow());
+    }
+
+    /// `--key-policy <path.json>`.
+    pub fn load_policy_file(&mut self, path: &str) -> Result<(), String> {
+        self.with_store(|s| s.load_policy_file(path))
+    }
+
+    /// Whether a `key_open_*` can reach the store at all (some keystore flag was given).
+    pub fn keystore_granted(&self) -> bool {
+        self.with_store(|s| s.is_granted())
+    }
+
+    /// The origin of the live handle `tok` (`None` when no such handle).
+    pub fn key_origin(&self, tok: u64) -> Option<KeyOrigin> {
+        if !self.keys.contains_key(&tok) {
+            return None;
+        }
+        Some(match self.persistent.get(&tok) {
+            Some(slot) => KeyOrigin::Persistent { slot: slot.clone() },
+            None => KeyOrigin::Ephemeral,
+        })
+    }
+
+    fn flush_slot(&self, slot: &str) {
+        self.with_store(|s| s.flush(slot));
+    }
+
+    /// `key_open_<alg>`: opens `slot` as algorithm `alg` into the new handle `new_tok` and
+    /// returns the public key (empty for symmetric algorithms). Every repeated open mints a
+    /// fresh handle onto the same key. Errors per SEALED_KEYS_v0.19.md section 3.2.
+    pub fn key_open(&mut self, new_tok: u64, alg: u16, slot: &str) -> Result<Vec<u8>, i64> {
+        if self.keys.contains_key(&new_tok) {
+            return Err(17);
+        }
+        let opened = self.with_store(|s| s.open(slot, alg))?;
+        // A provider must hand back what was asked for; anything else is a provider bug.
+        if opened.key.alg_code() != alg {
+            return Err(5);
+        }
+        self.keys.insert(new_tok, opened.key);
+        self.persistent.insert(new_tok, slot.to_string());
+        Ok(opened.public_key)
+    }
+
+    /// Removes the handle `tok` from the vault (zeroizing its RAM copy on drop) and tells the
+    /// provider if it was persistent. Returns what was removed.
+    fn remove_handle(&mut self, tok: u64) -> Option<(VaultKey, Option<String>)> {
+        let key = self.keys.remove(&tok)?;
+        let slot = self.persistent.remove(&tok);
+        if let Some(s) = &slot {
+            self.flush_slot(s);
+        }
+        Some((key, slot))
+    }
+
+    /// `key_release_<alg>/2`: flushes the session handle and zeroizes the RAM copy. A
+    /// persistent slot stays intact (reopenable); an ephemeral key is simply freed. `EINVAL` on
+    /// an algorithm mismatch, `EBADF` for an unknown handle; the handle is gone either way.
+    pub fn release_key(&mut self, tok: u64, expected_alg: u16) -> Result<(), i64> {
+        match self.remove_handle(tok) {
+            Some((k, _)) if k.alg_code() == expected_alg => Ok(()),
+            Some(_) => Err(22),
+            None => Err(9),
+        }
+    }
+
+    /// Unconditionally drops the handle `tok` (engine reclaim of a leaked or abandoned cap).
+    pub fn flush_key(&mut self, tok: u64) {
+        drop(self.remove_handle(tok));
     }
 
     pub fn random_bytes(&mut self, len: i64) -> Result<Vec<u8>, i64> {
@@ -782,9 +912,15 @@ impl KeyVault {
         self.hkdf_mint(src_tok, new_tok, false, salt, info, KEY_ALG_KDF_SECRET)
     }
 
+    /// Legacy `key_destroy_*/1`: on success the key is gone; on failure the cap is handed back
+    /// with the key untouched. A persistent handle cannot be destroyed (`EPERM`, nothing flushed:
+    /// the cap is still live and `key_release_*` is the way to let go of it).
     pub fn destroy_key(&mut self, key_tok: u64, expected_alg: u16) -> Result<(), i64> {
         match self.keys.get(&key_tok) {
             Some(k) if k.alg_code() == expected_alg => {
+                if self.persistent.contains_key(&key_tok) {
+                    return Err(keystore::EPERM);
+                }
                 self.keys.remove(&key_tok);
                 Ok(())
             }
@@ -796,10 +932,14 @@ impl KeyVault {
     /// v0.15 `key_destroy_*/2`: the handle is freed and the key material zeroized (on drop)
     /// whatever the algorithm check says. An algorithm mismatch still reports `EINVAL`, an
     /// unknown handle `EBADF`; neither leaves a key behind.
+    ///
+    /// v0.19b: on a persistent handle the session handle is still flushed and the RAM copy
+    /// zeroized (a handle is never leaked), but the slot is never erased: `EPERM` (1).
     pub fn destroy_key_total(&mut self, key_tok: u64, expected_alg: u16) -> Result<(), i64> {
-        match self.keys.remove(&key_tok) {
-            Some(k) if k.alg_code() == expected_alg => Ok(()),
-            Some(_) => Err(22),
+        match self.remove_handle(key_tok) {
+            Some((k, _)) if k.alg_code() != expected_alg => Err(22),
+            Some((_, Some(_))) => Err(keystore::EPERM),
+            Some((_, None)) => Ok(()),
             None => Err(9),
         }
     }
@@ -1485,6 +1625,128 @@ pub extern "C" fn binaric_rt_key_destroy(key_tok: u64, expected_alg: u16) -> i32
     };
     match guard.destroy_key(key_tok, expected_alg) {
         Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// v0.19b `key_release_<alg>/2`: flushes the handle and zeroizes its RAM copy on every path; a
+/// persistent slot stays intact. Returns 0 or an errno (`EINVAL` algorithm mismatch, `EBADF`).
+#[no_mangle]
+pub extern "C" fn binaric_rt_key_release(key_tok: u64, expected_alg: u16) -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.release_key(key_tok, expected_alg) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// v0.19b `--key-slot <name>=<uri>` for the native ELF: binds a slot (and grants the keystore).
+/// Returns 0 or an errno (`EINVAL` bad name / URI / unknown scheme, `EEXIST` duplicate).
+///
+/// # Safety
+/// Each pointer must be valid for its length when the length is non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_key_configure_slot(
+    name_ptr: *const u8,
+    name_len: usize,
+    uri_ptr: *const u8,
+    uri_len: usize,
+) -> i32 {
+    let (name, uri) = unsafe {
+        (
+            bytes_from_raw(name_ptr, name_len),
+            bytes_from_raw(uri_ptr, uri_len),
+        )
+    };
+    let (Ok(name), Ok(uri)) = (std::str::from_utf8(name), std::str::from_utf8(uri)) else {
+        return 22;
+    };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.configure_slot(name, uri) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}
+
+/// v0.19b `--min-key-tier`: `0` software, `1` hw-sealed, `2` hw-native. Raises the floor only.
+#[no_mangle]
+pub extern "C" fn binaric_rt_key_set_min_tier(tier: u32) -> i32 {
+    let Some(t) = KeyAssuranceTier::from_u32(tier) else {
+        return 22;
+    };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    guard.set_min_tier(t);
+    0
+}
+
+/// v0.19b `--allow-keystore`.
+#[no_mangle]
+pub extern "C" fn binaric_rt_key_allow_keystore() -> i32 {
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    guard.allow_keystore();
+    0
+}
+
+/// v0.19b `--key-policy <path.json>` for the native ELF. 0 on success; otherwise `EINVAL` and a
+/// diagnostic in `msg_out` / `msg_len` (free with [`binaric_rt_free`]).
+///
+/// # Safety
+/// `path_ptr` valid for `path_len` bytes; `msg_out` / `msg_len` writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_key_load_policy(
+    path_ptr: *const u8,
+    path_len: usize,
+    msg_out: *mut *mut u8,
+    msg_len: *mut usize,
+) -> i32 {
+    let path = unsafe { bytes_from_raw(path_ptr, path_len) };
+    let Ok(path) = std::str::from_utf8(path) else {
+        return 22;
+    };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.load_policy_file(path) {
+        Ok(()) => 0,
+        Err(msg) => {
+            unsafe { write_out_buf(msg.as_bytes(), msg_out, msg_len) };
+            22
+        }
+    }
+}
+
+/// v0.19b `key_open_<alg>`: opens slot `slot` as algorithm `alg` into the new handle `tok`.
+/// The public key (asymmetric algorithms) is returned through `pk_out` / `pk_len`. Returns 0 or
+/// an errno (2 unknown slot, 5 I/O, 13 denied, 22 malformed, 38 backend unavailable).
+///
+/// # Safety
+/// `slot_ptr` valid for `slot_len` bytes; `pk_out` / `pk_len` writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_key_open(
+    alg: u16,
+    tok: u64,
+    slot_ptr: *const u8,
+    slot_len: usize,
+    pk_out: *mut *mut u8,
+    pk_len: *mut usize,
+) -> i32 {
+    let slot = unsafe { bytes_from_raw(slot_ptr, slot_len) };
+    let Ok(slot) = std::str::from_utf8(slot) else {
+        return 22;
+    };
+    let Ok(mut guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.key_open(tok, alg, slot) {
+        Ok(pk) => unsafe { write_out_buf(&pk, pk_out, pk_len) },
         Err(e) => e as i32,
     }
 }

@@ -75,7 +75,11 @@ fn free_port() -> u16 {
 fn connect_with_retry(port: u16) -> TcpStream {
     for _ in 0..400 {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-            return s;
+            // Guard against a loopback TCP self-connect onto the not-yet-bound port.
+            if s.local_addr().map(|a| a.port()).ok() != Some(port) {
+                return s;
+            }
+            drop(s);
         }
         thread::sleep(Duration::from_millis(15));
     }

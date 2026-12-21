@@ -308,9 +308,9 @@ fn contract_table_ids_laws_effects_and_wire_ops() {
         BedrockId::GzipDecompress.output_types(),
         vec![Type::Bool, Type::Bytes, Type::I64]
     );
-    // Wire ops 0..=136 are unchanged; 141 is v0.17 (phase30), 142..=143 are v0.18 (phase32), and 163 is unknown (144..=162 are v0.19a, phase34).
+    // Wire ops 0..=136 are unchanged; 141 is v0.17 (phase30), 142..=143 are v0.18 (phase32), and 179 is unknown (163..=178 are v0.19b, phase35) (144..=162 are v0.19a, phase34).
     assert!(BedrockExtOp::from_u8(136).is_some());
-    assert!(BedrockExtOp::from_u8(163).is_none());
+    assert!(BedrockExtOp::from_u8(179).is_none());
 }
 
 #[test]
@@ -961,6 +961,14 @@ fn connect_with_retry(port: u16) -> (TcpStream, u16) {
     for _ in 0..400 {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
             let local = s.local_addr().unwrap().port();
+            // Retrying a loopback connect to a not-yet-bound ephemeral port can make the kernel
+            // pick that same port as the source: a TCP self-connect (simultaneous open) that
+            // "succeeds" and then steals the port from the program's listener. Drop and retry.
+            if local == port {
+                drop(s);
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             return (s, local);
         }
         std::thread::sleep(Duration::from_millis(25));

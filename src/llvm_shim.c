@@ -243,6 +243,19 @@ extern void binaric_entry(int64_t *args_i64, const void **args_str, int64_t *out
 #define BINARIC_RES_KEY_HMAC_SHA512 33
 #define BINARIC_RES_KEY_MLKEM1024 34
 #define BINARIC_RES_KEY_KDF_SECRET 35
+#define BINARIC_RES_KEYSTORE 36
+
+/* v0.19b: set once any --key-slot / --key-policy / --allow-keystore host flag was parsed. The
+ * generated main refuses to start a program whose entry wants (cap keystore) otherwise. */
+static int g_keystore_granted = 0;
+int binaric_keystore_granted(void) { return g_keystore_granted; }
+
+/* Key resource code of a KeyAlg wire parameter, or -1 when out of range. */
+static __attribute__((unused)) int binaric_key_res_of_alg(int64_t alg) {
+    if (alg >= 0 && alg <= 3) { return BINARIC_RES_KEY_MLDSA87 + (int)alg; }
+    if (alg >= 4 && alg <= 7) { return BINARIC_RES_KEY_HMAC_SHA384 + (int)(alg - 4); }
+    return -1;
+}
 
 /* KeyAlg wire parameter of a key resource code, or -1 when `res` is not a key. */
 static __attribute__((unused)) int binaric_key_alg_of_res(int64_t res) {
@@ -288,6 +301,12 @@ extern int32_t binaric_rt_mlkem1024_decap(uint64_t key_tok, uint64_t new_tok, co
 extern int32_t binaric_rt_hkdf_derive(uint32_t kind, uint64_t src_tok, uint64_t new_tok, const uint8_t *salt_ptr, size_t salt_len, const uint8_t *info_ptr, size_t info_len);
 extern int32_t binaric_rt_key_destroy(uint64_t key_tok, uint16_t expected_alg);
 extern int32_t binaric_rt_key_destroy_total(uint64_t key_tok, uint16_t expected_alg);
+extern int32_t binaric_rt_key_release(uint64_t key_tok, uint16_t expected_alg);
+extern int32_t binaric_rt_key_configure_slot(const uint8_t *name_ptr, size_t name_len, const uint8_t *uri_ptr, size_t uri_len);
+extern int32_t binaric_rt_key_set_min_tier(uint32_t tier);
+extern int32_t binaric_rt_key_allow_keystore(void);
+extern int32_t binaric_rt_key_load_policy(const uint8_t *path_ptr, size_t path_len, uint8_t **msg_out, size_t *msg_len);
+extern int32_t binaric_rt_key_open(uint16_t alg, uint64_t tok, const uint8_t *slot_ptr, size_t slot_len, uint8_t **pk_out, size_t *pk_len);
 extern int32_t binaric_rt_tls_connect(uint64_t tok, int32_t fd, const uint8_t *sni_ptr, size_t sni_len);
 extern int32_t binaric_rt_tls_accept(uint64_t tok, int32_t fd);
 extern int32_t binaric_rt_tls_read(uint64_t tok, int32_t fd, int64_t max_len, uint8_t **out_ptr, size_t *out_len);
@@ -3544,6 +3563,60 @@ int64_t binaric_crypto_hkdf_derive(int64_t kind, int64_t stok, const BinaricByte
     return stok;
 }
 
+/* ---- v0.19b Cap<KeyStore>: key_open_<alg> / key_release_<alg>/2 --------------------------- */
+
+int64_t binaric_crypto_key_open(int64_t alg, int64_t stok, const BinaricBytes *slot, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_KEYSTORE, stok);
+    int res = binaric_key_res_of_alg(alg);
+    int asym = (alg == 0 || alg == 1 || alg == 6);
+    if (res < 0 || (slot && slot->len < 0)) {
+        *out_sum = asym ? binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, 22) : binaric_make_mint_sum(0, 0, 0, 0, 22);
+        return stok;
+    }
+    size_t slot_len = 0u;
+    const uint8_t *slot_ptr = binaric_crypto_bytes_ptr(slot, &slot_len);
+    int64_t ktok = binaric_cap_mint_derived(res, -1, NULL);
+    if (ktok < 0) {
+        *out_sum = asym ? binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, 12) : binaric_make_mint_sum(0, 0, 0, 0, 12);
+        return stok;
+    }
+    uint8_t *pk_raw = NULL;
+    size_t pk_len = 0u;
+    int32_t rc = binaric_rt_key_open((uint16_t)alg, (uint64_t)ktok, slot_ptr, slot_len, &pk_raw, &pk_len);
+    if (rc != 0) {
+        binaric_cap_release_slot(res, ktok);
+        if (pk_raw) { binaric_rt_free(pk_raw, pk_len); }
+        *out_sum = asym ? binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, (int64_t)rc) : binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
+        return stok;
+    }
+    int copy_err = 0;
+    const BinaricBytes *pk = binaric_bytes_from_rt_buf(pk_raw, pk_len, &copy_err);
+    if (copy_err != 0) {
+        (void)binaric_rt_key_release((uint64_t)ktok, (uint16_t)alg);
+        binaric_cap_release_slot(res, ktok);
+        *out_sum = asym ? binaric_make_mint_pk_sum(0, 0, &g_empty_bytes, (int64_t)copy_err) : binaric_make_mint_sum(0, 0, 0, 0, (int64_t)copy_err);
+        return stok;
+    }
+    *out_sum = asym ? binaric_make_mint_pk_sum(1, ktok, pk, 0) : binaric_make_mint_sum(1, ktok, 0, 0, 0);
+    return stok;
+}
+
+/* key_release_<alg>/2: flush the session handle and zeroize the RAM copy on every path; a
+ * persistent slot stays reopenable. Returns the errno (0 = ok). */
+int64_t binaric_crypto_key_release(int64_t res, int64_t cap) {
+    pthread_mutex_lock(&g_cap_mu);
+    int idx = binaric_cap_find_locked((int)res, cap);
+    if (idx < 0) {
+        pthread_mutex_unlock(&g_cap_mu);
+        binaric_cap_abort_violation((int)res, cap);
+    }
+    g_caps[idx].alive = 0;
+    pthread_mutex_unlock(&g_cap_mu);
+    int alg = binaric_key_alg_of_res(res);
+    if (alg < 0) { return 22; }
+    return (int64_t)binaric_rt_key_release((uint64_t)cap, (uint16_t)alg);
+}
+
 static int binaric_tls_link(int64_t ctok, int64_t ttok) {
     pthread_mutex_lock(&g_cap_mu);
     int cidx = binaric_cap_find_locked(BINARIC_RES_CONN, ctok);
@@ -4092,6 +4165,10 @@ static void binaric_print_cli_help(const char *prog, int has_args_cap, const cha
     printf("  --mono-ns <ns>          Pin monotonic clock in ns (env: BINARIC_MONO_NS)\n");
     printf("  --secret <K=V>          Define secret K (env: BINARIC_SECRET_<K>), repeatable\n");
     printf("  --trace-out <path>      Append trace JSONL records to path (env: BINARIC_TRACE_OUT)\n");
+    printf("  --key-slot <name>=<uri> Bind a Cap<KeyStore> slot (software://ephemeral/<label> or file://<path>), repeatable\n");
+    printf("  --key-policy <path>     Key-slot manifest JSON (slots, algorithms, optional min_key_tier)\n");
+    printf("  --min-key-tier <tier>   Minimum key assurance: software (default), hw-sealed or hw-native\n");
+    printf("  --allow-keystore        Grant Cap<KeyStore> with no slots configured\n");
     printf("  --                      Stop parsing host options; pass remaining args verbatim\n");
     if (has_args_cap) {
         printf("  --binaric-help          Show this host option help and exit\n");
@@ -4228,6 +4305,74 @@ int binaric_parse_cli(
                 int rc = setenv(ekey, eq + 1, 1);
                 free(ekey);
                 if (rc != 0) { goto cli_oom; }
+                continue;
+            }
+            if (strcmp(arg, "--allow-keystore") == 0) {
+#ifdef BINARIC_ENABLE_CRYPTO_RT
+                (void)binaric_rt_key_allow_keystore();
+                g_keystore_granted = 1;
+                continue;
+#else
+                fprintf(stderr, "--allow-keystore: this program was built without the crypto runtime\n");
+                goto cli_err;
+#endif
+            }
+            if (binaric_match_flag(argc, argv, &i, "--key-slot", &val, &missing)) {
+                const char *eq = (missing || !val) ? NULL : strchr(val, '=');
+                if (!eq || eq == val || eq[1] == '\0') {
+                    fprintf(stderr, "invalid --key-slot (expected <name>=<uri>)\n");
+                    goto cli_err;
+                }
+#ifdef BINARIC_ENABLE_CRYPTO_RT
+                int32_t krc = binaric_rt_key_configure_slot((const uint8_t *)val, (size_t)(eq - val), (const uint8_t *)(eq + 1), strlen(eq + 1));
+                if (krc != 0) {
+                    fprintf(stderr, "--key-slot %s: rejected (errno %d: invalid slot name, malformed uri, unknown uri scheme or duplicate slot)\n", val, (int)krc);
+                    goto cli_err;
+                }
+                g_keystore_granted = 1;
+                continue;
+#else
+                fprintf(stderr, "--key-slot: this program was built without the crypto runtime\n");
+                goto cli_err;
+#endif
+            }
+            if (binaric_match_flag(argc, argv, &i, "--key-policy", &val, &missing)) {
+                if (missing || val[0] == '\0') {
+                    fprintf(stderr, "--key-policy requires a non-empty JSON path\n");
+                    goto cli_err;
+                }
+#ifdef BINARIC_ENABLE_CRYPTO_RT
+                uint8_t *kmsg = NULL;
+                size_t kmsg_len = 0u;
+                int32_t krc = binaric_rt_key_load_policy((const uint8_t *)val, strlen(val), &kmsg, &kmsg_len);
+                if (krc != 0) {
+                    if (kmsg) {
+                        fprintf(stderr, "--key-policy %s: %.*s\n", val, (int)kmsg_len, (const char *)kmsg);
+                        binaric_rt_free(kmsg, kmsg_len);
+                    } else {
+                        fprintf(stderr, "--key-policy %s: rejected (errno %d)\n", val, (int)krc);
+                    }
+                    goto cli_err;
+                }
+                g_keystore_granted = 1;
+                continue;
+#else
+                fprintf(stderr, "--key-policy: this program was built without the crypto runtime\n");
+                goto cli_err;
+#endif
+            }
+            if (binaric_match_flag(argc, argv, &i, "--min-key-tier", &val, &missing)) {
+                uint32_t tier = 99u;
+                if (!missing && strcmp(val, "software") == 0) { tier = 0u; }
+                else if (!missing && strcmp(val, "hw-sealed") == 0) { tier = 1u; }
+                else if (!missing && strcmp(val, "hw-native") == 0) { tier = 2u; }
+                if (tier == 99u) {
+                    fprintf(stderr, "--min-key-tier requires software, hw-sealed or hw-native\n");
+                    goto cli_err;
+                }
+#ifdef BINARIC_ENABLE_CRYPTO_RT
+                (void)binaric_rt_key_set_min_tier(tier);
+#endif
                 continue;
             }
             if (binaric_match_flag(argc, argv, &i, "--trace-out", &val, &missing)) {

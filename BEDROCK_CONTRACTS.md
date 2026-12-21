@@ -513,6 +513,40 @@ Strictly additive: no existing contract id, signature, hash, `KeyAlg` wire param
 
 Resource names: `key:hmac_sha384`, `key:hmac_sha512`, `key:ml_kem_1024`, `key:kdf_secret` (hyphen and run-together aliases accepted on input). Raw secret keys and shared secrets never become `Bytes`; only digests, MAC tags, the ML-KEM `ek` and `ct` do. Engines: interp and BIRC share `interp::eval_v019a_bedrock`; LLVM links `libbinaric_crypto_rt.a` (pure-Rust `fips203`, `hkdf`, `sha2`, `hmac`); the `no_std` VM validates every op, serves `sha384`/`sha512` through `EmbedHost`, and answers `ENOSYS` for the keyed ops. The `hkdf` crate does not zeroize its internal PRK.
 
+#### v0.19b as implemented (ops `163..=178`, `V019B_BEDROCKS`)
+
+Strictly additive (nothing in `0..=162` changes; `HASH_FORMAT_VERSION` unchanged). All 16 are `CRYPTO`. `ResourceId::KeyStore` is `CapWire::Simple(28)`, S-expr `(cap keystore)`, linear, default-deny (granted only by `--key-slot`, `--key-policy` or `--allow-keystore`; `--min-key-tier` alone grants nothing).
+
+| Contract | Ops | Signature | Law |
+| :--- | :-: | :--- | :--- |
+| `binaric.crypto.key_open_<alg>/1` | 163-170 (`ml_dsa_87`, `ed25519`, `aes_256_gcm`, `hmac_sha256`, `hmac_sha384`, `hmac_sha512`, `ml_kem_1024`, `kdf_secret`) | `(Cap<KeyStore>, Str slot) -> (Cap<KeyStore>, Sum[(Cap<Key<alg>>[, Bytes pk]),(I64 errno)])`; `pk` only for `ml_dsa_87`, `ed25519`, `ml_kem_1024` | `MintDerived` |
+| `binaric.crypto.key_release_<alg>/2` | 171-178 | `(Cap<Key<alg>>) -> (Bool, I64)`; always `(true, 0)` | `DestroyTotal` |
+
+Open errors: `13` (EACCES) keystore not granted, alg mismatch with the slot's bound alg, or provider tier below `max(global floor, slot floor)`; `22` (EINVAL) slot name outside `[A-Za-z0-9._-]{1,64}` or bad key material; `2` (ENOENT) slot name not configured; `5` (EIO) any `file://` I/O error; `38` (ENOSYS) provider unavailable (`tpm2://`, `tpm2+swtpm://`, `pkcs11://`, `enclave://`, `kms://` until Phase 19c and later). Configuration errors: unknown scheme `22`, duplicate slot name `17` (EEXIST).
+
+Providers: `file://<path>` and `software://ephemeral/<label>` (tier `software`). `software://ephemeral/<label>` yields a stable key per label within a process; the first open binds the alg and a different alg later gives `13`.
+
+`file://` key material: ASCII whitespace (space, tab, CR, LF) is trimmed from both ends; if what remains is non-empty, even-length and all hex digits it is hex-decoded, otherwise the file bytes are used raw and untrimmed (so a raw seed that happens to consist only of hex digit bytes is read as hex). Required decoded length: 32 B for `ml_dsa_87` (xi), `ed25519`, `aes_256_gcm`, `hmac_sha256`; 48 B `hmac_sha384`; 64 B `hmac_sha512` and `ml_kem_1024` (`d||z`); 32..=64 B `kdf_secret`. Files over 1024 B, directories and special files are `22`; symlinks are followed.
+
+Handle origin: a handle minted by `key_open_*` is persistent. Legacy `key_destroy_<alg>/1` on it returns `EPERM` (1) and hands the cap back unchanged; `key_destroy_<alg>/2` and `key_release_<alg>/2` both consume and zeroize the session handle and keep the slot (`destroy/2` returns `(false, 1)`, `release/2` returns `(true, 0)`). Persistent handles move with their keys across `par` / `spawn` workers.
+
+`--key-policy <path.json>` (at most 1 MiB, unknown fields rejected):
+
+```json
+{
+  "min_key_tier": "software | hw-sealed | hw-native",   // optional global floor (raise-only)
+  "slots": [
+    { "name": "k", "uri": "file:///etc/keys/k.key",     // name rule above; scheme must be registered
+      "alg": "hmac_sha384",                              // required; KeyAlg names as in key_open_<alg>
+      "tier": "software" }                               // optional per-slot floor
+  ]
+}
+```
+
+The effective floor for an open is the maximum of `--min-key-tier`, the policy's `min_key_tier` and the slot's `tier`. Validation is up front, so a rejected manifest leaves the store untouched; duplicate slot names are rejected. `--key-slot <name>=<uri>` (repeatable) binds a slot with no declared alg.
+
+`--profile cnsa-2.0` (`run`, `bundle verify`, `cloud audit`, `project check`) audits the whole call closure and admits a `binaric.crypto.*` contract only if it belongs to a CNSA 2.0 family (SHA-384/512, HMAC-SHA-384/512, ML-DSA-87, ML-KEM-1024, `kdf_secret` / HKDF-SHA-384/512, AES-256-GCM, `random_bytes`) and names no legacy primitive; every other crypto contract is rejected (an allowlist, so a future non-CNSA algorithm fails closed). Today that rejects 15 contracts: `sha256`, and for each of `ed25519` and `hmac_sha256` keygen, sign, verify, legacy destroy, `destroy/2`, `key_open`, `key_release`. Non-crypto contracts (including `tls_*`, governed by host rustls policy) are out of scope. The diagnostic names each contract and the calling subgraph. The `no_std` VM decodes ops `163..=178` and answers `ENOSYS` (`key_release_*` still consumes the cap). Engines: interp and BIRC share `interp::eval_v019b_bedrock`; LLVM links `libbinaric_crypto_rt.a` and its shim parses the same key flags.
+
 ---
 
 ## 6. Concurrency and Accelerators

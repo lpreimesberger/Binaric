@@ -646,6 +646,24 @@ pub trait HostEnv {
     ) -> (bool, i64) {
         (false, 38)
     }
+    /// v0.19b `key_open_<alg>`: opens the configured slot `slot` as algorithm `alg` into the
+    /// new handle `new_tok`; `(ok, public key (asymmetric algs, else empty), errno)`. Errno per
+    /// SEALED_KEYS_v0.19.md section 3.2. Default: `ENOSYS`.
+    fn crypto_key_open(
+        &mut self,
+        _store_tok: u64,
+        _new_tok: u64,
+        _alg: KeyAlg,
+        _slot: &str,
+    ) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), 38)
+    }
+    /// v0.19b `key_release_<alg>/2`: flushes the session handle and zeroizes the RAM copy of
+    /// `tok`; a persistent slot stays reopenable. `(true, 0)` for both origins. The engine drops
+    /// the cap whatever this returns. Default: the total destroy of the key.
+    fn crypto_key_release(&mut self, alg: KeyAlg, tok: u64) -> (bool, i64) {
+        self.cap_close_total(ResourceId::Key(alg), tok)
+    }
     /// `par` fork (v0.9a): a child host owning the host-side state behind exactly `caps`,
     /// moved out of `self`, for a branch that may run on another thread. `None` means this
     /// host cannot fork (now); the engine then runs the branches sequentially on `self`.
@@ -3214,6 +3232,28 @@ impl HostEnv for RecordingHost {
         })
     }
 
+    fn crypto_key_open(
+        &mut self,
+        _store_tok: u64,
+        new_tok: u64,
+        alg: KeyAlg,
+        slot: &str,
+    ) -> (bool, Vec<u8>, i64) {
+        match self
+            .crypto_vault
+            .0
+            .key_open(new_tok, alg.wire_param(), slot)
+        {
+            Ok(pk) => (true, pk, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_key_release(&mut self, alg: KeyAlg, tok: u64) -> (bool, i64) {
+        self.closed_tokens.push((ResourceId::Key(alg), tok));
+        host_unit(self.crypto_vault.0.release_key(tok, alg.wire_param()))
+    }
+
     // v0.9b channels, sequential: this host never forks, so the calling thread is the only
     // runnable one and a receive that would block can never be woken (`EDEADLK`).
 
@@ -3691,8 +3731,8 @@ impl HostEnv for RecordingHost {
                         self.vnet_pending.remove(&tok);
                     }
                 }
-                ResourceId::Key(alg) => {
-                    let _ = self.crypto_vault.0.destroy_key(tok, alg.wire_param());
+                ResourceId::Key(_) => {
+                    self.crypto_vault.0.flush_key(tok);
                 }
                 _ => {}
             }
@@ -6924,6 +6964,69 @@ fn eval_bedrock_call(
         | BedrockId::HkdfSha384DeriveHmacSha384
         | BedrockId::HkdfSha512DeriveHmacSha512
         | BedrockId::HkdfSha384DeriveKdfSecret => eval_v019a_bedrock(id, inputs, host, tracker),
+        BedrockId::KeyOpen(_) | BedrockId::KeyRelease(_) => {
+            eval_v019b_bedrock(id, inputs, host, tracker)
+        }
+    }
+}
+
+/// The v0.19b (`Cap<KeyStore>`) bedrocks `key_open_<alg>` / `key_release_<alg>/2`, shared by the
+/// interpreter and the BIRC VM so the two engines cannot disagree.
+pub fn eval_v019b_bedrock(
+    id: BedrockId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let name = id.name();
+    match id {
+        BedrockId::KeyOpen(alg) => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 2 inputs, got {}",
+                    inputs.len()
+                )));
+            }
+            let stok = extract_cap(&inputs[0], ResourceId::KeyStore, name)?;
+            tracker.require_live(ResourceId::KeyStore, stok)?;
+            let slot = extract_str(&inputs[1], name, 1)?;
+            let ktok = tracker.alloc_id();
+            let (ok, pk, err) = host.crypto_key_open(stok, ktok, alg, slot);
+            let child_res = ResourceId::Key(alg);
+            if ok {
+                tracker.mint_live(child_res.clone(), ktok);
+            }
+            let sum = if alg.is_asymmetric() {
+                make_mint_pk_sum(child_res, ok, ktok, pk, err)
+            } else {
+                make_mint_sum(child_res, ok, ktok, None, err)
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::KeyStore,
+                    token_id: stok,
+                },
+                sum,
+            ])
+        }
+        BedrockId::KeyRelease(alg) => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 1 input, got {}",
+                    inputs.len()
+                )));
+            }
+            let res = ResourceId::Key(alg);
+            let tok = extract_cap(&inputs[0], res.clone(), name)?;
+            tracker.require_live(res.clone(), tok)?;
+            let (ok, err) = host.crypto_key_release(alg, tok);
+            tracker.destroy_live(res, tok)?;
+            Ok(vec![Value::Bool(ok), Value::I64(err)])
+        }
+        other => Err(InterpError::RuntimeError(format!(
+            "{} is not a v0.19b bedrock",
+            other.name()
+        ))),
     }
 }
 

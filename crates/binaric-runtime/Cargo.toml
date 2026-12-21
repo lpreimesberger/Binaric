@@ -11,4 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 binaric = { path = "../.." }
+binaric-crypto-rt = { path = "../binaric-crypto-rt" }
 serde_json = "1"

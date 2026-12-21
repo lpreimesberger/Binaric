@@ -433,6 +433,94 @@ pub fn check_policy(
     Ok(())
 }
 
+/// `--profile`: a static crypto-hygiene gate over the transitive CBOM (SEALED_KEYS_v0.19.md 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CryptoProfile {
+    /// No algorithm restriction.
+    #[default]
+    Default,
+    /// CNSA 2.0: admit only CNSA 2.0 crypto contracts; rejects `sha256`, `hmac_sha256`, `ed25519` and
+    /// any other non-CNSA crypto family ([`BedrockId::cnsa2_rejects`]).
+    Cnsa2,
+}
+
+impl CryptoProfile {
+    /// Parses a `--profile` value: `default` or `cnsa-2.0`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "default" => Ok(Self::Default),
+            "cnsa-2.0" => Ok(Self::Cnsa2),
+            other => Err(format!(
+                "unknown --profile '{other}' (expected default or cnsa-2.0)"
+            )),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Cnsa2 => "cnsa-2.0",
+        }
+    }
+}
+
+/// Checks a CBOM against `profile`. Under `cnsa-2.0` every rejected contract in the transitive
+/// closure is reported once, with the subgraph(s) that call it (name, else the first 12 hex
+/// digits of the hash).
+pub fn check_crypto_profile(cbom: &CloudCbom, profile: CryptoProfile) -> Result<(), String> {
+    if profile == CryptoProfile::Default {
+        return Ok(());
+    }
+    let mut offenders: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    for sg in &cbom.subgraphs {
+        for call in &sg.bedrock_calls {
+            let Some(id) = BedrockId::ALL.iter().find(|id| id.name() == call) else {
+                continue;
+            };
+            if id.cnsa2_rejects() {
+                let hex = sg.hash.to_hex();
+                let label = sg.name.clone().unwrap_or_else(|| hex[..12].to_string());
+                offenders
+                    .entry(id.contract_id())
+                    .or_default()
+                    .insert(format!("{label} (#{})", &hex[..12]));
+            }
+        }
+    }
+    if offenders.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = offenders
+        .iter()
+        .map(|(cid, callers)| {
+            format!(
+                "  {cid} called by {}",
+                callers.iter().cloned().collect::<Vec<_>>().join(", ")
+            )
+        })
+        .collect();
+    Err(format!(
+        "profile cnsa-2.0 violation: {} rejected contract(s) (CNSA 2.0 admits only sha384/512, hmac_sha384/512, ml_dsa_87, ml_kem_1024, kdf_secret/hkdf, aes_256_gcm and random_bytes):\n{}",
+        lines.len(),
+        lines.join("\n")
+    ))
+}
+
+/// Audits `root` (and its whole call closure through `resolver`) against `profile`.
+pub fn enforce_crypto_profile(
+    root: &CommittedProgram,
+    root_name: Option<&str>,
+    resolver: &dyn SubgraphResolver,
+    known_names: Option<&BTreeMap<SubgraphHash, String>>,
+    profile: CryptoProfile,
+) -> Result<(), String> {
+    if profile == CryptoProfile::Default {
+        return Ok(());
+    }
+    let cbom = audit_cloud_function(root, root_name, resolver, known_names)?;
+    check_crypto_profile(&cbom, profile)
+}
+
 pub fn init_cloud_demo_store(store: &Store) -> Result<CloudDemoHashes, String> {
     // 1. auth_check: [secret] ONLY
     let auth_src = r#"(program [secret] ((%sec (cap secret)) (%provided str)) -> ((cap secret) bool)

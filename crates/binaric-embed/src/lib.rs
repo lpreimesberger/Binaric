@@ -309,6 +309,13 @@ pub const OP_ARGS_GET: u8 = 143;
 pub const OP_V019A_FIRST: u8 = 144;
 /// Last v0.19a op (inclusive).
 pub const OP_V019A_LAST: u8 = 162;
+/// v0.19b `key_open_<alg>` (`163..=170`, `KeyAlg` order) and `key_release_<alg>/2`
+/// (`171..=178`). This VM validates them (arity, effect, sum shapes); `key_open_*` answers
+/// `ENOSYS` (38) with the cap handed back and `key_release_*` frees the cap and returns
+/// `(false, ENOSYS)`. It never holds key material.
+pub const OP_V019B_FIRST: u8 = 163;
+/// Last v0.19b op (inclusive).
+pub const OP_V019B_LAST: u8 = 178;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -372,6 +379,8 @@ pub enum ResourceId {
     Child,
     /// Read-only program arguments (v0.18; simple wire code 27).
     Args,
+    /// Host-configured named key slots (v0.19b; simple wire code 28).
+    KeyStore,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -434,6 +443,7 @@ impl ResourceId {
             25 => Ok(Self::Proc),
             26 => Ok(Self::Child),
             27 => Ok(Self::Args),
+            28 => Ok(Self::KeyStore),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -5773,9 +5783,41 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_CRYPTO,
             sum: ExtSumSpec::Open(v019a_key(op_byte)),
         },
+        // key_open_<alg>: `(Cap<KeyStore>, Str) -> (Cap<KeyStore>, Sum[(Cap<Key> [, Bytes]), (I64)])`.
+        OP_V019B_FIRST..=170 => BedrockExtSpec {
+            in_len: 2,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: if matches!(op_byte, 163 | 164 | 169) {
+                ExtSumSpec::OpenWithBytes(v019b_key(op_byte))
+            } else {
+                ExtSumSpec::Open(v019b_key(op_byte))
+            },
+        },
+        // key_release_<alg>/2: `(Cap<Key>) -> (Bool, I64)`.
+        171..=OP_V019B_LAST => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
+}
+
+/// The key resource a v0.19b op opens or releases (`KeyAlg` order, repeated for release).
+const fn v019b_key(op_byte: u8) -> ResourceId {
+    ResourceId::Key(match (op_byte - OP_V019B_FIRST) % 8 {
+        0 => KeyAlg::MlDsa87,
+        1 => KeyAlg::Ed25519,
+        2 => KeyAlg::Aes256Gcm,
+        3 => KeyAlg::HmacSha256,
+        4 => KeyAlg::HmacSha384,
+        5 => KeyAlg::HmacSha512,
+        6 => KeyAlg::MlKem1024,
+        _ => KeyAlg::KdfSecret,
+    })
 }
 
 /// The key resource a v0.19a op mints (keygen / hkdf) or operates on (sign / verify / destroy).
@@ -8950,6 +8992,57 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                         },
                     )?;
                 }
+            }
+        }
+        OP_V019B_FIRST..=OP_V019B_LAST => {
+            // The VM holds no key material: `key_open_*` answers `ENOSYS` with the store cap
+            // handed back; `key_release_*` frees the key cap and reports `ENOSYS`.
+            if op_byte <= 170 {
+                let tok = read_cap_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    in_regs[0],
+                    ResourceId::KeyStore,
+                    pc_u32,
+                )?;
+                ledger.require_live(ResourceId::KeyStore, tok)?;
+                let field_off = scratch.alloc_sum_fields(&[SlotVal::I64(ERRNO_ENOSYS)], pc_u32)?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[0],
+                    SlotVal::Cap {
+                        resource: ResourceId::KeyStore,
+                        token_id: tok,
+                    },
+                )?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[1],
+                    SlotVal::Sum {
+                        sum_idx: meta_a as u16,
+                        tag: 1,
+                        field_off,
+                        field_len: 1,
+                    },
+                )?;
+            } else {
+                let res = v019b_key(op_byte);
+                let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+                ledger.require_live(res, tok)?;
+                ledger.destroy_live(res, tok)?;
+                write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(false))?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[1],
+                    SlotVal::I64(ERRNO_ENOSYS),
+                )?;
             }
         }
         OP_FS_STAT_V2 => {

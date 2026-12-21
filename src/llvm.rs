@@ -2063,6 +2063,49 @@ fn lower_region(
                     let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
                     vec![cap_reg, sum_reg]
                 }
+                // v0.19b `key_open_<alg>`: `(Cap<KeyStore>, Str slot) -> (Cap<KeyStore>, Sum)`.
+                BedrockId::KeyOpen(alg) => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "{} expected 2 inputs, got {}",
+                            bedrock.name(),
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_key_open(i64 {}, i64 {}, ptr {}, ptr %bx{id}_sum)",
+                        alg.wire_param(),
+                        inputs[0],
+                        inputs[1]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                // v0.19b `key_release_<alg>/2`: same shape as a total destroy.
+                BedrockId::KeyRelease(alg) => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "{} expected 1 input, got {}",
+                            bedrock.name(),
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let rcode = res_code(ResourceId::Key(*alg));
+                    let ok_reg = format!("%n{id}_0");
+                    let err_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {err_reg} = call i64 @binaric_crypto_key_release(i64 {rcode}, i64 {})",
+                        inputs[0]
+                    );
+                    let _ = writeln!(out, "  {ok_reg} = icmp eq i64 {err_reg}, 0");
+                    vec![ok_reg, err_reg]
+                }
                 BedrockId::TlsConnect => {
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
@@ -2953,6 +2996,7 @@ fn lower_function(
                 | BedrockId::HkdfSha384DeriveHmacSha384
                 | BedrockId::HkdfSha512DeriveHmacSha512
                 | BedrockId::HkdfSha384DeriveKdfSecret
+                | BedrockId::KeyOpen(_)
                 | BedrockId::TlsConnect
                 | BedrockId::TlsAccept
                 | BedrockId::ChanNew
@@ -3265,6 +3309,8 @@ fn is_crypto_bedrock(b: BedrockId) -> bool {
             | BedrockId::HkdfSha384DeriveHmacSha384
             | BedrockId::HkdfSha512DeriveHmacSha512
             | BedrockId::HkdfSha384DeriveKdfSecret
+            | BedrockId::KeyOpen(_)
+            | BedrockId::KeyRelease(_)
             | BedrockId::TlsConnect
             | BedrockId::TlsAccept
             | BedrockId::TlsRead
@@ -4252,6 +4298,11 @@ pub fn emit_llvm_module_with_options(
             ir_text,
             "declare i64 @binaric_crypto_hkdf_derive(i64, i64, ptr, ptr, ptr)"
         );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_key_open(i64, i64, ptr, ptr)"
+        );
+        let _ = writeln!(ir_text, "declare i64 @binaric_crypto_key_release(i64, i64)");
         let _ = writeln!(ir_text, "declare i64 @binaric_tls_connect(i64, ptr, ptr)");
         let _ = writeln!(ir_text, "declare i64 @binaric_tls_accept(i64, ptr)");
         let _ = writeln!(
@@ -4354,6 +4405,7 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Key(KeyAlg::HmacSha512) => 33,
         ResourceId::Key(KeyAlg::MlKem1024) => 34,
         ResourceId::Key(KeyAlg::KdfSecret) => 35,
+        ResourceId::KeyStore => 36,
         // Unreachable in practice: emission rejects hardware caps up front.
         ResourceId::Pin(n)
         | ResourceId::Pwm(n)
@@ -4727,6 +4779,18 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
             }
             Type::Cap(_) => {
                 let tok = next_token;
+                if matches!(ty, Type::Cap(ResourceId::KeyStore)) {
+                    // v0.19b: default-deny. Only --key-slot / --key-policy / --allow-keystore
+                    // (parsed above) grant the key store.
+                    let _ = writeln!(c, "    if (!binaric_keystore_granted()) {{");
+                    let _ = writeln!(
+                        c,
+                        "        fprintf(stderr, \"permission denied: this program requires (cap keystore); pass --key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore\\n\");"
+                    );
+                    let _ = writeln!(c, "        free((void *)pos_argv);");
+                    let _ = writeln!(c, "        return 1;");
+                    let _ = writeln!(c, "    }}");
+                }
                 collect_c_minted_caps(ty, &mut next_token, &mut cap_minted);
                 if let Some((res, _)) = cap_minted.last() {
                     let rcode = res_code(res.clone());

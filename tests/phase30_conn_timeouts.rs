@@ -69,7 +69,11 @@ fn free_port() -> u16 {
 fn connect_with_retry(port: u16) -> TcpStream {
     for _ in 0..400 {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-            return s;
+            // Guard against a loopback TCP self-connect onto the not-yet-bound port.
+            if s.local_addr().map(|a| a.port()).ok() != Some(port) {
+                return s;
+            }
+            drop(s);
         }
         thread::sleep(Duration::from_millis(15));
     }
@@ -223,7 +227,7 @@ fn contract_table_and_sexpr_roundtrip() {
         BedrockExtOp::from_bedrock_id(BedrockId::ConnSetTimeouts).unwrap() as u8,
         141
     );
-    assert!(BedrockExtOp::from_u8(163).is_none());
+    assert!(BedrockExtOp::from_u8(179).is_none());
 
     let c1 = commit(SET_TIMEOUTS_DIRECT);
     let printed = print_program(&c1.program);

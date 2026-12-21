@@ -159,6 +159,8 @@ dependencies = [
  "rand_core",
  "rcgen",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2",
  "webpki-roots",
  "zeroize",
@@ -178,6 +180,7 @@ name = "binaric-runtime"
 version = "0.1.0"
 dependencies = [
  "binaric",
+ "binaric-crypto-rt",
  "serde_json",
 ]
 

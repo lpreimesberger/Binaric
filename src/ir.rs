@@ -102,6 +102,12 @@ impl KeyAlg {
         }
     }
 
+    /// `true` for the algorithms whose `key_open_*` also returns the public key
+    /// (`ml_dsa_87`, `ed25519`, `ml_kem_1024`).
+    pub const fn is_asymmetric(&self) -> bool {
+        matches!(self, KeyAlg::MlDsa87 | KeyAlg::Ed25519 | KeyAlg::MlKem1024)
+    }
+
     pub const fn name(&self) -> &'static str {
         match self {
             KeyAlg::MlDsa87 => "ml_dsa_87",
@@ -296,6 +302,10 @@ pub enum ResourceId {
     /// `Cap<Args>`: read-only access to the invocation's program arguments (v0.18).
     /// A root cap, granted at entry; it cannot be destroyed.
     Args,
+    /// `Cap<KeyStore>`: least-privilege handle to host-configured named key slots (v0.19b).
+    /// A root cap, granted only by `--key-slot` / `--key-policy` / `--allow-keystore`; linear,
+    /// single owner. Opens persistent keys (`key_open_*`); never creates or deletes slots.
+    KeyStore,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -357,6 +367,7 @@ impl ResourceId {
         ResourceId::Proc,
         ResourceId::Child,
         ResourceId::Args,
+        ResourceId::KeyStore,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -409,6 +420,7 @@ impl ResourceId {
             ResourceId::Proc => CapWire::Simple(25),
             ResourceId::Child => CapWire::Simple(26),
             ResourceId::Args => CapWire::Simple(27),
+            ResourceId::KeyStore => CapWire::Simple(28),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -507,6 +519,7 @@ impl ResourceId {
             25 => Some(ResourceId::Proc),
             26 => Some(ResourceId::Child),
             27 => Some(ResourceId::Args),
+            28 => Some(ResourceId::KeyStore),
             _ => None,
         }
     }
@@ -625,6 +638,7 @@ impl ResourceId {
             ResourceId::Proc => "proc",
             ResourceId::Child => "child",
             ResourceId::Args => "args",
+            ResourceId::KeyStore => "keystore",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -680,6 +694,7 @@ impl ResourceId {
             "proc" => Some(ResourceId::Proc),
             "child" => Some(ResourceId::Child),
             "args" => Some(ResourceId::Args),
+            "keystore" | "key_store" => Some(ResourceId::KeyStore),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -1836,6 +1851,11 @@ pub enum BedrockId {
     HkdfSha512DeriveHmacSha512,
     /// v0.19a (wire op 162).
     HkdfSha384DeriveKdfSecret,
+    /// v0.19b `key_open_<alg>` (wire ops `163..=170`, `wire_param` = `KeyAlg` order):
+    /// `(Cap<KeyStore>, Str slot) -> (Cap<KeyStore>, Sum[(Cap<Key<alg>> [, Bytes pk]), (I64)])`.
+    KeyOpen(KeyAlg),
+    /// v0.19b `key_release_<alg>/2` (wire ops `171..=178`): `(Cap<Key<alg>>) -> (Bool, I64)`.
+    KeyRelease(KeyAlg),
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -1874,6 +1894,28 @@ pub const V019A_BEDROCKS: [BedrockId; 19] = [
     BedrockId::HkdfSha384DeriveHmacSha384,
     BedrockId::HkdfSha512DeriveHmacSha512,
     BedrockId::HkdfSha384DeriveKdfSecret,
+];
+
+/// The v0.19b (`Cap<KeyStore>`) additive bedrocks, wire ops `163..=178`, appended after
+/// [`V019A_BEDROCKS`] in [`BedrockId::ALL`]: `key_open_<alg>` then `key_release_<alg>/2`, each in
+/// [`KeyAlg::ALL`] order.
+pub const V019B_BEDROCKS: [BedrockId; 16] = [
+    BedrockId::KeyOpen(KeyAlg::MlDsa87),
+    BedrockId::KeyOpen(KeyAlg::Ed25519),
+    BedrockId::KeyOpen(KeyAlg::Aes256Gcm),
+    BedrockId::KeyOpen(KeyAlg::HmacSha256),
+    BedrockId::KeyOpen(KeyAlg::HmacSha384),
+    BedrockId::KeyOpen(KeyAlg::HmacSha512),
+    BedrockId::KeyOpen(KeyAlg::MlKem1024),
+    BedrockId::KeyOpen(KeyAlg::KdfSecret),
+    BedrockId::KeyRelease(KeyAlg::MlDsa87),
+    BedrockId::KeyRelease(KeyAlg::Ed25519),
+    BedrockId::KeyRelease(KeyAlg::Aes256Gcm),
+    BedrockId::KeyRelease(KeyAlg::HmacSha256),
+    BedrockId::KeyRelease(KeyAlg::HmacSha384),
+    BedrockId::KeyRelease(KeyAlg::HmacSha512),
+    BedrockId::KeyRelease(KeyAlg::MlKem1024),
+    BedrockId::KeyRelease(KeyAlg::KdfSecret),
 ];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
@@ -1972,7 +2014,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V016_BEDROCKS.len()
     + V017_BEDROCKS.len()
     + V018_BEDROCKS.len()
-    + V019A_BEDROCKS.len();
+    + V019A_BEDROCKS.len()
+    + V019B_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2026,6 +2069,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V019A_BEDROCKS[v19];
         i += 1;
         v19 += 1;
+    }
+    let mut v19b = 0;
+    while v19b < V019B_BEDROCKS.len() {
+        out[i] = V019B_BEDROCKS[v19b];
+        i += 1;
+        v19b += 1;
     }
     out
 }
@@ -2147,6 +2196,22 @@ impl BedrockId {
             BedrockId::HkdfSha384DeriveHmacSha384 => "hkdf_sha384_derive_hmac_sha384",
             BedrockId::HkdfSha512DeriveHmacSha512 => "hkdf_sha512_derive_hmac_sha512",
             BedrockId::HkdfSha384DeriveKdfSecret => "hkdf_sha384_derive_kdf_secret",
+            BedrockId::KeyOpen(KeyAlg::MlDsa87) => "key_open_ml_dsa_87",
+            BedrockId::KeyOpen(KeyAlg::Ed25519) => "key_open_ed25519",
+            BedrockId::KeyOpen(KeyAlg::Aes256Gcm) => "key_open_aes_256_gcm",
+            BedrockId::KeyOpen(KeyAlg::HmacSha256) => "key_open_hmac_sha256",
+            BedrockId::KeyOpen(KeyAlg::HmacSha384) => "key_open_hmac_sha384",
+            BedrockId::KeyOpen(KeyAlg::HmacSha512) => "key_open_hmac_sha512",
+            BedrockId::KeyOpen(KeyAlg::MlKem1024) => "key_open_ml_kem_1024",
+            BedrockId::KeyOpen(KeyAlg::KdfSecret) => "key_open_kdf_secret",
+            BedrockId::KeyRelease(KeyAlg::MlDsa87) => "key_release_ml_dsa_87/2",
+            BedrockId::KeyRelease(KeyAlg::Ed25519) => "key_release_ed25519/2",
+            BedrockId::KeyRelease(KeyAlg::Aes256Gcm) => "key_release_aes_256_gcm/2",
+            BedrockId::KeyRelease(KeyAlg::HmacSha256) => "key_release_hmac_sha256/2",
+            BedrockId::KeyRelease(KeyAlg::HmacSha384) => "key_release_hmac_sha384/2",
+            BedrockId::KeyRelease(KeyAlg::HmacSha512) => "key_release_hmac_sha512/2",
+            BedrockId::KeyRelease(KeyAlg::MlKem1024) => "key_release_ml_kem_1024/2",
+            BedrockId::KeyRelease(KeyAlg::KdfSecret) => "key_release_kdf_secret/2",
         }
     }
 
@@ -2279,6 +2344,22 @@ impl BedrockId {
             BedrockId::HkdfSha384DeriveKdfSecret => {
                 "binaric.crypto.hkdf_sha384_derive_kdf_secret/1"
             }
+            BedrockId::KeyOpen(KeyAlg::MlDsa87) => "binaric.crypto.key_open_ml_dsa_87/1",
+            BedrockId::KeyOpen(KeyAlg::Ed25519) => "binaric.crypto.key_open_ed25519/1",
+            BedrockId::KeyOpen(KeyAlg::Aes256Gcm) => "binaric.crypto.key_open_aes_256_gcm/1",
+            BedrockId::KeyOpen(KeyAlg::HmacSha256) => "binaric.crypto.key_open_hmac_sha256/1",
+            BedrockId::KeyOpen(KeyAlg::HmacSha384) => "binaric.crypto.key_open_hmac_sha384/1",
+            BedrockId::KeyOpen(KeyAlg::HmacSha512) => "binaric.crypto.key_open_hmac_sha512/1",
+            BedrockId::KeyOpen(KeyAlg::MlKem1024) => "binaric.crypto.key_open_ml_kem_1024/1",
+            BedrockId::KeyOpen(KeyAlg::KdfSecret) => "binaric.crypto.key_open_kdf_secret/1",
+            BedrockId::KeyRelease(KeyAlg::MlDsa87) => "binaric.crypto.key_release_ml_dsa_87/2",
+            BedrockId::KeyRelease(KeyAlg::Ed25519) => "binaric.crypto.key_release_ed25519/2",
+            BedrockId::KeyRelease(KeyAlg::Aes256Gcm) => "binaric.crypto.key_release_aes_256_gcm/2",
+            BedrockId::KeyRelease(KeyAlg::HmacSha256) => "binaric.crypto.key_release_hmac_sha256/2",
+            BedrockId::KeyRelease(KeyAlg::HmacSha384) => "binaric.crypto.key_release_hmac_sha384/2",
+            BedrockId::KeyRelease(KeyAlg::HmacSha512) => "binaric.crypto.key_release_hmac_sha512/2",
+            BedrockId::KeyRelease(KeyAlg::MlKem1024) => "binaric.crypto.key_release_ml_kem_1024/2",
+            BedrockId::KeyRelease(KeyAlg::KdfSecret) => "binaric.crypto.key_release_kdf_secret/2",
         }
     }
 
@@ -2543,6 +2624,14 @@ impl BedrockId {
             BedrockId::KeyDestroyKdfSecret => CapLaw::DestroyTotal {
                 target: ResourceId::Key(KeyAlg::KdfSecret),
             },
+            // v0.19b: the open's success arm is `(Cap<Key>[, Bytes pk])`: copies after the child.
+            BedrockId::KeyOpen(alg) => CapLaw::MintDerived {
+                parent: ResourceId::KeyStore,
+                child: Type::Cap(ResourceId::Key(*alg)),
+            },
+            BedrockId::KeyRelease(alg) => CapLaw::DestroyTotal {
+                target: ResourceId::Key(*alg),
+            },
         }
     }
 
@@ -2734,6 +2823,8 @@ impl BedrockId {
                 Type::Bytes,
                 Type::Bytes,
             ],
+            BedrockId::KeyOpen(_) => vec![Type::Cap(ResourceId::KeyStore), Type::Str],
+            BedrockId::KeyRelease(alg) => vec![Type::Cap(ResourceId::Key(*alg))],
         }
     }
 
@@ -3066,6 +3157,15 @@ impl BedrockId {
                 Type::Cap(ResourceId::Key(KeyAlg::KdfSecret)),
                 open_sum(ResourceId::Key(KeyAlg::KdfSecret)),
             ],
+            BedrockId::KeyOpen(alg) => vec![
+                Type::Cap(ResourceId::KeyStore),
+                if alg.is_asymmetric() {
+                    open_pk_sum(ResourceId::Key(*alg))
+                } else {
+                    open_sum(ResourceId::Key(*alg))
+                },
+            ],
+            BedrockId::KeyRelease(_) => vec![Type::Bool, Type::I64],
         }
     }
 
@@ -3149,7 +3249,9 @@ impl BedrockId {
             | BedrockId::HkdfSha384DeriveAes256Gcm
             | BedrockId::HkdfSha384DeriveHmacSha384
             | BedrockId::HkdfSha512DeriveHmacSha512
-            | BedrockId::HkdfSha384DeriveKdfSecret => EffectMask::CRYPTO,
+            | BedrockId::HkdfSha384DeriveKdfSecret
+            | BedrockId::KeyOpen(_)
+            | BedrockId::KeyRelease(_) => EffectMask::CRYPTO,
             BedrockId::OtaApply => EffectMask::HW,
             // Sealed TLS: network I/O and cryptography both.
             BedrockId::TlsConnect
@@ -3183,6 +3285,16 @@ impl BedrockId {
         }
     }
 
+    /// `true` when the CNSA 2.0 profile (`--profile cnsa-2.0`, SEALED_KEYS_v0.19.md section 4.4)
+    /// rejects this contract: any `binaric.crypto.*` contract outside the CNSA 2.0 allowlist
+    /// (today every contract touching `sha256`, `hmac_sha256` or `ed25519`: digest, `keygen_*`,
+    /// sign / verify, legacy `key_destroy_*`, `key_destroy_*/2`, `key_open_*`,
+    /// `key_release_*/2`). Non-crypto contracts are admitted. This is the single predicate behind `cloud audit`, `bundle verify`,
+    /// `project check` and `run`.
+    pub fn cnsa2_rejects(&self) -> bool {
+        cnsa2_rejects_contract(self.contract_id())
+    }
+
     /// Asserts per-contract capability law compliance on every Bedrock contract.
     pub fn verify_cap_law(&self) {
         let inputs = self.input_types();
@@ -3198,6 +3310,32 @@ impl BedrockId {
     pub fn assert_conserves_caps(&self) {
         self.verify_cap_law();
     }
+}
+
+/// The CNSA 2.0 classification of a contract id (see [`BedrockId::cnsa2_rejects`]). This is an
+/// ALLOWLIST over `binaric.crypto.*`: a crypto contract is admitted only if it belongs to a CNSA
+/// 2.0 family (SHA-384/512, HMAC-SHA-384/512, ML-DSA-87, ML-KEM-1024, KDF secrets / HKDF-SHA-384/512,
+/// AES-256-GCM, `random_bytes`) and names no legacy primitive. Anything else under
+/// `binaric.crypto.` (today `sha256`, `hmac_sha256*`, `ed25519*`; tomorrow any new non-CNSA
+/// algorithm) is rejected, so the profile fails closed. Non-crypto contracts are out of scope
+/// (TLS negotiation is governed by the host rustls policy, SEALED_KEYS_v0.19.md section 4.4).
+pub fn cnsa2_rejects_contract(contract_id: &str) -> bool {
+    const CNSA2_FAMILIES: &[&str] = &[
+        "sha384",
+        "sha512",
+        "mldsa87",
+        "ml_dsa_87",
+        "ml_kem_1024",
+        "kdf_secret",
+        "aes256gcm",
+        "aes_256_gcm",
+        "random_bytes",
+    ];
+    const LEGACY: &[&str] = &["sha256", "ed25519"];
+    let Some(name) = contract_id.strip_prefix("binaric.crypto.") else {
+        return false;
+    };
+    LEGACY.iter().any(|l| name.contains(l)) || !CNSA2_FAMILIES.iter().any(|f| name.contains(f))
 }
 
 /// Asserts the shared capability-law invariants for one contract (`name` is a debug label).

@@ -50,6 +50,7 @@ Gates at this checkpoint: `cargo fmt --all -- --check`, `cargo fmt --manifest-pa
 | `rx_dup` (shared receive queues) | real | in-VM (v0.14 phase 2) | refuses |
 | `Tx<T>`/`Rx<T>` typed channels | real (incl. linear `Sum` fan-in) | in-VM (v0.14 phase 2b) | refuses |
 | v0.19a CNSA 2.0 primitives (`sha384`/`sha512`, `hmac_sha384/512`, `ml_kem_1024`, sealed `hkdf_*`; ops 144..=162) | real, shared `interp::eval_v019a_bedrock` | decodes and validates every op; `sha384`/`sha512` via `EmbedHost`; keyed ops answer `ENOSYS` | real (`libbinaric_crypto_rt.a`) |
+| v0.19b `Cap<KeyStore>`, `key_open_*` / `key_release_*/2`, `file://` + `software://` slots, `--key-policy`, `--profile cnsa-2.0` (ops 163..=178) | real, shared `interp::eval_v019b_bedrock` | decodes and validates every op; `key_open_*` answers `ENOSYS` | real (`libbinaric_crypto_rt.a`, shim key flags) |
 
 ## Decided
 

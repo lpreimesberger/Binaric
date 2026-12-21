@@ -435,6 +435,12 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         );
     }
 
+    if allowed(EffectMask::CRYPTO, filter) {
+        out.push_str(
+            "Key store (`(cap keystore)`, `key_open_<alg>`, `key_release_<alg>/2`; `<alg>` is `ml_dsa_87`, `ed25519`, `aes_256_gcm`, `hmac_sha256`, `hmac_sha384`, `hmac_sha512`, `ml_kem_1024`, `kdf_secret`): `key_open_<alg>(cap keystore, slot str)` opens a host-configured named slot and returns `(cap keystore) (sum ((cap key:<alg>)) (i64))`; the asymmetric algs (`ml_dsa_87`, `ed25519`, `ml_kem_1024`) also return the public key, `(sum ((cap key:<alg>) bytes) (i64))`. The slot name is `[A-Za-z0-9._-]{1,64}`. Errors in the `i64` arm: `2` slot not configured, `5` I/O failure reading the key file, `13` algorithm mismatch or tier below `--min-key-tier`, `22` bad slot name or malformed key material, `38` backend unavailable (`tpm2://`, `pkcs11://`, `enclave://`, `kms://` are reserved). The opened `(cap key:<alg>)` is the same linear key cap as a `keygen_*` result: sign, verify, derive and seal with it as usual. `(cap keystore)` has no destroy, so return it from the entry, or hand it to exactly one owner; give workers an opened key, never the store. Two ways to let go of a key: `key_release_<alg>/2` `(bool ok, i64 errno)` flushes the session handle and zeroizes the RAM copy and always returns `(true, 0)`; a persistent slot stays intact and can be opened again, an ephemeral key is simply freed. `key_destroy_<alg>/2` on an opened (persistent) key still flushes and zeroizes but refuses to erase the slot and returns `(false, 1)` (`EPERM`); on a `keygen_*` key it destroys as before. Prefer `key_release_*` for anything opened from a slot. Slots come from the host, default-deny: `--key-slot <name>=<uri>` (repeatable; `software://ephemeral/<label>` generates a key on first open and keeps it for the process, `file://<path>` reads raw or hex key bytes of the exact length: 32 B `ml_dsa_87` seed / `ed25519` / `aes_256_gcm` / `hmac_sha256`, 48 B `hmac_sha384`, 64 B `hmac_sha512` and `ml_kem_1024` `d||z` seed, 32..=64 B `kdf_secret`), `--key-policy <path.json>` (slots with expected `alg` and optional per-slot `tier`, plus optional `min_key_tier`), `--allow-keystore` (a store with no slots), and `--min-key-tier software|hw-sealed|hw-native` (default `software`; `file://` and `software://` are `software`). Any of the first three grants `(cap keystore)`; a program whose entry takes `(cap keystore)` is refused without one. `binaric run`, `cloud audit`, `bundle verify` and `project check` accept `--profile cnsa-2.0` (default `default`): it admits only CNSA 2.0 crypto contracts (SHA-384/512, HMAC-SHA-384/512, ML-DSA-87, ML-KEM-1024, `kdf_secret`/HKDF, AES-256-GCM, `random_bytes`) and rejects every other crypto contract, notably anything touching `sha256`, `hmac_sha256` or `ed25519` (including their `key_open_*`, `key_release_*` and `key_destroy_*`), through the whole call closure, and names the contract and the calling subgraph.\n\n",
+        );
+    }
+
     if allowed(EffectMask::HW, filter) {
         out.push_str("## Peripheral\n\n");
         out.push_str("| contract | name | cap | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");
@@ -745,6 +751,7 @@ fn cover_resources(r: ResourceId) {
         | ResourceId::Proc
         | ResourceId::Child
         | ResourceId::Args
+        | ResourceId::KeyStore
         | ResourceId::Key(_)
         | ResourceId::Pin(_)
         | ResourceId::Pwm(_)

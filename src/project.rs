@@ -8,7 +8,9 @@
 
 use crate::bundle::{derive_root_imports, Bundle};
 use crate::bytecode::{compile_to_bytecode, vm_exec};
-use crate::cloud::{audit_cloud_function, check_policy, format_effect_names};
+use crate::cloud::{
+    audit_cloud_function, check_policy, enforce_crypto_profile, format_effect_names, CryptoProfile,
+};
 use crate::device::DevicePolicy;
 use crate::hash::{canonicalize_and_hash, CommittedProgram};
 use crate::interp::{exec_with_resolver, HostArg, HostResult, RecordingHost};
@@ -299,6 +301,17 @@ pub fn project_check(
     base_dir: &Path,
     strict: bool,
 ) -> Result<(), String> {
+    project_check_with_profile(manifest, base_dir, strict, CryptoProfile::Default)
+}
+
+/// [`project_check`] plus a crypto-hygiene `profile` (`--profile cnsa-2.0`) applied to every
+/// target's roots across their whole call closure.
+pub fn project_check_with_profile(
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    strict: bool,
+    profile: CryptoProfile,
+) -> Result<(), String> {
     let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
     let known_names: BTreeMap<SubgraphHash, String> = store
         .list_names()
@@ -338,6 +351,7 @@ pub fn project_check(
             target,
             &store,
             &known_names,
+            profile,
         );
         match result {
             Ok(()) => targets.push(TargetCheckResult {
@@ -398,6 +412,7 @@ fn check_one_target(
     target: &ProjectTarget,
     store: &Store,
     known_names: &BTreeMap<SubgraphHash, String>,
+    profile: CryptoProfile,
 ) -> Result<(), String> {
     let roots = target_root_store_names(manifest, target, target_name)?;
 
@@ -412,6 +427,14 @@ fn check_one_target(
             .map_err(|e| format!("root '{proj_key}' ({store_name}): {e}"))?;
         let _ = derive_root_imports(&committed, store)
             .map_err(|e| format!("root '{proj_key}' ({store_name}): broken callee: {e}"))?;
+        enforce_crypto_profile(
+            &committed,
+            Some(store_name),
+            store,
+            Some(known_names),
+            profile,
+        )
+        .map_err(|e| format!("root '{proj_key}' ({store_name}): {e}"))?;
         committed_roots.push((store_name.clone(), committed));
     }
 

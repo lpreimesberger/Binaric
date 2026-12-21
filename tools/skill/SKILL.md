@@ -147,12 +147,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 24efcf3139fe545ada1e5584e5481116971aff6875ac326f6a375fed0c48a86f
+inventory_stamp: 767856813113175bf898b6132df9ae1966875afba7fd82bc20204be580c02baa
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-44 primops, 176 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
+44 primops, 192 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -220,6 +220,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `(cap proc)` |
 | `(cap child)` |
 | `(cap args)` |
+| `(cap keystore)` |
 | `(cap key:ml_dsa_87)` |
 | `(cap key:ed25519)` |
 | `(cap key:aes_256_gcm)` |
@@ -481,6 +482,22 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.crypto.hkdf_sha384_derive_hmac_sha384/1` | `hkdf_sha384_derive_hmac_sha384` | `(cap key:kdf_secret) bytes bytes` | `(cap key:kdf_secret) (sum ((cap key:hmac_sha384)) (i64))` | `crypto` | `mint key:kdf_secret -> (cap key:hmac_sha384)` |
 | `binaric.crypto.hkdf_sha512_derive_hmac_sha512/1` | `hkdf_sha512_derive_hmac_sha512` | `(cap key:kdf_secret) bytes bytes` | `(cap key:kdf_secret) (sum ((cap key:hmac_sha512)) (i64))` | `crypto` | `mint key:kdf_secret -> (cap key:hmac_sha512)` |
 | `binaric.crypto.hkdf_sha384_derive_kdf_secret/1` | `hkdf_sha384_derive_kdf_secret` | `(cap key:kdf_secret) bytes bytes` | `(cap key:kdf_secret) (sum ((cap key:kdf_secret)) (i64))` | `crypto` | `mint key:kdf_secret -> (cap key:kdf_secret)` |
+| `binaric.crypto.key_open_ml_dsa_87/1` | `key_open_ml_dsa_87` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:ml_dsa_87) bytes) (i64))` | `crypto` | `mint keystore -> (cap key:ml_dsa_87)` |
+| `binaric.crypto.key_open_ed25519/1` | `key_open_ed25519` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:ed25519) bytes) (i64))` | `crypto` | `mint keystore -> (cap key:ed25519)` |
+| `binaric.crypto.key_open_aes_256_gcm/1` | `key_open_aes_256_gcm` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:aes_256_gcm)) (i64))` | `crypto` | `mint keystore -> (cap key:aes_256_gcm)` |
+| `binaric.crypto.key_open_hmac_sha256/1` | `key_open_hmac_sha256` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:hmac_sha256)) (i64))` | `crypto` | `mint keystore -> (cap key:hmac_sha256)` |
+| `binaric.crypto.key_open_hmac_sha384/1` | `key_open_hmac_sha384` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:hmac_sha384)) (i64))` | `crypto` | `mint keystore -> (cap key:hmac_sha384)` |
+| `binaric.crypto.key_open_hmac_sha512/1` | `key_open_hmac_sha512` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:hmac_sha512)) (i64))` | `crypto` | `mint keystore -> (cap key:hmac_sha512)` |
+| `binaric.crypto.key_open_ml_kem_1024/1` | `key_open_ml_kem_1024` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:ml_kem_1024) bytes) (i64))` | `crypto` | `mint keystore -> (cap key:ml_kem_1024)` |
+| `binaric.crypto.key_open_kdf_secret/1` | `key_open_kdf_secret` | `(cap keystore) str` | `(cap keystore) (sum ((cap key:kdf_secret)) (i64))` | `crypto` | `mint keystore -> (cap key:kdf_secret)` |
+| `binaric.crypto.key_release_ml_dsa_87/2` | `key_release_ml_dsa_87/2` | `(cap key:ml_dsa_87)` | `bool i64` | `crypto` | `destroy total key:ml_dsa_87` |
+| `binaric.crypto.key_release_ed25519/2` | `key_release_ed25519/2` | `(cap key:ed25519)` | `bool i64` | `crypto` | `destroy total key:ed25519` |
+| `binaric.crypto.key_release_aes_256_gcm/2` | `key_release_aes_256_gcm/2` | `(cap key:aes_256_gcm)` | `bool i64` | `crypto` | `destroy total key:aes_256_gcm` |
+| `binaric.crypto.key_release_hmac_sha256/2` | `key_release_hmac_sha256/2` | `(cap key:hmac_sha256)` | `bool i64` | `crypto` | `destroy total key:hmac_sha256` |
+| `binaric.crypto.key_release_hmac_sha384/2` | `key_release_hmac_sha384/2` | `(cap key:hmac_sha384)` | `bool i64` | `crypto` | `destroy total key:hmac_sha384` |
+| `binaric.crypto.key_release_hmac_sha512/2` | `key_release_hmac_sha512/2` | `(cap key:hmac_sha512)` | `bool i64` | `crypto` | `destroy total key:hmac_sha512` |
+| `binaric.crypto.key_release_ml_kem_1024/2` | `key_release_ml_kem_1024/2` | `(cap key:ml_kem_1024)` | `bool i64` | `crypto` | `destroy total key:ml_kem_1024` |
+| `binaric.crypto.key_release_kdf_secret/2` | `key_release_kdf_secret/2` | `(cap key:kdf_secret)` | `bool i64` | `crypto` | `destroy total key:kdf_secret` |
 
 Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
 
@@ -505,6 +522,8 @@ Gzip (pure, no capability): `gzip_compress` is `(data bytes, level i64) -> (ok b
 TLS (`tls_*`): `tls_accept` and `tls_connect` return both `(cap conn)` and `(cap tls)` as independent capability chains; closing `(cap conn)` while `(cap tls)` is live tears down the session (`EBUSY`), so use `seq` to order `conn_close/2` after `tls_close/2` (`((%ok1 %conn2) (seq %tls_ok %conn))`). For Binaric's own TLS client (`webpki`), `--tls-ca` must be a CA cert (`CA:TRUE`) that signed a separate leaf cert with matching SAN — a raw self-signed leaf passed as `--tls-ca` fails with `EPROTO`.
 
 CNSA 2.0 (`sha384`, `sha512`, `keygen_hmac_sha384/512`, `hmac_sha384/512_sign|verify`, `keygen_ml_kem_1024`, `ml_kem_1024_encap|decap`, `hkdf_*`): keys never leave the vault as `Bytes`. `keygen_ml_kem_1024` returns the public encapsulation key (1568 B); `ml_kem_1024_encap(cap key_rng, ek)` returns `(ct, cap key:kdf_secret)` (ct 1568 B) and a malformed `ek` gives errno `22`; `ml_kem_1024_decap` with a wrong-length `ct` gives `22`, while a forged right-length `ct` succeeds with a different secret (FIPS 203 implicit rejection), so the mismatch only shows up when a derived key fails to open. Shared secrets are `(cap key:kdf_secret)`; the only way to use one is `hkdf_sha384_derive_aes256gcm`, `hkdf_sha384_derive_hmac_sha384`, `hkdf_sha512_derive_hmac_sha512` or `hkdf_sha384_derive_kdf_secret` with `(salt bytes, info bytes)`, each returning a new key cap. Release every key with its `key_destroy_<alg>/2` (`ml_kem_1024`, `kdf_secret`, `hmac_sha384`, `hmac_sha512`). The `no_std` VM answers `ENOSYS` for the keyed ops.
+
+Key store (`(cap keystore)`, `key_open_<alg>`, `key_release_<alg>/2`; `<alg>` is `ml_dsa_87`, `ed25519`, `aes_256_gcm`, `hmac_sha256`, `hmac_sha384`, `hmac_sha512`, `ml_kem_1024`, `kdf_secret`): `key_open_<alg>(cap keystore, slot str)` opens a host-configured named slot and returns `(cap keystore) (sum ((cap key:<alg>)) (i64))`; the asymmetric algs (`ml_dsa_87`, `ed25519`, `ml_kem_1024`) also return the public key, `(sum ((cap key:<alg>) bytes) (i64))`. The slot name is `[A-Za-z0-9._-]{1,64}`. Errors in the `i64` arm: `2` slot not configured, `5` I/O failure reading the key file, `13` algorithm mismatch or tier below `--min-key-tier`, `22` bad slot name or malformed key material, `38` backend unavailable (`tpm2://`, `pkcs11://`, `enclave://`, `kms://` are reserved). The opened `(cap key:<alg>)` is the same linear key cap as a `keygen_*` result: sign, verify, derive and seal with it as usual. `(cap keystore)` has no destroy, so return it from the entry, or hand it to exactly one owner; give workers an opened key, never the store. Two ways to let go of a key: `key_release_<alg>/2` `(bool ok, i64 errno)` flushes the session handle and zeroizes the RAM copy and always returns `(true, 0)`; a persistent slot stays intact and can be opened again, an ephemeral key is simply freed. `key_destroy_<alg>/2` on an opened (persistent) key still flushes and zeroizes but refuses to erase the slot and returns `(false, 1)` (`EPERM`); on a `keygen_*` key it destroys as before. Prefer `key_release_*` for anything opened from a slot. Slots come from the host, default-deny: `--key-slot <name>=<uri>` (repeatable; `software://ephemeral/<label>` generates a key on first open and keeps it for the process, `file://<path>` reads raw or hex key bytes of the exact length: 32 B `ml_dsa_87` seed / `ed25519` / `aes_256_gcm` / `hmac_sha256`, 48 B `hmac_sha384`, 64 B `hmac_sha512` and `ml_kem_1024` `d||z` seed, 32..=64 B `kdf_secret`), `--key-policy <path.json>` (slots with expected `alg` and optional per-slot `tier`, plus optional `min_key_tier`), `--allow-keystore` (a store with no slots), and `--min-key-tier software|hw-sealed|hw-native` (default `software`; `file://` and `software://` are `software`). Any of the first three grants `(cap keystore)`; a program whose entry takes `(cap keystore)` is refused without one. `binaric run`, `cloud audit`, `bundle verify` and `project check` accept `--profile cnsa-2.0` (default `default`): it admits only CNSA 2.0 crypto contracts (SHA-384/512, HMAC-SHA-384/512, ML-DSA-87, ML-KEM-1024, `kdf_secret`/HKDF, AES-256-GCM, `random_bytes`) and rejects every other crypto contract, notably anything touching `sha256`, `hmac_sha256` or `ed25519` (including their `key_open_*`, `key_release_*` and `key_destroy_*`), through the whole call closure, and names the contract and the calling subgraph.
 
 ## Peripheral
 

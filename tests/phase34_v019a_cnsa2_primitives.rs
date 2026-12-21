@@ -397,10 +397,10 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     assert_eq!(HASH_FORMAT_VERSION, 3, "HASH_FORMAT_VERSION must not move");
     assert_eq!(V019A_BEDROCKS.len(), 19);
     // Appended after v0.18 in `BedrockId::ALL`, in table order.
-    let tail = &BedrockId::ALL[BedrockId::ALL.len() - 19..];
+    let tail = &BedrockId::ALL[BedrockId::ALL.len() - 35..BedrockId::ALL.len() - 16];
     assert_eq!(tail, &V019A_BEDROCKS[..]);
     assert_eq!(
-        &BedrockId::ALL[BedrockId::ALL.len() - 21..BedrockId::ALL.len() - 19],
+        &BedrockId::ALL[BedrockId::ALL.len() - 37..BedrockId::ALL.len() - 35],
         &V018_BEDROCKS[..]
     );
     for (n, (id, name, cid, op)) in TABLE.iter().enumerate() {
@@ -417,7 +417,7 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
         assert_eq!(ext.to_bedrock_id(), *id);
     }
     assert_eq!(BedrockExtOp::from_u8(143), Some(BedrockExtOp::ArgsGet));
-    assert!(BedrockExtOp::from_u8(163).is_none());
+    assert!(BedrockExtOp::from_u8(163).is_some());
 
     // Cap laws.
     for id in [

@@ -75,9 +75,19 @@ fn main() {
 
 fn run_cli() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
+    if let (Some(cmd), rest) = (args.get(1), args.get(2..).unwrap_or(&[])) {
+        if let Some(text) = early_help(cmd, rest) {
+            println!("{text}");
+            return Ok(());
+        }
+    }
     match args.get(1).map(String::as_str) {
         Some("demo") => cmd_demo(),
         Some("version") | Some("-V") | Some("--version") => cmd_version(),
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", usage());
+            Ok(())
+        }
         Some("check") => {
             let (store_dir, rest) = split_optional_store(&args[2..])?;
             let mut graph_json_flag = false;
@@ -156,6 +166,101 @@ fn run_cli() -> Result<(), String> {
         Some("key") => cmd_key(&args[2..]),
         _ => Err(usage()),
     }
+}
+
+const STORE_SUBS: &str = "put, list, show, run, propagate, unbind, rm, migrate, upgrade-layout, gc, export, import, init-blake3, demo-cloud";
+const SESSION_SUBS: &str = "new, from-demo, show, apply, apply-batch, inspect, run";
+const PROJECT_SUBS: &str = "check, test, build, import-dir, export-sexpr, sbom";
+const BUNDLE_SUBS: &str = "keygen, sign, verify, inspect";
+const CLOUD_SUBS: &str = "demo, init-demo, audit, invoke, serve";
+
+/// One-line error for a missing or unknown subcommand of a dispatcher command.
+fn sub_error(cmd: &str, got: Option<&str>, subs: &str) -> String {
+    match got {
+        Some(other) => format!(
+            "unknown {cmd} subcommand '{other}' \u{2014} try one of: {subs}; run 'binaric {cmd} help' for details"
+        ),
+        None => format!(
+            "missing {cmd} subcommand \u{2014} try one of: {subs}; run 'binaric {cmd} help' for details"
+        ),
+    }
+}
+
+/// Concise per-command help for commands that take a file or no arguments.
+/// Dispatcher commands (store, cloud, ...) handle `help`/`--help` themselves.
+fn early_help(cmd: &str, rest: &[String]) -> Option<String> {
+    let flag_before_sep = |first_only: bool| {
+        let end = rest
+            .iter()
+            .position(|a| a == "--" || a == "--run")
+            .unwrap_or(rest.len());
+        let scan = if first_only {
+            &rest[..end.min(1)]
+        } else {
+            &rest[..end]
+        };
+        scan.iter().any(|a| a == "--help" || a == "-h")
+    };
+    let help_word = || rest.first().is_some_and(|a| a == "help") && !Path::new("help").exists();
+    let text: &[&str] = match cmd {
+        "check" => &[
+            "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...",
+            "  Parse and type-check a program; prints its hash and effect set. Exit 0 = accepted.",
+        ],
+        "run" => &[
+            "usage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]",
+            "       binaric run <file.bnr> [--root <name>] [--engine birc|interp] [grants...] [args...]",
+            "  Run a program (args are typed by the entry signature). Grants such as --allow-http, --kv <path>,",
+            "  --secret KEY=VALUE enable effects; see 'binaric help' for the full list.",
+        ],
+        "replay" => &[
+            "usage: binaric replay <trace.json> [n]",
+            "  Replay a recorded session trace, optionally up to step n.",
+        ],
+        "diff" => &[
+            "usage: binaric diff <old> <new> [--format text|markdown|json] [--sexpr|--no-sexpr] [--deny-effect-widening] [--store <dir>]",
+            "  Semantic diff of two programs, hashes, or store names.",
+        ],
+        "bytecode" => &[
+            "usage: binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
+            "  Lower a program to BIRC bytecode; --emit writes it, --run executes it.",
+        ],
+        "emit-ll" => &[
+            "usage: binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
+            "  Print LLVM IR for a program.",
+        ],
+        "compile" => &[
+            "usage: binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
+            "  Compile a program to a native binary.",
+        ],
+        "fastpaths" => &[
+            "usage: binaric fastpaths",
+            "  List built-in fast-path subgraphs as JSON.",
+        ],
+        "demo" => &["usage: binaric demo", "  Build and run the built-in demo program."],
+        "step" => &[
+            "usage: binaric step",
+            "  Read one JSON edit step from stdin and print the editor result.",
+        ],
+        "bench-backends" => &[
+            "usage: binaric bench-backends",
+            "  Compare interpreter, BIRC and native backends on built-in programs.",
+        ],
+        "skill" => &[
+            "usage: binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
+            "  Print the authoring skill guide. Try: --compact --effects io,kv  |  --op <name>  |  --topic <name>.",
+        ],
+        _ => return None,
+    };
+    let wants = match cmd {
+        // Commands whose trailing args are program arguments: only a leading flag counts.
+        "run" | "step" | "demo" | "bench-backends" | "fastpaths" => {
+            flag_before_sep(true) || help_word()
+        }
+        "skill" => flag_before_sep(false),
+        _ => flag_before_sep(false) || help_word(),
+    };
+    wants.then(|| text.join("\n"))
 }
 
 fn cmd_version() -> Result<(), String> {
@@ -347,7 +452,7 @@ fn cmd_key(args: &[String]) -> Result<(), String> {
                 Err(format!("attestation failed: status {}", report["status"]))
             }
         }
-        Some(other) => Err(format!("unknown key command '{other}'\n{}", key_help())),
+        Some(other) => Err(sub_error("key", Some(other), "create, info, attest")),
     }
 }
 
@@ -542,7 +647,7 @@ fn cmd_git(args: &[String]) -> Result<(), String> {
         }
         Some("init") => cmd_git_init(&args[1..]),
         Some("textconv") => cmd_git_textconv(&args[1..]),
-        Some(other) => Err(format!("unknown git subcommand '{other}'\n{}", git_help())),
+        Some(other) => Err(sub_error("git", Some(other), "init, textconv")),
     }
 }
 
@@ -2515,7 +2620,7 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
-        _ => Err(session_help()),
+        other => Err(sub_error("session", other, SESSION_SUBS)),
     }
 }
 
@@ -2737,10 +2842,7 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
             let base_dir = binaric::project::project_base_dir(&path);
             binaric::project::project_sbom(&manifest, &base_dir, &out_path)
         }
-        Some(other) => Err(format!(
-            "unknown project subcommand '{other}'\n{}",
-            project_help()
-        )),
+        Some(other) => Err(sub_error("project", Some(other), PROJECT_SUBS)),
     }
 }
 
@@ -3502,7 +3604,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("demo-cloud") => cmd_store_demo_cloud(),
-        _ => Err(store_help()),
+        other => Err(sub_error("store", other, STORE_SUBS)),
     }
 }
 
@@ -3569,7 +3671,11 @@ fn cmd_device(args: &[String]) -> Result<(), String> {
                 Err(format!("REJECT (code {})", report.code()))
             }
         }
-        _ => Err(usage.to_string()),
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{usage}");
+            Ok(())
+        }
+        other => Err(sub_error("device", other, "check")),
     }
 }
 
@@ -3604,6 +3710,9 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
     if matches!(sub, None | Some("help" | "--help" | "-h")) {
         println!("{}", ota_help());
         return Ok(());
+    }
+    if !matches!(sub, Some("sign" | "verify")) {
+        return Err(sub_error("ota", sub, "sign, verify"));
     }
     let mut input: Option<&String> = None;
     let (mut key, mut target, mut seq, mut out) = (None, None, None, None);
@@ -3671,7 +3780,7 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
                 Err(format!("not trusted: {}", report.verdict))
             }
         }
-        Some(other) => Err(format!("unknown ota subcommand '{other}'\n{}", ota_help())),
+        Some(other) => Err(sub_error("ota", Some(other), "sign, verify")),
         None => unreachable!(),
     }
 }
@@ -4027,10 +4136,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        Some(other) => Err(format!(
-            "unknown bundle subcommand '{other}'\n{}",
-            bundle_help()
-        )),
+        Some(other) => Err(sub_error("bundle", Some(other), BUNDLE_SUBS)),
     }
 }
 
@@ -5315,10 +5421,7 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                 cfg,
             )
         }
-        Some(other) => Err(format!(
-            "unknown cloud subcommand '{other}'\n{}",
-            cloud_help()
-        )),
+        Some(other) => Err(sub_error("cloud", Some(other), CLOUD_SUBS)),
     }
 }
 

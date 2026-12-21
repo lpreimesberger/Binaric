@@ -6,7 +6,7 @@ use crate::ir::{
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -1134,6 +1134,30 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
 }
 
 type Scope = HashMap<String, (SrcPort, Type)>;
+
+/// True for names the canonical formatter generates (`%r0_a1`, `%g3_a0`, `%m2_a1`, `%n7`, `%n7_1`).
+fn looks_canonical_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('%') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(kind) = chars.next() else {
+        return false;
+    };
+    if !matches!(kind, 'r' | 'g' | 'm' | 'n') {
+        return false;
+    }
+    let tail = chars.as_str();
+    let mut parts = tail.split('_');
+    let first_ok = parts
+        .next()
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    let rest_ok = parts.all(|p| {
+        let d = p.strip_prefix('a').unwrap_or(p);
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+    });
+    first_ok && rest_ok
+}
 type CapBind = (String, Type, SrcPort, usize, usize);
 type ParsedRegion = (Vec<NodeId>, Vec<SrcPort>, Vec<Type>);
 /// A parsed `par` branch: its region, input types, output types, and the outer sources wired
@@ -1395,11 +1419,52 @@ impl<'a> Parser<'a> {
         if let Some(hit) = scope.get(name).cloned() {
             return Ok(hit);
         }
-        if !self.capture_frames.is_empty() {
+        let res = if !self.capture_frames.is_empty() {
             let top = self.capture_frames.len() - 1;
-            return self.resolve_in_capture_stack(top, name, line, col);
+            self.resolve_in_capture_stack(top, name, line, col)
+        } else {
+            Err(ParseError::at(line, col, format!("unbound value '{name}'")))
+        };
+        match res {
+            Err(ParseError::Message(m)) if m.contains("unbound value '") => {
+                let hints = self.unbound_hints(scope, name, m.contains("in theta body"));
+                Err(ParseError::Message(format!("{m}{hints}")))
+            }
+            other => other,
         }
-        Err(ParseError::at(line, col, format!("unbound value '{name}'")))
+    }
+
+    /// Extra diagnostic lines (each starting with `\n  hint:`) for an unbound value.
+    fn unbound_hints(&self, scope: &Scope, name: &str, in_theta: bool) -> String {
+        let mut names: BTreeSet<&str> = scope.keys().map(String::as_str).collect();
+        for frame in self.capture_frames.iter().rev() {
+            match frame {
+                CaptureFrame::Closed => break,
+                CaptureFrame::Auto(f) => names.extend(f.outer_scope.keys().map(String::as_str)),
+                CaptureFrame::Theta(f) => names.extend(f.outer_scope.keys().map(String::as_str)),
+            }
+        }
+        let mut out = String::new();
+        if names.is_empty() {
+            out.push_str("\n  hint: no values are in scope here");
+        } else {
+            let shown: Vec<&str> = names.iter().take(12).copied().collect();
+            out.push_str(&format!("\n  hint: in scope: {}", shown.join(", ")));
+            if names.len() > 12 {
+                out.push_str(&format!(" (+{} more)", names.len() - 12));
+            }
+        }
+        if looks_canonical_name(name) {
+            out.push_str(&format!(
+                "\n  hint: names like {name} are printed by the canonical formatter; user-written .sexpr binds its own parameter names"
+            ));
+        }
+        if in_theta {
+            out.push_str(&format!(
+                "\n  hint: theta bodies see enclosing non-linear values, but linear values (cap, buf) must be threaded through the theta state list ((%s T {name}) ...); values bound inside a nested body are not visible outside it"
+            ));
+        }
+        out
     }
 
     fn alloc_region_id(&mut self) -> RegionId {
@@ -2410,6 +2475,18 @@ impl<'a> Parser<'a> {
                 for (idx, expected_ty) in expected_tys.iter().enumerate() {
                     let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
                     if actual_ty != *expected_ty {
+                        let eq_hint = match (op_str.as_str(), &actual_ty) {
+                            ("eq", Type::Str) => {
+                                "\n  hint: use (prim str_eq %a %b) for str equality"
+                            }
+                            ("eq", Type::Bytes) => {
+                                "\n  hint: use (prim bytes_eq %a %b) for bytes equality"
+                            }
+                            ("eq", Type::Bool) => {
+                                "\n  hint: for bool equality use (select %a %b (prim not %b))"
+                            }
+                            _ => "",
+                        };
                         let buf_hint = if op_str.starts_with("buf_")
                             && matches!(
                                 (expected_ty, &actual_ty),
@@ -2422,7 +2499,7 @@ impl<'a> Parser<'a> {
                         return Err(ParseError::at(
                             l,
                             c,
-                            format!("prim '{op_str}' arg {idx} expects {expected_ty:?}, got {actual_ty:?}{buf_hint}"),
+                            format!("prim '{op_str}' arg {idx} expects {expected_ty:?}, got {actual_ty:?}{buf_hint}{eq_hint}"),
                         ));
                     }
                     inputs.push(src);
@@ -4397,5 +4474,59 @@ mod tests {
   (results %out))"#;
         let err = parse_program(src).unwrap_err().to_string();
         assert!(err.contains("expected 'then'"), "unexpected error: {err}");
+    }
+    #[test]
+    fn perf03_unbound_value_hints() {
+        let src = r#"(program [] ((%a i64) (%b i64)) -> (i64)
+  (%x (prim add %a %nope))
+  (results %x))"#;
+        let err = parse_program(src).unwrap_err().to_string();
+        assert!(err.contains("unbound value '%nope'"), "{err}");
+        assert!(err.contains("hint: in scope: %a, %b"), "{err}");
+        assert!(!err.contains("canonical formatter"), "{err}");
+
+        let src = r#"(program [] ((%a i64)) -> (i64)
+  (%x (prim add %a %r0_a1))
+  (results %x))"#;
+        let err = parse_program(src).unwrap_err().to_string();
+        assert!(err.contains("canonical formatter"), "{err}");
+
+        let src = r#"(program [] ((%n i64)) -> (i64)
+  (%out
+    (theta ((%lx i64 %n))
+      (%y (prim add %lx %nope))
+      (%done (const bool false))
+      (results %done %y)))
+  (results %out))"#;
+        let err = parse_program(src).unwrap_err().to_string();
+        assert!(err.contains("hint: in scope:"), "{err}");
+        assert!(err.contains("theta state list"), "{err}");
+        assert!(err.contains("linear values"), "{err}");
+    }
+
+    #[test]
+    fn perf03_canonical_name_detection() {
+        for ok in ["%r0_a1", "%g3_a0", "%m2_a1", "%n7", "%n7_1"] {
+            assert!(looks_canonical_name(ok), "{ok}");
+        }
+        for bad in ["%n", "%res", "%r_a1", "%acc", "%n7x", "x"] {
+            assert!(!looks_canonical_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn perf03_prim_eq_type_hints() {
+        for (ty, hint) in [
+            ("str", "(prim str_eq %a %b)"),
+            ("bytes", "(prim bytes_eq %a %b)"),
+            ("bool", "(select %a %b (prim not %b))"),
+        ] {
+            let src = format!(
+                "(program [] ((%a {ty}) (%b {ty})) -> (bool)\n  (%x (prim eq %a %b))\n  (results %x))"
+            );
+            let err = parse_program(&src).unwrap_err().to_string();
+            assert!(err.contains("prim 'eq' arg 0 expects I64"), "{err}");
+            assert!(err.contains(hint), "{err}");
+        }
     }
 }

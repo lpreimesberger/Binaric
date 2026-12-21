@@ -3644,7 +3644,9 @@ pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
         Some("sync") => cmd_pkg_sync(&args[1..]),
         Some("status") => cmd_status(&args[1..]),
         Some("check-update") => cmd_check_update(&args[1..]),
-        Some(other) => Err(format!("unknown pkg subcommand '{other}'\n{}", pkg_help())),
+        Some(other) => Err(format!(
+            "unknown pkg subcommand '{other}' \u{2014} try one of: record, catalog-add, catalog-export, import-local, search, get, sync, status, check-update; run 'binaric pkg help' for details"
+        )),
     }
 }
 

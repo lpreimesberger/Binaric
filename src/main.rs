@@ -216,6 +216,7 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("bundle", "sign") => Some("usage: binaric bundle sign <in.bnr> --key <k.bkey.json|env:VAR|-> [-o <out.bnr>]"),
         ("bundle", "verify") => Some("usage: binaric bundle verify <file.bnr> [--trust <file.bpub>]... [--require-signed] [--strict] [--profile <default|cnsa-2.0>]"),
         ("bundle", "inspect") => Some("usage: binaric bundle inspect <file.bnr> [--graph-json] [--sexpr] [--trust <file.bpub>]..."),
+        ("pkg", "search") => Some("usage: binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <cat.bpub>]... [--pure] [--effect <e>]... [--args <csv>] [--results <csv>] [--cap <c>]... [--name <pkg>] [--license <spdx>] [--author <fp>] [--limit <n>] [--tls-ca <pem>] [--json]"),
         ("key", "create") => Some("usage: binaric key create --slot <name> --alg <alg> --backend <uri> --out <blob.btpm> [--pcr 0,7]"),
         ("key", "info") => Some("usage: binaric key info <blob.btpm>"),
         ("key", "attest") => Some("usage: binaric key attest <blob.btpm> [--backend <uri>]"),

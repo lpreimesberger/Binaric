@@ -41,6 +41,9 @@ const PKG_MIRRORS_FORMAT: &str = "binaric-pkg-mirrors/1";
 const PKG_HEADS_FORMAT: &str = "binaric-pkg-heads/1";
 const PKG_CONFIG_FORMAT: &str = "binaric-pkg-config/1";
 
+pub const DEFAULT_DIRECTORY_URL: &str = "https://thatcatcamp.github.io/binaric-directory";
+const DIRECTORY_CELLS_FORMAT: &str = "binaric-directory-cells/1";
+
 const MAX_NAME_BYTES: usize = 128;
 const MAX_SUMMARY_BYTES: usize = 4096;
 const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
@@ -1034,6 +1037,8 @@ pub struct HeadsState {
 pub struct PkgConfig {
     pub format: String,
     #[serde(default)]
+    pub directory: Option<String>,
+    #[serde(default)]
     pub indexes: Vec<String>,
     #[serde(default)]
     pub mirrors: Vec<String>,
@@ -1221,6 +1226,13 @@ fn load_config(path: &Path) -> Result<PkgConfig, PkgError> {
             .collect()
     };
     let mut cfg = cfg;
+    cfg.directory = cfg.directory.map(|d| {
+        if d.contains("://") || Path::new(&d).is_absolute() || d.trim().is_empty() {
+            d
+        } else {
+            base.join(&d).to_string_lossy().into_owned()
+        }
+    });
     cfg.catalog_trust = resolve(cfg.catalog_trust);
     cfg.author_trust = resolve(cfg.author_trust);
     Ok(cfg)
@@ -2365,8 +2377,280 @@ fn check_package_update(
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+struct DirectoryCellsDoc {
+    format: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    generated_at: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cell_count: Option<usize>,
+    #[serde(default)]
+    cells: Vec<DirectoryCell>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectoryCell {
+    cell: String,
+    package: String,
+    seq: u64,
+    author_fp: String,
+    bundle_id: String,
+    signature: String,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    mirror_url: Option<String>,
+    #[serde(default)]
+    catalog_slug: Option<String>,
+    #[serde(default)]
+    catalog_fp: Option<String>,
+    #[serde(default)]
+    author_key_url: Option<String>,
+    #[serde(default)]
+    catalog_key_url: Option<String>,
+    #[serde(default)]
+    graph_url: Option<String>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    results: Vec<String>,
+    #[serde(default)]
+    effects: Vec<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    is_pure: bool,
+    #[serde(default)]
+    entry_caps: Vec<String>,
+}
+
+struct DirectorySearchFilter<'a> {
+    query: Option<&'a str>,
+    author: Option<&'a str>,
+    name: Option<&'a str>,
+    license: Option<&'a str>,
+    args_csv: Option<&'a str>,
+    results_csv: Option<&'a str>,
+    effects: &'a [String],
+    effect_pure_only: bool,
+    caps: &'a [String],
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DirectoryMatch {
+    cell: String,
+    package: String,
+    seq: u64,
+    selector: String,
+    author_fp: String,
+    bundle_id: String,
+    signature: String,
+    args: Vec<String>,
+    results: Vec<String>,
+    effects: Vec<String>,
+    is_pure: bool,
+    entry_caps: Vec<String>,
+    license: Option<String>,
+    summary: Option<String>,
+    keywords: Vec<String>,
+    mirror_url: Option<String>,
+    catalog_slug: Option<String>,
+    catalog_fp: Option<String>,
+    author_key_url: Option<String>,
+    catalog_key_url: Option<String>,
+    graph_url: Option<String>,
+}
+
+fn normalize_directory_origin(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/v1/cells.json")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn resolve_directory_origin(cli: Option<&str>, env: Option<&str>, cfg: Option<&str>) -> String {
+    fn non_empty(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let chosen = non_empty(cli)
+        .or_else(|| non_empty(env))
+        .or_else(|| non_empty(cfg))
+        .unwrap_or(DEFAULT_DIRECTORY_URL);
+    normalize_directory_origin(chosen)
+}
+
+fn resolve_directory_asset_url(base: &str, rel: &str) -> String {
+    if rel.starts_with("https://") || rel.starts_with("http://") || rel.starts_with("file://") {
+        rel.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            rel.trim_start_matches('/')
+        )
+    }
+}
+
+fn license_matches(license: &str, want: &str) -> bool {
+    match crate::license::validate_spdx_license(license) {
+        Ok(expr) => {
+            crate::license::license_allowed(&expr, &[want.to_string()], &[]).unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+fn query_tokens_match(query: &str, hay: &str) -> bool {
+    let hay_lower = hay.to_ascii_lowercase();
+    query
+        .split_ascii_whitespace()
+        .all(|tok| hay_lower.contains(&tok.to_ascii_lowercase()))
+}
+
+fn search_directory_cells(
+    base_origin: &str,
+    tls_cfg: Option<&TlsConfig>,
+    filter: &DirectorySearchFilter<'_>,
+) -> Result<Vec<DirectoryMatch>, String> {
+    let raw = crate::pkg_http::fetch_bytes(base_origin, "v1/cells.json", MAX_BUNDLE_BYTES, tls_cfg)
+        .map_err(|e| format!("failed to fetch directory '{base_origin}/v1/cells.json': {e}"))?;
+    let doc: DirectoryCellsDoc = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid directory cells JSON from '{base_origin}': {e}"))?;
+    if doc.format != DIRECTORY_CELLS_FORMAT {
+        return Err(format!(
+            "unexpected directory cells format '{}' (expected '{DIRECTORY_CELLS_FORMAT}')",
+            doc.format
+        ));
+    }
+
+    let mut matches: Vec<DirectoryCell> = doc
+        .cells
+        .into_iter()
+        .filter(|c| {
+            if let Some(a) = filter.author {
+                if c.author_fp != a {
+                    return false;
+                }
+            }
+            if let Some(n) = filter.name {
+                if c.package != n {
+                    return false;
+                }
+            }
+            if let Some(want) = filter.license {
+                if !license_matches(c.license.as_deref().unwrap_or(""), want) {
+                    return false;
+                }
+            }
+            if let Some(csv) = filter.args_csv {
+                if !types_slice_match(&c.args, csv) {
+                    return false;
+                }
+            }
+            if let Some(csv) = filter.results_csv {
+                if !types_slice_match(&c.results, csv) {
+                    return false;
+                }
+            }
+            if !filter.effects.is_empty() {
+                if filter.effect_pure_only {
+                    if !c.effects.is_empty() {
+                        return false;
+                    }
+                } else if !filter
+                    .effects
+                    .iter()
+                    .all(|want| c.effects.iter().any(|e| e == want))
+                {
+                    return false;
+                }
+            }
+            if !filter.caps.is_empty()
+                && !filter
+                    .caps
+                    .iter()
+                    .all(|cap| c.entry_caps.iter().any(|e| e == cap))
+            {
+                return false;
+            }
+            if let Some(q) = filter.query {
+                let hay = format!(
+                    "{} {} {} {} {} {} {}",
+                    c.cell,
+                    c.package,
+                    c.summary.as_deref().unwrap_or(""),
+                    c.keywords.join(" "),
+                    c.signature,
+                    c.license.as_deref().unwrap_or(""),
+                    c.author_fp
+                );
+                if !query_tokens_match(q, &hay) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    matches.sort_by(|a, b| {
+        (&a.package, &a.cell, &a.author_fp, a.seq).cmp(&(&b.package, &b.cell, &b.author_fp, b.seq))
+    });
+    if let Some(limit) = filter.limit {
+        matches.truncate(limit);
+    }
+
+    Ok(matches
+        .into_iter()
+        .map(|c| {
+            let selector = format!("{}/{}@{}", c.author_fp, c.package, c.seq);
+            let is_pure = c.effects.is_empty();
+            DirectoryMatch {
+                cell: c.cell,
+                package: c.package,
+                seq: c.seq,
+                selector,
+                author_fp: c.author_fp,
+                bundle_id: c.bundle_id,
+                signature: c.signature,
+                args: c.args,
+                results: c.results,
+                effects: c.effects,
+                is_pure,
+                entry_caps: c.entry_caps,
+                license: c.license,
+                summary: c.summary,
+                keywords: c.keywords,
+                mirror_url: c.mirror_url,
+                catalog_slug: c.catalog_slug,
+                catalog_fp: c.catalog_fp,
+                author_key_url: c
+                    .author_key_url
+                    .as_deref()
+                    .map(|u| resolve_directory_asset_url(base_origin, u)),
+                catalog_key_url: c
+                    .catalog_key_url
+                    .as_deref()
+                    .map(|u| resolve_directory_asset_url(base_origin, u)),
+                graph_url: c
+                    .graph_url
+                    .as_deref()
+                    .map(|u| resolve_directory_asset_url(base_origin, u)),
+            }
+        })
+        .collect())
+}
+
 fn cmd_search(args: &[String]) -> Result<(), String> {
-    let mut query: Option<String> = None;
+    let mut query_terms: Vec<String> = Vec::new();
+    let mut directory_arg: Option<String> = None;
     let mut indexes: Vec<String> = Vec::new();
     let mut catalog_trust_paths: Vec<PathBuf> = Vec::new();
     let mut args_filter: Option<String> = None;
@@ -2376,6 +2660,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut author_filter: Option<String> = None;
     let mut name_filter: Option<String> = None;
     let mut license_filter: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut tls_ca_path: Option<PathBuf> = None;
     let mut json_out = false;
     let mut store_dir = PathBuf::from(".binaric");
     let mut config_path = PathBuf::from(".binaric/pkg-config.json");
@@ -2387,6 +2673,14 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 config_path = PathBuf::from(
                     args.get(i + 1)
                         .ok_or_else(|| "--config requires a path".to_string())?,
+                );
+                i += 2;
+            }
+            "--directory" => {
+                directory_arg = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--directory requires a URL or path".to_string())?
+                        .clone(),
                 );
                 i += 2;
             }
@@ -2420,6 +2714,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                         .clone(),
                 );
                 i += 2;
+            }
+            "--pure" => {
+                if !effects_filter.iter().any(|e| e == "pure") {
+                    effects_filter.push("pure".to_string());
+                }
+                i += 1;
             }
             "--effect" => {
                 effects_filter.push(
@@ -2461,6 +2761,23 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
+            "--limit" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--limit requires a non-negative integer".to_string())?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --limit '{raw}': expected integer"))?;
+                limit = Some(parsed);
+                i += 2;
+            }
+            "--tls-ca" => {
+                tls_ca_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--tls-ca requires a PEM path".to_string())?,
+                ));
+                i += 2;
+            }
             "--store" => {
                 store_dir = PathBuf::from(
                     args.get(i + 1)
@@ -2475,12 +2792,17 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}' for pkg search"));
             }
-            pos if query.is_none() => {
-                query = Some(pos.to_string());
+            pos => {
+                query_terms.push(pos.to_string());
                 i += 1;
             }
-            other => return Err(format!("unexpected argument '{other}' for pkg search")),
         }
+    }
+
+    let query = (!query_terms.is_empty()).then(|| query_terms.join(" "));
+
+    if directory_arg.is_some() && !indexes.is_empty() {
+        return Err("cannot combine --directory and --index in pkg search".to_string());
     }
 
     // `pure` means "no effects at all"; it cannot be combined with other effect names.
@@ -2497,6 +2819,67 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     };
 
     let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let tls_cfg = match &tls_ca_path {
+        Some(path) => {
+            let mut cfg = TlsConfig::new();
+            cfg.add_ca_pem_file(&path.to_string_lossy())
+                .map_err(|e| format!("--tls-ca: {e}"))?;
+            Some(cfg)
+        }
+        None => None,
+    };
+
+    let use_directory =
+        directory_arg.is_some() || (indexes.is_empty() && config.indexes.is_empty());
+
+    if use_directory {
+        if !catalog_trust_paths.is_empty() {
+            return Err(
+                "--trust applies to signed catalog --index searches (pass --index <url> or omit --trust to search the directory)"
+                    .to_string(),
+            );
+        }
+        let env_dir = std::env::var("BINARIC_DIRECTORY").ok();
+        let base_origin = resolve_directory_origin(
+            directory_arg.as_deref(),
+            env_dir.as_deref(),
+            config.directory.as_deref(),
+        );
+        let filter = DirectorySearchFilter {
+            query: query.as_deref(),
+            author: author_filter.as_deref(),
+            name: name_filter.as_deref(),
+            license: license_filter.as_deref(),
+            args_csv: args_filter.as_deref(),
+            results_csv: results_filter.as_deref(),
+            effects: &effects_filter,
+            effect_pure_only,
+            caps: &caps_filter,
+            limit,
+        };
+        let matches = search_directory_cells(&base_origin, tls_cfg.as_ref(), &filter)?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&matches).map_err(|e| e.to_string())?
+            );
+        } else {
+            for m in &matches {
+                println!(
+                    "{}/{}  {}  effects=[{}]  license={}  pkg={}  mirror={}",
+                    m.package,
+                    m.cell,
+                    m.signature,
+                    m.effects.join(","),
+                    m.license.as_deref().unwrap_or("-"),
+                    m.selector,
+                    m.mirror_url.as_deref().unwrap_or("-"),
+                );
+            }
+        }
+        return Ok(());
+    }
+
     if indexes.is_empty() {
         indexes = config.indexes;
     }
@@ -2508,12 +2891,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
     let mut heads = load_heads(&store).map_err(|e| e.to_string())?;
     let mut mirrors = load_mirrors(&store).map_err(|e| e.to_string())?;
-    let matches = search_records(
+    let mut matches = search_records(
         &indexes,
         &catalog_trust,
         &mut heads,
         &mut mirrors,
-        None,
+        tls_cfg.as_ref(),
         |rec| {
             if let Some(a) = &author_filter {
                 if &rec.record.author.pubkey_sha256() != a {
@@ -2526,14 +2909,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 }
             }
             if let Some(want) = &license_filter {
-                let ok = match crate::license::validate_spdx_license(&rec.record.license) {
-                    Ok(expr) => {
-                        crate::license::license_allowed(&expr, std::slice::from_ref(want), &[])
-                            .unwrap_or(false)
-                    }
-                    Err(_) => false,
-                };
-                if !ok {
+                if !license_matches(&rec.record.license, want) {
                     return false;
                 }
             }
@@ -2564,21 +2940,30 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 return false;
             }
             if let Some(q) = &query {
-                let q = q.to_lowercase();
+                let root_names = rec
+                    .record
+                    .root_signatures
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let hay = format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     rec.record.name,
                     rec.record.summary,
-                    rec.record.author.pubkey_sha256()
-                )
-                .to_lowercase();
-                if !hay.contains(&q) {
+                    rec.record.author.pubkey_sha256(),
+                    root_names
+                );
+                if !query_tokens_match(q, &hay) {
                     return false;
                 }
             }
             true
         },
     )?;
+    if let Some(limit) = limit {
+        matches.truncate(limit);
+    }
     save_heads(&store, &heads).map_err(|e| e.to_string())?;
     save_mirrors(&store, &mirrors).map_err(|e| e.to_string())?;
 
@@ -2636,15 +3021,19 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn types_csv_match(sigs: &BTreeMap<String, RootSignature>, is_args: bool, csv: &str) -> bool {
+fn types_slice_match(ty: &[String], csv: &str) -> bool {
     let wanted: Vec<&str> = csv
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    ty.len() == wanted.len() && ty.iter().zip(&wanted).all(|(a, b)| a == b)
+}
+
+fn types_csv_match(sigs: &BTreeMap<String, RootSignature>, is_args: bool, csv: &str) -> bool {
     sigs.values().any(|sig| {
         let ty = if is_args { &sig.args } else { &sig.results };
-        ty.len() == wanted.len() && ty.iter().zip(&wanted).all(|(a, b)| a == b)
+        types_slice_match(ty, csv)
     })
 }
 
@@ -3657,7 +4046,7 @@ fn pkg_help() -> String {
         "  binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>... [--seq <n>]",
         "  binaric pkg catalog-export <catalog_dir> -o <static_dir>",
         "  binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
-        "  binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--cap <cap>]... [--author <fp>] [--name <pkg>] [--license <spdx_id>] [--store <dir>] [--json]",
+        "  binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <catalog.bpub.json>]... [--pure] [--effect <name>]... [--args <csv>] [--results <csv>] [--cap <cap>]... [--name <pkg>] [--license <spdx_id>] [--author <fp>] [--limit <n>] [--tls-ca <ca.pem>] [--store <dir>] [--json]  (defaults to Binaric Canon directory https://thatcatcamp.github.io/binaric-directory or BINARIC_DIRECTORY)",
         "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--allow-license <id>]... [--deny-license <id>]... [--tls-ca <ca.pem>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
         "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
@@ -5311,6 +5700,7 @@ mod tests {
     fn write_config(path: &Path, indexes: &[&Path], mirrors: &[&Path], cat: &Path, auth: &Path) {
         let cfg = PkgConfig {
             format: PKG_CONFIG_FORMAT.to_string(),
+            directory: None,
             indexes: indexes.iter().map(|p| s(p)).collect(),
             mirrors: mirrors.iter().map(|p| s(p)).collect(),
             catalog_trust: vec![s(cat)],
@@ -6872,5 +7262,331 @@ mod tests {
         let env = upd_env("upd-uptodate", 1, &[(1, "add", &add)], None);
         run_check(&env, "", &[]).unwrap();
         let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    fn write_sample_directory(dir: &Path, format: &str) {
+        let v1 = dir.join("v1");
+        std::fs::create_dir_all(&v1).unwrap();
+        let doc = serde_json::json!({
+            "format": format,
+            "generated_at": "2026-12-21T00:00:00Z",
+            "cell_count": 3,
+            "cells": [
+                {
+                    "cell": "jwt_sign_eddsa",
+                    "package": "binaric-auth-crypto",
+                    "seq": 1,
+                    "author_fp": "aaa",
+                    "bundle_id": "111",
+                    "license": "MIT",
+                    "summary": "Auth crypto",
+                    "keywords": ["jwt", "eddsa"],
+                    "args": ["(cap key:ed25519)", "str"],
+                    "results": ["(cap key:ed25519)", "bool", "str"],
+                    "signature": "((cap key:ed25519), str) -> ((cap key:ed25519), bool, str)",
+                    "effects": ["crypto"],
+                    "is_pure": false,
+                    "entry_caps": ["key:ed25519"],
+                    "mirror_url": "https://example.org/auth/",
+                    "catalog_slug": "binaric-auth",
+                    "catalog_fp": "ccc",
+                    "author_key_url": "v1/keys/aaa/author.bpub.json",
+                    "catalog_key_url": "v1/keys/aaa/binaric-auth.catalog.bpub.json",
+                    "graph_url": "v1/graphs/aaa/binaric-auth-crypto/1.graph.json"
+                },
+                {
+                    "cell": "base64url_decode",
+                    "package": "binaric-auth-pure",
+                    "seq": 2,
+                    "author_fp": "bbb",
+                    "bundle_id": "222",
+                    "license": "MIT",
+                    "summary": "Pure base64url decoder",
+                    "keywords": ["base64", "decode"],
+                    "args": ["str"],
+                    "results": ["bool", "bytes"],
+                    "signature": "(str) -> (bool, bytes)",
+                    "effects": [],
+                    "is_pure": true,
+                    "entry_caps": [],
+                    "mirror_url": "https://example.org/auth/",
+                    "catalog_slug": "binaric-auth",
+                    "catalog_fp": "ccc",
+                    "author_key_url": "https://cdn.example.org/author.bpub.json",
+                    "catalog_key_url": "v1/keys/bbb/binaric-auth.catalog.bpub.json",
+                    "graph_url": "v1/graphs/bbb/binaric-auth-pure/2.graph.json"
+                },
+                {
+                    "cell": "der_parse_tlv",
+                    "package": "binaric-der",
+                    "seq": 1,
+                    "author_fp": "bbb",
+                    "bundle_id": "333",
+                    "license": "Apache-2.0",
+                    "summary": null,
+                    "keywords": ["asn1", "der"],
+                    "args": ["bytes"],
+                    "results": ["bool", "bytes"],
+                    "signature": "(bytes) -> (bool, bytes)",
+                    "effects": [],
+                    "is_pure": true,
+                    "entry_caps": [],
+                    "mirror_url": "https://example.org/der/",
+                    "catalog_slug": "binaric-der",
+                    "catalog_fp": "ddd",
+                    "author_key_url": "v1/keys/bbb/author.bpub.json",
+                    "catalog_key_url": "v1/keys/bbb/binaric-der.catalog.bpub.json",
+                    "graph_url": "v1/graphs/bbb/binaric-der/1.graph.json"
+                }
+            ]
+        });
+        std::fs::write(v1.join("cells.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn directory_search_filters_and_resolves_urls() {
+        let dir = temp_dir("dir-search");
+        write_sample_directory(&dir, DIRECTORY_CELLS_FORMAT);
+        let plain = dir.to_string_lossy().into_owned();
+        let file_url = format!("file://{plain}");
+        let suffix_url = format!("{plain}/v1/cells.json");
+
+        // Local path, file:// URL, and /v1/cells.json suffix all normalize cleanly.
+        for raw in [plain.as_str(), file_url.as_str(), suffix_url.as_str()] {
+            let origin = normalize_directory_origin(raw);
+            let filter = DirectorySearchFilter {
+                query: None,
+                author: None,
+                name: None,
+                license: None,
+                args_csv: None,
+                results_csv: None,
+                effects: &[],
+                effect_pure_only: false,
+                caps: &[],
+                limit: None,
+            };
+            let got = search_directory_cells(&origin, None, &filter).unwrap();
+            let names: Vec<_> = got.iter().map(|m| m.cell.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["jwt_sign_eddsa", "base64url_decode", "der_parse_tlv"],
+                "raw={raw}"
+            );
+            // Relative key/graph URLs resolve against origin; absolute URLs stay untouched.
+            assert_eq!(
+                got[1].author_key_url.as_deref(),
+                Some("https://cdn.example.org/author.bpub.json")
+            );
+            assert_eq!(
+                got[1].catalog_key_url.as_deref(),
+                Some(format!("{origin}/v1/keys/bbb/binaric-auth.catalog.bpub.json").as_str())
+            );
+            assert_eq!(
+                got[1].graph_url.as_deref(),
+                Some(format!("{origin}/v1/graphs/bbb/binaric-auth-pure/2.graph.json").as_str())
+            );
+            assert_eq!(got[1].selector, "bbb/binaric-auth-pure@2");
+            assert!(got[1].is_pure);
+            assert!(got[2].summary.is_none());
+        }
+
+        // Multi-word query + pure + args/results/license/author/name/limit filters.
+        let origin = normalize_directory_origin(&plain);
+        let q = DirectorySearchFilter {
+            query: Some("base64 decode"),
+            author: Some("bbb"),
+            name: Some("binaric-auth-pure"),
+            license: Some("MIT"),
+            args_csv: Some("str"),
+            results_csv: Some("bool, bytes"),
+            effects: &["pure".to_string()],
+            effect_pure_only: true,
+            caps: &[],
+            limit: Some(5),
+        };
+        let got = search_directory_cells(&origin, None, &q).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].cell, "base64url_decode");
+
+        // Effect + cap filter.
+        let eff = DirectorySearchFilter {
+            query: None,
+            author: None,
+            name: None,
+            license: None,
+            args_csv: None,
+            results_csv: None,
+            effects: &["crypto".to_string()],
+            effect_pure_only: false,
+            caps: &["key:ed25519".to_string()],
+            limit: None,
+        };
+        let got = search_directory_cells(&origin, None, &eff).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].cell, "jwt_sign_eddsa");
+        assert!(!got[0].is_pure);
+
+        // Limit truncates sorted output.
+        let lim = DirectorySearchFilter {
+            query: None,
+            author: None,
+            name: None,
+            license: None,
+            args_csv: None,
+            results_csv: None,
+            effects: &[],
+            effect_pure_only: false,
+            caps: &[],
+            limit: Some(1),
+        };
+        let got = search_directory_cells(&origin, None, &lim).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].cell, "jwt_sign_eddsa");
+
+        // cmd_search in directory mode must NOT create --store on disk.
+        let ghost_store = dir.join("never-created-store");
+        cmd_search(&[
+            "base64".into(),
+            "decode".into(),
+            "--directory".into(),
+            plain.clone(),
+            "--pure".into(),
+            "--store".into(),
+            ghost_store.to_string_lossy().into_owned(),
+            "--config".into(),
+            dir.join("missing-cfg.json").to_string_lossy().into_owned(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(
+            !ghost_store.exists(),
+            "directory search must not create a .binaric store"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_search_flag_errors_and_config_override() {
+        let dir = temp_dir("dir-search-err");
+        let missing_cfg = dir.join("missing.json").to_string_lossy().into_owned();
+        let plain = dir.to_string_lossy().into_owned();
+
+        // --directory + --index rejected.
+        let err = cmd_search(&[
+            "--directory".into(),
+            plain.clone(),
+            "--index".into(),
+            "https://example.org".into(),
+            "--config".into(),
+            missing_cfg.clone(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("cannot combine --directory and --index"),
+            "{err}"
+        );
+
+        // --trust without --index rejected in directory mode.
+        let err = cmd_search(&[
+            "--directory".into(),
+            plain.clone(),
+            "--trust".into(),
+            dir.join("cat.bpub.json").to_string_lossy().into_owned(),
+            "--config".into(),
+            missing_cfg.clone(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("--trust"), "{err}");
+
+        // --pure + --effect io rejected.
+        let err = cmd_search(&[
+            "--pure".into(),
+            "--effect".into(),
+            "io".into(),
+            "--config".into(),
+            missing_cfg.clone(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("pure"), "{err}");
+
+        // Invalid --limit rejected.
+        let err = cmd_search(&[
+            "--limit".into(),
+            "nope".into(),
+            "--config".into(),
+            missing_cfg.clone(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("--limit"), "{err}");
+
+        // Unexpected format rejected.
+        write_sample_directory(&dir, "wrong-format/99");
+        let err = search_directory_cells(
+            &plain,
+            None,
+            &DirectorySearchFilter {
+                query: None,
+                author: None,
+                name: None,
+                license: None,
+                args_csv: None,
+                results_csv: None,
+                effects: &[],
+                effect_pure_only: false,
+                caps: &[],
+                limit: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("unexpected directory cells format"), "{err}");
+
+        // Precedence helper: cli > env > config > DEFAULT_DIRECTORY_URL.
+        assert_eq!(
+            resolve_directory_origin(
+                Some("https://a.example/"),
+                Some("https://b.example"),
+                Some("https://c.example")
+            ),
+            "https://a.example"
+        );
+        assert_eq!(
+            resolve_directory_origin(
+                None,
+                Some("https://b.example/v1/cells.json"),
+                Some("https://c.example")
+            ),
+            "https://b.example"
+        );
+        assert_eq!(
+            resolve_directory_origin(None, Some("   "), Some("https://c.example/")),
+            "https://c.example"
+        );
+        assert_eq!(
+            resolve_directory_origin(None, None, None),
+            DEFAULT_DIRECTORY_URL
+        );
+
+        // pkg-config.json `directory` override (relative path resolved against config dir).
+        let sub = dir.join("canon");
+        write_sample_directory(&sub, DIRECTORY_CELLS_FORMAT);
+        let cfg_path = dir.join("pkg-config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "format": PKG_CONFIG_FORMAT,
+                "directory": "canon"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert_eq!(
+            loaded.directory.as_deref(),
+            Some(sub.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

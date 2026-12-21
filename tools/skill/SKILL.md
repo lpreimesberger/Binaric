@@ -138,7 +138,8 @@ Before publishing a library repo: write a concise human `README.md` and matching
 
 Consume (device / app):
 1. Import a fetched record + bundle locally: `binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>...`.
-2. Search an index: `binaric pkg search [<query>] [--index <url>]... [--trust <catalog.bpub.json>]... [--args <csv>] [--results <csv>] [--effect <name>]... [--license <spdx_id>] [--author <fp>]`.
+2. Search the Binaric Canon directory (`https://thatcatcamp.github.io/binaric-directory`, overridable via `--directory <url>` or `BINARIC_DIRECTORY`) at cell granularity when no `--index` is given, or search signed catalogs when `--index` is passed:
+   `binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <catalog.bpub.json>]... [--pure] [--effect <name>]... [--args <csv>] [--results <csv>] [--cap <cap>]... [--name <pkg>] [--license <spdx_id>] [--author <fp>] [--limit <n>] [--tls-ca <ca.pem>] [--json]`.
 3. Verify, fetch, and install: `binaric pkg get <author_fp>/<name>[@<seq>] [--index <url>]... [--trust <author.bpub.json>]... [--catalog-trust <catalog.bpub.json>]... [--allow-license <id>]... [--deny-license <id>]... [--namespace <ns>]`.
 4. Sync manifest deps & check updates: `binaric pkg sync [--manifest binaric.json]`, `binaric pkg status`, `binaric pkg check-update <author_fp>/<name>[@<seq>]`.
 

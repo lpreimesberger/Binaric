@@ -2641,8 +2641,15 @@ fn cli_auth_sources_attest_statuses_and_literal_rejection() {
         .arg(sw.uri())
         .args(["--out", &out, "--auth", auth]);
         if let Some((k, v)) = env {
-            use std::os::unix::ffi::OsStrExt;
-            cmd.env(k, std::ffi::OsStr::from_bytes(v));
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                cmd.env(k, std::ffi::OsStr::from_bytes(v));
+            }
+            #[cfg(not(unix))]
+            {
+                cmd.env(k, std::str::from_utf8(v).unwrap());
+            }
         }
         let o = if let Some(data) = stdin_data {
             use std::io::Write;
@@ -2693,8 +2700,15 @@ fn cli_auth_sources_attest_statuses_and_literal_rejection() {
                 cmd.args(["--auth", a]);
             }
             if let Some((k, v)) = env {
-                use std::os::unix::ffi::OsStrExt;
-                cmd.env(k, std::ffi::OsStr::from_bytes(v));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    cmd.env(k, std::ffi::OsStr::from_bytes(v));
+                }
+                #[cfg(not(unix))]
+                {
+                    cmd.env(k, std::str::from_utf8(v).unwrap());
+                }
             }
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())

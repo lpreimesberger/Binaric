@@ -440,18 +440,31 @@ impl AuthSource {
     pub fn read(&self) -> Result<Zeroizing<Vec<u8>>, AuthSourceError> {
         let err = |errno, msg: String| AuthSourceError { errno, msg };
         let mut buf = match self {
-            AuthSource::Env(var) => {
-                use std::os::unix::ffi::OsStringExt;
-                match std::env::var_os(var) {
-                    Some(v) => Zeroizing::new(v.into_vec()),
-                    None => {
+            AuthSource::Env(var) => match std::env::var_os(var) {
+                #[cfg(unix)]
+                Some(v) => {
+                    use std::os::unix::ffi::OsStringExt;
+                    Zeroizing::new(v.into_vec())
+                }
+                #[cfg(not(unix))]
+                Some(v) => match v.into_string() {
+                    Ok(s) => Zeroizing::new(s.into_bytes()),
+                    Err(_) => {
                         return Err(err(
-                            EACCES,
-                            format!("auth source env:{var}: environment variable is not set"),
+                            EINVAL,
+                            format!(
+                                "auth source env:{var}: environment variable is not valid UTF-8"
+                            ),
                         ))
                     }
+                },
+                None => {
+                    return Err(err(
+                        EACCES,
+                        format!("auth source env:{var}: environment variable is not set"),
+                    ))
                 }
-            }
+            },
             AuthSource::File(path) => {
                 let f = std::fs::File::open(path)
                     .map_err(|e| err(EIO, format!("auth source file:{path}: {e}")))?;
@@ -787,6 +800,7 @@ fn parse_backend_parts(scheme: &str, rest: &str) -> Result<BackendUri, i64> {
 
 enum Conn {
     Tcp(std::net::TcpStream),
+    #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
 }
 
@@ -794,6 +808,7 @@ impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Conn::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
             Conn::Unix(s) => s.read(buf),
         }
     }
@@ -802,12 +817,14 @@ impl Write for Conn {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Conn::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
             Conn::Unix(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Conn::Tcp(s) => s.flush(),
+            #[cfg(unix)]
             Conn::Unix(s) => s.flush(),
         }
     }
@@ -979,12 +996,19 @@ impl Tpm {
                 s.set_nodelay(true).ok();
                 Conn::Tcp(s)
             }
+            #[cfg(unix)]
             Endpoint::Unix(path) => {
                 let s = std::os::unix::net::UnixStream::connect(path)
                     .map_err(|e| io_err(&format!("connect {path}"), e))?;
                 s.set_read_timeout(Some(SOCKET_TIMEOUT)).ok();
                 s.set_write_timeout(Some(SOCKET_TIMEOUT)).ok();
                 Conn::Unix(s)
+            }
+            #[cfg(not(unix))]
+            Endpoint::Unix(path) => {
+                return Err(TpmError::Io(format!(
+                    "connect {path}: Unix domain sockets are not supported on this platform"
+                )));
             }
             Endpoint::Device(_) => return Err(TpmError::Malformed("device has no socket")),
         };
@@ -3367,6 +3391,7 @@ pub fn create_file_slot(path: &str, alg: &str) -> Result<(), String> {
     hex.push('\n');
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);

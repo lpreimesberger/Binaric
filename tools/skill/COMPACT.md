@@ -1,32 +1,33 @@
 # Binaric card
-Author `.sexpr` only (never JS/Python/Rust; `.binaric/` is the object store). Write files with a file-write tool or a single-quoted heredoc `<<'EOF'`, never unquoted bash commands containing `(`. `;` starts a comment.
+Author `.sexpr` only (never JS/Python/Rust; `.binaric/` is the store). Write via file tool or `<<'EOF'`, never unquoted bash with `(`. `;` starts a comment.
 
 ## Syntax
 `(program [effects] ((%a T)...) -> (T...) stmt... (results %v...))`
-Bind `(%x expr)`; 2+ outputs `((%a %b) expr)`. Operands: `%var`, `?hole`, inline literals (`42 true "s" #x"ab"`) or nested pure 1-output exprs `(prim eq (prim add %x 1) 5)`; `str_concat`/`bytes_concat` take 2+ operands. Bind `bedrock`/`call`/`if`/`theta`/`match`/`par`, `buf_*` and multi-output prims (`bytes_at`, `div_*`) first. Every region ends with `(results ...)`. One sum return still needs parens: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
+Bind `(%x expr)`; 2+ outputs `((%a %b) expr)`. Args: `%var`, `?hole`, inline literals (`42 true "s" #x"ab"`) or pure 1-out `(prim eq (prim add %x 1) 5)`; `str_concat`/`bytes_concat` take 2+. Bind `bedrock`/`call`/`if`/`theta`/`match`/`par`, `buf_*`, multi-out (`bytes_at`, `div_*`) first. Regions end with `(results ...)`. One sum return needs parens: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
 - `(const i64 42)` `(const bool true)` `(const str "a\n")` `(const bytes #x"ab")`
 - `(prim add %a %b)` `(bedrock stdout_write %out %msg)` `(periph <op> ..)` `(typed <op> <T> ..)`
-- `(call @name %args..)` or `(call #<64hex> ..)`: callee body is in the store (put callees before callers); the call graph is acyclic, so loop with `theta`, not recursion.
-- `(if %c (then .. (results %r)) (else .. (results %r)))`; `(select %c %a %b)` picks between two same-typed non-linear values.
+- `(call @name %args..)` or `(call #<64hex> ..)`: callee in store first; acyclic, loop via `theta`.
+- Bind `(%r (if %c (then .. (results %v)) (else .. (results %v))))` or `((%a %b) (if ..))` — never bare `(if ..)`; `(select %c %a %b)` picks non-linear values.
 - `(gamma %c ((%in T %src)..) -> (T..) (branch false (..) .. (results ..)) (branch true ..))`: false first (`if` = else first).
-- `(theta ((%s T %init)..) body.. (results %cont %s0..))`: runs >=1x; `%cont` true repeats; returns state vars (linear must be in state).
+- `(theta ((%s T %init)..) body.. (results %cont %s0..))`: >=1x; `%cont` true repeats; linear in state.
 - `(match %sum (arm 0 (%f..) .. (results ..)) (arm 1 ..))`; `(inject (sum () (i64)) 1 %v)`.
 - `((%a %b) (par (branch .. (results ..)) (branch ..)))`: disjoint inputs. `(spawn @f [eff] (T..) %sched %args..)` -> `(cap sched)` + sum.
-- `((%x1 %y1) (seq %x %y))` orders independent caps.
+- `((%x1 %y1) (seq %x %y))` orders caps.
 
 ## Laws
-- `(cap R)` and `buf` are linear: use each exactly once (thread through ops, return, destroy, or `buf_freeze`). `if`/`match` capture any outer var used in any branch into all branches; each must consume or return it.
-- Close with `/2`: `fs_close/2` etc. take the cap and return `(bool ok, i64 err)`, no cap back; the host always releases it. Bare `*_close` are legacy: do not write them. For TLS, `seq` `conn_close/2` after `tls_close/2`.
-- Errors are values: `bool`, `i64` errno, or a `sum`. Fallible prims return `(ok, v)`; ops threading a `buf` or cap return it first.
-- `[effects]` on `program` covers the body and every callee.
-- A rejection gives `reason`, `legal_ops`, `legal_sources`: apply one, do not rewrite from scratch.
+- `(cap R)` and `buf` are linear: use once (thread, return, destroy, or `buf_freeze`). `if`/`match` capture outer vars used in any branch into all branches; each must consume/return them.
+- Close with `/2`: `fs_close/2` etc. return `(bool ok, i64 err)`, no cap back. Never bare `*_close`. For TLS, `seq` `conn_close/2` after `tls_close/2`.
+- Errors are values: `bool`, `i64` errno, or `sum`. Fallible prims: `(ok, v)`; `buf`/cap-threading ops return it first.
+- `[effects]` covers body and every callee.
+- On rejection (`reason`, `legal_ops`, `legal_sources`): apply one, don't rewrite.
 
 ## CLI
 `binaric check f.sexpr`
-`binaric run f.sexpr [--fs-root d] [--fuel n|unlimited] [args..]` (stdout lines on stdout, `results=[..]` on stderr; caps auto-supplied)
-`binaric store put f.sexpr --name n` then `binaric store run n [args..]`
-`binaric project import-dir <dir>`; `binaric cloud audit <t> [--allow e] [--deny e]`; `cloud invoke|serve`
+`binaric run f.sexpr [--fs-root d] [--fuel n|unlimited] [args..]` (stdout on stdout, `results=[..]` on stderr; caps auto-supplied)
+`binaric store put f.sexpr --name n`; `binaric store run n [args..]`
+`binaric project import-dir <dir>`; `binaric cloud audit <t> [--allow e] [--deny e]`
+`cloud invoke|serve`: caps supplied by type in any arg slot; non-cap `str` args bind `path, query, api-key, body` in order (`--path --query --api-key --body --secret K=V`).
 
 {{INVENTORY}}
 {{FIXTURES}}
-More: binaric skill --op <name> | --topic <project|pkg|session|cloud|key> | --guide
+All ops for these effects are above; only if unlisted: binaric skill --op <a,b> | --topic <project|pkg|session|cloud|key> | --guide

@@ -139,9 +139,11 @@ Before publishing a library repo: write a concise human `README.md` and matching
 Consume (device / app):
 1. Import a fetched record + bundle locally: `binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>...`.
 2. Search the Binaric Canon directory (`https://thatcatcamp.github.io/binaric-directory`, overridable via `--directory <url>` or `BINARIC_DIRECTORY`) at cell granularity when no `--index` is given, or search signed catalogs when `--index` is passed:
-   `binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <catalog.bpub.json>]... [--pure] [--effect <name>]... [--args <csv>] [--results <csv>] [--cap <cap>]... [--name <pkg>] [--license <spdx_id>] [--author <fp>] [--limit <n>] [--tls-ca <ca.pem>] [--json]`.
-3. Verify, fetch, and install: `binaric pkg get <author_fp>/<name>[@<seq>] [--index <url>]... [--trust <author.bpub.json>]... [--catalog-trust <catalog.bpub.json>]... [--allow-license <id>]... [--deny-license <id>]... [--namespace <ns>]`.
-4. Sync manifest deps & check updates: `binaric pkg sync [--manifest binaric.json]`, `binaric pkg status`, `binaric pkg check-update <author_fp>/<name>[@<seq>]`.
+   `binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <catalog.bpub.json>]... [--pure] [--effect <name>]... [--args <csv>] [--results <csv>] [--cap <cap>]... [--name <pkg>] [--license <spdx_id>] [--author <fp>] [--limit <n>] [--tls-ca <ca.pem>] [--json | --dep-json]`.
+3. Pin a Canon package (or unique cell name) into `keys/` and `binaric.json` `pkg-deps` in one step (verifies ML-DSA-87 public keys against their SHA-256 fingerprints before writing, never overwrites conflicting pinned keys, and optionally syncs immediately):
+   `binaric pkg pin <package_or_cell> [--namespace <ns>] [--directory <url>] [--manifest <binaric.json>] [--keys-dir <dir>] [--allow-license <id>]... [--deny-license <id>]... [--tls-ca <ca.pem>] [--sync] [--store <dir>] [--json]`.
+4. Verify, fetch, and install directly: `binaric pkg get <author_fp>/<name>[@<seq>] [--index <url>]... [--trust <author.bpub.json>]... [--catalog-trust <catalog.bpub.json>]... [--allow-license <id>]... [--deny-license <id>]... [--namespace <ns>]`.
+5. Sync manifest deps & check updates: `binaric pkg sync [--manifest binaric.json]`, `binaric pkg status`, `binaric pkg check-update <author_fp>/<name>[@<seq>]`.
 
 Local state lives under `.binaric/` (`provenance/`, `mirrors.json`, `pkg-heads.json`, `pkg-config.json`); `binaric git init` already ignores ephemeral store caches plus `dist/` and `*.bkey.json`.
 

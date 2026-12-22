@@ -48,7 +48,7 @@ fn compact_lambda_card_fits_budget_and_is_complete() {
     assert!(n >= 20, "expected the lambda bedrocks, saw {n}");
     assert!(card.contains("<<'EOF'"));
     assert!(card.contains(
-        "More: binaric skill --op <name> | --topic <project|pkg|session|cloud|key> | --guide"
+        "All ops for these effects are above; only if unlisted: binaric skill --op <a,b> | --topic <project|pkg|session|cloud|key> | --guide"
     ));
     assert!(card.contains("write_hi.sexpr") && card.contains("if_flag.sexpr"));
     for hint in [
@@ -59,6 +59,8 @@ fn compact_lambda_card_fits_budget_and_is_complete() {
         "epoch ms",
         "lt: a<b",
         "--allow",
+        "never bare",
+        "path, query, api-key, body",
     ] {
         assert!(card.contains(hint), "compact card missing hint: {hint}");
     }

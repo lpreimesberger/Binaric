@@ -7,8 +7,8 @@
 //! the IR, `HASH_FORMAT_VERSION`, the `.bnr` container, the BIRC VM, or the effect lattice.
 
 use crate::bundle::{
-    decode_hex_bytes, encode_hex_bytes, load_key_file, load_pubkey_file, Bundle, RootImports,
-    TrustedPubKey,
+    decode_hex_bytes, encode_hex_bytes, load_key_file, load_pubkey_file, Bundle, BundlePubKeyFile,
+    RootImports, TrustedPubKey,
 };
 use crate::cloud::format_effect_names;
 use crate::hash::HASH_FORMAT_VERSION;
@@ -2663,6 +2663,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut limit: Option<usize> = None;
     let mut tls_ca_path: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut dep_json_out = false;
     let mut store_dir = PathBuf::from(".binaric");
     let mut config_path = PathBuf::from(".binaric/pkg-config.json");
 
@@ -2789,6 +2790,10 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 json_out = true;
                 i += 1;
             }
+            "--dep-json" => {
+                dep_json_out = true;
+                i += 1;
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}' for pkg search"));
             }
@@ -2803,6 +2808,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
 
     if directory_arg.is_some() && !indexes.is_empty() {
         return Err("cannot combine --directory and --index in pkg search".to_string());
+    }
+    if json_out && dep_json_out {
+        return Err("cannot combine --json and --dep-json in pkg search".to_string());
+    }
+    if dep_json_out && !indexes.is_empty() {
+        return Err("--dep-json applies to directory searches (omit --index)".to_string());
     }
 
     // `pure` means "no effects at all"; it cannot be combined with other effect names.
@@ -2858,7 +2869,29 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             limit,
         };
         let matches = search_directory_cells(&base_origin, tls_cfg.as_ref(), &filter)?;
-        if json_out {
+        if dep_json_out {
+            let mut seen: BTreeSet<(String, String, u64)> = BTreeSet::new();
+            let mut deps: Vec<serde_json::Value> = Vec::new();
+            for m in &matches {
+                let key = (m.author_fp.clone(), m.package.clone(), m.seq);
+                if !seen.insert(key) {
+                    continue;
+                }
+                let fp12 = &m.author_fp[..m.author_fp.len().min(12)];
+                let slug = m.catalog_slug.as_deref().unwrap_or(&m.package);
+                deps.push(serde_json::json!({
+                    "package": m.selector,
+                    "namespace": m.package,
+                    "indexes": m.mirror_url.as_deref().into_iter().collect::<Vec<_>>(),
+                    "catalog_trust": [format!("keys/{slug}.catalog.bpub.json")],
+                    "author_trust": [format!("keys/{fp12}.author.bpub.json")],
+                }));
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&deps).map_err(|e| e.to_string())?
+            );
+        } else if json_out {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&matches).map_err(|e| e.to_string())?
@@ -2880,6 +2913,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    if dep_json_out {
+        return Err(
+            "--dep-json applies to directory searches (omit --index and clear config indexes)"
+                .to_string(),
+        );
+    }
     if indexes.is_empty() {
         indexes = config.indexes;
     }
@@ -4018,6 +4057,552 @@ fn search_records(
 // CLI dispatch.
 // ---------------------------------------------------------------------------
 
+fn verify_pubkey_bytes(bytes: &[u8], expected_fp: &str) -> Result<BundlePubKeyFile, String> {
+    let pk: BundlePubKeyFile =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid public key JSON: {e}"))?;
+    let trusted = pk.to_trusted().map_err(|e| e.to_string())?;
+    let actual_fp = hex32_lower(&sha256_digest(&trusted.pubkey));
+    if pk.pubkey_sha256 != actual_fp {
+        return Err(format!(
+            "public key pubkey_sha256 '{}' disagrees with embedded key ('{actual_fp}')",
+            pk.pubkey_sha256
+        ));
+    }
+    if actual_fp != expected_fp {
+        return Err(format!(
+            "downloaded public key fingerprint '{actual_fp}' does not match directory fingerprint '{expected_fp}'"
+        ));
+    }
+    Ok(pk)
+}
+
+fn fetch_directory_asset(
+    base_origin: &str,
+    url_or_rel: &str,
+    max_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+) -> Result<Vec<u8>, String> {
+    if url_or_rel.starts_with("https://")
+        || url_or_rel.starts_with("http://")
+        || url_or_rel.starts_with("file://")
+    {
+        let (origin, rel) = url_or_rel
+            .rsplit_once('/')
+            .ok_or_else(|| format!("invalid asset URL '{url_or_rel}'"))?;
+        if !origin.contains("://") || origin.ends_with(":/") || rel.is_empty() {
+            return Err(format!("invalid asset URL '{url_or_rel}'"));
+        }
+        crate::pkg_http::fetch_bytes(origin, rel, max_bytes, tls_cfg)
+            .map_err(|e| format!("failed to fetch '{url_or_rel}': {e}"))
+    } else {
+        let rel = url_or_rel.trim_start_matches('/');
+        crate::pkg_http::fetch_bytes(base_origin, rel, max_bytes, tls_cfg)
+            .map_err(|e| format!("failed to fetch '{base_origin}/{rel}': {e}"))
+    }
+}
+
+fn write_pinned_key(path: &Path, bytes: &[u8], expected_fp: &str) -> Result<bool, String> {
+    verify_pubkey_bytes(bytes, expected_fp)?;
+    if path.exists() {
+        let existing = std::fs::read(path)
+            .map_err(|e| format!("failed to read existing key '{}': {e}", path.display()))?;
+        verify_pubkey_bytes(&existing, expected_fp).map_err(|e| {
+            format!(
+                "refusing to overwrite existing pinned key '{}' ({e})",
+                path.display()
+            )
+        })?;
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("failed to write '{}': {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to finalize '{}': {e}", path.display())
+    })?;
+    Ok(true)
+}
+
+fn pin_relative_path(base_dir: &Path, path: &Path) -> String {
+    let rel = if base_dir == Path::new(".") {
+        path.strip_prefix(".").unwrap_or(path)
+    } else {
+        path.strip_prefix(base_dir).unwrap_or(path)
+    };
+    rel.to_string_lossy().into_owned()
+}
+
+fn cmd_pin(args: &[String]) -> Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut namespace_arg: Option<String> = None;
+    let mut directory_arg: Option<String> = None;
+    let mut manifest_path = PathBuf::from("binaric.json");
+    let mut manifest_explicit = false;
+    let mut keys_dir_arg: Option<PathBuf> = None;
+    let mut allow_licenses: Vec<String> = Vec::new();
+    let mut deny_licenses: Vec<String> = Vec::new();
+    let mut tls_ca_path: Option<PathBuf> = None;
+    let mut config_path = PathBuf::from(".binaric/pkg-config.json");
+    let mut do_sync = false;
+    let mut store_arg: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--namespace" => {
+                namespace_arg = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--namespace requires a value".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--directory" => {
+                directory_arg = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--directory requires a URL or path".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--manifest" => {
+                manifest_path = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--manifest requires a path".to_string())?,
+                );
+                manifest_explicit = true;
+                i += 2;
+            }
+            "--keys-dir" => {
+                keys_dir_arg =
+                    Some(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        "--keys-dir requires a directory".to_string()
+                    })?));
+                i += 2;
+            }
+            "--allow-license" => {
+                allow_licenses.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--allow-license requires an SPDX license id".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--deny-license" => {
+                deny_licenses.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--deny-license requires an SPDX license id".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--tls-ca" => {
+                tls_ca_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--tls-ca requires a PEM path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--config" => {
+                config_path = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--config requires a path".to_string())?,
+                );
+                i += 2;
+            }
+            "--store" => {
+                store_arg = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--store requires a directory".to_string())?,
+                ));
+                i += 2;
+            }
+            "--sync" => {
+                do_sync = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for pkg pin"));
+            }
+            pos if target.is_none() => {
+                target = Some(pos.to_string());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for pkg pin")),
+        }
+    }
+
+    let target = target.ok_or(
+        "usage: binaric pkg pin <package_or_cell> [--namespace <ns>] [--directory <url>] [--manifest <binaric.json>] [--keys-dir <dir>] [--sync] [--store <dir>] [--json]",
+    )?;
+    if manifest_explicit && !manifest_path.exists() {
+        return Err(format!("manifest '{}' not found", manifest_path.display()));
+    }
+
+    let config = load_config(&config_path).map_err(|e| e.to_string())?;
+    let env_dir = std::env::var("BINARIC_DIRECTORY").ok();
+    let base_origin = resolve_directory_origin(
+        directory_arg.as_deref(),
+        env_dir.as_deref(),
+        config.directory.as_deref(),
+    );
+    let tls_cfg = match &tls_ca_path {
+        Some(path) => {
+            let mut cfg = TlsConfig::new();
+            cfg.add_ca_pem_file(&path.to_string_lossy())
+                .map_err(|e| format!("--tls-ca: {e}"))?;
+            Some(cfg)
+        }
+        None => None,
+    };
+
+    let raw = crate::pkg_http::fetch_bytes(
+        &base_origin,
+        "v1/cells.json",
+        MAX_BUNDLE_BYTES,
+        tls_cfg.as_ref(),
+    )
+    .map_err(|e| format!("failed to fetch directory '{base_origin}/v1/cells.json': {e}"))?;
+    let doc: DirectoryCellsDoc = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid directory cells JSON from '{base_origin}': {e}"))?;
+    if doc.format != DIRECTORY_CELLS_FORMAT {
+        return Err(format!(
+            "unexpected directory cells format '{}' (expected '{DIRECTORY_CELLS_FORMAT}')",
+            doc.format
+        ));
+    }
+
+    let matches_sel = if target.contains('/') {
+        let (want_fp, want_pkg, want_seq) = parse_selector(&target)?;
+        doc.cells
+            .iter()
+            .filter(|c| {
+                c.author_fp == want_fp
+                    && c.package == want_pkg
+                    && want_seq.is_none_or(|s| c.seq == s)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let by_pkg: Vec<&DirectoryCell> =
+            doc.cells.iter().filter(|c| c.package == target).collect();
+        if !by_pkg.is_empty() {
+            by_pkg
+        } else {
+            doc.cells.iter().filter(|c| c.cell == target).collect()
+        }
+    };
+
+    // Deduplicate by (author_fp, package), keeping the highest seq per package.
+    let mut by_pkg: BTreeMap<(String, String), &DirectoryCell> = BTreeMap::new();
+    for c in matches_sel {
+        let key = (c.author_fp.clone(), c.package.clone());
+        match by_pkg.get(&key) {
+            Some(existing) if existing.seq >= c.seq => {}
+            _ => {
+                by_pkg.insert(key, c);
+            }
+        }
+    }
+    if by_pkg.is_empty() {
+        return Err(format!(
+            "no package or cell named '{target}' found in directory '{base_origin}' (try 'binaric pkg search {target}')"
+        ));
+    }
+    if by_pkg.len() > 1 {
+        let candidates = by_pkg
+            .keys()
+            .map(|(fp, pkg)| format!("{fp}/{pkg}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "'{target}' matches multiple packages: {candidates} \u{2014} pass <author_fp>/<package>[@<seq>] to disambiguate"
+        ));
+    }
+    let chosen = *by_pkg.values().next().unwrap();
+
+    let mirror_url = chosen
+        .mirror_url
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("directory entry '{}' is missing mirror_url", chosen.package))?;
+    let catalog_fp = chosen
+        .catalog_fp
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("directory entry '{}' is missing catalog_fp", chosen.package))?;
+    let author_key_url = chosen
+        .author_key_url
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "directory entry '{}' is missing author_key_url",
+                chosen.package
+            )
+        })?;
+    let catalog_key_url = chosen
+        .catalog_key_url
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "directory entry '{}' is missing catalog_key_url",
+                chosen.package
+            )
+        })?;
+    let catalog_slug = chosen
+        .catalog_slug
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&chosen.package);
+
+    // Fetch and cryptographically verify BOTH trust anchors BEFORE touching disk.
+    let author_key_bytes = fetch_directory_asset(
+        &base_origin,
+        author_key_url,
+        MAX_HEAD_BYTES,
+        tls_cfg.as_ref(),
+    )?;
+    verify_pubkey_bytes(&author_key_bytes, &chosen.author_fp).map_err(|e| {
+        format!(
+            "author key verification failed for '{}': {e}",
+            chosen.package
+        )
+    })?;
+    let catalog_key_bytes = fetch_directory_asset(
+        &base_origin,
+        catalog_key_url,
+        MAX_HEAD_BYTES,
+        tls_cfg.as_ref(),
+    )?;
+    verify_pubkey_bytes(&catalog_key_bytes, catalog_fp).map_err(|e| {
+        format!(
+            "catalog key verification failed for '{}': {e}",
+            chosen.package
+        )
+    })?;
+
+    let has_manifest = manifest_path.exists();
+    let base_dir = if has_manifest || manifest_explicit {
+        manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        PathBuf::from(".")
+    };
+    let keys_dir = keys_dir_arg.unwrap_or_else(|| base_dir.join("keys"));
+    let fp12 = &chosen.author_fp[..chosen.author_fp.len().min(12)];
+    let author_key_path = keys_dir.join(format!("{fp12}.author.bpub.json"));
+    let catalog_key_path = keys_dir.join(format!("{catalog_slug}.catalog.bpub.json"));
+
+    let author_key_written =
+        write_pinned_key(&author_key_path, &author_key_bytes, &chosen.author_fp)?;
+    let catalog_key_written = write_pinned_key(&catalog_key_path, &catalog_key_bytes, catalog_fp)?;
+
+    let selector = format!("{}/{}@{}", chosen.author_fp, chosen.package, chosen.seq);
+    let pkg_prefix = format!("{}/{}", chosen.author_fp, chosen.package);
+    let namespace = namespace_arg.unwrap_or_else(|| chosen.package.clone());
+    let rel_author_key = pin_relative_path(&base_dir, &author_key_path);
+    let rel_catalog_key = pin_relative_path(&base_dir, &catalog_key_path);
+
+    let mut dep_obj = serde_json::Map::new();
+    dep_obj.insert("package".into(), serde_json::json!(selector));
+    dep_obj.insert("namespace".into(), serde_json::json!(namespace));
+    dep_obj.insert("indexes".into(), serde_json::json!([mirror_url]));
+    dep_obj.insert("catalog_trust".into(), serde_json::json!([rel_catalog_key]));
+    dep_obj.insert("author_trust".into(), serde_json::json!([rel_author_key]));
+    if !allow_licenses.is_empty() {
+        dep_obj.insert(
+            "allow_licenses".into(),
+            serde_json::json!(allow_licenses.clone()),
+        );
+    }
+    if !deny_licenses.is_empty() {
+        dep_obj.insert(
+            "deny_licenses".into(),
+            serde_json::json!(deny_licenses.clone()),
+        );
+    }
+    if let Some(ca) = &tls_ca_path {
+        dep_obj.insert(
+            "tls_ca".into(),
+            serde_json::json!(pin_relative_path(&base_dir, ca)),
+        );
+    }
+    let dep_val = serde_json::Value::Object(dep_obj);
+
+    let mut manifest_updated = false;
+    if has_manifest {
+        let raw_manifest = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+        let mut root_val: serde_json::Value = serde_json::from_str(&raw_manifest)
+            .map_err(|e| format!("failed to parse '{}': {e}", manifest_path.display()))?;
+        let root_obj = root_val.as_object_mut().ok_or_else(|| {
+            format!(
+                "manifest '{}' must be a JSON object",
+                manifest_path.display()
+            )
+        })?;
+        let deps_entry = root_obj
+            .entry("pkg-deps".to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        let deps_arr = deps_entry.as_array_mut().ok_or_else(|| {
+            format!(
+                "manifest '{}' field 'pkg-deps' must be a JSON array",
+                manifest_path.display()
+            )
+        })?;
+
+        let replace_idx = deps_arr.iter().position(|entry| {
+            let pkg_match = entry
+                .get("package")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p == selector || p.split('@').next() == Some(pkg_prefix.as_str()));
+            let ns_match = entry
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .is_some_and(|ns| ns == namespace);
+            pkg_match || ns_match
+        });
+        if let Some(idx) = replace_idx {
+            deps_arr[idx] = dep_val.clone();
+        } else {
+            deps_arr.push(dep_val.clone());
+        }
+
+        let serialized = serde_json::to_string_pretty(&root_val).map_err(|e| e.to_string())? + "\n";
+        let tmp_manifest = manifest_path.with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp_manifest, &serialized)
+            .map_err(|e| format!("failed to write '{}': {e}", tmp_manifest.display()))?;
+        if let Err(e) = crate::project::load_manifest(&tmp_manifest) {
+            let _ = std::fs::remove_file(&tmp_manifest);
+            return Err(format!("updated manifest failed validation: {e}"));
+        }
+        std::fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_manifest);
+            format!("failed to update '{}': {e}", manifest_path.display())
+        })?;
+        manifest_updated = true;
+    }
+
+    if do_sync {
+        if manifest_updated {
+            let mut sync_args = vec![
+                "--manifest".to_string(),
+                manifest_path.to_string_lossy().into_owned(),
+            ];
+            if let Some(store) = &store_arg {
+                sync_args.push("--store".to_string());
+                sync_args.push(store.to_string_lossy().into_owned());
+            }
+            cmd_pkg_sync(&sync_args)?;
+        } else {
+            let store = store_arg.unwrap_or_else(|| PathBuf::from(".binaric"));
+            let mut get_args = vec![
+                selector.clone(),
+                "--index".to_string(),
+                mirror_url.to_string(),
+                "--trust".to_string(),
+                author_key_path.to_string_lossy().into_owned(),
+                "--catalog-trust".to_string(),
+                catalog_key_path.to_string_lossy().into_owned(),
+                "--namespace".to_string(),
+                namespace.clone(),
+                "--store".to_string(),
+                store.to_string_lossy().into_owned(),
+            ];
+            for allow in &allow_licenses {
+                get_args.push("--allow-license".to_string());
+                get_args.push(allow.clone());
+            }
+            for deny in &deny_licenses {
+                get_args.push("--deny-license".to_string());
+                get_args.push(deny.clone());
+            }
+            if let Some(ca) = &tls_ca_path {
+                get_args.push("--tls-ca".to_string());
+                get_args.push(ca.to_string_lossy().into_owned());
+            }
+            cmd_get(&get_args)?;
+        }
+    }
+
+    if json_out {
+        let report = serde_json::json!({
+            "package": selector,
+            "namespace": namespace,
+            "license": chosen.license,
+            "mirror_url": mirror_url,
+            "author_fp": chosen.author_fp,
+            "catalog_fp": catalog_fp,
+            "author_key": author_key_path.to_string_lossy(),
+            "author_key_written": author_key_written,
+            "catalog_key": catalog_key_path.to_string_lossy(),
+            "catalog_key_written": catalog_key_written,
+            "manifest_updated": manifest_updated,
+            "synced": do_sync,
+            "dep": dep_val,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "pinned {selector} as @{namespace}  license={}  mirror={mirror_url}",
+            chosen.license.as_deref().unwrap_or("-")
+        );
+        println!(
+            "  author_key:  {}  (sha256={})  [{}]",
+            author_key_path.display(),
+            chosen.author_fp,
+            if author_key_written {
+                "written"
+            } else {
+                "verified existing"
+            }
+        );
+        println!(
+            "  catalog_key: {}  (sha256={})  [{}]",
+            catalog_key_path.display(),
+            catalog_fp,
+            if catalog_key_written {
+                "written"
+            } else {
+                "verified existing"
+            }
+        );
+        if manifest_updated {
+            println!("  manifest:    updated {}", manifest_path.display());
+        } else {
+            println!("  manifest:    not present (keys pinned only)");
+        }
+        if do_sync {
+            println!("  synced:      yes (imported into store under @{namespace}/)");
+        } else if manifest_updated {
+            println!("  next:        binaric pkg sync");
+        } else {
+            println!(
+                "  next:        binaric pkg get {selector} --index {mirror_url} --trust {} --catalog-trust {} --namespace {namespace}",
+                author_key_path.display(),
+                catalog_key_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         None | Some("help") | Some("--help") | Some("-h") => {
@@ -4029,12 +4614,13 @@ pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
         Some("catalog-export") => cmd_catalog_export(&args[1..]),
         Some("import-local") => cmd_import_local(&args[1..]),
         Some("search") => cmd_search(&args[1..]),
+        Some("pin") => cmd_pin(&args[1..]),
         Some("get") => cmd_get(&args[1..]),
         Some("sync") => cmd_pkg_sync(&args[1..]),
         Some("status") => cmd_status(&args[1..]),
         Some("check-update") => cmd_check_update(&args[1..]),
         Some(other) => Err(format!(
-            "unknown pkg subcommand '{other}' \u{2014} try one of: record, catalog-add, catalog-export, import-local, search, get, sync, status, check-update; run 'binaric pkg help' for details"
+            "unknown pkg subcommand '{other}' \u{2014} try one of: record, catalog-add, catalog-export, import-local, search, pin, get, sync, status, check-update; run 'binaric pkg help' for details"
         )),
     }
 }
@@ -4046,7 +4632,8 @@ fn pkg_help() -> String {
         "  binaric pkg catalog-add <catalog_dir> --record <record.pkg.json> --bundle <bundle.bnr> --catalog-key <catalog.bkey.json> --author-trust <author.bpub.json>... [--seq <n>]",
         "  binaric pkg catalog-export <catalog_dir> -o <static_dir>",
         "  binaric pkg import-local --bundle <bundle.bnr> --record <record.pkg.json> --trust <author.bpub.json>... [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
-        "  binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <catalog.bpub.json>]... [--pure] [--effect <name>]... [--args <csv>] [--results <csv>] [--cap <cap>]... [--name <pkg>] [--license <spdx_id>] [--author <fp>] [--limit <n>] [--tls-ca <ca.pem>] [--store <dir>] [--json]  (defaults to Binaric Canon directory https://thatcatcamp.github.io/binaric-directory or BINARIC_DIRECTORY)",
+        "  binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <catalog.bpub.json>]... [--pure] [--effect <name>]... [--args <csv>] [--results <csv>] [--cap <cap>]... [--name <pkg>] [--license <spdx_id>] [--author <fp>] [--limit <n>] [--tls-ca <ca.pem>] [--store <dir>] [--json | --dep-json]  (defaults to Binaric Canon directory https://thatcatcamp.github.io/binaric-directory or BINARIC_DIRECTORY)",
+        "  binaric pkg pin <package_or_cell> [--namespace <ns>] [--directory <url>] [--manifest <binaric.json>] [--keys-dir <dir>] [--allow-license <id>]... [--deny-license <id>]... [--tls-ca <ca.pem>] [--config <path>] [--sync] [--store <dir>] [--json]",
         "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--allow-license <id>]... [--deny-license <id>]... [--tls-ca <ca.pem>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
         "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
@@ -7588,5 +8175,290 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_pin_fixture(
+        root: &Path,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        String,
+        String,
+        String,
+        AuthorKey,
+        AuthorKey,
+    ) {
+        let dir_root = root.join("directory");
+        let mirror_root = root.join("mirror");
+        let (raw, bundle, author, author_sk) = make_bundle(ALG_ED25519, true);
+        let rec = make_signed_record(&bundle, &author, &author_sk, "demo-math", 1);
+        let (cat, cat_sk) = make_author(ALG_ED25519);
+        let bid_hex = hex32_lower(&bundle.bundle_id);
+        let _head = write_catalog(
+            &mirror_root,
+            &cat,
+            &cat_sk,
+            1,
+            None,
+            &[rec],
+            &[(bid_hex.as_str(), raw.as_slice())],
+        );
+
+        let author_fp = author.pubkey_sha256();
+        let cat_fp = cat.pubkey_sha256();
+        let keys_rel = format!("v1/keys/{author_fp}");
+        std::fs::create_dir_all(dir_root.join(&keys_rel)).unwrap();
+        let author_pub = BundlePubKeyFile {
+            format: "binaric-pubkey-v1".into(),
+            alg: alg_name(author.alg_id).unwrap().into(),
+            alg_id: author.alg_id,
+            pubkey_hex: encode_hex_bytes(&author.pubkey),
+            pubkey_sha256: author_fp.clone(),
+        };
+        let cat_pub = BundlePubKeyFile {
+            format: "binaric-pubkey-v1".into(),
+            alg: alg_name(cat.alg_id).unwrap().into(),
+            alg_id: cat.alg_id,
+            pubkey_hex: encode_hex_bytes(&cat.pubkey),
+            pubkey_sha256: cat_fp.clone(),
+        };
+        std::fs::write(
+            dir_root.join(format!("{keys_rel}/author.bpub.json")),
+            serde_json::to_vec_pretty(&author_pub).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir_root.join(format!("{keys_rel}/demo-math.catalog.bpub.json")),
+            serde_json::to_vec_pretty(&cat_pub).unwrap(),
+        )
+        .unwrap();
+        let mirror_url = format!("file://{}", mirror_root.to_string_lossy());
+        let doc = serde_json::json!({
+            "format": DIRECTORY_CELLS_FORMAT,
+            "generated_at": "2026-12-22T00:00:00Z",
+            "cell_count": 1,
+            "cells": [
+                {
+                    "cell": "add",
+                    "package": "demo-math",
+                    "seq": 1,
+                    "author_fp": author_fp,
+                    "bundle_id": bid_hex,
+                    "license": "MIT",
+                    "summary": "Pure arithmetic",
+                    "keywords": ["math"],
+                    "args": ["i64", "i64"],
+                    "results": ["i64"],
+                    "signature": "(i64, i64) -> (i64)",
+                    "effects": [],
+                    "is_pure": true,
+                    "entry_caps": [],
+                    "mirror_url": mirror_url,
+                    "catalog_slug": "demo-math",
+                    "catalog_fp": cat_fp,
+                    "author_key_url": format!("{keys_rel}/author.bpub.json"),
+                    "catalog_key_url": format!("{keys_rel}/demo-math.catalog.bpub.json"),
+                }
+            ]
+        });
+        std::fs::write(
+            dir_root.join("v1/cells.json"),
+            serde_json::to_vec_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+        (
+            dir_root,
+            mirror_root,
+            author_fp,
+            cat_fp,
+            mirror_url,
+            author,
+            cat,
+        )
+    }
+
+    #[test]
+    fn pkg_pin_end_to_end_sync_and_idempotent() {
+        let root = temp_dir("pin-e2e");
+        let (dir_root, _mirror, author_fp, cat_fp, _mirror_url, _author, _cat) =
+            write_pin_fixture(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let manifest_path = proj.join("binaric.json");
+        let store_path = proj.join(".binaric");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "name": "consumer",
+                "license": "MIT",
+                "copyright": ["Copyright (c) 2026 Test"],
+                "store": ".binaric",
+                "roots": {"main": "main"},
+                "targets": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dir_arg = dir_root.to_string_lossy().into_owned();
+        let manifest_arg = manifest_path.to_string_lossy().into_owned();
+        let store_arg = store_path.to_string_lossy().into_owned();
+
+        // Pin by package name, update manifest, and sync into store.
+        cmd_pin(&[
+            "demo-math".into(),
+            "--directory".into(),
+            dir_arg.clone(),
+            "--manifest".into(),
+            manifest_arg.clone(),
+            "--namespace".into(),
+            "math".into(),
+            "--store".into(),
+            store_arg.clone(),
+            "--sync".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+
+        let fp12 = &author_fp[..12];
+        assert!(proj.join(format!("keys/{fp12}.author.bpub.json")).is_file());
+        assert!(proj.join("keys/demo-math.catalog.bpub.json").is_file());
+        let loaded = crate::project::load_manifest(&manifest_path).unwrap();
+        assert_eq!(loaded.pkg_deps.len(), 1);
+        assert_eq!(
+            loaded.pkg_deps[0].package,
+            format!("{author_fp}/demo-math@1")
+        );
+        assert_eq!(loaded.pkg_deps[0].namespace.as_deref(), Some("math"));
+        let store = Store::open(&store_path).unwrap();
+        assert!(store.resolve_name("math/add").is_ok());
+
+        // Idempotent re-pin replaces in place instead of duplicating pkg-deps.
+        cmd_pin(&[
+            "demo-math".into(),
+            "--directory".into(),
+            dir_arg.clone(),
+            "--manifest".into(),
+            manifest_arg.clone(),
+            "--namespace".into(),
+            "math".into(),
+        ])
+        .unwrap();
+        let loaded2 = crate::project::load_manifest(&manifest_path).unwrap();
+        assert_eq!(loaded2.pkg_deps.len(), 1);
+
+        // Pin by cell name without manifest + --sync imports directly into store.
+        let solo = root.join("solo");
+        std::fs::create_dir_all(&solo).unwrap();
+        let solo_store = solo.join(".binaric");
+        let solo_keys = solo.join("keys");
+        cmd_pin(&[
+            "add".into(),
+            "--directory".into(),
+            dir_arg.clone(),
+            "--keys-dir".into(),
+            solo_keys.to_string_lossy().into_owned(),
+            "--namespace".into(),
+            "m2".into(),
+            "--store".into(),
+            solo_store.to_string_lossy().into_owned(),
+            "--sync".into(),
+        ])
+        .unwrap();
+        assert!(Store::open(&solo_store)
+            .unwrap()
+            .resolve_name("m2/add")
+            .is_ok());
+        assert_eq!(
+            verify_pubkey_bytes(
+                &std::fs::read(solo_keys.join("demo-math.catalog.bpub.json")).unwrap(),
+                &cat_fp
+            )
+            .unwrap()
+            .pubkey_sha256,
+            cat_fp
+        );
+
+        // --dep-json + --json rejected together.
+        let err = cmd_search(&[
+            "--directory".into(),
+            dir_arg.clone(),
+            "--json".into(),
+            "--dep-json".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("cannot combine --json and --dep-json"),
+            "{err}"
+        );
+
+        // --dep-json succeeds without creating a store.
+        let ghost = root.join("ghost-store");
+        cmd_search(&[
+            "add".into(),
+            "--directory".into(),
+            dir_arg,
+            "--store".into(),
+            ghost.to_string_lossy().into_owned(),
+            "--dep-json".into(),
+        ])
+        .unwrap();
+        assert!(!ghost.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pkg_pin_rejects_tampered_key_and_conflicting_anchor() {
+        let root = temp_dir("pin-neg");
+        let (dir_root, _mirror, author_fp, _cat_fp, _mirror_url, _author, _cat) =
+            write_pin_fixture(&root);
+        let proj = root.join("proj");
+        let keys_dir = proj.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+
+        // Write a conflicting pinned key (different pubkey) first.
+        let (other, _) = make_author(ALG_ED25519);
+        let fp12 = &author_fp[..12];
+        let other_pub = BundlePubKeyFile {
+            format: "binaric-pubkey-v1".into(),
+            alg: alg_name(other.alg_id).unwrap().into(),
+            alg_id: other.alg_id,
+            pubkey_hex: encode_hex_bytes(&other.pubkey),
+            pubkey_sha256: other.pubkey_sha256(),
+        };
+        let conflict_path = keys_dir.join(format!("{fp12}.author.bpub.json"));
+        std::fs::write(&conflict_path, serde_json::to_vec(&other_pub).unwrap()).unwrap();
+        let dir_arg = dir_root.to_string_lossy().into_owned();
+        let err = cmd_pin(&[
+            "demo-math".into(),
+            "--directory".into(),
+            dir_arg.clone(),
+            "--keys-dir".into(),
+            keys_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+
+        // Tamper the directory's author key bytes so SHA-256 no longer matches author_fp.
+        let clean_keys = root.join("clean_keys");
+        std::fs::write(
+            dir_root.join(format!("v1/keys/{author_fp}/author.bpub.json")),
+            serde_json::to_vec(&other_pub).unwrap(),
+        )
+        .unwrap();
+        let err = cmd_pin(&[
+            "demo-math".into(),
+            "--directory".into(),
+            dir_arg,
+            "--keys-dir".into(),
+            clean_keys.to_string_lossy().into_owned(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("author key verification failed"), "{err}");
+        assert!(!clean_keys.exists(), "must not write keys on failed verify");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

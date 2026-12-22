@@ -167,6 +167,7 @@ fn nested_subcommand_help_succeeds_without_touching_files() {
         (&["git", "init"], true),
         (&["ota", "sign"], true),
         (&["pkg", "search"], true),
+        (&["pkg", "pin"], true),
         (&["pkg", "get"], false),
     ];
     for (prefix, concise) in nested {

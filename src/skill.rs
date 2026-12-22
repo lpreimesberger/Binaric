@@ -452,7 +452,7 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
 
     if allowed(EffectMask::IO, filter) {
         out.push_str(
-            "Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `\"args\"` in `caps`.\n\nNative compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--` (stop option parsing), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.\n\n",
+            "Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `\"args\"` in `caps`.\n\nNative compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--binaric-end` (stop host option parsing without forwarding), `--` (stop host option parsing; on `(cap args)` roots `--` itself is forwarded verbatim to `args_get`), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, `--`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.\n\n",
         );
     }
 
@@ -465,12 +465,6 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
     if allowed(EffectMask::CLOCK, filter) {
         out.push_str(
             "Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`), or the pinned value when the run was given `--clock-ms <ms>`. It is the same scale as the `mtime_ms` that `fs_stat/2` returns, so the two can be compared directly.\n\n",
-        );
-    }
-
-    if allowed(EffectMask::IO, filter) {
-        out.push_str(
-            "Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `\"args\"` in `caps`.\n\nNative compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--` (stop option parsing), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.\n\n",
         );
     }
 

@@ -49,9 +49,34 @@ fn main() {
     }
 }
 
+fn os_to_str<'a>(s: &'a std::ffi::OsStr, what: &str) -> Result<&'a str, String> {
+    s.to_str()
+        .ok_or_else(|| format!("{what} is not valid UTF-8"))
+}
+
+fn os_str_to_bytes(s: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(s.as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        s.to_str()
+            .map(|u| u.as_bytes().to_vec())
+            .ok_or_else(|| "CLI argument is not valid UTF-8 on this platform".to_string())
+    }
+}
+
+fn os_args_to_strings(args: &[std::ffi::OsString]) -> Result<Vec<String>, String> {
+    args.iter()
+        .map(|a| os_to_str(a, "CLI argument").map(str::to_string))
+        .collect()
+}
+
 fn run_cli() -> Result<(), String> {
-    let args: Vec<String> = env::args().collect();
-    match args.get(1).map(String::as_str) {
+    let os_args: Vec<std::ffi::OsString> = env::args_os().collect();
+    match os_args.get(1).and_then(|s| s.to_str()) {
         None | Some("help") | Some("--help") | Some("-h") => {
             println!("{}", help());
             Ok(())
@@ -61,16 +86,17 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         Some("run") => {
-            let path = args.get(2).ok_or_else(|| {
+            let path = os_args.get(2).ok_or_else(|| {
                 "usage: binaric-runtime run <file.bnr> [options] [args...]".to_string()
             })?;
-            cmd_run(path, &args[3..])
+            cmd_run(Path::new(path), &os_args[3..])
         }
         Some("serve") => {
-            let path = args
-                .get(2)
+            let str_args = os_args_to_strings(&os_args[2..])?;
+            let path = str_args
+                .first()
                 .ok_or_else(|| "usage: binaric-runtime serve <file.bnr> [options]".to_string())?;
-            cmd_serve(path, &args[3..])
+            cmd_serve(path, &str_args[1..])
         }
         Some(other) => Err(format!("unknown command '{other}'\n\n{}", help())),
     }
@@ -148,14 +174,27 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
     Ok(v.clone())
 }
 
-fn read_bundle(path: &str) -> Result<Vec<u8>, String> {
-    let raw = fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+fn take_value_os(args: &[std::ffi::OsString], i: &mut usize, flag: &str) -> Result<String, String> {
+    let v = args
+        .get(*i + 1)
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    *i += 2;
+    Ok(os_to_str(v, &format!("value for {flag}"))?.to_string())
+}
+
+fn read_bundle_path(path: &Path) -> Result<Vec<u8>, String> {
+    let raw = fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     if !is_bundle_bytes(&raw) {
         return Err(format!(
-            "'{path}' is not a .bnr bundle (bad magic, expected 'BINARIC\\0')"
+            "'{}' is not a .bnr bundle (bad magic, expected 'BINARIC\\0')",
+            path.display()
         ));
     }
     Ok(raw)
+}
+
+fn read_bundle(path: &str) -> Result<Vec<u8>, String> {
+    read_bundle_path(Path::new(path))
 }
 
 fn grant_hint(cap: &str) -> &'static str {
@@ -357,8 +396,8 @@ fn format_host_result_cli(r: &HostResult) -> String {
     }
 }
 
-fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
-    let raw = read_bundle(path)?;
+fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
+    let raw = read_bundle_path(path)?;
 
     let mut root_name: Option<String> = None;
     let mut engine = CloudEngine::Birc;
@@ -388,28 +427,38 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
     let mut tls_cas: Vec<String> = Vec::new();
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
-    let mut pos_args: Vec<String> = Vec::new();
+    let mut pos_args: Vec<std::ffi::OsString> = Vec::new();
     let mut key_flags = KeyFlags::default();
     let mut profile = CryptoProfile::Default;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--key-slot" => key_flags.add_slot_arg(&take_value(args, &mut i, "--key-slot")?)?,
-            "--key-policy" => key_flags.policy = Some(take_value(args, &mut i, "--key-policy")?),
-            "--min-key-tier" => {
-                key_flags.set_min_tier_arg(&take_value(args, &mut i, "--min-key-tier")?)?
+        match args[i].to_str() {
+            Some("--key-slot") => {
+                key_flags.add_slot_arg(&take_value_os(args, &mut i, "--key-slot")?)?
             }
-            "--allow-keystore" => {
+            Some("--key-policy") => {
+                key_flags.policy = Some(take_value_os(args, &mut i, "--key-policy")?)
+            }
+            Some("--min-key-tier") => {
+                key_flags.set_min_tier_arg(&take_value_os(args, &mut i, "--min-key-tier")?)?
+            }
+            Some("--allow-keystore") => {
                 key_flags.allow = true;
                 i += 1;
             }
-            "--profile" => profile = CryptoProfile::parse(&take_value(args, &mut i, "--profile")?)?,
-            "--root" => root_name = Some(take_value(args, &mut i, "--root")?),
-            "--engine" => engine = parse_cloud_engine(&take_value(args, &mut i, "--engine")?)?,
-            "--fs-root" => fs_root = Some(PathBuf::from(take_value(args, &mut i, "--fs-root")?)),
-            "--allow-net" => {
-                let pol_raw = take_value(args, &mut i, "--allow-net")?;
+            Some("--profile") => {
+                profile = CryptoProfile::parse(&take_value_os(args, &mut i, "--profile")?)?
+            }
+            Some("--root") => root_name = Some(take_value_os(args, &mut i, "--root")?),
+            Some("--engine") => {
+                engine = parse_cloud_engine(&take_value_os(args, &mut i, "--engine")?)?
+            }
+            Some("--fs-root") => {
+                fs_root = Some(PathBuf::from(take_value_os(args, &mut i, "--fs-root")?))
+            }
+            Some("--allow-net") => {
+                let pol_raw = take_value_os(args, &mut i, "--allow-net")?;
                 grant_net = true;
                 if pol_raw != "any" && pol_raw != "*" {
                     root_net_policy = Some(NetPolicy::parse(pol_raw.as_bytes()).map_err(|_| {
@@ -419,48 +468,50 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
                     })?);
                 }
             }
-            "--allow-dns" => {
+            Some("--allow-dns") => {
                 grant_dns = true;
                 i += 1;
             }
-            "--allow-sched" => {
+            Some("--allow-sched") => {
                 grant_sched = true;
                 i += 1;
             }
-            "--secret" => {
-                let (k, v) = parse_secret_kv(&take_value(args, &mut i, "--secret")?)?;
+            Some("--secret") => {
+                let (k, v) = parse_secret_kv(&take_value_os(args, &mut i, "--secret")?)?;
                 grant_secret = true;
                 secrets.insert(k, v);
             }
-            "--kv" => kv_spec = Some(take_value(args, &mut i, "--kv")?),
-            "--allow-http" => {
+            Some("--kv") => kv_spec = Some(take_value_os(args, &mut i, "--kv")?),
+            Some("--allow-http") => {
                 grant_http = true;
                 i += 1;
             }
-            "--allow-crypto" => {
+            Some("--allow-crypto") => {
                 grant_crypto = true;
                 i += 1;
             }
-            "--policy" => policy_path = Some(PathBuf::from(take_value(args, &mut i, "--policy")?)),
-            "--ota-stage" => {
-                ota_stage = Some(PathBuf::from(take_value(args, &mut i, "--ota-stage")?))
+            Some("--policy") => {
+                policy_path = Some(PathBuf::from(take_value_os(args, &mut i, "--policy")?))
             }
-            "--allow-pin" => {
-                let raw_pin = take_value(args, &mut i, "--allow-pin")?;
+            Some("--ota-stage") => {
+                ota_stage = Some(PathBuf::from(take_value_os(args, &mut i, "--ota-stage")?))
+            }
+            Some("--allow-pin") => {
+                let raw_pin = take_value_os(args, &mut i, "--allow-pin")?;
                 let pin = raw_pin
                     .parse::<u16>()
                     .map_err(|e| format!("invalid --allow-pin '{raw_pin}': {e}"))?;
                 granted_pins.push(pin);
             }
-            "--allow-env" => {
-                let name = take_value(args, &mut i, "--allow-env")?;
+            Some("--allow-env") => {
+                let name = take_value_os(args, &mut i, "--allow-env")?;
                 if name.is_empty() || name.contains('=') || name.contains('\0') {
                     return Err(format!("invalid --allow-env name '{name}'"));
                 }
                 allow_env.push(name);
             }
-            "--allow-exec" => {
-                let p = PathBuf::from(take_value(args, &mut i, "--allow-exec")?);
+            Some("--allow-exec") => {
+                let p = PathBuf::from(take_value_os(args, &mut i, "--allow-exec")?);
                 if !p.is_absolute() {
                     return Err(format!(
                         "--allow-exec '{}' must be an absolute path",
@@ -469,49 +520,53 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
                 }
                 allow_exec.push(p);
             }
-            "--exec-cwd" => exec_cwd = Some(PathBuf::from(take_value(args, &mut i, "--exec-cwd")?)),
-            "--trust" => trust_paths.push(PathBuf::from(take_value(args, &mut i, "--trust")?)),
-            "--require-signed" => {
+            Some("--exec-cwd") => {
+                exec_cwd = Some(PathBuf::from(take_value_os(args, &mut i, "--exec-cwd")?))
+            }
+            Some("--trust") => {
+                trust_paths.push(PathBuf::from(take_value_os(args, &mut i, "--trust")?))
+            }
+            Some("--require-signed") => {
                 require_signed = true;
                 i += 1;
             }
-            "--strict" => {
+            Some("--strict") => {
                 strict = true;
                 i += 1;
             }
-            "--clock-ms" => {
-                let raw_ms = take_value(args, &mut i, "--clock-ms")?;
+            Some("--clock-ms") => {
+                let raw_ms = take_value_os(args, &mut i, "--clock-ms")?;
                 fixed_clock_ms = Some(
                     raw_ms
                         .parse::<i64>()
                         .map_err(|e| format!("invalid --clock-ms '{raw_ms}': {e}"))?,
                 );
             }
-            "--trace-out" => {
-                trace_out = Some(PathBuf::from(take_value(args, &mut i, "--trace-out")?))
+            Some("--trace-out") => {
+                trace_out = Some(PathBuf::from(take_value_os(args, &mut i, "--trace-out")?))
             }
-            "--fuel" => {
-                let raw = take_value(args, &mut i, "--fuel")?;
+            Some("--fuel") => {
+                let raw = take_value_os(args, &mut i, "--fuel")?;
                 fuel = parse_fuel_arg(&raw)?;
             }
-            "--tls-ca" => tls_cas.push(take_value(args, &mut i, "--tls-ca")?),
-            "--tls-cert" => tls_cert = Some(take_value(args, &mut i, "--tls-cert")?),
-            "--tls-key" => tls_key = Some(take_value(args, &mut i, "--tls-key")?),
-            "--no-fastpath" => {
+            Some("--tls-ca") => tls_cas.push(take_value_os(args, &mut i, "--tls-ca")?),
+            Some("--tls-cert") => tls_cert = Some(take_value_os(args, &mut i, "--tls-cert")?),
+            Some("--tls-key") => tls_key = Some(take_value_os(args, &mut i, "--tls-key")?),
+            Some("--no-fastpath") => {
                 no_fastpath = true;
                 i += 1;
             }
-            "--" => {
+            Some("--") => {
                 pos_args.extend(args[i + 1..].iter().cloned());
                 break;
             }
-            flag if flag.starts_with("--") => {
+            Some(flag) if flag.starts_with("--") => {
                 return Err(format!(
                     "unknown option '{flag}' for bundle run (pass '--' before program arguments)"
                 ));
             }
-            arg => {
-                pos_args.push(arg.to_string());
+            _ => {
+                pos_args.push(args[i].clone());
                 i += 1;
             }
         }
@@ -625,8 +680,8 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
         }
         pos_args[non_cap_types.len()..]
             .iter()
-            .map(|s| s.as_bytes().to_vec())
-            .collect()
+            .map(|s| os_str_to_bytes(s))
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         if pos_args.len() != non_cap_types.len() {
             return Err(format!(
@@ -645,7 +700,8 @@ fn cmd_run(path: &str, args: &[String]) -> Result<(), String> {
         match ty {
             Type::Cap(res) => host_args.push(HostArg::Cap(res.clone())),
             other => {
-                host_args.push(parse_host_arg(&pos_args[pos_cursor], other, pos_cursor)?);
+                let raw = os_to_str(&pos_args[pos_cursor], &format!("arg {pos_cursor}"))?;
+                host_args.push(parse_host_arg(raw, other, pos_cursor)?);
                 pos_cursor += 1;
             }
         }
@@ -854,10 +910,9 @@ mod tests {
             Bundle::export_from_store(&store, &["loop_fn".to_string()], false, None).unwrap();
         let bnr = dir.join("loop.bnr");
         std::fs::write(&bnr, bundle_bytes).unwrap();
-        let bnr_str = bnr.to_str().unwrap();
 
         // Default fuel exhausts on 15,000 iterations.
-        let fuel_err = cmd_run(bnr_str, &["15000".to_string()]).unwrap_err();
+        let fuel_err = cmd_run(&bnr, &[std::ffi::OsString::from("15000")]).unwrap_err();
         assert!(
             fuel_err.contains("out of fuel"),
             "expected out of fuel error, got: {fuel_err}"
@@ -866,13 +921,13 @@ mod tests {
         // --fuel unlimited succeeds on both birc and interp engines.
         for engine in ["birc", "interp"] {
             cmd_run(
-                bnr_str,
+                &bnr,
                 &[
-                    "--engine".to_string(),
-                    engine.to_string(),
-                    "--fuel".to_string(),
-                    "unlimited".to_string(),
-                    "15000".to_string(),
+                    std::ffi::OsString::from("--engine"),
+                    std::ffi::OsString::from(engine),
+                    std::ffi::OsString::from("--fuel"),
+                    std::ffi::OsString::from("unlimited"),
+                    std::ffi::OsString::from("15000"),
                 ],
             )
             .unwrap();
@@ -880,11 +935,11 @@ mod tests {
 
         // Mismatched --tls-cert without --tls-key is rejected.
         let err = cmd_run(
-            bnr_str,
+            &bnr,
             &[
-                "--tls-cert".to_string(),
-                "cert.pem".to_string(),
-                "1".to_string(),
+                std::ffi::OsString::from("--tls-cert"),
+                std::ffi::OsString::from("cert.pem"),
+                std::ffi::OsString::from("1"),
             ],
         )
         .unwrap_err();

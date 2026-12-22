@@ -120,7 +120,7 @@ Standard library repo layout (so every project has the same shape):
 - `roots` and `targets` are JSON objects (maps, not arrays). For `"kind": "bundle"`, `targets.<t>.roots` takes `["*"]` (all keys in top-level `roots`) or an explicit subset of keys from `roots`; omitting `targets` (`"targets": {}`) builds nothing and prints `"targets": []`.
 - Commit `.binaric/` (`objects/*.bin`, `names/*.ref`, `manifest.json`) in library/app repos using `binaric git init`'s selective ignores, while excluding `dist/` and `*.bkey.json` in `.gitignore`.
 - `license` must be a strict SPDX expression (`MIT`, `Apache-2.0 OR MIT`, `Apache-2.0 WITH LLVM-exception`, `LicenseRef-Proprietary`); `copyright` is a non-empty list of notice strings.
-- Each `tests` entry requires `name` and `root`, formats `bytes` args as `"0x<hex>"`, `"#x\"<hex>\""`, or UTF-8, and checks `results[0]` with `expect_bool`, `expect_i64`, `expect_str`, or `expect_bytes` (hex).
+- Each `tests` entry requires `name` and `root`, formats `bytes` args as `"0x<hex>"`, `"#x\"<hex>\""`, or UTF-8, optionally sets `"cli_args": [...]` to grant `(cap args)` (other caps remain denied), and checks the first non-cap result with `expect_bool`, `expect_i64`, `expect_str`, or `expect_bytes` (hex).
 - Optional `"pkg-deps"` entries (`package`, `namespace`, `indexes`, `catalog_trust`, `author_trust`, `allow_licenses`, `deny_licenses`) are pulled by `binaric pkg sync`; `binaric project sbom [--path binaric.json] [-o binaric.sbom.cdx.json]` emits a CycloneDX 1.5 SBOM + CBOM over the transitive call closure.
 
 ## Packages
@@ -152,7 +152,7 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: b885431063193143235bb03efcd674a35838c1449beb66af88373e7dcb697918
+inventory_stamp: 5ae4e46d07cfd8430e6fe8b9fac37d8a994426e224c2b44f8a4477ad96cabc86
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
@@ -514,15 +514,11 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 
 Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
 
-Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--` (stop option parsing), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.
+Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--binaric-end` (stop host option parsing without forwarding), `--` (stop host option parsing; on `(cap args)` roots `--` itself is forwarded verbatim to `args_get`), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, `--`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.
 
 Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error.
 
 Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`), or the pinned value when the run was given `--clock-ms <ms>`. It is the same scale as the `mtime_ms` that `fs_stat/2` returns, so the two can be compared directly.
-
-Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
-
-Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--` (stop option parsing), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.
 
 `fs_stat/2` (surface spelling `fs_stat/2`; bare `fs_stat` stays the `/1` contract): `(cap fs_root, path bytes) -> (cap fs_root, ok bool, size i64, kind i64, mtime_ms i64, err i64)`. `kind` is `1` file, `2` directory, `3` other. `mtime_ms` is the modification time in Unix epoch milliseconds (signed, `0` on error). Same containment rules as `fs_stat` (relative, symlink-free; errno `18` for absolute or escaping paths, `2` for a missing path).
 

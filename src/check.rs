@@ -741,6 +741,36 @@ fn describe_src(prog: &Program, src: SrcPort) -> String {
 
 /// Formats a `CheckError` with region, parent-node, and type context from `prog`.
 pub fn format_check_error(prog: &Program, err: &CheckError) -> String {
+    format_check_error_with_debug(prog, err, None, None)
+}
+
+/// Formats a `CheckError` with optional non-hashed parser debug metadata (`%var` names and
+/// 1-based `(line, col)` source positions).
+pub fn format_check_error_with_debug(
+    prog: &Program,
+    err: &CheckError,
+    var_names: Option<&crate::sexpr::DebugVarNames>,
+    src_locs: Option<&crate::sexpr::SourceLocs>,
+) -> String {
+    let lookup_name = |src: SrcPort| -> Option<&str> {
+        let names = var_names?;
+        match src {
+            SrcPort::RegionArg(r, p) => names.get_region_arg(r, p),
+            SrcPort::NodeOut(n, p) => names.get_node_output(n, p),
+        }
+    };
+    let loc_prefix = |src: SrcPort| -> String {
+        match src_locs.and_then(|m| m.get(&src)).copied() {
+            Some((line, col)) => format!("line {line}:{col}: "),
+            None => String::new(),
+        }
+    };
+    let name_tag = |src: SrcPort| -> String {
+        match lookup_name(src) {
+            Some(name) => format!(" `{name}`"),
+            None => String::new(),
+        }
+    };
     match err {
         CheckError::UnconsumedLinear { src, region } => {
             let parent_kind = prog
@@ -767,14 +797,18 @@ pub fn format_check_error(prog: &Program, err: &CheckError) -> String {
                 }
             };
             format!(
-                "unconsumed linear value ({}; {src:?}) in {} — hint: {hint}",
+                "{}unconsumed linear value{} ({}; {src:?}) in {} — hint: {hint}",
+                loc_prefix(*src),
+                name_tag(*src),
                 describe_src(prog, *src),
                 describe_region(prog, *region)
             )
         }
         CheckError::UseAfterMove { src, uses } => {
             format!(
-                "linear value ({}; {src:?}) used {uses} times (affine violation) — hint: linear values (caps and buf) can only be used once — thread the updated output (including out of if/gamma or theta) instead of reusing the original binding",
+                "{}linear value{} ({}; {src:?}) used {uses} times (affine violation) — hint: linear values (caps and buf) can only be used once — thread the updated output (including out of if/gamma or theta) instead of reusing the original binding",
+                loc_prefix(*src),
+                name_tag(*src),
                 describe_src(prog, *src)
             )
         }
@@ -1478,5 +1512,45 @@ mod tests {
         let formatted = format_check_error(&prog, &err);
         assert!(formatted.contains("buf"), "{formatted}");
         assert!(formatted.contains("used 2 times"), "{formatted}");
+    }
+
+    #[test]
+    fn format_check_error_with_debug_includes_line_col_and_var_name() {
+        // 1. Direct unconsumed buf binding.
+        let src = "(program [] ((%raw bytes)) -> (i64)\n  (%b (prim buf_of_bytes %raw))\n  (%z (const i64 0))\n  (results %z))";
+        let (prog, names, locs) = crate::sexpr::parse_program_with_debug_info(src, None).unwrap();
+        let err = check_commit(&prog).unwrap_err();
+        let msg = format_check_error_with_debug(&prog, &err, Some(&names), Some(&locs));
+        assert!(msg.starts_with("line 2:4: "), "{msg}");
+        assert!(msg.contains("unconsumed linear value `%b`"), "{msg}");
+
+        // 2. Unconsumed (cap stdout) region arg.
+        let src_cap =
+            "(program [io] ((%out (cap stdout))) -> (i64)\n  (%z (const i64 0))\n  (results %z))";
+        let (prog, names, locs) =
+            crate::sexpr::parse_program_with_debug_info(src_cap, None).unwrap();
+        let err = check_commit(&prog).unwrap_err();
+        let msg = format_check_error_with_debug(&prog, &err, Some(&names), Some(&locs));
+        assert!(msg.starts_with("line 1:"), "{msg}");
+        assert!(msg.contains("unconsumed linear value `%out`"), "{msg}");
+
+        // 3. Unconsumed linear value captured into an if branch.
+        let src_if = "(program [] ((%flag bool) (%b buf)) -> (buf)\n  (%res\n    (if %flag\n      (then\n        ((%b2 %len) (prim buf_len %b))\n        (results %b2))\n      (else\n        (%zero (const i64 0))\n        ((%ok %fresh) (prim buf_new %zero %zero))\n        (results %fresh))))\n  (results %res))";
+        let (prog, names, locs) =
+            crate::sexpr::parse_program_with_debug_info(src_if, None).unwrap();
+        let err = check_commit(&prog).unwrap_err();
+        let msg = format_check_error_with_debug(&prog, &err, Some(&names), Some(&locs));
+        assert!(msg.starts_with("line 1:"), "{msg}");
+        assert!(msg.contains("unconsumed linear value `%b`"), "{msg}");
+
+        // 4. UseAfterMove on %out.
+        let src_uam = "(program [io] ((%out (cap stdout))) -> ((cap stdout) (cap stdout))\n  (%o1 (bedrock stdout_write %out \"a\"))\n  (%o2 (bedrock stdout_write %out \"b\"))\n  (results %o1 %o2))";
+        let (prog, names, locs) =
+            crate::sexpr::parse_program_with_debug_info(src_uam, None).unwrap();
+        let err = check_commit(&prog).unwrap_err();
+        let msg = format_check_error_with_debug(&prog, &err, Some(&names), Some(&locs));
+        assert!(msg.starts_with("line 1:"), "{msg}");
+        assert!(msg.contains("linear value `%out`"), "{msg}");
+        assert!(msg.contains("used 2 times"), "{msg}");
     }
 }

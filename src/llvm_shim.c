@@ -4270,9 +4270,12 @@ static void binaric_print_cli_help(const char *prog, int has_args_cap, const cha
     printf("  --allow-keystore        Grant Cap<KeyStore> with no slots configured\n");
     printf("  --                      Stop parsing host options; pass remaining args verbatim\n");
     if (has_args_cap) {
+        printf("  --binaric-end           Stop parsing host options without forwarding this flag\n");
         printf("  --binaric-help          Show this host option help and exit\n");
-        printf("  (-h, --help and unknown --flags are forwarded to the program via (cap args))\n");
+        printf("  (-h, --help and unknown --flags are forwarded to the program via (cap args);\n");
+        printf("   -- stops parsing host options and forwards -- and remaining args verbatim)\n");
     } else {
+        printf("  --binaric-end           Stop parsing host options; pass remaining args verbatim\n");
         printf("  -h, --help, --binaric-help\n");
         printf("                          Show this help and exit\n");
     }
@@ -4298,8 +4301,21 @@ int binaric_parse_cli(
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!end_of_opts) {
+            if (strcmp(arg, "--binaric-end") == 0) {
+                end_of_opts = 1;
+                continue;
+            }
             if (strcmp(arg, "--") == 0) {
                 end_of_opts = 1;
+                if (!has_args_cap) {
+                    continue;
+                }
+                /* When the root takes (cap args), stop parsing host options AND forward
+                 * `--` verbatim into pos_argv so POSIX invocations like
+                 * `./bcat -- -not-a-flag.txt` see the literal `--` separator. */
+                if (!binaric_push_pos_arg(&pos_argv, &pos_argc, &pos_cap, arg)) {
+                    goto cli_oom;
+                }
                 continue;
             }
             if (strcmp(arg, "--binaric-help") == 0 ||

@@ -14,10 +14,10 @@ use crate::cloud::{
 use crate::device::DevicePolicy;
 use crate::hash::{canonicalize_and_hash, CommittedProgram};
 use crate::interp::{exec_with_resolver, HostArg, HostResult, RecordingHost};
-use crate::ir::{EffectMask, SubgraphHash, Type};
+use crate::ir::{EffectMask, ResourceId, SubgraphHash, Type};
 use crate::llvm::{compile_to_native_with_options, LlvmEmitOptions};
 use crate::sexpr::{
-    parse_program_with_debug_names, print_program, CallTargetResolver, ResolvedCallTarget,
+    parse_program_with_debug_info, print_program, CallTargetResolver, ResolvedCallTarget,
 };
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,8 @@ pub struct ProjectTest {
     pub root: String,
     #[serde(default)]
     pub args: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub cli_args: Option<Vec<String>>,
     #[serde(default)]
     pub expect_bool: Option<bool>,
     #[serde(default)]
@@ -711,22 +713,72 @@ fn run_one_test(
         .ok_or_else(|| format!("root '{store_name}' missing body region"))?;
     let arg_types = body.args.clone();
 
-    if test.args.len() != arg_types.len() {
-        return Err(format!(
-            "root '{store_name}' expects {} argument(s) ({arg_types:?}), test declares {}",
-            arg_types.len(),
-            test.args.len()
-        ));
-    }
-    let host_args = test
-        .args
+    let has_args_cap = arg_types
         .iter()
-        .zip(arg_types.iter())
-        .enumerate()
-        .map(|(i, (json, ty))| parse_test_arg(json, ty, i))
-        .collect::<Result<Vec<_>, _>>()?;
+        .any(|ty| matches!(ty, Type::Cap(ResourceId::Args)));
+    let has_other_cap = arg_types
+        .iter()
+        .any(|ty| matches!(ty, Type::Cap(res) if *res != ResourceId::Args));
 
-    let mut host_interp = RecordingHost::default();
+    let (host_args, prog_args): (Vec<HostArg>, Vec<Vec<u8>>) = match test.cli_args {
+        Some(ref cli_args) => {
+            if has_other_cap {
+                return Err(
+                    "capability arguments other than (cap args) are not grantable in project tests (schema_version 1 default-deny)"
+                        .to_string(),
+                );
+            }
+            if !has_args_cap {
+                return Err(format!(
+                    "test '{}' sets 'cli_args' but root '{store_name}' does not take (cap args)",
+                    test.name
+                ));
+            }
+            let non_cap_types: Vec<&Type> = arg_types
+                .iter()
+                .filter(|ty| !matches!(ty, Type::Cap(_)))
+                .collect();
+            if test.args.len() != non_cap_types.len() {
+                return Err(format!(
+                    "root '{store_name}' expects {} non-cap argument(s) ({non_cap_types:?}) plus cli_args for (cap args), test declares {}",
+                    non_cap_types.len(),
+                    test.args.len()
+                ));
+            }
+            let mut built = Vec::with_capacity(arg_types.len());
+            let mut cursor = 0usize;
+            for ty in &arg_types {
+                match ty {
+                    Type::Cap(ResourceId::Args) => built.push(HostArg::Cap(ResourceId::Args)),
+                    other => {
+                        built.push(parse_test_arg(&test.args[cursor], other, cursor)?);
+                        cursor += 1;
+                    }
+                }
+            }
+            let prog_args = cli_args.iter().map(|s| s.as_bytes().to_vec()).collect();
+            (built, prog_args)
+        }
+        None => {
+            if test.args.len() != arg_types.len() {
+                return Err(format!(
+                    "root '{store_name}' expects {} argument(s) ({arg_types:?}), test declares {}",
+                    arg_types.len(),
+                    test.args.len()
+                ));
+            }
+            let built = test
+                .args
+                .iter()
+                .zip(arg_types.iter())
+                .enumerate()
+                .map(|(i, (json, ty))| parse_test_arg(json, ty, i))
+                .collect::<Result<Vec<_>, _>>()?;
+            (built, Vec::new())
+        }
+    };
+
+    let mut host_interp = RecordingHost::default().with_args(prog_args.clone());
     let interp_results = exec_with_resolver(
         &committed,
         host_args.clone(),
@@ -737,7 +789,7 @@ fn run_one_test(
     .map_err(|e| format!("interpreter: {e}"))?;
 
     let image = compile_to_bytecode(&committed);
-    let mut host_vm = RecordingHost::default();
+    let mut host_vm = RecordingHost::default().with_args(prog_args);
     let birc_results = vm_exec(&image, host_args.clone(), &mut host_vm, store, DEFAULT_FUEL)
         .map_err(|e| format!("BIRC VM: {e}"))?;
 
@@ -749,8 +801,12 @@ fn run_one_test(
         ));
     }
 
+    let first_val = interp_results
+        .iter()
+        .find(|r| !matches!(r, HostResult::Cap(_)));
+
     if let Some(expected) = test.expect_bool {
-        match interp_results.first() {
+        match first_val {
             Some(HostResult::Bool(v)) if *v == expected => {}
             other => {
                 return Err(format!(
@@ -761,7 +817,7 @@ fn run_one_test(
         }
     }
     if let Some(expected) = test.expect_i64 {
-        match interp_results.first() {
+        match first_val {
             Some(HostResult::I64(v)) if *v == expected => {}
             other => {
                 return Err(format!(
@@ -772,7 +828,7 @@ fn run_one_test(
         }
     }
     if let Some(ref expected) = test.expect_str {
-        match interp_results.first() {
+        match first_val {
             Some(HostResult::Str(v)) if v == expected => {}
             other => {
                 return Err(format!(
@@ -785,7 +841,7 @@ fn run_one_test(
     if let Some(ref expected_hex) = test.expect_bytes {
         let expected_bytes = decode_hex_bytes(expected_hex)
             .map_err(|e| format!("invalid expect_bytes '{expected_hex}': {e}"))?;
-        match interp_results.first() {
+        match first_val {
             Some(HostResult::Bytes(v)) if v == &expected_bytes => {}
             other => {
                 return Err(format!(
@@ -856,6 +912,9 @@ fn parse_test_arg(json: &serde_json::Value, ty: &Type, idx: usize) -> Result<Hos
                 }
             }),
         Type::Buf => Err(format!("arg {idx}: Buf cannot be a test argument")),
+        Type::Cap(ResourceId::Args) => Err(format!(
+            "arg {idx}: (cap args) is denied by default in project tests; set \"cli_args\": [...] on the test entry to grant it"
+        )),
         Type::Cap(_) => Err(format!(
             "arg {idx}: capability arguments are not grantable in project tests (schema_version 1 default-deny)"
         )),
@@ -1107,8 +1166,8 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
                 resolved: &resolved,
                 incoming_names: &incoming_names,
             };
-            let (prog, raw_debug_names) =
-                match parse_program_with_debug_names(contents, Some(&resolver)) {
+            let (prog, raw_debug_names, raw_src_locs) =
+                match parse_program_with_debug_info(contents, Some(&resolver)) {
                     Ok(res) => res,
                     Err(e) => {
                         last_errors.insert(idx, e.to_string());
@@ -1118,7 +1177,12 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
             let committed = canonicalize_and_hash(&prog).map_err(|e| {
                 let msg = match e {
                     crate::hash::HashError::Check(ref ce) => {
-                        crate::check::format_check_error(&prog, ce)
+                        crate::check::format_check_error_with_debug(
+                            &prog,
+                            ce,
+                            Some(&raw_debug_names),
+                            Some(&raw_src_locs),
+                        )
                     }
                     other => other.to_string(),
                 };
@@ -1642,6 +1706,7 @@ mod tests {
                 name: "add_one".to_string(),
                 root: "add41".to_string(),
                 args: vec![serde_json::json!(1)],
+                cli_args: None,
                 expect_bool: None,
                 expect_i64: Some(42),
                 expect_str: None,
@@ -1678,6 +1743,7 @@ mod tests {
                 name: "is_true".to_string(),
                 root: "true_val".to_string(),
                 args: vec![],
+                cli_args: None,
                 expect_bool: Some(true),
                 expect_i64: None,
                 expect_str: None,
@@ -1716,6 +1782,7 @@ mod tests {
                 name: "needs_stdout".to_string(),
                 root: "io".to_string(),
                 args: vec![serde_json::json!("stdout")],
+                cli_args: None,
                 expect_bool: None,
                 expect_i64: None,
                 expect_str: None,
@@ -2027,6 +2094,7 @@ mod tests {
                 name: "broken_t".to_string(),
                 root: "no_such_test_root".to_string(),
                 args: vec![],
+                cli_args: None,
                 expect_bool: None,
                 expect_i64: Some(1),
                 expect_str: None,
@@ -2218,6 +2286,7 @@ mod tests {
                     name: "bytes_ok".to_string(),
                     root: "bcat".to_string(),
                     args: vec![serde_json::json!("0x61"), serde_json::json!("#x\"62\"")],
+                    cli_args: None,
                     expect_bool: None,
                     expect_i64: None,
                     expect_str: None,
@@ -2227,6 +2296,7 @@ mod tests {
                     name: "str_ok".to_string(),
                     root: "scat".to_string(),
                     args: vec![serde_json::json!("hi "), serde_json::json!("qwen")],
+                    cli_args: None,
                     expect_bool: None,
                     expect_i64: None,
                     expect_str: Some("hi qwen".to_string()),
@@ -2255,6 +2325,148 @@ mod tests {
         bad_str.expect_str = Some("nope".to_string());
         let err = run_one_test(&store, &manifest, &bad_str).unwrap_err();
         assert!(err.contains("expected first result Str"), "{err}");
+    }
+
+    #[test]
+    fn project_test_cli_args_grants_only_cap_args() {
+        let count_prog = crate::sexpr::parse_program(
+            r#"(program [io] ((%a (cap args))) -> ((cap args) i64)
+  ((%a1 %n) (bedrock args_count %a))
+  (results %a1 %n))"#,
+        )
+        .unwrap();
+        let count_root = canonicalize_and_hash(&count_prog).unwrap();
+
+        let first_prog = crate::sexpr::parse_program(
+            r#"(program [io] ((%a (cap args))) -> ((cap args) bytes)
+  (%z (const i64 0))
+  ((%a1 %_ok %v) (bedrock args_get %a %z))
+  (results %a1 %v))"#,
+        )
+        .unwrap();
+        let first_root = canonicalize_and_hash(&first_prog).unwrap();
+
+        let hybrid_prog = crate::sexpr::parse_program(
+            r#"(program [io] ((%offset i64) (%a (cap args))) -> ((cap args) i64)
+  ((%a1 %n) (bedrock args_count %a))
+  (%sum (prim add %offset %n))
+  (results %a1 %sum))"#,
+        )
+        .unwrap();
+        let hybrid_root = canonicalize_and_hash(&hybrid_prog).unwrap();
+
+        let (_dir, store) = store_with("argc", &count_root);
+        let h_first = store.put(&first_root).unwrap();
+        store.bind_name("arg0", h_first).unwrap();
+        let h_hybrid = store.put(&hybrid_root).unwrap();
+        store.bind_name("hybrid", h_hybrid).unwrap();
+        let h_io = store.put(&io_root()).unwrap();
+        store.bind_name("io_only", h_io).unwrap();
+        let h_pure = store.put(&pure_i64_root(1)).unwrap();
+        store.bind_name("pure_fn", h_pure).unwrap();
+
+        let manifest = ProjectManifest {
+            schema_version: 1,
+            name: "svc".to_string(),
+            store: ".binaric".to_string(),
+            roots: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            tests: vec![],
+            pkg_deps: vec![],
+            license: None,
+            copyright: vec![],
+        };
+
+        // 1. (cap args) root with cli_args: passes expect_i64 and expect_bytes (skipping cap).
+        let t_count = ProjectTest {
+            name: "count_two".to_string(),
+            root: "argc".to_string(),
+            args: vec![],
+            cli_args: Some(vec!["--port".to_string(), "8080".to_string()]),
+            expect_bool: None,
+            expect_i64: Some(2),
+            expect_str: None,
+            expect_bytes: None,
+        };
+        assert_eq!(
+            run_one_test(&store, &manifest, &t_count).unwrap(),
+            vec!["Cap(Args)".to_string(), "I64(2)".to_string()]
+        );
+
+        let t_first = ProjectTest {
+            name: "first_arg".to_string(),
+            root: "arg0".to_string(),
+            args: vec![],
+            cli_args: Some(vec!["--port".to_string(), "8080".to_string()]),
+            expect_bool: None,
+            expect_i64: None,
+            expect_str: None,
+            expect_bytes: Some("2d2d706f7274".to_string()),
+        };
+        assert!(run_one_test(&store, &manifest, &t_first).is_ok());
+
+        // 2. Empty cli_args.
+        let t_empty = ProjectTest {
+            cli_args: Some(vec![]),
+            expect_i64: Some(0),
+            ..t_count.clone()
+        };
+        assert!(run_one_test(&store, &manifest, &t_empty).is_ok());
+
+        // 3. Hybrid root with non-cap arg + (cap args).
+        let t_hybrid = ProjectTest {
+            name: "hybrid_ok".to_string(),
+            root: "hybrid".to_string(),
+            args: vec![serde_json::json!(10)],
+            cli_args: Some(vec!["a".to_string(), "b".to_string()]),
+            expect_bool: None,
+            expect_i64: Some(12),
+            expect_str: None,
+            expect_bytes: None,
+        };
+        assert!(run_one_test(&store, &manifest, &t_hybrid).is_ok());
+
+        // 4. Default-deny when cli_args is absent (mentions cli_args hint).
+        let t_denied = ProjectTest {
+            name: "denied".to_string(),
+            root: "argc".to_string(),
+            args: vec![serde_json::json!("args")],
+            cli_args: None,
+            expect_bool: None,
+            expect_i64: None,
+            expect_str: None,
+            expect_bytes: None,
+        };
+        let err = run_one_test(&store, &manifest, &t_denied).unwrap_err();
+        assert!(err.contains("cli_args"), "got: {err}");
+
+        // 5. Non-args cap still denied even when cli_args is set.
+        let t_io = ProjectTest {
+            name: "io_denied".to_string(),
+            root: "io_only".to_string(),
+            args: vec![],
+            cli_args: Some(vec![]),
+            expect_bool: None,
+            expect_i64: None,
+            expect_str: None,
+            expect_bytes: None,
+        };
+        let err = run_one_test(&store, &manifest, &t_io).unwrap_err();
+        assert!(err.contains("not grantable"), "got: {err}");
+
+        // 6. Pure root with cli_args fails cleanly.
+        let t_pure = ProjectTest {
+            name: "pure_with_cli".to_string(),
+            root: "pure_fn".to_string(),
+            args: vec![],
+            cli_args: Some(vec![]),
+            expect_bool: None,
+            expect_i64: None,
+            expect_str: None,
+            expect_bytes: None,
+        };
+        let err = run_one_test(&store, &manifest, &t_pure).unwrap_err();
+        assert!(err.contains("does not take (cap args)"), "got: {err}");
     }
 
     #[test]

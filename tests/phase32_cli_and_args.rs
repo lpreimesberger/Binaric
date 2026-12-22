@@ -338,7 +338,7 @@ fn v018_args_cross_backend_parity_and_spawn() {
         // Native LLVM ELF
         let mut cmd = Command::new(&bin);
         if !argv.is_empty() {
-            cmd.arg("--").args(*argv);
+            cmd.arg("--binaric-end").args(*argv);
         }
         let out = cmd.output().expect("run collect_args");
         assert!(
@@ -816,11 +816,61 @@ fn v018_native_elf_host_cli_flags() {
             .lines()
             .collect::<Vec<_>>(),
         vec![
+            "3",
+            "#x\"2d2d\"",                         // --
+            "#x\"2d2d66732d726f6f74\"",           // --fs-root
+            "#x\"2d2d62696e617269632d68656c70\"", // --binaric-help
+            "#x\"686920636c69\"",
+        ]
+    );
+
+    let after_binaric_end = Command::new(&args_fs_bin)
+        .args([
+            "--fs-root",
+            &www.display().to_string(),
+            "--binaric-end",
+            "--fs-root",
+            "--binaric-help",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        after_binaric_end.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&after_binaric_end.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&after_binaric_end.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
             "2",
             "#x\"2d2d66732d726f6f74\"",           // --fs-root
             "#x\"2d2d62696e617269632d68656c70\"", // --binaric-help
             "#x\"\"",
             "#x\"686920636c69\"",
+        ]
+    );
+
+    let posix_dd = Command::new(&args_fs_bin)
+        .args(["--", "-not-a-flag.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        posix_dd.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&posix_dd.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&posix_dd.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            "2",
+            "#x\"2d2d\"",                           // --
+            "#x\"2d6e6f742d612d666c61672e747874\"", // -not-a-flag.txt
+            "#x\"\"",
+            "#x\"\"",
         ]
     );
 
@@ -1140,4 +1190,111 @@ fn v018_cli_runners_policy_and_cloud() {
         sep_out.contains("6c69746572616c"),
         "expected literal hex in stdout:\n{sep_out}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_os_args_forwarded_losslessly() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TempDir::new("non_utf8_args");
+    let bin = env!("CARGO_BIN_EXE_binaric");
+    let store_dir = dir.path.join("store");
+    let sexpr_path = dir.path.join("arg0.sexpr");
+    let bnr_path = dir.path.join("arg0.bnr");
+
+    let src = r#"(program [io] ((%a (cap args))) -> ((cap args) i64 bytes)
+  ((%a1 %n) (bedrock args_count %a))
+  (%z (const i64 0))
+  ((%a2 %_ok %v0) (bedrock args_get %a1 %z))
+  (results %a2 %n %v0))"#;
+    std::fs::write(&sexpr_path, src).unwrap();
+
+    let bad = OsStr::from_bytes(b"\xff\xfe");
+
+    // 1. binaric run <file.sexpr> -- <0xff 0xfe>
+    let out_s = Command::new(bin)
+        .args(["run", &sexpr_path.display().to_string(), "--"])
+        .arg(bad)
+        .output()
+        .unwrap();
+    assert!(
+        out_s.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_s.stderr)
+    );
+    let err_s = String::from_utf8_lossy(&out_s.stderr);
+    assert!(err_s.contains("Bytes([255, 254])"), "stderr:\n{err_s}");
+
+    // 2. store put + export .bnr + binaric run <file.bnr> -- <0xff 0xfe>
+    let put = Command::new(bin)
+        .args([
+            "store",
+            "put",
+            &sexpr_path.display().to_string(),
+            "--name",
+            "arg0",
+            "--store",
+            &store_dir.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        put.status.success(),
+        "{}",
+        String::from_utf8_lossy(&put.stderr)
+    );
+
+    let exp = Command::new(bin)
+        .args([
+            "store",
+            "export",
+            "arg0",
+            "-o",
+            &bnr_path.display().to_string(),
+            "--store",
+            &store_dir.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+
+    let out_b = Command::new(bin)
+        .args(["run", &bnr_path.display().to_string(), "--"])
+        .arg(bad)
+        .output()
+        .unwrap();
+    assert!(
+        out_b.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let out_b_str = String::from_utf8_lossy(&out_b.stdout);
+    assert!(out_b_str.contains("fffe"), "stdout:\n{out_b_str}");
+
+    // 3. binaric store run arg0 -- <0xff 0xfe>
+    let out_sr = Command::new(bin)
+        .args([
+            "store",
+            "run",
+            "--store",
+            &store_dir.display().to_string(),
+            "arg0",
+            "--",
+        ])
+        .arg(bad)
+        .output()
+        .unwrap();
+    assert!(
+        out_sr.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_sr.stderr)
+    );
+    let out_sr_str = String::from_utf8_lossy(&out_sr.stdout);
+    assert!(out_sr_str.contains("fffe"), "stdout:\n{out_sr_str}");
 }

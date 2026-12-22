@@ -70,6 +70,9 @@ impl DebugVarNames {
     }
 }
 
+/// 1-based `(line, col)` source positions captured alongside parsing (strictly non-hashed).
+pub type SourceLocs = BTreeMap<SrcPort, (usize, usize)>;
+
 /// 1-based line/column and 0-based UTF-8 byte offsets within a printed `sexpr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SexprSpan {
@@ -1226,6 +1229,7 @@ struct Parser<'a> {
     capture_frames: Vec<CaptureFrame>,
     theta_explicit_outputs: HashMap<NodeId, usize>,
     debug_var_names: DebugVarNames,
+    source_locs: SourceLocs,
     /// Synthetic nodes (inline literals / nested pure exprs) awaiting insertion into the current
     /// region before the statement that consumes them.
     pending_synth: Vec<NodeId>,
@@ -1244,6 +1248,7 @@ impl<'a> Parser<'a> {
             capture_frames: Vec::new(),
             theta_explicit_outputs: HashMap::new(),
             debug_var_names: DebugVarNames::default(),
+            source_locs: SourceLocs::new(),
             pending_synth: Vec::new(),
         }
     }
@@ -1385,6 +1390,9 @@ impl<'a> Parser<'a> {
                 },
             );
             self.debug_var_names.insert_node_output(new_cnid, 0, name);
+            if let Some(&loc) = self.source_locs.get(&outer_src) {
+                self.source_locs.insert(SrcPort::NodeOut(new_cnid, 0), loc);
+            }
             let CaptureFrame::Theta(frame) = &mut self.capture_frames[depth] else {
                 unreachable!("theta capture frame")
             };
@@ -2091,6 +2099,8 @@ impl<'a> Parser<'a> {
             }
             self.debug_var_names
                 .insert_region_arg(region_id, i as u16, var);
+            self.source_locs
+                .insert(SrcPort::RegionArg(region_id, i as u16), (*line, *col));
         }
 
         let mut region_nodes = Vec::new();
@@ -2098,8 +2108,14 @@ impl<'a> Parser<'a> {
         let mut inferred_types = Vec::new();
 
         loop {
-            if let Some(tok) = self.peek() {
-                if tok.kind == TokenKind::RParen {
+            match self.peek() {
+                None => {
+                    return Err(self.eof_err(&format!(
+                        "'(results ...)' at end of {} (every region must end with (results ...))",
+                        ctx.label()
+                    )));
+                }
+                Some(tok) if tok.kind == TokenKind::RParen => {
                     return Err(ParseError::at(
                         tok.line,
                         tok.col,
@@ -2109,11 +2125,15 @@ impl<'a> Parser<'a> {
                         ),
                     ));
                 }
+                _ => {}
             }
             let open = self.expect_lparen()?;
-            let next_tok = self
-                .peek()
-                .ok_or_else(|| self.eof_err("statement or results"))?;
+            let next_tok = self.peek().ok_or_else(|| {
+                self.eof_err(&format!(
+                    "'(results ...)' at end of {} (every region must end with (results ...))",
+                    ctx.label()
+                ))
+            })?;
 
             match &next_tok.kind {
                 TokenKind::Atom(kw) if kw == "results" => {
@@ -2322,6 +2342,8 @@ impl<'a> Parser<'a> {
             }
             self.debug_var_names
                 .insert_node_output(nid, port as u16, var);
+            self.source_locs
+                .insert(SrcPort::NodeOut(nid, port as u16), (*line, *col));
         }
         region_nodes.push(nid);
         Ok(())
@@ -3006,6 +3028,12 @@ impl<'a> Parser<'a> {
                         .insert_region_arg(else_reg_id, idx as u16, &cap_name);
                     self.debug_var_names
                         .insert_region_arg(then_reg_id, idx as u16, &cap_name);
+                    if let Some(&loc) = self.source_locs.get(&src) {
+                        self.source_locs
+                            .insert(SrcPort::RegionArg(else_reg_id, idx as u16), loc);
+                        self.source_locs
+                            .insert(SrcPort::RegionArg(then_reg_id, idx as u16), loc);
+                    }
                     forwarded_types.push(ty);
                     inputs.push(src);
                 }
@@ -3169,6 +3197,10 @@ impl<'a> Parser<'a> {
                     let arg_port = (explicit_count + idx) as u16;
                     self.debug_var_names
                         .insert_region_arg(body_id, arg_port, &cap_name);
+                    if let Some(&loc) = self.source_locs.get(&outer_src) {
+                        self.source_locs
+                            .insert(SrcPort::RegionArg(body_id, arg_port), loc);
+                    }
                     loop_types.push(ty.clone());
                     inputs.push(outer_src);
                     body_expected_results.push(ty);
@@ -3348,11 +3380,11 @@ impl<'a> Parser<'a> {
                     };
 
                     let mut forwarded_types = Vec::with_capacity(frame.captured.len());
-                    let mut captured_names = Vec::with_capacity(frame.captured.len());
+                    let mut captured_meta = Vec::with_capacity(frame.captured.len());
                     let mut inputs = Vec::with_capacity(1 + frame.captured.len());
                     inputs.push(scrut_src);
                     for (cap_name, src, ty) in frame.captured {
-                        captured_names.push(cap_name);
+                        captured_meta.push((cap_name, src));
                         forwarded_types.push(ty);
                         inputs.push(src);
                     }
@@ -3360,12 +3392,14 @@ impl<'a> Parser<'a> {
                     let mut arm_regs_by_tag: Vec<Option<RegionId>> = vec![None; num_variants];
                     for (tag_idx, arm_reg_id, arm_nodes, arm_res_srcs) in parsed_arms {
                         let base_offset = variants[tag_idx].len();
-                        for (idx, cap_name) in captured_names.iter().enumerate() {
-                            self.debug_var_names.insert_region_arg(
-                                arm_reg_id,
-                                (base_offset + idx) as u16,
-                                cap_name,
-                            );
+                        for (idx, (cap_name, src)) in captured_meta.iter().enumerate() {
+                            let arg_port = (base_offset + idx) as u16;
+                            self.debug_var_names
+                                .insert_region_arg(arm_reg_id, arg_port, cap_name);
+                            if let Some(&loc) = self.source_locs.get(src) {
+                                self.source_locs
+                                    .insert(SrcPort::RegionArg(arm_reg_id, arg_port), loc);
+                            }
                         }
                         let mut args = variants[tag_idx].clone();
                         args.extend_from_slice(&forwarded_types);
@@ -3600,7 +3634,13 @@ impl<'a> Parser<'a> {
             let (nodes, result_srcs, out_tys) = res?;
             let mut in_tys = Vec::with_capacity(frame.captured.len());
             let mut srcs = Vec::with_capacity(frame.captured.len());
-            for (_, src, ty) in frame.captured {
+            for (idx, (cap_name, src, ty)) in frame.captured.into_iter().enumerate() {
+                self.debug_var_names
+                    .insert_region_arg(reg_id, idx as u16, &cap_name);
+                if let Some(&loc) = self.source_locs.get(&src) {
+                    self.source_locs
+                        .insert(SrcPort::RegionArg(reg_id, idx as u16), loc);
+                }
                 in_tys.push(ty);
                 srcs.push(src);
             }
@@ -3818,14 +3858,23 @@ fn is_valid_hole_id(s: &str) -> bool {
     s.starts_with('?') && s.len() > 1
 }
 
-pub fn parse_program_with_debug_names(
+pub fn parse_program_with_debug_info(
     input: &str,
     resolver: Option<&dyn CallTargetResolver>,
-) -> Result<(Program, DebugVarNames), ParseError> {
+) -> Result<(Program, DebugVarNames, SourceLocs), ParseError> {
     let tokens = tokenize(input)?;
     let mut parser = Parser::new(tokens, resolver);
     let prog = parser.parse_program()?;
     let debug_names = std::mem::take(&mut parser.debug_var_names);
+    let source_locs = std::mem::take(&mut parser.source_locs);
+    Ok((prog, debug_names, source_locs))
+}
+
+pub fn parse_program_with_debug_names(
+    input: &str,
+    resolver: Option<&dyn CallTargetResolver>,
+) -> Result<(Program, DebugVarNames), ParseError> {
+    let (prog, debug_names, _) = parse_program_with_debug_info(input, resolver)?;
     Ok((prog, debug_names))
 }
 
@@ -4527,6 +4576,33 @@ mod tests {
             let err = parse_program(&src).unwrap_err().to_string();
             assert!(err.contains("prim 'eq' arg 0 expects I64"), "{err}");
             assert!(err.contains(hint), "{err}");
+        }
+    }
+
+    #[test]
+    fn missing_results_reports_hint_for_all_region_kinds_and_eof() {
+        let cases = [
+            // program
+            "(program [] ((%x i64)) -> (i64)\n  (%y (prim add %x 1)))",
+            // if (then branch)
+            "(program [] ((%f bool) (%x i64)) -> (i64)\n  (%r (if %f (then (%y (prim add %x 1))) (else (results %x))))\n  (results %r))",
+            // gamma branch
+            "(program [] ((%f bool) (%x i64)) -> (i64)\n  (%r (gamma %f ((%g i64 %x)) -> (i64)\n    (branch false ((%a i64)) -> (i64) (results %a))\n    (branch true ((%b i64)) -> (i64))))\n  (results %r))",
+            // theta body
+            "(program [] ((%x i64)) -> (i64)\n  (%r (theta ((%lx i64 %x)) (%y (prim add %lx 1))))\n  (results %r))",
+            // match arm
+            "(program [] ((%x i64)) -> (i64)\n  (%s (inject (sum () ()) 0))\n  (%r (match %s (arm 0 ()) (arm 1 () (results %x))))\n  (results %r))",
+            // par branch
+            "(program [] ((%x i64)) -> (i64 i64)\n  ((%a %b) (par (branch ((%p i64 %x)) -> (i64) (results %p)) (branch ((%q i64 %x)) -> (i64))))\n  (results %a %b))",
+            // truncated EOF
+            "(program [] ((%x i64)) -> (i64)\n  (%y (prim add %x 1))",
+        ];
+        for src in cases {
+            let err = parse_program(src).unwrap_err().to_string();
+            assert!(
+                err.contains("(every region must end with (results ...))"),
+                "unexpected error for `{src}`: {err}"
+            );
         }
     }
 }

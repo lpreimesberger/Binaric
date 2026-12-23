@@ -964,6 +964,17 @@ impl<'a> Reader<'a> {
         allow_param_caps: bool,
         intern: bool,
     ) -> Result<ValType, EmbedError> {
+        self.read_type_depth(arena, max_sum_idx, allow_param_caps, intern, 0)
+    }
+
+    fn read_type_depth(
+        &mut self,
+        arena: &mut TypeArena,
+        max_sum_idx: usize,
+        allow_param_caps: bool,
+        intern: bool,
+        depth: usize,
+    ) -> Result<ValType, EmbedError> {
         match self.read_u8()? {
             0 => Ok(ValType::I64),
             1 => Ok(ValType::Bool),
@@ -991,10 +1002,19 @@ impl<'a> Reader<'a> {
                     return Err(EmbedError::BadTypeTag(8));
                 }
                 let family = self.read_u8()?;
+                // Family and depth are checked before the payload is read, so a bad family or
+                // a nest deeper than the type arena cannot recurse.
+                if family != CAP_FAMILY_TX_T && family != CAP_FAMILY_RX_T {
+                    return Err(EmbedError::BadParamResource(family, 0));
+                }
+                if depth >= MAX_TYPES {
+                    return Err(EmbedError::CapacityExceeded("type_depth"));
+                }
                 // The payload is nested *inside* the cap on the wire, so it is decoded (and
                 // interned) before the cap itself: typed-cap indices strictly decrease, which
                 // is what keeps structural equality and linearity recursion terminating.
-                let nested = self.read_type(arena, max_sum_idx, allow_param_caps, intern)?;
+                let nested =
+                    self.read_type_depth(arena, max_sum_idx, allow_param_caps, intern, depth + 1)?;
                 let payload_idx = if intern {
                     arena.intern(nested)?
                 } else {
@@ -1191,6 +1211,16 @@ pub struct XipImage<'a> {
     allow_param_caps: bool,
     sum_def_offsets: [u16; MAX_SUMS],
     sum_len: u8,
+    /// Bit `i` is set when sum `i` has a linear field. Filled in definition order.
+    sum_linear_mask: u16,
+    /// Structural SHA-256 of each sum definition, filled in definition order.
+    sum_hashes: [[u8; 32]; MAX_SUMS],
+    /// Structural SHA-256 of `arg_types[..arg_len]`.
+    args_hash: [u8; 32],
+    /// Structural SHA-256 of `result_types[..result_len]`.
+    results_hash: [u8; 32],
+    /// Per call target: structural hashes of its argument and result type lists.
+    call_sig_hashes: [([u8; 32], [u8; 32]); MAX_CALLS],
     type_arena: TypeArena,
     pub arg_types: [ValType; MAX_ARGS],
     pub arg_len: u8,
@@ -1258,14 +1288,7 @@ impl<'a> XipImage<'a> {
 
     /// Whether a `ValType` is linear (a cap, a `Buf`, or a sum with any linear field).
     pub fn val_type_is_linear(&self, ty: ValType) -> Result<bool, EmbedError> {
-        let mut arena = self.type_arena;
-        val_type_is_linear(
-            self.bytes,
-            &self.sum_def_offsets,
-            self.allow_param_caps,
-            &mut arena,
-            ty,
-        )
+        val_type_is_linear_mask(self.sum_linear_mask, self.sum_len, ty)
     }
 
     pub fn arg_slice(&self) -> &[ValType] {
@@ -1346,6 +1369,7 @@ impl<'a> XipImage<'a> {
 
         let mut type_arena = TypeArena::new();
         let mut sum_def_offsets = [0u16; MAX_SUMS];
+        let mut sum_linear_mask = 0u16;
         let sum_count = if (flags & FLAG_SUM_TYPES) != 0 {
             let count = r.read_u16()? as usize;
             if count > MAX_SUMS {
@@ -1363,19 +1387,26 @@ impl<'a> XipImage<'a> {
                 if vcount > MAX_SUM_VARIANTS {
                     return Err(EmbedError::CapacityExceeded("sum_variants"));
                 }
+                let mut linear = false;
                 for _ in 0..vcount {
                     let flen = r.read_u16()? as usize;
                     if flen > MAX_SUM_FIELDS {
                         return Err(EmbedError::CapacityExceeded("sum_variant_fields"));
                     }
                     for _ in 0..flen {
+                        let ft = r.read_type(&mut type_arena, sidx, allow_param_caps, true)?;
                         // Buf cannot be a sum field (v0.8a).
-                        if r.read_type(&mut type_arena, sidx, allow_param_caps, true)?
-                            == ValType::Buf
-                        {
+                        if ft == ValType::Buf {
                             return Err(EmbedError::BadTypeTag(7));
                         }
+                        // Sums only name earlier sums, so the mask bits below `sidx` are final.
+                        if val_type_is_linear_mask(sum_linear_mask, sidx as u8, ft)? {
+                            linear = true;
+                        }
                     }
+                }
+                if linear {
+                    sum_linear_mask |= 1u16 << sidx;
                 }
             }
             count
@@ -1710,8 +1741,8 @@ impl<'a> XipImage<'a> {
                     validate_chan_typed(
                         &mut r,
                         &mut type_arena,
-                        bytes,
-                        &sum_def_offsets[..sum_count],
+                        sum_count,
+                        sum_linear_mask,
                         num_regs,
                         allow_param_caps,
                     )?;
@@ -1744,6 +1775,33 @@ impl<'a> XipImage<'a> {
             return Err(EmbedError::TrailingBytes);
         }
 
+        let mut sum_hashes = [[0u8; 32]; MAX_SUMS];
+        for sidx in 0..sum_count {
+            let mut arena = type_arena;
+            let def = decode_sum_def_at(
+                bytes,
+                sum_def_offsets[sidx],
+                sidx,
+                allow_param_caps,
+                &mut arena,
+                false,
+            )?;
+            sum_hashes[sidx] = hash_sum_def(&type_arena, &sum_hashes, &def)?;
+        }
+        let args_hash = hash_sig(&type_arena, &sum_hashes, &arg_types[..arg_len as usize])?;
+        let results_hash = hash_sig(
+            &type_arena,
+            &sum_hashes,
+            &result_types[..result_len as usize],
+        )?;
+        let mut call_sig_hashes = [([0u8; 32], [0u8; 32]); MAX_CALLS];
+        for (i, meta) in call_targets.iter().take(call_count).enumerate() {
+            call_sig_hashes[i] = (
+                hash_sig(&type_arena, &sum_hashes, meta.arg_slice())?,
+                hash_sig(&type_arena, &sum_hashes, meta.result_slice())?,
+            );
+        }
+
         Ok(Self {
             bytes,
             core_hash,
@@ -1752,6 +1810,11 @@ impl<'a> XipImage<'a> {
             allow_param_caps,
             sum_def_offsets,
             sum_len: sum_count as u8,
+            sum_linear_mask,
+            sum_hashes,
+            args_hash,
+            results_hash,
+            call_sig_hashes,
             type_arena,
             arg_types,
             arg_len,
@@ -3360,100 +3423,332 @@ struct ReturnedVals {
     len: usize,
 }
 
-fn val_types_equal(img_a: &XipImage<'_>, a: ValType, img_b: &XipImage<'_>, b: ValType) -> bool {
-    match (a, b) {
-        (ValType::I64, ValType::I64)
-        | (ValType::Bool, ValType::Bool)
-        | (ValType::Str, ValType::Str)
-        | (ValType::Bytes, ValType::Bytes)
-        | (ValType::Buf, ValType::Buf) => true,
-        (ValType::Cap(ra), ValType::Cap(rb)) => resource_eq_cross(img_a, ra, img_b, rb),
-        (ValType::Sum(ia), ValType::Sum(ib)) => {
-            let Ok(da) = img_a.sum_def(ia as u16) else {
-                return false;
-            };
-            let Ok(db) = img_b.sum_def(ib as u16) else {
-                return false;
-            };
-            if da.variant_len != db.variant_len {
-                return false;
-            }
-            for (va, vb) in da.variant_slice().iter().zip(db.variant_slice().iter()) {
-                if !val_slices_equal(img_a, va.fields_slice(), img_b, vb.fields_slice()) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-fn resource_eq_cross(
-    img_a: &XipImage<'_>,
-    ra: ResourceId,
-    img_b: &XipImage<'_>,
-    rb: ResourceId,
-) -> bool {
-    match (ra, rb) {
-        (ResourceId::TxT(x), ResourceId::TxT(y)) => type_idx_eq_cross(img_a, x, img_b, y),
-        (ResourceId::RxT(x), ResourceId::RxT(y)) => type_idx_eq_cross(img_a, x, img_b, y),
-        _ => ra == rb,
-    }
-}
-
-fn type_idx_eq_cross(img_a: &XipImage<'_>, x: TypeIdx, img_b: &XipImage<'_>, y: TypeIdx) -> bool {
-    match (img_a.type_node(x), img_b.type_node(y)) {
-        (Ok(a), Ok(b)) => val_types_equal(img_a, a, img_b, b),
-        _ => false,
-    }
-}
-
-/// `is_linear` on an embed `ValType`: caps and `Buf`s are linear, a sum is linear iff any
-/// field is. Sum fields reference strictly-smaller sum indices (topological order), so the
-/// recursion terminates.
-fn val_type_is_linear(
-    bytes: &[u8],
-    sum_def_offsets: &[u16],
-    allow_param_caps: bool,
-    arena: &mut TypeArena,
+/// O(1) linearity: caps and `Buf`s are linear; a sum is linear when its precomputed bit is set.
+fn val_type_is_linear_mask(
+    sum_linear_mask: u16,
+    sum_len: u8,
     ty: ValType,
 ) -> Result<bool, EmbedError> {
     match ty {
         ValType::Cap(_) | ValType::Buf => Ok(true),
         ValType::Sum(idx) => {
-            let off = *sum_def_offsets
-                .get(idx as usize)
-                .ok_or(EmbedError::SumIdxOutOfBounds)?;
-            let def = decode_sum_def_at(bytes, off, idx as usize, allow_param_caps, arena, false)?;
-            for v in def.variant_slice() {
-                for f in v.fields_slice() {
-                    if val_type_is_linear(bytes, sum_def_offsets, allow_param_caps, arena, *f)? {
-                        return Ok(true);
-                    }
-                }
+            if idx >= sum_len || (idx as usize) >= MAX_SUMS {
+                return Err(EmbedError::SumIdxOutOfBounds);
             }
-            Ok(false)
+            Ok((sum_linear_mask & (1u16 << idx)) != 0)
         }
-        _ => Ok(false),
+        ValType::I64 | ValType::Bool | ValType::Str | ValType::Bytes => Ok(false),
     }
 }
 
-fn val_slices_equal(
-    img_a: &XipImage<'_>,
-    sa: &[ValType],
-    img_b: &XipImage<'_>,
-    sb: &[ValType],
-) -> bool {
-    if sa.len() != sb.len() {
-        return false;
-    }
-    for (&ta, &tb) in sa.iter().zip(sb.iter()) {
-        if !val_types_equal(img_a, ta, img_b, tb) {
-            return false;
+/// FIPS 180-4 SHA-256. Used only for structural type identity across images.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    bit_len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            bit_len: 0,
         }
     }
-    true
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.bit_len = self
+            .bit_len
+            .wrapping_add((data.len() as u64).wrapping_mul(8));
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                sha256_compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            sha256_compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.bit_len;
+        self.update_pad(&[0x80]);
+        while self.buf_len != 56 {
+            self.update_pad(&[0]);
+        }
+        self.update_pad(&bit_len.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// Padding bytes are not counted in `bit_len`.
+    fn update_pad(&mut self, data: &[u8]) {
+        let saved = self.bit_len;
+        self.update(data);
+        self.bit_len = saved;
+    }
+}
+
+#[inline(never)]
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn key_alg_tag(alg: KeyAlg) -> u8 {
+    match alg {
+        KeyAlg::MlDsa87 => 0,
+        KeyAlg::Ed25519 => 1,
+        KeyAlg::Aes256Gcm => 2,
+        KeyAlg::HmacSha256 => 3,
+        KeyAlg::HmacSha384 => 4,
+        KeyAlg::HmacSha512 => 5,
+        KeyAlg::MlKem1024 => 6,
+        KeyAlg::KdfSecret => 7,
+        KeyAlg::EcdsaP384 => 8,
+    }
+}
+
+fn carry_tag(c: Carry) -> u8 {
+    match c {
+        Carry::Conn => 0,
+        Carry::Listener => 1,
+        Carry::File => 2,
+        Carry::Child => 3,
+        Carry::Tx => 4,
+        Carry::Rx => 5,
+    }
+}
+
+/// Prefix-free structural encoding of one type. `Sum` stops at the precomputed sum hash.
+/// Typed-cap payloads are walked iteratively, at most `MAX_TYPES + 1` steps.
+fn hash_val_type_into(
+    h: &mut Sha256,
+    arena: &TypeArena,
+    sum_hashes: &[[u8; 32]; MAX_SUMS],
+    mut ty: ValType,
+) -> Result<(), EmbedError> {
+    for _ in 0..=MAX_TYPES {
+        match ty {
+            ValType::I64 => {
+                h.update(&[0]);
+                return Ok(());
+            }
+            ValType::Bool => {
+                h.update(&[1]);
+                return Ok(());
+            }
+            ValType::Str => {
+                h.update(&[2]);
+                return Ok(());
+            }
+            ValType::Bytes => {
+                h.update(&[3]);
+                return Ok(());
+            }
+            ValType::Buf => {
+                h.update(&[4]);
+                return Ok(());
+            }
+            ValType::Sum(idx) => {
+                let Some(digest) = sum_hashes.get(idx as usize) else {
+                    return Err(EmbedError::SumIdxOutOfBounds);
+                };
+                h.update(&[5]);
+                h.update(digest);
+                return Ok(());
+            }
+            ValType::Cap(ResourceId::TxT(i)) => {
+                h.update(&[6, 0xFE]);
+                ty = arena.get(i).ok_or(EmbedError::TypeIdxOutOfBounds)?;
+            }
+            ValType::Cap(ResourceId::RxT(i)) => {
+                h.update(&[6, 0xFF]);
+                ty = arena.get(i).ok_or(EmbedError::TypeIdxOutOfBounds)?;
+            }
+            ValType::Cap(res) => {
+                h.update(&[6]);
+                hash_resource_into(h, res)?;
+                return Ok(());
+            }
+        }
+    }
+    Err(EmbedError::CapacityExceeded("type_depth"))
+}
+
+fn hash_resource_into(h: &mut Sha256, res: ResourceId) -> Result<(), EmbedError> {
+    match res {
+        ResourceId::Stdout => h.update(&[0]),
+        ResourceId::Kv => h.update(&[1]),
+        ResourceId::Secret => h.update(&[2]),
+        ResourceId::Clock => h.update(&[3]),
+        ResourceId::Http => h.update(&[4]),
+        ResourceId::Mono => h.update(&[5]),
+        ResourceId::Stdin => h.update(&[6]),
+        ResourceId::Stderr => h.update(&[7]),
+        ResourceId::Log => h.update(&[8]),
+        ResourceId::FsRoot => h.update(&[9]),
+        ResourceId::File => h.update(&[10]),
+        ResourceId::Dns => h.update(&[11]),
+        ResourceId::Net => h.update(&[12]),
+        ResourceId::NetScoped => h.update(&[13]),
+        ResourceId::Conn => h.update(&[14]),
+        ResourceId::Listener => h.update(&[15]),
+        ResourceId::PublicRng => h.update(&[16]),
+        ResourceId::KeyRng => h.update(&[17]),
+        ResourceId::NonceCounter => h.update(&[18]),
+        ResourceId::Ota => h.update(&[19]),
+        ResourceId::Tls => h.update(&[20]),
+        ResourceId::Sched => h.update(&[21]),
+        ResourceId::Tx => h.update(&[22]),
+        ResourceId::Rx => h.update(&[23]),
+        ResourceId::Env => h.update(&[24]),
+        ResourceId::Proc => h.update(&[25]),
+        ResourceId::Child => h.update(&[26]),
+        ResourceId::Args => h.update(&[27]),
+        ResourceId::KeyStore => h.update(&[28]),
+        ResourceId::Key(alg) => h.update(&[40, key_alg_tag(alg)]),
+        ResourceId::Pin(n) => h.update(&[41, n]),
+        ResourceId::Pwm(n) => h.update(&[42, n]),
+        ResourceId::I2c(n) => h.update(&[43, n]),
+        ResourceId::Spi(n) => h.update(&[44, n]),
+        ResourceId::Audio(n) => h.update(&[45, n]),
+        ResourceId::Led(n) => h.update(&[46, n]),
+        ResourceId::Touch(n) => h.update(&[47, n]),
+        ResourceId::Display(n) => h.update(&[48, n]),
+        ResourceId::Dir(n) => h.update(&[49, n]),
+        ResourceId::TxOf(c) => h.update(&[50, carry_tag(c)]),
+        ResourceId::RxOf(c) => h.update(&[51, carry_tag(c)]),
+        ResourceId::TxT(_) | ResourceId::RxT(_) => {
+            return Err(EmbedError::TypeIdxOutOfBounds);
+        }
+    }
+    Ok(())
+}
+
+fn hash_sum_parts(
+    arena: &TypeArena,
+    sum_hashes: &[[u8; 32]; MAX_SUMS],
+    variants: &[SumVariantMeta],
+    variant_len: u8,
+) -> Result<[u8; 32], EmbedError> {
+    let mut h = Sha256::new();
+    h.update(b"BIRC-SUM-V1");
+    h.update(&[variant_len]);
+    for v in variants.iter().take(variant_len as usize) {
+        h.update(&[v.len]);
+        for f in v.fields_slice() {
+            hash_val_type_into(&mut h, arena, sum_hashes, *f)?;
+        }
+    }
+    Ok(h.finalize())
+}
+
+fn hash_sum_def(
+    arena: &TypeArena,
+    sum_hashes: &[[u8; 32]; MAX_SUMS],
+    def: &SumDefMeta,
+) -> Result<[u8; 32], EmbedError> {
+    hash_sum_parts(arena, sum_hashes, &def.variants, def.variant_len)
+}
+
+fn hash_sig(
+    arena: &TypeArena,
+    sum_hashes: &[[u8; 32]; MAX_SUMS],
+    tys: &[ValType],
+) -> Result<[u8; 32], EmbedError> {
+    let mut h = Sha256::new();
+    h.update(b"BIRC-SIG-V1");
+    h.update(&[tys.len() as u8]);
+    for ty in tys {
+        hash_val_type_into(&mut h, arena, sum_hashes, *ty)?;
+    }
+    Ok(h.finalize())
 }
 
 fn find_matching_sum_idx(
@@ -3464,15 +3759,9 @@ fn find_matching_sum_idx(
     if (src_idx as usize) >= (src_img.sum_len as usize) || src_idx > u8::MAX as u16 {
         return Err(EmbedError::SumIdxOutOfBounds);
     }
+    let want = src_img.sum_hashes[src_idx as usize];
     for dst_idx in 0..dst_img.sum_len as u16 {
-        if dst_idx <= u8::MAX as u16
-            && val_types_equal(
-                src_img,
-                ValType::Sum(src_idx as u8),
-                dst_img,
-                ValType::Sum(dst_idx as u8),
-            )
-        {
+        if dst_idx <= u8::MAX as u16 && dst_img.sum_hashes[dst_idx as usize] == want {
             return Ok(dst_idx);
         }
     }
@@ -4454,9 +4743,10 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 if callee.core_hash != meta.target {
                     return Err(EmbedError::HashMismatch);
                 }
+                let (call_args_hash, call_res_hash) = image.call_sig_hashes[target_idx];
                 if callee.declared_effects != meta.effects
-                    || !val_slices_equal(callee, callee.arg_slice(), image, meta.arg_slice())
-                    || !val_slices_equal(callee, callee.result_slice(), image, meta.result_slice())
+                    || callee.args_hash != call_args_hash
+                    || callee.results_hash != call_res_hash
                 {
                     return Err(EmbedError::SignatureMismatch);
                 }
@@ -4488,6 +4778,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 let target_pc = r.read_u32()? as usize;
                 let b = read_bool_slot(scratch, reg_base, nregs, cond, pc_u32)?;
                 if !b {
+                    charge_backward_branch(fuel, target_pc, pc, pc_u32)?;
                     pc = target_pc;
                 } else {
                     pc += 1;
@@ -4497,12 +4788,8 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 // JumpIfTrue
                 let cond = r.read_u16()?;
                 let target_pc = r.read_u32()? as usize;
-                if target_pc <= pc {
-                    if *fuel == 0 {
-                        return Err(EmbedError::OutOfFuel { pc: pc_u32 });
-                    }
-                    *fuel -= 1;
-                }
+                // Charged whether or not the branch is taken.
+                charge_backward_branch(fuel, target_pc, pc, pc_u32)?;
                 let b = read_bool_slot(scratch, reg_base, nregs, cond, pc_u32)?;
                 if b {
                     if target_pc <= pc && collect_due(scratch) {
@@ -4516,6 +4803,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
             11 => {
                 // Jump
                 let target_pc = r.read_u32()? as usize;
+                charge_backward_branch(fuel, target_pc, pc, pc_u32)?;
                 if target_pc <= pc && collect_due(scratch) {
                     collect(scratch, st);
                 }
@@ -4995,7 +5283,9 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                 if tag >= len {
                     return Err(EmbedError::BadSumTag);
                 }
-                pc = targets[tag] as usize;
+                let target_pc = targets[tag] as usize;
+                charge_backward_branch(fuel, target_pc, pc, pc_u32)?;
+                pc = target_pc;
             }
             30 => {
                 // UnpackSum
@@ -6367,9 +6657,10 @@ fn do_spawn<'f, const REGS: usize, const STR_BUF: usize>(
     let mut r = Reader::new(image.bytes);
     r.pos = image.code_offsets[parent.pc] as usize;
     let _op = r.read_u8()?;
+    let target_idx = r.read_u16()? as usize;
     let meta = image
         .call_targets
-        .get(r.read_u16()? as usize)
+        .get(target_idx)
         .ok_or(EmbedError::CallIdxOutOfBounds)?;
     let sum_idx = r.read_u16()?;
     let argc = meta.arg_len as usize;
@@ -6432,9 +6723,8 @@ fn do_spawn<'f, const REGS: usize, const STR_BUF: usize>(
         if callee.core_hash != meta.target {
             return Err(EmbedError::HashMismatch);
         }
-        if callee.declared_effects != meta.effects
-            || !val_slices_equal(callee, callee.arg_slice(), image, meta.arg_slice())
-        {
+        let call_args_hash = image.call_sig_hashes[target_idx].0;
+        if callee.declared_effects != meta.effects || callee.args_hash != call_args_hash {
             return Err(EmbedError::SignatureMismatch);
         }
         Ok(callee)
@@ -6716,6 +7006,23 @@ fn complete<const REGS: usize, const STR_BUF: usize>(
     Ok(false)
 }
 
+/// One fuel for a branch to `target_pc` at or before the branching instruction `pc`. Every
+/// branch opcode goes through here, so no loop is free.
+fn charge_backward_branch(
+    fuel: &mut u64,
+    target_pc: usize,
+    pc: usize,
+    pc_u32: u32,
+) -> Result<(), EmbedError> {
+    if target_pc <= pc {
+        if *fuel == 0 {
+            return Err(EmbedError::OutOfFuel { pc: pc_u32 });
+        }
+        *fuel -= 1;
+    }
+    Ok(())
+}
+
 /// The running task's arena and sum pool allocate by bumping and never free, so a loop that
 /// builds a value per iteration would run its slice dry. The loop's back-edges and calls are
 /// the safe points (no arena slice is borrowed there): once less than half the slice is free,
@@ -6891,7 +7198,8 @@ fn collect<const REGS: usize, const STR_BUF: usize>(
 }
 
 /// Hands every cap inside a value that is going away (a refused task's argument) to whoever
-/// holds its state, and takes it off the ledger.
+/// holds its state, and takes it off the ledger. Nested sums are marked iteratively so a
+/// shared field block is visited once.
 fn reclaim_slot<const REGS: usize, const STR_BUF: usize>(
     slot: SlotVal,
     scratch: &mut VmScratch<REGS, STR_BUF>,
@@ -6909,10 +7217,38 @@ fn reclaim_slot<const REGS: usize, const STR_BUF: usize>(
             field_len,
             ..
         } => {
-            let start = field_off as usize;
-            for i in start..start + field_len as usize {
-                let field = scratch.sum_fields[i];
-                reclaim_slot(field, scratch, ledger, host);
+            let mut live = [false; MAX_SUM_POOL];
+            let mut scanned = [false; MAX_SUM_POOL];
+            mark_block(&mut live, 0, MAX_SUM_POOL, field_off, field_len);
+            loop {
+                let mut progress = false;
+                for j in 0..MAX_SUM_POOL {
+                    if live[j] && !scanned[j] {
+                        scanned[j] = true;
+                        progress = true;
+                        if let SlotVal::Sum {
+                            field_off,
+                            field_len,
+                            ..
+                        } = scratch.sum_fields[j]
+                        {
+                            mark_block(&mut live, 0, MAX_SUM_POOL, field_off, field_len);
+                        }
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+            for j in 0..MAX_SUM_POOL {
+                if !live[j] {
+                    continue;
+                }
+                if let SlotVal::Cap { resource, token_id } = scratch.sum_fields[j] {
+                    if ledger.destroy_live(resource, token_id).is_ok() {
+                        reclaim_cap(resource, token_id, host, &mut scratch.chans);
+                    }
+                }
             }
         }
         _ => {}
@@ -7645,12 +7981,17 @@ fn read_event_source_static(r: &mut Reader<'_>, op_byte: u8) -> Result<(u16, u8)
 /// Finds the sum-definition index of the two-variant sum `[v0, v1]` inside `image`. The
 /// compiler interns every typed-channel output sum, so a well-formed image always has it.
 fn find_sum2(image: &XipImage<'_>, v0: &[ValType], v1: &[ValType]) -> Result<u16, EmbedError> {
+    let mut variants = [SumVariantMeta::EMPTY; MAX_SUM_VARIANTS];
+    for (slot, fields) in variants.iter_mut().zip([v0, v1]) {
+        if fields.len() > MAX_SUM_FIELDS {
+            return Err(EmbedError::CapacityExceeded("sum_variant_fields"));
+        }
+        slot.len = fields.len() as u8;
+        slot.fields[..fields.len()].copy_from_slice(fields);
+    }
+    let want = hash_sum_parts(&image.type_arena, &image.sum_hashes, &variants, 2)?;
     for idx in 0..image.sum_len as u16 {
-        let def = image.sum_def(idx)?;
-        if def.variant_len == 2
-            && val_slices_equal(image, def.variants[0].fields_slice(), image, v0)
-            && val_slices_equal(image, def.variants[1].fields_slice(), image, v1)
-        {
+        if image.sum_hashes[idx as usize] == want {
             return Ok(idx);
         }
     }
@@ -7695,8 +8036,8 @@ fn default_slot<const REGS: usize, const STR_BUF: usize>(
 fn validate_chan_typed(
     r: &mut Reader<'_>,
     type_arena: &mut TypeArena,
-    bytes: &[u8],
-    sum_def_offsets: &[u16],
+    sum_count: usize,
+    sum_linear_mask: u16,
     num_regs: u16,
     allow_param_caps: bool,
 ) -> Result<(), EmbedError> {
@@ -7708,12 +8049,12 @@ fn validate_chan_typed(
         // v0.14 event sources are decoded and validated here; running them is phase 3b.
         read_event_source_static(r, op_byte)?;
     }
-    let msg_ty = r.read_type(type_arena, sum_def_offsets.len(), allow_param_caps, true)?;
+    let msg_ty = r.read_type(type_arena, sum_count, allow_param_caps, true)?;
     type_arena.intern(msg_ty)?;
     let mut tmp = [0u16; MAX_CALL_ARGS];
     let argc = r.read_reg_list_into(&mut tmp, num_regs, "ChanTyped.in")?;
     let outc = r.read_reg_list_into(&mut tmp, num_regs, "ChanTyped.out")?;
-    let linear = val_type_is_linear(bytes, sum_def_offsets, allow_param_caps, type_arena, msg_ty)?;
+    let linear = val_type_is_linear_mask(sum_linear_mask, sum_count as u8, msg_ty)?;
     let (exp_in, exp_out) = chan_typed_arity(op_byte, linear);
     if argc != exp_in || outc != exp_out {
         return Err(EmbedError::ArgMismatch);
@@ -8227,85 +8568,14 @@ fn exec_chan_carry<const REGS: usize, const STR_BUF: usize>(
     }
 }
 
-/// FNV-1a over a message type's structure: the family of a typed channel. Two images name
-/// the same `T` by different arena and sum indices, so the channel remembers this instead.
-struct Fnv(u32);
-
-impl Fnv {
-    fn mix(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u32::from(b)).wrapping_mul(0x0100_0193);
-        }
-    }
-}
-
-fn type_fingerprint(image: &XipImage<'_>, ty: ValType, h: &mut Fnv) -> Result<(), EmbedError> {
-    match ty {
-        ValType::I64 => h.mix(&[1]),
-        ValType::Bool => h.mix(&[2]),
-        ValType::Str => h.mix(&[3]),
-        ValType::Bytes => h.mix(&[4]),
-        ValType::Buf => h.mix(&[5]),
-        ValType::Cap(res) => {
-            h.mix(&[6]);
-            resource_fingerprint(image, res, h)?;
-        }
-        ValType::Sum(idx) => {
-            let def = image.sum_def(idx as u16)?;
-            h.mix(&[7, def.variant_len]);
-            for v in def.variant_slice() {
-                h.mix(&[v.len]);
-                for f in v.fields_slice() {
-                    type_fingerprint(image, *f, h)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn resource_fingerprint(
-    image: &XipImage<'_>,
-    res: ResourceId,
-    h: &mut Fnv,
-) -> Result<(), EmbedError> {
-    use core::hash::Hash;
-    // `Discriminant` hashes as one integer; the payload of the parameterized ones follows.
-    struct W<'a>(&'a mut Fnv);
-    impl core::hash::Hasher for W<'_> {
-        fn write(&mut self, bytes: &[u8]) {
-            self.0.mix(bytes);
-        }
-        fn finish(&self) -> u64 {
-            0
-        }
-    }
-    core::mem::discriminant(&res).hash(&mut W(h));
-    match res {
-        ResourceId::Key(a) => h.mix(&[a as u8]),
-        ResourceId::Pin(n)
-        | ResourceId::Pwm(n)
-        | ResourceId::I2c(n)
-        | ResourceId::Spi(n)
-        | ResourceId::Audio(n)
-        | ResourceId::Led(n)
-        | ResourceId::Touch(n)
-        | ResourceId::Display(n)
-        | ResourceId::Dir(n) => h.mix(&[n]),
-        ResourceId::TxOf(c) | ResourceId::RxOf(c) => h.mix(&[c as u8]),
-        ResourceId::TxT(i) | ResourceId::RxT(i) => {
-            type_fingerprint(image, image.type_node(i)?, h)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// The family of a typed channel over `msg_ty` (v0.13).
+/// The family of a typed channel over `msg_ty` (v0.13). The digest is structural, so two
+/// images that name the same `T` with different arena and sum indices get the same family.
 fn typed_family(image: &XipImage<'_>, msg_ty: ValType) -> Result<u32, EmbedError> {
-    let mut h = Fnv(0x811c_9dc5);
-    type_fingerprint(image, msg_ty, &mut h)?;
-    Ok(FAMILY_TYPED | (h.0 & !FAMILY_TYPED))
+    let mut h = Sha256::new();
+    h.update(b"BIRC-TYP-V1");
+    hash_val_type_into(&mut h, &image.type_arena, &image.sum_hashes, msg_ty)?;
+    let d = h.finalize();
+    Ok(FAMILY_TYPED | (u32::from_le_bytes([d[0], d[1], d[2], d[3]]) & !FAMILY_TYPED))
 }
 
 /// Why a message could not be encoded.
@@ -11073,6 +11343,7 @@ fn mint_embed_arg<const REGS: usize, const STR_BUF: usize>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_return_slot<const REGS: usize, const STR_BUF: usize>(
     slot: SlotVal,
     expected_ty: ValType,
@@ -11081,6 +11352,7 @@ fn verify_return_slot<const REGS: usize, const STR_BUF: usize>(
     expected_tokens: &mut [(ResourceId, u64, bool)],
     expected_count: usize,
     returned_cap_count: &mut usize,
+    cap_free: &mut u64,
 ) -> Result<(), EmbedError> {
     if slot.ty() != Some(expected_ty) {
         return Err(EmbedError::TypeMismatch { pc: 0 });
@@ -11115,6 +11387,14 @@ fn verify_return_slot<const REGS: usize, const STR_BUF: usize>(
             if n != variant.len as usize || (field_off as usize) + n > scratch.sum_used {
                 return Err(EmbedError::TypeMismatch { pc: 0 });
             }
+            // Shared blocks make the tree exponential in the nesting depth. A block that
+            // already verified and held no caps cannot change the count, so it is skipped;
+            // one with caps is walked again and fails conservation.
+            let block = if n == 0 { 0 } else { 1u64 << field_off };
+            if *cap_free & block != 0 {
+                return Ok(());
+            }
+            let caps_before = *returned_cap_count;
             for i in 0..n {
                 let child = scratch.sum_fields[field_off as usize + i];
                 verify_return_slot(
@@ -11125,7 +11405,11 @@ fn verify_return_slot<const REGS: usize, const STR_BUF: usize>(
                     expected_tokens,
                     expected_count,
                     returned_cap_count,
+                    cap_free,
                 )?;
+            }
+            if *returned_cap_count == caps_before {
+                *cap_free |= block;
             }
         }
         _ => {}
@@ -11254,6 +11538,8 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
 
     // Verify exact linear capability token conservation (bijection).
     let mut returned_cap_count = 0usize;
+    let mut cap_free = 0u64;
+    const _: () = assert!(MAX_SUM_POOL <= 64);
     for i in 0..raw.len {
         verify_return_slot(
             raw.vals[i],
@@ -11263,6 +11549,7 @@ pub fn vm_exec<'img, 'out, const REGS: usize, const STR_BUF: usize>(
             &mut expected_tokens,
             expected_count,
             &mut returned_cap_count,
+            &mut cap_free,
         )?;
     }
     let expected_live = expected_tokens[..expected_count]
@@ -11542,10 +11829,10 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
         Err(e)
     }
 
-    /// Applies a signed update (`BOTA`). Checks, cheapest first and before anything runs:
-    /// envelope, target, trusted key, sequence, the image's validity and **policy**, then the
-    /// signature. On success the image is applied like `apply_ota` and its sequence number
-    /// becomes `last_seq`.
+    /// Applies a signed update (`BOTA`). Checks, before the image parser sees the bytes:
+    /// trust, envelope, target, trusted key, sequence, slot length, then the signature.
+    /// Only a verified image is validated and checked against policy. On success the image
+    /// is applied like `apply_ota` and its sequence number becomes `last_seq`.
     pub fn apply_ota_signed(&mut self, bota: &[u8]) -> Result<OtaApplyOutcome, EmbedError> {
         let Some(trust) = self.trust else {
             return self.reject(EmbedError::UnknownKey);
@@ -11569,8 +11856,8 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
                 last: trust.last_seq,
             });
         }
-        if let Err(e) = self.precheck(env.birc) {
-            return self.reject(e);
+        if env.birc.len() > SLOT_BYTES {
+            return self.reject(EmbedError::CapacityExceeded("OTA slot"));
         }
         let mut verdict = Err(EmbedError::UnknownKey);
         for key in trust.keys.iter().filter(matches) {
@@ -11580,6 +11867,9 @@ impl<const SLOT_BYTES: usize> OtaSlotManager<SLOT_BYTES> {
             }
         }
         if let Err(e) = verdict {
+            return self.reject(e);
+        }
+        if let Err(e) = self.precheck(env.birc) {
             return self.reject(e);
         }
         let outcome = self.apply_checked(env.birc)?;
@@ -12008,5 +12298,39 @@ mod tests {
         t.wait(2, 0);
         t.close_end(1);
         assert_eq!(&t.wakes[..t.n_wakes], &[1, 2]);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        let digest = |msg: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(msg);
+            h.finalize()
+        };
+        assert_eq!(
+            digest(b""),
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55,
+            ]
+        );
+        assert_eq!(
+            digest(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+        // 56-byte message: the padding spills into a second block.
+        assert_eq!(
+            digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            [
+                0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e,
+                0x60, 0x39, 0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4,
+                0x19, 0xdb, 0x06, 0xc1,
+            ]
+        );
     }
 }

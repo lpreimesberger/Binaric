@@ -5740,6 +5740,23 @@ fn vm_run_frame<'s, 'e>(
     )
 }
 
+/// One fuel for a branch to `target_pc` at or before the branching instruction `pc`. Every
+/// branch opcode goes through here, so no loop is free. The embed VM charges the same way.
+fn charge_backward_branch(
+    fuel: &mut u64,
+    target_pc: usize,
+    image: &BytecodeImage,
+    pc: usize,
+) -> Result<(), VmError> {
+    if target_pc <= pc {
+        if *fuel == 0 {
+            return Err(VmError::OutOfFuel(prov_at(image, pc)));
+        }
+        *fuel -= 1;
+    }
+    Ok(())
+}
+
 /// Runs one frame of `image` from `entry_pc` with a fresh `nregs`-register file, arguments in
 /// registers `0..args.len()`, until its `Return`. The root frame starts at pc 0; a `par`
 /// branch frame starts at its `ParBranch::entry_pc`.
@@ -6354,18 +6371,15 @@ fn vm_run_code<'s, 'e>(
             Instr::JumpIfFalse { cond, target_pc } => {
                 let b = read_bool(&regs, *cond, image, pc, "JumpIfFalse cond")?;
                 if !b {
+                    charge_backward_branch(fuel, *target_pc as usize, image, pc)?;
                     pc = *target_pc as usize;
                 } else {
                     pc += 1;
                 }
             }
             Instr::JumpIfTrue { cond, target_pc } => {
-                if (*target_pc as usize) <= pc {
-                    if *fuel == 0 {
-                        return Err(VmError::OutOfFuel(prov_at(image, pc)));
-                    }
-                    *fuel -= 1;
-                }
+                // Charged whether or not the branch is taken.
+                charge_backward_branch(fuel, *target_pc as usize, image, pc)?;
                 let b = read_bool(&regs, *cond, image, pc, "JumpIfTrue cond")?;
                 if b {
                     pc = *target_pc as usize;
@@ -6374,6 +6388,7 @@ fn vm_run_code<'s, 'e>(
                 }
             }
             Instr::Jump { target_pc } => {
+                charge_backward_branch(fuel, *target_pc as usize, image, pc)?;
                 pc = *target_pc as usize;
             }
             Instr::Return { srcs } => {
@@ -6454,6 +6469,7 @@ fn vm_run_code<'s, 'e>(
                         format!("SwitchTag tag {tag} out of bounds (len={})", targets.len()),
                     )
                 })?;
+                charge_backward_branch(fuel, target_pc as usize, image, pc)?;
                 pc = target_pc as usize;
             }
             Instr::UnpackSum {

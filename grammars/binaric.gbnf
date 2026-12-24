@@ -143,13 +143,14 @@ vars     ::= "(" (var (gap var)*)? close
 # ---- Statements ----
 
 stmt ::=
-  "(" var gap expr close |
+  "(" var gap (expr | lit) close |
   "(" vars gap expr close |
   "(" hole-id " (hole " type "))"
 
 # ---- Operands: a name, a literal, or a nested pure single-output expression ----
 
-operand  ::= var | hole-id | int | bool | string | bytes | value-expr
+lit      ::= int | bool | string | bytes
+operand  ::= var | hole-id | lit | value-expr
 operands ::= (gap operand)*
 
 value-expr ::= const | select | "(prim " value-prim close
@@ -172,7 +173,8 @@ expr ::=
 value-prim ::=
   ("str_concat" | "bytes_concat") gap operand gap operand operands |
   value-prim-1 gap operand |
-  value-prim-2 gap operand gap operand
+  value-prim-2 gap operand gap operand |
+  sugar-prim-2 gap operand gap operand
 
 # Linear or multi-output: legal only as a statement's right-hand side.
 stmt-prim ::=
@@ -187,6 +189,9 @@ value-prim-1 ::=
 value-prim-2 ::=
   "add" | "sub" | "mul" | "bitand" | "eq" | "lt" | "str_eq" | "and" | "or" | "bytes_eq" | "bitor" |
   "bitxor" | "shl" | "shr_u" | "shr_s" | "lt_u" | "rotl" | "rotr"
+
+sugar-prim-2 ::=
+  "gt" | "le" | "ge" | "gt_u" | "le_u" | "ge_u" | "ne" | "min" | "max"
 
 stmt-prim-1 ::=
   "str_from_bytes" | "buf_of_bytes" | "buf_len" | "buf_freeze"

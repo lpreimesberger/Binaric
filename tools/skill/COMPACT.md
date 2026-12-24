@@ -3,7 +3,7 @@ Author `.sexpr` only (never JS/Python/Rust; `.binaric/` is the store). Write via
 
 ## Syntax
 `(program [effects] ((%a T)...) -> (T...) stmt... (results %v...))`
-Bind `(%x expr)`; 2+ outputs `((%a %b) expr)`. Args: `%var`, `?hole`, inline literals (`42 true "s" #x"ab"`) or pure 1-out `(prim eq (prim add %x 1) 5)`; `str_concat`/`bytes_concat` take 2+. Bind `bedrock`/`call`/`if`/`theta`/`match`/`par`, `buf_*`, multi-out (`bytes_at`, `div_*`) first. Regions end with `(results ...)`. One sum return needs parens: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
+Bind `(%x expr)` or `(%x lit)`; 2+ outputs `((%a %b) expr)`. Args: `%var`, `?hole`, inline literals (`42 true "s" #x"ab"`) or pure 1-out `(prim eq (prim add %x 1) 5)`; `(prim str_concat ..)`/`(prim bytes_concat ..)` take 2+. Sugar: `(prim gt|le|ge|gt_u|le_u|ge_u|ne|min|max a b)`. Bind `bedrock`/`call`/`if`/`theta`/`match`/`par`, `buf_*`, multi-out (`bytes_at`, `div_*`) first. Regions end with `(results ...)`. One sum return needs parens: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
 - `(const i64 42)` `(const bool true)` `(const str "a\n")` `(const bytes #x"ab")`
 - `(prim add %a %b)` `(bedrock stdout_write %out %msg)` `(periph <op> ..)` `(typed <op> <T> ..)`
 - `(call @name %args..)` or `(call #<64hex> ..)`: callee in store first; acyclic, loop via `theta`.

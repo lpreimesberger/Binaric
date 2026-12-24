@@ -2268,7 +2268,11 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Atom(name) if is_valid_var(name) => {
                     let lhs_var = self.expect_var()?;
-                    let nid = self.parse_expr_into_node(region_id, &scope)?;
+                    let nid = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+                        self.parse_expr_into_node(region_id, &scope)?
+                    } else {
+                        self.parse_bare_lit_const_node(region_id)?
+                    };
                     self.expect_rparen()?;
                     region_nodes.append(&mut self.pending_synth);
                     self.bind_node_outputs(
@@ -2433,6 +2437,121 @@ impl<'a> Parser<'a> {
             }
             "prim" => {
                 let (op_str, oline, ocol) = self.expect_atom("prim_op")?;
+                if SUGAR_PRIM_NAMES.contains(&op_str.as_str()) {
+                    let mut ops = Vec::with_capacity(2);
+                    for idx in 0..2 {
+                        let (_v, src, actual_ty, l, c) = self.parse_operand(region_id, scope)?;
+                        if actual_ty != Type::I64 {
+                            return Err(ParseError::at(
+                                l,
+                                c,
+                                format!("prim '{op_str}' arg {idx} expects I64, got {actual_ty:?}"),
+                            ));
+                        }
+                        ops.push(src);
+                    }
+                    self.expect_rparen()?;
+                    let (a, b) = (ops[0], ops[1]);
+                    let (out_nid, kind, inputs) = match op_str.as_str() {
+                        "gt" => (
+                            self.alloc_node_id(),
+                            NodeKind::PrimOp(PrimOp::Lt),
+                            vec![b, a],
+                        ),
+                        "gt_u" => (
+                            self.alloc_node_id(),
+                            NodeKind::PrimOp(PrimOp::LtU),
+                            vec![b, a],
+                        ),
+                        "le" => {
+                            let lt = self.push_synth_node(
+                                region_id,
+                                NodeKind::PrimOp(PrimOp::Lt),
+                                vec![b, a],
+                            );
+                            (
+                                self.alloc_node_id(),
+                                NodeKind::PrimOp(PrimOp::Not),
+                                vec![lt],
+                            )
+                        }
+                        "le_u" => {
+                            let lt = self.push_synth_node(
+                                region_id,
+                                NodeKind::PrimOp(PrimOp::LtU),
+                                vec![b, a],
+                            );
+                            (
+                                self.alloc_node_id(),
+                                NodeKind::PrimOp(PrimOp::Not),
+                                vec![lt],
+                            )
+                        }
+                        "ge" => {
+                            let lt = self.push_synth_node(
+                                region_id,
+                                NodeKind::PrimOp(PrimOp::Lt),
+                                vec![a, b],
+                            );
+                            (
+                                self.alloc_node_id(),
+                                NodeKind::PrimOp(PrimOp::Not),
+                                vec![lt],
+                            )
+                        }
+                        "ge_u" => {
+                            let lt = self.push_synth_node(
+                                region_id,
+                                NodeKind::PrimOp(PrimOp::LtU),
+                                vec![a, b],
+                            );
+                            (
+                                self.alloc_node_id(),
+                                NodeKind::PrimOp(PrimOp::Not),
+                                vec![lt],
+                            )
+                        }
+                        "ne" => {
+                            let eq = self.push_synth_node(
+                                region_id,
+                                NodeKind::PrimOp(PrimOp::Eq),
+                                vec![a, b],
+                            );
+                            (
+                                self.alloc_node_id(),
+                                NodeKind::PrimOp(PrimOp::Not),
+                                vec![eq],
+                            )
+                        }
+                        "min" => {
+                            let lt = self.push_synth_node(
+                                region_id,
+                                NodeKind::PrimOp(PrimOp::Lt),
+                                vec![a, b],
+                            );
+                            self.build_select_gamma(lt, a, b, Type::I64)
+                        }
+                        "max" => {
+                            let lt = self.push_synth_node(
+                                region_id,
+                                NodeKind::PrimOp(PrimOp::Lt),
+                                vec![a, b],
+                            );
+                            self.build_select_gamma(lt, b, a, Type::I64)
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.nodes.insert(
+                        out_nid,
+                        Node {
+                            id: out_nid,
+                            region: region_id,
+                            kind,
+                            inputs,
+                        },
+                    );
+                    return Ok(out_nid);
+                }
                 let op = prim_op_from_name(op_str.as_str()).ok_or_else(|| {
                     ParseError::at(oline, ocol, format!("unknown prim_op '{op_str}'"))
                 })?;
@@ -3114,41 +3233,10 @@ impl<'a> Parser<'a> {
                     ));
                 }
 
-                nid = self.alloc_node_id();
-                let then_reg_id = self.alloc_region_id();
-                let else_reg_id = self.alloc_region_id();
-                let forwarded_types = vec![then_ty.clone(), else_ty];
-                let inputs = vec![cond_src, then_src, else_src];
-                self.regions.insert(
-                    else_reg_id,
-                    Region {
-                        id: else_reg_id,
-                        parent: Some(nid),
-                        args: forwarded_types.clone(),
-                        results: vec![then_ty.clone()],
-                        nodes: Vec::new(),
-                        result_srcs: vec![SrcPort::RegionArg(else_reg_id, 1)],
-                    },
-                );
-                self.regions.insert(
-                    then_reg_id,
-                    Region {
-                        id: then_reg_id,
-                        parent: Some(nid),
-                        args: forwarded_types.clone(),
-                        results: vec![then_ty.clone()],
-                        nodes: Vec::new(),
-                        result_srcs: vec![SrcPort::RegionArg(then_reg_id, 0)],
-                    },
-                );
-                (
-                    NodeKind::Gamma {
-                        branches: [else_reg_id, then_reg_id],
-                        forwarded_types,
-                        output_types: vec![then_ty],
-                    },
-                    inputs,
-                )
+                let (sel_nid, kind, inputs) =
+                    self.build_select_gamma(cond_src, then_src, else_src, then_ty);
+                nid = sel_nid;
+                (kind, inputs)
             }
             "theta" => {
                 let cap_binds = self.parse_cap_binds(region_id, scope)?;
@@ -3804,7 +3892,123 @@ impl<'a> Parser<'a> {
 
         Ok((tag_idx, reg_id, tline, tcol))
     }
+
+    fn push_synth_node(
+        &mut self,
+        region_id: RegionId,
+        kind: NodeKind,
+        inputs: Vec<SrcPort>,
+    ) -> SrcPort {
+        let nid = self.alloc_node_id();
+        self.nodes.insert(
+            nid,
+            Node {
+                id: nid,
+                region: region_id,
+                kind,
+                inputs,
+            },
+        );
+        self.pending_synth.push(nid);
+        SrcPort::NodeOut(nid, 0)
+    }
+
+    fn build_select_gamma(
+        &mut self,
+        cond_src: SrcPort,
+        then_src: SrcPort,
+        else_src: SrcPort,
+        val_ty: Type,
+    ) -> (NodeId, NodeKind, Vec<SrcPort>) {
+        let nid = self.alloc_node_id();
+        let then_reg_id = self.alloc_region_id();
+        let else_reg_id = self.alloc_region_id();
+        let forwarded_types = vec![val_ty.clone(), val_ty.clone()];
+        let inputs = vec![cond_src, then_src, else_src];
+        self.regions.insert(
+            else_reg_id,
+            Region {
+                id: else_reg_id,
+                parent: Some(nid),
+                args: forwarded_types.clone(),
+                results: vec![val_ty.clone()],
+                nodes: Vec::new(),
+                result_srcs: vec![SrcPort::RegionArg(else_reg_id, 1)],
+            },
+        );
+        self.regions.insert(
+            then_reg_id,
+            Region {
+                id: then_reg_id,
+                parent: Some(nid),
+                args: forwarded_types.clone(),
+                results: vec![val_ty.clone()],
+                nodes: Vec::new(),
+                result_srcs: vec![SrcPort::RegionArg(then_reg_id, 0)],
+            },
+        );
+        (
+            nid,
+            NodeKind::Gamma {
+                branches: [else_reg_id, then_reg_id],
+                forwarded_types,
+                output_types: vec![val_ty],
+            },
+            inputs,
+        )
+    }
+
+    fn parse_bare_lit_const_node(&mut self, region_id: RegionId) -> Result<NodeId, ParseError> {
+        let tok = self.peek().cloned().ok_or_else(|| {
+            self.eof_err("expression (...) or literal (i64, true/false, \"str\", #x\"hex\")")
+        })?;
+        let (line, col) = (tok.line, tok.col);
+        let lit = match tok.kind {
+            TokenKind::Atom(ref s) if s == "true" => Lit::Bool(true),
+            TokenKind::Atom(ref s) if s == "false" => Lit::Bool(false),
+            TokenKind::Atom(ref s) => match s.parse::<i64>() {
+                Ok(v) => Lit::I64(v),
+                Err(_) => {
+                    return Err(ParseError::at(
+                        line,
+                        col,
+                        format!(
+                            "invalid binding value '{s}': expected expression (...) or literal (i64, true/false, \"str\", #x\"hex\")"
+                        ),
+                    ));
+                }
+            },
+            TokenKind::Str(s) => Lit::Str(s),
+            TokenKind::HexBytes(b) => Lit::Bytes(b),
+            other => {
+                return Err(ParseError::at(
+                    line,
+                    col,
+                    format!(
+                        "expected expression (...) or literal (i64, true/false, \"str\", #x\"hex\"), found {other:?}"
+                    ),
+                ));
+            }
+        };
+        self.pos += 1;
+        let nid = self.alloc_node_id();
+        self.nodes.insert(
+            nid,
+            Node {
+                id: nid,
+                region: region_id,
+                kind: NodeKind::Const(lit),
+                inputs: Vec::new(),
+            },
+        );
+        Ok(nid)
+    }
 }
+
+/// Surface-only binary `i64` primop sugar desugared in the parser to canonical `PrimOp` /
+/// `Gamma` nodes (zero IR, hash, or backend changes).
+pub const SUGAR_PRIM_NAMES: &[&str] =
+    &["gt", "le", "ge", "gt_u", "le_u", "ge_u", "ne", "min", "max"];
 
 fn prim_op_from_name(name: &str) -> Option<PrimOp> {
     Some(match name {
@@ -4608,6 +4812,197 @@ mod tests {
             assert!(
                 err.contains("(every region must end with (results ...))"),
                 "unexpected error for `{src}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn sugar_comparison_and_minmax_match_canonical_hashes_and_values() {
+        type SugarCase<'a> = (&'a str, &'a str, &'a str, &'a [(i64, i64, HostResult)]);
+        let cases: [SugarCase<'_>; 9] = [
+            (
+                "gt",
+                "bool",
+                "(prim lt %b %a)",
+                &[
+                    (5, 3, HostResult::Bool(true)),
+                    (3, 3, HostResult::Bool(false)),
+                    (-1, 1, HostResult::Bool(false)),
+                ],
+            ),
+            (
+                "gt_u",
+                "bool",
+                "(prim lt_u %b %a)",
+                &[
+                    (-1, 1, HostResult::Bool(true)),
+                    (1, -1, HostResult::Bool(false)),
+                    (3, 3, HostResult::Bool(false)),
+                ],
+            ),
+            (
+                "le",
+                "bool",
+                "(prim not (prim lt %b %a))",
+                &[
+                    (2, 3, HostResult::Bool(true)),
+                    (3, 3, HostResult::Bool(true)),
+                    (4, 3, HostResult::Bool(false)),
+                ],
+            ),
+            (
+                "le_u",
+                "bool",
+                "(prim not (prim lt_u %b %a))",
+                &[
+                    (1, -1, HostResult::Bool(true)),
+                    (-1, -1, HostResult::Bool(true)),
+                    (-1, 1, HostResult::Bool(false)),
+                ],
+            ),
+            (
+                "ge",
+                "bool",
+                "(prim not (prim lt %a %b))",
+                &[
+                    (4, 3, HostResult::Bool(true)),
+                    (3, 3, HostResult::Bool(true)),
+                    (-1, 1, HostResult::Bool(false)),
+                ],
+            ),
+            (
+                "ge_u",
+                "bool",
+                "(prim not (prim lt_u %a %b))",
+                &[
+                    (-1, 1, HostResult::Bool(true)),
+                    (3, 3, HostResult::Bool(true)),
+                    (1, -1, HostResult::Bool(false)),
+                ],
+            ),
+            (
+                "ne",
+                "bool",
+                "(prim not (prim eq %a %b))",
+                &[
+                    (1, 2, HostResult::Bool(true)),
+                    (2, 2, HostResult::Bool(false)),
+                ],
+            ),
+            (
+                "min",
+                "i64",
+                "(select (prim lt %a %b) %a %b)",
+                &[
+                    (-1, 1, HostResult::I64(-1)),
+                    (5, 2, HostResult::I64(2)),
+                    (3, 3, HostResult::I64(3)),
+                ],
+            ),
+            (
+                "max",
+                "i64",
+                "(select (prim lt %a %b) %b %a)",
+                &[
+                    (-1, 1, HostResult::I64(1)),
+                    (5, 2, HostResult::I64(5)),
+                    (3, 3, HostResult::I64(3)),
+                ],
+            ),
+        ];
+
+        for (op, ret_ty, expanded, checks) in cases {
+            let sugar_src = format!(
+                "(program [] ((%a i64) (%b i64)) -> ({ret_ty})\n  (%r (prim {op} %a %b))\n  (results %r))"
+            );
+            let exp_src = format!(
+                "(program [] ((%a i64) (%b i64)) -> ({ret_ty})\n  (%r {expanded})\n  (results %r))"
+            );
+            let sugar_c =
+                crate::hash::canonicalize_and_hash(&parse_program(&sugar_src).unwrap()).unwrap();
+            let exp_c =
+                crate::hash::canonicalize_and_hash(&parse_program(&exp_src).unwrap()).unwrap();
+            assert_eq!(sugar_c.hash, exp_c.hash, "canonical hash mismatch for {op}");
+
+            for (a, b, want) in checks {
+                let mut host = RecordingHost::default();
+                let got = exec(
+                    &sugar_c,
+                    vec![HostArg::I64(*a), HostArg::I64(*b)],
+                    &mut host,
+                    100,
+                )
+                .unwrap();
+                assert_eq!(got, vec![want.clone()], "{op}({a}, {b})");
+            }
+        }
+
+        // Nested usage inside prim / select / results.
+        let nested = r#"(program [] ((%x i64) (%a i64) (%b i64)) -> (bool i64)
+  (%ok (prim and (prim ge %x 0) (prim lt %x (prim max %a %b))))
+  (%clamped (prim min (prim max %x %a) %b))
+  (results %ok %clamped))"#;
+        let nested_c = crate::hash::canonicalize_and_hash(&parse_program(nested).unwrap()).unwrap();
+        let mut host = RecordingHost::default();
+        assert_eq!(
+            exec(
+                &nested_c,
+                vec![HostArg::I64(5), HostArg::I64(1), HostArg::I64(10)],
+                &mut host,
+                100
+            )
+            .unwrap(),
+            vec![HostResult::Bool(true), HostResult::I64(5)]
+        );
+
+        // Non-i64 operand is cleanly rejected.
+        let bad =
+            "(program [] ((%a str) (%b str)) -> (bool)\n  (%r (prim ge %a %b))\n  (results %r))";
+        let err = parse_program(bad).unwrap_err().to_string();
+        assert!(err.contains("prim 'ge' arg 0 expects I64"), "{err}");
+    }
+
+    #[test]
+    fn bare_literal_bindings_match_const_hashes_and_reject_invalid() {
+        let bare = r#"(program [] () -> (i64 i64 bool str bytes)
+  (%a 42)
+  (%b -7)
+  (%c true)
+  (%d "hi\n")
+  (%e #x"deadbeef")
+  (results %a %b %c %d %e))"#;
+        let explicit = r#"(program [] () -> (i64 i64 bool str bytes)
+  (%a (const i64 42))
+  (%b (const i64 -7))
+  (%c (const bool true))
+  (%d (const str "hi\n"))
+  (%e (const bytes #x"deadbeef"))
+  (results %a %b %c %d %e))"#;
+
+        let bare_c = crate::hash::canonicalize_and_hash(&parse_program(bare).unwrap()).unwrap();
+        let exp_c = crate::hash::canonicalize_and_hash(&parse_program(explicit).unwrap()).unwrap();
+        assert_eq!(bare_c.hash, exp_c.hash);
+
+        let mut host = RecordingHost::default();
+        assert_eq!(
+            exec(&bare_c, vec![], &mut host, 100).unwrap(),
+            vec![
+                HostResult::I64(42),
+                HostResult::I64(-7),
+                HostResult::Bool(true),
+                HostResult::Str("hi\n".to_string()),
+                HostResult::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+            ]
+        );
+
+        for bad in [
+            "(program [] ((%y i64)) -> (i64)\n  (%x %y)\n  (results %x))",
+            "(program [] () -> (i64)\n  (%x bogus)\n  (results %x))",
+        ] {
+            let err = parse_program(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("expected expression (...) or literal"),
+                "{err}"
             );
         }
     }

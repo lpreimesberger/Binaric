@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use binaric::ir::{BedrockId, ChanTypedOp, EffectMask, PeriphOp, PrimOp, ResourceId};
+use binaric::sexpr::SUGAR_PRIM_NAMES;
 use binaric::skill::inventory_markdown;
 
 type Rules = BTreeMap<String, BTreeSet<String>>;
@@ -126,6 +127,11 @@ fn op_names_match() {
             "prims",
             &names(PrimOp::ALL.iter().map(|o| o.name())),
             &prims,
+        ),
+        diff(
+            "sugar prims",
+            &names(SUGAR_PRIM_NAMES.iter().copied()),
+            &group(&g, "sugar-prim"),
         ),
         diff(
             "bedrocks",

@@ -153,8 +153,9 @@ jobs:
   # from the arm64 runner; Windows AArch64 (`aarch64-pc-windows-msvc`, tier 2)
   # is cross-built from the x64 runner.
   #
-  # `binaric-runtime` lives in its own crate, so it is built with `package`
-  # (the root manifest only exposes the `binaric` bin).
+  # `binaric-runtime` and `binaric-ui` live in their own crates, so they are built
+  # with `package` (the root manifest only exposes the `binaric` bin).
+  # `binaric-ui` links zero system C GUI libraries (X11/Wayland are dlopened).
   #
   # Linux release binaries are built on `ubuntu-22.04` (glibc 2.35 baseline) for
   # broad portability across older distros and cloud GPU containers.
@@ -231,17 +232,27 @@ jobs:
           ref: refs/tags/${{ needs.create-release.outputs.tag }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build and upload `binaric-ui` (display-list UI window shell)
+        uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          bin: binaric-ui
+          package: binaric-ui
+          target: ${{ matrix.target }}
+          ref: refs/tags/${{ needs.create-release.outputs.tag }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   # ---------------------------------------------------------------------------
   # Cloud-serve container image.
   #
   # Builds a multi-arch (amd64 + arm64) image from ./Dockerfile and pushes it
   # to GHCR tagged with this release's name (Docker tags cannot contain `+`,
-  # so `0.1+N` becomes `0.1-N`) and `latest`.
+  # so `0.1+N` becomes `0.1-N`) and `latest`. Depends only on `create-release`
+  # so a macOS runner queue timeout cannot skip the Linux container push.
   # ---------------------------------------------------------------------------
   docker:
     name: docker image (cloud serve)
     runs-on: ubuntu-latest
-    needs: [create-release, release-binaries]
+    needs: create-release
     steps:
       - uses: actions/checkout@v4
 

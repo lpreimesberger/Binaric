@@ -1,0 +1,35 @@
+name: "binaric"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+release: "1"
+section: "devel"
+priority: "optional"
+maintainer: "Caprica LLC <https://github.com/lpreimesberger/Binaric>"
+description: |
+  Binaric compiler, content-addressed RVSDG store, and BIRC/LLVM toolchain.
+  Includes libbinaric_crypto_rt.a under /usr/lib for native compilation of
+  crypto, TLS, and gzip programs when clang is installed.
+homepage: "https://binariccanon.com"
+license: "MIT OR Apache-2.0"
+
+recommends:
+  - clang
+
+contents:
+  - src: "${STAGE_DIR}/binaric"
+    dst: "/usr/bin/binaric"
+    file_info:
+      mode: 0755
+  - src: "${STAGE_DIR}/libbinaric_crypto_rt.a"
+    dst: "/usr/lib/libbinaric_crypto_rt.a"
+    file_info:
+      mode: 0644
+  - src: "LICENSE-MIT"
+    dst: "/usr/share/doc/binaric/LICENSE-MIT"
+    file_info:
+      mode: 0644
+  - src: "LICENSE-APACHE"
+    dst: "/usr/share/doc/binaric/LICENSE-APACHE"
+    file_info:
+      mode: 0644

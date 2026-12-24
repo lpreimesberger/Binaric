@@ -1,0 +1,31 @@
+name: "binaric-ui"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+release: "1"
+section: "x11"
+priority: "optional"
+maintainer: "Caprica LLC <https://github.com/lpreimesberger/Binaric>"
+description: |
+  Capability-safe desktop window shell for Binaric display-list UI apps.
+  Links zero system C GUI libraries; X11 and Wayland are loaded dynamically.
+homepage: "https://binariccanon.com"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "${STAGE_DIR}/binaric-ui"
+    dst: "/usr/bin/binaric-ui"
+    file_info:
+      mode: 0755
+  - src: "${STAGE_DIR}/LICENSE-DejaVu.txt"
+    dst: "/usr/share/doc/binaric-ui/LICENSE-DejaVu.txt"
+    file_info:
+      mode: 0644
+  - src: "LICENSE-MIT"
+    dst: "/usr/share/doc/binaric-ui/LICENSE-MIT"
+    file_info:
+      mode: 0644
+  - src: "LICENSE-APACHE"
+    dst: "/usr/share/doc/binaric-ui/LICENSE-APACHE"
+    file_info:
+      mode: 0644

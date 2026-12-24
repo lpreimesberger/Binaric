@@ -3965,6 +3965,33 @@ fn read_reg(
     read_reg_ref(regs, idx, image, pc).cloned()
 }
 
+/// Takes a linear `Value::Buf` out of its register (moving it without copying) and clones
+/// all other values. Leaves `None` behind when a `Buf` is moved so a malformed image
+/// reading it twice fails closed.
+fn take_or_clone_reg(
+    regs: &mut [Option<Value>],
+    idx: u16,
+    image: &BytecodeImage,
+    pc: usize,
+) -> Result<Value, VmError> {
+    let slot = regs.get_mut(idx as usize).ok_or_else(|| {
+        vm_err(
+            image,
+            pc,
+            format!("read of uninitialized or out-of-bounds r{idx}"),
+        )
+    })?;
+    match slot.as_ref() {
+        Some(Value::Buf(_)) => Ok(slot.take().unwrap()),
+        Some(other) => Ok(other.clone()),
+        None => Err(vm_err(
+            image,
+            pc,
+            format!("read of uninitialized or out-of-bounds r{idx}"),
+        )),
+    }
+}
+
 fn read_i64(
     regs: &[Option<Value>],
     idx: u16,
@@ -4058,7 +4085,7 @@ fn read_bytes(
 fn eval_bytecode_prim(
     op: PrimOp,
     args: &[u16],
-    regs: &[Option<Value>],
+    regs: &mut [Option<Value>],
     image: &BytecodeImage,
     pc: usize,
 ) -> Result<Vec<Value>, VmError> {
@@ -4085,9 +4112,9 @@ fn eval_bytecode_prim(
             expect(op.input_types().len())?;
             let vals = args
                 .iter()
-                .map(|&r| read_reg(regs, r, image, pc))
+                .map(|&r| take_or_clone_reg(regs, r, image, pc))
                 .collect::<Result<Vec<_>, _>>()?;
-            crate::interp::eval_buf_op(op, &vals).map_err(|e| vm_err_from_interp(image, pc, e))
+            crate::interp::eval_buf_op(op, vals).map_err(|e| vm_err_from_interp(image, pc, e))
         }
         PrimOp::Add
         | PrimOp::Sub
@@ -5862,7 +5889,7 @@ fn try_eval_fastpath(
 
 fn vm_run_frame<'s, 'e>(
     image: &BytecodeImage,
-    args: &[Value],
+    args: Vec<Value>,
     host: &mut dyn HostEnv,
     cx: RunCx<'s, 'e>,
     tracker: &mut TokenTracker,
@@ -5875,7 +5902,7 @@ fn vm_run_frame<'s, 'e>(
             image.declared_effects,
             &image.arg_types,
             &image.result_types,
-            args,
+            &args,
         ) {
             return Ok(out);
         }
@@ -5918,7 +5945,7 @@ fn vm_run_code<'s, 'e>(
     image: &BytecodeImage,
     entry_pc: usize,
     nregs: u16,
-    args: &[Value],
+    args: Vec<Value>,
     host: &mut dyn HostEnv,
     cx: RunCx<'s, 'e>,
     tracker: &mut TokenTracker,
@@ -5938,8 +5965,8 @@ fn vm_run_code<'s, 'e>(
             ),
         ));
     }
-    for (i, val) in args.iter().enumerate() {
-        regs[i] = Some(val.clone());
+    for (i, val) in args.into_iter().enumerate() {
+        regs[i] = Some(val);
     }
 
     let mut pc: usize = entry_pc;
@@ -5982,12 +6009,12 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::Move { dst, src } => {
-                let val = read_reg(&regs, *src, image, pc)?;
+                let val = take_or_clone_reg(&mut regs, *src, image, pc)?;
                 write_reg(&mut regs, *dst, val, image, pc)?;
                 pc += 1;
             }
             Instr::PrimOp { op, dst, lhs, rhs } => {
-                let mut outs = eval_bytecode_prim(*op, &[*lhs, *rhs], &regs, image, pc)?;
+                let mut outs = eval_bytecode_prim(*op, &[*lhs, *rhs], &mut regs, image, pc)?;
                 let out = outs
                     .pop()
                     .ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
@@ -5995,7 +6022,7 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::PrimUnary { op, dst, src } => {
-                let mut outs = eval_bytecode_prim(*op, &[*src], &regs, image, pc)?;
+                let mut outs = eval_bytecode_prim(*op, &[*src], &mut regs, image, pc)?;
                 let out = outs
                     .pop()
                     .ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
@@ -6003,7 +6030,7 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::PrimMulti { op, args, dsts } => {
-                let outs = eval_bytecode_prim(*op, args, &regs, image, pc)?;
+                let outs = eval_bytecode_prim(*op, args, &mut regs, image, pc)?;
                 if outs.len() != dsts.len() {
                     return Err(vm_err(
                         image,
@@ -6393,7 +6420,7 @@ fn vm_run_code<'s, 'e>(
                 let mut call_args = Vec::with_capacity(arg_regs.len());
                 for (i, (&r, expected_ty)) in arg_regs.iter().zip(meta.arg_types.iter()).enumerate()
                 {
-                    let val = read_reg(&regs, r, image, pc)?;
+                    let val = take_or_clone_reg(&mut regs, r, image, pc)?;
                     if value_ty(&val) != *expected_ty {
                         return Err(vm_err(
                             image,
@@ -6487,7 +6514,7 @@ fn vm_run_code<'s, 'e>(
 
                 let call_outs = vm_run_frame(
                     &callee_image,
-                    &call_args,
+                    call_args,
                     host,
                     cx,
                     tracker,
@@ -6548,7 +6575,7 @@ fn vm_run_code<'s, 'e>(
             Instr::Return { srcs } => {
                 let mut results = Vec::with_capacity(srcs.len());
                 for &src in srcs {
-                    results.push(read_reg(&regs, src, image, pc)?);
+                    results.push(take_or_clone_reg(&mut regs, src, image, pc)?);
                 }
                 return Ok(results);
             }
@@ -6606,8 +6633,8 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::SwitchTag { scrutinee, targets } => {
-                let tag = match read_reg(&regs, *scrutinee, image, pc)? {
-                    Value::Sum { tag, .. } => tag as usize,
+                let tag = match read_reg_ref(&regs, *scrutinee, image, pc)? {
+                    Value::Sum { tag, .. } => *tag as usize,
                     other => {
                         return Err(vm_err(
                             image,
@@ -6733,7 +6760,7 @@ fn vm_run_code<'s, 'e>(
                 for b in branches {
                     let mut args = Vec::with_capacity(b.args.len());
                     for &r in &b.args {
-                        args.push(read_reg(&regs, r, image, pc)?);
+                        args.push(take_or_clone_reg(&mut regs, r, image, pc)?);
                     }
                     branch_args.push(args);
                 }
@@ -7121,7 +7148,7 @@ pub fn vm_exec_with_fastpath(
     let results = std::thread::scope(|scope| {
         let res = vm_run_frame(
             image,
-            &init_values,
+            init_values,
             host,
             RunCx::new(resolver, scope, &tasks, &images),
             &mut tracker,

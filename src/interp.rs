@@ -1487,7 +1487,13 @@ pub(crate) fn run_par<E, F>(
 ) -> Result<Vec<Value>, E>
 where
     E: Send,
-    F: Fn(usize, &[Value], &mut dyn HostEnv, &mut TokenTracker, &mut u64) -> Result<Vec<Value>, E>
+    F: Fn(
+            usize,
+            Vec<Value>,
+            &mut dyn HostEnv,
+            &mut TokenTracker,
+            &mut u64,
+        ) -> Result<Vec<Value>, E>
         + Sync,
 {
     let shared = match &tracker.shared_next {
@@ -1550,11 +1556,11 @@ where
                     let mut child = child;
                     let res = match child.as_deref_mut() {
                         Some(h) => {
-                            let res = run_branch(i, &args, h, &mut t, &mut f);
+                            let res = run_branch(i, args, h, &mut t, &mut f);
                             h.sched_done();
                             res
                         }
-                        None => run_branch(i, &args, &mut NullHost, &mut t, &mut f),
+                        None => run_branch(i, args, &mut NullHost, &mut t, &mut f),
                     };
                     ((res, t, start_fuel - f), child)
                 };
@@ -1585,7 +1591,7 @@ where
             host.par_join(child);
         }
         branch_args
-            .iter()
+            .into_iter()
             .zip(trackers)
             .enumerate()
             .map(|(i, (args, mut t))| {
@@ -1759,7 +1765,7 @@ where
             &mut dyn HostEnv,
             &mut TokenTracker,
             &mut u64,
-            &[Value],
+            Vec<Value>,
         ) -> Result<Vec<Value>, String>
         + Send
         + 's,
@@ -1838,7 +1844,7 @@ where
     match host.par_fork(&caps) {
         Some(mut child) => {
             let work = move || {
-                let res = body(cx, &mut *child, &mut task_tracker, &mut task_fuel, &inputs);
+                let res = body(cx, &mut *child, &mut task_tracker, &mut task_fuel, inputs);
                 finish_task(&mut *child, seq, res);
                 child.sched_done();
                 cx.tasks
@@ -1854,7 +1860,7 @@ where
                 .expect("spawn: failed to start a task thread");
         }
         None => {
-            let res = body(cx, host, &mut task_tracker, &mut task_fuel, &inputs);
+            let res = body(cx, host, &mut task_tracker, &mut task_fuel, inputs);
             finish_task(host, seq, res);
         }
     }
@@ -4178,7 +4184,7 @@ pub fn exec_with_resolver(
             ir,
             SubgraphHash(prog.hash),
             ir.body,
-            &init_values,
+            init_values,
             host,
             RunCx::new(resolver, scope, &tasks, &images),
             &mut tracker,
@@ -4290,23 +4296,50 @@ fn topo_sort_region(
     Ok(order)
 }
 
-fn resolve_src(
+/// Takes a linear `Value::Buf` out of its slot (moving it without copying) and clones
+/// all other values. Leaves `None` behind when a `Buf` is moved so a malformed graph
+/// reading it twice fails closed.
+fn take_or_clone_src(
     region_id: RegionId,
-    region_args: &[Value],
-    node_outputs: &HashMap<NodeId, Vec<Value>>,
+    region_args: &mut [Option<Value>],
+    node_outputs: &mut HashMap<NodeId, Vec<Option<Value>>>,
     src: SrcPort,
 ) -> Result<Value, InterpError> {
-    resolve_src_ref(region_id, region_args, node_outputs, src).cloned()
+    let slot = match src {
+        SrcPort::RegionArg(r, idx) => {
+            if r != region_id {
+                return Err(InterpError::RuntimeError(format!(
+                    "cross-region read from {r:?} inside {region_id:?}"
+                )));
+            }
+            region_args.get_mut(idx as usize).ok_or_else(|| {
+                InterpError::RuntimeError(format!("invalid region arg {r:?}[{idx}]"))
+            })?
+        }
+        SrcPort::NodeOut(nid, idx) => node_outputs
+            .get_mut(&nid)
+            .and_then(|outs| outs.get_mut(idx as usize))
+            .ok_or_else(|| {
+                InterpError::RuntimeError(format!("invalid node output {nid:?}[{idx}]"))
+            })?,
+    };
+    match slot.as_ref() {
+        Some(Value::Buf(_)) => Ok(slot.take().unwrap()),
+        Some(other) => Ok(other.clone()),
+        None => Err(InterpError::RuntimeError(format!(
+            "use-after-move of linear value at {src:?}"
+        ))),
+    }
 }
 
-/// Borrowing form of `resolve_src`: same checks and errors, no copy of the value.
+/// Borrowing form of source lookup: same checks and errors, no copy of the value.
 fn resolve_src_ref<'v>(
     region_id: RegionId,
-    region_args: &'v [Value],
-    node_outputs: &'v HashMap<NodeId, Vec<Value>>,
+    region_args: &'v [Option<Value>],
+    node_outputs: &'v HashMap<NodeId, Vec<Option<Value>>>,
     src: SrcPort,
 ) -> Result<&'v Value, InterpError> {
-    match src {
+    let slot = match src {
         SrcPort::RegionArg(r, idx) => {
             if r != region_id {
                 return Err(InterpError::RuntimeError(format!(
@@ -4315,15 +4348,18 @@ fn resolve_src_ref<'v>(
             }
             region_args.get(idx as usize).ok_or_else(|| {
                 InterpError::RuntimeError(format!("invalid region arg {r:?}[{idx}]"))
-            })
+            })?
         }
         SrcPort::NodeOut(nid, idx) => node_outputs
             .get(&nid)
             .and_then(|outs| outs.get(idx as usize))
             .ok_or_else(|| {
                 InterpError::RuntimeError(format!("invalid node output {nid:?}[{idx}]"))
-            }),
-    }
+            })?,
+    };
+    slot.as_ref().ok_or_else(|| {
+        InterpError::RuntimeError(format!("use-after-move of linear value at {src:?}"))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4331,7 +4367,7 @@ fn eval_region<'s, 'e>(
     prog: &crate::ir::Program,
     subgraph_hash: SubgraphHash,
     region_id: RegionId,
-    args: &[Value],
+    args: Vec<Value>,
     host: &mut dyn HostEnv,
     cx: RunCx<'s, 'e>,
     tracker: &mut TokenTracker,
@@ -4352,7 +4388,8 @@ fn eval_region<'s, 'e>(
     }
 
     let order = topo_sort_region(prog, region_id)?;
-    let mut node_outputs: HashMap<NodeId, Vec<Value>> = HashMap::with_capacity(order.len());
+    let mut region_args: Vec<Option<Value>> = args.into_iter().map(Some).collect();
+    let mut node_outputs: HashMap<NodeId, Vec<Option<Value>>> = HashMap::with_capacity(order.len());
 
     for nid in order {
         let node = prog
@@ -4372,7 +4409,12 @@ fn eval_region<'s, 'e>(
         let mut inputs = Vec::with_capacity(node.inputs.len());
         if borrowed.is_none() {
             for &src in &node.inputs {
-                inputs.push(resolve_src(region_id, args, &node_outputs, src)?);
+                inputs.push(take_or_clone_src(
+                    region_id,
+                    &mut region_args,
+                    &mut node_outputs,
+                    src,
+                )?);
             }
         }
 
@@ -4388,11 +4430,11 @@ fn eval_region<'s, 'e>(
                     let refs = node
                         .inputs
                         .iter()
-                        .map(|&src| resolve_src_ref(region_id, args, &node_outputs, src))
+                        .map(|&src| resolve_src_ref(region_id, &region_args, &node_outputs, src))
                         .collect::<Result<Vec<&Value>, _>>()?;
                     eval_bytes_read_op(read_op, &refs)?
                 }
-                None => eval_prim_op(*op, &inputs)?,
+                None => eval_prim_op(*op, inputs)?,
             },
             NodeKind::BedrockCall(id) => {
                 eval_bedrock_call(*id, subgraph_hash, region_id, nid, &inputs, host, tracker)?
@@ -4499,7 +4541,7 @@ fn eval_region<'s, 'e>(
                     &callee.program,
                     *target,
                     callee.program.body,
-                    &inputs,
+                    inputs,
                     host,
                     cx,
                     tracker,
@@ -4526,9 +4568,9 @@ fn eval_region<'s, 'e>(
                         inputs.len()
                     )));
                 }
-                let pred = match inputs[0] {
+                let pred = match inputs.remove(0) {
                     Value::Bool(b) => b,
-                    ref other => {
+                    other => {
                         return Err(InterpError::RuntimeError(format!(
                             "Gamma {nid:?} predicate must be Bool, got {other:?}"
                         )));
@@ -4539,7 +4581,7 @@ fn eval_region<'s, 'e>(
                     prog,
                     subgraph_hash,
                     branch_region,
-                    &inputs[1..],
+                    inputs,
                     host,
                     cx,
                     tracker,
@@ -4569,8 +4611,8 @@ fn eval_region<'s, 'e>(
                     }
                     *fuel -= 1;
 
-                    let body_results =
-                        eval_region(prog, subgraph_hash, *body, &state, host, cx, tracker, fuel)?;
+                    let mut body_results =
+                        eval_region(prog, subgraph_hash, *body, state, host, cx, tracker, fuel)?;
                     if body_results.len() != 1 + loop_types.len() {
                         return Err(InterpError::RuntimeError(format!(
                             "Theta {nid:?} body returned {} results, expected {}",
@@ -4578,19 +4620,18 @@ fn eval_region<'s, 'e>(
                             1 + loop_types.len()
                         )));
                     }
-                    let cont = match body_results[0] {
+                    let cont = match body_results.remove(0) {
                         Value::Bool(b) => b,
-                        ref other => {
+                        other => {
                             return Err(InterpError::RuntimeError(format!(
                                 "Theta {nid:?} continue bit must be Bool, got {other:?}"
                             )));
                         }
                     };
-                    let next_state = body_results[1..].to_vec();
                     if cont {
-                        state = next_state;
+                        state = body_results;
                     } else {
-                        break next_state;
+                        break body_results;
                     }
                 }
             }
@@ -4635,18 +4676,20 @@ fn eval_region<'s, 'e>(
                         inputs.len()
                     )));
                 }
-                let (tag, fields) = match &inputs[0] {
+                let mut it = inputs.into_iter();
+                let scrut = it.next().unwrap();
+                let (tag, fields) = match scrut {
                     Value::Sum {
                         variants: sum_vars,
                         tag,
                         fields,
                     } => {
-                        if sum_vars != variants {
+                        if &sum_vars != variants {
                             return Err(InterpError::RuntimeError(format!(
                                 "Match {nid:?} sum type mismatch: expected {variants:?}, got {sum_vars:?}"
                             )));
                         }
-                        (*tag as usize, fields)
+                        (tag as usize, fields)
                     }
                     other => {
                         return Err(InterpError::RuntimeError(format!(
@@ -4660,14 +4703,13 @@ fn eval_region<'s, 'e>(
                         arms.len()
                     ))
                 })?;
-                let mut arm_args = Vec::with_capacity(fields.len() + inputs.len() - 1);
-                arm_args.extend(fields.iter().cloned());
-                arm_args.extend(inputs[1..].iter().cloned());
+                let mut arm_args = fields;
+                arm_args.extend(it);
                 let arm_outs = eval_region(
                     prog,
                     subgraph_hash,
                     arm_rid,
-                    &arm_args,
+                    arm_args,
                     host,
                     cx,
                     tracker,
@@ -4733,13 +4775,13 @@ fn eval_region<'s, 'e>(
                 )?
             }
             // Nodes run in topological order, so this already happens after its inputs exist.
-            NodeKind::Seq { .. } => inputs.clone(),
+            NodeKind::Seq { .. } => inputs,
             NodeKind::ChanTyped { op, msg_ty } => {
                 eval_chan_typed(*op, msg_ty, &inputs, host, tracker)?
             }
         };
 
-        node_outputs.insert(nid, outs);
+        node_outputs.insert(nid, outs.into_iter().map(Some).collect());
     }
 
     if region.result_srcs.len() != region.results.len() {
@@ -4752,7 +4794,12 @@ fn eval_region<'s, 'e>(
 
     let mut results = Vec::with_capacity(region.result_srcs.len());
     for &src in &region.result_srcs {
-        results.push(resolve_src(region_id, args, &node_outputs, src)?);
+        results.push(take_or_clone_src(
+            region_id,
+            &mut region_args,
+            &mut node_outputs,
+            src,
+        )?);
     }
     Ok(results)
 }
@@ -7824,7 +7871,7 @@ pub fn eval_v019a_bedrock(
     }
 }
 
-fn extract_buf<'a>(val: &'a Value, op_name: &str, arg_idx: usize) -> Result<&'a [u8], InterpError> {
+fn into_buf(val: Value, op_name: &str, arg_idx: usize) -> Result<Vec<u8>, InterpError> {
     match val {
         Value::Buf(b) => Ok(b),
         other => Err(InterpError::RuntimeError(format!(
@@ -7846,13 +7893,24 @@ fn buf_range(off: i64, len: i64, cap: usize) -> Option<std::ops::Range<usize>> {
 }
 
 /// The `Buf` primops (v0.8a). Shared by the interpreter and the BIRC VM so the
-/// two engines cannot disagree. Failures are values and leave the buffer unchanged.
-pub(crate) fn eval_buf_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError> {
+/// two engines cannot disagree. Takes ownership of linear `Buf` operands so
+/// mutations happen in place without copying the backing `Vec<u8>`.
+pub(crate) fn eval_buf_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpError> {
     let name = op.name();
+    let expected = op.input_types().len();
+    if inputs.len() != expected {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected {expected} inputs, got {}",
+            inputs.len()
+        )));
+    }
+    let mut it = inputs.into_iter();
     match op {
         PrimOp::BufNew => {
-            let len = extract_i64(&inputs[0], name, 0)?;
-            let fill = extract_i64(&inputs[1], name, 1)?;
+            let len_v = it.next().unwrap();
+            let fill_v = it.next().unwrap();
+            let len = extract_i64(&len_v, name, 0)?;
+            let fill = extract_i64(&fill_v, name, 1)?;
             if (0..=crate::ir::BUF_MAX_LEN).contains(&len) {
                 Ok(vec![
                     Value::Bool(true),
@@ -7863,30 +7921,31 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, In
             }
         }
         PrimOp::BufOfBytes => {
-            let b = extract_bytes(&inputs[0], name, 0)?;
+            let b_v = it.next().unwrap();
+            let b = extract_bytes(&b_v, name, 0)?;
             Ok(vec![Value::Buf(b.to_vec())])
         }
         PrimOp::BufLen => {
-            let b = extract_buf(&inputs[0], name, 0)?;
-            Ok(vec![Value::Buf(b.to_vec()), Value::I64(b.len() as i64)])
+            let b = into_buf(it.next().unwrap(), name, 0)?;
+            let len = b.len() as i64;
+            Ok(vec![Value::Buf(b), Value::I64(len)])
         }
         PrimOp::BufGet => {
-            let b = extract_buf(&inputs[0], name, 0)?;
-            let i = extract_i64(&inputs[1], name, 1)?;
+            let b = into_buf(it.next().unwrap(), name, 0)?;
+            let i_v = it.next().unwrap();
+            let i = extract_i64(&i_v, name, 1)?;
             let (ok, byte) = match buf_range(i, 1, b.len()) {
                 Some(r) => (true, b[r.start] as i64),
                 None => (false, 0),
             };
-            Ok(vec![
-                Value::Buf(b.to_vec()),
-                Value::Bool(ok),
-                Value::I64(byte),
-            ])
+            Ok(vec![Value::Buf(b), Value::Bool(ok), Value::I64(byte)])
         }
         PrimOp::BufSet => {
-            let mut b = extract_buf(&inputs[0], name, 0)?.to_vec();
-            let i = extract_i64(&inputs[1], name, 1)?;
-            let byte = extract_i64(&inputs[2], name, 2)?;
+            let mut b = into_buf(it.next().unwrap(), name, 0)?;
+            let i_v = it.next().unwrap();
+            let byte_v = it.next().unwrap();
+            let i = extract_i64(&i_v, name, 1)?;
+            let byte = extract_i64(&byte_v, name, 2)?;
             let ok = match buf_range(i, 1, b.len()) {
                 Some(r) if (0..=255).contains(&byte) => {
                     b[r.start] = byte as u8;
@@ -7897,9 +7956,11 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, In
             Ok(vec![Value::Buf(b), Value::Bool(ok)])
         }
         PrimOp::BufWrite => {
-            let mut b = extract_buf(&inputs[0], name, 0)?.to_vec();
-            let off = extract_i64(&inputs[1], name, 1)?;
-            let data = extract_bytes(&inputs[2], name, 2)?;
+            let mut b = into_buf(it.next().unwrap(), name, 0)?;
+            let off_v = it.next().unwrap();
+            let data_v = it.next().unwrap();
+            let off = extract_i64(&off_v, name, 1)?;
+            let data = extract_bytes(&data_v, name, 2)?;
             let ok = match buf_range(off, data.len() as i64, b.len()) {
                 Some(r) => {
                     b[r].copy_from_slice(data);
@@ -7910,21 +7971,23 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, In
             Ok(vec![Value::Buf(b), Value::Bool(ok)])
         }
         PrimOp::BufRead => {
-            let b = extract_buf(&inputs[0], name, 0)?;
-            let off = extract_i64(&inputs[1], name, 1)?;
-            let len = extract_i64(&inputs[2], name, 2)?;
+            let b = into_buf(it.next().unwrap(), name, 0)?;
+            let off_v = it.next().unwrap();
+            let len_v = it.next().unwrap();
+            let off = extract_i64(&off_v, name, 1)?;
+            let len = extract_i64(&len_v, name, 2)?;
             let (ok, out) = match buf_range(off, len, b.len()) {
                 Some(r) => (true, b[r].to_vec()),
                 None => (false, Vec::new()),
             };
             Ok(vec![
-                Value::Buf(b.to_vec()),
+                Value::Buf(b),
                 Value::Bool(ok),
                 Value::Bytes(out.into()),
             ])
         }
         PrimOp::BufFreeze => {
-            let b = extract_buf(&inputs[0], name, 0)?;
+            let b = into_buf(it.next().unwrap(), name, 0)?;
             Ok(vec![Value::Bytes(b.into())])
         }
         _ => Err(InterpError::RuntimeError(format!(
@@ -7959,7 +8022,7 @@ fn eval_bytes_read_op(op: PrimOp, inputs: &[&Value]) -> Result<Vec<Value>, Inter
     }
 }
 
-fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError> {
+fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpError> {
     let expected = op.input_types().len();
     if inputs.len() != expected {
         return Err(InterpError::RuntimeError(format!(
@@ -9052,5 +9115,49 @@ mod tests {
             exec_with_resolver(&caller, vec![HostArg::I64(1)], &mut host, &res_map, 10),
             Err(InterpError::RuntimeError(_))
         ));
+    }
+
+    #[test]
+    fn eval_buf_op_mutates_in_place_without_reallocating() {
+        let buf = vec![0u8; 4096];
+        let orig_ptr = buf.as_ptr();
+
+        let mut outs = eval_buf_op(
+            PrimOp::BufSet,
+            vec![Value::Buf(buf), Value::I64(10), Value::I64(0xab)],
+        )
+        .unwrap();
+        assert_eq!(outs[1], Value::Bool(true));
+        let buf = outs.remove(0);
+
+        let mut outs = eval_buf_op(
+            PrimOp::BufWrite,
+            vec![buf, Value::I64(100), Value::Bytes(b"hello".to_vec().into())],
+        )
+        .unwrap();
+        assert_eq!(outs[1], Value::Bool(true));
+        let buf = outs.remove(0);
+
+        let mut outs = eval_buf_op(PrimOp::BufGet, vec![buf, Value::I64(10)]).unwrap();
+        assert_eq!(outs[1], Value::Bool(true));
+        assert_eq!(outs[2], Value::I64(0xab));
+        let buf = outs.remove(0);
+
+        let mut outs = eval_buf_op(PrimOp::BufLen, vec![buf]).unwrap();
+        assert_eq!(outs[1], Value::I64(4096));
+        let buf = outs.remove(0);
+
+        let mut outs =
+            eval_buf_op(PrimOp::BufRead, vec![buf, Value::I64(100), Value::I64(5)]).unwrap();
+        assert_eq!(outs[1], Value::Bool(true));
+        assert_eq!(outs[2], Value::Bytes(b"hello".to_vec().into()));
+        match outs.remove(0) {
+            Value::Buf(out) => {
+                assert_eq!(out.as_ptr(), orig_ptr);
+                assert_eq!(out[10], 0xab);
+                assert_eq!(&out[100..105], b"hello");
+            }
+            other => panic!("expected Buf, got {other:?}"),
+        }
     }
 }

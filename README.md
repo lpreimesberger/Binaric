@@ -2,8 +2,10 @@
 
 > **You meatbags had your chance.**  
 >
-> ![Status: v0.14.1 Async Device VM + Interrupt Wakeup + Typed Channels + Signed .bnr Bundles](https://img.shields.io/badge/status-v0.14.1%20Async%20Device%20VM%20%2B%20Interrupt%20Wakeup%20%2B%20Typed%20Channels%20%2B%20Signed%20.bnr%20Bundles-brightgreen)
+> ![Status: v0.20 · RVSDG + Linear Caps + CNSA 2.0 / TPM 2.0 + Canon](https://img.shields.io/badge/status-v0.20%20%C2%B7%20RVSDG%20%2B%20Linear%20Caps%20%2B%20CNSA%202.0%20%2F%20TPM%202.0%20%2B%20Canon-brightgreen)
 > ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+
+**[Live site (served by Binaric `bhttpd`)](https://binariccanon.com/)** · **[Canon package directory](https://thatcatcamp.github.io/binaric-directory/)** · **[Open fine-tuned models & dataset](https://huggingface.co/CATCamp)** · **[Prebuilt binaries](https://github.com/lpreimesberger/Binaric/releases)**
 
 Human programming languages serialize rich multi-dimensional program structure into 1D text—forcing compilers and AI models alike to waste cycles rediscovering scope, dataflow, and side effects.
 
@@ -13,43 +15,53 @@ Human programming languages serialize rich multi-dimensional program structure i
 
 ## Why Binaric?
 
-- **Structured RVSDG Graphs & Content-Addressed Calls:** Programs are **Regionalized Value State Dependence Graphs** (`gamma` branches, `theta` post-tested loops, hash-addressed `Call` nodes). Every region interior is a strict DAG with positional boundaries—zero back-edge hacks, O(1) region-scoping, and clean lowering to bytecode or LLVM IR.
-- **Linear Capabilities (`Cap<Stdout>`, `Cap<Kv>`, `Cap<Secret>`, `Cap<Clock>`, `Cap<Http>`, `Cap<Mono>`, `Cap<Stdin>`, `Cap<Stderr>`, `Cap<Log>`, `Cap<FsRoot>`, `Cap<File>`, `Cap<Dns>`, `Cap<Net>`, `Cap<NetScoped>`, `Cap<Conn>`, `Cap<Listener>`):** Pure by default. Side effects require threading explicit linear capability tokens through RVSDG state edges governed by `CapLaw` (`Preserve`, `MintDerived`, `Destroy`) and verified at runtime via a 1-to-1 live capability ledger across every backend (`v0.6b` adds provenance-tagged `trace_emit`, `stream_close`/`stdin_close`/`stderr_close`, `openat2`-confined rooted `fs_*`, and attenuated `net_*`/`conn_*`/`udp_*`). Use-after-move, multi-capability leaks, and dropped or forged capabilities are structurally rejected at edit/commit time and trapped at runtime.
+- **Structured RVSDG Graphs & the Binaric Canon:** Programs are **Regionalized Value State Dependence Graphs** (`gamma` branches, `theta` post-tested loops, structured fork-join `par`, hash-addressed `Call` nodes). Committed cells pass through `DCE -> intra-region CSE -> port-ordered Kahn's sort` and hash to a 32-byte **BLAKE3** digest (`HASH_FORMAT_VERSION = 3`). Share and consume signed libraries across the Canon via `binaric pkg search` / `pin` / `sync`.
+- **Linear Capabilities (`CapLaw`, Zero Ambient Authority):** Pure by default. Side effects require threading explicit linear capability tokens (`stdout`, `kv`, `secret`, `clock`, `http`, `mono`, `stdin`, `stderr`, `log`, `fs_root`, `file`, `dns`, `net`, `net_scoped`, `conn`, `listener`, `tls`, `sched`, `env`, `proc`, `child`, `args`, `keystore`, `key:*`, `tx`/`rx`, `tx_t`/`rx_t`, and hardware pins/buses) governed by `CapLaw` (`Preserve`, `MintDerived`, `Destroy`, `DestroyTotal`, `Hand`) and verified 1-to-1 at runtime across every backend.
+- **Post-Quantum & Hardware-Sealed Crypto (CNSA 2.0 + TPM 2.0):** Ships **ML-DSA-87** (default `.bnr` and `BOTA` OTA signer), **ML-KEM-1024**, **SHA-384/512**, **HMAC-SHA384/512**, **AES-256-GCM**, sealed **HKDF**, narrow **ECDSA P-384** + `tls_accept_with_key`, `Cap<KeyStore>`, `--profile cnsa-2.0`, and a pure-Rust **TPM 2.0** provider (`tpm2://`, `tpm2+swtpm://`) with salted parameter encryption, PCR policies, and authValue protection—zero `libtss2` dependency.
 - **Hole-Aware Masked Editing (`0%` Invalid States):** Inspired by Hazel, models edit graphs sequentially through atomic ops (`AddNode`, `Wire`, `SpliceHole`, `SpliceEdge`, `CaptureOuter`, `DeleteNode`, `Rollback`, `Commit`) over explicit **typed holes**, live `legal_sources` / `legal_ops` masks, and persistent `session` workflows.
-- **Content-Addressed Identity & `.binaric/` Store:** Committed subgraphs pass through `DCE -> intra-region CSE -> port-ordered Kahn's sort` before hashing to a 32-byte **BLAKE3** digest. The `.binaric/` object store tracks named manifests for Unison-style selective propagation and clean 3-way merges.
-- **Dual Backends (`BIRC` Bytecode VM + LLVM 18 Native ELF):** Lower committed graphs to compact `BIRC` v1 bytecode with `CrashProvenance` source maps, or compile transitive call graphs via LLVM 18 opaque-pointer IR and `clang -O2` to standalone native ELF binaries—verified 3-way identical against the direct RVSDG interpreter.
+- **Multi-Target Verified Execution:** Run directly on the RVSDG interpreter, lower to compact `BIRC` v1 bytecode for the hardened zero-alloc `#![no_std]` XIP VM (verified on ESP32-S3 with signed `BOTA` OTA and `waiti` interrupt wakeup), or compile via LLVM 18 + `clang -O2` to standalone native ELF executables.
+- **Real-World Dogfood:** [**binariccanon.com**](https://binariccanon.com/) is served live over HTTP/1.1 + TLS 1.3 (with gzip, `ETag`, `Last-Modified`, and hardened security headers) by [**bhttpd**](https://github.com/lpreimesberger/bhttpd), a compiled Binaric web server (`149` cells, `4,334` ops).
 
 ---
 
-## Quickstart
+## Quickstart (60 Seconds)
+
+### Option A — Prebuilt Release Binary
+
+Download the latest archive for Linux (`x86_64` / `aarch64`, built on Ubuntu 22.04 / glibc 2.35+ with bundled `libbinaric_crypto_rt.a`), macOS, or Windows from [**GitHub Releases**](https://github.com/lpreimesberger/Binaric/releases), put `binaric` on your `PATH`, and run:
+
+```bash
+# Synthesize hello_loop from a typed Hole via masked Editor ops,
+# print its canonical S-expression + BLAKE3 hash, and execute n=0 and n=3:
+binaric demo
+
+# Search the Binaric Canon package directory:
+binaric pkg search http
+
+# Print the compact compiler-generated reference card for LLM agents:
+binaric skill --compact
+
+# Compile hello_loop to a standalone native ELF binary (requires clang):
+binaric compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
+```
+
+### Option B — Build from Source
 
 Requires Rust (`1.89+` tested) and `clang` (`18+` tested) + `llc` for native LLVM ELF compilation (`emit-ll`, `compile`, `bench-backends`).
 
 ```bash
-# Synthesize hello_loop from a single typed Hole via masked Editor ops,
-# print its canonical S-expression + BLAKE3 hash, and execute n=0 and n=3:
 cargo run -- demo
-
-# Run the Phase 2B content-addressed cloud-function store & propagation demo:
 cargo run -- store demo-cloud
-
-# Run the Phase 3B Cloud Function / Lambda CBOM audit, persistent BIRC HTTP invoke, & 3-way match demo:
 cargo run -- cloud demo
-
-# Run the Embedded / MCU (#![no_std] XIP BIRC VM) 4-way equivalence & quiescent OTA hot-swap demo:
 cargo run -- embed demo
-
-# Benchmark and verify 3-way equivalence (RVSDG interpreter == BIRC VM == LLVM 18 ELF):
 cargo run -- bench-backends
-
-# Compile hello_loop to a standalone native ELF binary and run it:
 cargo run -- compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
 
-# Run the full workspace test suite (551 tests across core unit, v0.1-v0.14.1, Cloud, Concurrency, package/git/project/diff, and #![no_std] Embedded):
+# Run the full workspace test suite (803 tests across 62 integration test suites + unit tests):
 cargo test --workspace
 ```
 
-Running `cargo run -- demo` produces:
+Running `binaric demo` produces:
 
 ```text
 BLAKE3: d667dd966a89e13a4a5427f5e319dc4d2f4ee642c126839da185b76592efa813
@@ -68,31 +80,68 @@ sum_to_n                213       1242       16688           PASS
 handle_request          228        816       16784           PASS
 ```
 
+---
+
+## Open Fine-Tuned Models & GBNF Grammar
+
+Open-weights **Qwen2.5-Coder 7B & 14B** models fine-tuned on **`9,020` compiler-verified Binaric RVSDG rows** (`0` eval leakage) live under [**huggingface.co/CATCamp**](https://huggingface.co/CATCamp):
+
+- **GGUF exports + `binaric.gbnf` + Ollama Modelfiles:** [`CATCamp/binaric-qwen2.5-coder-gguf`](https://huggingface.co/CATCamp/binaric-qwen2.5-coder-gguf)
+- **Pure `bf16` LoRA adapters:** [`14B v3 LoRA`](https://huggingface.co/CATCamp/binaric-qwen2.5-coder-14b-v3-lora) · [`7B v3 LoRA`](https://huggingface.co/CATCamp/binaric-qwen2.5-coder-7b-v3-lora)
+- **Compiler-verified SFT dataset:** [`CATCamp/binaric-rvsdg-sft-v3`](https://huggingface.co/datasets/CATCamp/binaric-rvsdg-sft-v3)
+- **`llama.cpp` syntax grammar (synced against `binaric skill --inventory`):** [`grammars/binaric.gbnf`](grammars/binaric.gbnf)
+
+### Held-out 25-Task Benchmark (`+card, --retries 2`)
+
+| Model | Runtime / Size | 1st-shot Chk | Final Chk | Functional Test | Avg Att | Latency |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 7B Base | `bf16` | 3/25 (12%) | 5/25 (20%) | 4/25 (16%) | 2.68 | — |
+| 14B Base | `bf16` | 6/25 (24%) | 7/25 (28%) | 7/25 (28%) | 2.52 | — |
+| 7B v3 `Q4_K_M` | RTX 3060 · 4.4 GB | 22/25 (88%) | 24/25 (96%) | 21/25 (84%) | 1.16 | 2.37 s |
+| **7B v3 `Q8_0` + GBNF** | **RTX 3060 · 7.6 GB** | **21/25 (84%)** | **24/25 (96%)** | **22/25 (88%)** | **1.24** | **4.41 s** |
+| **14B v3 `Q4_K_M` + GBNF** | **RTX 3060 · 8.4 GB** | **24/25 (96%)** | **24/25 (96%)** | **22/25 (88%)** | **1.08** | **4.11 s** |
+| **14B v3 `bf16`** | **MI325X · 28 GB** | **23/25 (92%)** | **24/25 (96%)** | **23/25 (92%)** | **1.12** | — |
+
+```bash
+# Run locally with llama-server + grammars/binaric.gbnf
+hf download CATCamp/binaric-qwen2.5-coder-gguf \
+  binaric-qwen25-14b-v3-Q4_K_M.gguf binaric.gbnf --local-dir .
+llama-server -m binaric-qwen25-14b-v3-Q4_K_M.gguf -ngl 99 -c 4096 --port 8080
+
+# Or with Ollama
+hf download CATCamp/binaric-qwen2.5-coder-gguf \
+  binaric-qwen25-14b-v3-Q4_K_M.gguf Modelfile.14b-q4 --local-dir .
+ollama create binaric-14b -f Modelfile.14b-q4 && ollama run binaric-14b
+```
+
+---
+
 ### CLI Commands
 
-
-| Command                                                                          | What it does                                                                                                                                                                                                                 |
-| :-------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `binaric demo`                                                                   | Builds `hello_loop` solely via masked `Editor` ops, prints canonical S-expr + BLAKE3 digest, runs `n=0` and `n=3`.                                                                                                           |
-| `binaric check <file.sexpr> [--store <dir>] [--graph-json]`                        | Parses a typed S-expression (resolving `@name`/`#<prefix>` calls against store when present), enforces `⊢_commit`, canonicalizes, and prints S-expr + BLAKE3 hash (or `--graph-json` schema v1). |
-| `binaric run <file.sexpr\|file.bnr> ...`                                         | Magic-sniffs `.bnr` bundles vs `.sexpr` files; verifies & runs `.bnr` bundles in place with default-deny authority grants (`--fs-root`, `--allow-net`, `--allow-dns`, `--secret`, `--kv`, `--allow-http`, `--no-fastpath`), or runs `<file.sexpr> <n>` on the direct interpreter. |
-| `binaric replay <trace.json> [n]`                                                | Replays a serialized JSON `EditTrace` deterministically and optionally executes the committed program.                                                                                                                       |
-| `binaric step`                                                                   | Interactive JSON-line stepping loop emitting S-expr, open holes, open linear obligations, and `legal_sources`/`legal_ops` after every edit—ready to drop straight into an LLM tool-call loop.                                |
+| Command | What it does |
+| :--- | :--- |
+| `binaric demo` | Builds `hello_loop` solely via masked `Editor` ops, prints canonical S-expr + BLAKE3 digest, runs `n=0` and `n=3`. |
+| `binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...` | Parses a typed S-expression (resolving `@name`/`#<prefix>` calls against store when present), enforces `⊢_commit`, optionally verifies signature claims, and prints S-expr + BLAKE3 hash (or `--graph-json` schema v1). |
+| `binaric run <file.sexpr\|file.bnr> ...` | Magic-sniffs `.bnr` bundles vs `.sexpr` files; verifies & runs `.bnr` bundles in place with default-deny authority grants (`--fuel`, `--fs-root`, `--allow-net`, `--allow-dns`, `--allow-crypto`, `--allow-sched`, `--allow-keystore`, `--key-slot`, `--key-policy`, `--min-key-tier`, `--profile cnsa-2.0`, `--secret`, `--kv`, `--allow-http`, `--no-fastpath`), or runs `<file.sexpr>` with optional `(cap args)` arguments. |
+| `binaric replay <trace.json> [n]` | Replays a serialized JSON `EditTrace` deterministically and optionally executes the committed program. |
+| `binaric step` | Interactive JSON-line stepping loop emitting S-expr, open holes, open linear obligations, and `legal_sources`/`legal_ops` after every edit—ready to drop straight into an LLM tool-call loop. |
 | `binaric session <new\|from-demo\|show\|apply\|apply-batch\|inspect\|run\|help>` | Persistent stateful `Editor` sessions saved across invocations, including transactional symbolic/JSON `apply-batch`, `--compact` output, and `show --graph-json`. |
-| `binaric store <put\|list\|unbind\|rm\|show\|run\|propagate\|migrate\|upgrade-layout\|gc\|export\|import\|init-blake3\|demo-cloud\|help>` | Content-addressed `.bin`-first dev store (`HASH_FORMAT_VERSION = 3` + per-name `names/*.ref` layout v2), stdin `put -`, `show --graph-json`, selective/bulk propagation, `migrate`, `unbind`/`rm` (drop a name) + `gc [--dry-run] [--prune-history]` (reclaim unreachable objects), single-file `.bnr` bundle `export`/`import`, `init-blake3`, and cloud demo. |
-| `binaric diff <old> <new> [--format ...] [--sexpr] [--deny-effect-widening] [--store <dir>] [--git-store <path>]` | Semantic subgraph diff across git refs, `.bnr` bundles, stores, or individual subgraphs — including `.sexpr` projections and fail-on effect/cap widening. |
-| `binaric git <init\|textconv\|help>`                                            | `init` brings a store to layout v2 and wires idempotent `.gitignore`/`.gitattributes` + `diff.binaric.textconv`; `textconv` decodes `.bnr`/`.bin` blobs so git diffs read as `.sexpr`. |
-| `binaric project <check\|test\|build\|import-dir\|export-sexpr\|help>`          | Loads `binaric.json`, validates transitive closures and `birc`/`bundle`/`elf` targets against allow/deny effects, runs pure `RecordingHost` tests (interp == BIRC), and builds unsigned `.bnr`/`.birc`/ELF byte-reproducibly without signing or mutating `.binaric/`. |
-| `binaric pkg <record\|catalog-add\|catalog-export\|import-local\|search\|get\|status\|check-update\|help>` | Signed package & catalog lifecycle (`PACKAGE_FORMAT_v0.1.md`): author `record`, catalog `catalog-add`/`catalog-export`, HTTPS mirror fetch (`pkg get --id <bundle_id> --mirror <url>`), equivocation/fork detection, `served_by` provenance, and policy/effect gates. |
-| `binaric skill [--guide] [--inventory] [--stamp] [--effects <names>] [--write] [--check]` | Emits the compiler-verified LLM agent guide (`tools/skill/SKILL.md`) covering author/check/store/run/diff/package; `--write` refreshes the marked regions and `--check` fails on drift. |
-| `binaric bundle <verify\|inspect\|help>`                                         | Verifies untrusted `.bnr` bundles (header, hygiene, BLAKE3, bounded canonical decode + fixed point, link/DAG checks, closure, recomputed `IMPORTS`) or inspects roots, imports, sidecars, `--graph-json`, and `--sexpr` projections. |
-| `binaric bytecode <file.sexpr\|file.bnr\|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--run <args...>]` | Compiles a committed graph (`.sexpr`, `.bnr`, store target, or `demo`) into `BIRC` v1 bytecode and optionally executes it on the bytecode VM.                                                                                      |
-| `binaric emit-ll <file.sexpr\|file.bnr\|demo> [--root <name>] [--store <dir>] [--no-fastpath]` | Lowers a committed graph and its transitive callees (with hash-pinned fast-paths unless `--no-fastpath`) to LLVM 18 opaque-pointer IR.                                                                                                                   |
-| `binaric compile <file.sexpr\|file.bnr\|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]` | Lowers `.sexpr`, `.bnr` bundle, or store targets to LLVM 18 IR, links with the C99 capability/fast-path shim, and compiles via `clang -O2` to a native executable.                                                                                                               |
-| `binaric fastpaths`                                                              | Lists registered hash-pinned native fast-path subgraphs (`name`, BLAKE3 hash, signature, effects, C runtime symbol).                                                                                                |
-| `binaric bench-backends`                                                         | Compiles and cross-checks `hello_loop`, `sum_to_n`, and `handle_request` across RVSDG interpreter, `BIRC` VM, and native ELF.                                                                                                |
-| `binaric cloud <demo\|init-demo\|audit\|invoke\|serve\|help>`                    | Accepts store targets, `.sexpr`, or `.bnr` bundles directly (`--root`); produces transitive BLAKE3 CBOM audits with `--allow`/`--deny` policy gates, persistent `birc`/`interp` invoke, and the HTTP/1.1 Lambda micro-runner. |
-| `binaric embed <demo\|export\|help>`                                             | Compiles MCU control/filter subgraphs (`compute_duty`, `control_tick`, `sensor_filter`), verifies 4-way equivalence including `#![no_std]` XIP VM + quiescent OTA hot-swaps, and exports `.birc` firmware fixtures. |
+| `binaric store <put\|list\|unbind\|rm\|show\|run\|propagate\|migrate\|upgrade-layout\|gc\|export\|import\|init-blake3\|demo-cloud\|help>` | Content-addressed `.bin`-first dev store (`HASH_FORMAT_VERSION = 3` + per-name `names/*.ref` layout v2), stdin `put -`, `show --graph-json`, selective/bulk propagation, `migrate`, `unbind`/`rm` + `gc [--dry-run] [--prune-history]`, single-file `.bnr` bundle `export`/`import`, `init-blake3`, and cloud demo. |
+| `binaric diff <old> <new> [--format ...] [--sexpr] [--deny-effect-widening] [--store <dir>]` | Semantic subgraph diff across git refs, `.bnr` bundles, stores, or individual subgraphs — including `.sexpr` projections and fail-on effect/cap widening. |
+| `binaric git <init\|textconv\|help>` | `init` brings a store to layout v2 and wires idempotent `.gitignore`/`.gitattributes` + `diff.binaric.textconv`; `textconv` decodes `.bnr`/`.bin` blobs so git diffs read as `.sexpr`. |
+| `binaric project <check\|test\|build\|import-dir\|export-sexpr\|help>` | Loads `binaric.json`, validates transitive closures and `birc`/`bundle`/`elf` targets against allow/deny effects, runs pure `RecordingHost` tests (incl. `cli_args`), and builds unsigned `.bnr`/`.birc`/ELF byte-reproducibly without signing or mutating `.binaric/`. |
+| `binaric pkg <record\|catalog-add\|catalog-export\|import-local\|search\|pin\|get\|sync\|status\|check-update\|help>` | Signed package & Canon catalog lifecycle (`PACKAGE_FORMAT_v0.1.md`): `search` defaults to the Canon directory index, `pin`/`get`/`sync` manage multi-package consumption without overwriting names, plus equivocation/fork detection and `served_by` provenance. |
+| `binaric key <create\|info\|attest\|help>` | Pure-Rust TPM 2.0 sealed-key management (no `libtss2`): generate or `--import` `.btpm` blobs bound to PCRs and/or `--auth` passphrases, inspect offline, and attest hardware status (`ok`, `pcr-mismatch`, `srk-mismatch`, `auth-fail`, `da-lockout`). |
+| `binaric ota <sign\|verify>` | Sign and verify `BOTA` firmware update envelopes (`ML-DSA-87` / `Ed25519`) for `#![no_std]` `OtaSlotManager` targets. |
+| `binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check]` | Emits the compiler-verified LLM agent guide (`tools/skill/SKILL.md`), tiered `--compact` / `--op` / `--topic` reference cards, and machine-readable op inventory; `--write` refreshes marked regions and `--check` fails on drift. |
+| `binaric bundle <keygen\|sign\|verify\|inspect\|help>` | Key generation (`ml-dsa-87` default, `ed25519` optional), signing, fail-closed verification of untrusted `.bnr` bundles, and inspection (`--graph-json`, `--sexpr`, roots, imports, sidecars). |
+| `binaric bytecode <file.sexpr\|file.bnr\|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]` | Compiles a committed graph (`.sexpr`, `.bnr`, store target, or `demo`) into `BIRC` v1 bytecode and optionally executes it on the bytecode VM. |
+| `binaric emit-ll <file.sexpr\|file.bnr\|demo> [--root <name>] [--store <dir>] [--no-fastpath]` | Lowers a committed graph and its transitive callees (with hash-pinned fast-paths unless `--no-fastpath`) to LLVM 18 opaque-pointer IR. |
+| `binaric compile <file.sexpr\|file.bnr\|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]` | Lowers `.sexpr`, `.bnr` bundle, or store targets to LLVM 18 IR, links with the C99 capability/fast-path shim (and `libbinaric_crypto_rt.a` when crypto/TLS/gzip ops are used), and compiles via `clang -O2` to a native executable. |
+| `binaric fastpaths` | Lists registered hash-pinned native fast-path subgraphs (`name`, BLAKE3 hash, signature, effects, C runtime symbol). |
+| `binaric bench-backends` | Compiles and cross-checks `hello_loop`, `sum_to_n`, and `handle_request` across RVSDG interpreter, `BIRC` VM, and native ELF. |
+| `binaric cloud <demo\|init-demo\|audit\|invoke\|serve\|help>` | Accepts store targets, `.sexpr`, or `.bnr` bundles directly (`--root`); produces transitive BLAKE3 CBOM audits with `--allow`/`--deny` policy gates, persistent `birc`/`interp` invoke, and the HTTP/1.1 Lambda micro-runner. |
+| `binaric embed <demo\|export\|help>` | Compiles MCU control/filter subgraphs (`compute_duty`, `control_tick`, `sensor_filter`), verifies 4-way equivalence including `#![no_std]` XIP VM + quiescent OTA hot-swaps, and exports `.birc` firmware fixtures. |
 
 
 ---
@@ -112,6 +161,7 @@ Full reproducible methodology, raw JSON outputs, and comparative tables against 
 - **Live Controlled LLM Trials (`v0.2`–`v0.4`):**
   - **Core & Store Refactor (`v0.3-alpha`, `100% PASS`):** Fast-tier subagents achieved **`0` edit rejections** in graph sessions, **43%–60% fewer tool calls** (`8` vs `14` Rust / `20` Python) in the 10-handler store refactor, and with `apply-batch` + `--compact` cut greenfield session `WorkTok` by **`48.9%`** (`35.6K -> 18.2K`) while matching Rust/Python's **5 turns** (`12.0s`) on Trial B's surgical capability edit.
   - **Real-World Cloud Lambda LLM Benchmark (`v0.3` -> `v0.4`, 20 runs across 2 model tiers, `100% PASS`):** Across Trial D (`api_handler` dual-key rotation + `429`), Trial E (`12`-Lambda fleet isolation), and Trial F (greenfield `webhook_gate`), `v0.4` (`not`/`and`/`or`, auto-capturing `if` sugar, `@name` calls, `@prev`) drove `fast_tier` IR/verify errors to **`0`**, cut output tokens by **`23.0%–37.2%`** and Trial D `WorkTok` by **`-35.1%`** (`42.1K -> 27.3K`), while cutting `fast_tier` fleet tool calls by **~30%–36%** vs Node/Python and booting the resulting Lambdas **21x–31x faster** at **`3.6 MB` RSS**.
+  - **Tiered Skill & Sugar Trials (`v0.20`–`v0.20b`, 45-sandbox suites):** Compact skill cards, repeatable `--op` / `--topic`, surface sugar, and sharper diagnostics — full tables in [`BENCHMARKS.md` §5.7–5.8](BENCHMARKS.md).
 
 ---
 
@@ -163,11 +213,16 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - [BEDROCK_CONTRACTS.md](BEDROCK_CONTRACTS.md) — Harmonized `v0.5`–`v0.7` Bedrock contracts (`Bytes`, bitwise primitives, `Preserve` Tier-0 contracts, and `v0.6` design queue)
 - [BUNDLE_v0.1.md](BUNDLE_v0.1.md) — Harmonized single-file `.bnr` bundle format specification (`ROOTS`, `INDEX`, `OBJECTS`, `IMPORTS`, ancillary sidecars, and fail-closed verification steps)
 - [PACKAGE_FORMAT_v0.1.md](PACKAGE_FORMAT_v0.1.md) — Signed package & catalog wire format (`record.pkg.json`, catalog snapshots, HTTPS mirror layout, `served_by` provenance) backing `binaric pkg`
+- [SEALED_KEYS_v0.19.md](SEALED_KEYS_v0.19.md) — Design spec for `Cap<KeyStore>`, CNSA 2.0 primitives, and pure-Rust TPM 2.0 sealed keys
+- [LIBRARY_COOKBOOK.md](LIBRARY_COOKBOOK.md) — Idioms and packaging checklist for pure Binaric Canon libraries
 - [GRAPH_JSON_v1.md](GRAPH_JSON_v1.md) — Canonical `--graph-json` (`schema_version = 1`) export contract for the RVSDG visualizer / IDE (`tools/viewer/`)
+- [`grammars/binaric.gbnf`](grammars/binaric.gbnf) — `llama.cpp` GBNF syntax grammar for bare and ```` ```sexpr ````-fenced Binaric programs (sync-tested against `binaric skill --inventory`)
 - [BENCHMARKS.md](BENCHMARKS.md) — Reproducible benchmarks across systems performance, refactor scaling, live HTTP Cloud Functions, Cloud Lambda LLM coding trials, and Embedded RV32 QEMU execution
 - [`benchmarks/`](benchmarks/) — Benchmark harness scripts (`run_systems_bench.py`, `run_lambda_bench.py`, `run_refactor_scaling.py`, `run_embed_bench.py`, `run_buf_bench.py`, `setup_llm_sandboxes.py`, `parse_transcripts.py`, `setup_lambda_llm_sandboxes.py`, `eval_lambda_llm_trials.py`) and JSON results ([`benchmarks/results/`](benchmarks/results/))
 - [`crates/binaric-embed/`](crates/binaric-embed/src/lib.rs) — Zero-dependency `#![no_std]` XIP `BIRC` v1 VM and capability-safe `OtaSlotManager` for microcontrollers
-- [`firmware/`](firmware/) — Bare-metal RISC-V32 QEMU Rust firmware (`rv32-qemu` + `vm_size_probe`) and freestanding native C (`-Os`) baseline (`c-baseline`)
+- [`crates/binaric-crypto-rt/`](crates/binaric-crypto-rt/) — Post-quantum & CNSA 2.0 crypto runtime (`ML-DSA-87`, `ML-KEM-1024`, `Ed25519`, `ECDSA P-384`, `AES-256-GCM`, `SHA-256/384/512`, `HMAC`, `HKDF`, gzip, and pure-Rust TPM 2.0 `KeyProvider`)
+- [`crates/binaric-runtime/`](crates/binaric-runtime/) — Portable standalone `.bnr` / `.birc` runtime binary
+- [`firmware/`](firmware/) — Bare-metal RISC-V32 QEMU Rust firmware (`rv32-qemu` + `vm_size_probe`), freestanding native C (`-Os`) baseline (`c-baseline`), and ESP32-S3 Xtensa firmware (`esp32s3`)
 - [`src/ir.rs`](src/ir.rs) — RVSDG IR, types, `EffectMask`, `NodeBlueprint`, and region locality primitives
 - [`src/check.rs`](src/check.rs) — `check_edit` and `check_commit` verifiers
 - [`src/hash.rs`](src/hash.rs) — Intra-region DCE, fixed-point CSE, port-ordered Kahn's sort, BLAKE3 hashing, and bounded `decode_canonical_bytes` / `decode_and_verify_canonical`
@@ -231,7 +286,10 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - **Phase 15 — `v0.12` Shared Receive Queues `rx_dup` (`done`):** Receiver-side mirror of `tx_dup` (`rx_dup`, `rx_dup_F`) with reference-counted FIFO unicast delivery and per-channel deadlock counts.
 - **Phase 16 — `v0.13` Parametric Typed Channels `Tx<T>` / `Rx<T>` (`done`):** Recursive `ResourceId::{TxT,RxT}(Box<Type>)` and `HASH_FORMAT_VERSION = 3` (`"binaric-rvsdg-v0.13"`), `NodeKind::ChanTyped` (BIRC op `35`, `(cap (tx_t T))` / `(cap (rx_t T))` / `(typed <op> <T> ...)`), recursive `CapLaw` multiset over arbitrary linear/copy `Sum`s, Cloud CBOM + `IMPORTS` tracking, and `Editor`/`batch`/`graph_json` parity (`phase23`).
 - **Phase 17 — `v0.14` / `v0.14.1` Async on the Device & Interrupt Wakeup (`done`):** Explicit `FrameStack` resumable `#![no_std]` VM (`phase21`), in-VM cooperative tasks/channels/timers with slice compacting collector and deadlock detection (`phase23`–`phase23b`), typed hardware event watchers (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, `chan_send_after_t`, `phase24`–`phase24b`), no `Pending<T>`, verified on ESP32-S3 silicon (`events_loop`) with `waiti` interrupt wakeup at 6 wakes/min idle (`phase25`).
-- **Phase 18 — `v0.15+` Next (`next`):** Opt-in ESP32 light sleep, ~~signed package catalog & fetch (`PACKAGE-PLAN.md`)~~ **done** (`binaric pkg`, `PACKAGE_FORMAT_v0.1.md`) alongside store layout v2 + `gc`/`unbind`, `binaric git init|textconv`, `binaric diff`, and `binaric project`; remaining: SLH-DSA / ML-KEM, synthetic verified `EditTrace` fine-tuning corpus, DWARF native crash provenance, and native hierarchical graph models.
+- **Phase 18 — `v0.15`–`v0.18` HTTP, CLI & Canon Ecosystem (`done`):** Total `/2` destructors (`v0.15`), `fs_stat/2` mtime + `conn_peer_addr` + pure `gzip_compress`/`gzip_decompress` (`v0.16`), `conn_set_timeouts` (`v0.17`), `(cap args)` on native ELFs + `cli_args` in `project test` (`v0.18`), store layout v2 + `gc`/`unbind`, `binaric git init|textconv`, `binaric diff`, `binaric project`, signed package catalog (`binaric pkg`), `pkg pin`/`sync`, and Canon directory search by default.
+- **Phase 19 — `v0.19a`–`v0.19e` CNSA 2.0 & Pure-Rust TPM 2.0 Sealed Keys (`done`):** `SHA-384/512`, `HMAC-SHA384/512`, `ML-KEM-1024`, sealed `HKDF`, `Cap<KeyStore>`, `key_open_*`/`key_release_*/2`, `--profile cnsa-2.0`, `binaric key create|info|attest`, salted TPM 2.0 parameter encryption with SRK pinning, and DA-protected `authValue` / PCR policies with zero `libtss2`.
+- **Phase 20 — `v0.20` ECDSA P-384, Hardening, Models & Live Dogfood (`done`):** Narrow `ECDSA P-384` + sealed-key `tls_accept_with_key` (`v0.20a`), tiered `binaric skill --compact/--op/--topic` + surface sugar + sharper diagnostics (`v0.20b`), hardened `binaric-embed` (`read_type` depth bound, signature-before-validate OTA, O(1) linearity bitmask, `no_std` SHA-256 structural hashes, iterative `reclaim_slot`, backward-branch fuel lockstep — `#7–#10`), [`grammars/binaric.gbnf`](grammars/binaric.gbnf) + inventory sync test, open fine-tuned Qwen2.5-Coder 7B & 14B models ([`CATCamp`](https://huggingface.co/CATCamp)), and [`bhttpd`](https://github.com/lpreimesberger/bhttpd) serving [binariccanon.com](https://binariccanon.com/).
+- **Next (`v0.21+`):** Signed messaging envelope (`binaric-msg-v1`, [#2](https://github.com/lpreimesberger/Binaric/issues/2)), hash-exact Canon cell retractions ([#11](https://github.com/lpreimesberger/Binaric/issues/11)), third-party signed advisories with executable witnesses ([#13](https://github.com/lpreimesberger/Binaric/issues/13)), ML-KEM-1024 private vulnerability disclosure ([#14](https://github.com/lpreimesberger/Binaric/issues/14)), opt-in ESP32 light sleep, DWARF native crash provenance, and native hierarchical graph models.
 
 ---
 

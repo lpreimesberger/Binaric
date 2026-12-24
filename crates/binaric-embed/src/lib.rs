@@ -153,10 +153,13 @@ pub fn is_short_name(name: &str) -> bool {
 pub const MAX_INSTRS: usize = 512;
 pub const MAX_STRS: usize = 32;
 pub const MAX_BYTES: usize = 32;
-pub const MAX_CALLS: usize = 8;
+/// Call targets one image may name. The `wide-calls` feature doubles this and the next two: UI
+/// toolkits pass a buffer, a clip rect, a box and colours to every cell. It makes an `XipImage`
+/// about 2 KB larger.
+pub const MAX_CALLS: usize = if cfg!(feature = "wide-calls") { 16 } else { 8 };
 pub const MAX_ARGS: usize = 16;
-pub const MAX_CALL_ARGS: usize = 8;
-pub const MAX_CALL_DEPTH: usize = 8;
+pub const MAX_CALL_ARGS: usize = if cfg!(feature = "wide-calls") { 16 } else { 8 };
+pub const MAX_CALL_DEPTH: usize = if cfg!(feature = "wide-calls") { 16 } else { 8 };
 pub const MAX_SUMS: usize = 16;
 pub const MAX_SUM_VARIANTS: usize = 4;
 pub const MAX_SUM_FIELDS: usize = 4;

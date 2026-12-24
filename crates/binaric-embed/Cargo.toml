@@ -7,6 +7,8 @@ description = "Zero-alloc #![no_std] XIP BIRC bytecode VM and capability-safe OT
 
 [features]
 default = []
+# 16 call arguments, call targets and nested calls instead of 8, for boards with RAM to spare.
+wide-calls = []
 # Signed OTA (`BOTA`) verification. Without these the crate has no dependencies, and a signed
 # update with that algorithm is `EmbedError::SigAlgUnsupported`.
 ota-mldsa87 = ["dep:fips204"]

@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace]
-members = [".", "crates/binaric-embed", "crates/binaric-crypto-rt", "crates/binaric-runtime"]
+members = [".", "crates/binaric-embed", "crates/binaric-crypto-rt", "crates/binaric-runtime", "crates/binaric-ui"]
 exclude = ["firmware/rv32-qemu"]
 
 [dependencies]

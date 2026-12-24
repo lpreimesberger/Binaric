@@ -1486,32 +1486,10 @@ fn verify_bundle_trust(
     require_signed: bool,
     strict: bool,
 ) -> Result<Vec<VerifiedSignature>, String> {
-    if bundle.has_invalid_signature() {
-        return Err(
-            "untrusted or invalid bundle signature: bundle contains an invalid signature"
-                .to_string(),
-        );
-    }
-    if bundle.has_invalid_provenance() {
-        return Err(
-            "untrusted or invalid bundle signature: bundle contains an invalid package provenance signature"
-                .to_string(),
-        );
-    }
+    // Invalid signatures are reported before a bad `--trust` file.
+    reject_invalid_bundle_signatures(bundle)?;
     let trusted = load_trusted_keys(trust_paths)?;
-    if !trusted.is_empty() || require_signed || strict {
-        let matched = bundle
-            .verify_against_trusted(&trusted)
-            .map_err(|e| e.to_string())?;
-        if strict {
-            bundle
-                .verify_provenance_strict(&trusted)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(matched)
-    } else {
-        Ok(bundle.verified_signers().into_iter().cloned().collect())
-    }
+    bundle.enforce_trust(&trusted, require_signed, strict)
 }
 
 fn reject_invalid_bundle_signatures(bundle: &Bundle) -> Result<(), String> {

@@ -1,0 +1,11 @@
+//! `binaric-ui`: the window shell for Binaric display-list UI apps (UI_BEDROCK_v0.21.md).
+//!
+//! [`app`] loads and verifies a program and applies the default-deny grant policy,
+//! [`render`] draws BUI1 frames with tiny-skia and cosmic-text, [`headless`] runs an app
+//! against scripted [`events`] without a display, and [`live`] runs it in a winit window.
+
+pub mod app;
+pub mod events;
+pub mod headless;
+pub mod live;
+pub mod render;

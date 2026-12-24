@@ -1,0 +1,26 @@
+# binaric-ui
+
+The window shell for Binaric display-list UI apps. An app gets one linear capability,
+`(cap window)`: it can draw into its window and read that window's events. No filesystem,
+network, environment or process access is granted, and an app that asks for any is refused.
+
+```
+binaric-ui run app.sexpr
+binaric-ui run app.bnr --require-signed --trust author.bpub.json
+binaric-ui run app.sexpr --screenshot out.png --events events.json   # no display needed
+```
+
+The CLI, the events format, fonts and threading are specified in section 8 of
+[`UI_BEDROCK_v0.21.md`](../../UI_BEDROCK_v0.21.md).
+
+No C libraries are needed to build. On Linux the X11, Wayland and xkbcommon libraries are
+loaded at run time, and only to open a window.
+
+## Fonts
+
+`fonts/` holds subsets of DejaVu Sans, Sans Bold and Sans Mono 2.37, renamed `Binaric UI Sans`
+and `Binaric UI Mono` so installed copies cannot shadow them. They cover Latin (with
+Extended-A), Greek, basic Cyrillic, punctuation, currency, arrows, math operators, box drawing
+and common symbols; other characters come from system fonts, if there are any. Their license
+(Bitstream Vera, with the DejaVu changes in the public domain) is in
+[`fonts/LICENSE-DejaVu.txt`](fonts/LICENSE-DejaVu.txt). `fonts/subset.py` regenerates them.

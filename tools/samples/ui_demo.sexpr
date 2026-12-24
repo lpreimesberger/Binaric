@@ -1,0 +1,201 @@
+; Binaric UI demo: a counter dashboard with ZERO ambient authority.
+;
+; The only thing this program can touch is the one window it is handed. It declares
+; the effect [ui] and nothing else: no filesystem, network, environment, process or
+; stdout. The window capability is linear; it goes in, is threaded through every
+; call, and comes back out.
+;
+;   binaric run    tools/samples/ui_demo.sexpr    (headless: one frame, then close)
+;   binaric-ui run tools/samples/ui_demo.sexpr    (a real window)
+;
+; Controls: click -1 / +1 / Reset; keys + or = (up), - (down), r (reset), Esc (quit).
+;
+; LAYOUT (logical pixels; tests rely on these numbers)
+;   card      480 x 360, centred: card_x = max(0, (w-480)/2), card_y = max(0, (h-360)/2)
+;   buttons   128 x 52 at y = card_y+236
+;             x = card_x+24 (-1), card_x+176 (+1), card_x+328 (Reset)
+;   centres   (card_x+88, card_y+262) (card_x+240, ..) (card_x+392, ..)
+;             at 960x640: (328,402) (480,402) (632,402)
+;
+; BUI1 NOTES (UI_BEDROCK_v0.21.md section 4). Everything is little-endian, so the
+; colour 0xRRGGBBAA is written AA BB GG RR, and the i32 480 is e0010000.
+; Coordinates here are never negative and stay below 65536, so an i32 is its two
+; low bytes followed by 0000.
+;
+; One theta iteration = one frame + one event, so the loop costs 1 fuel per event.
+; A long interactive session therefore wants an unlimited (or large) fuel budget.
+(program [ui] ((%win (cap window))) -> ((cap window))
+
+  ; ---- One-time setup ----------------------------------------------------------
+  ((%w1 %title_ok %title_err) (bedrock ui_set_title %win "Binaric UI demo"))
+  ((%w2 %w0 %h0 %scale) (bedrock ui_size %w1))
+
+  ; Fixed strings are measured once; the loop sees the sizes as invariants.
+  (%title (const str "Binaric UI — 0 Ambient Authority"))
+  (%sub (const str "granted: (cap window)   effects: [ui]"))
+  (%foot (const str "no fs - no net - no env - no proc"))
+  (%lbl_dec (const str "-1"))
+  (%lbl_inc (const str "+1"))
+  (%lbl_rst (const str "Reset"))
+  ((%w3 %title_w %title_h) (bedrock ui_measure_text %w2 0 22 0 %title))
+  ((%w4 %sub_w %sub_h) (bedrock ui_measure_text %w3 1 13 0 %sub))
+  ((%w5 %foot_w %foot_h) (bedrock ui_measure_text %w4 1 12 0 %foot))
+  ((%w6 %dec_w %lbl_h) (bedrock ui_measure_text %w5 0 20 0 %lbl_dec))
+  ((%w7 %inc_w %inc_h) (bedrock ui_measure_text %w6 0 20 0 %lbl_inc))
+  ((%w8 %rst_w %rst_h) (bedrock ui_measure_text %w7 0 20 0 %lbl_rst))
+
+  ; The part of each fixed DrawText that follows x and y:
+  ;   max_w i32 = 0, font u16, size u16, rgba u32, len u16, UTF-8 bytes.
+  (%title_tail (prim bytes_concat #x"00000000" #x"0000" #x"1600" #x"fff2e9e6"
+    (prim bytes_of_u8 (prim bytes_len (prim str_as_bytes %title))) #x"00" (prim str_as_bytes %title)))
+  (%sub_tail (prim bytes_concat #x"00000000" #x"0100" #x"0d00" #x"ffa6918a"
+    (prim bytes_of_u8 (prim bytes_len (prim str_as_bytes %sub))) #x"00" (prim str_as_bytes %sub)))
+  (%foot_tail (prim bytes_concat #x"00000000" #x"0100" #x"0c00" #x"ffa6918a"
+    (prim bytes_of_u8 (prim bytes_len (prim str_as_bytes %foot))) #x"00" (prim str_as_bytes %foot)))
+  (%dec_tail (prim bytes_concat #x"00000000" #x"0000" #x"1400" #x"ffffffff" #x"0200" (prim str_as_bytes %lbl_dec)))
+  (%inc_tail (prim bytes_concat #x"00000000" #x"0000" #x"1400" #x"ffffffff" #x"0200" (prim str_as_bytes %lbl_inc)))
+  (%rst_tail (prim bytes_concat #x"00000000" #x"0000" #x"1400" #x"ffffffff" #x"0500" (prim str_as_bytes %lbl_rst)))
+
+  ; ---- Event loop: state is (window, count, mouse x, mouse y, width, height) ----
+  ((%win_end %n_end %mx_end %my_end %w_end %h_end)
+    (theta ((%s (cap window) %w8) (%n i64 0) (%mx i64 -1) (%my i64 -1) (%w i64 %w0) (%h i64 %h0))
+
+      ; -- Layout for the current window size -----------------------------------
+      (%raw_x (prim shr_s (prim sub %w 480) 1))
+      (%raw_y (prim shr_s (prim sub %h 360) 1))
+      (%cx (select (prim lt %raw_x 0) 0 %raw_x))
+      (%cy (select (prim lt %raw_y 0) 0 %raw_y))
+      (%by (prim add %cy 236))            ; button row top
+      (%bx_dec (prim add %cx 24))
+      (%bx_inc (prim add %cx 176))
+      (%bx_rst (prim add %cx 328))
+
+      ; -- Hover: derived from the mouse, so it stays right after a resize ------
+      (%in_row (prim and (prim not (prim lt %my %by)) (prim lt %my (prim add %by 52))))
+      (%over_dec (prim and %in_row
+        (prim and (prim not (prim lt %mx %bx_dec)) (prim lt %mx (prim add %bx_dec 128)))))
+      (%over_inc (prim and %in_row
+        (prim and (prim not (prim lt %mx %bx_inc)) (prim lt %mx (prim add %bx_inc 128)))))
+      (%over_rst (prim and %in_row
+        (prim and (prim not (prim lt %mx %bx_rst)) (prim lt %mx (prim add %bx_rst 128)))))
+
+      ; -- Text positions: centre = left + (box - text) / 2 ---------------------
+      (%count_str (prim i64_to_str %n))
+      ((%w_m %count_w %count_h) (bedrock ui_measure_text %s 1 72 0 %count_str))
+      (%title_x (prim add %cx (prim shr_s (prim sub 480 %title_w) 1)))
+      (%sub_x (prim add %cx (prim shr_s (prim sub 480 %sub_w) 1)))
+      (%count_x (prim add %cx (prim shr_s (prim sub 480 %count_w) 1)))
+      (%foot_x (prim add %cx (prim shr_s (prim sub 480 %foot_w) 1)))
+      (%dec_x (prim add %bx_dec (prim shr_s (prim sub 128 %dec_w) 1)))
+      (%inc_x (prim add %bx_inc (prim shr_s (prim sub 128 %inc_w) 1)))
+      (%rst_x (prim add %bx_rst (prim shr_s (prim sub 128 %rst_w) 1)))
+      (%lbl_y (prim add %by (prim shr_s (prim sub 52 %lbl_h) 1)))
+
+      ; -- Encode every coordinate as a little-endian i32 -----------------------
+      (%cx4 (prim bytes_concat (prim bytes_of_u8 %cx) (prim bytes_of_u8 (prim shr_u %cx 8)) #x"0000"))
+      (%cy4 (prim bytes_concat (prim bytes_of_u8 %cy) (prim bytes_of_u8 (prim shr_u %cy 8)) #x"0000"))
+      (%shadow_y (prim add %cy 6))
+      (%shadow_y4 (prim bytes_concat (prim bytes_of_u8 %shadow_y) (prim bytes_of_u8 (prim shr_u %shadow_y 8)) #x"0000"))
+      (%rule_x0 (prim add %cx 24))
+      (%rule_x0_4 (prim bytes_concat (prim bytes_of_u8 %rule_x0) (prim bytes_of_u8 (prim shr_u %rule_x0 8)) #x"0000"))
+      (%rule_x1 (prim add %cx 456))
+      (%rule_x1_4 (prim bytes_concat (prim bytes_of_u8 %rule_x1) (prim bytes_of_u8 (prim shr_u %rule_x1 8)) #x"0000"))
+      (%rule_y (prim add %cy 64))
+      (%rule_y4 (prim bytes_concat (prim bytes_of_u8 %rule_y) (prim bytes_of_u8 (prim shr_u %rule_y 8)) #x"0000"))
+      (%title_x4 (prim bytes_concat (prim bytes_of_u8 %title_x) (prim bytes_of_u8 (prim shr_u %title_x 8)) #x"0000"))
+      (%title_y (prim add %cy 24))
+      (%title_y4 (prim bytes_concat (prim bytes_of_u8 %title_y) (prim bytes_of_u8 (prim shr_u %title_y 8)) #x"0000"))
+      (%sub_x4 (prim bytes_concat (prim bytes_of_u8 %sub_x) (prim bytes_of_u8 (prim shr_u %sub_x 8)) #x"0000"))
+      (%sub_y (prim add %cy 80))
+      (%sub_y4 (prim bytes_concat (prim bytes_of_u8 %sub_y) (prim bytes_of_u8 (prim shr_u %sub_y 8)) #x"0000"))
+      (%count_x4 (prim bytes_concat (prim bytes_of_u8 %count_x) (prim bytes_of_u8 (prim shr_u %count_x 8)) #x"0000"))
+      (%count_y (prim add %cy 120))
+      (%count_y4 (prim bytes_concat (prim bytes_of_u8 %count_y) (prim bytes_of_u8 (prim shr_u %count_y 8)) #x"0000"))
+      (%by4 (prim bytes_concat (prim bytes_of_u8 %by) (prim bytes_of_u8 (prim shr_u %by 8)) #x"0000"))
+      (%bx_dec4 (prim bytes_concat (prim bytes_of_u8 %bx_dec) (prim bytes_of_u8 (prim shr_u %bx_dec 8)) #x"0000"))
+      (%bx_inc4 (prim bytes_concat (prim bytes_of_u8 %bx_inc) (prim bytes_of_u8 (prim shr_u %bx_inc 8)) #x"0000"))
+      (%bx_rst4 (prim bytes_concat (prim bytes_of_u8 %bx_rst) (prim bytes_of_u8 (prim shr_u %bx_rst 8)) #x"0000"))
+      (%dec_x4 (prim bytes_concat (prim bytes_of_u8 %dec_x) (prim bytes_of_u8 (prim shr_u %dec_x 8)) #x"0000"))
+      (%inc_x4 (prim bytes_concat (prim bytes_of_u8 %inc_x) (prim bytes_of_u8 (prim shr_u %inc_x 8)) #x"0000"))
+      (%rst_x4 (prim bytes_concat (prim bytes_of_u8 %rst_x) (prim bytes_of_u8 (prim shr_u %rst_x 8)) #x"0000"))
+      (%lbl_y4 (prim bytes_concat (prim bytes_of_u8 %lbl_y) (prim bytes_of_u8 (prim shr_u %lbl_y 8)) #x"0000"))
+      (%foot_x4 (prim bytes_concat (prim bytes_of_u8 %foot_x) (prim bytes_of_u8 (prim shr_u %foot_x 8)) #x"0000"))
+      (%foot_y (prim add %cy 320))
+      (%foot_y4 (prim bytes_concat (prim bytes_of_u8 %foot_y) (prim bytes_of_u8 (prim shr_u %foot_y 8)) #x"0000"))
+
+      ; -- Colours that react to hover ------------------------------------------
+      (%dec_fill (select %over_dec #x"ff63463d" #x"ff402f2a"))
+      (%inc_fill (select %over_inc #x"fff07753" #x"ffdb5b3b"))
+      (%rst_fill (select %over_rst #x"ff63463d" #x"ff402f2a"))
+      (%dec_edge (select %over_dec #x"ffff9c7c" #x"ff56403a"))
+      (%inc_edge (select %over_inc #x"ffff9c7c" #x"ff56403a"))
+      (%rst_edge (select %over_rst #x"ffff9c7c" #x"ff56403a"))
+
+      ; -- The frame --------------------------------------------------------------
+      ; 01 Clear, 02 FillRect (x y w h radius rgba), 03 StrokeRect (.. radius stroke rgba),
+      ; 04 Line (x0 y0 x1 y1 stroke rgba), 05 DrawText (x y max_w font size rgba len text)
+      (%backdrop (prim bytes_concat
+        #x"42554931"                                             ; "BUI1"
+        #x"01" #x"ff17110f"                                      ; dark background
+        #x"02" %cx4 %shadow_y4 #x"e001000068010000" #x"1000" #x"60000000"
+        #x"02" %cx4 %cy4 #x"e001000068010000" #x"1000" #x"ff271d1a"
+        #x"03" %cx4 %cy4 #x"e001000068010000" #x"1000" #x"0100" #x"ff44332e"
+        #x"04" %rule_x0_4 %rule_y4 %rule_x1_4 %rule_y4 #x"0200" #x"ff4db237"))
+      (%headings (prim bytes_concat
+        #x"05" %title_x4 %title_y4 %title_tail
+        #x"05" %sub_x4 %sub_y4 %sub_tail
+        #x"05" %foot_x4 %foot_y4 %foot_tail))
+      (%count_utf8 (prim str_as_bytes %count_str))
+      (%counter (prim bytes_concat
+        #x"05" %count_x4 %count_y4
+        #x"00000000" #x"0100" #x"4800" #x"ffffffff"              ; mono, 72 px, white
+        (prim bytes_of_u8 (prim bytes_len %count_utf8)) #x"00" %count_utf8))
+      (%buttons (prim bytes_concat
+        #x"02" %bx_dec4 %by4 #x"8000000034000000" #x"0a00" %dec_fill
+        #x"03" %bx_dec4 %by4 #x"8000000034000000" #x"0a00" #x"0100" %dec_edge
+        #x"05" %dec_x4 %lbl_y4 %dec_tail
+        #x"02" %bx_inc4 %by4 #x"8000000034000000" #x"0a00" %inc_fill
+        #x"03" %bx_inc4 %by4 #x"8000000034000000" #x"0a00" #x"0100" %inc_edge
+        #x"05" %inc_x4 %lbl_y4 %inc_tail
+        #x"02" %bx_rst4 %by4 #x"8000000034000000" #x"0a00" %rst_fill
+        #x"03" %bx_rst4 %by4 #x"8000000034000000" #x"0a00" #x"0100" %rst_edge
+        #x"05" %rst_x4 %lbl_y4 %rst_tail))
+      (%frame (prim bytes_concat %backdrop %headings %counter %buttons))
+      ((%w_p %shown %present_err) (bedrock ui_present %w_m %frame))
+
+      ; -- Wait for one event ---------------------------------------------------
+      ((%w_e %kind %a %b %c %key_name) (bedrock ui_poll_event %w_p -1))
+      (%is_close (prim eq %kind 1))
+      (%is_resize (prim eq %kind 2))
+      (%is_move (prim eq %kind 3))
+      (%is_down (prim eq %kind 4))
+      (%is_key (prim eq %kind 7))
+      ; kind 10 (redraw requested) needs no case: every iteration presents a frame.
+
+      ; A click hit-tests the event's own position against the frame just shown.
+      (%left_down (prim and %is_down (prim eq %c 1)))
+      (%click_row (prim and %left_down
+        (prim and (prim not (prim lt %b %by)) (prim lt %b (prim add %by 52)))))
+      (%click_dec (prim and %click_row
+        (prim and (prim not (prim lt %a %bx_dec)) (prim lt %a (prim add %bx_dec 128)))))
+      (%click_inc (prim and %click_row
+        (prim and (prim not (prim lt %a %bx_inc)) (prim lt %a (prim add %bx_inc 128)))))
+      (%click_rst (prim and %click_row
+        (prim and (prim not (prim lt %a %bx_rst)) (prim lt %a (prim add %bx_rst 128)))))
+
+      ; Key codes: '+' 43, '=' 61, '-' 45, 'r' 114, Escape 27.
+      (%do_inc (prim or %click_inc (prim and %is_key (prim or (prim eq %a 43) (prim eq %a 61)))))
+      (%do_dec (prim or %click_dec (prim and %is_key (prim eq %a 45))))
+      (%do_rst (prim or %click_rst (prim and %is_key (prim eq %a 114))))
+      (%quit (prim or %is_close (prim and %is_key (prim eq %a 27))))
+
+      (%step (select %do_inc 1 (select %do_dec -1 0)))
+      (%n1 (select %do_rst 0 (prim add %n %step)))
+      (%pointed (prim or %is_move %is_down))
+      (%mx1 (select %pointed %a %mx))
+      (%my1 (select %pointed %b %my))
+      (%w_next (select %is_resize %a %w))
+      (%h_next (select %is_resize %b %h))
+      (results (prim not %quit) %w_e %n1 %mx1 %my1 %w_next %h_next)))
+
+  (results %win_end))

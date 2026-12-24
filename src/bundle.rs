@@ -1187,6 +1187,42 @@ impl Bundle {
         Ok(matched)
     }
 
+    /// The trust gate of `binaric bundle run`, shared with other shells (binaric-ui): an
+    /// invalid signature or package provenance signature is always refused; with trusted
+    /// keys, `require_signed` or `strict`, a verified (and, given keys, trusted) signature is
+    /// required, and `strict` also checks provenance. Returns the signatures that counted.
+    pub fn enforce_trust(
+        &self,
+        trusted: &[TrustedPubKey],
+        require_signed: bool,
+        strict: bool,
+    ) -> Result<Vec<VerifiedSignature>, String> {
+        if self.has_invalid_signature() {
+            return Err(
+                "untrusted or invalid bundle signature: bundle contains an invalid signature"
+                    .to_string(),
+            );
+        }
+        if self.has_invalid_provenance() {
+            return Err(
+                "untrusted or invalid bundle signature: bundle contains an invalid package provenance signature"
+                    .to_string(),
+            );
+        }
+        if !trusted.is_empty() || require_signed || strict {
+            let matched = self
+                .verify_against_trusted(trusted)
+                .map_err(|e| e.to_string())?;
+            if strict {
+                self.verify_provenance_strict(trusted)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(matched)
+        } else {
+            Ok(self.verified_signers().into_iter().cloned().collect())
+        }
+    }
+
     pub fn sign_bundle_bytes(
         raw: &[u8],
         alg: u16,

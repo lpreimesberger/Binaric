@@ -1,0 +1,258 @@
+//! Loading, verifying and running a UI app. Verification is the `binaric` library's own:
+//! bundle decoding and trust (`Bundle::enforce_trust`) for `.bnr`, parse and check for
+//! `.sexpr`. This module adds only the shell's grant policy: `(cap window)` and nothing else.
+
+use std::path::{Path, PathBuf};
+
+use binaric::bundle::{
+    derive_root_imports, is_bundle_bytes, load_pubkey_file, Bundle, RootImports,
+};
+use binaric::bytecode::{compile_to_bytecode, vm_exec};
+use binaric::hash::{canonicalize_and_hash, CommittedProgram, HashError};
+use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, InterpError, SubgraphResolver};
+use binaric::ir::{EffectMask, ResourceId, SubgraphHash, Type};
+use binaric::os_host::OsHost;
+use binaric::sexpr::{parse_program_with_debug_info, CallTargetResolver};
+use binaric::store::Store;
+use binaric::ui::UiHost;
+
+/// Effect names by bit, for the banner and refusals.
+const EFFECT_NAMES: [(EffectMask, &str); 14] = [
+    (EffectMask::IO, "io"),
+    (EffectMask::KV, "kv"),
+    (EffectMask::SECRET, "secret"),
+    (EffectMask::CLOCK, "clock"),
+    (EffectMask::HTTP, "http"),
+    (EffectMask::FS, "fs"),
+    (EffectMask::NET, "net"),
+    (EffectMask::CRYPTO, "crypto"),
+    (EffectMask::HW, "hw"),
+    (EffectMask::RAW, "raw"),
+    (EffectMask::SCHED, "sched"),
+    (EffectMask::PROC, "proc"),
+    (EffectMask::ENV, "env"),
+    (EffectMask::UI, "ui"),
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Engine {
+    #[default]
+    Birc,
+    Interp,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Root of a multi-root bundle.
+    pub root: Option<String>,
+    /// Store that resolves the calls of a `.sexpr`; `./.binaric` is used if it exists.
+    pub store: Option<PathBuf>,
+    /// `.bpub.json` keys a bundle must be signed by.
+    pub trust: Vec<PathBuf>,
+    pub require_signed: bool,
+}
+
+enum Resolver {
+    Empty,
+    Store(Store),
+    Bundle(Box<Bundle>),
+}
+
+impl SubgraphResolver for Resolver {
+    fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
+        match self {
+            Resolver::Empty => EmptyResolver.resolve(hash),
+            Resolver::Store(s) => s.resolve(hash),
+            Resolver::Bundle(b) => b.resolve(hash),
+        }
+    }
+}
+
+/// A verified program that asks for nothing but `(cap window)`.
+pub struct App {
+    program: CommittedProgram,
+    resolver: Resolver,
+    effects: EffectMask,
+    entry_caps: Vec<String>,
+}
+
+impl App {
+    /// Loads and verifies `path` and applies the grant policy. Nothing has run when this
+    /// returns, and an app that wants more than a window is refused here.
+    pub fn load(path: &Path, opts: &LoadOptions) -> Result<App, String> {
+        let raw =
+            std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        let (program, resolver, imports) = if is_bundle_bytes(&raw) {
+            load_bundle(&raw, opts)?
+        } else {
+            load_sexpr(path, &raw, opts)?
+        };
+        let effects = imports.effects.union(program.program.declared_effects);
+        check_grants(&program, &imports.entry_caps, effects)?;
+        Ok(App {
+            program,
+            resolver,
+            effects,
+            entry_caps: imports.entry_caps,
+        })
+    }
+
+    /// What the app was granted, from its verified effects and entry capabilities.
+    pub fn banner(&self) -> String {
+        let absent: Vec<String> = [
+            (EffectMask::FS, "fs"),
+            (EffectMask::NET, "net"),
+            (EffectMask::ENV, "env"),
+            (EffectMask::PROC, "proc"),
+        ]
+        .iter()
+        .filter(|(mask, _)| !self.effects.contains(*mask))
+        .map(|(_, name)| format!("no {name}"))
+        .collect();
+        format!(
+            "[binaric-ui] effects=[{}] caps=[{}] ({})",
+            effect_names(self.effects).join(" "),
+            self.entry_caps.join(" "),
+            absent.join(", ")
+        )
+    }
+
+    /// Runs the app to completion against `ui` on the calling thread.
+    pub fn run(&self, engine: Engine, fuel: u64, ui: Box<dyn UiHost + Send>) -> Result<(), String> {
+        let mut host = OsHost::new().with_ui(ui);
+        let args = vec![HostArg::Cap(ResourceId::Window)];
+        match engine {
+            Engine::Birc => {
+                let image = compile_to_bytecode(&self.program);
+                vm_exec(&image, args, &mut host, &self.resolver, fuel)
+                    .map_err(|e| e.to_string())?;
+            }
+            Engine::Interp => {
+                exec_with_resolver(&self.program, args, &mut host, &self.resolver, fuel)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn effect_names(effects: EffectMask) -> Vec<&'static str> {
+    EFFECT_NAMES
+        .iter()
+        .filter(|(mask, _)| effects.contains(*mask))
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+fn check_grants(
+    program: &CommittedProgram,
+    entry_caps: &[String],
+    effects: EffectMask,
+) -> Result<(), String> {
+    const POLICY: &str = "binaric-ui grants only (cap window); v0.21a has no grant flags";
+    let extra_caps: Vec<String> = entry_caps
+        .iter()
+        .filter(|c| c.as_str() != "window")
+        .map(|c| format!("(cap {c})"))
+        .collect();
+    if !extra_caps.is_empty() {
+        return Err(format!(
+            "permission denied: this app requires {}; {POLICY}",
+            extra_caps.join(", ")
+        ));
+    }
+    let extra_effects: Vec<&str> = effect_names(effects)
+        .into_iter()
+        .filter(|name| *name != "ui")
+        .collect();
+    if !extra_effects.is_empty() {
+        return Err(format!(
+            "permission denied: this app declares effect(s) {}; {POLICY}",
+            extra_effects.join(", ")
+        ));
+    }
+    let args = &program
+        .program
+        .regions
+        .get(&program.program.body)
+        .ok_or_else(|| "missing body region".to_string())?
+        .args;
+    if args.as_slice() != [Type::Cap(ResourceId::Window)] {
+        return Err(format!(
+            "not a UI app: the entry must take exactly ((cap window)), it takes {} argument(s), {} of them (cap window)",
+            args.len(),
+            entry_caps.len()
+        ));
+    }
+    Ok(())
+}
+
+fn load_bundle(
+    raw: &[u8],
+    opts: &LoadOptions,
+) -> Result<(CommittedProgram, Resolver, RootImports), String> {
+    if opts.store.is_some() {
+        return Err(
+            "--store cannot be combined with a .bnr bundle (bundles are self-contained)"
+                .to_string(),
+        );
+    }
+    let bundle = Bundle::from_bytes(raw).map_err(|e| e.to_string())?;
+    let mut trusted = Vec::with_capacity(opts.trust.len());
+    for path in &opts.trust {
+        let key = load_pubkey_file(path).map_err(|e| e.to_string())?;
+        trusted.push(key.to_trusted().map_err(|e| e.to_string())?);
+    }
+    bundle.enforce_trust(&trusted, opts.require_signed, false)?;
+    let (_, program, imports) = bundle
+        .select_root(opts.root.as_deref())
+        .map_err(|e| e.to_string())?;
+    let (program, imports) = (program.clone(), imports.clone());
+    Ok((program, Resolver::Bundle(Box::new(bundle)), imports))
+}
+
+fn load_sexpr(
+    path: &Path,
+    raw: &[u8],
+    opts: &LoadOptions,
+) -> Result<(CommittedProgram, Resolver, RootImports), String> {
+    if opts.root.is_some() {
+        return Err("--root applies only to .bnr bundles, not .sexpr files".to_string());
+    }
+    // A source file carries no signature: never let a trust requirement pass silently.
+    if opts.require_signed || !opts.trust.is_empty() {
+        return Err("--trust and --require-signed apply only to .bnr bundles".to_string());
+    }
+    let src = std::str::from_utf8(raw).map_err(|e| {
+        format!(
+            "failed to read '{}' as UTF-8 S-expression: {e}",
+            path.display()
+        )
+    })?;
+    let store_dir = opts.store.clone().or_else(|| {
+        let default = Path::new(".binaric");
+        default.exists().then(|| default.to_path_buf())
+    });
+    let store = match store_dir {
+        Some(dir) => Some(Store::open(&dir).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let (program, names, locations) =
+        parse_program_with_debug_info(src, store.as_ref().map(|s| s as &dyn CallTargetResolver))
+            .map_err(|e| e.to_string())?;
+    let committed = canonicalize_and_hash(&program).map_err(|e| match e {
+        HashError::Check(ref ce) => binaric::check::format_check_error_with_debug(
+            &program,
+            ce,
+            Some(&names),
+            Some(&locations),
+        ),
+        other => other.to_string(),
+    })?;
+    let resolver = match store {
+        Some(store) => Resolver::Store(store),
+        None => Resolver::Empty,
+    };
+    let imports = derive_root_imports(&committed, &resolver)?;
+    Ok((committed, resolver, imports))
+}

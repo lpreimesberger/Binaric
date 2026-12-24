@@ -2,8 +2,8 @@
 
 A Binaric program draws and reads input through one linear capability, `(cap window)`, and five
 contracts. It describes each frame as data (a BUI1 display list); the host validates the data and
-draws it. Phase A (this document) is the language, engines and host interface. The window shell,
-`crates/binaric-ui`, is the next phase and is specified in section 8.
+draws it. Sections 1 to 7 are the language, engines and host interface; section 8 is the window
+shell, `crates/binaric-ui`.
 
 ## 1. Capability guarantees
 
@@ -155,31 +155,105 @@ The trait is called on the thread running the VM and is allowed to block: `poll_
 for the next event. `frame` is owned so it can be sent to another thread as is. `timeout_ms` is
 already `-1`, `0` or `1..=60000`, and `size_px` is already in range.
 
-## 8. Host shell architecture (contract for `crates/binaric-ui`)
+## 8. The host shell: `crates/binaric-ui`
 
-* **Threads.** winit's event loop owns the main thread and the window. The VM runs on a worker
-  thread (`vm_exec` of the bundle with `OsHost::with_ui`). They share only channels:
-  * main to worker: an `mpsc` channel of `UiEvent`. `poll_event` is `recv` (`-1`), `try_recv`
-    (`0`) or `recv_timeout`; a timeout is `UiEvent::NoEvent`; a disconnected channel is
-    `UiEvent::CloseRequested`.
-  * worker to main: commands (`present`, `set_title`) through an `EventLoopProxy`, which also
-    wakes the loop.
-  * `size` reads shared state the main thread updates on resize and scale changes (update it
-    before queueing `Resized`).
-  * `measure_text` runs on the worker against its own cosmic-text font system, the same fonts and
-    shaping as the renderer, so measurements match what is drawn.
-* **Rendering.** The main thread keeps the last presented frame and redraws it (tiny-skia into a
-  softbuffer surface) on expose and resize without involving the program. Coordinates are logical;
-  the renderer applies the scale factor. Bundle fonts so output does not depend on the system.
-* **Backpressure.** Bound the worker-to-main path to one pending frame (replace it, or block the
-  worker), so a program cannot queue frames without limit.
-* **Shutdown.** On window close, queue `CloseRequested` and keep answering it. The shell may exit
-  the process if the program has not returned after a grace period.
-* **Grants.** The shell grants `window` and nothing else by default. Other entry caps are granted
-  only by explicit flags, as `binaric-runtime` does; check the bundle's `imports.entry_caps` and
-  refuse an ungranted one by name.
-* **Capability banner.** Before and while the app runs, the shell shows what the bundle was
-  granted (`window`, plus any explicit grants), in an area the program's frames cannot paint.
-* **Headless.** `--screenshot <file.png>` runs without a display: an in-process `UiHost` with a
-  fixed size renders the last presented frame to the image, and `poll_event` reports
-  `CloseRequested` once the scripted events are used up.
+```
+binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
+  [--title <str>] [--width 960] [--height 640]
+  [--engine birc|interp] [--fuel <n|unlimited>]
+  [--trust <file.bpub.json>]... [--require-signed]
+  [--screenshot <out.png>] [--events <events.json>]
+```
+
+`--width` and `--height` are logical pixels, `1..=8192`. `--fuel` defaults to unlimited for a
+window and to 10000000 with `--screenshot`. The process exits 0 when the app returns and 1 on
+any refusal or error.
+
+### Loading and grants
+
+* A `.bnr` is verified by the `binaric` library as `binaric bundle run` verifies it: an invalid
+  signature is always refused, and `--trust` / `--require-signed` require a verified one
+  (`Bundle::enforce_trust`). A `.sexpr` is parsed and checked; `--store` (default `./.binaric`
+  if present) resolves its calls. `--trust` and `--require-signed` are refused for a `.sexpr`,
+  which carries no signature.
+* The shell grants `(cap window)` and nothing else, and v0.21a has no grant flags. Before
+  anything runs it refuses, by name, any other entry capability and any effect other than `ui`.
+  The entry must take exactly `((cap window))`: there are no value arguments.
+* **Capability banner.** Built from the verified effects and entry capabilities and printed to
+  stderr before the window opens:
+
+  ```
+  [binaric-ui] effects=[ui] caps=[window] (no fs, no net, no env, no proc)
+  ```
+
+  While the app runs, the title bar, which frames cannot paint, starts with
+  `[binaric-ui caps=window]`. A program title follows it, without control characters and cut to
+  200 characters.
+
+### Threads
+
+* winit's event loop owns the main thread and the window. The VM runs on a worker thread with
+  `OsHost::with_ui`. They share only:
+  * an event queue (mutex and condition variable), main to worker. `poll_event` blocks on it
+    for `-1`, does not for `0`, and otherwise waits up to the timeout, then reports
+    `NoEvent`. Consecutive pointer moves with the same buttons, resizes and redraw requests
+    are merged; beyond 1024 queued events the oldest is dropped.
+  * a mailbox holding the newest frame and title, worker to main, with an `EventLoopProxy`
+    wake-up. A frame not yet taken is replaced, so a program cannot queue frames.
+  * the logical size and scale, updated before `Resized` is queued.
+* `measure_text` runs on the worker with its own cosmic-text font system over the same font
+  database as the renderer.
+* The main thread keeps the last frame and redraws it on expose and resize without involving
+  the program.
+* **Events.** The program first sees a redraw request; each size or scale change sends
+  `Resized` then `RedrawRequested`. Wheel lines are 40 logical pixels. Text input comes from
+  key presses (not with Ctrl or Super held, though Ctrl+Alt counts as AltGr) and IME commits.
+* **Shutdown.** Closing the window drops it, queues `CloseRequested` and keeps answering it;
+  `ui_present` and `ui_set_title` then report `32` `EPIPE`. A program that has not returned 5
+  seconds later is killed with its process and exit status 1.
+
+### Rendering
+
+tiny-skia draws into an opaque RGBA8 buffer of the window's device size, shown through
+softbuffer. Text is shaped and laid out by cosmic-text in logical pixels and rasterized at the
+scale factor, so measurements match the drawing at every scale. A line of text is
+`ceil(size_px * 1.2)` tall; wrapping breaks at words, and inside a word too long for the line.
+`StrokeRect` strokes inside its rect. `Line` has butt caps, and with an odd `stroke_px` its
+coordinates name pixel centers. `Clear` fills the current clip.
+
+**Fonts.** `sans`, `mono` and `bold` are always the embedded DejaVu subsets (see the crate
+README), so Latin, Greek and Cyrillic text renders the same everywhere, including in containers
+with no fonts. Installed fonts only supply characters those lack.
+
+### Headless screenshots
+
+`--screenshot <out.png>` creates no winit event loop and needs no display. The window is
+`--width` x `--height` at scale 1; the last presented frame is written when the app returns.
+An app that fails, runs out of fuel or presents nothing is an error and writes no file.
+
+`--events <file.json>` is an array of events, delivered one per poll, whatever the timeout.
+Every poll after the last reports close requested. Without `--events` the script is
+`redraw_requested`, then `close_requested`.
+
+```json
+[
+  {"kind": "pointer_down", "x": 10, "y": 20, "button": 1},
+  {"kind": "key_down", "key": "r"}
+]
+```
+
+| kind | fields (optional ones with their default) |
+| --- | --- |
+| `none`, `close_requested` | |
+| `resized` | `w`, `h`, `scale_x1000` = 1000; also resizes the screenshot |
+| `pointer_move` | `x`, `y`, `buttons` = 0 |
+| `pointer_down`, `pointer_up` | `x`, `y`, `button` = 1 |
+| `scroll` | `dx_x10` = 0, `dy_x10` = 0, `modifiers` = 0 |
+| `key_down` | `key`, `modifiers` = 0, `repeat` = false |
+| `key_up` | `key`, `modifiers` = 0 |
+| `text_input` | `text`, `modifiers` = 0 |
+| `redraw_requested` | `w`, `h` (default: the window size) |
+
+`key` is `Enter`, `Escape`, `Backspace`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
+`ArrowRight` or a single printable character (`" "` is space). `modifiers` is the bit mask of
+section 3. Unknown kinds and fields are errors.

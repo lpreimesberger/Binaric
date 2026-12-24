@@ -1,9 +1,11 @@
+use crate::bui::{self, Cmd, Font};
 use crate::hash::CommittedProgram;
 use crate::ir::{
     BedrockId, Carry, ChanCarryOp, ChanTypedOp, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp,
     RegionId, ResourceId, SrcPort, SubgraphHash, TotalClose, Type, FS_O_APPEND, FS_O_CREATE,
     FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
+use crate::ui::{clamp_timeout_ms, measure_request, recording_measure, UiEvent};
 use binaric_crypto_rt::{
     ed25519_verify, mldsa87_verify, sha256_digest, sha384_digest, sha512_digest, KeyVault,
     RUNTIME_CRYPTO_CTX,
@@ -671,6 +673,36 @@ pub trait HostEnv {
     /// Pure and total: malformed inputs are `false`.
     fn crypto_verify_ecdsa_p384(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         binaric_crypto_rt::ecdsa_p384_verify(pk, msg, sig)
+    }
+    // ---- v0.21a window UI (`Cap<Window>`). Arguments are validated by the shared dispatch
+    // (`eval_ui_bedrock`) before these are called. Defaults: there is no window (`ENOSYS`).
+
+    /// `ui_size`: `(logical width, logical height, scale x 1000)`; zeros without a window.
+    fn ui_size(&mut self) -> (i64, i64, i64) {
+        (0, 0, 0)
+    }
+    fn ui_set_title(&mut self, _title: &str) -> (bool, i64) {
+        (false, 38)
+    }
+    /// `ui_measure_text` for a request that passed [`crate::ui::measure_request`].
+    fn ui_measure_text(
+        &mut self,
+        _font: Font,
+        _size_px: u16,
+        _max_w_px: Option<u32>,
+        _text: &str,
+    ) -> (i64, i64) {
+        (0, 0)
+    }
+    /// `ui_present`: `frame` is the BUI1 bytes and `cmds` their decoding. Never called for a
+    /// frame that does not decode.
+    fn ui_present(&mut self, _frame: &[u8], _cmds: Vec<Cmd>) -> (bool, i64) {
+        (false, 38)
+    }
+    /// `ui_poll_event`, `timeout_ms` already clamped. Without a window every poll is
+    /// `CloseRequested`, so an event loop terminates.
+    fn ui_poll_event(&mut self, _timeout_ms: i64) -> UiEvent {
+        UiEvent::CloseRequested
     }
     /// v0.19b `key_open_<alg>`: opens the configured slot `slot` as algorithm `alg` into the
     /// new handle `new_tok`; `(ok, public key (asymmetric algs, else empty), errno)`. Errno per
@@ -1870,6 +1902,36 @@ pub struct RecordingHost {
     /// timer, advancing `mono_ns` to its due time). A source with nothing left is dropped and
     /// its `Tx` closed; so is every source of a channel whose last `Rx` closed.
     pub typed_sources: Vec<RecordingTypedSource>,
+    /// v0.21a: the scripted window behind `Cap<Window>`.
+    pub ui: RecordingUi,
+}
+
+/// `RecordingHost`'s window: a script of events and a log of what the program did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingUi {
+    /// What `ui_size` returns: `(w, h, scale_x1000)`.
+    pub size: (i64, i64, i64),
+    /// Events `ui_poll_event` returns in order, whatever its timeout. Once empty, every poll
+    /// is `CloseRequested`, so an event loop terminates.
+    pub events: VecDeque<UiEvent>,
+    /// The raw bytes of every accepted frame, in order.
+    pub frames: Vec<Vec<u8>>,
+    /// Every `ui_set_title`, in order.
+    pub titles: Vec<String>,
+    /// The (clamped) timeout of every `ui_poll_event`, in order.
+    pub polls: Vec<i64>,
+}
+
+impl Default for RecordingUi {
+    fn default() -> Self {
+        Self {
+            size: (800, 600, 1000),
+            events: VecDeque::new(),
+            frames: Vec::new(),
+            titles: Vec::new(),
+            polls: Vec::new(),
+        }
+    }
 }
 
 /// What a [`RecordingTypedSource`] sends.
@@ -3256,6 +3318,38 @@ impl HostEnv for RecordingHost {
             HKDF_SHA384_KDF_SECRET => v.hkdf_sha384_derive_kdf_secret(src_tok, new_tok, salt, info),
             _ => Err(22),
         })
+    }
+
+    fn ui_size(&mut self) -> (i64, i64, i64) {
+        self.ui.size
+    }
+
+    fn ui_set_title(&mut self, title: &str) -> (bool, i64) {
+        self.ui.titles.push(title.to_string());
+        (true, 0)
+    }
+
+    fn ui_measure_text(
+        &mut self,
+        _font: Font,
+        size_px: u16,
+        max_w_px: Option<u32>,
+        text: &str,
+    ) -> (i64, i64) {
+        recording_measure(size_px, max_w_px, text)
+    }
+
+    fn ui_present(&mut self, frame: &[u8], _cmds: Vec<Cmd>) -> (bool, i64) {
+        self.ui.frames.push(frame.to_vec());
+        (true, 0)
+    }
+
+    fn ui_poll_event(&mut self, timeout_ms: i64) -> UiEvent {
+        self.ui.polls.push(timeout_ms);
+        self.ui
+            .events
+            .pop_front()
+            .unwrap_or(UiEvent::CloseRequested)
     }
 
     fn crypto_keygen_ecdsa_p384(&mut self, _rng_tok: u64, new_tok: u64) -> (bool, Vec<u8>, i64) {
@@ -7012,6 +7106,11 @@ fn eval_bedrock_call(
             eval_v019b_bedrock(id, inputs, host, tracker)
         }
         BedrockId::TlsAcceptWithKey => eval_tls_accept_with_key(inputs, host, tracker),
+        BedrockId::UiSize
+        | BedrockId::UiSetTitle
+        | BedrockId::UiMeasureText
+        | BedrockId::UiPresent
+        | BedrockId::UiPollEvent => eval_ui_bedrock(id, inputs, host, tracker),
     }
 }
 
@@ -7073,6 +7172,77 @@ pub fn eval_v019b_bedrock(
             other.name()
         ))),
     }
+}
+
+/// The v0.21a window bedrocks, shared by the interpreter and the BIRC VM. All five preserve
+/// `Cap<Window>`. Every argument is checked here, so no `HostEnv` sees an invalid frame, font,
+/// size or timeout.
+pub fn eval_ui_bedrock(
+    id: BedrockId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let name = id.name();
+    let want = id.input_types().len();
+    if inputs.len() != want {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected {want} inputs, got {}",
+            inputs.len()
+        )));
+    }
+    let token_id = extract_cap(&inputs[0], ResourceId::Window, name)?;
+    tracker.require_live(ResourceId::Window, token_id)?;
+    let int = |i: usize| match &inputs[i] {
+        Value::I64(v) => Ok(*v),
+        other => Err(InterpError::RuntimeError(format!(
+            "{name}: input {i} must be i64, got {other:?}"
+        ))),
+    };
+    let text = |i: usize| match &inputs[i] {
+        Value::Str(v) => Ok(v.as_str()),
+        other => Err(InterpError::RuntimeError(format!(
+            "{name}: input {i} must be str, got {other:?}"
+        ))),
+    };
+    let mut out = vec![Value::Cap {
+        resource: ResourceId::Window,
+        token_id,
+    }];
+    let status = |(ok, err): (bool, i64)| [Value::Bool(ok), Value::I64(err)];
+    match id {
+        BedrockId::UiSize => {
+            let (w, h, scale) = host.ui_size();
+            out.extend([w, h, scale].map(Value::I64));
+        }
+        BedrockId::UiSetTitle => out.extend(status(host.ui_set_title(text(1)?))),
+        BedrockId::UiMeasureText => {
+            let (w, h) = match measure_request(int(1)?, int(2)?, int(3)?, text(4)?) {
+                Some((font, size, max_w)) => host.ui_measure_text(font, size, max_w, text(4)?),
+                None => (0, 0),
+            };
+            out.extend([w, h].map(Value::I64));
+        }
+        BedrockId::UiPresent => {
+            let frame = extract_bytes(&inputs[1], name, 1)?;
+            out.extend(status(match bui::decode(frame) {
+                Ok(cmds) => host.ui_present(frame, cmds),
+                Err(e) => (false, e.errno()),
+            }));
+        }
+        BedrockId::UiPollEvent => {
+            let (kind, a, b, c, event_text) =
+                host.ui_poll_event(clamp_timeout_ms(int(1)?)).to_abi();
+            out.extend([kind, a, b, c].map(Value::I64));
+            out.push(Value::Str(event_text));
+        }
+        _ => {
+            return Err(InterpError::RuntimeError(format!(
+                "{name} is not a UI bedrock"
+            )))
+        }
+    }
+    Ok(out)
 }
 
 /// v0.20a `tls_accept_with_key`, shared by the interpreter and the BIRC VM. Both the `Conn` and

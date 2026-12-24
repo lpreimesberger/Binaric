@@ -174,6 +174,7 @@ fn effect_name_bit(name: &str) -> Option<u64> {
         "sched" => EffectMask::SCHED.0,
         "proc" => EffectMask::PROC.0,
         "env" => EffectMask::ENV.0,
+        "ui" => EffectMask::UI.0,
         _ => return None,
     })
 }

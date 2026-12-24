@@ -10,7 +10,7 @@
     --accent: #2563eb; --warn: #b45309; --warn-bg: #fef3c7;
     --io: #2563eb; --kv: #0d9488; --secret: #dc2626; --clock: #64748b;
     --http: #ea580c; --fs: #a16207; --net: #7c3aed; --pure: #94a3b8;
-    --crypto: #be185d; --hw: #16a34a; --raw: #7f1d1d; --sched: #0891b2; --proc: #c026d3; --env: #65a30d;
+    --crypto: #be185d; --hw: #16a34a; --raw: #7f1d1d; --sched: #0891b2; --proc: #c026d3; --env: #65a30d; --ui: #db2777;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
@@ -127,12 +127,13 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
 
 // ---------- vocabulary --------------------------------------------------
-const EFFECTS = ["io", "kv", "secret", "clock", "http", "fs", "net", "crypto", "hw", "raw", "sched", "proc", "env"];
+const EFFECTS = ["io", "kv", "secret", "clock", "http", "fs", "net", "crypto", "hw", "raw", "sched", "proc", "env", "ui"];
 const EFFECT_TEXT = {
   io: "Terminal & logs", kv: "Key-value store", secret: "Secrets", clock: "Clock",
   http: "HTTP responses", fs: "Files", net: "Network", crypto: "Cryptography",
   hw: "Hardware (pins, display, sound)", raw: "Raw hardware (bypasses safety)",
   sched: "Tasks & channels", proc: "Other programs", env: "Environment variables",
+  ui: "Window (screen and input)",
 };
 // Capability families: which effect colour a capability belongs to. Unknown names fall through
 // to a prefix rule (before ":" or "_t") and then to neutral slate.
@@ -142,7 +143,7 @@ const CAP_FAMILY = {
   fs_root: "fs", file: "fs", dns: "net", net: "net", net_scoped: "net", conn: "net", listener: "net", tls: "net",
   public_rng: "crypto", key_rng: "crypto", nonce_counter: "crypto", key: "crypto",
   sched: "sched", tx: "sched", rx: "sched", tx_t: "sched", rx_t: "sched",
-  env: "env", proc: "proc", child: "proc",
+  env: "env", proc: "proc", child: "proc", window: "ui",
   ota: "hw", pin: "hw", pwm: "hw", i2c: "hw", spi: "hw", audio: "hw", led: "hw", touch: "hw", display: "hw", dir: "hw",
 };
 const CAP_TEXT = {
@@ -156,6 +157,7 @@ const CAP_TEXT = {
   sched: "start tasks and create channels", tx: "send on a channel", rx: "receive from a channel",
   tx_t: "send typed messages on a channel", rx_t: "receive typed messages from a channel",
   env: "read environment variables", proc: "start other programs", child: "a running child program",
+  window: "draw in its window and read your input there",
 };
 // Hardware capabilities are instances: "pin:5" is GPIO pin 5.
 const HW_CAP_TEXT = {
@@ -200,6 +202,8 @@ const CONTRACT_TEXT = {
   "tls.read": "Reads encrypted data", "tls.write": "Writes encrypted data", "tls.close": "Closes an encrypted connection",
   "crypto.random_bytes": "Makes random bytes", "crypto.keygen_ecdsa_p384": "Makes an ECDSA P-384 key", "crypto.sign_ecdsa_p384": "Signs data (ECDSA P-384)", "crypto.verify_ecdsa_p384": "Checks an ECDSA P-384 signature", "crypto.key_destroy_ecdsa_p384": "Destroys an ECDSA P-384 key", "crypto.key_open_ecdsa_p384": "Opens a stored ECDSA P-384 key", "crypto.key_release_ecdsa_p384": "Lets go of a stored ECDSA P-384 key", "net.tls_accept_with_key": "Accepts an encrypted connection using a vault-held key", "crypto.sha256": "Hashes data (SHA-256)", "crypto.sha384": "Hashes data (SHA-384)", "crypto.sha512": "Hashes data (SHA-512)", "crypto.keygen_hmac_sha384": "Makes an HMAC-SHA384 key", "crypto.keygen_hmac_sha512": "Makes an HMAC-SHA512 key", "crypto.hmac_sha384_sign": "Signs with HMAC-SHA384", "crypto.hmac_sha384_verify": "Checks an HMAC-SHA384 tag", "crypto.hmac_sha512_sign": "Signs with HMAC-SHA512", "crypto.hmac_sha512_verify": "Checks an HMAC-SHA512 tag", "crypto.keygen_ml_kem_1024": "Makes a post-quantum key-exchange key", "crypto.ml_kem_1024_encap": "Starts a post-quantum key exchange", "crypto.ml_kem_1024_decap": "Finishes a post-quantum key exchange", "crypto.hkdf_sha384_derive_aes256gcm": "Derives an encryption key from a shared secret", "crypto.hkdf_sha384_derive_hmac_sha384": "Derives an HMAC key from a shared secret", "crypto.hkdf_sha512_derive_hmac_sha512": "Derives an HMAC key from a shared secret", "crypto.hkdf_sha384_derive_kdf_secret": "Derives another secret from a shared secret", "crypto.key_destroy_hmac_sha384": "Destroys an HMAC-SHA384 key", "crypto.key_destroy_hmac_sha512": "Destroys an HMAC-SHA512 key", "crypto.key_destroy_ml_kem_1024": "Destroys a key-exchange key", "crypto.key_destroy_kdf_secret": "Destroys a shared secret", "crypto.key_open_ml_dsa_87": "Opens a stored signing key", "crypto.key_open_ed25519": "Opens a stored signing key", "crypto.key_open_aes_256_gcm": "Opens a stored encryption key", "crypto.key_open_hmac_sha256": "Opens a stored HMAC key", "crypto.key_open_hmac_sha384": "Opens a stored HMAC key", "crypto.key_open_hmac_sha512": "Opens a stored HMAC key", "crypto.key_open_ml_kem_1024": "Opens a stored key-exchange key", "crypto.key_open_kdf_secret": "Opens a stored secret", "crypto.key_release_ml_dsa_87": "Closes a stored key (keeps it saved)", "crypto.key_release_ed25519": "Closes a stored key (keeps it saved)", "crypto.key_release_aes_256_gcm": "Closes a stored key (keeps it saved)", "crypto.key_release_hmac_sha256": "Closes a stored key (keeps it saved)", "crypto.key_release_hmac_sha384": "Closes a stored key (keeps it saved)", "crypto.key_release_hmac_sha512": "Closes a stored key (keeps it saved)", "crypto.key_release_ml_kem_1024": "Closes a stored key (keeps it saved)", "crypto.key_release_kdf_secret": "Closes a stored secret (keeps it saved)",
   "ota.apply": "Applies a firmware update (the device decides whether to accept it)",
+  "ui.size": "Reads the window size", "ui.set_title": "Sets the window title", "ui.measure_text": "Measures text",
+  "ui.present": "Draws a frame in the window", "ui.poll_event": "Waits for keyboard, mouse or window events",
   "env.get": "Reads an environment variable", "proc.spawn": "Starts another program",
   "child.write": "Writes to a child program", "child.read": "Reads from a child program",
   "child.close_stdin": "Closes a child program's input", "child.kill": "Stops a child program", "child.wait": "Waits for a child program to finish",

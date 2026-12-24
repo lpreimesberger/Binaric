@@ -366,6 +366,9 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::ENV) {
         flags.push("env");
     }
+    if effects.contains(EffectMask::UI) {
+        flags.push("ui");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -1805,6 +1808,9 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Atom(ref flag) if flag == "env" => {
                     mask = mask.union(EffectMask::ENV);
+                }
+                TokenKind::Atom(ref flag) if flag == "ui" => {
+                    mask = mask.union(EffectMask::UI);
                 }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(

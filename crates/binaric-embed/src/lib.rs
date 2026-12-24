@@ -32,6 +32,8 @@ pub const EFFECT_SCHED: u64 = 1 << 10;
 pub const EFFECT_PROC: u64 = 1 << 11;
 /// Environment (v0.10). This VM validates the op; its default host finds nothing.
 pub const EFFECT_ENV: u64 = 1 << 12;
+/// Window UI (v0.21a). This VM validates the ops; it has no window.
+pub const EFFECT_UI: u64 = 1 << 13;
 
 /// BIRC opcode for v0.7b hardware contracts: `op u8, param u16, in-regs, out-regs`.
 pub const OP_PERIPH: u8 = 32;
@@ -326,6 +328,15 @@ pub const OP_V019B_LAST: u8 = 178;
 pub const OP_V020A_FIRST: u8 = 179;
 /// Last v0.20a op (inclusive).
 pub const OP_V020A_LAST: u8 = 185;
+/// v0.21a window UI, ops `186..=190` (`ui_size`, `ui_set_title`, `ui_measure_text`,
+/// `ui_present`, `ui_poll_event`). This VM has no window: it validates them (arity, effect,
+/// input types) and answers `ENOSYS` (38) where the contract has an errno, zeros where it does
+/// not, and `CloseRequested` to every poll. The window cap is always handed back.
+pub const OP_UI_SIZE: u8 = 186;
+pub const OP_UI_SET_TITLE: u8 = 187;
+pub const OP_UI_MEASURE_TEXT: u8 = 188;
+pub const OP_UI_PRESENT: u8 = 189;
+pub const OP_UI_POLL_EVENT: u8 = 190;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -391,6 +402,8 @@ pub enum ResourceId {
     Args,
     /// Host-configured named key slots (v0.19b; simple wire code 28).
     KeyStore,
+    /// The host's one window (v0.21a; simple wire code 29). This VM has none.
+    Window,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -454,6 +467,7 @@ impl ResourceId {
             26 => Ok(Self::Child),
             27 => Ok(Self::Args),
             28 => Ok(Self::KeyStore),
+            29 => Ok(Self::Window),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -3692,6 +3706,7 @@ fn hash_resource_into(h: &mut Sha256, res: ResourceId) -> Result<(), EmbedError>
         ResourceId::Child => h.update(&[26]),
         ResourceId::Args => h.update(&[27]),
         ResourceId::KeyStore => h.update(&[28]),
+        ResourceId::Window => h.update(&[29]),
         ResourceId::Key(alg) => h.update(&[40, key_alg_tag(alg)]),
         ResourceId::Pin(n) => h.update(&[41, n]),
         ResourceId::Pwm(n) => h.update(&[42, n]),
@@ -6137,6 +6152,21 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_NET | EFFECT_CRYPTO,
             sum: ExtSumSpec::Open(ResourceId::Tls),
         },
+        // v0.21a window UI: `(Cap<Window>, args..) -> (Cap<Window>, results..)`.
+        OP_UI_SIZE..=OP_UI_POLL_EVENT => {
+            let (in_len, out_len) = match op_byte {
+                OP_UI_SIZE => (1, 4),
+                OP_UI_SET_TITLE | OP_UI_PRESENT => (2, 3),
+                OP_UI_MEASURE_TEXT => (5, 3),
+                _ => (2, 6),
+            };
+            BedrockExtSpec {
+                in_len,
+                out_len,
+                effect: EFFECT_UI,
+                sum: ExtSumSpec::None,
+            }
+        }
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -9578,6 +9608,72 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        OP_UI_SIZE..=OP_UI_POLL_EVENT => {
+            let tok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Window,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Window, tok)?;
+            // Inputs are still type-checked, so a bad image traps here as it does elsewhere.
+            match op_byte {
+                OP_UI_SET_TITLE => {
+                    let title = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    if !matches!(title, SlotVal::ConstStr(_) | SlotVal::ArenaStr { .. }) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                }
+                OP_UI_MEASURE_TEXT => {
+                    for &reg in &in_regs[1..4] {
+                        read_i64_slot(scratch, reg_base, nregs, reg, pc_u32)?;
+                    }
+                    let text = read_slot(scratch, reg_base, nregs, in_regs[4], pc_u32)?;
+                    if !matches!(text, SlotVal::ConstStr(_) | SlotVal::ArenaStr { .. }) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                }
+                OP_UI_PRESENT => {
+                    let frame = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    if !matches!(
+                        frame,
+                        SlotVal::ConstBytes { .. } | SlotVal::ArenaBytes { .. }
+                    ) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                }
+                OP_UI_POLL_EVENT => {
+                    read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                }
+                _ => {}
+            }
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Window,
+                    token_id: tok,
+                },
+            )?;
+            let zero = SlotVal::I64(0);
+            let no_text = SlotVal::ArenaStr { off: 0, len: 0 };
+            let failed = [SlotVal::Bool(false), SlotVal::I64(ERRNO_ENOSYS)];
+            // `CloseRequested` (kind 1), so an event loop terminates.
+            let closed = [SlotVal::I64(1), zero, zero, zero, no_text];
+            let rest: &[SlotVal] = match op_byte {
+                OP_UI_SIZE => &[zero, zero, zero],
+                OP_UI_SET_TITLE | OP_UI_PRESENT => &failed,
+                OP_UI_MEASURE_TEXT => &[zero, zero],
+                _ => &closed,
+            };
+            for (&reg, &val) in out_regs[1..].iter().zip(rest) {
+                write_slot(scratch, reg_base, nregs, reg, val)?;
+            }
         }
         OP_ARGS_COUNT => {
             let atok = read_cap_slot(

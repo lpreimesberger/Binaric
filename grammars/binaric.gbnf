@@ -107,10 +107,10 @@ u16     ::=
 
 # ---- Effects, types, resources ----
 
-effects ::= "[" (effect (" " effect){0,12})? "]"
+effects ::= "[" (effect (" " effect){0,13})? "]"
 effect ::=
   "io" | "kv" | "secret" | "clock" | "http" | "fs" | "net" | "crypto" | "hw" | "raw" | "sched" |
-  "proc" | "env"
+  "proc" | "env" | "ui"
 
 types   ::= "(" (type (gap type)*)? close
 type    ::= "i64" | "bool" | "str" | "bytes" | "buf" | "(cap " resource ")" | sum
@@ -123,7 +123,7 @@ resource-unit ::=
   "stdout" | "kv" | "secret" | "clock" | "http" | "mono" | "stdin" | "stderr" | "log" | "fs_root" |
   "file" | "dns" | "net" | "net_scoped" | "conn" | "listener" | "public_rng" | "key_rng" |
   "nonce_counter" | "ota" | "tls" | "sched" | "tx" | "rx" | "env" | "proc" | "child" | "args" |
-  "keystore" | "key:ml_dsa_87" | "key:ed25519" | "key:aes_256_gcm" | "key:hmac_sha256" |
+  "keystore" | "window" | "key:ml_dsa_87" | "key:ed25519" | "key:aes_256_gcm" | "key:hmac_sha256" |
   "key:hmac_sha384" | "key:hmac_sha512" | "key:ml_kem_1024" | "key:kdf_secret" | "key:ecdsa_p384" |
   "tx:conn" | "tx:listener" | "tx:file" | "tx:child" | "tx:tx" | "tx:rx" | "rx:conn" |
   "rx:listener" | "rx:file" | "rx:child" | "rx:tx" | "rx:rx"
@@ -207,7 +207,7 @@ bedrock ::=
   bedrock-5 gap operand gap operand gap operand gap operand gap operand
 
 bedrock-1 ::=
-  "clock_now_ms" | "mono_now_ns" | "stream_close" | "stdin_close" | "stderr_close" |
+  "ui_size" | "clock_now_ms" | "mono_now_ns" | "stream_close" | "stdin_close" | "stderr_close" |
   "fs_root_close" | "fs_sync" | "fs_close" | "net_accept" | "net_scoped_close" | "conn_close" |
   "listener_close" | "sha256" | "keygen_mldsa87" | "key_destroy_mldsa87" | "keygen_ed25519" |
   "key_destroy_ed25519" | "keygen_aes256gcm" | "key_destroy_aes256gcm" | "keygen_hmac_sha256" |
@@ -244,7 +244,7 @@ bedrock-2 ::=
   "hmac_sha384_sign" | "hmac_sha512_sign" | "ml_kem_1024_encap" | "ml_kem_1024_decap" |
   "key_open_ml_dsa_87" | "key_open_ed25519" | "key_open_aes_256_gcm" | "key_open_hmac_sha256" |
   "key_open_hmac_sha384" | "key_open_hmac_sha512" | "key_open_ml_kem_1024" | "key_open_kdf_secret" |
-  "sign_ecdsa_p384" | "key_open_ecdsa_p384"
+  "sign_ecdsa_p384" | "key_open_ecdsa_p384" | "ui_set_title" | "ui_present" | "ui_poll_event"
 
 bedrock-3 ::=
   "kv_put" | "http_respond" | "secret_eq" | "trace_emit" | "fs_open" | "fs_rename" | "net_connect" |
@@ -259,7 +259,7 @@ bedrock-4 ::=
   "udp_send" | "aead_seal_aes256gcm" | "proc_spawn" | "chan_send_after"
 
 bedrock-5 ::=
-  "udp_recv"
+  "udp_recv" | "ui_measure_text"
 
 # ---- Peripheral ops: name, instance number, operands ----
 

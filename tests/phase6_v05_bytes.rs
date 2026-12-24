@@ -152,6 +152,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::Child => EmbedResourceId::Child,
         ResourceId::Args => EmbedResourceId::Args,
         ResourceId::KeyStore => EmbedResourceId::KeyStore,
+        ResourceId::Window => EmbedResourceId::Window,
         ResourceId::TxOf(c) => EmbedResourceId::TxOf(binaric_embed::Carry::ALL[c.index()]),
         ResourceId::RxOf(c) => EmbedResourceId::RxOf(binaric_embed::Carry::ALL[c.index()]),
         ResourceId::Key(alg) => EmbedResourceId::Key(match alg {
@@ -227,6 +228,7 @@ fn from_embed_res(r: EmbedResourceId) -> ResourceId {
         EmbedResourceId::Child => ResourceId::Child,
         EmbedResourceId::Args => ResourceId::Args,
         EmbedResourceId::KeyStore => ResourceId::KeyStore,
+        EmbedResourceId::Window => ResourceId::Window,
         EmbedResourceId::TxOf(c) => ResourceId::TxOf(binaric::ir::Carry::ALL[c as usize]),
         EmbedResourceId::RxOf(c) => ResourceId::RxOf(binaric::ir::Carry::ALL[c as usize]),
         EmbedResourceId::Key(alg) => ResourceId::Key(match alg {

@@ -1400,6 +1400,19 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
         enforce_crypto_profile(&committed, None, resolver, None, profile)?;
     }
 
+    // v0.21a: `OsHost` here has no window backend, so refuse at entry instead of running a UI
+    // program against nothing. `RecordingHost` (no `--fs-root`) supplies a scripted window.
+    if fs_root.is_some()
+        && body_args
+            .iter()
+            .any(|t| matches!(t, Type::Cap(ResourceId::Window)))
+    {
+        return Err(
+            "permission denied: this program requires (cap window), which `--fs-root` (OS host) cannot supply; UI apps run as .bnr bundles inside binaric-ui"
+                .to_string(),
+        );
+    }
+
     let (lines, results) = if let Some(dir) = fs_root {
         let mut host = OsHost::with_fs_root(dir).with_args(prog_args);
         key_flags.apply(&mut host.crypto_vault)?;
@@ -1440,6 +1453,7 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "env" => "--allow-env <NAME>",
         "proc" => "--allow-exec <abs-path>",
         "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
+        "window" => "no flag: UI apps run as .bnr bundles inside binaric-ui",
         c if c.starts_with("pin:") => "--allow-pin <n>",
         c if c.starts_with("pwm:")
             || c.starts_with("i2c:")
@@ -2177,9 +2191,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "sched" => mask = mask.union(EffectMask::SCHED),
             "proc" => mask = mask.union(EffectMask::PROC),
             "env" => mask = mask.union(EffectMask::ENV),
+            "ui" => mask = mask.union(EffectMask::UI),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui)"
                 ))
             }
         }
@@ -2350,6 +2365,9 @@ fn format_effects_compact(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::ENV) {
         flags.push("env");
+    }
+    if effects.contains(EffectMask::UI) {
+        flags.push("ui");
     }
     format!("[{}]", flags.join(" "))
 }

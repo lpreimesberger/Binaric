@@ -112,6 +112,7 @@ fn cli_arg(a: &HostArg) -> Option<String> {
 fn to_embed_res(r: &ResourceId) -> EmbedRes {
     match r {
         ResourceId::KeyStore => EmbedRes::KeyStore,
+        ResourceId::Window => EmbedRes::Window,
         ResourceId::KeyRng => EmbedRes::KeyRng,
         ResourceId::Key(alg) => EmbedRes::Key(match alg {
             KeyAlg::MlDsa87 => EmbedKeyAlg::MlDsa87,
@@ -440,7 +441,7 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     assert_eq!(HASH_FORMAT_VERSION, 3, "HASH_FORMAT_VERSION must not move");
     assert_eq!(V019B_BEDROCKS.len(), 16);
     // v0.20a appended 7 more after the v0.19b block.
-    let v19b_end = BedrockId::ALL.len() - 7;
+    let v19b_end = BedrockId::ALL.len() - 12;
     let tail = &BedrockId::ALL[v19b_end - 16..v19b_end];
     assert_eq!(tail, &V019B_BEDROCKS[..]);
     assert_eq!(
@@ -488,7 +489,7 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     }
     assert_eq!(BedrockExtOp::from_u8(178).map(|o| o as u8), Some(178));
     // 179..=185 are v0.20a (phase37).
-    assert!(BedrockExtOp::from_u8(186).is_none());
+    assert!(BedrockExtOp::from_u8(191).is_none());
     // The cap: wire 28, S-expr `(cap keystore)`, linear, never defaulted.
     assert_eq!(ResourceId::KeyStore.name(), "keystore");
     assert_eq!(ResourceId::KeyStore.wire_repr(), CapWire::Simple(28));

@@ -1,3 +1,4 @@
+use crate::bui::{Cmd, Font};
 use crate::interp::{
     decode_typed_value, encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord, Value,
 };
@@ -5,6 +6,7 @@ use crate::ir::{
     Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
     MAX_CONN_TIMEOUT_MS,
 };
+use crate::ui::{UiEvent, UiHost};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -997,6 +999,10 @@ pub struct OsHost {
     open_files: BTreeMap<u64, File>,
     listeners: BTreeMap<u64, TcpListener>,
     conns: BTreeMap<u64, TcpStream>,
+    /// v0.21a: the window backend behind `Cap<Window>` (`with_ui`). `None`: no window, every
+    /// `ui_*` answers as the `HostEnv` default does. Moves to whichever `par`/`spawn` child
+    /// holds the window cap.
+    ui: Option<Box<dyn UiHost + Send>>,
     /// Read-only TLS policy, shared with `par` children.
     tls_cfg: Arc<TlsConfig>,
     /// tls tok -> (underlying conn tok, session)
@@ -1069,6 +1075,8 @@ struct ParFamilies {
     /// `periph` (PWM, I2C, SPI, audio, LEDs, touch, displays, dirs): one simulator with a
     /// shared framebuffer and logs.
     periph: bool,
+    /// The window backend behind `Cap<Window>`.
+    ui: bool,
 }
 
 impl ParFamilies {
@@ -1078,6 +1086,7 @@ impl ParFamilies {
             match res {
                 ResourceId::Kv => f.kv = true,
                 ResourceId::Stdin => f.stdin = true,
+                ResourceId::Window => f.ui = true,
                 ResourceId::Pwm(_)
                 | ResourceId::I2c(_)
                 | ResourceId::Spi(_)
@@ -1093,7 +1102,10 @@ impl ParFamilies {
     }
 
     fn overlaps(self, other: Self) -> bool {
-        (self.kv && other.kv) || (self.stdin && other.stdin) || (self.periph && other.periph)
+        (self.kv && other.kv)
+            || (self.stdin && other.stdin)
+            || (self.periph && other.periph)
+            || (self.ui && other.ui)
     }
 }
 
@@ -1141,6 +1153,7 @@ impl OsHost {
             fixed_clock_ms: None,
             mono_base: std::time::Instant::now(),
             root_net_policy: None,
+            ui: None,
             fs_roots: BTreeMap::new(),
             open_files: BTreeMap::new(),
             listeners: BTreeMap::new(),
@@ -1174,6 +1187,13 @@ impl OsHost {
             exec_cwd: None,
             children: BTreeMap::new(),
         }
+    }
+
+    /// v0.21a: attach the window backend behind `Cap<Window>`. The window itself belongs to
+    /// the caller: the program can draw to it and read its events, never open another.
+    pub fn with_ui(mut self, ui: Box<dyn UiHost + Send>) -> Self {
+        self.ui = Some(ui);
+        self
     }
 
     /// v0.18: set the read-only program arguments exposed through `Cap<Args>`.
@@ -1784,9 +1804,48 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
     s
 }
 
+/// A backend result as `(ok, errno)`; no backend is `ENOSYS`.
+fn ui_status(result: Option<Result<(), i64>>) -> (bool, i64) {
+    match result {
+        Some(Ok(())) => (true, 0),
+        Some(Err(e)) => (false, e),
+        None => (false, 38),
+    }
+}
+
 impl HostEnv for OsHost {
     fn stdout_write(&mut self, msg: &str) {
         self.lines.push(msg.to_string());
+    }
+
+    fn ui_size(&mut self) -> (i64, i64, i64) {
+        self.ui.as_mut().map_or((0, 0, 0), |ui| ui.size())
+    }
+
+    fn ui_set_title(&mut self, title: &str) -> (bool, i64) {
+        ui_status(self.ui.as_mut().map(|ui| ui.set_title(title)))
+    }
+
+    fn ui_measure_text(
+        &mut self,
+        font: Font,
+        size_px: u16,
+        max_w_px: Option<u32>,
+        text: &str,
+    ) -> (i64, i64) {
+        self.ui
+            .as_mut()
+            .map_or((0, 0), |ui| ui.measure_text(font, size_px, max_w_px, text))
+    }
+
+    fn ui_present(&mut self, _frame: &[u8], cmds: Vec<Cmd>) -> (bool, i64) {
+        ui_status(self.ui.as_mut().map(|ui| ui.present(cmds)))
+    }
+
+    fn ui_poll_event(&mut self, timeout_ms: i64) -> UiEvent {
+        self.ui
+            .as_mut()
+            .map_or(UiEvent::CloseRequested, |ui| ui.poll_event(timeout_ms))
     }
 
     fn gpio_set(&mut self, pin: u16, level: bool) {
@@ -3726,9 +3785,13 @@ impl HostEnv for OsHost {
         if fams.periph {
             c.periph = std::mem::take(&mut self.periph);
         }
+        if fams.ui {
+            c.ui = self.ui.take();
+        }
         self.par_lent.kv |= fams.kv;
         self.par_lent.stdin |= fams.stdin;
         self.par_lent.periph |= fams.periph;
+        self.par_lent.ui |= fams.ui;
         c.par_owned = fams;
         Some(Box::new(c))
     }
@@ -3767,6 +3830,10 @@ impl HostEnv for OsHost {
         if c.par_owned.periph {
             self.periph = std::mem::take(&mut c.periph);
             self.par_lent.periph = false;
+        }
+        if c.par_owned.ui {
+            self.ui = c.ui.take();
+            self.par_lent.ui = false;
         }
         self.gpio_levels.append(&mut c.gpio_levels);
         self.fs_roots.append(&mut c.fs_roots);

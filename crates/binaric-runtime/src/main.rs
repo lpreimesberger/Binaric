@@ -211,6 +211,7 @@ fn grant_hint(cap: &str) -> &'static str {
         "env" => "--allow-env <NAME>",
         "proc" => "--allow-exec <abs-path>",
         "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
+        "window" => "no flag: UI apps run as .bnr bundles inside binaric-ui",
         _ => "(no grant flag supported in this runtime)",
     }
 }
@@ -294,9 +295,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "sched" => mask = mask.union(EffectMask::SCHED),
             "proc" => mask = mask.union(EffectMask::PROC),
             "env" => mask = mask.union(EffectMask::ENV),
+            "ui" => mask = mask.union(EffectMask::UI),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui)"
                 ))
             }
         }

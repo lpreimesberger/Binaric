@@ -189,8 +189,9 @@ fn parse_effect_name(name: &str) -> Result<EffectMask, String> {
         "sched" => Ok(EffectMask::SCHED),
         "proc" => Ok(EffectMask::PROC),
         "env" => Ok(EffectMask::ENV),
+        "ui" => Ok(EffectMask::UI),
         other => Err(format!(
-            "unknown effect name '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env)"
+            "unknown effect name '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui)"
         )),
     }
 }

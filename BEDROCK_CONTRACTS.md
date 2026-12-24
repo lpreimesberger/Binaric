@@ -1088,3 +1088,7 @@ A TLS 1.3 server handshake (rustls, `aws_lc_rs`) whose `CertificateVerify` is si
 ### cnsa-2.0
 
 ECDSA P-384 and `tls_accept_with_key` are WebPKI interoperability, not CNSA 2.0 (which signs with ML-DSA-87). `--profile cnsa-2.0` rejects every v0.20a contract: the six `ecdsa_p384` crypto contracts through the existing allowlist, `binaric.net.tls_accept_with_key/1` explicitly.
+
+## v0.21a additive bedrocks: capability-safe display-list UI
+
+`(cap window)` (wire 29), effect `ui` (bit 13), ops 186..=190, all `CapLaw::Preserve`: `binaric.ui.size/1`, `binaric.ui.set_title/1`, `binaric.ui.measure_text/1`, `binaric.ui.present/1`, `binaric.ui.poll_event/1`. Signatures, event codes, the BUI1 frame format and the host interface are in `UI_BEDROCK_v0.21.md`. `HASH_FORMAT_VERSION` is unchanged (3).

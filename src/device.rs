@@ -229,6 +229,7 @@ fn parse_effect(name: &str) -> Option<EffectMask> {
         "sched" => EffectMask::SCHED,
         "proc" => EffectMask::PROC,
         "env" => EffectMask::ENV,
+        "ui" => EffectMask::UI,
         _ => return None,
     })
 }

@@ -700,6 +700,16 @@ fn lower_region(
                         bedrock.name()
                     )));
                 }
+                BedrockId::UiSize
+                | BedrockId::UiSetTitle
+                | BedrockId::UiMeasureText
+                | BedrockId::UiPresent
+                | BedrockId::UiPollEvent => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "{} (window UI) has no native lowering; {UI_HINT}",
+                        bedrock.name()
+                    )));
+                }
                 BedrockId::OtaApply => {
                     return Err(LlvmError::Unsupported(
                         "ota_apply has no native host target; use BIRC/embed".to_string(),
@@ -3906,6 +3916,16 @@ pub fn emit_llvm_module_with_options(
                 "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
             )));
         }
+        // v0.21a: there is no native window host.
+        if curr_prog
+            .regions
+            .values()
+            .any(|r| r.args.iter().chain(r.results.iter()).any(takes_window))
+        {
+            return Err(LlvmError::Unsupported(format!(
+                "Cap<window> (window UI) has no native lowering; {UI_HINT}"
+            )));
+        }
         // v0.11: carrying channels (`TxOf`/`RxOf`) have no native runtime.
         if let Some(res) = curr_prog
             .regions
@@ -4471,6 +4491,8 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Key(KeyAlg::MlKem1024) => 34,
         ResourceId::Key(KeyAlg::KdfSecret) => 35,
         ResourceId::KeyStore => 36,
+        // Unreachable in practice: emission rejects the window cap up front.
+        ResourceId::Window => 38,
         ResourceId::Key(KeyAlg::EcdsaP384) => 37,
         // Unreachable in practice: emission rejects hardware caps up front.
         ResourceId::Pin(n)
@@ -4515,6 +4537,17 @@ fn proc_cap_in(ty: &Type) -> Option<ResourceId> {
         Type::Cap(r @ (ResourceId::Env | ResourceId::Proc | ResourceId::Child)) => Some(r.clone()),
         Type::Sum(vs) => vs.iter().flatten().find_map(proc_cap_in),
         _ => None,
+    }
+}
+
+/// Where UI programs run instead of a native ELF.
+const UI_HINT: &str = "UI apps run as .bnr bundles inside binaric-ui";
+
+fn takes_window(ty: &Type) -> bool {
+    match ty {
+        Type::Cap(r) => *r == ResourceId::Window,
+        Type::Sum(vs) => vs.iter().flatten().any(takes_window),
+        _ => false,
     }
 }
 

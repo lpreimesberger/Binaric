@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod blake3_ref;
 pub mod bota;
+pub mod bui;
 pub mod bundle;
 pub mod bytecode;
 pub mod check;
@@ -25,6 +26,7 @@ pub mod project;
 pub mod sexpr;
 pub mod skill;
 pub mod store;
+pub mod ui;
 
 use edit::{EditOp, EditOutcome, EditTrace, Editor};
 use ir::{

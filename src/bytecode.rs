@@ -2,9 +2,9 @@ use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig
 use crate::hash::CommittedProgram;
 use crate::interp::{
     eval_carry_bedrock, eval_chan_typed, eval_tls_accept_with_key, eval_total_close,
-    eval_v019a_bedrock, eval_v019b_bedrock, host_unit, make_chan_sum, make_child_wait_sum,
-    resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult, InterpError, RunCx,
-    SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
+    eval_ui_bedrock, eval_v019a_bedrock, eval_v019b_bedrock, host_unit, make_chan_sum,
+    make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult,
+    InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
@@ -217,6 +217,12 @@ pub enum BedrockExtOp {
     KeyOpenEcdsaP384 = 183,
     KeyReleaseEcdsaP384 = 184,
     TlsAcceptWithKey = 185,
+    /// v0.21a (`186..=190`): the `binaric.ui.*` window contracts.
+    UiSize = 186,
+    UiSetTitle = 187,
+    UiMeasureText = 188,
+    UiPresent = 189,
+    UiPollEvent = 190,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -423,6 +429,11 @@ impl BedrockExtOp {
             183 => Some(Self::KeyOpenEcdsaP384),
             184 => Some(Self::KeyReleaseEcdsaP384),
             185 => Some(Self::TlsAcceptWithKey),
+            186 => Some(Self::UiSize),
+            187 => Some(Self::UiSetTitle),
+            188 => Some(Self::UiMeasureText),
+            189 => Some(Self::UiPresent),
+            190 => Some(Self::UiPollEvent),
             _ => None,
         }
     }
@@ -549,6 +560,11 @@ impl BedrockExtOp {
             BedrockId::KeyOpen(KeyAlg::EcdsaP384) => Some(Self::KeyOpenEcdsaP384),
             BedrockId::KeyRelease(KeyAlg::EcdsaP384) => Some(Self::KeyReleaseEcdsaP384),
             BedrockId::TlsAcceptWithKey => Some(Self::TlsAcceptWithKey),
+            BedrockId::UiSize => Some(Self::UiSize),
+            BedrockId::UiSetTitle => Some(Self::UiSetTitle),
+            BedrockId::UiMeasureText => Some(Self::UiMeasureText),
+            BedrockId::UiPresent => Some(Self::UiPresent),
+            BedrockId::UiPollEvent => Some(Self::UiPollEvent),
             _ => None,
         }
     }
@@ -705,6 +721,11 @@ impl BedrockExtOp {
             Self::KeyOpenEcdsaP384 => BedrockId::KeyOpen(KeyAlg::EcdsaP384),
             Self::KeyReleaseEcdsaP384 => BedrockId::KeyRelease(KeyAlg::EcdsaP384),
             Self::TlsAcceptWithKey => BedrockId::TlsAcceptWithKey,
+            Self::UiSize => BedrockId::UiSize,
+            Self::UiSetTitle => BedrockId::UiSetTitle,
+            Self::UiMeasureText => BedrockId::UiMeasureText,
+            Self::UiPresent => BedrockId::UiPresent,
+            Self::UiPollEvent => BedrockId::UiPollEvent,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4942,6 +4963,21 @@ fn exec_vm_bedrock_ext(
                 .map(|&r| read_reg(regs, r, image, pc))
                 .collect::<Result<Vec<_>, _>>()?;
             let outs = eval_v019b_bedrock(bid, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
+        }
+        BedrockId::UiSize
+        | BedrockId::UiSetTitle
+        | BedrockId::UiMeasureText
+        | BedrockId::UiPresent
+        | BedrockId::UiPollEvent => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_ui_bedrock(bid, &args, host, tracker)
                 .map_err(|e| vm_err_from_interp(image, pc, e))?;
             for (&dst, val) in outputs.iter().zip(outs) {
                 write_reg(regs, dst, val, image, pc)?;

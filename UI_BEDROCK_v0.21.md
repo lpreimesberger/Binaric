@@ -1,0 +1,185 @@
+# Binaric v0.21a: capability-safe display-list UI
+
+A Binaric program draws and reads input through one linear capability, `(cap window)`, and five
+contracts. It describes each frame as data (a BUI1 display list); the host validates the data and
+draws it. Phase A (this document) is the language, engines and host interface. The window shell,
+`crates/binaric-ui`, is the next phase and is specified in section 8.
+
+## 1. Capability guarantees
+
+* The shell mints `(cap window)` at entry. It is linear: threaded through every call, returned in
+  `results`, never copied or dropped. No contract destroys it or mints another, so a program
+  cannot open a second window.
+* The UI contracts grant no filesystem, network, clipboard, process or environment access. A
+  program gets those only through their own caps, which the shell decides whether to supply.
+* Every frame is validated by the host before the backend sees it. An invalid frame draws
+  nothing.
+* The window shows only what the program presents; the title is program-controlled text, so the
+  shell must keep its own capability banner outside the program's drawing area (section 8).
+* Effect `ui` (bit 13) must be declared by the program and every caller.
+
+## 2. Contracts
+
+All five are `CapLaw::Preserve` on `Cap<Window>` with effect `ui`. `HASH_FORMAT_VERSION` stays 3.
+
+| op | name | contract | in | out |
+| --- | --- | --- | --- | --- |
+| 186 | `ui_size` | `binaric.ui.size/1` | window | window, `i64` w, `i64` h, `i64` scale_x1000 |
+| 187 | `ui_set_title` | `binaric.ui.set_title/1` | window, `str` | window, `bool` ok, `i64` err |
+| 188 | `ui_measure_text` | `binaric.ui.measure_text/1` | window, `i64` font_id, `i64` size_px, `i64` max_w_px, `str` text | window, `i64` w_px, `i64` h_px |
+| 189 | `ui_present` | `binaric.ui.present/1` | window, `bytes` (BUI1) | window, `bool` ok, `i64` err |
+| 190 | `ui_poll_event` | `binaric.ui.poll_event/1` | window, `i64` timeout_ms | window, `i64` kind, `i64` a, `i64` b, `i64` c, `str` text |
+
+* Sizes and coordinates are logical pixels. `scale_x1000` is the display scale factor times 1000.
+* `font_id`: `0` sans, `1` mono, `2` bold. `size_px`: `1..=512`. `max_w_px <= 0` does not wrap.
+  `ui_measure_text` has no errno: an unknown font, a size out of range or text over 65535 bytes
+  gives `(0, 0)`.
+* `timeout_ms`: negative blocks, `0` does not block, positive is capped at `60000`.
+
+## 3. Events
+
+| kind | event | a | b | c | text |
+| --- | --- | --- | --- | --- | --- |
+| 0 | none (timeout) | 0 | 0 | 0 | |
+| 1 | close requested | 0 | 0 | 0 | |
+| 2 | resized | w | h | scale_x1000 | |
+| 3 | pointer move | x | y | held-button mask: 1 left, 2 right, 4 middle | |
+| 4 | pointer down | x | y | button: 1 left, 2 right, 3 middle | |
+| 5 | pointer up | x | y | button | |
+| 6 | scroll | dx_x10 | dy_x10 | modifiers | |
+| 7 | key down | key_code | modifiers | repeat (0/1) | key name or character |
+| 8 | key up | key_code | modifiers | 0 | key name or character |
+| 9 | text input | 0 | modifiers | 0 | the typed text |
+| 10 | redraw requested | w | h | 0 | |
+
+Modifier bits: `1` Shift, `2` Ctrl, `4` Alt, `8` Super. Scroll deltas are tenths of a logical
+pixel; positive `dy` scrolls down, positive `dx` right. A program should exit its loop on kind 1;
+once the window is gone every poll returns it.
+
+### Key codes
+
+| key | key_code | text |
+| --- | --- | --- |
+| printable character | its Unicode scalar, as typed (Shift applied); space is 32 | the character |
+| Backspace | 8 | `Backspace` |
+| Tab | 9 | `Tab` |
+| Enter | 13 | `Enter` |
+| Escape | 27 | `Escape` |
+| ArrowUp | 1114112 (`0x110000`) | `ArrowUp` |
+| ArrowDown | 1114113 | `ArrowDown` |
+| ArrowLeft | 1114114 | `ArrowLeft` |
+| ArrowRight | 1114115 | `ArrowRight` |
+
+Other keys (function keys, bare modifiers, ...) are not delivered. A typed character arrives both
+as a key down (for shortcuts) and as text input (for text entry): use one of the two for editing.
+
+## 4. BUI1 display list
+
+`b"BUI1"`, then zero or more commands, little-endian, no padding. Colors are `u32` `0xRRGGBBAA`
+(so the bytes on the wire are `AA BB GG RR`). Coordinates are `i32`.
+
+| opcode | command | bytes after the opcode |
+| --- | --- | --- |
+| `0x01` | Clear | rgba `u32` |
+| `0x02` | FillRect | x, y, w, h `i32`; radius `u16`; rgba `u32` |
+| `0x03` | StrokeRect | x, y, w, h `i32`; radius `u16`; stroke_px `u16`; rgba `u32` |
+| `0x04` | Line | x0, y0, x1, y1 `i32`; stroke_px `u16`; rgba `u32` |
+| `0x05` | DrawText | x, y, max_w `i32`; font_id `u16`; size_px `u16`; rgba `u32`; len `u16`; `len` bytes of UTF-8 |
+| `0x06` | ClipPush | x, y, w, h `i32` |
+| `0x07` | ClipPop | none |
+| `0x08` | BlitRgba | x, y `i32`; w, h `u16`; len `u32`; `len` bytes, `len == w*h*4`, row-major non-premultiplied R, G, B, A |
+
+Limits, all fail-closed:
+
+* at most 262144 bytes (magic included) and 4096 commands;
+* `w` and `h` of FillRect, StrokeRect and ClipPush are non-negative;
+* clip depth at most 16; a ClipPop with nothing pushed is invalid; clips still open at the end of
+  the frame end with it;
+* DrawText: font 0..=2, size `1..=512`, valid UTF-8;
+* unknown opcodes, truncated commands and a wrong magic are invalid.
+
+Renderer notes: `(x, y)` of DrawText is the top-left of the text box, `max_w <= 0` does not wrap;
+a ClipPush intersects the current clip; radius may exceed half the rect (clamp it); `stroke_px`
+0 draws nothing; coordinates span all of `i32`, so clip with saturating arithmetic.
+
+## 5. Errors (`i64` err)
+
+| errno | where | meaning |
+| --- | --- | --- |
+| 22 `EINVAL` | `ui_present` | malformed frame or a limit other than size exceeded |
+| 27 `EFBIG` | `ui_present` | frame over 262144 bytes |
+| 38 `ENOSYS` | `ui_present`, `ui_set_title` | this host has no window (embedded VM, `OsHost` without a backend) |
+| other | `ui_present`, `ui_set_title` | backend-defined; `32` `EPIPE` is the recommended code once the window is gone |
+
+Frame validation happens first, so a malformed frame is `22` even on a host with no window.
+
+## 6. Engines and hosts
+
+| engine / host | behaviour |
+| --- | --- |
+| interpreter, BIRC VM | share `interp::eval_ui_bedrock` (validation, clamping) and call `HostEnv::ui_*` |
+| `RecordingHost` | scripted window `host.ui`: `size` (default 800x600, scale 1000), `events` (a queue; **when empty every poll is close requested**), `frames` (raw bytes of accepted frames), `titles`, `polls` (clamped timeouts) |
+| `OsHost::with_ui(backend)` | forwards to the backend; the backend moves with the window cap into a `par` branch or spawned task |
+| `OsHost` without a backend | ENOSYS shapes; size and measure are zeros; every poll is close requested |
+| `binaric run` | `RecordingHost`, so a UI program runs headless and sees close requested at once; with `--fs-root` (an `OsHost`) it is refused at entry |
+| `binaric bundle run`, `binaric-runtime` | refused at entry: no flag grants `window` |
+| `binaric-embed` | validates ops 186..=190; ENOSYS, zeros, close requested |
+| native (LLVM) | refused at compile: UI apps run as `.bnr` bundles inside binaric-ui |
+
+`--profile cnsa-2.0` is unaffected: the UI contracts are not cryptography.
+
+`RecordingHost` text metrics (deterministic, all fonts alike): a line of `n` characters (Unicode
+scalars) is `n * size_px * 6 / 10` wide and `size_px * 12 / 10` tall, in integer arithmetic. Lines
+break at `\n`, and when wrapping also after `max(1, max_w_px * 10 / (size_px * 6))` characters.
+The result is the longest line's width and the summed line heights.
+
+## 7. The `UiHost` trait and threading
+
+`binaric::ui`:
+
+```rust
+pub trait UiHost {
+    fn size(&mut self) -> (i64, i64, i64);
+    fn set_title(&mut self, title: &str) -> Result<(), i64>;
+    fn measure_text(&mut self, font: Font, size_px: u16, max_w_px: Option<u32>, text: &str)
+        -> (i64, i64);
+    fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64>;
+    fn poll_event(&mut self, timeout_ms: i64) -> UiEvent;
+}
+```
+
+Attach it with `OsHost::with_ui(Box<dyn UiHost + Send>)`. `Cmd`, `Font`, `decode` and `BuiWriter`
+are in `binaric::bui`; `UiEvent`, `Key` and the constants are in `binaric::ui`.
+
+The trait is called on the thread running the VM and is allowed to block: `poll_event(-1)` waits
+for the next event. `frame` is owned so it can be sent to another thread as is. `timeout_ms` is
+already `-1`, `0` or `1..=60000`, and `size_px` is already in range.
+
+## 8. Host shell architecture (contract for `crates/binaric-ui`)
+
+* **Threads.** winit's event loop owns the main thread and the window. The VM runs on a worker
+  thread (`vm_exec` of the bundle with `OsHost::with_ui`). They share only channels:
+  * main to worker: an `mpsc` channel of `UiEvent`. `poll_event` is `recv` (`-1`), `try_recv`
+    (`0`) or `recv_timeout`; a timeout is `UiEvent::NoEvent`; a disconnected channel is
+    `UiEvent::CloseRequested`.
+  * worker to main: commands (`present`, `set_title`) through an `EventLoopProxy`, which also
+    wakes the loop.
+  * `size` reads shared state the main thread updates on resize and scale changes (update it
+    before queueing `Resized`).
+  * `measure_text` runs on the worker against its own cosmic-text font system, the same fonts and
+    shaping as the renderer, so measurements match what is drawn.
+* **Rendering.** The main thread keeps the last presented frame and redraws it (tiny-skia into a
+  softbuffer surface) on expose and resize without involving the program. Coordinates are logical;
+  the renderer applies the scale factor. Bundle fonts so output does not depend on the system.
+* **Backpressure.** Bound the worker-to-main path to one pending frame (replace it, or block the
+  worker), so a program cannot queue frames without limit.
+* **Shutdown.** On window close, queue `CloseRequested` and keep answering it. The shell may exit
+  the process if the program has not returned after a grace period.
+* **Grants.** The shell grants `window` and nothing else by default. Other entry caps are granted
+  only by explicit flags, as `binaric-runtime` does; check the bundle's `imports.entry_caps` and
+  refuse an ungranted one by name.
+* **Capability banner.** Before and while the app runs, the shell shows what the bundle was
+  granted (`window`, plus any explicit grants), in an area the program's frames cannot paint.
+* **Headless.** `--screenshot <file.png>` runs without a display: an in-process `UiHost` with a
+  fixed size renders the last presented frame to the image, and `poll_event` reports
+  `CloseRequested` once the scripted events are used up.

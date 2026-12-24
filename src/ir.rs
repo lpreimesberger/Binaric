@@ -316,6 +316,9 @@ pub enum ResourceId {
     /// A root cap, granted only by `--key-slot` / `--key-policy` / `--allow-keystore`; linear,
     /// single owner. Opens persistent keys (`key_open_*`); never creates or deletes slots.
     KeyStore,
+    /// `Cap<Window>`: the one window the UI host shell opened for this program (v0.21a). A root
+    /// cap, minted at entry; linear, and it cannot be destroyed or used to open another.
+    Window,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -378,6 +381,7 @@ impl ResourceId {
         ResourceId::Child,
         ResourceId::Args,
         ResourceId::KeyStore,
+        ResourceId::Window,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -432,6 +436,7 @@ impl ResourceId {
             ResourceId::Child => CapWire::Simple(26),
             ResourceId::Args => CapWire::Simple(27),
             ResourceId::KeyStore => CapWire::Simple(28),
+            ResourceId::Window => CapWire::Simple(29),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -531,6 +536,7 @@ impl ResourceId {
             26 => Some(ResourceId::Child),
             27 => Some(ResourceId::Args),
             28 => Some(ResourceId::KeyStore),
+            29 => Some(ResourceId::Window),
             _ => None,
         }
     }
@@ -650,6 +656,7 @@ impl ResourceId {
             ResourceId::Child => "child",
             ResourceId::Args => "args",
             ResourceId::KeyStore => "keystore",
+            ResourceId::Window => "window",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -707,6 +714,7 @@ impl ResourceId {
             "child" => Some(ResourceId::Child),
             "args" => Some(ResourceId::Args),
             "keystore" | "key_store" => Some(ResourceId::KeyStore),
+            "window" => Some(ResourceId::Window),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -807,6 +815,8 @@ impl EffectMask {
     pub const PROC: Self = Self(1 << 11);
     /// Environment (v0.10): `Cap<Env>`; read allowlisted environment variables.
     pub const ENV: Self = Self(1 << 12);
+    /// Window UI (v0.21a): `Cap<Window>`; draw to and read events from the host's one window.
+    pub const UI: Self = Self(1 << 13);
     pub const ALL_KNOWN_BITS: u64 = Self::IO.0
         | Self::KV.0
         | Self::SECRET.0
@@ -819,7 +829,8 @@ impl EffectMask {
         | Self::RAW.0
         | Self::SCHED.0
         | Self::PROC.0
-        | Self::ENV.0;
+        | Self::ENV.0
+        | Self::UI.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -1881,6 +1892,18 @@ pub enum BedrockId {
     KeyDestroyEcdsaP384,
     /// v0.20a (wire op 185): TLS server handshake with a vault / TPM key, no PEM key on disk.
     TlsAcceptWithKey,
+    /// v0.21a (wire op 186): `(Cap<Window>) -> (Cap<Window>, I64 w, I64 h, I64 scale_x1000)`.
+    UiSize,
+    /// v0.21a (wire op 187): `(Cap<Window>, Str) -> (Cap<Window>, Bool, I64 err)`.
+    UiSetTitle,
+    /// v0.21a (wire op 188): `(Cap<Window>, I64 font, I64 size_px, I64 max_w, Str)
+    /// -> (Cap<Window>, I64 w, I64 h)`.
+    UiMeasureText,
+    /// v0.21a (wire op 189): `(Cap<Window>, Bytes BUI1) -> (Cap<Window>, Bool, I64 err)`.
+    UiPresent,
+    /// v0.21a (wire op 190): `(Cap<Window>, I64 timeout_ms)
+    /// -> (Cap<Window>, I64 kind, I64 a, I64 b, I64 c, Str text)`.
+    UiPollEvent,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -1955,6 +1978,16 @@ pub const V020A_BEDROCKS: [BedrockId; 7] = [
     BedrockId::KeyOpen(KeyAlg::EcdsaP384),
     BedrockId::KeyRelease(KeyAlg::EcdsaP384),
     BedrockId::TlsAcceptWithKey,
+];
+
+/// The v0.21a (capability-safe display-list UI) additive bedrocks, wire ops `186..=190`,
+/// appended after [`V020A_BEDROCKS`] in [`BedrockId::ALL`].
+pub const V021A_BEDROCKS: [BedrockId; 5] = [
+    BedrockId::UiSize,
+    BedrockId::UiSetTitle,
+    BedrockId::UiMeasureText,
+    BedrockId::UiPresent,
+    BedrockId::UiPollEvent,
 ];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
@@ -2055,7 +2088,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V018_BEDROCKS.len()
     + V019A_BEDROCKS.len()
     + V019B_BEDROCKS.len()
-    + V020A_BEDROCKS.len();
+    + V020A_BEDROCKS.len()
+    + V021A_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2121,6 +2155,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V020A_BEDROCKS[v20a];
         i += 1;
         v20a += 1;
+    }
+    let mut v21a = 0;
+    while v21a < V021A_BEDROCKS.len() {
+        out[i] = V021A_BEDROCKS[v21a];
+        i += 1;
+        v21a += 1;
     }
     out
 }
@@ -2265,6 +2305,11 @@ impl BedrockId {
             BedrockId::VerifyEcdsaP384 => "verify_ecdsa_p384",
             BedrockId::KeyDestroyEcdsaP384 => "key_destroy_ecdsa_p384/2",
             BedrockId::TlsAcceptWithKey => "tls_accept_with_key",
+            BedrockId::UiSize => "ui_size",
+            BedrockId::UiSetTitle => "ui_set_title",
+            BedrockId::UiMeasureText => "ui_measure_text",
+            BedrockId::UiPresent => "ui_present",
+            BedrockId::UiPollEvent => "ui_poll_event",
         }
     }
 
@@ -2420,6 +2465,11 @@ impl BedrockId {
             BedrockId::VerifyEcdsaP384 => "binaric.crypto.verify_ecdsa_p384/1",
             BedrockId::KeyDestroyEcdsaP384 => "binaric.crypto.key_destroy_ecdsa_p384/2",
             BedrockId::TlsAcceptWithKey => "binaric.net.tls_accept_with_key/1",
+            BedrockId::UiSize => "binaric.ui.size/1",
+            BedrockId::UiSetTitle => "binaric.ui.set_title/1",
+            BedrockId::UiMeasureText => "binaric.ui.measure_text/1",
+            BedrockId::UiPresent => "binaric.ui.present/1",
+            BedrockId::UiPollEvent => "binaric.ui.poll_event/1",
         }
     }
 
@@ -2704,6 +2754,11 @@ impl BedrockId {
                 parent: ResourceId::Conn,
                 child: Type::Cap(ResourceId::Tls),
             },
+            BedrockId::UiSize
+            | BedrockId::UiSetTitle
+            | BedrockId::UiMeasureText
+            | BedrockId::UiPresent
+            | BedrockId::UiPollEvent => CapLaw::Preserve,
         }
     }
 
@@ -2905,6 +2960,17 @@ impl BedrockId {
             BedrockId::KeyDestroyEcdsaP384 => {
                 vec![Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384))]
             }
+            BedrockId::UiSize => vec![Type::Cap(ResourceId::Window)],
+            BedrockId::UiSetTitle => vec![Type::Cap(ResourceId::Window), Type::Str],
+            BedrockId::UiMeasureText => vec![
+                Type::Cap(ResourceId::Window),
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::Str,
+            ],
+            BedrockId::UiPresent => vec![Type::Cap(ResourceId::Window), Type::Bytes],
+            BedrockId::UiPollEvent => vec![Type::Cap(ResourceId::Window), Type::I64],
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3263,6 +3329,26 @@ impl BedrockId {
             ],
             BedrockId::VerifyEcdsaP384 => vec![Type::Bool],
             BedrockId::KeyDestroyEcdsaP384 => vec![Type::Bool, Type::I64],
+            BedrockId::UiSize => vec![
+                Type::Cap(ResourceId::Window),
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::UiSetTitle | BedrockId::UiPresent => {
+                vec![Type::Cap(ResourceId::Window), Type::Bool, Type::I64]
+            }
+            BedrockId::UiMeasureText => {
+                vec![Type::Cap(ResourceId::Window), Type::I64, Type::I64]
+            }
+            BedrockId::UiPollEvent => vec![
+                Type::Cap(ResourceId::Window),
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::Str,
+            ],
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3376,6 +3462,11 @@ impl BedrockId {
             | BedrockId::RxDup => EffectMask::SCHED,
             // v0.10 environment and processes.
             BedrockId::EnvGet => EffectMask::ENV,
+            BedrockId::UiSize
+            | BedrockId::UiSetTitle
+            | BedrockId::UiMeasureText
+            | BedrockId::UiPresent
+            | BedrockId::UiPollEvent => EffectMask::UI,
             BedrockId::ProcSpawn
             | BedrockId::ChildWrite
             | BedrockId::ChildCloseStdin

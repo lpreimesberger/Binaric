@@ -308,9 +308,9 @@ fn contract_table_ids_laws_effects_and_wire_ops() {
         BedrockId::GzipDecompress.output_types(),
         vec![Type::Bool, Type::Bytes, Type::I64]
     );
-    // Wire ops 0..=136 are unchanged; 141 is v0.17 (phase30), 142..=143 are v0.18 (phase32), and 186 is unknown (163..=178 are v0.19b, phase35; 179..=185 are v0.20a, phase37) (144..=162 are v0.19a, phase34).
+    // Wire ops 0..=136 are unchanged; 141 is v0.17 (phase30), 142..=143 are v0.18 (phase32), and 191 is unknown (163..=178 are v0.19b, phase35; 179..=185 are v0.20a, phase37) (144..=162 are v0.19a, phase34).
     assert!(BedrockExtOp::from_u8(136).is_some());
-    assert!(BedrockExtOp::from_u8(186).is_none());
+    assert!(BedrockExtOp::from_u8(191).is_none());
 }
 
 #[test]

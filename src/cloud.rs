@@ -181,6 +181,9 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::ENV) {
         out.push("env".to_string());
     }
+    if mask.contains(EffectMask::UI) {
+        out.push("ui".to_string());
+    }
     out
 }
 

@@ -7,5 +7,6 @@
 pub mod app;
 pub mod events;
 pub mod headless;
+pub mod images;
 pub mod live;
 pub mod render;

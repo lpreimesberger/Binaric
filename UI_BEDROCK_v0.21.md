@@ -3,7 +3,8 @@
 A Binaric program draws and reads input through one linear capability, `(cap window)`, and five
 contracts. It describes each frame as data (a BUI1 display list); the host validates the data and
 draws it. Sections 1 to 7 are the language, engines and host interface; section 8 is the window
-shell, `crates/binaric-ui`.
+shell, `crates/binaric-ui`. Section 9 is `v0.21b`: retained window images, BUI1 `DrawImage`, and
+the opt-in `--fs-root` grant.
 
 ## 1. Capability guarantees
 
@@ -88,6 +89,7 @@ as a key down (for shortcuts) and as text input (for text entry): use one of the
 | `0x06` | ClipPush | x, y, w, h `i32` |
 | `0x07` | ClipPop | none |
 | `0x08` | BlitRgba | x, y `i32`; w, h `u16`; len `u32`; `len` bytes, `len == w*h*4`, row-major non-premultiplied R, G, B, A |
+| `0x09` | DrawImage | x, y, w, h `i32`; image_id `u32` (21 bytes with the opcode) |
 
 Limits, all fail-closed:
 
@@ -96,7 +98,8 @@ Limits, all fail-closed:
 * clip depth at most 16; a ClipPop with nothing pushed is invalid; clips still open at the end of
   the frame end with it;
 * DrawText: font 0..=2, size `1..=512`, valid UTF-8;
-* unknown opcodes, truncated commands and a wrong magic are invalid.
+* unknown opcodes, truncated commands and a wrong magic are invalid;
+* `DrawImage`: `w` and `h` are non-negative and `image_id` is not `0`.
 
 Renderer notes: `(x, y)` of DrawText is the top-left of the text box, `max_w <= 0` does not wrap;
 a ClipPush intersects the current clip; radius may exceed half the rect (clamp it); `stroke_px`
@@ -163,6 +166,7 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
   [--engine birc|interp] [--fuel <n|unlimited>]
   [--trust <file.bpub.json>]... [--require-signed]
   [--screenshot <out.png>] [--events <events.json>]
+  [--fs-root <dir>]
 ```
 
 `--width` and `--height` are logical pixels, `1..=8192`. `--fuel` defaults to unlimited for a
@@ -176,9 +180,10 @@ any refusal or error.
   (`Bundle::enforce_trust`). A `.sexpr` is parsed and checked; `--store` (default `./.binaric`
   if present) resolves its calls. `--trust` and `--require-signed` are refused for a `.sexpr`,
   which carries no signature.
-* The shell grants `(cap window)` and nothing else, and v0.21a has no grant flags. Before
-  anything runs it refuses, by name, any other entry capability and any effect other than `ui`.
-  The entry must take exactly `((cap window))`: there are no value arguments.
+* The shell grants `(cap window)` and nothing else unless `--fs-root <dir>` is passed
+  (section 9). Before anything runs it refuses, by name, any other entry capability and any
+  effect other than `ui` (and `fs` when that grant is present). Without the flag the entry must
+  take exactly `((cap window))`: there are no value arguments.
 * **Capability banner.** Built from the verified effects and entry capabilities and printed to
   stderr before the window opens:
 
@@ -257,3 +262,99 @@ Every poll after the last reports close requested. Without `--events` the script
 `key` is `Enter`, `Escape`, `Backspace`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
 `ArrowRight` or a single printable character (`" "` is space). `modifiers` is the bit mask of
 section 3. Unknown kinds and fields are errors.
+
+## 9. v0.21b: retained window images
+
+Six contracts, appended after the v0.21a ops. All are `CapLaw::Preserve` on `Cap<Window>` with
+effect `ui`. `HASH_FORMAT_VERSION` stays 3.
+
+| op | name | contract | in | out |
+| --- | --- | --- | --- | --- |
+| 191 | `ui_image_stat` | `binaric.ui.image_stat/1` | window, `bytes` | window, `bool` ok, `i64` w, `i64` h, `i64` format, `i64` color_kind, `i64` err |
+| 192 | `ui_image_load` | `binaric.ui.image_load/1` | window, `bytes`, `i64` max_w, `i64` max_h | window, `i64` img_id, `i64` w, `i64` h, `i64` err |
+| 193 | `ui_image_create` | `binaric.ui.image_create/1` | window, `i64` w, `i64` h, `i64` rgba | window, `i64` img_id, `i64` err |
+| 194 | `ui_image_encode_png` | `binaric.ui.image_encode_png/1` | window, `i64` img_id | window, `bool` ok, `bytes` png, `i64` err |
+| 195 | `ui_image_free` | `binaric.ui.image_free/1` | window, `i64` img_id | window, `bool` ok, `i64` err |
+| 196 | `ui_image_render` | `binaric.ui.image_render/1` | window, `i64` img_id, `bytes` bui1 | window, `bool` ok, `i64` err |
+
+Image ids are positive and belong to the window. They are not capabilities: any op that holds
+the window may name any live id of that window. Ids are not reused after `ui_image_free`.
+
+### Probe and pixels
+
+`ui_image_stat` reads headers only and does not decode pixels. Input longer than 32 MiB is
+`EFBIG` (27). An unknown or invalid header returns `(false, 0, 0, 0, 0, 22)`.
+
+| `format` | meaning |
+| --- | --- |
+| 1 | PNG |
+| 2 | JPEG |
+| 3 | WebP |
+| 0 | error |
+
+| `color_kind` | meaning |
+| --- | --- |
+| 1 | Gray8 |
+| 2 | GrayAlpha8 |
+| 3 | Rgb8 |
+| 4 | Rgba8 |
+| 5 | Indexed / palette |
+| 6 | High bit depth (more than 8 bits per channel) |
+| 0 | error |
+
+`ui_image_load` decodes PNG, JPEG or WebP. The same 32 MiB input cap applies (`EFBIG`). Before
+any pixel buffer is allocated the source is refused with `EFBIG` when either side exceeds 16384
+or the product of the sides exceeds 64_000_000. A corrupt image is `EINVAL` (22).
+
+If `max_w > 0` or `max_h > 0`, the image is downscaled proportionally to fit every positive
+bound. It is never upscaled. A bound that is not positive is ignored. The stored size is also
+fitted inside 4096×4096. The retained pixmap is premultiplied RGBA8 on the window shell.
+
+`ui_image_create` allocates `w`×`h` with `1 <= w <= 4096` and `1 <= h <= 4096`, filled with
+`rgba` (`0xRRGGBBAA`, the low 32 bits). Out-of-range sizes return `(0, 22)`.
+
+### Store caps
+
+A window holds at most 128 live images and at most 64 MiB of retained pixel bytes
+(`width * height * 4`, summed). Exceeding the image count returns `img_id = 0` and `ENOMEM`
+(12). Exceeding the byte budget returns `img_id = 0` and `ENOBUFS` (105). `ui_image_free`
+releases the slot and the bytes immediately. An unknown or already freed id is `(false, 2)`.
+
+### Draw and render
+
+`DrawImage` draws retained image `image_id` into the logical rect `(x, y, w, h)`, scaled to that
+rect. `ui_present` and `ui_image_render` both decode the frame first. Then they check every
+`DrawImage` id against the window's image table before drawing anything. An unknown id rejects
+the whole frame with `(false, 2)` and draws nothing.
+
+`ui_image_render` draws the frame onto image `img_id` at scale 1, using the same renderer as the
+window, and keeps the image's existing pixels except where the frame paints. An unknown
+`img_id` is `ENOENT` (2). A malformed frame is `EINVAL` (22) or `EFBIG` (27). A `DrawImage`
+whose `image_id` equals the image being rendered into is `EINVAL` (22).
+
+`ui_image_encode_png` returns the image as an 8-bit RGBA PNG. An unknown id is
+`(false, empty bytes, 2)`.
+
+A host with no window answers the v0.21a `ENOSYS` shapes: image ops return their failure values
+and errno 38. Frame validation still happens first, so a malformed `bui1` is 22 or 27 even then.
+
+`RecordingHost` probes all three formats and decodes 8-bit non-interlaced PNG. The window shell
+decodes PNG, JPEG and WebP.
+
+### `--fs-root`
+
+`binaric-ui run` stays deny-all beyond `(cap window)` by default. `--fs-root <dir>` is the only
+extra grant. The directory must exist. The shell then passes a rooted `FsRoot` to `OsHost`
+(`openat2` confinement) and supplies `HostArg::Cap(fs_root)` in the entry parameter slot that
+asks for it, beside `(cap window)`. The entry may take `(cap window)` and `(cap fs_root)` in
+either order, and may declare effect `fs`. Any other cap, effect or value argument is still
+refused.
+
+With the flag the banner names the grant, for example:
+
+```
+[binaric-ui] effects=[ui fs] caps=[window fs_root] (no net, no env, no proc)
+```
+
+and the title bar starts with `[binaric-ui caps=window fs_root]`. Without the flag the banner
+and title are unchanged, and an app that asks for `(cap fs_root)` is refused.

@@ -1904,6 +1904,18 @@ pub enum BedrockId {
     /// v0.21a (wire op 190): `(Cap<Window>, I64 timeout_ms)
     /// -> (Cap<Window>, I64 kind, I64 a, I64 b, I64 c, Str text)`.
     UiPollEvent,
+    /// v0.21b (wire op 191): header probe of PNG/JPEG/WebP bytes.
+    UiImageStat,
+    /// v0.21b (wire op 192): decode and retain an image, optionally downscaled.
+    UiImageLoad,
+    /// v0.21b (wire op 193): allocate a solid RGBA8 retained image.
+    UiImageCreate,
+    /// v0.21b (wire op 194): encode a retained image as PNG.
+    UiImageEncodePng,
+    /// v0.21b (wire op 195): drop a retained image.
+    UiImageFree,
+    /// v0.21b (wire op 196): draw a BUI1 frame onto a retained image.
+    UiImageRender,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -1988,6 +2000,17 @@ pub const V021A_BEDROCKS: [BedrockId; 5] = [
     BedrockId::UiMeasureText,
     BedrockId::UiPresent,
     BedrockId::UiPollEvent,
+];
+
+/// The v0.21b (retained window images) additive bedrocks, wire ops `191..=196`,
+/// appended after [`V021A_BEDROCKS`] in [`BedrockId::ALL`].
+pub const V021B_BEDROCKS: [BedrockId; 6] = [
+    BedrockId::UiImageStat,
+    BedrockId::UiImageLoad,
+    BedrockId::UiImageCreate,
+    BedrockId::UiImageEncodePng,
+    BedrockId::UiImageFree,
+    BedrockId::UiImageRender,
 ];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
@@ -2089,7 +2112,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V019A_BEDROCKS.len()
     + V019B_BEDROCKS.len()
     + V020A_BEDROCKS.len()
-    + V021A_BEDROCKS.len();
+    + V021A_BEDROCKS.len()
+    + V021B_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2161,6 +2185,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V021A_BEDROCKS[v21a];
         i += 1;
         v21a += 1;
+    }
+    let mut v21b = 0;
+    while v21b < V021B_BEDROCKS.len() {
+        out[i] = V021B_BEDROCKS[v21b];
+        i += 1;
+        v21b += 1;
     }
     out
 }
@@ -2310,6 +2340,12 @@ impl BedrockId {
             BedrockId::UiMeasureText => "ui_measure_text",
             BedrockId::UiPresent => "ui_present",
             BedrockId::UiPollEvent => "ui_poll_event",
+            BedrockId::UiImageStat => "ui_image_stat",
+            BedrockId::UiImageLoad => "ui_image_load",
+            BedrockId::UiImageCreate => "ui_image_create",
+            BedrockId::UiImageEncodePng => "ui_image_encode_png",
+            BedrockId::UiImageFree => "ui_image_free",
+            BedrockId::UiImageRender => "ui_image_render",
         }
     }
 
@@ -2470,6 +2506,12 @@ impl BedrockId {
             BedrockId::UiMeasureText => "binaric.ui.measure_text/1",
             BedrockId::UiPresent => "binaric.ui.present/1",
             BedrockId::UiPollEvent => "binaric.ui.poll_event/1",
+            BedrockId::UiImageStat => "binaric.ui.image_stat/1",
+            BedrockId::UiImageLoad => "binaric.ui.image_load/1",
+            BedrockId::UiImageCreate => "binaric.ui.image_create/1",
+            BedrockId::UiImageEncodePng => "binaric.ui.image_encode_png/1",
+            BedrockId::UiImageFree => "binaric.ui.image_free/1",
+            BedrockId::UiImageRender => "binaric.ui.image_render/1",
         }
     }
 
@@ -2758,7 +2800,13 @@ impl BedrockId {
             | BedrockId::UiSetTitle
             | BedrockId::UiMeasureText
             | BedrockId::UiPresent
-            | BedrockId::UiPollEvent => CapLaw::Preserve,
+            | BedrockId::UiPollEvent
+            | BedrockId::UiImageStat
+            | BedrockId::UiImageLoad
+            | BedrockId::UiImageCreate
+            | BedrockId::UiImageEncodePng
+            | BedrockId::UiImageFree
+            | BedrockId::UiImageRender => CapLaw::Preserve,
         }
     }
 
@@ -2971,6 +3019,25 @@ impl BedrockId {
             ],
             BedrockId::UiPresent => vec![Type::Cap(ResourceId::Window), Type::Bytes],
             BedrockId::UiPollEvent => vec![Type::Cap(ResourceId::Window), Type::I64],
+            BedrockId::UiImageStat => vec![Type::Cap(ResourceId::Window), Type::Bytes],
+            BedrockId::UiImageLoad => vec![
+                Type::Cap(ResourceId::Window),
+                Type::Bytes,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::UiImageCreate => vec![
+                Type::Cap(ResourceId::Window),
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::UiImageEncodePng | BedrockId::UiImageFree => {
+                vec![Type::Cap(ResourceId::Window), Type::I64]
+            }
+            BedrockId::UiImageRender => {
+                vec![Type::Cap(ResourceId::Window), Type::I64, Type::Bytes]
+            }
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3349,6 +3416,34 @@ impl BedrockId {
                 Type::I64,
                 Type::Str,
             ],
+            BedrockId::UiImageStat => vec![
+                Type::Cap(ResourceId::Window),
+                Type::Bool,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::UiImageLoad => vec![
+                Type::Cap(ResourceId::Window),
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::UiImageCreate => {
+                vec![Type::Cap(ResourceId::Window), Type::I64, Type::I64]
+            }
+            BedrockId::UiImageEncodePng => vec![
+                Type::Cap(ResourceId::Window),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::UiImageFree | BedrockId::UiImageRender => {
+                vec![Type::Cap(ResourceId::Window), Type::Bool, Type::I64]
+            }
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3466,7 +3561,13 @@ impl BedrockId {
             | BedrockId::UiSetTitle
             | BedrockId::UiMeasureText
             | BedrockId::UiPresent
-            | BedrockId::UiPollEvent => EffectMask::UI,
+            | BedrockId::UiPollEvent
+            | BedrockId::UiImageStat
+            | BedrockId::UiImageLoad
+            | BedrockId::UiImageCreate
+            | BedrockId::UiImageEncodePng
+            | BedrockId::UiImageFree
+            | BedrockId::UiImageRender => EffectMask::UI,
             BedrockId::ProcSpawn
             | BedrockId::ChildWrite
             | BedrockId::ChildCloseStdin

@@ -223,6 +223,13 @@ pub enum BedrockExtOp {
     UiMeasureText = 188,
     UiPresent = 189,
     UiPollEvent = 190,
+    /// v0.21b (`191..=196`): retained window images.
+    UiImageStat = 191,
+    UiImageLoad = 192,
+    UiImageCreate = 193,
+    UiImageEncodePng = 194,
+    UiImageFree = 195,
+    UiImageRender = 196,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -434,6 +441,12 @@ impl BedrockExtOp {
             188 => Some(Self::UiMeasureText),
             189 => Some(Self::UiPresent),
             190 => Some(Self::UiPollEvent),
+            191 => Some(Self::UiImageStat),
+            192 => Some(Self::UiImageLoad),
+            193 => Some(Self::UiImageCreate),
+            194 => Some(Self::UiImageEncodePng),
+            195 => Some(Self::UiImageFree),
+            196 => Some(Self::UiImageRender),
             _ => None,
         }
     }
@@ -565,6 +578,12 @@ impl BedrockExtOp {
             BedrockId::UiMeasureText => Some(Self::UiMeasureText),
             BedrockId::UiPresent => Some(Self::UiPresent),
             BedrockId::UiPollEvent => Some(Self::UiPollEvent),
+            BedrockId::UiImageStat => Some(Self::UiImageStat),
+            BedrockId::UiImageLoad => Some(Self::UiImageLoad),
+            BedrockId::UiImageCreate => Some(Self::UiImageCreate),
+            BedrockId::UiImageEncodePng => Some(Self::UiImageEncodePng),
+            BedrockId::UiImageFree => Some(Self::UiImageFree),
+            BedrockId::UiImageRender => Some(Self::UiImageRender),
             _ => None,
         }
     }
@@ -726,6 +745,12 @@ impl BedrockExtOp {
             Self::UiMeasureText => BedrockId::UiMeasureText,
             Self::UiPresent => BedrockId::UiPresent,
             Self::UiPollEvent => BedrockId::UiPollEvent,
+            Self::UiImageStat => BedrockId::UiImageStat,
+            Self::UiImageLoad => BedrockId::UiImageLoad,
+            Self::UiImageCreate => BedrockId::UiImageCreate,
+            Self::UiImageEncodePng => BedrockId::UiImageEncodePng,
+            Self::UiImageFree => BedrockId::UiImageFree,
+            Self::UiImageRender => BedrockId::UiImageRender,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -5025,7 +5050,13 @@ fn exec_vm_bedrock_ext(
         | BedrockId::UiSetTitle
         | BedrockId::UiMeasureText
         | BedrockId::UiPresent
-        | BedrockId::UiPollEvent => {
+        | BedrockId::UiPollEvent
+        | BedrockId::UiImageStat
+        | BedrockId::UiImageLoad
+        | BedrockId::UiImageCreate
+        | BedrockId::UiImageEncodePng
+        | BedrockId::UiImageFree
+        | BedrockId::UiImageRender => {
             let args = inputs
                 .iter()
                 .map(|&r| read_reg(regs, r, image, pc))

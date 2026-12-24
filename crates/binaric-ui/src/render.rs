@@ -194,6 +194,19 @@ impl Renderer {
         self.render_device(cmds, device(width), device(height), scale)
     }
 
+    /// As [`Renderer::render`], with retained images available to `DrawImage`.
+    pub fn render_with(
+        &mut self,
+        cmds: &[Cmd],
+        width: u32,
+        height: u32,
+        scale: f32,
+        images: &crate::images::ImageStore,
+    ) -> Option<Pixmap> {
+        let device = |v: u32| (v as f32 * scale).round() as u32;
+        self.render_device_with(cmds, device(width), device(height), scale, Some(images))
+    }
+
     /// As [`Renderer::render`], with the canvas size already in device pixels.
     pub fn render_device(
         &mut self,
@@ -202,11 +215,53 @@ impl Renderer {
         height: u32,
         scale: f32,
     ) -> Option<Pixmap> {
+        self.render_device_with(cmds, width, height, scale, None)
+    }
+
+    /// Window render: opaque black underneath, alpha forced to 255.
+    pub fn render_device_with(
+        &mut self,
+        cmds: &[Cmd],
+        width: u32,
+        height: u32,
+        scale: f32,
+        images: Option<&crate::images::ImageStore>,
+    ) -> Option<Pixmap> {
         if width > MAX_CANVAS || height > MAX_CANVAS || !(scale.is_finite() && scale > 0.0) {
             return None;
         }
         let mut pixmap = Pixmap::new(width, height)?;
         pixmap.fill(tiny_skia::Color::BLACK);
+        self.paint(&mut pixmap, cmds, width, height, scale, images)?;
+        for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some(pixmap)
+    }
+
+    /// Draws `cmds` onto an existing pixmap. Alpha is left as painted. Scale is 1 for
+    /// `ui_image_render`.
+    pub fn draw_onto(
+        &mut self,
+        pixmap: &mut Pixmap,
+        cmds: &[Cmd],
+        width: u32,
+        height: u32,
+        scale: f32,
+        images: &crate::images::ImageStore,
+    ) -> Option<()> {
+        self.paint(pixmap, cmds, width, height, scale, Some(images))
+    }
+
+    fn paint(
+        &mut self,
+        pixmap: &mut Pixmap,
+        cmds: &[Cmd],
+        width: u32,
+        height: u32,
+        scale: f32,
+        images: Option<&crate::images::ImageStore>,
+    ) -> Option<()> {
         let full = Clip {
             x0: 0,
             y0: 0,
@@ -366,7 +421,7 @@ impl Renderer {
                 } => {
                     let max_w = u32::try_from(*max_w).ok().filter(|w| *w > 0);
                     self.draw_text(
-                        &mut pixmap,
+                        pixmap,
                         clip,
                         (*x, *y),
                         (*font, *size_px, max_w, text),
@@ -402,13 +457,39 @@ impl Renderer {
                         );
                     }
                 }
+                Cmd::DrawImage {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image_id,
+                } => {
+                    if *w == 0 || *h == 0 {
+                        continue;
+                    }
+                    let Some(source) = images.and_then(|store| store.get(*image_id)) else {
+                        continue;
+                    };
+                    let paint = PixmapPaint {
+                        quality: FilterQuality::Bilinear,
+                        ..PixmapPaint::default()
+                    };
+                    let sx = (*w as f32 * scale) / source.width() as f32;
+                    let sy = (*h as f32 * scale) / source.height() as f32;
+                    let (tx, ty) = (*x as f32 * scale, *y as f32 * scale);
+                    pixmap.draw_pixmap(
+                        0,
+                        0,
+                        source.as_ref(),
+                        &paint,
+                        Transform::from_row(sx, 0.0, 0.0, sy, tx, ty),
+                        mask.get(clip, width, height),
+                    );
+                }
                 Cmd::ClipPush { .. } | Cmd::ClipPop => {}
             }
         }
-        for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
-        Some(pixmap)
+        Some(())
     }
 
     fn draw_text(

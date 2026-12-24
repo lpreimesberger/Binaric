@@ -22,8 +22,9 @@ options:
   --require-signed         Reject unsigned or unverified bundles (.bnr only)
   --screenshot <out.png>   Run without a display and write the last presented frame
   --events <events.json>   Scripted window events (with --screenshot)
+  --fs-root <dir>          Grant (cap fs_root) rooted at this directory
 
-The app is granted (cap window) and nothing else.";
+The app is granted (cap window). --fs-root also grants (cap fs_root).";
 
 struct RunArgs {
     app: PathBuf,
@@ -34,6 +35,7 @@ struct RunArgs {
     fuel: Option<u64>,
     screenshot: Option<PathBuf>,
     events: Option<PathBuf>,
+    fs_root: Option<PathBuf>,
 }
 
 fn main() {
@@ -75,6 +77,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         fuel: None,
         screenshot: None,
         events: None,
+        fs_root: None,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -101,6 +104,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 | "--trust"
                 | "--screenshot"
                 | "--events"
+                | "--fs-root"
         ) {
             return Err(format!("unknown option '{flag}'\n\n{USAGE}"));
         }
@@ -128,6 +132,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             "--height" => out.size.1 = side()?,
             "--screenshot" => out.screenshot = Some(PathBuf::from(value)),
             "--events" => out.events = Some(PathBuf::from(value)),
+            "--fs-root" => out.fs_root = Some(PathBuf::from(value)),
             "--engine" => {
                 out.engine = match text()? {
                     "birc" => Engine::Birc,
@@ -166,7 +171,14 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         }
         None => headless::default_events(),
     };
-    let app = App::load(&args.app, &args.load)?;
+    if let Some(root) = &args.fs_root {
+        let meta =
+            std::fs::metadata(root).map_err(|e| format!("--fs-root '{}': {e}", root.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("--fs-root '{}' is not a directory", root.display()));
+        }
+    }
+    let app = App::load_granted(&args.app, &args.load, args.fs_root.clone())?;
     eprintln!("{}", app.banner());
     match args.screenshot {
         Some(out) => {

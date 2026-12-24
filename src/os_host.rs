@@ -1848,6 +1848,48 @@ impl HostEnv for OsHost {
             .map_or(UiEvent::CloseRequested, |ui| ui.poll_event(timeout_ms))
     }
 
+    fn ui_image_stat(&mut self, data: &[u8]) -> crate::ui::ImageStat {
+        self.ui
+            .as_mut()
+            .map_or(crate::ui::stat_fail(38), |ui| ui.image_stat(data))
+    }
+
+    fn ui_image_load(&mut self, data: &[u8], max_w: i64, max_h: i64) -> crate::ui::ImageLoad {
+        self.ui
+            .as_mut()
+            .map_or((0, 0, 0, 38), |ui| ui.image_load(data, max_w, max_h))
+    }
+
+    fn ui_image_create(&mut self, w: i64, h: i64, rgba: i64) -> crate::ui::ImageCreate {
+        self.ui
+            .as_mut()
+            .map_or((0, 38), |ui| ui.image_create(w, h, rgba))
+    }
+
+    fn ui_image_encode_png(&mut self, img_id: i64) -> crate::ui::ImageEncode {
+        self.ui
+            .as_mut()
+            .map_or((false, Vec::new(), 38), |ui| ui.image_encode_png(img_id))
+    }
+
+    fn ui_image_free(&mut self, img_id: i64) -> (bool, i64) {
+        self.ui
+            .as_mut()
+            .map_or((false, 38), |ui| ui.image_free(img_id))
+    }
+
+    fn ui_image_render(&mut self, img_id: i64, frame: &[u8], cmds: Vec<Cmd>) -> (bool, i64) {
+        ui_status(
+            self.ui
+                .as_mut()
+                .map(|ui| ui.image_render(img_id, frame, cmds)),
+        )
+    }
+
+    fn ui_image_live(&mut self, img_id: u32) -> bool {
+        self.ui.as_mut().is_some_and(|ui| ui.image_live(img_id))
+    }
+
     fn gpio_set(&mut self, pin: u16, level: bool) {
         eprintln!(
             "[gpio sim] pin {pin} <- {}",

@@ -24,6 +24,7 @@ pub const OP_DRAW_TEXT: u8 = 0x05;
 pub const OP_CLIP_PUSH: u8 = 0x06;
 pub const OP_CLIP_POP: u8 = 0x07;
 pub const OP_BLIT_RGBA: u8 = 0x08;
+pub const OP_DRAW_IMAGE: u8 = 0x09;
 
 const EINVAL: i64 = 22;
 const EFBIG: i64 = 27;
@@ -114,6 +115,15 @@ pub enum Cmd {
         h: u16,
         pixels: Vec<u8>,
     },
+    /// Draws retained image `image_id` into the logical rect `(x, y, w, h)`.
+    /// `w` and `h` are non-negative and `image_id` is non-zero.
+    DrawImage {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        image_id: u32,
+    },
 }
 
 /// Why a frame was rejected. [`BuiError::errno`] is what `ui_present` reports.
@@ -131,6 +141,7 @@ pub enum BuiError {
     ClipOverflow { offset: usize },
     ClipUnderflow { offset: usize },
     BlitLength { offset: usize },
+    BadImage { offset: usize },
 }
 
 impl BuiError {
@@ -292,6 +303,20 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Cmd>, BuiError> {
                     .ok_or(BuiError::ClipUnderflow { offset })?;
                 Cmd::ClipPop
             }
+            OP_DRAW_IMAGE => {
+                let (x, y, w, h) = (r.i32()?, r.i32()?, r.i32()?, r.i32()?);
+                let image_id = r.u32()?;
+                if w < 0 || h < 0 || image_id == 0 {
+                    return Err(BuiError::BadImage { offset });
+                }
+                Cmd::DrawImage {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image_id,
+                }
+            }
             OP_BLIT_RGBA => {
                 let (x, y) = (r.i32()?, r.i32()?);
                 let (w, h) = (r.u16()?, r.u16()?);
@@ -362,6 +387,17 @@ impl BuiWriter {
     }
 
     /// Appends any command. A `DrawText` over 65535 bytes is cut to its `u16` length prefix.
+    /// Appends `DrawImage`.
+    pub fn draw_image(&mut self, x: i32, y: i32, w: i32, h: i32, image_id: u32) -> &mut Self {
+        self.push(&Cmd::DrawImage {
+            x,
+            y,
+            w,
+            h,
+            image_id,
+        })
+    }
+
     pub fn push(&mut self, cmd: &Cmd) -> &mut Self {
         match *cmd {
             Cmd::Clear { rgba } => self.op(OP_CLEAR).u32(rgba),
@@ -439,8 +475,26 @@ impl BuiWriter {
                 self.buf.extend_from_slice(pixels);
                 self
             }
+            Cmd::DrawImage {
+                x,
+                y,
+                w,
+                h,
+                image_id,
+            } => {
+                self.op(OP_DRAW_IMAGE).i32s(&[x, y, w, h]).u32(image_id);
+                self
+            }
         }
     }
+}
+
+/// Every `DrawImage` id in `cmds`, in order.
+pub fn draw_image_ids(cmds: &[Cmd]) -> impl Iterator<Item = u32> + '_ {
+    cmds.iter().filter_map(|cmd| match cmd {
+        Cmd::DrawImage { image_id, .. } => Some(*image_id),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -497,6 +551,13 @@ mod tests {
                 w: 2,
                 h: 1,
                 pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            Cmd::DrawImage {
+                x: -2,
+                y: 3,
+                w: 4,
+                h: 5,
+                image_id: 7,
             },
         ]
     }
@@ -565,13 +626,57 @@ mod tests {
         assert_eq!(decode(b""), Err(BuiError::BadMagic));
         assert_eq!(decode(b"BUI2"), Err(BuiError::BadMagic));
         assert!(matches!(
-            decode(b"BUI1\x09"),
-            Err(BuiError::UnknownOpcode { opcode: 9, .. })
+            decode(b"BUI1\x0a"),
+            Err(BuiError::UnknownOpcode { opcode: 10, .. })
         ));
         assert!(matches!(
             decode(b"BUI1\x00"),
             Err(BuiError::UnknownOpcode { opcode: 0, .. })
         ));
+        // DrawImage layout: opcode, x, y, w, h, image_id.
+        let draw = frame(&[Cmd::DrawImage {
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+            image_id: 5,
+        }]);
+        assert_eq!(
+            draw,
+            [
+                b'B', b'U', b'I', b'1', 9, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0,
+                0
+            ]
+        );
+        for bad in [
+            Cmd::DrawImage {
+                x: 0,
+                y: 0,
+                w: -1,
+                h: 1,
+                image_id: 1,
+            },
+            Cmd::DrawImage {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: -1,
+                image_id: 1,
+            },
+            Cmd::DrawImage {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+                image_id: 0,
+            },
+        ] {
+            assert!(matches!(
+                decode(&frame(std::slice::from_ref(&bad))),
+                Err(BuiError::BadImage { .. } | BuiError::NegativeSize { .. })
+            ));
+            assert_eq!(errno_of(&frame(&[bad])), 22);
+        }
         // A good command followed by a bad one yields no commands at all.
         let mut bytes = frame(&[Cmd::Clear { rgba: 0 }]);
         bytes.push(0xff);

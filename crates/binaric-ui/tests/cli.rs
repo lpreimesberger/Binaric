@@ -241,6 +241,78 @@ fn anything_beyond_the_window_is_refused() {
 }
 
 #[test]
+fn a_retained_image_is_drawn_into_the_screenshot() {
+    let dir = Dir::new("draw");
+    // Create a 1x1 red image (id 1) and draw it over a 8x8 black frame at (2, 2) size 3x3.
+    dir.write(
+        "app.sexpr",
+        r#"(program [ui] ((%w (cap window))) -> ((cap window))
+  ((%w1 %id %err) (bedrock ui_image_create %w 1 1 4278190335))
+  (%frame (prim bytes_concat #x"42554931" #x"01ff000000"
+    #x"09" #x"02000000" #x"02000000" #x"03000000" #x"03000000" #x"01000000"))
+  ((%w2 %ok %perr) (bedrock ui_present %w1 %frame))
+  (results %w2))"#,
+    );
+    let o = run(
+        &dir,
+        &[
+            "run",
+            "app.sexpr",
+            "--width",
+            "8",
+            "--height",
+            "8",
+            "--screenshot",
+            "out.png",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (_, _, px) = read_png(&dir.0.join("out.png"));
+    assert_eq!(px[3 * 8 + 3], 0xff0000);
+    assert_eq!(px[0], 0x000000);
+}
+
+#[test]
+fn fs_root_is_opt_in_and_named_in_the_banner() {
+    let dir = Dir::new("fs");
+    dir.write("note.txt", "hi");
+    dir.write(
+        "app.sexpr",
+        r#"(program [ui fs] ((%w (cap window)) (%root (cap fs_root))) -> ((cap window) (cap fs_root))
+  (%path (const bytes #x"6e6f74652e747874"))
+  ((%root1 %ok %size %kind %mtime %err) (bedrock fs_stat/2 %root %path))
+  ((%w1 %pok %perr) (bedrock ui_present %w #x"4255493101ff000000"))
+  (results %w1 %root1))"#,
+    );
+    refused(
+        &run(&dir, &["run", "app.sexpr", "--screenshot", "no.png"]),
+        "requires (cap fs_root)",
+    );
+    let o = run(
+        &dir,
+        &[
+            "run",
+            "app.sexpr",
+            "--fs-root",
+            ".",
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--screenshot",
+            "out.png",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("caps=[window fs_root]"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(dir.0.join("out.png").exists());
+}
+
+#[test]
 fn a_live_run_without_a_display_fails_cleanly() {
     // Only where the display is named by the environment.
     if !cfg!(target_os = "linux") {

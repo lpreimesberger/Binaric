@@ -1092,3 +1092,7 @@ ECDSA P-384 and `tls_accept_with_key` are WebPKI interoperability, not CNSA 2.0 
 ## v0.21a additive bedrocks: capability-safe display-list UI
 
 `(cap window)` (wire 29), effect `ui` (bit 13), ops 186..=190, all `CapLaw::Preserve`: `binaric.ui.size/1`, `binaric.ui.set_title/1`, `binaric.ui.measure_text/1`, `binaric.ui.present/1`, `binaric.ui.poll_event/1`. Signatures, event codes, the BUI1 frame format and the host interface are in `UI_BEDROCK_v0.21.md`. `HASH_FORMAT_VERSION` is unchanged (3).
+
+## v0.21b additive bedrocks: retained window images
+
+Ops 191..=196, appended after `V021A_BEDROCKS`, all `CapLaw::Preserve` on `Cap<Window>` with effect `ui`: `binaric.ui.image_stat/1`, `binaric.ui.image_load/1`, `binaric.ui.image_create/1`, `binaric.ui.image_encode_png/1`, `binaric.ui.image_free/1`, `binaric.ui.image_render/1`. BUI1 gains opcode `0x09` `DrawImage`. Caps, format codes and `--fs-root` are in `UI_BEDROCK_v0.21.md`. `HASH_FORMAT_VERSION` stays 3.

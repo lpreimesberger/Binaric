@@ -704,7 +704,13 @@ fn lower_region(
                 | BedrockId::UiSetTitle
                 | BedrockId::UiMeasureText
                 | BedrockId::UiPresent
-                | BedrockId::UiPollEvent => {
+                | BedrockId::UiPollEvent
+                | BedrockId::UiImageStat
+                | BedrockId::UiImageLoad
+                | BedrockId::UiImageCreate
+                | BedrockId::UiImageEncodePng
+                | BedrockId::UiImageFree
+                | BedrockId::UiImageRender => {
                     return Err(LlvmError::Unsupported(format!(
                         "{} (window UI) has no native lowering; {UI_HINT}",
                         bedrock.name()

@@ -1,8 +1,9 @@
 # binaric-ui
 
 The window shell for Binaric display-list UI apps. An app gets one linear capability,
-`(cap window)`: it can draw into its window and read that window's events. No filesystem,
-network, environment or process access is granted, and an app that asks for any is refused.
+`(cap window)`: it can draw into its window, keep retained images, and read that window's
+events. No filesystem, network, environment or process access is granted unless
+`binaric-ui run --fs-root <dir>` is passed, and an app that asks for any other cap is refused.
 
 ```
 binaric-ui run app.sexpr

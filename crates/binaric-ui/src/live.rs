@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use binaric::bui::{Cmd, Font};
 use binaric::ui::{
-    Key, UiEvent, UiHost, BUTTONS_LEFT, BUTTONS_MIDDLE, BUTTONS_RIGHT, BUTTON_LEFT, BUTTON_MIDDLE,
-    BUTTON_RIGHT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
+    ImageCreate, ImageEncode, ImageLoad, ImageStat, Key, UiEvent, UiHost, BUTTONS_LEFT,
+    BUTTONS_MIDDLE, BUTTONS_RIGHT, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_SUPER,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -19,6 +20,7 @@ use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::app::{App, Engine};
+use crate::images::ImageStore;
 use crate::render::{font_database, to_softbuffer, FontMode, Renderer};
 
 const EPIPE: i64 = 32;
@@ -120,6 +122,7 @@ struct Shared {
     events: EventQueue,
     mailbox: Mutex<Mailbox>,
     size: Mutex<(i64, i64, i64)>,
+    images: Mutex<ImageStore>,
 }
 
 enum Wake {
@@ -172,7 +175,36 @@ impl UiHost for LiveHost {
     }
 
     fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64> {
+        lock(&self.shared.images).check_draws(&frame)?;
         self.post(|mail| mail.frame = Some(frame))
+    }
+
+    fn image_stat(&mut self, data: &[u8]) -> ImageStat {
+        lock(&self.shared.images).stat(data)
+    }
+
+    fn image_load(&mut self, data: &[u8], max_w: i64, max_h: i64) -> ImageLoad {
+        lock(&self.shared.images).load(data, max_w, max_h)
+    }
+
+    fn image_create(&mut self, w: i64, h: i64, rgba: i64) -> ImageCreate {
+        lock(&self.shared.images).create(w, h, rgba)
+    }
+
+    fn image_encode_png(&mut self, img_id: i64) -> ImageEncode {
+        lock(&self.shared.images).encode_png(img_id)
+    }
+
+    fn image_free(&mut self, img_id: i64) -> (bool, i64) {
+        lock(&self.shared.images).free(img_id)
+    }
+
+    fn image_render(&mut self, img_id: i64, _frame: &[u8], cmds: Vec<Cmd>) -> Result<(), i64> {
+        lock(&self.shared.images).render_into(img_id, &cmds, &mut self.renderer)
+    }
+
+    fn image_live(&mut self, img_id: u32) -> bool {
+        lock(&self.shared.images).contains(img_id)
     }
 
     fn poll_event(&mut self, timeout_ms: i64) -> UiEvent {
@@ -188,7 +220,18 @@ pub fn window_title(title: &str) -> String {
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
-    format!("[binaric-ui caps=window] {title}")
+    window_title_for(&title, false)
+}
+
+/// As [`window_title`], naming `fs_root` when that grant is present.
+pub fn window_title_for(title: &str, fs_root: bool) -> String {
+    let title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    let caps = if fs_root { "window fs_root" } else { "window" };
+    format!("[binaric-ui caps={caps}] {title}")
 }
 
 /// The delivered key for a winit logical key.
@@ -244,7 +287,7 @@ struct Surface {
 impl Surface {
     fn open(event_loop: &ActiveEventLoop, title: &str, size: (u32, u32)) -> Result<Self, String> {
         let attributes = Window::default_attributes()
-            .with_title(window_title(title))
+            .with_title(title)
             .with_inner_size(LogicalSize::new(size.0, size.1));
         let window = Arc::new(
             event_loop
@@ -270,13 +313,20 @@ impl Surface {
         )
     }
 
-    fn draw(&mut self, renderer: &mut Renderer, frame: &[Cmd]) -> Result<(), String> {
+    fn draw(
+        &mut self,
+        renderer: &mut Renderer,
+        frame: &[Cmd],
+        images: &ImageStore,
+    ) -> Result<(), String> {
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
         };
         let scale = self.window.scale_factor() as f32;
-        let Some(pixmap) = renderer.render_device(frame, size.width, size.height, scale) else {
+        let Some(pixmap) =
+            renderer.render_device_with(frame, size.width, size.height, scale, Some(images))
+        else {
             return Ok(());
         };
         self.surface.resize(w, h).map_err(|e| e.to_string())?;
@@ -298,6 +348,7 @@ struct Pending {
 
 struct Shell {
     title: String,
+    fs_root: bool,
     initial_size: (u32, u32),
     pending: Option<Pending>,
     shared: Arc<Shared>,
@@ -377,7 +428,8 @@ impl ApplicationHandler<Wake> for Shell {
         if self.surface.is_some() || self.close_deadline.is_some() {
             return;
         }
-        match Surface::open(event_loop, &self.title, self.initial_size) {
+        let title = window_title_for(&self.title, self.fs_root);
+        match Surface::open(event_loop, &title, self.initial_size) {
             Ok(surface) => {
                 let (w, h, scale) = surface.size();
                 *lock(&self.shared.size) = (w, h, scale);
@@ -397,7 +449,7 @@ impl ApplicationHandler<Wake> for Shell {
             Wake::Mail => {
                 let mail = std::mem::take(&mut *lock(&self.shared.mailbox));
                 if let (Some(title), Some(s)) = (mail.title, &self.surface) {
-                    s.window.set_title(&window_title(&title));
+                    s.window.set_title(&window_title_for(&title, self.fs_root));
                 }
                 if let Some(frame) = mail.frame {
                     self.frame = frame;
@@ -417,7 +469,8 @@ impl ApplicationHandler<Wake> for Shell {
             WindowEvent::RedrawRequested => {
                 // Redraws replay the last frame; the program is not involved.
                 if let Some(s) = &mut self.surface {
-                    if let Err(e) = s.draw(&mut self.renderer, &self.frame) {
+                    let images = lock(&self.shared.images);
+                    if let Err(e) = s.draw(&mut self.renderer, &self.frame, &images) {
                         eprintln!("[binaric-ui] draw failed: {e}");
                     }
                 }
@@ -538,9 +591,12 @@ pub fn run(
         events: EventQueue::default(),
         mailbox: Mutex::default(),
         size: Mutex::new((size.0.into(), size.1.into(), 1000)),
+        images: Mutex::new(ImageStore::default()),
     });
+    let fs_root = app.fs_granted();
     let mut shell = Shell {
         title,
+        fs_root,
         initial_size: size,
         pending: Some(Pending {
             app,

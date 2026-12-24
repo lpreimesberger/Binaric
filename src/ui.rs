@@ -207,6 +207,29 @@ pub trait UiHost {
     ) -> (i64, i64);
     /// Draws one whole validated frame; `Err(errno)` if it was not shown.
     fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64>;
+    /// Header probe. Default: no window.
+    fn image_stat(&mut self, _data: &[u8]) -> ImageStat {
+        stat_fail(ENOSYS)
+    }
+    fn image_load(&mut self, _data: &[u8], _max_w: i64, _max_h: i64) -> ImageLoad {
+        (0, 0, 0, ENOSYS)
+    }
+    fn image_create(&mut self, _w: i64, _h: i64, _rgba: i64) -> ImageCreate {
+        (0, ENOSYS)
+    }
+    fn image_encode_png(&mut self, _img_id: i64) -> ImageEncode {
+        (false, Vec::new(), ENOSYS)
+    }
+    fn image_free(&mut self, _img_id: i64) -> (bool, i64) {
+        (false, ENOSYS)
+    }
+    /// `frame` is the original bytes; `cmds` is their decoding.
+    fn image_render(&mut self, _img_id: i64, _frame: &[u8], _cmds: Vec<Cmd>) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    fn image_live(&mut self, _img_id: u32) -> bool {
+        false
+    }
     /// The next event. `timeout_ms` is `-1` (block), `0` (do not block) or
     /// `1..=MAX_POLL_TIMEOUT_MS`. A backend whose window is gone returns
     /// [`UiEvent::CloseRequested`] on every call.
@@ -266,4 +289,824 @@ pub fn recording_measure(size_px: u16, max_w_px: Option<u32>, text: &str) -> (i6
         }
     }
     (longest * size * 6 / 10, lines * size * 12 / 10)
+}
+
+// ---- v0.21b retained images -------------------------------------------------
+
+pub const EINVAL: i64 = 22;
+pub const EFBIG: i64 = 27;
+pub const ENOENT: i64 = 2;
+pub const ENOMEM: i64 = 12;
+pub const ENOBUFS: i64 = 105;
+pub const ENOSYS: i64 = 38;
+
+/// Largest encoded image `ui_image_stat` and `ui_image_load` accept.
+pub const MAX_IMAGE_INPUT: usize = 32 * 1024 * 1024;
+/// Largest decoded source, before any downscale.
+pub const MAX_SOURCE_PIXELS: u64 = 64_000_000;
+pub const MAX_SOURCE_DIM: u32 = 16_384;
+/// Largest retained image side.
+pub const MAX_STORE_DIM: u32 = 4096;
+pub const MAX_IMAGES: usize = 128;
+pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+pub const FORMAT_PNG: i64 = 1;
+pub const FORMAT_JPEG: i64 = 2;
+pub const FORMAT_WEBP: i64 = 3;
+
+pub const COLOR_GRAY8: i64 = 1;
+pub const COLOR_GRAY_ALPHA8: i64 = 2;
+pub const COLOR_RGB8: i64 = 3;
+pub const COLOR_RGBA8: i64 = 4;
+pub const COLOR_INDEXED: i64 = 5;
+pub const COLOR_HIGH_BIT: i64 = 6;
+
+/// Header probe. Does not decode pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub w: i64,
+    pub h: i64,
+    pub format: i64,
+    pub color_kind: i64,
+}
+
+/// `(ok, w, h, format, color_kind, err)`.
+pub type ImageStat = (bool, i64, i64, i64, i64, i64);
+/// `(img_id, w, h, err)`.
+pub type ImageLoad = (i64, i64, i64, i64);
+/// `(img_id, err)`.
+pub type ImageCreate = (i64, i64);
+/// `(ok, png, err)`.
+pub type ImageEncode = (bool, Vec<u8>, i64);
+
+pub fn stat_fail(err: i64) -> ImageStat {
+    (false, 0, 0, 0, 0, err)
+}
+
+/// Probe PNG, JPEG or WebP headers. Oversized input is `EFBIG`; anything else unknown is `EINVAL`.
+pub fn probe_image(data: &[u8]) -> Result<ImageInfo, i64> {
+    if data.len() > MAX_IMAGE_INPUT {
+        return Err(EFBIG);
+    }
+    probe_png(data)
+        .or_else(|| probe_jpeg(data))
+        .or_else(|| probe_webp(data))
+        .ok_or(EINVAL)
+}
+
+fn probe_png(data: &[u8]) -> Option<ImageInfo> {
+    if data.len() < 24 || &data[..8] != b"\x89PNG\r\n\x1a\n" || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let depth = *data.get(24)?;
+    let color = *data.get(25)?;
+    let color_kind = if depth > 8 {
+        COLOR_HIGH_BIT
+    } else {
+        match color {
+            0 => COLOR_GRAY8,
+            2 => COLOR_RGB8,
+            3 => COLOR_INDEXED,
+            4 => COLOR_GRAY_ALPHA8,
+            6 => COLOR_RGBA8,
+            _ => return None,
+        }
+    };
+    Some(ImageInfo {
+        w: i64::from(w),
+        h: i64::from(h),
+        format: FORMAT_PNG,
+        color_kind,
+    })
+}
+
+fn probe_jpeg(data: &[u8]) -> Option<ImageInfo> {
+    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 3 < data.len() {
+        if data[i] != 0xff {
+            return None;
+        }
+        while i < data.len() && data[i] == 0xff {
+            i += 1;
+        }
+        let marker = *data.get(i)?;
+        i += 1;
+        if marker == 0xd8 || marker == 0xd9 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        if len < 2 || i + len > data.len() {
+            return None;
+        }
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15.
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            if len < 8 {
+                return None;
+            }
+            let precision = data[i + 2];
+            let h = u16::from_be_bytes([data[i + 3], data[i + 4]]);
+            let w = u16::from_be_bytes([data[i + 5], data[i + 6]]);
+            let comps = data[i + 7];
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let color_kind = if precision > 8 {
+                COLOR_HIGH_BIT
+            } else if comps == 1 {
+                COLOR_GRAY8
+            } else {
+                COLOR_RGB8
+            };
+            return Some(ImageInfo {
+                w: i64::from(w),
+                h: i64::from(h),
+                format: FORMAT_JPEG,
+                color_kind,
+            });
+        }
+        i += len;
+    }
+    None
+}
+
+fn probe_webp(data: &[u8]) -> Option<ImageInfo> {
+    if data.len() < 16 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let tag = &data[12..16];
+    if tag == b"VP8X" && data.len() >= 30 {
+        let w = 1 + u32::from_le_bytes([data[24], data[25], data[26], 0]);
+        let h = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
+        let alpha = data[20] & 0x10 != 0;
+        return Some(ImageInfo {
+            w: i64::from(w),
+            h: i64::from(h),
+            format: FORMAT_WEBP,
+            color_kind: if alpha { COLOR_RGBA8 } else { COLOR_RGB8 },
+        });
+    }
+    if tag == b"VP8L" && data.len() >= 25 && data[20] == 0x2f {
+        let bits = u32::from_le_bytes(data[21..25].try_into().ok()?);
+        let w = (bits & 0x3fff) + 1;
+        let h = ((bits >> 14) & 0x3fff) + 1;
+        return Some(ImageInfo {
+            w: i64::from(w),
+            h: i64::from(h),
+            format: FORMAT_WEBP,
+            color_kind: COLOR_RGBA8,
+        });
+    }
+    if tag == b"VP8 " && data.len() >= 30 && data[23..26] == [0x9d, 0x01, 0x2a] {
+        let w = u16::from_le_bytes([data[26], data[27]]) & 0x3fff;
+        let h = u16::from_le_bytes([data[28], data[29]]) & 0x3fff;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        return Some(ImageInfo {
+            w: i64::from(w),
+            h: i64::from(h),
+            format: FORMAT_WEBP,
+            color_kind: COLOR_RGB8,
+        });
+    }
+    None
+}
+
+/// Destination size for `ui_image_load`. Never upscales. A non-positive bound is ignored.
+/// The result is also fitted inside [`MAX_STORE_DIM`].
+pub fn fit_size(sw: u32, sh: u32, max_w: i64, max_h: i64) -> Option<(u32, u32)> {
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let mut scale = 1.0f64;
+    if max_w > 0 {
+        scale = scale.min(max_w as f64 / f64::from(sw));
+    }
+    if max_h > 0 {
+        scale = scale.min(max_h as f64 / f64::from(sh));
+    }
+    scale = scale.min(f64::from(MAX_STORE_DIM) / f64::from(sw));
+    scale = scale.min(f64::from(MAX_STORE_DIM) / f64::from(sh));
+    if scale > 1.0 {
+        scale = 1.0;
+    }
+    let dw = ((f64::from(sw) * scale).round() as u32).max(1);
+    let dh = ((f64::from(sh) * scale).round() as u32).max(1);
+    Some((dw.min(MAX_STORE_DIM), dh.min(MAX_STORE_DIM)))
+}
+
+pub fn source_within_decode_caps(w: u32, h: u32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_SOURCE_DIM
+        && h <= MAX_SOURCE_DIM
+        && u64::from(w) * u64::from(h) <= MAX_SOURCE_PIXELS
+}
+
+/// One retained image on `RecordingHost`: straight RGBA8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingImage {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// In-memory image table for `RecordingHost`. Decodes only 8-bit non-interlaced PNG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingImages {
+    next: u32,
+    bytes: usize,
+    live: std::collections::BTreeMap<u32, RecordingImage>,
+    /// Frames accepted by `ui_image_render`, in order: `(img_id, bui1)`.
+    pub renders: Vec<(u32, Vec<u8>)>,
+}
+
+impl Default for RecordingImages {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            bytes: 0,
+            live: std::collections::BTreeMap::new(),
+            renders: Vec::new(),
+        }
+    }
+}
+
+impl RecordingImages {
+    pub fn contains(&self, id: u32) -> bool {
+        self.live.contains_key(&id)
+    }
+
+    pub fn stat(&self, data: &[u8]) -> ImageStat {
+        match probe_image(data) {
+            Ok(info) => (true, info.w, info.h, info.format, info.color_kind, 0),
+            Err(err) => stat_fail(err),
+        }
+    }
+
+    pub fn load(&mut self, data: &[u8], max_w: i64, max_h: i64) -> ImageLoad {
+        if data.len() > MAX_IMAGE_INPUT {
+            return (0, 0, 0, EFBIG);
+        }
+        let info = match probe_image(data) {
+            Ok(info) => info,
+            Err(err) => return (0, 0, 0, err),
+        };
+        let (sw, sh) = (info.w as u32, info.h as u32);
+        if !source_within_decode_caps(sw, sh) {
+            return (0, 0, 0, EFBIG);
+        }
+        let Some(rgba) = decode_png_rgba(data) else {
+            return (0, 0, 0, EINVAL);
+        };
+        let Some((dw, dh)) = fit_size(sw, sh, max_w, max_h) else {
+            return (0, 0, 0, EINVAL);
+        };
+        let rgba = if (dw, dh) == (sw, sh) {
+            rgba
+        } else {
+            downscale_rgba(&rgba, sw, sh, dw, dh)
+        };
+        self.insert(dw, dh, rgba)
+    }
+
+    pub fn create(&mut self, w: i64, h: i64, rgba: i64) -> ImageCreate {
+        let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) else {
+            return (0, EINVAL);
+        };
+        if w == 0 || h == 0 || w > MAX_STORE_DIM || h > MAX_STORE_DIM {
+            return (0, EINVAL);
+        }
+        let c = (rgba as u32).to_be_bytes();
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&c);
+        }
+        let (id, _, _, err) = self.insert(w, h, pixels);
+        (id, err)
+    }
+
+    fn insert(&mut self, w: u32, h: u32, rgba: Vec<u8>) -> ImageLoad {
+        let need = rgba.len();
+        if self.live.len() >= MAX_IMAGES {
+            return (0, 0, 0, ENOMEM);
+        }
+        if self.bytes.saturating_add(need) > MAX_IMAGE_BYTES {
+            return (0, 0, 0, ENOBUFS);
+        }
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        if id == 0 {
+            return (0, 0, 0, ENOMEM);
+        }
+        self.bytes += need;
+        self.live.insert(id, RecordingImage { w, h, rgba });
+        (i64::from(id), i64::from(w), i64::from(h), 0)
+    }
+
+    pub fn free(&mut self, id: i64) -> (bool, i64) {
+        let Some(id) = u32::try_from(id).ok().filter(|id| *id != 0) else {
+            return (false, ENOENT);
+        };
+        match self.live.remove(&id) {
+            Some(img) => {
+                self.bytes -= img.rgba.len();
+                (true, 0)
+            }
+            None => (false, ENOENT),
+        }
+    }
+
+    pub fn encode_png(&self, id: i64) -> ImageEncode {
+        let Some(img) = u32::try_from(id).ok().and_then(|id| self.live.get(&id)) else {
+            return (false, Vec::new(), ENOENT);
+        };
+        (true, encode_png_rgba(img.w, img.h, &img.rgba), 0)
+    }
+
+    pub fn render(&mut self, id: i64, frame: &[u8], cmds: &[crate::bui::Cmd]) -> (bool, i64) {
+        let Some(id) = u32::try_from(id).ok().filter(|id| *id != 0) else {
+            return (false, ENOENT);
+        };
+        if !self.live.contains_key(&id) {
+            return (false, ENOENT);
+        }
+        if let Err(err) = self.check_draws(cmds, Some(id)) {
+            return (false, err);
+        }
+        self.renders.push((id, frame.to_vec()));
+        (true, 0)
+    }
+
+    /// `EINVAL` if a draw names `forbid` (the image being rendered into), else `ENOENT`
+    /// if any drawn id is not live.
+    pub fn check_draws(&self, cmds: &[crate::bui::Cmd], forbid: Option<u32>) -> Result<(), i64> {
+        for id in crate::bui::draw_image_ids(cmds) {
+            if forbid == Some(id) {
+                return Err(EINVAL);
+            }
+            if !self.live.contains_key(&id) {
+                return Err(ENOENT);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn downscale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; dw as usize * dh as usize * 4];
+    for y in 0..dh {
+        let sy = (u64::from(y) * u64::from(sh) / u64::from(dh)) as u32;
+        for x in 0..dw {
+            let sx = (u64::from(x) * u64::from(sw) / u64::from(dw)) as u32;
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+/// 8-bit, non-interlaced PNG to straight RGBA. `None` if the bytes are not that.
+pub fn decode_png_rgba(data: &[u8]) -> Option<Vec<u8>> {
+    let info = probe_png(data)?;
+    if info.color_kind == COLOR_HIGH_BIT {
+        return None;
+    }
+    let w = info.w as usize;
+    let h = info.h as usize;
+    let depth = *data.get(24)?;
+    let color = *data.get(25)?;
+    if depth != 8 || data.get(28).copied()? != 0 {
+        return None;
+    }
+    let mut idat = Vec::new();
+    let mut palette = Vec::new();
+    let mut trns = Vec::new();
+    let mut i = 8;
+    while i + 12 <= data.len() {
+        let len = u32::from_be_bytes(data[i..i + 4].try_into().ok()?) as usize;
+        let kind = data.get(i + 4..i + 8)?;
+        let body = data.get(i + 8..i + 8 + len)?;
+        match kind {
+            b"PLTE" => palette = body.to_vec(),
+            b"tRNS" => trns = body.to_vec(),
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        i += 12 + len;
+    }
+    let raw = inflate_zlib(&idat)?;
+    let bpp = match color {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    let stride = w * bpp;
+    if raw.len() != (stride + 1) * h {
+        return None;
+    }
+    let mut prev = vec![0u8; stride];
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let row = &raw[y * (stride + 1)..];
+        let filter = row[0];
+        let mut cur = row[1..1 + stride].to_vec();
+        unfilter(filter, &mut cur, &prev, bpp)?;
+        for x in 0..w {
+            let o = (y * w + x) * 4;
+            match color {
+                0 => {
+                    let g = cur[x];
+                    rgba[o..o + 4].copy_from_slice(&[g, g, g, 255]);
+                }
+                2 => rgba[o..o + 3].copy_from_slice(&cur[x * 3..x * 3 + 3]),
+                3 => {
+                    let idx = cur[x] as usize;
+                    let p = palette.get(idx * 3..idx * 3 + 3)?;
+                    rgba[o..o + 3].copy_from_slice(p);
+                    rgba[o + 3] = trns.get(idx).copied().unwrap_or(255);
+                    continue;
+                }
+                4 => {
+                    let g = cur[x * 2];
+                    rgba[o..o + 4].copy_from_slice(&[g, g, g, cur[x * 2 + 1]]);
+                }
+                6 => rgba[o..o + 4].copy_from_slice(&cur[x * 4..x * 4 + 4]),
+                _ => return None,
+            }
+            if color != 4 && color != 6 {
+                rgba[o + 3] = 255;
+            }
+        }
+        prev = cur;
+    }
+    Some(rgba)
+}
+
+fn unfilter(filter: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Option<()> {
+    for i in 0..cur.len() {
+        let a = if i >= bpp { cur[i - bpp] } else { 0 };
+        let b = prev[i];
+        let c = if i >= bpp { prev[i - bpp] } else { 0 };
+        cur[i] = match filter {
+            0 => cur[i],
+            1 => cur[i].wrapping_add(a),
+            2 => cur[i].wrapping_add(b),
+            3 => cur[i].wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
+            4 => cur[i].wrapping_add(paeth(a, b, c)),
+            _ => return None,
+        };
+    }
+    Some(())
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = i16::from(a) + i16::from(b) - i16::from(c);
+    let (pa, pb, pc) = (
+        (p - i16::from(a)).unsigned_abs(),
+        (p - i16::from(b)).unsigned_abs(),
+        (p - i16::from(c)).unsigned_abs(),
+    );
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// zlib wrapper around stored or fixed/dynamic Huffman. Enough for the PNG crate and for
+/// [`encode_png_rgba`].
+fn inflate_zlib(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 6 {
+        return None;
+    }
+    let mut bits = BitReader {
+        data: &data[2..data.len() - 4],
+        bit: 0,
+    };
+    let mut out = Vec::new();
+    loop {
+        let last = bits.take(1)?;
+        let kind = bits.take(2)?;
+        match kind {
+            0 => {
+                bits.align();
+                let len = bits.take(16)? as usize;
+                let nlen = bits.take(16)? as usize;
+                if len ^ 0xffff != nlen {
+                    return None;
+                }
+                for _ in 0..len {
+                    out.push(bits.take(8)? as u8);
+                }
+            }
+            1 | 2 => inflate_huffman(&mut bits, kind == 2, &mut out)?,
+            _ => return None,
+        }
+        if last == 1 {
+            break;
+        }
+        if out.len() > MAX_SOURCE_PIXELS as usize * 4 + MAX_SOURCE_DIM as usize {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl BitReader<'_> {
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0;
+        for i in 0..n {
+            let byte = *self.data.get(self.bit / 8)?;
+            v |= u32::from((byte >> (self.bit % 8)) & 1) << i;
+            self.bit += 1;
+        }
+        Some(v)
+    }
+    fn align(&mut self) {
+        self.bit = (self.bit + 7) & !7;
+    }
+}
+
+fn inflate_huffman(bits: &mut BitReader<'_>, dynamic: bool, out: &mut Vec<u8>) -> Option<()> {
+    let (lit, dist) = if dynamic {
+        dynamic_tables(bits)?
+    } else {
+        (fixed_lit(), fixed_dist())
+    };
+    loop {
+        let sym = decode_sym(bits, &lit)?;
+        match sym {
+            0..=255 => out.push(sym as u8),
+            256 => return Some(()),
+            257..=285 => {
+                let (base, extra) = LEN_BASE[(sym - 257) as usize];
+                let len = base + bits.take(extra)? as usize;
+                let dsym = decode_sym(bits, &dist)? as usize;
+                let (dbase, dextra) = *DIST_BASE.get(dsym)?;
+                let dist = dbase + bits.take(dextra)? as usize;
+                if dist == 0 || dist > out.len() {
+                    return None;
+                }
+                for _ in 0..len {
+                    let b = out[out.len() - dist];
+                    out.push(b);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn decode_sym(bits: &mut BitReader<'_>, table: &[(u16, u8)]) -> Option<u16> {
+    let mut code = 0u16;
+    for len in 1..=15 {
+        code = (code << 1) | bits.take(1)? as u16;
+        if let Some(sym) = canonical_lookup(table, code, len) {
+            return Some(sym);
+        }
+    }
+    None
+}
+
+fn canonical_lookup(table: &[(u16, u8)], code: u16, len: u8) -> Option<u16> {
+    let mut ordered: Vec<(u8, u16)> = table
+        .iter()
+        .filter(|(_, l)| *l != 0)
+        .map(|&(s, l)| (l, s))
+        .collect();
+    ordered.sort_unstable();
+    let mut next = 0u16;
+    let mut prev_len = 0u8;
+    for (l, sym) in ordered {
+        next <<= l - prev_len;
+        if l == len && next == code {
+            return Some(sym);
+        }
+        next += 1;
+        prev_len = l;
+    }
+    None
+}
+
+fn fixed_lit() -> Vec<(u16, u8)> {
+    let mut t = Vec::new();
+    for s in 0..144 {
+        t.push((s, 8));
+    }
+    for s in 144..256 {
+        t.push((s, 9));
+    }
+    for s in 256..280 {
+        t.push((s, 7));
+    }
+    for s in 280..288 {
+        t.push((s, 8));
+    }
+    t
+}
+
+fn fixed_dist() -> Vec<(u16, u8)> {
+    (0..32).map(|s| (s, 5)).collect()
+}
+
+type HuffTable = Vec<(u16, u8)>;
+
+fn dynamic_tables(bits: &mut BitReader<'_>) -> Option<(HuffTable, HuffTable)> {
+    let hlit = bits.take(5)? as usize + 257;
+    let hdist = bits.take(5)? as usize + 1;
+    let hclen = bits.take(4)? as usize + 4;
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut clen = [0u8; 19];
+    for i in 0..hclen {
+        clen[ORDER[i]] = bits.take(3)? as u8;
+    }
+    let cl = clen
+        .iter()
+        .enumerate()
+        .map(|(s, &l)| (s as u16, l))
+        .collect::<Vec<_>>();
+    let mut lens = Vec::with_capacity(hlit + hdist);
+    while lens.len() < hlit + hdist {
+        match decode_sym(bits, &cl)? {
+            s @ 0..=15 => lens.push(s as u8),
+            16 => {
+                let prev = *lens.last()?;
+                for _ in 0..bits.take(2)? + 3 {
+                    lens.push(prev);
+                }
+            }
+            17 => {
+                let n = bits.take(3)? as usize + 3;
+                lens.resize(lens.len() + n, 0);
+            }
+            18 => {
+                let n = bits.take(7)? as usize + 11;
+                lens.resize(lens.len() + n, 0);
+            }
+            _ => return None,
+        }
+    }
+    if lens.len() != hlit + hdist {
+        return None;
+    }
+    let lit = lens[..hlit]
+        .iter()
+        .enumerate()
+        .map(|(s, &l)| (s as u16, l))
+        .collect();
+    let dist = lens[hlit..]
+        .iter()
+        .enumerate()
+        .map(|(s, &l)| (s as u16, l))
+        .collect();
+    Some((lit, dist))
+}
+
+const LEN_BASE: [(usize, u32); 29] = [
+    (3, 0),
+    (4, 0),
+    (5, 0),
+    (6, 0),
+    (7, 0),
+    (8, 0),
+    (9, 0),
+    (10, 0),
+    (11, 1),
+    (13, 1),
+    (15, 1),
+    (17, 1),
+    (19, 2),
+    (23, 2),
+    (27, 2),
+    (31, 2),
+    (35, 3),
+    (43, 3),
+    (51, 3),
+    (59, 3),
+    (67, 4),
+    (83, 4),
+    (99, 4),
+    (115, 4),
+    (131, 5),
+    (163, 5),
+    (195, 5),
+    (227, 5),
+    (258, 0),
+];
+
+const DIST_BASE: [(usize, u32); 30] = [
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 1),
+    (7, 1),
+    (9, 2),
+    (13, 2),
+    (17, 3),
+    (25, 3),
+    (33, 4),
+    (49, 4),
+    (65, 5),
+    (97, 5),
+    (129, 6),
+    (193, 6),
+    (257, 7),
+    (385, 7),
+    (513, 8),
+    (769, 8),
+    (1025, 9),
+    (1537, 9),
+    (2049, 10),
+    (3073, 10),
+    (4097, 11),
+    (6145, 11),
+    (8193, 12),
+    (12289, 12),
+    (16385, 13),
+    (24577, 13),
+];
+
+/// Deterministic RGBA8 PNG using stored deflate blocks.
+pub fn encode_png_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        let start = y * w as usize * 4;
+        raw.extend_from_slice(&rgba[start..start + w as usize * 4]);
+    }
+    let mut z = vec![0x78, 0x01];
+    let mut rest = raw.as_slice();
+    while !rest.is_empty() {
+        let n = rest.len().min(65535);
+        let last = n == rest.len();
+        z.push(u8::from(last));
+        z.extend_from_slice(&(n as u16).to_le_bytes());
+        z.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        z.extend_from_slice(&rest[..n]);
+        rest = &rest[n..];
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &z);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn push_chunk(png: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    png.extend_from_slice(kind);
+    png.extend_from_slice(body);
+    let mut crc = 0xffff_ffffu32;
+    for &b in kind.iter().chain(body) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                0xedb8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    png.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
 }

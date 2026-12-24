@@ -74,12 +74,23 @@ pub struct App {
     resolver: Resolver,
     effects: EffectMask,
     entry_caps: Vec<String>,
+    /// Present only when `--fs-root` granted `(cap fs_root)`.
+    fs_root: Option<PathBuf>,
 }
 
 impl App {
     /// Loads and verifies `path` and applies the grant policy. Nothing has run when this
     /// returns, and an app that wants more than a window is refused here.
     pub fn load(path: &Path, opts: &LoadOptions) -> Result<App, String> {
+        Self::load_granted(path, opts, None)
+    }
+
+    /// As [`App::load`], and grants `(cap fs_root)` rooted at `fs_root` when it is `Some`.
+    pub fn load_granted(
+        path: &Path,
+        opts: &LoadOptions,
+        fs_root: Option<PathBuf>,
+    ) -> Result<App, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
         let (program, resolver, imports) = if is_bundle_bytes(&raw) {
@@ -88,13 +99,18 @@ impl App {
             load_sexpr(path, &raw, opts)?
         };
         let effects = imports.effects.union(program.program.declared_effects);
-        check_grants(&program, &imports.entry_caps, effects)?;
+        check_grants(&program, &imports.entry_caps, effects, fs_root.is_some())?;
         Ok(App {
             program,
             resolver,
             effects,
             entry_caps: imports.entry_caps,
+            fs_root,
         })
+    }
+
+    pub fn fs_granted(&self) -> bool {
+        self.fs_root.is_some()
     }
 
     /// What the app was granted, from its verified effects and entry capabilities.
@@ -119,8 +135,33 @@ impl App {
 
     /// Runs the app to completion against `ui` on the calling thread.
     pub fn run(&self, engine: Engine, fuel: u64, ui: Box<dyn UiHost + Send>) -> Result<(), String> {
-        let mut host = OsHost::new().with_ui(ui);
-        let args = vec![HostArg::Cap(ResourceId::Window)];
+        let mut host = match &self.fs_root {
+            Some(root) => OsHost::with_fs_root(root),
+            None => OsHost::new(),
+        }
+        .with_ui(ui);
+        let params = &self
+            .program
+            .program
+            .regions
+            .get(&self.program.program.body)
+            .ok_or_else(|| "missing body region".to_string())?
+            .args;
+        let mut args = Vec::with_capacity(params.len());
+        for ty in params {
+            match ty {
+                Type::Cap(ResourceId::Window) => args.push(HostArg::Cap(ResourceId::Window)),
+                Type::Cap(ResourceId::FsRoot) if self.fs_root.is_some() => {
+                    args.push(HostArg::Cap(ResourceId::FsRoot));
+                }
+                other => {
+                    return Err(format!(
+                        "not a UI app: the entry argument {} is not granted by this shell",
+                        binaric::sexpr::format_type(other)
+                    ));
+                }
+            }
+        }
         match engine {
             Engine::Birc => {
                 let image = compile_to_bytecode(&self.program);
@@ -148,26 +189,31 @@ fn check_grants(
     program: &CommittedProgram,
     entry_caps: &[String],
     effects: EffectMask,
+    fs_root: bool,
 ) -> Result<(), String> {
-    const POLICY: &str = "binaric-ui grants only (cap window); v0.21a has no grant flags";
+    let policy = if fs_root {
+        "binaric-ui grants (cap window) and, with --fs-root, (cap fs_root)"
+    } else {
+        "binaric-ui grants only (cap window); pass --fs-root <dir> to grant (cap fs_root)"
+    };
     let extra_caps: Vec<String> = entry_caps
         .iter()
-        .filter(|c| c.as_str() != "window")
+        .filter(|c| c.as_str() != "window" && !(fs_root && c.as_str() == "fs_root"))
         .map(|c| format!("(cap {c})"))
         .collect();
     if !extra_caps.is_empty() {
         return Err(format!(
-            "permission denied: this app requires {}; {POLICY}",
+            "permission denied: this app requires {}; {policy}",
             extra_caps.join(", ")
         ));
     }
     let extra_effects: Vec<&str> = effect_names(effects)
         .into_iter()
-        .filter(|name| *name != "ui")
+        .filter(|name| *name != "ui" && !(fs_root && *name == "fs"))
         .collect();
     if !extra_effects.is_empty() {
         return Err(format!(
-            "permission denied: this app declares effect(s) {}; {POLICY}",
+            "permission denied: this app declares effect(s) {}; {policy}",
             extra_effects.join(", ")
         ));
     }
@@ -177,11 +223,25 @@ fn check_grants(
         .get(&program.program.body)
         .ok_or_else(|| "missing body region".to_string())?
         .args;
-    if args.as_slice() != [Type::Cap(ResourceId::Window)] {
+    let windows = args
+        .iter()
+        .filter(|t| **t == Type::Cap(ResourceId::Window))
+        .count();
+    let roots = args
+        .iter()
+        .filter(|t| **t == Type::Cap(ResourceId::FsRoot))
+        .count();
+    let ok_shape =
+        windows == 1 && args.len() == windows + roots && (roots == 0 || (fs_root && roots == 1));
+    if !ok_shape {
         return Err(format!(
-            "not a UI app: the entry must take exactly ((cap window)), it takes {} argument(s), {} of them (cap window)",
-            args.len(),
-            entry_caps.len()
+            "not a UI app: the entry must take (cap window){}, it takes {} argument(s)",
+            if fs_root {
+                " and optionally (cap fs_root)"
+            } else {
+                " exactly"
+            },
+            args.len()
         ));
     }
     Ok(())

@@ -704,6 +704,29 @@ pub trait HostEnv {
     fn ui_poll_event(&mut self, _timeout_ms: i64) -> UiEvent {
         UiEvent::CloseRequested
     }
+    /// v0.21b image ops. Defaults: no window (`ENOSYS`).
+    fn ui_image_stat(&mut self, _data: &[u8]) -> crate::ui::ImageStat {
+        crate::ui::stat_fail(38)
+    }
+    fn ui_image_load(&mut self, _data: &[u8], _max_w: i64, _max_h: i64) -> crate::ui::ImageLoad {
+        (0, 0, 0, 38)
+    }
+    fn ui_image_create(&mut self, _w: i64, _h: i64, _rgba: i64) -> crate::ui::ImageCreate {
+        (0, 38)
+    }
+    fn ui_image_encode_png(&mut self, _img_id: i64) -> crate::ui::ImageEncode {
+        (false, Vec::new(), 38)
+    }
+    fn ui_image_free(&mut self, _img_id: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    fn ui_image_render(&mut self, _img_id: i64, _frame: &[u8], _cmds: Vec<Cmd>) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Whether retained image `img_id` is live. Used to reject a frame before it is drawn.
+    fn ui_image_live(&mut self, _img_id: u32) -> bool {
+        false
+    }
     /// v0.19b `key_open_<alg>`: opens the configured slot `slot` as algorithm `alg` into the
     /// new handle `new_tok`; `(ok, public key (asymmetric algs, else empty), errno)`. Errno per
     /// SEALED_KEYS_v0.19.md section 3.2. Default: `ENOSYS`.
@@ -1923,6 +1946,8 @@ pub struct RecordingUi {
     pub titles: Vec<String>,
     /// The (clamped) timeout of every `ui_poll_event`, in order.
     pub polls: Vec<i64>,
+    /// v0.21b retained images.
+    pub images: crate::ui::RecordingImages,
 }
 
 impl Default for RecordingUi {
@@ -1933,6 +1958,7 @@ impl Default for RecordingUi {
             frames: Vec::new(),
             titles: Vec::new(),
             polls: Vec::new(),
+            images: crate::ui::RecordingImages::default(),
         }
     }
 }
@@ -3342,9 +3368,40 @@ impl HostEnv for RecordingHost {
         recording_measure(size_px, max_w_px, text)
     }
 
-    fn ui_present(&mut self, frame: &[u8], _cmds: Vec<Cmd>) -> (bool, i64) {
+    fn ui_present(&mut self, frame: &[u8], cmds: Vec<Cmd>) -> (bool, i64) {
+        if let Err(err) = self.ui.images.check_draws(&cmds, None) {
+            return (false, err);
+        }
         self.ui.frames.push(frame.to_vec());
         (true, 0)
+    }
+
+    fn ui_image_stat(&mut self, data: &[u8]) -> crate::ui::ImageStat {
+        self.ui.images.stat(data)
+    }
+
+    fn ui_image_load(&mut self, data: &[u8], max_w: i64, max_h: i64) -> crate::ui::ImageLoad {
+        self.ui.images.load(data, max_w, max_h)
+    }
+
+    fn ui_image_create(&mut self, w: i64, h: i64, rgba: i64) -> crate::ui::ImageCreate {
+        self.ui.images.create(w, h, rgba)
+    }
+
+    fn ui_image_encode_png(&mut self, img_id: i64) -> crate::ui::ImageEncode {
+        self.ui.images.encode_png(img_id)
+    }
+
+    fn ui_image_free(&mut self, img_id: i64) -> (bool, i64) {
+        self.ui.images.free(img_id)
+    }
+
+    fn ui_image_render(&mut self, img_id: i64, frame: &[u8], cmds: Vec<Cmd>) -> (bool, i64) {
+        self.ui.images.render(img_id, frame, &cmds)
+    }
+
+    fn ui_image_live(&mut self, img_id: u32) -> bool {
+        self.ui.images.contains(img_id)
     }
 
     fn ui_poll_event(&mut self, timeout_ms: i64) -> UiEvent {
@@ -7114,7 +7171,13 @@ fn eval_bedrock_call(
         | BedrockId::UiSetTitle
         | BedrockId::UiMeasureText
         | BedrockId::UiPresent
-        | BedrockId::UiPollEvent => eval_ui_bedrock(id, inputs, host, tracker),
+        | BedrockId::UiPollEvent
+        | BedrockId::UiImageStat
+        | BedrockId::UiImageLoad
+        | BedrockId::UiImageCreate
+        | BedrockId::UiImageEncodePng
+        | BedrockId::UiImageFree
+        | BedrockId::UiImageRender => eval_ui_bedrock(id, inputs, host, tracker),
     }
 }
 
@@ -7231,6 +7294,43 @@ pub fn eval_ui_bedrock(
             let frame = extract_bytes(&inputs[1], name, 1)?;
             out.extend(status(match bui::decode(frame) {
                 Ok(cmds) => host.ui_present(frame, cmds),
+                Err(e) => (false, e.errno()),
+            }));
+        }
+        BedrockId::UiImageStat => {
+            let data = extract_bytes(&inputs[1], name, 1)?;
+            let (ok, w, h, format, color, err) = if data.len() > crate::ui::MAX_IMAGE_INPUT {
+                crate::ui::stat_fail(crate::ui::EFBIG)
+            } else {
+                host.ui_image_stat(data)
+            };
+            out.push(Value::Bool(ok));
+            out.extend([w, h, format, color, err].map(Value::I64));
+        }
+        BedrockId::UiImageLoad => {
+            let data = extract_bytes(&inputs[1], name, 1)?;
+            let (id, w, h, err) = if data.len() > crate::ui::MAX_IMAGE_INPUT {
+                (0, 0, 0, crate::ui::EFBIG)
+            } else {
+                host.ui_image_load(data, int(2)?, int(3)?)
+            };
+            out.extend([id, w, h, err].map(Value::I64));
+        }
+        BedrockId::UiImageCreate => {
+            let (id, err) = host.ui_image_create(int(1)?, int(2)?, int(3)?);
+            out.extend([id, err].map(Value::I64));
+        }
+        BedrockId::UiImageEncodePng => {
+            let (ok, png, err) = host.ui_image_encode_png(int(1)?);
+            out.push(Value::Bool(ok));
+            out.push(Value::Bytes(png));
+            out.push(Value::I64(err));
+        }
+        BedrockId::UiImageFree => out.extend(status(host.ui_image_free(int(1)?))),
+        BedrockId::UiImageRender => {
+            let frame = extract_bytes(&inputs[2], name, 2)?;
+            out.extend(status(match bui::decode(frame) {
+                Ok(cmds) => host.ui_image_render(int(1)?, frame, cmds),
                 Err(e) => (false, e.errno()),
             }));
         }

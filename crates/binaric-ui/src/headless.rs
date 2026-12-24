@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use binaric::bui::{Cmd, Font};
-use binaric::ui::{UiEvent, UiHost};
+use binaric::ui::{ImageCreate, ImageEncode, ImageLoad, ImageStat, UiEvent, UiHost};
 
 use crate::app::{App, Engine};
+use crate::images::ImageStore;
 use crate::render::{FontMode, Pixmap, Renderer, MAX_CANVAS};
 
 /// The fuel budget of a screenshot run, so a looping app cannot hang CI.
@@ -23,6 +24,11 @@ struct ScriptedHost {
     events: VecDeque<UiEvent>,
     renderer: Renderer,
     shown: Arc<Mutex<Shown>>,
+    images: Arc<Mutex<ImageStore>>,
+}
+
+fn images(store: &Mutex<ImageStore>) -> std::sync::MutexGuard<'_, ImageStore> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ScriptedHost {
@@ -52,8 +58,37 @@ impl UiHost for ScriptedHost {
     }
 
     fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64> {
+        images(&self.images).check_draws(&frame)?;
         self.shown().frame = Some(frame);
         Ok(())
+    }
+
+    fn image_stat(&mut self, data: &[u8]) -> ImageStat {
+        images(&self.images).stat(data)
+    }
+
+    fn image_load(&mut self, data: &[u8], max_w: i64, max_h: i64) -> ImageLoad {
+        images(&self.images).load(data, max_w, max_h)
+    }
+
+    fn image_create(&mut self, w: i64, h: i64, rgba: i64) -> ImageCreate {
+        images(&self.images).create(w, h, rgba)
+    }
+
+    fn image_encode_png(&mut self, img_id: i64) -> ImageEncode {
+        images(&self.images).encode_png(img_id)
+    }
+
+    fn image_free(&mut self, img_id: i64) -> (bool, i64) {
+        images(&self.images).free(img_id)
+    }
+
+    fn image_render(&mut self, img_id: i64, _frame: &[u8], cmds: Vec<Cmd>) -> Result<(), i64> {
+        images(&self.images).render_into(img_id, &cmds, &mut self.renderer)
+    }
+
+    fn image_live(&mut self, img_id: u32) -> bool {
+        images(&self.images).contains(img_id)
     }
 
     fn poll_event(&mut self, _timeout_ms: i64) -> UiEvent {
@@ -99,10 +134,12 @@ pub fn screenshot(
         size: (width, height),
     }));
     let db = crate::render::font_database(fonts);
+    let store = Arc::new(Mutex::new(ImageStore::default()));
     let host = ScriptedHost {
         events: events.into(),
         renderer: Renderer::with_database(db.clone()),
         shown: Arc::clone(&shown),
+        images: Arc::clone(&store),
     };
     app.run(engine, fuel, Box::new(host))?;
     let shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
@@ -111,7 +148,8 @@ pub fn screenshot(
         .as_ref()
         .ok_or_else(|| "the app returned without presenting a frame".to_string())?;
     let (w, h) = shown.size;
+    let store = images(&store);
     Renderer::with_database(db)
-        .render(frame, w, h, 1.0)
+        .render_with(frame, w, h, 1.0, &store)
         .ok_or_else(|| format!("cannot render a {w}x{h} frame"))
 }

@@ -337,6 +337,14 @@ pub const OP_UI_SET_TITLE: u8 = 187;
 pub const OP_UI_MEASURE_TEXT: u8 = 188;
 pub const OP_UI_PRESENT: u8 = 189;
 pub const OP_UI_POLL_EVENT: u8 = 190;
+/// v0.21b retained images, ops `191..=196`. This VM has no window: it validates them and
+/// answers `ENOSYS` (38) with the contract's failure shape. The window cap is handed back.
+pub const OP_UI_IMAGE_STAT: u8 = 191;
+pub const OP_UI_IMAGE_LOAD: u8 = 192;
+pub const OP_UI_IMAGE_CREATE: u8 = 193;
+pub const OP_UI_IMAGE_ENCODE_PNG: u8 = 194;
+pub const OP_UI_IMAGE_FREE: u8 = 195;
+pub const OP_UI_IMAGE_RENDER: u8 = 196;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -6153,12 +6161,19 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             sum: ExtSumSpec::Open(ResourceId::Tls),
         },
         // v0.21a window UI: `(Cap<Window>, args..) -> (Cap<Window>, results..)`.
-        OP_UI_SIZE..=OP_UI_POLL_EVENT => {
+        OP_UI_SIZE..=OP_UI_IMAGE_RENDER => {
             let (in_len, out_len) = match op_byte {
                 OP_UI_SIZE => (1, 4),
                 OP_UI_SET_TITLE | OP_UI_PRESENT => (2, 3),
                 OP_UI_MEASURE_TEXT => (5, 3),
-                _ => (2, 6),
+                OP_UI_POLL_EVENT => (2, 6),
+                OP_UI_IMAGE_STAT => (2, 7),
+                OP_UI_IMAGE_LOAD => (4, 5),
+                OP_UI_IMAGE_CREATE => (4, 3),
+                OP_UI_IMAGE_ENCODE_PNG => (2, 4),
+                OP_UI_IMAGE_FREE => (2, 3),
+                OP_UI_IMAGE_RENDER => (3, 3),
+                _ => return Err(EmbedError::BadOpcode(op_byte)),
             };
             BedrockExtSpec {
                 in_len,
@@ -9609,7 +9624,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
-        OP_UI_SIZE..=OP_UI_POLL_EVENT => {
+        OP_UI_SIZE..=OP_UI_IMAGE_RENDER => {
             let tok = read_cap_slot(
                 scratch,
                 reg_base,
@@ -9645,8 +9660,43 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                         return Err(EmbedError::TypeMismatch { pc: pc_u32 });
                     }
                 }
-                OP_UI_POLL_EVENT => {
+                OP_UI_POLL_EVENT | OP_UI_IMAGE_ENCODE_PNG | OP_UI_IMAGE_FREE => {
                     read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                }
+                OP_UI_IMAGE_STAT => {
+                    let data = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    if !matches!(
+                        data,
+                        SlotVal::ConstBytes { .. } | SlotVal::ArenaBytes { .. }
+                    ) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                }
+                OP_UI_IMAGE_LOAD => {
+                    let data = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    if !matches!(
+                        data,
+                        SlotVal::ConstBytes { .. } | SlotVal::ArenaBytes { .. }
+                    ) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                    read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+                    read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+                }
+                OP_UI_IMAGE_CREATE => {
+                    for &reg in &in_regs[1..4] {
+                        read_i64_slot(scratch, reg_base, nregs, reg, pc_u32)?;
+                    }
+                }
+                OP_UI_IMAGE_RENDER => {
+                    read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    let frame = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+                    if !matches!(
+                        frame,
+                        SlotVal::ConstBytes { .. } | SlotVal::ArenaBytes { .. }
+                    ) {
+                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
                 }
                 _ => {}
             }
@@ -9665,10 +9715,27 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let failed = [SlotVal::Bool(false), SlotVal::I64(ERRNO_ENOSYS)];
             // `CloseRequested` (kind 1), so an event loop terminates.
             let closed = [SlotVal::I64(1), zero, zero, zero, no_text];
+            let empty = SlotVal::ArenaBytes { off: 0, len: 0 };
+            let stat = [
+                SlotVal::Bool(false),
+                zero,
+                zero,
+                zero,
+                zero,
+                SlotVal::I64(ERRNO_ENOSYS),
+            ];
+            let load = [zero, zero, zero, SlotVal::I64(ERRNO_ENOSYS)];
+            let create = [zero, SlotVal::I64(ERRNO_ENOSYS)];
+            let encode = [SlotVal::Bool(false), empty, SlotVal::I64(ERRNO_ENOSYS)];
             let rest: &[SlotVal] = match op_byte {
                 OP_UI_SIZE => &[zero, zero, zero],
-                OP_UI_SET_TITLE | OP_UI_PRESENT => &failed,
+                OP_UI_SET_TITLE | OP_UI_PRESENT | OP_UI_IMAGE_FREE | OP_UI_IMAGE_RENDER => &failed,
                 OP_UI_MEASURE_TEXT => &[zero, zero],
+                OP_UI_POLL_EVENT => &closed,
+                OP_UI_IMAGE_STAT => &stat,
+                OP_UI_IMAGE_LOAD => &load,
+                OP_UI_IMAGE_CREATE => &create,
+                OP_UI_IMAGE_ENCODE_PNG => &encode,
                 _ => &closed,
             };
             for (&reg, &val) in out_regs[1..].iter().zip(rest) {

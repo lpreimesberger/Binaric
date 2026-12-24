@@ -26,3 +26,6 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 # No `fontconfig`: fontdb scans the standard font directories itself.
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 png = "0.18"
+# Pure-Rust decoders. No C libraries.
+zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
+image-webp = "0.2"

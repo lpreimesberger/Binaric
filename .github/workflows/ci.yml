@@ -68,7 +68,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release binaries
-        run: cargo build --release -p binaric -p binaric-runtime
+        run: cargo build --release -p binaric -p binaric-runtime -p binaric-ui
 
   # ---------------------------------------------------------------------------
   # Committed BIRC images must match the current compiler. Rebuild the release

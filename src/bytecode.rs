@@ -6906,6 +6906,26 @@ fn vm_run_code<'s, 'e>(
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
                         write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
                     }
+                    PeriphOp::DrawText2 => {
+                        let x = read_i64(&regs, inputs[1], image, pc, "draw_text/2 x")?;
+                        let y = read_i64(&regs, inputs[2], image, pc, "draw_text/2 y")?;
+                        let text = read_str(&regs, inputs[3], image, pc, "draw_text/2 text")?;
+                        let style = binaric_embed::FontStyle {
+                            font: read_i64(&regs, inputs[4], image, pc, "draw_text/2 font")?,
+                            size_px: read_i64(&regs, inputs[5], image, pc, "draw_text/2 size_px")?,
+                            fg: read_i64(&regs, inputs[6], image, pc, "draw_text/2 fg")?,
+                            bg: read_i64(&regs, inputs[7], image, pc, "draw_text/2 bg")?,
+                        };
+                        let (ok, err) =
+                            if style.is_valid() && text.len() <= binaric_embed::TEXT_MAX_BYTES {
+                                host.draw_text_px(*param, x, y, &text, style)
+                            } else {
+                                (false, crate::interp::ERRNO_EINVAL)
+                            };
+                        write_reg(&mut regs, outputs[0], cap, image, pc)?;
+                        write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::I64(err), image, pc)?;
+                    }
                     PeriphOp::FileRead => {
                         let name = read_str(&regs, inputs[1], image, pc, "file_read name")?;
                         let offset = read_i64(&regs, inputs[2], image, pc, "file_read offset")?;

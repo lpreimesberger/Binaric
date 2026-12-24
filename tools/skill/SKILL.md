@@ -154,12 +154,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 156d3734acc8d11198565683a6f2863a1d317af35233db6df4eed3570e17d2a7
+inventory_stamp: c9847b1beb0890c2d0774567dae84007da22ca4260458ad8a688809b4dd71ab2
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-44 primops, 210 bedrock contracts, 12 peripheral ops, 13 typed-channel ops.
+44 primops, 210 bedrock contracts, 13 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -569,6 +569,7 @@ Window UI (`(cap window)`, effect `ui`, UI_BEDROCK_v0.21.md): the host shell ope
 | `binaric.hw.file_read/1` | `file_read` | `(cap dir:<n>)` | `(cap dir:<n>) str i64 i64` | `(cap dir:<n>) bool bytes i64` | `hw` | `preserve` |
 | `binaric.hw.file_write/1` | `file_write` | `(cap dir:<n>)` | `(cap dir:<n>) str bytes` | `(cap dir:<n>) bool i64` | `hw` | `preserve` |
 | `binaric.hw.draw_text/1` | `draw_text` | `(cap display:<n>)` | `(cap display:<n>) i64 i64 str i64 i64 i64` | `(cap display:<n>) bool i64` | `hw` | `preserve` |
+| `binaric.hw.draw_text/2` | `draw_text/2` | `(cap display:<n>)` | `(cap display:<n>) i64 i64 str i64 i64 i64 i64` | `(cap display:<n>) bool i64` | `hw` | `preserve` |
 
 ## Typed Channels
 

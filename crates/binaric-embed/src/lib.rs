@@ -60,9 +60,13 @@ pub const PERIPH_FILL_RECT: u8 = 8;
 pub const PERIPH_FILE_READ: u8 = 9;
 pub const PERIPH_FILE_WRITE: u8 = 10;
 pub const PERIPH_DRAW_TEXT: u8 = 11;
+pub const PERIPH_DRAW_TEXT2: u8 = 12;
 
 mod font5x7;
 pub use font5x7::{glyph, FONT_5X7, GLYPH_ADVANCE, GLYPH_H, GLYPH_W};
+mod font_mono;
+mod text_px;
+pub use text_px::{blend565, text_spans, FontStyle};
 
 /// Longest text `draw_text` accepts, in bytes.
 pub const TEXT_MAX_BYTES: usize = 255;
@@ -2972,6 +2976,18 @@ pub trait EmbedHost {
         _y: i64,
         _text: &str,
         _style: TextStyle,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
+    /// Draws `text` at `(x, y)` on display `display` in a smoothed font at its real pixel size
+    /// (`draw_text/2`; a valid style and at most `TEXT_MAX_BYTES`; the engines check). `(ok, errno)`.
+    fn draw_text_px(
+        &mut self,
+        _display: u16,
+        _x: i64,
+        _y: i64,
+        _text: &str,
+        _style: FontStyle,
     ) -> (bool, i64) {
         (false, 38)
     }
@@ -6287,6 +6303,7 @@ const fn periph_arity(op: u8) -> Result<(usize, usize), EmbedError> {
         PERIPH_FILE_READ => Ok((4, 4)),
         PERIPH_FILE_WRITE => Ok((3, 3)),
         PERIPH_DRAW_TEXT => Ok((7, 3)),
+        PERIPH_DRAW_TEXT2 => Ok((8, 3)),
         other => Err(EmbedError::BadOpcode(other)),
     }
 }
@@ -7564,7 +7581,7 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
         PERIPH_TONE_PLAY => ResourceId::Audio(param),
         PERIPH_LED_WRITE => ResourceId::Led(param),
         PERIPH_TOUCH_READ => ResourceId::Touch(param),
-        PERIPH_FILL_RECT | PERIPH_DRAW_TEXT => ResourceId::Display(param),
+        PERIPH_FILL_RECT | PERIPH_DRAW_TEXT | PERIPH_DRAW_TEXT2 => ResourceId::Display(param),
         PERIPH_FILE_READ | PERIPH_FILE_WRITE => ResourceId::Dir(param),
         _ => ResourceId::Pin(param),
     };
@@ -7615,6 +7632,26 @@ fn exec_periph<const REGS: usize, const STR_BUF: usize>(
             let text = resolve_str_ref(text_slot, image, scratch, pc_u32)?;
             let (ok, err) = if style.is_valid() && text.len() <= TEXT_MAX_BYTES {
                 host.draw_text(inst, x, y, text, style)
+            } else {
+                (false, ERRNO_EINVAL)
+            };
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        PERIPH_DRAW_TEXT2 => {
+            let x = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let y = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let text_slot = read_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let style = FontStyle {
+                font: read_i64_slot(scratch, reg_base, nregs, in_regs[4], pc_u32)?,
+                size_px: read_i64_slot(scratch, reg_base, nregs, in_regs[5], pc_u32)?,
+                fg: read_i64_slot(scratch, reg_base, nregs, in_regs[6], pc_u32)?,
+                bg: read_i64_slot(scratch, reg_base, nregs, in_regs[7], pc_u32)?,
+            };
+            let text = resolve_str_ref(text_slot, image, scratch, pc_u32)?;
+            let (ok, err) = if style.is_valid() && text.len() <= TEXT_MAX_BYTES {
+                host.draw_text_px(inst, x, y, text, style)
             } else {
                 (false, ERRNO_EINVAL)
             };

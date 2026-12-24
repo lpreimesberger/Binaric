@@ -429,6 +429,19 @@ pub trait HostEnv {
         let _ = (display, x, y, text, style);
         (false, ERRNO_ENOSYS)
     }
+    /// Draws `text` on display `display` in a smoothed font at its real pixel size
+    /// (`draw_text/2`; style and length already checked by the engines), clipped. `(ok, errno)`.
+    fn draw_text_px(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: binaric_embed::FontStyle,
+    ) -> (bool, i64) {
+        let _ = (display, x, y, text, style);
+        (false, ERRNO_ENOSYS)
+    }
     /// Fills a rectangle on display `display` with an RGB565 colour (clipped). `(ok, errno)`.
     fn fill_rect(
         &mut self,
@@ -2738,6 +2751,17 @@ impl HostEnv for RecordingHost {
         self.periph.draw_text(display, x, y, text, style)
     }
 
+    fn draw_text_px(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: binaric_embed::FontStyle,
+    ) -> (bool, i64) {
+        self.periph.draw_text_px(display, x, y, text, style)
+    }
+
     fn file_write(&mut self, dir: u16, name: &str, data: &[u8]) -> (bool, i64) {
         self.periph.file_write(dir, name, data)
     }
@@ -4872,6 +4896,23 @@ fn eval_periph_call(
             };
             Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
         }
+        PeriphOp::DrawText2 => {
+            let x = extract_i64(&inputs[1], "draw_text/2", 1)?;
+            let y = extract_i64(&inputs[2], "draw_text/2", 2)?;
+            let text = extract_str(&inputs[3], "draw_text/2", 3)?;
+            let style = binaric_embed::FontStyle {
+                font: extract_i64(&inputs[4], "draw_text/2", 4)?,
+                size_px: extract_i64(&inputs[5], "draw_text/2", 5)?,
+                fg: extract_i64(&inputs[6], "draw_text/2", 6)?,
+                bg: extract_i64(&inputs[7], "draw_text/2", 7)?,
+            };
+            let (ok, err) = if style.is_valid() && text.len() <= binaric_embed::TEXT_MAX_BYTES {
+                host.draw_text_px(param, x, y, text, style)
+            } else {
+                (false, ERRNO_EINVAL)
+            };
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
         PeriphOp::FileRead => {
             let name = extract_str(&inputs[1], "file_read", 1)?;
             let offset = extract_i64(&inputs[2], "file_read", 2)?;
@@ -5046,6 +5087,40 @@ impl PeriphSim {
         }
         self.files
             .insert((dir, name.to_ascii_uppercase()), data.to_vec());
+        (true, 0)
+    }
+
+    pub fn draw_text_px(
+        &mut self,
+        display: u16,
+        x: i64,
+        y: i64,
+        text: &str,
+        style: binaric_embed::FontStyle,
+    ) -> (bool, i64) {
+        if !style.is_valid() || text.len() > binaric_embed::TEXT_MAX_BYTES {
+            return (false, ERRNO_EINVAL);
+        }
+        self.texts.push((display, x, y, text.to_string()));
+        let opaque = style.bg >= 0;
+        if self.framebuffer.is_empty() {
+            self.framebuffer = vec![0; (DISPLAY_SIM_W * DISPLAY_SIM_H) as usize];
+        }
+        let (fg, bg) = (style.fg as u16, style.bg as u16);
+        binaric_embed::text_spans(text, x, y, style.size_px, opaque, |sx, sy, w, alpha| {
+            let colour = |current: u16| match alpha {
+                0 => bg,
+                15 => fg,
+                a => binaric_embed::blend565(if opaque { bg } else { current }, fg, a),
+            };
+            if !(0..DISPLAY_SIM_H).contains(&sy) {
+                return;
+            }
+            for px in sx.max(0)..sx.saturating_add(w).min(DISPLAY_SIM_W) {
+                let idx = (sy * DISPLAY_SIM_W + px) as usize;
+                self.framebuffer[idx] = colour(self.framebuffer[idx]);
+            }
+        });
         (true, 0)
     }
 

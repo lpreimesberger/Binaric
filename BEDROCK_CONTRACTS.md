@@ -282,6 +282,7 @@ Contracts are generic over the instance: the node carries the `param`, so its ty
 | `touch_read` | `(Cap<Touch(n)>) -> (Cap, Bool ok, I64 count, I64 x, I64 y, I64 err)` | HW | Preserve |
 | `fill_rect` | `(Cap<Display(n)>, I64 x, I64 y, I64 w, I64 h, I64 rgb565) -> (Cap, Bool, I64)` | HW | Preserve |
 | `draw_text` | `(Cap<Display(n)>, I64 x, I64 y, Str text, I64 scale, I64 fg565, I64 bg565) -> (Cap, Bool, I64)` | HW | Preserve |
+| `draw_text/2` | `(Cap<Display(n)>, I64 x, I64 y, Str text, I64 font, I64 size_px, I64 fg565, I64 bg565) -> (Cap, Bool, I64)` | HW | Preserve |
 | `file_read` | `(Cap<Dir(n)>, Str name, I64 offset, I64 len) -> (Cap, Bool ok, Bytes data, I64 err)` | HW | Preserve |
 | `file_write` | `(Cap<Dir(n)>, Str name, Bytes data) -> (Cap, Bool ok, I64 err)` | HW | Preserve |
 | `i2c_xfer` / `spi_xfer` / `uart_*` | `(Cap<Bus>, Bytes) -> (Cap<Bus>, Bool, Bytes, I64)` | HW | Preserve |

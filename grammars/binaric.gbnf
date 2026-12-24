@@ -277,7 +277,8 @@ periph ::=
   periph-3 " " u16 gap operand gap operand gap operand |
   periph-4 " " u16 gap operand gap operand gap operand gap operand |
   periph-6 " " u16 gap operand gap operand gap operand gap operand gap operand gap operand |
-  periph-7 " " u16 gap operand gap operand gap operand gap operand gap operand gap operand gap operand
+  periph-7 " " u16 gap operand gap operand gap operand gap operand gap operand gap operand gap operand |
+  periph-8 " " u16 gap operand gap operand gap operand gap operand gap operand gap operand gap operand gap operand
 
 periph-1 ::=
   "gpio_get" | "touch_read"
@@ -296,6 +297,9 @@ periph-6 ::=
 
 periph-7 ::=
   "draw_text"
+
+periph-8 ::=
+  "draw_text/2"
 
 # ---- Typed channel ops: name, message type, static words, operands ----
 

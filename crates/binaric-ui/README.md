@@ -23,5 +23,7 @@ loaded at run time, and only to open a window.
 and `Binaric UI Mono` so installed copies cannot shadow them. They cover Latin (with
 Extended-A), Greek, basic Cyrillic, punctuation, currency, arrows, math operators, box drawing
 and common symbols; other characters come from system fonts, if there are any. Their license
-(Bitstream Vera, with the DejaVu changes in the public domain) is in
-[`fonts/LICENSE-DejaVu.txt`](fonts/LICENSE-DejaVu.txt). `fonts/subset.py` regenerates them.
+(Bitstream Vera and Arev, with the DejaVu changes in the public domain) is DejaVu's own, unchanged,
+in [`fonts/LICENSE-DejaVu.txt`](fonts/LICENSE-DejaVu.txt). It is separate from this crate's
+`MIT OR Apache-2.0`: ship that file with every copy of the fonts, including binaries that embed
+them. `fonts/subset.py` regenerates them.

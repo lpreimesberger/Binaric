@@ -701,11 +701,11 @@ fn v14_recording_host_stdin_chunks_and_buffered_input() {
     h.stdin_watch_t(&ty, 1, tx, 0).unwrap();
     assert_eq!(
         recv_tag(&mut h, &ty, rx),
-        Ok((0, vec![Value::Bytes(b"ab".to_vec())]))
+        Ok((0, vec![Value::Bytes(b"ab".to_vec().into())]))
     );
     assert_eq!(
         recv_tag(&mut h, &ty, rx),
-        Ok((0, vec![Value::Bytes(b"cd".to_vec())]))
+        Ok((0, vec![Value::Bytes(b"cd".to_vec().into())]))
     );
     assert_eq!(recv_tag(&mut h, &ty, rx), Err(EPIPE));
 
@@ -719,7 +719,7 @@ fn v14_recording_host_stdin_chunks_and_buffered_input() {
     h.stdin_watch_t(&ty, 1, tx, 0).unwrap();
     assert_eq!(
         recv_tag(&mut h, &ty, rx),
-        Ok((0, vec![Value::Bytes(b"yz".to_vec())]))
+        Ok((0, vec![Value::Bytes(b"yz".to_vec().into())]))
     );
     assert_eq!(h.stream_read(10), (true, Vec::new(), 0));
 }
@@ -817,7 +817,7 @@ fn v14_os_host_stdin_watch_t_reads_chunks_as_they_arrive() {
     // What was buffered before the watch comes first.
     assert_eq!(
         os_recv(&mut h, &ty, rx),
-        Ok((1, vec![Value::Bytes(b"pre".to_vec())]))
+        Ok((1, vec![Value::Bytes(b"pre".to_vec().into())]))
     );
     // Then input as it arrives. The reader is a live sender while open, so the receive waits
     // for the feed instead of reporting EDEADLK.
@@ -830,11 +830,11 @@ fn v14_os_host_stdin_watch_t_reads_chunks_as_they_arrive() {
     });
     assert_eq!(
         os_recv(&mut h, &ty, rx),
-        Ok((1, vec![Value::Bytes(b"hello".to_vec())]))
+        Ok((1, vec![Value::Bytes(b"hello".to_vec().into())]))
     );
     assert_eq!(
         os_recv(&mut h, &ty, rx),
-        Ok((1, vec![Value::Bytes(b"world".to_vec())]))
+        Ok((1, vec![Value::Bytes(b"world".to_vec().into())]))
     );
     // At EOF the reader closes its `Tx`: end of stream.
     assert_eq!(os_recv(&mut h, &ty, rx), Err(EPIPE));

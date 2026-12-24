@@ -3938,15 +3938,15 @@ fn vm_err(image: &BytecodeImage, pc: usize, message: impl Into<String>) -> VmErr
     }
 }
 
-fn read_reg(
-    regs: &[Option<Value>],
+#[inline]
+fn read_reg_ref<'r>(
+    regs: &'r [Option<Value>],
     idx: u16,
     image: &BytecodeImage,
     pc: usize,
-) -> Result<Value, VmError> {
+) -> Result<&'r Value, VmError> {
     regs.get(idx as usize)
         .and_then(|slot| slot.as_ref())
-        .cloned()
         .ok_or_else(|| {
             vm_err(
                 image,
@@ -3956,6 +3956,15 @@ fn read_reg(
         })
 }
 
+fn read_reg(
+    regs: &[Option<Value>],
+    idx: u16,
+    image: &BytecodeImage,
+    pc: usize,
+) -> Result<Value, VmError> {
+    read_reg_ref(regs, idx, image, pc).cloned()
+}
+
 fn read_i64(
     regs: &[Option<Value>],
     idx: u16,
@@ -3963,8 +3972,8 @@ fn read_i64(
     pc: usize,
     role: &str,
 ) -> Result<i64, VmError> {
-    match read_reg(regs, idx, image, pc)? {
-        Value::I64(v) => Ok(v),
+    match read_reg_ref(regs, idx, image, pc)? {
+        Value::I64(v) => Ok(*v),
         other => Err(vm_err(
             image,
             pc,
@@ -3980,12 +3989,30 @@ fn read_bool(
     pc: usize,
     role: &str,
 ) -> Result<bool, VmError> {
-    match read_reg(regs, idx, image, pc)? {
-        Value::Bool(v) => Ok(v),
+    match read_reg_ref(regs, idx, image, pc)? {
+        Value::Bool(v) => Ok(*v),
         other => Err(vm_err(
             image,
             pc,
             format!("{role} expected Bool, got {other:?}"),
+        )),
+    }
+}
+
+/// Borrows the string in a register; no copy of the value.
+fn read_str_ref<'r>(
+    regs: &'r [Option<Value>],
+    idx: u16,
+    image: &BytecodeImage,
+    pc: usize,
+    role: &str,
+) -> Result<&'r str, VmError> {
+    match read_reg_ref(regs, idx, image, pc)? {
+        Value::Str(s) => Ok(&s[..]),
+        other => Err(vm_err(
+            image,
+            pc,
+            format!("{role} expected Str, got {other:?}"),
         )),
     }
 }
@@ -3997,12 +4024,23 @@ fn read_str(
     pc: usize,
     role: &str,
 ) -> Result<String, VmError> {
-    match read_reg(regs, idx, image, pc)? {
-        Value::Str(s) => Ok(s),
+    read_str_ref(regs, idx, image, pc, role).map(str::to_owned)
+}
+
+/// Borrows the bytes in a register; no copy of the value.
+fn read_bytes_ref<'r>(
+    regs: &'r [Option<Value>],
+    idx: u16,
+    image: &BytecodeImage,
+    pc: usize,
+    role: &str,
+) -> Result<&'r [u8], VmError> {
+    match read_reg_ref(regs, idx, image, pc)? {
+        Value::Bytes(b) => Ok(&b[..]),
         other => Err(vm_err(
             image,
             pc,
-            format!("{role} expected Str, got {other:?}"),
+            format!("{role} expected Bytes, got {other:?}"),
         )),
     }
 }
@@ -4014,14 +4052,7 @@ fn read_bytes(
     pc: usize,
     role: &str,
 ) -> Result<Vec<u8>, VmError> {
-    match read_reg(regs, idx, image, pc)? {
-        Value::Bytes(b) => Ok(b),
-        other => Err(vm_err(
-            image,
-            pc,
-            format!("{role} expected Bytes, got {other:?}"),
-        )),
-    }
+    read_bytes_ref(regs, idx, image, pc, role).map(<[u8]>::to_vec)
 }
 
 fn eval_bytecode_prim(
@@ -4128,18 +4159,18 @@ fn eval_bytecode_prim(
         }
         PrimOp::StrEq | PrimOp::StrConcat => {
             expect(2)?;
-            let a = read_str(regs, args[0], image, pc, "Str lhs")?;
-            let b = read_str(regs, args[1], image, pc, "Str rhs")?;
+            let a = read_str_ref(regs, args[0], image, pc, "Str lhs")?;
+            let b = read_str_ref(regs, args[1], image, pc, "Str rhs")?;
             Ok(vec![match op {
                 PrimOp::StrEq => Value::Bool(a == b),
-                PrimOp::StrConcat => Value::Str(format!("{a}{b}")),
+                PrimOp::StrConcat => Value::Str(format!("{a}{b}").into()),
                 _ => unreachable!(),
             }])
         }
         PrimOp::I64ToStr => {
             expect(1)?;
             let a = read_i64(regs, args[0], image, pc, "I64ToStr src")?;
-            Ok(vec![Value::Str(a.to_string())])
+            Ok(vec![Value::Str(a.to_string().into())])
         }
         PrimOp::Not => {
             expect(1)?;
@@ -4158,27 +4189,27 @@ fn eval_bytecode_prim(
         }
         PrimOp::BytesLen => {
             expect(1)?;
-            let b = read_bytes(regs, args[0], image, pc, "BytesLen src")?;
+            let b = read_bytes_ref(regs, args[0], image, pc, "BytesLen src")?;
             Ok(vec![Value::I64(b.len() as i64)])
         }
         PrimOp::BytesEq => {
             expect(2)?;
-            let a = read_bytes(regs, args[0], image, pc, "BytesEq lhs")?;
-            let b = read_bytes(regs, args[1], image, pc, "BytesEq rhs")?;
+            let a = read_bytes_ref(regs, args[0], image, pc, "BytesEq lhs")?;
+            let b = read_bytes_ref(regs, args[1], image, pc, "BytesEq rhs")?;
             Ok(vec![Value::Bool(a == b)])
         }
         PrimOp::BytesConcat => {
             expect(2)?;
-            let a = read_bytes(regs, args[0], image, pc, "BytesConcat lhs")?;
-            let b = read_bytes(regs, args[1], image, pc, "BytesConcat rhs")?;
+            let a = read_bytes_ref(regs, args[0], image, pc, "BytesConcat lhs")?;
+            let b = read_bytes_ref(regs, args[1], image, pc, "BytesConcat rhs")?;
             let mut out = Vec::with_capacity(a.len() + b.len());
-            out.extend_from_slice(&a);
-            out.extend_from_slice(&b);
-            Ok(vec![Value::Bytes(out)])
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            Ok(vec![Value::Bytes(out.into())])
         }
         PrimOp::BytesAt => {
             expect(2)?;
-            let b = read_bytes(regs, args[0], image, pc, "BytesAt bytes")?;
+            let b = read_bytes_ref(regs, args[0], image, pc, "BytesAt bytes")?;
             let idx = read_i64(regs, args[1], image, pc, "BytesAt idx")?;
             if idx < 0 {
                 return Ok(vec![Value::Bool(false), Value::I64(0)]);
@@ -4191,37 +4222,37 @@ fn eval_bytecode_prim(
         }
         PrimOp::BytesSlice => {
             expect(3)?;
-            let b = read_bytes(regs, args[0], image, pc, "BytesSlice bytes")?;
+            let b = read_bytes_ref(regs, args[0], image, pc, "BytesSlice bytes")?;
             let start = read_i64(regs, args[1], image, pc, "BytesSlice start")?;
             let len = read_i64(regs, args[2], image, pc, "BytesSlice len")?;
             if start < 0 || len < 0 {
-                return Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]);
+                return Ok(vec![Value::Bool(false), Value::Bytes(Vec::new().into())]);
             }
             let s = start as usize;
             let l = len as usize;
             match s.checked_add(l) {
                 Some(end) if end <= b.len() => {
-                    Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].to_vec())])
+                    Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].into())])
                 }
-                _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]),
+                _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new().into())]),
             }
         }
         PrimOp::BytesOfU8 => {
             expect(1)?;
             let v = read_i64(regs, args[0], image, pc, "BytesOfU8 src")?;
-            Ok(vec![Value::Bytes(vec![(v & 0xff) as u8])])
+            Ok(vec![Value::Bytes(vec![(v & 0xff) as u8].into())])
         }
         PrimOp::StrAsBytes => {
             expect(1)?;
-            let s = read_str(regs, args[0], image, pc, "StrAsBytes src")?;
-            Ok(vec![Value::Bytes(s.into_bytes())])
+            let s = read_str_ref(regs, args[0], image, pc, "StrAsBytes src")?;
+            Ok(vec![Value::Bytes(s.as_bytes().into())])
         }
         PrimOp::StrFromBytes => {
             expect(1)?;
-            let b = read_bytes(regs, args[0], image, pc, "StrFromBytes src")?;
-            match std::str::from_utf8(&b) {
-                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.to_owned())]),
-                Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new())]),
+            let b = read_bytes_ref(regs, args[0], image, pc, "StrFromBytes src")?;
+            match std::str::from_utf8(b) {
+                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.into())]),
+                Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new().into())]),
             }
         }
     }
@@ -4313,7 +4344,7 @@ fn vm_make_mint_pk_sum(
                     resource: child_res,
                     token_id: child_tok,
                 },
-                Value::Bytes(pk),
+                Value::Bytes(pk.into()),
             ],
         }
     } else {
@@ -4500,7 +4531,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::OtaApply => {
@@ -4612,7 +4643,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(ip), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(ip.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(port), image, pc)?;
             write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
         }
@@ -4651,7 +4682,7 @@ fn exec_vm_bedrock_ext(
                 binaric_crypto_rt::gzip_decompress(&data, param)
             };
             write_reg(regs, outputs[0], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[1], Value::Bytes(out), image, pc)?;
+            write_reg(regs, outputs[1], Value::Bytes(out.into()), image, pc)?;
             write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
         }
         BedrockId::FsList => {
@@ -4670,7 +4701,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::FsRemove => {
@@ -4744,7 +4775,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(addrs), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(addrs.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::NetConnect => {
@@ -4926,7 +4957,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::ConnWrite => {
@@ -5207,7 +5238,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::ArgsCount => {
@@ -5245,7 +5276,7 @@ fn exec_vm_bedrock_ext(
             write_reg(
                 regs,
                 outputs[2],
-                Value::Bytes(value.unwrap_or_default()),
+                Value::Bytes(value.unwrap_or_default().into()),
                 image,
                 pc,
             )?;
@@ -5269,7 +5300,7 @@ fn exec_vm_bedrock_ext(
             write_reg(
                 regs,
                 outputs[2],
-                Value::Bytes(value.unwrap_or_default()),
+                Value::Bytes(value.unwrap_or_default().into()),
                 image,
                 pc,
             )?;
@@ -5352,7 +5383,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::ChildWait => {
@@ -5382,7 +5413,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::TlsWrite => {
@@ -5442,8 +5473,8 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
-            write_reg(regs, outputs[3], Value::Bytes(ph), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(regs, outputs[3], Value::Bytes(ph.into()), image, pc)?;
             write_reg(regs, outputs[4], Value::I64(pp), image, pc)?;
             write_reg(regs, outputs[5], Value::I64(err), image, pc)?;
         }
@@ -5470,13 +5501,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::Sha256 => {
             let data = read_bytes(regs, inputs[0], image, pc, "Sha256 data")?;
             let digest = host.crypto_sha256(&data);
-            write_reg(regs, outputs[0], Value::Bytes(digest), image, pc)?;
+            write_reg(regs, outputs[0], Value::Bytes(digest.into()), image, pc)?;
         }
         BedrockId::KeygenMlDsa87 => {
             let rtok = read_cap(
@@ -5530,7 +5561,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(sig), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(sig.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::VerifyMlDsa87 => {
@@ -5592,7 +5623,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(sig), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(sig.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::VerifyEd25519 => {
@@ -5681,7 +5712,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[2], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[3], Value::Bytes(sealed), image, pc)?;
+            write_reg(regs, outputs[3], Value::Bytes(sealed.into()), image, pc)?;
             write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
         }
         BedrockId::AeadOpenAes256Gcm => {
@@ -5709,7 +5740,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(pt), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(pt.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::KeygenHmacSha256 => {
@@ -5771,7 +5802,7 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(tag), image, pc)?;
+            write_reg(regs, outputs[2], Value::Bytes(tag.into()), image, pc)?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::HmacSha256Verify => {
@@ -5819,7 +5850,9 @@ fn try_eval_fastpath(
     match entry.kind {
         FastPathKind::Blake3Hash => {
             if let [Value::Bytes(bytes)] = args {
-                Some(vec![Value::Bytes(eval_fastpath_bytes(entry.kind, bytes))])
+                Some(vec![Value::Bytes(
+                    eval_fastpath_bytes(entry.kind, bytes).into(),
+                )])
             } else {
                 None
             }
@@ -5929,25 +5962,23 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::ConstStr { dst, str_idx } => {
-                let s = image
-                    .const_strs
-                    .get(*str_idx as usize)
-                    .ok_or_else(|| {
-                        vm_err(image, pc, format!("const_strs[{str_idx}] out of bounds"))
-                    })?
-                    .clone();
-                write_reg(&mut regs, *dst, Value::Str(s), image, pc)?;
+                let s = image.const_strs.get(*str_idx as usize).ok_or_else(|| {
+                    vm_err(image, pc, format!("const_strs[{str_idx}] out of bounds"))
+                })?;
+                write_reg(&mut regs, *dst, Value::Str(s.as_str().into()), image, pc)?;
                 pc += 1;
             }
             Instr::ConstBytes { dst, bytes_idx } => {
-                let b = image
-                    .const_bytes
-                    .get(*bytes_idx as usize)
-                    .ok_or_else(|| {
-                        vm_err(image, pc, format!("const_bytes[{bytes_idx}] out of bounds"))
-                    })?
-                    .clone();
-                write_reg(&mut regs, *dst, Value::Bytes(b), image, pc)?;
+                let b = image.const_bytes.get(*bytes_idx as usize).ok_or_else(|| {
+                    vm_err(image, pc, format!("const_bytes[{bytes_idx}] out of bounds"))
+                })?;
+                write_reg(
+                    &mut regs,
+                    *dst,
+                    Value::Bytes(b.as_slice().into()),
+                    image,
+                    pc,
+                )?;
                 pc += 1;
             }
             Instr::Move { dst, src } => {
@@ -5996,7 +6027,7 @@ fn vm_run_code<'s, 'e>(
             }
             Instr::I64ToStr { dst, src } => {
                 let a = read_i64(&regs, *src, image, pc, "I64ToStr src")?;
-                write_reg(&mut regs, *dst, Value::Str(a.to_string()), image, pc)?;
+                write_reg(&mut regs, *dst, Value::Str(a.to_string().into()), image, pc)?;
                 pc += 1;
             }
             Instr::KvLookup {
@@ -6173,7 +6204,7 @@ fn vm_run_code<'s, 'e>(
                     pc,
                 )?;
                 write_reg(&mut regs, *ok_dst, Value::Bool(ok), image, pc)?;
-                write_reg(&mut regs, *data_dst, Value::Bytes(data), image, pc)?;
+                write_reg(&mut regs, *data_dst, Value::Bytes(data.into()), image, pc)?;
                 write_reg(&mut regs, *err_dst, Value::I64(err), image, pc)?;
                 pc += 1;
             }
@@ -6197,7 +6228,7 @@ fn vm_run_code<'s, 'e>(
                     image,
                     pc,
                 )?;
-                write_reg(&mut regs, *val_dst, Value::Str(v), image, pc)?;
+                write_reg(&mut regs, *val_dst, Value::Str(v.into()), image, pc)?;
                 pc += 1;
             }
             Instr::ClockNowMs {
@@ -6861,7 +6892,7 @@ fn vm_run_code<'s, 'e>(
                         let data = if ok { data } else { Vec::new() };
                         write_reg(&mut regs, outputs[0], cap, image, pc)?;
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
-                        write_reg(&mut regs, outputs[2], Value::Bytes(data), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
                         write_reg(&mut regs, outputs[3], Value::I64(err), image, pc)?;
                     }
                     PeriphOp::FileWrite => {
@@ -6920,7 +6951,7 @@ fn vm_run_code<'s, 'e>(
                         let data = if ok { data } else { Vec::new() };
                         write_reg(&mut regs, outputs[0], cap, image, pc)?;
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
-                        write_reg(&mut regs, outputs[2], Value::Bytes(data), image, pc)?;
+                        write_reg(&mut regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
                         write_reg(&mut regs, outputs[3], Value::I64(err), image, pc)?;
                     }
                 }
@@ -6946,8 +6977,8 @@ fn mint_vm_host_arg(
     match arg {
         HostArg::I64(v) => Ok(Value::I64(v)),
         HostArg::Bool(v) => Ok(Value::Bool(v)),
-        HostArg::Str(s) => Ok(Value::Str(s)),
-        HostArg::Bytes(b) => Ok(Value::Bytes(b)),
+        HostArg::Str(s) => Ok(Value::Str(s.into())),
+        HostArg::Bytes(b) => Ok(Value::Bytes(b.into())),
         HostArg::Cap(resource) => {
             let token_id = tracker.alloc_id();
             tracker.mint_live(resource.clone(), token_id);
@@ -7016,8 +7047,8 @@ fn vm_value_to_host_result(
     match val {
         Value::I64(v) => Ok(HostResult::I64(v)),
         Value::Bool(v) => Ok(HostResult::Bool(v)),
-        Value::Str(s) => Ok(HostResult::Str(s)),
-        Value::Bytes(b) => Ok(HostResult::Bytes(b)),
+        Value::Str(s) => Ok(HostResult::Str(s.into_string())),
+        Value::Bytes(b) => Ok(HostResult::Bytes(b.into_vec())),
         Value::Buf(_) => Err(VmError::RuntimeError {
             message: format!("result {idx}: Buf cannot cross the program boundary"),
             provenance: None,

@@ -14,12 +14,84 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
+/// Immutable byte string behind an `Arc`, so cloning it is O(1).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct SharedBytes(Arc<[u8]>);
+
+impl SharedBytes {
+    /// Owned copy.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+impl std::ops::Deref for SharedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for SharedBytes {
+    fn from(v: Vec<u8>) -> Self {
+        SharedBytes(v.into())
+    }
+}
+
+impl From<&[u8]> for SharedBytes {
+    fn from(v: &[u8]) -> Self {
+        SharedBytes(v.into())
+    }
+}
+
+impl std::fmt::Debug for SharedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+/// Immutable string behind an `Arc`, so cloning it is O(1).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct SharedStr(Arc<str>);
+
+impl SharedStr {
+    /// Owned copy.
+    pub fn into_string(self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl std::ops::Deref for SharedStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SharedStr {
+    fn from(s: String) -> Self {
+        SharedStr(s.into())
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(s: &str) -> Self {
+        SharedStr(s.into())
+    }
+}
+
+impl std::fmt::Debug for SharedStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     I64(i64),
     Bool(bool),
-    Str(String),
-    Bytes(Vec<u8>),
+    Str(SharedStr),
+    Bytes(SharedBytes),
     /// A linear mutable byte buffer (v0.8a). Never crosses the program boundary.
     Buf(Vec<u8>),
     Cap {
@@ -1193,7 +1265,11 @@ fn encode_typed_into(
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
         }
-        (Type::Bytes, Value::Bytes(b)) | (Type::Buf, Value::Buf(b)) => {
+        (Type::Bytes, Value::Bytes(b)) => {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        (Type::Buf, Value::Buf(b)) => {
             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(b);
         }
@@ -1307,13 +1383,14 @@ fn decode_typed_from(
             let n = take_codec_u32(bytes)? as usize;
             let s = take_codec_bytes(bytes, n)?;
             Ok(Value::Str(
-                String::from_utf8(s.to_vec())
-                    .map_err(|_| err("typed Str is not UTF-8".to_string()))?,
+                (String::from_utf8(s.to_vec())
+                    .map_err(|_| err("typed Str is not UTF-8".to_string()))?)
+                .into(),
             ))
         }
         Type::Bytes => {
             let n = take_codec_u32(bytes)? as usize;
-            Ok(Value::Bytes(take_codec_bytes(bytes, n)?.to_vec()))
+            Ok(Value::Bytes(take_codec_bytes(bytes, n)?.into()))
         }
         Type::Buf => {
             let n = take_codec_u32(bytes)? as usize;
@@ -1360,8 +1437,8 @@ pub(crate) fn default_value(ty: &Type) -> Value {
     match ty {
         Type::I64 => Value::I64(0),
         Type::Bool => Value::Bool(false),
-        Type::Str => Value::Str(String::new()),
-        Type::Bytes => Value::Bytes(Vec::new()),
+        Type::Str => Value::Str(String::new().into()),
+        Type::Bytes => Value::Bytes(Vec::new().into()),
         Type::Buf => Value::Buf(Vec::new()),
         Type::Cap(_) => unreachable!("linear types have no default value"),
         Type::Sum(variants) => {
@@ -2331,9 +2408,10 @@ impl RecordingHost {
                             .map(|(c, x, y)| vec![Value::I64(c), Value::I64(x), Value::I64(y)]),
                         None,
                     ),
-                    RecordingSourceKind::Stdin { chunks } => {
-                        (chunks.pop_front().map(|c| vec![Value::Bytes(c)]), None)
-                    }
+                    RecordingSourceKind::Stdin { chunks } => (
+                        chunks.pop_front().map(|c| vec![Value::Bytes(c.into())]),
+                        None,
+                    ),
                 };
             match event {
                 Some(fields) => {
@@ -3962,8 +4040,8 @@ fn mint_host_arg(
     match arg {
         HostArg::I64(v) => Ok(Value::I64(v)),
         HostArg::Bool(v) => Ok(Value::Bool(v)),
-        HostArg::Str(s) => Ok(Value::Str(s)),
-        HostArg::Bytes(b) => Ok(Value::Bytes(b)),
+        HostArg::Str(s) => Ok(Value::Str(s.into())),
+        HostArg::Bytes(b) => Ok(Value::Bytes(b.into())),
         HostArg::Cap(resource) => {
             let token_id = tracker.alloc_id();
             tracker.mint_live(resource.clone(), token_id);
@@ -4031,8 +4109,8 @@ fn value_to_host_result(
     match val {
         Value::I64(v) => Ok(HostResult::I64(v)),
         Value::Bool(v) => Ok(HostResult::Bool(v)),
-        Value::Str(s) => Ok(HostResult::Str(s)),
-        Value::Bytes(b) => Ok(HostResult::Bytes(b)),
+        Value::Str(s) => Ok(HostResult::Str(s.into_string())),
+        Value::Bytes(b) => Ok(HostResult::Bytes(b.into_vec())),
         Value::Buf(_) => Err(InterpError::RuntimeError(format!(
             "result {idx}: Buf cannot cross the program boundary"
         ))),
@@ -4218,6 +4296,16 @@ fn resolve_src(
     node_outputs: &HashMap<NodeId, Vec<Value>>,
     src: SrcPort,
 ) -> Result<Value, InterpError> {
+    resolve_src_ref(region_id, region_args, node_outputs, src).cloned()
+}
+
+/// Borrowing form of `resolve_src`: same checks and errors, no copy of the value.
+fn resolve_src_ref<'v>(
+    region_id: RegionId,
+    region_args: &'v [Value],
+    node_outputs: &'v HashMap<NodeId, Vec<Value>>,
+    src: SrcPort,
+) -> Result<&'v Value, InterpError> {
     match src {
         SrcPort::RegionArg(r, idx) => {
             if r != region_id {
@@ -4225,14 +4313,13 @@ fn resolve_src(
                     "cross-region read from {r:?} inside {region_id:?}"
                 )));
             }
-            region_args.get(idx as usize).cloned().ok_or_else(|| {
+            region_args.get(idx as usize).ok_or_else(|| {
                 InterpError::RuntimeError(format!("invalid region arg {r:?}[{idx}]"))
             })
         }
         SrcPort::NodeOut(nid, idx) => node_outputs
             .get(&nid)
             .and_then(|outs| outs.get(idx as usize))
-            .cloned()
             .ok_or_else(|| {
                 InterpError::RuntimeError(format!("invalid node output {nid:?}[{idx}]"))
             }),
@@ -4272,19 +4359,41 @@ fn eval_region<'s, 'e>(
             .nodes
             .get(&nid)
             .ok_or_else(|| InterpError::RuntimeError(format!("missing node {nid:?}")))?;
+        // BytesLen and BytesAt only read their operand, so they borrow it
+        // instead of cloning the whole value.
+        let borrowed = match &node.kind {
+            NodeKind::PrimOp(op @ (PrimOp::BytesAt | PrimOp::BytesLen))
+                if node.inputs.len() == op.input_types().len() =>
+            {
+                Some(*op)
+            }
+            _ => None,
+        };
         let mut inputs = Vec::with_capacity(node.inputs.len());
-        for &src in &node.inputs {
-            inputs.push(resolve_src(region_id, args, &node_outputs, src)?);
+        if borrowed.is_none() {
+            for &src in &node.inputs {
+                inputs.push(resolve_src(region_id, args, &node_outputs, src)?);
+            }
         }
 
         let outs = match &node.kind {
             NodeKind::Const(lit) => vec![match lit {
                 Lit::I64(v) => Value::I64(*v),
                 Lit::Bool(v) => Value::Bool(*v),
-                Lit::Str(s) => Value::Str(s.clone()),
-                Lit::Bytes(b) => Value::Bytes(b.clone()),
+                Lit::Str(s) => Value::Str(s.as_str().into()),
+                Lit::Bytes(b) => Value::Bytes(b.as_slice().into()),
             }],
-            NodeKind::PrimOp(op) => eval_prim_op(*op, &inputs)?,
+            NodeKind::PrimOp(op) => match borrowed {
+                Some(read_op) => {
+                    let refs = node
+                        .inputs
+                        .iter()
+                        .map(|&src| resolve_src_ref(region_id, args, &node_outputs, src))
+                        .collect::<Result<Vec<&Value>, _>>()?;
+                    eval_bytes_read_op(read_op, &refs)?
+                }
+                None => eval_prim_op(*op, &inputs)?,
+            },
             NodeKind::BedrockCall(id) => {
                 eval_bedrock_call(*id, subgraph_hash, region_id, nid, &inputs, host, tracker)?
             }
@@ -4729,7 +4838,7 @@ fn eval_periph_call(
             Ok(vec![
                 cap,
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -4781,7 +4890,7 @@ fn eval_periph_call(
             Ok(vec![
                 cap,
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -4792,7 +4901,7 @@ fn eval_periph_call(
             Ok(vec![
                 cap,
                 Value::Bool(ok),
-                Value::Bytes(rx),
+                Value::Bytes(rx.into()),
                 Value::I64(err),
             ])
         }
@@ -5123,7 +5232,7 @@ fn make_mint_pk_sum(
                     resource: child_res,
                     token_id: child_tok,
                 },
-                Value::Bytes(pk),
+                Value::Bytes(pk.into()),
             ],
         }
     } else {
@@ -5369,7 +5478,7 @@ pub fn eval_carry_bedrock(
                     Value::Sum {
                         variants,
                         tag: 0,
-                        fields: vec![Value::Bytes(msg), cap(f_res, new_tok)],
+                        fields: vec![Value::Bytes(msg.into()), cap(f_res, new_tok)],
                     }
                 }
                 Err(e) => Value::Sum {
@@ -5793,7 +5902,7 @@ fn eval_bedrock_call(
                     resource: ResourceId::Secret,
                     token_id,
                 },
-                Value::Str(val),
+                Value::Str(val.into()),
             ])
         }
         BedrockId::ClockNowMs => {
@@ -5953,7 +6062,7 @@ fn eval_bedrock_call(
                     token_id,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -6047,7 +6156,7 @@ fn eval_bedrock_call(
                     token_id: tok,
                 },
                 Value::Bool(value.is_some()),
-                Value::Bytes(value.unwrap_or_default()),
+                Value::Bytes(value.unwrap_or_default().into()),
             ])
         }
         BedrockId::EnvGet => {
@@ -6064,7 +6173,7 @@ fn eval_bedrock_call(
                     token_id: etok,
                 },
                 Value::Bool(value.is_some()),
-                Value::Bytes(value.unwrap_or_default()),
+                Value::Bytes(value.unwrap_or_default().into()),
             ])
         }
         BedrockId::ProcSpawn => {
@@ -6140,7 +6249,7 @@ fn eval_bedrock_call(
                     token_id: ctok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -6258,7 +6367,7 @@ fn eval_bedrock_call(
                     token_id: rtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -6306,7 +6415,7 @@ fn eval_bedrock_call(
                     token_id: ttok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -6389,7 +6498,7 @@ fn eval_bedrock_call(
                     token_id: ftok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -6503,7 +6612,7 @@ fn eval_bedrock_call(
                     token_id: ctok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(ip),
+                Value::Bytes(ip.into()),
                 Value::I64(port),
                 Value::I64(err),
             ])
@@ -6537,7 +6646,11 @@ fn eval_bedrock_call(
             let data = extract_bytes(&inputs[0], "GzipCompress", 0)?;
             let level = extract_i64(&inputs[1], "GzipCompress", 1)?;
             let (ok, gz, err) = binaric_crypto_rt::gzip_compress(data, level);
-            Ok(vec![Value::Bool(ok), Value::Bytes(gz), Value::I64(err)])
+            Ok(vec![
+                Value::Bool(ok),
+                Value::Bytes(gz.into()),
+                Value::I64(err),
+            ])
         }
         BedrockId::GzipDecompress => {
             if inputs.len() != 2 {
@@ -6548,7 +6661,11 @@ fn eval_bedrock_call(
             let gz = extract_bytes(&inputs[0], "GzipDecompress", 0)?;
             let max_out = extract_i64(&inputs[1], "GzipDecompress", 1)?;
             let (ok, data, err) = binaric_crypto_rt::gzip_decompress(gz, max_out);
-            Ok(vec![Value::Bool(ok), Value::Bytes(data), Value::I64(err)])
+            Ok(vec![
+                Value::Bool(ok),
+                Value::Bytes(data.into()),
+                Value::I64(err),
+            ])
         }
         BedrockId::FsList => {
             if inputs.len() != 2 {
@@ -6564,7 +6681,7 @@ fn eval_bedrock_call(
                     token_id: rtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -6642,7 +6759,7 @@ fn eval_bedrock_call(
                     token_id: dtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(addrs),
+                Value::Bytes(addrs.into()),
                 Value::I64(err),
             ])
         }
@@ -6774,7 +6891,7 @@ fn eval_bedrock_call(
                     token_id: ctok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
+                Value::Bytes(data.into()),
                 Value::I64(err),
             ])
         }
@@ -6837,8 +6954,8 @@ fn eval_bedrock_call(
                     token_id: ntok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data),
-                Value::Bytes(ph),
+                Value::Bytes(data.into()),
+                Value::Bytes(ph.into()),
                 Value::I64(pp),
                 Value::I64(err),
             ])
@@ -6859,7 +6976,7 @@ fn eval_bedrock_call(
                     token_id: rtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(bytes),
+                Value::Bytes(bytes.into()),
                 Value::I64(err),
             ])
         }
@@ -6868,7 +6985,7 @@ fn eval_bedrock_call(
                 return Err(InterpError::RuntimeError("Sha256 expected 1 input".into()));
             }
             let data = extract_bytes(&inputs[0], "Sha256", 0)?;
-            Ok(vec![Value::Bytes(host.crypto_sha256(data))])
+            Ok(vec![Value::Bytes(host.crypto_sha256(data).into())])
         }
         BedrockId::KeygenMlDsa87 => {
             if inputs.len() != 1 {
@@ -6909,7 +7026,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(sig),
+                Value::Bytes(sig.into()),
                 Value::I64(err),
             ])
         }
@@ -6970,7 +7087,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(sig),
+                Value::Bytes(sig.into()),
                 Value::I64(err),
             ])
         }
@@ -7038,7 +7155,7 @@ fn eval_bedrock_call(
                     token_id: ntok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(ct),
+                Value::Bytes(ct.into()),
                 Value::I64(err),
             ])
         }
@@ -7060,7 +7177,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(pt),
+                Value::Bytes(pt.into()),
                 Value::I64(err),
             ])
         }
@@ -7110,7 +7227,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(tag),
+                Value::Bytes(tag.into()),
                 Value::I64(err),
             ])
         }
@@ -7267,7 +7384,7 @@ pub fn eval_ui_bedrock(
         ))),
     };
     let text = |i: usize| match &inputs[i] {
-        Value::Str(v) => Ok(v.as_str()),
+        Value::Str(v) => Ok(&v[..]),
         other => Err(InterpError::RuntimeError(format!(
             "{name}: input {i} must be str, got {other:?}"
         ))),
@@ -7323,7 +7440,7 @@ pub fn eval_ui_bedrock(
         BedrockId::UiImageEncodePng => {
             let (ok, png, err) = host.ui_image_encode_png(int(1)?);
             out.push(Value::Bool(ok));
-            out.push(Value::Bytes(png));
+            out.push(Value::Bytes(png.into()));
             out.push(Value::I64(err));
         }
         BedrockId::UiImageFree => out.extend(status(host.ui_image_free(int(1)?))),
@@ -7338,7 +7455,7 @@ pub fn eval_ui_bedrock(
             let (kind, a, b, c, event_text) =
                 host.ui_poll_event(clamp_timeout_ms(int(1)?)).to_abi();
             out.extend([kind, a, b, c].map(Value::I64));
-            out.push(Value::Str(event_text));
+            out.push(Value::Str(event_text.into()));
         }
         _ => {
             return Err(InterpError::RuntimeError(format!(
@@ -7405,9 +7522,9 @@ pub fn eval_v019a_bedrock(
             }
             let data = extract_bytes(&inputs[0], id.name(), 0)?;
             Ok(vec![Value::Bytes(if id == BedrockId::Sha384 {
-                host.crypto_sha384(data)
+                host.crypto_sha384(data).into()
             } else {
-                host.crypto_sha512(data)
+                host.crypto_sha512(data).into()
             })])
         }
         BedrockId::KeygenHmacSha384 | BedrockId::KeygenHmacSha512 => {
@@ -7470,7 +7587,7 @@ pub fn eval_v019a_bedrock(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(tag),
+                Value::Bytes(tag.into()),
                 Value::I64(err),
             ])
         }
@@ -7546,7 +7663,7 @@ pub fn eval_v019a_bedrock(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(sig),
+                Value::Bytes(sig.into()),
                 Value::I64(err),
             ])
         }
@@ -7624,7 +7741,7 @@ pub fn eval_v019a_bedrock(
                     variants,
                     tag: 0,
                     fields: vec![
-                        Value::Bytes(ct),
+                        Value::Bytes(ct.into()),
                         Value::Cap {
                             resource: child_res,
                             token_id: ktok,
@@ -7803,15 +7920,41 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, In
             Ok(vec![
                 Value::Buf(b.to_vec()),
                 Value::Bool(ok),
-                Value::Bytes(out),
+                Value::Bytes(out.into()),
             ])
         }
         PrimOp::BufFreeze => {
             let b = extract_buf(&inputs[0], name, 0)?;
-            Ok(vec![Value::Bytes(b.to_vec())])
+            Ok(vec![Value::Bytes(b.into())])
         }
         _ => Err(InterpError::RuntimeError(format!(
             "{name} is not a Buf primop"
+        ))),
+    }
+}
+
+/// `BytesLen` and `BytesAt` over borrowed operands (`inputs` are the op's operands).
+fn eval_bytes_read_op(op: PrimOp, inputs: &[&Value]) -> Result<Vec<Value>, InterpError> {
+    match op {
+        PrimOp::BytesLen => {
+            let b = extract_bytes(inputs[0], "BytesLen", 0)?;
+            Ok(vec![Value::I64(b.len() as i64)])
+        }
+        PrimOp::BytesAt => {
+            let b = extract_bytes(inputs[0], "BytesAt", 0)?;
+            let idx = extract_i64(inputs[1], "BytesAt", 1)?;
+            if idx < 0 {
+                return Ok(vec![Value::Bool(false), Value::I64(0)]);
+            }
+            let u = idx as usize;
+            if let Some(&byte) = b.get(u) {
+                Ok(vec![Value::Bool(true), Value::I64(byte as i64)])
+            } else {
+                Ok(vec![Value::Bool(false), Value::I64(0)])
+            }
+        }
+        _ => Err(InterpError::RuntimeError(format!(
+            "PrimOp {op:?} is not a borrowed bytes read"
         ))),
     }
 }
@@ -7905,14 +8048,14 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
             let b = extract_str(&inputs[1], "PrimOp", 1)?;
             let v = match op {
                 PrimOp::StrEq => Value::Bool(a == b),
-                PrimOp::StrConcat => Value::Str(format!("{a}{b}")),
+                PrimOp::StrConcat => Value::Str(format!("{a}{b}").into()),
                 _ => unreachable!(),
             };
             Ok(vec![v])
         }
         PrimOp::I64ToStr => {
             let a = extract_i64(&inputs[0], "I64ToStr", 0)?;
-            Ok(vec![Value::Str(a.to_string())])
+            Ok(vec![Value::Str(a.to_string().into())])
         }
         PrimOp::Not => {
             let a = match inputs[0] {
@@ -7948,9 +8091,9 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
                 a || b
             })])
         }
-        PrimOp::BytesLen => {
-            let b = extract_bytes(&inputs[0], "BytesLen", 0)?;
-            Ok(vec![Value::I64(b.len() as i64)])
+        PrimOp::BytesLen | PrimOp::BytesAt => {
+            let refs: Vec<&Value> = inputs.iter().collect();
+            eval_bytes_read_op(op, &refs)
         }
         PrimOp::BytesEq => {
             let a = extract_bytes(&inputs[0], "BytesEq", 0)?;
@@ -7963,50 +8106,37 @@ fn eval_prim_op(op: PrimOp, inputs: &[Value]) -> Result<Vec<Value>, InterpError>
             let mut out = Vec::with_capacity(a.len() + b.len());
             out.extend_from_slice(a);
             out.extend_from_slice(b);
-            Ok(vec![Value::Bytes(out)])
-        }
-        PrimOp::BytesAt => {
-            let b = extract_bytes(&inputs[0], "BytesAt", 0)?;
-            let idx = extract_i64(&inputs[1], "BytesAt", 1)?;
-            if idx < 0 {
-                return Ok(vec![Value::Bool(false), Value::I64(0)]);
-            }
-            let u = idx as usize;
-            if let Some(&byte) = b.get(u) {
-                Ok(vec![Value::Bool(true), Value::I64(byte as i64)])
-            } else {
-                Ok(vec![Value::Bool(false), Value::I64(0)])
-            }
+            Ok(vec![Value::Bytes(out.into())])
         }
         PrimOp::BytesSlice => {
             let b = extract_bytes(&inputs[0], "BytesSlice", 0)?;
             let start = extract_i64(&inputs[1], "BytesSlice", 1)?;
             let len = extract_i64(&inputs[2], "BytesSlice", 2)?;
             if start < 0 || len < 0 {
-                return Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]);
+                return Ok(vec![Value::Bool(false), Value::Bytes(Vec::new().into())]);
             }
             let s = start as usize;
             let l = len as usize;
             match s.checked_add(l) {
                 Some(end) if end <= b.len() => {
-                    Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].to_vec())])
+                    Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].into())])
                 }
-                _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new())]),
+                _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new().into())]),
             }
         }
         PrimOp::BytesOfU8 => {
             let v = extract_i64(&inputs[0], "BytesOfU8", 0)?;
-            Ok(vec![Value::Bytes(vec![(v & 0xff) as u8])])
+            Ok(vec![Value::Bytes(vec![(v & 0xff) as u8].into())])
         }
         PrimOp::StrAsBytes => {
             let s = extract_str(&inputs[0], "StrAsBytes", 0)?;
-            Ok(vec![Value::Bytes(s.as_bytes().to_vec())])
+            Ok(vec![Value::Bytes(s.as_bytes().into())])
         }
         PrimOp::StrFromBytes => {
             let b = extract_bytes(&inputs[0], "StrFromBytes", 0)?;
             match std::str::from_utf8(b) {
-                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.to_owned())]),
-                Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new())]),
+                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.into())]),
+                Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new().into())]),
             }
         }
     }

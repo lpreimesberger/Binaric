@@ -757,7 +757,7 @@ fn stdin_reader_thread(
         let Some(sched) = sched.upgrade() else {
             return false;
         };
-        let Ok(msg) = event_msg(&ty, arm, vec![Value::Bytes(chunk.to_vec())]) else {
+        let Ok(msg) = event_msg(&ty, arm, vec![Value::Bytes(chunk.to_vec().into())]) else {
             return false;
         };
         loop {
@@ -3555,7 +3555,7 @@ impl HostEnv for OsHost {
         }
         Self::chan_end_typed(&self.txs, tx_tok, ty)?;
         // Validate the arm up front; the reader encodes one message per chunk later.
-        event_msg(ty, arm, vec![Value::Bytes(Vec::new())])?;
+        event_msg(ty, arm, vec![Value::Bytes(Vec::new().into())])?;
         let chan = Arc::clone(&self.txs[&tx_tok]);
         let first = self.stdin_buf[self.stdin_pos.min(self.stdin_buf.len())..].to_vec();
         let src: Box<dyn Read + Send> = match self.stdin_reader.take() {

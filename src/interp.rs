@@ -1558,6 +1558,7 @@ pub(crate) struct RunCx<'s, 'e> {
     pub(crate) resolver: &'e dyn SubgraphResolver,
     scope: &'s std::thread::Scope<'s, 'e>,
     tasks: &'s TaskState,
+    pub(crate) images: &'s crate::bytecode::ImageCache,
 }
 
 impl<'s, 'e> RunCx<'s, 'e> {
@@ -1565,11 +1566,13 @@ impl<'s, 'e> RunCx<'s, 'e> {
         resolver: &'e dyn SubgraphResolver,
         scope: &'s std::thread::Scope<'s, 'e>,
         tasks: &'s TaskState,
+        images: &'s crate::bytecode::ImageCache,
     ) -> Self {
         Self {
             resolver,
             scope,
             tasks,
+            images,
         }
     }
 }
@@ -4034,6 +4037,7 @@ pub fn exec_with_resolver(
     // v0.9b: detached tasks are threads of this scope; it closes once every task (including
     // tasks spawned by tasks) has finished, after which their hosts join the root's.
     let tasks = TaskState::default();
+    let images = crate::bytecode::ImageCache::default();
     let results = std::thread::scope(|scope| {
         let res = eval_region(
             ir,
@@ -4041,7 +4045,7 @@ pub fn exec_with_resolver(
             ir.body,
             &init_values,
             host,
-            RunCx::new(resolver, scope, &tasks),
+            RunCx::new(resolver, scope, &tasks, &images),
             &mut tracker,
             &mut fuel,
         );

@@ -1056,6 +1056,59 @@ pub struct BytecodeImage {
     pub source_map: Vec<SourceMapEntry>,
 }
 
+/// Compiled callee images for one run, shared by its frames, par branches and tasks. The key
+/// is the callee's content hash, so an entry cannot go stale. Call sites are still checked
+/// against each image, since they carry their own metadata.
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    images: std::sync::Mutex<HashMap<SubgraphHash, std::sync::Arc<BytecodeImage>>>,
+}
+
+impl ImageCache {
+    pub(crate) fn get(&self, hash: SubgraphHash) -> Option<std::sync::Arc<BytecodeImage>> {
+        self.lock().get(&hash).cloned()
+    }
+
+    /// Stores `image` unless another thread already did; returns the stored image.
+    pub(crate) fn insert(
+        &self,
+        hash: SubgraphHash,
+        image: BytecodeImage,
+    ) -> std::sync::Arc<BytecodeImage> {
+        self.lock()
+            .entry(hash)
+            .or_insert_with(|| std::sync::Arc::new(image))
+            .clone()
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SubgraphHash, std::sync::Arc<BytecodeImage>>> {
+        self.images.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The checks `resolve_task_target` makes on a spawn target, for an image taken from the cache.
+fn check_spawn_sig(
+    image: &BytecodeImage,
+    arg_types: &[Type],
+    effects: EffectMask,
+) -> Result<(), String> {
+    if image.declared_effects != effects {
+        return Err(format!(
+            "spawn target effects mismatch: expected {:?}, got {:?}",
+            effects, image.declared_effects
+        ));
+    }
+    if image.arg_types != arg_types {
+        return Err(format!(
+            "spawn target arg types mismatch: expected {arg_types:?}, got {:?}",
+            image.arg_types
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum BytecodeError {
     #[error("invalid BIRC magic header")]
@@ -6308,65 +6361,68 @@ fn vm_run_code<'s, 'e>(
                     }
                 }
 
-                let callee = resolver.resolve(meta.target).map_err(|e| match e {
-                    InterpError::OutOfFuel => VmError::OutOfFuel(prov_at(image, pc)),
-                    other => vm_err(image, pc, other.to_string()),
-                })?;
+                let callee_image = match cx.images.get(meta.target) {
+                    Some(img) => img,
+                    None => {
+                        let callee = resolver.resolve(meta.target).map_err(|e| match e {
+                            InterpError::OutOfFuel => VmError::OutOfFuel(prov_at(image, pc)),
+                            other => vm_err(image, pc, other.to_string()),
+                        })?;
 
-                if callee.hash != meta.target.0 {
-                    return Err(vm_err(
-                        image,
-                        pc,
-                        format!(
-                            "Call hash mismatch: expected #{}, got #{}",
-                            meta.target.to_hex(),
-                            callee.hash_hex()
-                        ),
-                    ));
-                }
-                if callee.program.declared_effects != meta.effects {
+                        if callee.hash != meta.target.0 {
+                            return Err(vm_err(
+                                image,
+                                pc,
+                                format!(
+                                    "Call hash mismatch: expected #{}, got #{}",
+                                    meta.target.to_hex(),
+                                    callee.hash_hex()
+                                ),
+                            ));
+                        }
+                        if !callee.program.regions.contains_key(&callee.program.body) {
+                            return Err(vm_err(
+                                image,
+                                pc,
+                                format!("callee missing root region {:?}", callee.program.body),
+                            ));
+                        }
+                        cx.images.insert(meta.target, compile_to_bytecode(&callee))
+                    }
+                };
+
+                // Per call site, so this runs on a cache hit too.
+                if callee_image.declared_effects != meta.effects {
                     return Err(vm_err(
                         image,
                         pc,
                         format!(
                             "Call effects mismatch: expected {:?}, got {:?}",
-                            meta.effects, callee.program.declared_effects
+                            meta.effects, callee_image.declared_effects
                         ),
                     ));
                 }
-                let callee_body = callee
-                    .program
-                    .regions
-                    .get(&callee.program.body)
-                    .ok_or_else(|| {
-                        vm_err(
-                            image,
-                            pc,
-                            format!("callee missing root region {:?}", callee.program.body),
-                        )
-                    })?;
-                if callee_body.args != meta.arg_types {
+                if callee_image.arg_types != meta.arg_types {
                     return Err(vm_err(
                         image,
                         pc,
                         format!(
                             "Call arg types mismatch: expected {:?}, got {:?}",
-                            meta.arg_types, callee_body.args
+                            meta.arg_types, callee_image.arg_types
                         ),
                     ));
                 }
-                if callee_body.results != meta.result_types {
+                if callee_image.result_types != meta.result_types {
                     return Err(vm_err(
                         image,
                         pc,
                         format!(
                             "Call result types mismatch: expected {:?}, got {:?}",
-                            meta.result_types, callee_body.results
+                            meta.result_types, callee_image.result_types
                         ),
                     ));
                 }
 
-                let callee_image = compile_to_bytecode(&callee);
                 let call_outs = vm_run_frame(
                     &callee_image,
                     &call_args,
@@ -6579,9 +6635,21 @@ fn vm_run_code<'s, 'e>(
                     inputs,
                     &meta.arg_types,
                     move |cx, host, tracker, fuel, args| {
-                        let callee =
-                            resolve_task_target(cx.resolver, target, &task_arg_types, effects)?;
-                        let task_image = compile_to_bytecode(&callee);
+                        let task_image = match cx.images.get(target) {
+                            Some(img) => {
+                                check_spawn_sig(&img, &task_arg_types, effects)?;
+                                img
+                            }
+                            None => {
+                                let callee = resolve_task_target(
+                                    cx.resolver,
+                                    target,
+                                    &task_arg_types,
+                                    effects,
+                                )?;
+                                cx.images.insert(target, compile_to_bytecode(&callee))
+                            }
+                        };
                         vm_run_frame(&task_image, args, host, cx, tracker, fuel, enable_fastpath)
                             .map_err(|e| e.to_string())
                     },
@@ -6987,12 +7055,13 @@ pub fn vm_exec_with_fastpath(
 
     // v0.9b: the run's task scope (see `interp::RunCx`); tasks' hosts join the root's at the end.
     let tasks = TaskState::default();
+    let images = ImageCache::default();
     let results = std::thread::scope(|scope| {
         let res = vm_run_frame(
             image,
             &init_values,
             host,
-            RunCx::new(resolver, scope, &tasks),
+            RunCx::new(resolver, scope, &tasks, &images),
             &mut tracker,
             &mut fuel,
             enable_fastpath,
@@ -7606,5 +7675,313 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Callee `x -> x + 1`: one i64 in, one i64 out, pure.
+    fn add_one_program() -> CommittedProgram {
+        let r0 = RegionId(0);
+        let k_one = NodeId(0);
+        let add = NodeId(1);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            k_one,
+            Node {
+                id: k_one,
+                region: r0,
+                kind: NodeKind::Const(Lit::I64(1)),
+                inputs: vec![],
+            },
+        );
+        nodes.insert(
+            add,
+            Node {
+                id: add,
+                region: r0,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(r0, 0), SrcPort::NodeOut(k_one, 0)],
+            },
+        );
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![k_one, add],
+                result_srcs: vec![SrcPort::NodeOut(add, 0)],
+            },
+        );
+        canonicalize_and_hash(&Program {
+            declared_effects: EffectMask::PURE,
+            body: r0,
+            regions,
+            nodes,
+            next_region_id: 1,
+            next_node_id: 2,
+        })
+        .expect("add_one canonicalizes")
+    }
+
+    /// Caller: `acc = callee(acc)` run 50 times in a theta loop, from its i64 argument.
+    fn theta_calls_program(callee: SubgraphHash) -> CommittedProgram {
+        let r0 = RegionId(0);
+        let r_body = RegionId(1);
+        let k_init = NodeId(0);
+        let theta = NodeId(1);
+        let k_one = NodeId(2);
+        let k_fifty = NodeId(3);
+        let i_next = NodeId(4);
+        let cont = NodeId(5);
+        let call = NodeId(6);
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            k_init,
+            Node {
+                id: k_init,
+                region: r0,
+                kind: NodeKind::Const(Lit::I64(0)),
+                inputs: vec![],
+            },
+        );
+        nodes.insert(
+            theta,
+            Node {
+                id: theta,
+                region: r0,
+                kind: NodeKind::Theta {
+                    body: r_body,
+                    loop_types: vec![Type::I64, Type::I64],
+                },
+                inputs: vec![SrcPort::NodeOut(k_init, 0), SrcPort::RegionArg(r0, 0)],
+            },
+        );
+        for (id, lit) in [(k_one, 1), (k_fifty, 50)] {
+            nodes.insert(
+                id,
+                Node {
+                    id,
+                    region: r_body,
+                    kind: NodeKind::Const(Lit::I64(lit)),
+                    inputs: vec![],
+                },
+            );
+        }
+        nodes.insert(
+            i_next,
+            Node {
+                id: i_next,
+                region: r_body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::RegionArg(r_body, 0), SrcPort::NodeOut(k_one, 0)],
+            },
+        );
+        nodes.insert(
+            cont,
+            Node {
+                id: cont,
+                region: r_body,
+                kind: NodeKind::PrimOp(PrimOp::Lt),
+                inputs: vec![SrcPort::NodeOut(i_next, 0), SrcPort::NodeOut(k_fifty, 0)],
+            },
+        );
+        nodes.insert(
+            call,
+            Node {
+                id: call,
+                region: r_body,
+                kind: NodeKind::Call {
+                    target: callee,
+                    arg_types: vec![Type::I64],
+                    result_types: vec![Type::I64],
+                    effects: EffectMask::PURE,
+                },
+                inputs: vec![SrcPort::RegionArg(r_body, 1)],
+            },
+        );
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![k_init, theta],
+                result_srcs: vec![SrcPort::NodeOut(theta, 1)],
+            },
+        );
+        regions.insert(
+            r_body,
+            Region {
+                id: r_body,
+                parent: Some(theta),
+                args: vec![Type::I64, Type::I64],
+                results: vec![Type::Bool, Type::I64, Type::I64],
+                nodes: vec![k_one, k_fifty, i_next, cont, call],
+                result_srcs: vec![
+                    SrcPort::NodeOut(cont, 0),
+                    SrcPort::NodeOut(i_next, 0),
+                    SrcPort::NodeOut(call, 0),
+                ],
+            },
+        );
+        canonicalize_and_hash(&Program {
+            declared_effects: EffectMask::PURE,
+            body: r0,
+            regions,
+            nodes,
+            next_region_id: 2,
+            next_node_id: 7,
+        })
+        .expect("theta caller canonicalizes")
+    }
+
+    /// Caller: two straight-line calls to `callee`, `x -> callee(callee(x))`.
+    fn two_calls_program(callee: SubgraphHash) -> CommittedProgram {
+        let r0 = RegionId(0);
+        let call1 = NodeId(0);
+        let call2 = NodeId(1);
+        let call_node = |id: NodeId, input: SrcPort| Node {
+            id,
+            region: r0,
+            kind: NodeKind::Call {
+                target: callee,
+                arg_types: vec![Type::I64],
+                result_types: vec![Type::I64],
+                effects: EffectMask::PURE,
+            },
+            inputs: vec![input],
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(call1, call_node(call1, SrcPort::RegionArg(r0, 0)));
+        nodes.insert(call2, call_node(call2, SrcPort::NodeOut(call1, 0)));
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            r0,
+            Region {
+                id: r0,
+                parent: None,
+                args: vec![Type::I64],
+                results: vec![Type::I64],
+                nodes: vec![call1, call2],
+                result_srcs: vec![SrcPort::NodeOut(call2, 0)],
+            },
+        );
+        canonicalize_and_hash(&Program {
+            declared_effects: EffectMask::PURE,
+            body: r0,
+            regions,
+            nodes,
+            next_region_id: 1,
+            next_node_id: 2,
+        })
+        .expect("two-call caller canonicalizes")
+    }
+
+    #[test]
+    fn repeated_call_resolves_callee_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingResolver {
+            inner: MapResolver,
+            resolves: AtomicUsize,
+        }
+        impl SubgraphResolver for CountingResolver {
+            fn resolve(&self, hash: SubgraphHash) -> Result<CommittedProgram, InterpError> {
+                self.resolves.fetch_add(1, Ordering::SeqCst);
+                self.inner.resolve(hash)
+            }
+        }
+
+        let callee = add_one_program();
+        let target = SubgraphHash(callee.hash);
+        let caller = theta_calls_program(target);
+        let image = compile_to_bytecode(&caller);
+
+        let mut map = HashMap::new();
+        map.insert(target, callee);
+        let resolver = CountingResolver {
+            inner: MapResolver(map),
+            resolves: AtomicUsize::new(0),
+        };
+        let mut host = RecordingHost::default();
+        let res = vm_exec(&image, vec![HostArg::I64(7)], &mut host, &resolver, 100_000)
+            .expect("50 calls execute");
+        assert_eq!(res, vec![HostResult::I64(57)]);
+        assert_eq!(resolver.resolves.load(Ordering::SeqCst), 1);
+    }
+
+    /// Runs `x -> callee(callee(x))` where the second call site's metadata is changed by
+    /// `mutate`, and returns the runtime error message.
+    fn second_site_error(mutate: impl FnOnce(&mut CallSiteMeta)) -> String {
+        let callee = add_one_program();
+        let target = SubgraphHash(callee.hash);
+        let mut image = compile_to_bytecode(&two_calls_program(target));
+        let call_pcs: Vec<usize> = image
+            .code
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, Instr::Call { .. }))
+            .map(|(pc, _)| pc)
+            .collect();
+        assert_eq!(call_pcs.len(), 2);
+
+        // Both sites share one call_targets entry; give the second site its own, then mutate it.
+        let mut meta = image.call_targets[0].clone();
+        mutate(&mut meta);
+        image.call_targets.push(meta);
+        let new_idx = (image.call_targets.len() - 1) as u16;
+        match &mut image.code[call_pcs[1]] {
+            Instr::Call { target_idx, .. } => *target_idx = new_idx,
+            _ => unreachable!("filtered to Call above"),
+        }
+
+        let mut map = HashMap::new();
+        map.insert(target, callee);
+        let resolver = MapResolver(map);
+        let mut host = RecordingHost::default();
+        match vm_exec(&image, vec![HostArg::I64(7)], &mut host, &resolver, 1000) {
+            Err(VmError::RuntimeError { message, .. }) => message,
+            other => panic!("expected a runtime error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cached_callee_still_checks_each_call_site() {
+        let msg = second_site_error(|m| m.result_types = vec![Type::Bool]);
+        assert!(
+            msg.starts_with("Call result types mismatch"),
+            "unexpected error: {msg}"
+        );
+
+        let msg = second_site_error(|m| m.effects = EffectMask::KV);
+        assert!(
+            msg.starts_with("Call effects mismatch"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn theta_call_loop_fuel_limit_is_unchanged() {
+        let callee = add_one_program();
+        let target = SubgraphHash(callee.hash);
+        let image = compile_to_bytecode(&theta_calls_program(target));
+        let mut map = HashMap::new();
+        map.insert(target, callee);
+        let resolver = MapResolver(map);
+        let run = |fuel: u64| {
+            let mut host = RecordingHost::default();
+            vm_exec(&image, vec![HostArg::I64(7)], &mut host, &resolver, fuel)
+        };
+
+        // FUEL_LIMIT is the smallest fuel that finishes the loop (measured before the change).
+        const FUEL_LIMIT: u64 = 100;
+        assert_eq!(
+            run(FUEL_LIMIT).expect("passes at the limit"),
+            vec![HostResult::I64(57)]
+        );
+        assert!(matches!(run(FUEL_LIMIT - 1), Err(VmError::OutOfFuel(_))));
     }
 }

@@ -336,7 +336,7 @@ jobs:
         run: gh release upload "${{ needs.create-release.outputs.tag }}" hello_world.bnr
 
   # ---------------------------------------------------------------------------
-  # Linux .deb and .rpm packages -> GitHub Release + Cloudsmith (capricallc/binaric).
+  # Linux .deb and .rpm packages -> GitHub Release + Cloudsmith (caprica-llc/binaric).
   #
   # Repackages the already-built Linux release tarballs with nfpm (no extra
   # Rust compile) and uploads all 12 artifacts (3 packages x 2 archs x deb/rpm)
@@ -434,9 +434,9 @@ jobs:
           /tmp/cs-venv/bin/pip install --quiet --upgrade cloudsmith-cli
           for f in dist/*.deb; do
             echo "Pushing $f ..."
-            /tmp/cs-venv/bin/cloudsmith push deb --republish capricallc/binaric/any-distro/any-version "$f"
+            /tmp/cs-venv/bin/cloudsmith push deb --republish caprica-llc/binaric/any-distro/any-version "$f"
           done
           for f in dist/*.rpm; do
             echo "Pushing $f ..."
-            /tmp/cs-venv/bin/cloudsmith push rpm --republish capricallc/binaric/any-distro/any-version "$f"
+            /tmp/cs-venv/bin/cloudsmith push rpm --republish caprica-llc/binaric/any-distro/any-version "$f"
           done

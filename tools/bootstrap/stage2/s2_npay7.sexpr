@@ -1,0 +1,46 @@
+; Payload decode for node kinds 8 through 13.
+(program [] ((%blob bytes) (%p0 i64) (%contracts bytes) (%known i64) (%kind i64)) -> (i64 i64 i64 i64)
+  (%zero (const i64 0))
+  (%k8 (const i64 8))
+  (%is8 (prim eq %kind %k8))
+  ((%err %pend %kindout %kids)
+    (if %is8
+      (then
+        ((%e %p1) (call @s2_type %blob %p0 %zero))
+        (%bad (prim lt %zero %e))
+        ((%err %pend %kindout %kids)
+          (if %bad
+            (then (results %e %p1 %kind %zero))
+            (else
+              ((%aok %tag) (prim bytes_at %blob %p0))
+              (%k5 (const i64 5))
+              (%issum (prim eq %tag %k5))
+              ((%err %pend %kindout %kids)
+                (if %issum
+                  (then
+                    (%one (const i64 1))
+                    (%at (prim add %p0 %one))
+                    (%nv (call @s2_at %blob %at))
+                    ((%e1 %p3 %n1) (call @s2_types %blob %p1))
+                    (%bad1 (prim lt %zero %e1))
+                    ((%err %pend %kindout %kids)
+                      (if %bad1
+                        (then (results %e1 %p3 %kind %zero))
+                        (else
+                          ((%e2 %p4 %n2) (call @s2_types %blob %p3))
+                          (%bad2 (prim lt %zero %e2))
+                          ((%err %pend %kindout %kids)
+                            (if %bad2
+                              (then (results %e2 %p4 %kind %zero))
+                              (else (results %zero %p4 %kind %nv))))
+                          (results %err %pend %kindout %kids))))
+                    (results %err %pend %kindout %kids))
+                  (else
+                    (%e17 (const i64 17))
+                    (results %e17 %p1 %kind %zero))))
+              (results %err %pend %kindout %kids))))
+        (results %err %pend %kindout %kids))
+      (else
+        ((%err %pend %kindout %kids) (call @s2_npay8 %blob %p0 %contracts %known %kind))
+        (results %err %pend %kindout %kids))))
+  (results %err %pend %kindout %kids))

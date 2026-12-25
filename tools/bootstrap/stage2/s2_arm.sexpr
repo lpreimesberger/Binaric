@@ -1,0 +1,93 @@
+; Event-source arm check for a ChanTyped node. Returns 0 or 20.
+(program [] ((%blob bytes) (%pos i64)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  ((%kok %kind %p0) (call @s1_u8 %blob %pos))
+  (%k13 (const i64 13))
+  (%isch (prim eq %kind %k13))
+  ((%err)
+    (if %isch
+      (then
+        ((%ook %op %p1) (call @s1_u8 %blob %p0))
+        (%k7 (const i64 7))
+        (%k10 (const i64 10))
+        (%lo (prim lt %op %k7))
+        (%hi (prim lt %k10 %op))
+        (%skip (prim or %lo %hi))
+        ((%err)
+          (if %skip
+            (then (results %zero))
+            (else
+              (%k8 (const i64 8))
+              (%k9 (const i64 9))
+              (%is8 (prim eq %op %k8))
+              (%is9 (prim eq %op %k9))
+              (%two (prim or %is8 %is9))
+              ((%arm %pm)
+                (if %two
+                  (then
+                    ((%aok %a %p2) (call @s1_u16 %blob %p1))
+                    ((%bok %b %p3) (call @s1_u16 %blob %p2))
+                    (results %a %p3))
+                  (else
+                    ((%aok %a %p2) (call @s1_u16 %blob %p1))
+                    (results %a %p2))))
+              ((%tok %tag) (prim bytes_at %blob %pm))
+              (%t5 (const i64 5))
+              (%iss (prim eq %tag %t5))
+              ((%err)
+                (if %iss
+                  (then
+                    (%end (call @s2_tend %blob %pm))
+                    (%len (prim sub %end %pm))
+                    ((%sok %sum) (prim bytes_slice %blob %pm %len))
+                    ((%cok %nv %sp) (call @s1_u32 %sum %one))
+                    (%in (prim lt %arm %nv))
+                    ((%err)
+                      (if %in
+                        (then
+                          (%var (call @s2_var %sum %arm))
+                          (%is7 (prim eq %op %k7))
+                          (%is8 (prim eq %op %k8))
+                          (%is9 (prim eq %op %k9))
+                          ((%want)
+                            (if %is7
+                              (then
+                                (%w (const bytes #x"00000000"))
+                                (results %w))
+                              (else
+                                ((%want)
+                                  (if %is8
+                                    (then
+                                      (%w (const bytes #x"020000000100"))
+                                      (results %w))
+                                    (else
+                                      ((%want)
+                                        (if %is9
+                                          (then
+                                            (%w (const bytes #x"03000000000000"))
+                                            (results %w))
+                                          (else
+                                            (%w (const bytes #x"0100000004"))
+                                            (results %w))))
+                                      (results %want))))
+                                (results %want))))
+                          (%eq (prim bytes_eq %var %want))
+                          ((%err)
+                            (if %eq
+                              (then (results %zero))
+                              (else
+                                (%e20 (const i64 20))
+                                (results %e20))))
+                          (results %err))
+                        (else
+                          (%e20 (const i64 20))
+                          (results %e20))))
+                    (results %err))
+                  (else
+                    (%e20 (const i64 20))
+                    (results %e20))))
+              (results %err))))
+        (results %err))
+      (else (results %zero))))
+  (results %err))

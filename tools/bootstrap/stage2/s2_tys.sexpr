@@ -1,0 +1,22 @@
+; Skip a BCT1 type list. Returns (ok, next).
+(program [] ((%tab bytes) (%pos i64)) -> (bool i64)
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%false (const bool false))
+  (%tlen (prim bytes_len %tab))
+  (%left (prim sub %tlen %pos))
+  (%short (prim lt %left %two))
+  ((%ok %next)
+    (if %short
+      (then (results %false %pos))
+      (else
+        ((%aok %lo) (prim bytes_at %tab %pos))
+        (%p1 (prim add %pos %one))
+        ((%bok %hi) (prim bytes_at %tab %p1))
+        (%eight (const i64 8))
+        (%hi2 (prim shl %hi %eight))
+        (%n (prim bitor %lo %hi2))
+        (%p2 (prim add %p1 %one))
+        ((%sok %sp) (call @s2_bskip %tab %p2 %n))
+        (results %sok %sp))))
+  (results %ok %next))

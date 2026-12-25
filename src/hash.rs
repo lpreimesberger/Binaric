@@ -9,6 +9,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const HASH_FORMAT_VERSION: u32 = 3;
 pub const HASH_DOMAIN_TAG: &[u8] = b"binaric-rvsdg-v0.13";
+pub const CHECK_FORMAT_VERSION: u32 = HASH_FORMAT_VERSION;
+pub const CHECK_DOMAIN_TAG: &[u8] = b"binaric-graph-v0.13";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeMode {
+    Canonical,
+    Check,
+}
 pub const MAX_DECODE_TYPE_DEPTH: usize = 64;
 pub const MAX_DECODE_REGION_DEPTH: usize = 64;
 pub const MAX_DECODE_NODES: usize = 100_000;
@@ -963,13 +971,234 @@ pub fn decode_and_verify_canonical(
     Ok(committed)
 }
 
+/// Encodes `prog` in the check grammar. Does not run `check_commit`.
+///
+/// Only in-memory map integrity that the tree wire format cannot represent is rejected.
+/// Holes, cycles, dead nodes, and ill-typed edges encode cleanly.
+pub fn encode_check_bytes(prog: &Program) -> Result<Vec<u8>, CheckError> {
+    validate_check_program(prog)?;
+    let mut out = Vec::new();
+    out.extend_from_slice(CHECK_DOMAIN_TAG);
+    out.extend_from_slice(&prog.declared_effects.bits().to_le_bytes());
+    encode_check_region(prog, prog.body, &mut out)?;
+    Ok(out)
+}
+
+/// Decodes check-encoding bytes into a `Program`. Holes and non-topological edges are kept.
+pub fn decode_check_bytes(format_version: u32, bytes: &[u8]) -> Result<Program, DecodeError> {
+    if format_version != CHECK_FORMAT_VERSION {
+        return Err(DecodeError::UnsupportedHashVersion {
+            found: format_version,
+            expected: CHECK_FORMAT_VERSION,
+        });
+    }
+    decode_object(bytes, DecodeMode::Check)
+}
+
+/// Decodes check-encoding bytes and runs `check_commit`.
+pub fn check_encoded_bytes(format_version: u32, bytes: &[u8]) -> Result<EffectMask, DecodeError> {
+    let prog = decode_check_bytes(format_version, bytes)?;
+    Ok(check_commit(&prog)?)
+}
+
+fn count_overflow(kind: &str, n: usize, limit: usize) -> Result<(), CheckError> {
+    if n > limit {
+        Err(CheckError::Structural(format!(
+            "{kind} count {n} exceeds wire limit {limit}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_check_program(prog: &Program) -> Result<(), CheckError> {
+    let body = prog
+        .regions
+        .get(&prog.body)
+        .ok_or(CheckError::MissingRegion(prog.body))?;
+    if body.parent.is_some() {
+        return Err(CheckError::Structural(
+            "root region must have parent == None".to_string(),
+        ));
+    }
+
+    let mut seen_regions = BTreeSet::new();
+    let mut seen_nodes = BTreeSet::new();
+    let mut stack = vec![prog.body];
+    seen_regions.insert(prog.body);
+
+    while let Some(rid) = stack.pop() {
+        let reg = prog
+            .regions
+            .get(&rid)
+            .ok_or(CheckError::MissingRegion(rid))?;
+        if reg.id != rid {
+            return Err(CheckError::Structural(format!(
+                "region map key {rid:?} does not match Region::id {:?}",
+                reg.id
+            )));
+        }
+        count_overflow("region args", reg.args.len(), u32::MAX as usize)?;
+        count_overflow("region results", reg.results.len(), u32::MAX as usize)?;
+        count_overflow("region nodes", reg.nodes.len(), u32::MAX as usize)?;
+        count_overflow("region results", reg.results.len(), u16::MAX as usize)?;
+        count_overflow("region args", reg.args.len(), u16::MAX as usize)?;
+
+        let mut rank = BTreeMap::new();
+        for (i, &nid) in reg.nodes.iter().enumerate() {
+            let node = prog.nodes.get(&nid).ok_or(CheckError::MissingNode(nid))?;
+            if node.id != nid {
+                return Err(CheckError::Structural(format!(
+                    "node map key {nid:?} does not match Node::id {:?}",
+                    node.id
+                )));
+            }
+            if node.region != rid {
+                return Err(CheckError::Structural(format!(
+                    "node {nid:?} belongs to {:?} but appears in region {rid:?}",
+                    node.region
+                )));
+            }
+            if !seen_nodes.insert(nid) {
+                return Err(CheckError::Structural(format!(
+                    "duplicate node {nid:?} in region tree"
+                )));
+            }
+            if rank.insert(nid, i as u32).is_some() {
+                return Err(CheckError::Structural(format!(
+                    "duplicate node {nid:?} in region {rid:?}"
+                )));
+            }
+        }
+        for &nid in &reg.nodes {
+            let node = prog.nodes.get(&nid).ok_or(CheckError::MissingNode(nid))?;
+            count_overflow("node inputs", node.inputs.len(), u32::MAX as usize)?;
+            count_overflow("node inputs", node.inputs.len(), u16::MAX as usize)?;
+            for &src in &node.inputs {
+                check_src_local(prog, rid, src, &rank)?;
+            }
+            for child in node.child_regions() {
+                if !prog.regions.contains_key(&child) {
+                    return Err(CheckError::MissingRegion(child));
+                }
+                if !seen_regions.insert(child) {
+                    return Err(CheckError::Structural(format!(
+                        "duplicate or shared region {child:?}"
+                    )));
+                }
+                stack.push(child);
+            }
+        }
+        for &src in &reg.result_srcs {
+            check_src_local(prog, rid, src, &rank)?;
+        }
+    }
+
+    for &rid in prog.regions.keys() {
+        if !seen_regions.contains(&rid) {
+            return Err(CheckError::Structural(format!(
+                "orphan region {rid:?} unreachable from root {:?}",
+                prog.body
+            )));
+        }
+    }
+    for &nid in prog.nodes.keys() {
+        if !seen_nodes.contains(&nid) {
+            return Err(CheckError::Structural(format!(
+                "orphan node {nid:?} not owned by any reachable region"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_src_local(
+    prog: &Program,
+    rid: RegionId,
+    src: SrcPort,
+    rank: &BTreeMap<NodeId, u32>,
+) -> Result<(), CheckError> {
+    match src {
+        SrcPort::RegionArg(sr, idx) => {
+            if sr != rid {
+                return Err(CheckError::CrossRegionEdge {
+                    src,
+                    src_region: sr,
+                    dst: crate::ir::DstPort::RegionResult(rid, 0),
+                    dst_region: rid,
+                });
+            }
+            let reg = prog.regions.get(&sr).ok_or(CheckError::MissingRegion(sr))?;
+            if (idx as usize) >= reg.args.len() {
+                return Err(CheckError::Structural(format!(
+                    "region arg {idx} out of bounds for {sr:?}"
+                )));
+            }
+            Ok(())
+        }
+        SrcPort::NodeOut(nid, _) => {
+            let node = prog.nodes.get(&nid).ok_or(CheckError::MissingNode(nid))?;
+            if node.region != rid || !rank.contains_key(&nid) {
+                return Err(CheckError::CrossRegionEdge {
+                    src,
+                    src_region: node.region,
+                    dst: crate::ir::DstPort::RegionResult(rid, 0),
+                    dst_region: rid,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn encode_check_region(prog: &Program, rid: RegionId, out: &mut Vec<u8>) -> Result<(), CheckError> {
+    let reg = prog
+        .regions
+        .get(&rid)
+        .ok_or(CheckError::MissingRegion(rid))?;
+    encode_type_slice(out, &reg.args);
+    encode_type_slice(out, &reg.results);
+    out.extend_from_slice(&(reg.nodes.len() as u32).to_le_bytes());
+
+    let mut rank = BTreeMap::new();
+    for (i, &nid) in reg.nodes.iter().enumerate() {
+        rank.insert(nid, i as u32);
+    }
+    for (dst_rank, &nid) in reg.nodes.iter().enumerate() {
+        let node = prog.nodes.get(&nid).ok_or(CheckError::MissingNode(nid))?;
+        let (kind_tag, payload) = encode_node_syntax(node);
+        out.push(kind_tag);
+        out.extend_from_slice(&payload);
+        for child in node.child_regions() {
+            encode_check_region(prog, child, out)?;
+        }
+        out.extend_from_slice(&(node.inputs.len() as u32).to_le_bytes());
+        for (dst_port, &src) in node.inputs.iter().enumerate() {
+            encode_edge(out, src, &rank, 0u8, dst_rank as u32, dst_port as u16);
+        }
+    }
+    out.extend_from_slice(&(reg.result_srcs.len() as u32).to_le_bytes());
+    for (res_idx, &src) in reg.result_srcs.iter().enumerate() {
+        encode_edge(out, src, &rank, 1u8, res_idx as u32, 0u16);
+    }
+    Ok(())
+}
+
 fn decode_canonical_v2(bytes: &[u8]) -> Result<Program, DecodeError> {
+    decode_object(bytes, DecodeMode::Canonical)
+}
+
+fn decode_object(bytes: &[u8], mode: DecodeMode) -> Result<Program, DecodeError> {
+    let domain = match mode {
+        DecodeMode::Canonical => HASH_DOMAIN_TAG,
+        DecodeMode::Check => CHECK_DOMAIN_TAG,
+    };
     let mut cursor = ByteCursor::new(bytes);
-    if cursor.remaining() < HASH_DOMAIN_TAG.len() {
+    if cursor.remaining() < domain.len() {
         return Err(DecodeError::InvalidDomainTag);
     }
-    let tag = cursor.read_slice(HASH_DOMAIN_TAG.len())?;
-    if tag != HASH_DOMAIN_TAG {
+    let tag = cursor.read_slice(domain.len())?;
+    if tag != domain {
         return Err(DecodeError::InvalidDomainTag);
     }
 
@@ -987,7 +1216,7 @@ fn decode_canonical_v2(bytes: &[u8]) -> Result<Program, DecodeError> {
         next_node_id: 0,
     };
 
-    let body = decode_region(&mut cursor, &mut prog, None, 0)?;
+    let body = decode_region(&mut cursor, &mut prog, None, 0, mode)?;
     prog.body = body;
     if cursor.remaining() != 0 {
         return Err(DecodeError::TrailingBytes {
@@ -1129,6 +1358,7 @@ fn decode_region(
     prog: &mut Program,
     parent: Option<NodeId>,
     depth: usize,
+    mode: DecodeMode,
 ) -> Result<RegionId, DecodeError> {
     if depth > MAX_DECODE_REGION_DEPTH {
         return Err(DecodeError::NestingLimitExceeded {
@@ -1162,21 +1392,45 @@ fn decode_region(
     }
 
     let mut rank_to_nid = Vec::with_capacity(node_count);
-    for dst_rank in 0..node_count {
-        if prog.nodes.len() >= MAX_DECODE_NODES {
+    if mode == DecodeMode::Check {
+        if (prog.next_node_id as usize).saturating_add(node_count) > MAX_DECODE_NODES {
             return Err(DecodeError::ResourceLimitExceeded {
                 kind: "node",
                 count: MAX_DECODE_NODES,
             });
         }
-        let nid = NodeId(prog.next_node_id);
-        prog.next_node_id =
-            prog.next_node_id
-                .checked_add(1)
-                .ok_or(DecodeError::ResourceLimitExceeded {
-                    kind: "node",
-                    count: MAX_DECODE_NODES,
-                })?;
+        for _ in 0..node_count {
+            let nid = NodeId(prog.next_node_id);
+            prog.next_node_id =
+                prog.next_node_id
+                    .checked_add(1)
+                    .ok_or(DecodeError::ResourceLimitExceeded {
+                        kind: "node",
+                        count: MAX_DECODE_NODES,
+                    })?;
+            rank_to_nid.push(nid);
+        }
+    }
+    for dst_rank in 0..node_count {
+        if mode == DecodeMode::Canonical && prog.nodes.len() >= MAX_DECODE_NODES {
+            return Err(DecodeError::ResourceLimitExceeded {
+                kind: "node",
+                count: MAX_DECODE_NODES,
+            });
+        }
+        let nid = if mode == DecodeMode::Check {
+            rank_to_nid[dst_rank]
+        } else {
+            let nid = NodeId(prog.next_node_id);
+            prog.next_node_id =
+                prog.next_node_id
+                    .checked_add(1)
+                    .ok_or(DecodeError::ResourceLimitExceeded {
+                        kind: "node",
+                        count: MAX_DECODE_NODES,
+                    })?;
+            nid
+        };
 
         let kind_tag = cursor.read_u8()?;
         let kind = match kind_tag {
@@ -1208,8 +1462,8 @@ fn decode_region(
             3 => {
                 let forwarded_types = decode_type_slice(cursor, 0)?;
                 let output_types = decode_type_slice(cursor, 0)?;
-                let b0 = decode_region(cursor, prog, Some(nid), depth + 1)?;
-                let b1 = decode_region(cursor, prog, Some(nid), depth + 1)?;
+                let b0 = decode_region(cursor, prog, Some(nid), depth + 1, mode)?;
+                let b1 = decode_region(cursor, prog, Some(nid), depth + 1, mode)?;
                 NodeKind::Gamma {
                     branches: [b0, b1],
                     forwarded_types,
@@ -1218,10 +1472,15 @@ fn decode_region(
             }
             4 => {
                 let loop_types = decode_type_slice(cursor, 0)?;
-                let body = decode_region(cursor, prog, Some(nid), depth + 1)?;
+                let body = decode_region(cursor, prog, Some(nid), depth + 1, mode)?;
                 NodeKind::Theta { body, loop_types }
             }
-            5 => return Err(DecodeError::ForbiddenHole),
+            5 => {
+                if mode == DecodeMode::Canonical {
+                    return Err(DecodeError::ForbiddenHole);
+                }
+                NodeKind::Hole(decode_type(cursor, 0)?)
+            }
             6 => {
                 let target = SubgraphHash(cursor.read_bytes_32()?);
                 let arg_types = decode_type_slice(cursor, 0)?;
@@ -1277,7 +1536,7 @@ fn decode_region(
                 let output_types = decode_type_slice(cursor, 0)?;
                 let mut arms = Vec::with_capacity(variants.len());
                 for _ in 0..variants.len() {
-                    arms.push(decode_region(cursor, prog, Some(nid), depth + 1)?);
+                    arms.push(decode_region(cursor, prog, Some(nid), depth + 1, mode)?);
                 }
                 NodeKind::Match {
                     variants,
@@ -1311,7 +1570,7 @@ fn decode_region(
                 }
                 let mut branches = Vec::with_capacity(count);
                 for _ in 0..count {
-                    branches.push(decode_region(cursor, prog, Some(nid), depth + 1)?);
+                    branches.push(decode_region(cursor, prog, Some(nid), depth + 1, mode)?);
                 }
                 NodeKind::Par {
                     branches,
@@ -1370,7 +1629,9 @@ fn decode_region(
                 inputs,
             },
         );
-        rank_to_nid.push(nid);
+        if mode == DecodeMode::Canonical {
+            rank_to_nid.push(nid);
+        }
     }
 
     let res_count = cursor.read_u32()? as usize;
@@ -2193,5 +2454,141 @@ mod tests {
                 .unwrap(),
             vec![HostResult::Bool(false), HostResult::Bytes(vec![])]
         );
+    }
+
+    fn const_i64_program() -> Program {
+        let mut prog = Program::new_with_holes(EffectMask::PURE, vec![], vec![Type::I64]);
+        let body = prog.body;
+        prog.nodes.clear();
+        let nid = NodeId(0);
+        prog.nodes.insert(
+            nid,
+            Node {
+                id: nid,
+                region: body,
+                kind: NodeKind::Const(Lit::I64(7)),
+                inputs: vec![],
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![nid];
+        reg.result_srcs = vec![SrcPort::NodeOut(nid, 0)];
+        prog.next_node_id = 1;
+        prog
+    }
+
+    #[test]
+    fn check_encoding_round_trips_canonical_bytes() {
+        let committed = canonicalize_and_hash(&const_i64_program()).unwrap();
+        let decoded =
+            decode_canonical_bytes(HASH_FORMAT_VERSION, &committed.canonical_bytes).unwrap();
+        let check = encode_check_bytes(&decoded).unwrap();
+        assert_eq!(&check[..CHECK_DOMAIN_TAG.len()], CHECK_DOMAIN_TAG);
+        assert_ne!(&check[..HASH_DOMAIN_TAG.len()], HASH_DOMAIN_TAG);
+        let back = decode_check_bytes(CHECK_FORMAT_VERSION, &check).unwrap();
+        let again = canonicalize_and_hash(&back).unwrap();
+        assert_eq!(again.canonical_bytes, committed.canonical_bytes);
+        assert_eq!(again.hash, committed.hash);
+        assert!(matches!(
+            decode_canonical_bytes(HASH_FORMAT_VERSION, &check),
+            Err(DecodeError::InvalidDomainTag)
+        ));
+        assert_eq!(
+            check_encoded_bytes(CHECK_FORMAT_VERSION, &check).unwrap(),
+            EffectMask::PURE
+        );
+    }
+
+    #[test]
+    fn check_encoding_keeps_non_topological_order_cycles_and_holes() {
+        let mut prog = const_i64_program();
+        let body = prog.body;
+        let a = NodeId(0);
+        let b = NodeId(1);
+        prog.nodes.insert(
+            b,
+            Node {
+                id: b,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::NodeOut(a, 0), SrcPort::NodeOut(a, 0)],
+            },
+        );
+        // Forward edge: the consumer is stored before its producer.
+        prog.regions.get_mut(&body).unwrap().nodes = vec![b, a];
+        prog.regions.get_mut(&body).unwrap().result_srcs = vec![SrcPort::NodeOut(b, 0)];
+        prog.next_node_id = 2;
+        let bytes = encode_check_bytes(&prog).unwrap();
+        let decoded = decode_check_bytes(CHECK_FORMAT_VERSION, &bytes).unwrap();
+        let decoded_body = decoded.body;
+        let decoded_nodes = &decoded.regions[&decoded_body].nodes;
+        assert_eq!(decoded_nodes.len(), 2);
+        assert!(matches!(
+            decoded.nodes[&decoded_nodes[0]].kind,
+            NodeKind::PrimOp(PrimOp::Add)
+        ));
+        assert!(matches!(
+            decoded.nodes[&decoded_nodes[1]].kind,
+            NodeKind::Const(Lit::I64(7))
+        ));
+        assert_eq!(
+            decoded.nodes[&decoded_nodes[0]].inputs,
+            vec![
+                SrcPort::NodeOut(decoded_nodes[1], 0),
+                SrcPort::NodeOut(decoded_nodes[1], 0)
+            ]
+        );
+        let canonical = canonicalize_and_hash(&decoded).unwrap();
+        let direct = canonicalize_and_hash(&prog).unwrap();
+        assert_eq!(canonical.canonical_bytes, direct.canonical_bytes);
+
+        let mut cyclic = const_i64_program();
+        let body = cyclic.body;
+        let n0 = NodeId(0);
+        let n1 = NodeId(1);
+        cyclic.nodes.insert(
+            n0,
+            Node {
+                id: n0,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::NodeOut(n1, 0), SrcPort::RegionArg(body, 0)],
+            },
+        );
+        cyclic.nodes.insert(
+            n1,
+            Node {
+                id: n1,
+                region: body,
+                kind: NodeKind::PrimOp(PrimOp::Add),
+                inputs: vec![SrcPort::NodeOut(n0, 0), SrcPort::NodeOut(n0, 0)],
+            },
+        );
+        cyclic.regions.get_mut(&body).unwrap().args = vec![Type::I64];
+        cyclic.regions.get_mut(&body).unwrap().nodes = vec![n0, n1];
+        cyclic.regions.get_mut(&body).unwrap().result_srcs = vec![SrcPort::NodeOut(n1, 0)];
+        cyclic.next_node_id = 2;
+        let cyclic_bytes = encode_check_bytes(&cyclic).unwrap();
+        let cyclic_prog = decode_check_bytes(CHECK_FORMAT_VERSION, &cyclic_bytes).unwrap();
+        assert!(matches!(
+            check_commit(&cyclic_prog),
+            Err(CheckError::CycleDetected(_))
+        ));
+
+        let mut holey = Program::new_with_holes(EffectMask::PURE, vec![Type::I64], vec![Type::I64]);
+        let body = holey.body;
+        let hole = holey.regions[&body].nodes[0];
+        holey.regions.get_mut(&body).unwrap().result_srcs = vec![SrcPort::NodeOut(hole, 0)];
+        let hole_bytes = encode_check_bytes(&holey).unwrap();
+        let hole_prog = decode_check_bytes(CHECK_FORMAT_VERSION, &hole_bytes).unwrap();
+        assert!(matches!(hole_prog.nodes[&hole].kind, NodeKind::Hole(_)));
+        assert!(matches!(
+            check_commit(&hole_prog),
+            Err(CheckError::HoleForbidden(_))
+        ));
+        assert!(matches!(
+            decode_canonical_bytes(HASH_FORMAT_VERSION, &hole_bytes),
+            Err(DecodeError::InvalidDomainTag)
+        ));
     }
 }

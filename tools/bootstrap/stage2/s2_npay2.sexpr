@@ -1,0 +1,30 @@
+; Payload decode for node kinds 1 through 13.
+(program [] ((%blob bytes) (%p0 i64) (%contracts bytes) (%known i64) (%kind i64)) -> (i64 i64 i64 i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%is1 (prim eq %kind %one))
+  ((%err %pend %kindout %kids)
+    (if %is1
+      (then
+        ((%cok %code %p1) (call @s1_u8 %blob %p0))
+        ((%err %pend %kindout %kids)
+          (if %cok
+            (then
+              (%empty (const bytes #x""))
+              (%k3 (const i64 3))
+              ((%knownp %fat) (call @s2_find %contracts %one %k3 %empty %code))
+              ((%err %pend %kindout %kids)
+                (if %knownp
+                  (then (results %zero %p1 %kind %zero))
+                  (else
+                    (%e14 (const i64 14))
+                    (results %e14 %p1 %kind %zero))))
+              (results %err %pend %kindout %kids))
+            (else
+              (%e3 (const i64 3))
+              (results %e3 %p0 %kind %zero))))
+        (results %err %pend %kindout %kids))
+      (else
+        ((%err %pend %kindout %kids) (call @s2_npay3 %blob %p0 %contracts %known %kind))
+        (results %err %pend %kindout %kids))))
+  (results %err %pend %kindout %kids))

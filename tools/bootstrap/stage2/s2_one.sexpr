@@ -1,0 +1,12 @@
+; Canonical type slice containing one type copied from %blob at %off length %len.
+(program [] ((%blob bytes) (%off i64) (%len i64)) -> (bytes)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%sok %ty) (prim bytes_slice %blob %off %len))
+  ((%nok %chunk) (prim buf_new %cap %zero))
+  ((%o1 %c1 %l1) (call @s1_put32 %empty %chunk %zero %one))
+  ((%o2 %c2 %l2) (call @s1_append %o1 %c1 %l1 %ty))
+  (%fin (call @s1_finish %o2 %c2 %l2))
+  (results %fin))

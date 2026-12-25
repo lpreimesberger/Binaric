@@ -1,0 +1,273 @@
+(program [] ((%blob bytes) (%contracts bytes) (%known i64) (%pos i64) (%st buf) (%sp i64) (%err i64) (%starts bytes) (%chunk buf) (%clen i64) (%regions i64) (%nodes i64)) -> (i64 buf i64 i64 bytes buf i64 i64 i64)
+  (%k1 (const i64 0))
+  (%k2 (const i64 1))
+  (%p3 (prim eq %sp %k1))
+  (%p4 (prim lt %k1 %err))
+  (%p5 (prim or %p3 %p4))
+  ((%r6 %r7 %r8 %r9 %r10 %r11 %r12 %r13 %r14)
+    (if %p5
+      (then
+        (results %pos %st %sp %err %starts %chunk %clen %regions %nodes))
+      (else
+        (%p15 (prim sub %sp %k2))
+        (%k16 (const i64 0))
+        (%k17 (const i64 1))
+        (%k18 (const i64 2))
+        (%k19 (const i64 3))
+        (%k20 (const i64 4))
+        (%k21 (const i64 5))
+        (%k22 (const i64 6))
+        (%k23 (const i64 7))
+        ((%c24 %c25) (call @s1_fget %st %p15 %k16))
+        ((%c26 %c27) (call @s1_fget %c24 %p15 %k17))
+        ((%c28 %c29) (call @s1_fget %c26 %p15 %k18))
+        ((%c30 %c31) (call @s1_fget %c28 %p15 %k19))
+        ((%c32 %c33) (call @s1_fget %c30 %p15 %k20))
+        ((%c34 %c35) (call @s1_fget %c32 %p15 %k21))
+        ((%c36 %c37) (call @s1_fget %c34 %p15 %k22))
+        ((%c38 %c39) (call @s1_fget %c36 %p15 %k23))
+        (%p40 (prim eq %c25 %k1))
+        ((%r41 %r42 %r43 %r44 %r45 %r46 %r47 %r48 %r49)
+          (if %p40
+            (then
+              (%k50 (const i64 64))
+              (%p51 (prim lt %k50 %c27))
+              ((%r52 %r53 %r54 %r55 %r56 %r57 %r58 %r59 %r60)
+                (if %p51
+                  (then
+                    (%k61 (const i64 6))
+                    (results %pos %c38 %sp %k61 %starts %chunk %clen %regions %nodes))
+                  (else
+                    (%k62 (const i64 65535))
+                    (%p63 (prim lt %regions %k62))
+                    (%p64 (prim not %p63))
+                    ((%r65 %r66 %r67 %r68 %r69 %r70 %r71 %r72 %r73)
+                      (if %p64
+                        (then
+                          (%k74 (const i64 7))
+                          (results %pos %c38 %sp %k74 %starts %chunk %clen %regions %nodes))
+                        (else
+                          ((%c75 %c76 %c77) (call @s1_put32 %starts %chunk %clen %pos))
+                          (%p78 (prim add %regions %k2))
+                          ((%c79 %c80 %c81) (call @s2_types %blob %pos))
+                          (%p82 (prim lt %k1 %c79))
+                          ((%r83 %r84 %r85 %r86 %r87 %r88 %r89 %r90 %r91)
+                            (if %p82
+                              (then
+                                (results %c80 %c38 %sp %c79 %c75 %c76 %c77 %p78 %nodes))
+                              (else
+                                ((%c92 %c93 %c94) (call @s2_types %blob %c80))
+                                (%p95 (prim lt %k1 %c92))
+                                ((%r96 %r97 %r98 %r99 %r100 %r101 %r102 %r103 %r104)
+                                  (if %p95
+                                    (then
+                                      (results %c93 %c38 %sp %c92 %c75 %c76 %c77 %p78 %nodes))
+                                    (else
+                                      ((%c105 %c106 %c107) (call @s1_u32 %blob %c93))
+                                      ((%r108 %r109 %r110 %r111 %r112 %r113 %r114 %r115 %r116)
+                                        (if %c105
+                                          (then
+                                            (%k117 (const i64 100000))
+                                            (%p118 (prim lt %k117 %c106))
+                                            (%p119 (prim add %nodes %c106))
+                                            (%p120 (prim lt %k117 %p119))
+                                            (%p121 (prim or %p118 %p120))
+                                            ((%r122 %r123 %r124 %r125 %r126 %r127 %r128 %r129 %r130)
+                                              (if %p121
+                                                (then
+                                                  (%k131 (const i64 7))
+                                                  (results %c107 %c38 %sp %k131 %c75 %c76 %c77 %p78 %nodes))
+                                                (else
+                                                  (%p132 (prim bytes_len %blob))
+                                                  (%p133 (prim sub %p132 %c107))
+                                                  (%k134 (const i64 5))
+                                                  (%p135 (prim mul %c106 %k134))
+                                                  (%p136 (prim lt %p133 %p135))
+                                                  ((%r137 %r138 %r139 %r140 %r141 %r142 %r143 %r144 %r145)
+                                                    (if %p136
+                                                      (then
+                                                        (%k146 (const i64 3))
+                                                        (results %c107 %c38 %sp %k146 %c75 %c76 %c77 %p78 %nodes))
+                                                      (else
+                                                        (%p147 (prim add %nodes %c106))
+                                                        (%k148 (const i64 0))
+                                                        (%k149 (const i64 1))
+                                                        (%k150 (const i64 2))
+                                                        (%k151 (const i64 3))
+                                                        (%k152 (const i64 4))
+                                                        (%k153 (const i64 5))
+                                                        (%k154 (const i64 6))
+                                                        (%k155 (const i64 7))
+                                                        ((%c156) (call @s1_fput %c38 %p15 %k148 %k2))
+                                                        ((%c157) (call @s1_fput %c156 %p15 %k150 %regions))
+                                                        ((%c158) (call @s1_fput %c157 %p15 %k152 %c106))
+                                                        ((%c159) (call @s1_fput %c158 %p15 %k153 %c81))
+                                                        ((%c160) (call @s1_fput %c159 %p15 %k154 %c94))
+                                                        (%k161 (const i64 0))
+                                                        ((%c162) (call @s1_fput %c160 %p15 %k151 %k161))
+                                                        (results %c107 %c162 %sp %k1 %c75 %c76 %c77 %p78 %p147))))
+                                                  (results %r137 %r138 %r139 %r140 %r141 %r142 %r143 %r144 %r145))))
+                                            (results %r122 %r123 %r124 %r125 %r126 %r127 %r128 %r129 %r130))
+                                          (else
+                                            (%k163 (const i64 3))
+                                            (results %c93 %c38 %sp %k163 %c75 %c76 %c77 %p78 %nodes))))
+                                      (results %r108 %r109 %r110 %r111 %r112 %r113 %r114 %r115 %r116))))
+                                (results %r96 %r97 %r98 %r99 %r100 %r101 %r102 %r103 %r104))))
+                          (results %r83 %r84 %r85 %r86 %r87 %r88 %r89 %r90 %r91))))
+                    (results %r65 %r66 %r67 %r68 %r69 %r70 %r71 %r72 %r73))))
+              (results %r52 %r53 %r54 %r55 %r56 %r57 %r58 %r59 %r60))
+            (else
+              (%p164 (prim eq %c25 %k2))
+              ((%r165 %r166 %r167 %r168 %r169 %r170 %r171 %r172 %r173)
+                (if %p164
+                  (then
+                    (%p174 (prim eq %c31 %c33))
+                    ((%r175 %r176 %r177 %r178 %r179 %r180 %r181 %r182 %r183)
+                      (if %p174
+                        (then
+                          (%k184 (const i64 4))
+                          ((%c185) (call @s1_fput %c38 %p15 %k16 %k184))
+                          (%k186 (const i64 0))
+                          ((%c187) (call @s1_fput %c185 %p15 %k19 %k186))
+                          (results %pos %c187 %sp %k1 %starts %chunk %clen %regions %nodes))
+                        (else
+                          ((%c188 %c189 %c190 %c191) (call @s2_npay %blob %pos %contracts %known))
+                          (%p192 (prim lt %k1 %c188))
+                          ((%r193 %r194 %r195 %r196 %r197 %r198 %r199 %r200 %r201)
+                            (if %p192
+                              (then
+                                (results %c189 %c38 %sp %c188 %starts %chunk %clen %regions %nodes))
+                              (else
+                                ((%c202) (call @s1_fput %c38 %p15 %k23 %c191))
+                                (%k203 (const i64 2))
+                                ((%c204) (call @s1_fput %c202 %p15 %k16 %k203))
+                                (results %c189 %c204 %sp %k1 %starts %chunk %clen %regions %nodes))))
+                          (results %r193 %r194 %r195 %r196 %r197 %r198 %r199 %r200 %r201))))
+                    (results %r175 %r176 %r177 %r178 %r179 %r180 %r181 %r182 %r183))
+                  (else
+                    (%k205 (const i64 2))
+                    (%p206 (prim eq %c25 %k205))
+                    ((%r207 %r208 %r209 %r210 %r211 %r212 %r213 %r214 %r215)
+                      (if %p206
+                        (then
+                          (%p216 (prim lt %k1 %c39))
+                          ((%r217 %r218 %r219 %r220 %r221 %r222 %r223 %r224 %r225)
+                            (if %p216
+                              (then
+                                (%p226 (prim sub %c39 %k2))
+                                ((%c227) (call @s1_fput %c38 %p15 %k23 %p226))
+                                (%p228 (prim add %c27 %k2))
+                                (%k229 (const i64 0))
+                                ((%c230) (call @s1_fput %c227 %sp %k16 %k229))
+                                ((%c231) (call @s1_fput %c230 %sp %k17 %p228))
+                                ((%c232) (call @s1_fput %c231 %sp %k18 %regions))
+                                ((%c233) (call @s1_fput %c232 %sp %k19 %k229))
+                                ((%c234) (call @s1_fput %c233 %sp %k20 %k229))
+                                ((%c235) (call @s1_fput %c234 %sp %k21 %k229))
+                                ((%c236) (call @s1_fput %c235 %sp %k22 %k229))
+                                ((%c237) (call @s1_fput %c236 %sp %k23 %k229))
+                                (%p238 (prim add %sp %k2))
+                                (results %pos %c237 %p238 %k1 %starts %chunk %clen %regions %nodes))
+                              (else
+                                (%k239 (const i64 3))
+                                ((%c240) (call @s1_fput %c38 %p15 %k16 %k239))
+                                (%k241 (const i64 0))
+                                ((%c242) (call @s1_fput %c240 %p15 %k23 %k241))
+                                (results %pos %c242 %sp %k1 %starts %chunk %clen %regions %nodes))))
+                          (results %r217 %r218 %r219 %r220 %r221 %r222 %r223 %r224 %r225))
+                        (else
+                          (%k243 (const i64 3))
+                          (%p244 (prim eq %c25 %k243))
+                          ((%r245 %r246 %r247 %r248 %r249 %r250 %r251 %r252 %r253)
+                            (if %p244
+                              (then
+                                ((%c254 %c255 %c256) (call @s1_u32 %blob %pos))
+                                ((%r257 %r258 %r259 %r260 %r261 %r262 %r263 %r264 %r265)
+                                  (if %c254
+                                    (then
+                                      (%k266 (const i64 65535))
+                                      (%p267 (prim lt %k266 %c255))
+                                      ((%r268 %r269 %r270 %r271 %r272 %r273 %r274 %r275 %r276)
+                                        (if %p267
+                                          (then
+                                            (%k277 (const i64 7))
+                                            (results %c256 %c38 %sp %k277 %starts %chunk %clen %regions %nodes))
+                                          (else
+                                            (%blenI (prim bytes_len %blob))
+                                            (%remI (prim sub %blenI %c256))
+                                            (%k14I (const i64 14))
+                                            (%needI (prim mul %c255 %k14I))
+                                            (%shortI (prim lt %remI %needI))
+                                            ((%rI %stI %spI %erI %saI %chI %clI %rgI %ndI)
+                                              (if %shortI
+                                                (then
+                                                  (%k3I (const i64 3))
+                                                  (results %c256 %c38 %sp %k3I %starts %chunk %clen %regions %nodes))
+                                                (else
+                                                  ((%c278 %c279) (call @s2_eloop %blob %c256 %c35 %c33 %k1 %c31 %c255))
+                                                  (%k280 (const i64 0))
+                                                  (%p281 (prim lt %k280 %c278))
+                                                  ((%r282 %r283 %r284 %r285 %r286 %r287 %r288 %r289 %r290)
+                                                    (if %p281
+                                                      (then
+                                                        (results %c279 %c38 %sp %c278 %starts %chunk %clen %regions %nodes))
+                                                      (else
+                                                        (%p291 (prim add %c31 %k2))
+                                                        ((%c292) (call @s1_fput %c38 %p15 %k19 %p291))
+                                                        (%k293 (const i64 1))
+                                                        ((%c294) (call @s1_fput %c292 %p15 %k16 %k293))
+                                                        (results %c279 %c294 %sp %k280 %starts %chunk %clen %regions %nodes))))
+                                                  (results %r282 %r283 %r284 %r285 %r286 %r287 %r288 %r289 %r290))))
+                                            (results %rI %stI %spI %erI %saI %chI %clI %rgI %ndI))))
+                                      (results %r268 %r269 %r270 %r271 %r272 %r273 %r274 %r275 %r276))
+                                    (else
+                                      (%k295 (const i64 3))
+                                      (results %pos %c38 %sp %k295 %starts %chunk %clen %regions %nodes))))
+                                (results %r257 %r258 %r259 %r260 %r261 %r262 %r263 %r264 %r265))
+                              (else
+                                ((%c296 %c297 %c298) (call @s1_u32 %blob %pos))
+                                ((%r299 %r300 %r301 %r302 %r303 %r304 %r305 %r306 %r307)
+                                  (if %c296
+                                    (then
+                                      (%p308 (prim eq %c297 %c37))
+                                      ((%r309 %r310 %r311 %r312 %r313 %r314 %r315 %r316 %r317)
+                                        (if %p308
+                                          (then
+                                            (%blenR (prim bytes_len %blob))
+                                            (%remR (prim sub %blenR %c298))
+                                            (%k14R (const i64 14))
+                                            (%needR (prim mul %c297 %k14R))
+                                            (%shortR (prim lt %remR %needR))
+                                            ((%rR %stR %spR %erR %saR %chR %clR %rgR %ndR)
+                                              (if %shortR
+                                                (then
+                                                  (%k3R (const i64 3))
+                                                  (results %c298 %c38 %sp %k3R %starts %chunk %clen %regions %nodes))
+                                                (else
+                                                  (%k318 (const i64 1))
+                                                  ((%c319 %c320) (call @s2_eloop %blob %c298 %c35 %c33 %k318 %k1 %c297))
+                                                  (%k321 (const i64 0))
+                                                  (%p322 (prim lt %k321 %c319))
+                                                  ((%r323 %r324 %r325 %r326 %r327 %r328 %r329 %r330 %r331)
+                                                    (if %p322
+                                                      (then
+                                                        (results %c320 %c38 %sp %c319 %starts %chunk %clen %regions %nodes))
+                                                      (else
+                                                        (%p332 (prim sub %sp %k2))
+                                                        (results %c320 %c38 %p332 %k321 %starts %chunk %clen %regions %nodes))))
+                                                  (results %r323 %r324 %r325 %r326 %r327 %r328 %r329 %r330 %r331))))
+                                            (results %rR %stR %spR %erR %saR %chR %clR %rgR %ndR))
+                                          (else
+                                            (%k333 (const i64 17))
+                                            (results %c298 %c38 %sp %k333 %starts %chunk %clen %regions %nodes))))
+                                      (results %r309 %r310 %r311 %r312 %r313 %r314 %r315 %r316 %r317))
+                                    (else
+                                      (%k334 (const i64 3))
+                                      (results %pos %c38 %sp %k334 %starts %chunk %clen %regions %nodes))))
+                                (results %r299 %r300 %r301 %r302 %r303 %r304 %r305 %r306 %r307))))
+                          (results %r245 %r246 %r247 %r248 %r249 %r250 %r251 %r252 %r253))))
+                    (results %r207 %r208 %r209 %r210 %r211 %r212 %r213 %r214 %r215))))
+              (results %r165 %r166 %r167 %r168 %r169 %r170 %r171 %r172 %r173))))
+        (results %r41 %r42 %r43 %r44 %r45 %r46 %r47 %r48 %r49))))
+  (results %r6 %r7 %r8 %r9 %r10 %r11 %r12 %r13 %r14)
+)

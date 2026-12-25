@@ -1,0 +1,31 @@
+; Length-prefixed UTF-8. Returns (err, next, bytes).
+(program [] ((%blob bytes) (%pos i64)) -> (i64 i64 bytes)
+  (%zero (const i64 0))
+  (%empty (const bytes #x""))
+  ((%cok %n %p1) (call @s1_u32 %blob %pos))
+  ((%err %next %sl)
+    (if %cok
+      (then
+        (%blen (prim bytes_len %blob))
+        (%rem (prim sub %blen %p1))
+        (%short (prim lt %rem %n))
+        ((%err2 %next2 %sl2)
+          (if %short
+            (then
+              (%e3 (const i64 3))
+              (results %e3 %p1 %empty))
+            (else
+              ((%sok %slice %p2) (call @s1_slice %blob %p1 %n))
+              (%uok (call @s1_utf8 %slice))
+              ((%err3 %next3 %sl3)
+                (if %uok
+                  (then (results %zero %p2 %slice))
+                  (else
+                    (%e8 (const i64 8))
+                    (results %e8 %p2 %slice))))
+              (results %err3 %next3 %sl3))))
+        (results %err2 %next2 %sl2))
+      (else
+        (%e3 (const i64 3))
+        (results %e3 %pos %empty))))
+  (results %err %next %sl))

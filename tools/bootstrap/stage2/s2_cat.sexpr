@@ -1,0 +1,33 @@
+; Concatenate two canonical type slices. Empty second slice is allowed.
+(program [] ((%a bytes) (%b bytes)) -> (bytes)
+  (%zero (const i64 0))
+  (%four (const i64 4))
+  (%alen (prim bytes_len %a))
+  (%blen (prim bytes_len %b))
+  (%aempty (prim eq %alen %zero))
+  ((%out)
+    (if %aempty
+      (then (results %b))
+      (else
+        (%bempty (prim eq %blen %zero))
+        ((%out)
+          (if %bempty
+            (then (results %a))
+            (else
+              (%na (call @s2_at %a %zero))
+              (%nb (call @s2_at %b %zero))
+              (%n (prim add %na %nb))
+              (%acnt (prim sub %alen %four))
+              (%bcnt (prim sub %blen %four))
+              ((%aok %abody) (prim bytes_slice %a %four %acnt))
+              ((%bok %bbody) (prim bytes_slice %b %four %bcnt))
+              (%cap (const i64 32768))
+              (%empty (const bytes #x""))
+              ((%nok %chunk) (prim buf_new %cap %zero))
+              ((%o1 %c1 %l1) (call @s1_put32 %empty %chunk %zero %n))
+              ((%o2 %c2 %l2) (call @s1_append %o1 %c1 %l1 %abody))
+              ((%o3 %c3 %l3) (call @s1_append %o2 %c2 %l2 %bbody))
+              (%fin (call @s1_finish %o3 %c3 %l3))
+              (results %fin))))
+        (results %out))))
+  (results %out))

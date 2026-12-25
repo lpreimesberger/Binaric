@@ -1,0 +1,102 @@
+; Expected input/output slices for the node at %pos.
+; Returns (err, ins, outs, effect, conserve).
+(program [] ((%blob bytes) (%contracts bytes) (%pos i64)) -> (i64 bytes bytes i64 i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%empty (const bytes #x""))
+  (%none (const bytes #x"00000000"))
+  ((%kok %kind %p0) (call @s1_u8 %blob %pos))
+  ((%err %ins %outs %eff %con)
+    (if %kok
+      (then
+        (%is0 (prim eq %kind %zero))
+        ((%err %ins %outs %eff %con)
+          (if %is0
+            (then
+              ((%lok %lit %p1) (call @s1_u8 %blob %p0))
+              (%two (const i64 2))
+              (%isz (prim eq %lit %zero))
+              (%isb (prim eq %lit %one))
+              (%iss (prim eq %lit %two))
+              (%four (const i64 4))
+              ((%tag)
+                (if %isz
+                  (then (results %zero))
+                  (else
+                    ((%tag2)
+                      (if %isb
+                        (then (results %one))
+                        (else
+                          ((%tag3)
+                            (if %iss
+                              (then (results %two))
+                              (else (results %four))))
+                          (results %tag3))))
+                    (results %tag2))))
+              (%ty (prim bytes_of_u8 %tag))
+              (%outs (call @s2_pack %one %ty))
+              (results %zero %none %outs %zero %one))
+            (else
+              (%k1 (const i64 1))
+              (%is1 (prim eq %kind %k1))
+              ((%err %ins %outs %eff %con)
+                (if %is1
+                  (then
+                    ((%cok %code %p1) (call @s1_u8 %blob %p0))
+                    (%k3 (const i64 3))
+                    ((%hit %at) (call @s2_find %contracts %one %k3 %empty %code))
+                    ((%err %ins %outs %eff %con)
+                      (if %hit
+                        (then
+                          (%body (prim add %at %one))
+                          ((%sok %sp) (call @s1_bstr %contracts %body))
+                          ((%nok %np) (call @s1_bstr %contracts %sp))
+                          (%wp (prim add %np %one))
+                          (%neg (const i64 -1))
+                          ((%iok %ip %ins) (call @s2_tlist %contracts %wp %neg))
+                          ((%ook %op %outs) (call @s2_tlist %contracts %ip %neg))
+                          (results %zero %ins %outs %zero %one))
+                        (else
+                          (%e14 (const i64 14))
+                          (results %e14 %none %none %zero %zero))))
+                    (results %err %ins %outs %eff %con))
+                  (else
+                    (%k2 (const i64 2))
+                    (%is2 (prim eq %kind %k2))
+                    ((%err %ins %outs %eff %con)
+                      (if %is2
+                        (then
+                          ((%e %p1 %id) (call @s2_raw %blob %p0))
+                          (%bk (const i64 0))
+                          ((%hit %at) (call @s2_find %contracts %zero %bk %id %zero))
+                          ((%err %ins %outs %eff %con)
+                            (if %hit
+                              (then
+                                (%body (prim add %at %one))
+                                ((%sok %sp) (call @s1_bstr %contracts %body))
+                                ((%nok %np) (call @s1_bstr %contracts %sp))
+                                (%neg (const i64 -1))
+                                ((%iok %ip %ins) (call @s2_tlist %contracts %np %neg))
+                                ((%ook %op %outs) (call @s2_tlist %contracts %ip %neg))
+                                ((%uok %eff %ep) (call @s1_u64 %contracts %op))
+                                ((%lok %law) (prim bytes_at %contracts %ep))
+                                (%preserve (prim eq %law %zero))
+                                ((%con)
+                                  (if %preserve
+                                    (then (results %one))
+                                    (else (results %zero))))
+                                (results %zero %ins %outs %eff %con))
+                              (else
+                                (%e15 (const i64 15))
+                                (results %e15 %none %none %zero %zero))))
+                          (results %err %ins %outs %eff %con))
+                        (else
+                          ((%err %ins %outs %eff %con) (call @s2_sigb %blob %contracts %p0 %kind))
+                          (results %err %ins %outs %eff %con))))
+                    (results %err %ins %outs %eff %con))))
+              (results %err %ins %outs %eff %con))))
+        (results %err %ins %outs %eff %con))
+      (else
+        (%e3 (const i64 3))
+        (results %e3 %none %none %zero %zero))))
+  (results %err %ins %outs %eff %con))

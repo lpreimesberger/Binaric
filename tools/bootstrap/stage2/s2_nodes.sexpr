@@ -1,0 +1,23 @@
+; Node kind offsets for the region at %start. Returns (ncount, offsets bytes).
+(program [] ((%blob bytes) (%start i64) (%nodes bytes)) -> (i64 bytes)
+  ((%args %results %n %p0) (call @s2_rh %blob %start))
+  (%zero (const i64 0))
+  (%empty (const bytes #x""))
+  (%cap (const i64 32768))
+  ((%nok %chunk0) (prim buf_new %cap %zero))
+  ((%fi %fp %fout %fch %fcl)
+    (theta ((%i i64 %zero) (%p i64 %p0) (%out bytes %empty) (%ch buf %chunk0) (%cl i64 %zero))
+      (%more (prim lt %i %n))
+      ((%i2 %p2 %o2 %c2 %l2)
+        (if %more
+          (then
+            ((%o3 %c3 %l3) (call @s1_put32 %out %ch %cl %p))
+            ((%kind %iat %next) (call @s2_nloc %nodes %p))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %i3 %next %o3 %c3 %l3))
+          (else (results %i %p %out %ch %cl))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %i2 %p2 %o2 %c2 %l2)))
+  (%fin (call @s1_finish %fout %fch %fcl))
+  (results %n %fin))

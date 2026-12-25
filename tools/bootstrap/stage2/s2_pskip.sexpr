@@ -1,0 +1,190 @@
+; Advance past one already-decoded node payload. Returns (payload_end, kind, child_count).
+(program [] ((%blob bytes) (%pos i64)) -> (i64 i64 i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  ((%kok %kind %p0) (call @s1_u8 %blob %pos))
+  ((%pend %kindout %kids)
+    (if %kok
+      (then
+        (%isk0 (prim eq %kind %zero))
+        ((%pend %kindout %kids)
+          (if %isk0
+            (then
+              ((%lok %lit %p1) (call @s1_u8 %blob %p0))
+              (%isz (prim eq %lit %zero))
+              ((%pend %kindout %kids)
+                (if %isz
+                  (then
+                    ((%iok %v %p2) (call @s1_u64 %blob %p1))
+                    (results %p2 %kind %zero))
+                  (else
+                    (%isb (prim eq %lit %one))
+                    ((%pend %kindout %kids)
+                      (if %isb
+                        (then
+                          ((%bok %bv %p2) (call @s1_u8 %blob %p1))
+                          (results %p2 %kind %zero))
+                        (else
+                          ((%cok %n %p2) (call @s1_u32 %blob %p1))
+                          (%p3 (prim add %p2 %n))
+                          (results %p3 %kind %zero))))
+                    (results %pend %kindout %kids))))
+              (results %pend %kindout %kids))
+            (else
+              (%is1 (prim eq %kind %one))
+              ((%pend %kindout %kids)
+                (if %is1
+                  (then
+                    ((%cok %code %p1) (call @s1_u8 %blob %p0))
+                    (results %p1 %kind %zero))
+                  (else
+                    (%two (const i64 2))
+                    (%is2 (prim eq %kind %two))
+                    ((%pend %kindout %kids)
+                      (if %is2
+                        (then
+                          ((%cok %n %p1) (call @s1_u32 %blob %p0))
+                          (%p2 (prim add %p1 %n))
+                          (results %p2 %kind %zero))
+                        (else
+                          (%k3 (const i64 3))
+                          (%is3 (prim eq %kind %k3))
+                          ((%pend %kindout %kids)
+                            (if %is3
+                              (then
+                                ((%e1 %p1 %n1) (call @s2_types %blob %p0))
+                                ((%e2 %p2 %n2) (call @s2_types %blob %p1))
+                                (%two2 (const i64 2))
+                                (results %p2 %kind %two2))
+                              (else
+                                (%k4 (const i64 4))
+                                (%is4 (prim eq %kind %k4))
+                                ((%pend %kindout %kids)
+                                  (if %is4
+                                    (then
+                                      ((%e1 %p1 %n1) (call @s2_types %blob %p0))
+                                      (results %p1 %kind %one))
+                                    (else
+                                      (%k5 (const i64 5))
+                                      (%is5 (prim eq %kind %k5))
+                                      ((%pend %kindout %kids)
+                                        (if %is5
+                                          (then
+                                            ((%e %p1) (call @s2_type %blob %p0 %zero))
+                                            (results %p1 %kind %zero))
+                                          (else
+                                            (%k6 (const i64 6))
+                                            (%is6 (prim eq %kind %k6))
+                                            ((%pend %kindout %kids)
+                                              (if %is6
+                                                (then
+                                                  (%need (const i64 32))
+                                                  (%end0 (prim add %p0 %need))
+                                                  ((%e1 %p1 %n1) (call @s2_types %blob %end0))
+                                                  ((%e2 %p2 %n2) (call @s2_types %blob %p1))
+                                                  ((%bok %bits %p3) (call @s1_u64 %blob %p2))
+                                                  (results %p3 %kind %zero))
+                                                (else
+                                                  (%k7 (const i64 7))
+                                                  (%is7 (prim eq %kind %k7))
+                                                  ((%pend %kindout %kids)
+                                                    (if %is7
+                                                      (then
+                                                        ((%e %p1) (call @s2_type %blob %p0 %zero))
+                                                        ((%tok %tag %p2) (call @s1_u16 %blob %p1))
+                                                        (results %p2 %kind %zero))
+                                                      (else
+                                                        (%k8 (const i64 8))
+                                                        (%is8 (prim eq %kind %k8))
+                                                        ((%pend %kindout %kids)
+                                                          (if %is8
+                                                            (then
+                                                              (%at (prim add %p0 %one))
+                                                              (%nv (call @s2_at %blob %at))
+                                                              ((%e %p1) (call @s2_type %blob %p0 %zero))
+                                                              ((%e1 %p3 %n1) (call @s2_types %blob %p1))
+                                                              ((%e2 %p4 %n2) (call @s2_types %blob %p3))
+                                                              (results %p4 %kind %nv))
+                                                            (else
+                                                              (%k9 (const i64 9))
+                                                              (%is9 (prim eq %kind %k9))
+                                                              ((%pend %kindout %kids)
+                                                                (if %is9
+                                                                  (then
+                                                                    ((%cok %n %p1) (call @s1_u32 %blob %p0))
+                                                                    (%p2 (prim add %p1 %n))
+                                                                    ((%pok %param %p3) (call @s1_u16 %blob %p2))
+                                                                    (results %p3 %kind %zero))
+                                                                  (else
+                                                                    (%k10 (const i64 10))
+                                                                    (%is10 (prim eq %kind %k10))
+                                                                    ((%pend %kindout %kids)
+                                                                      (if %is10
+                                                                        (then
+                                                                          ((%e %p1 %n) (call @s2_types %blob %p0))
+                                                                          (results %p1 %kind %zero))
+                                                                        (else
+                                                                          (%k11 (const i64 11))
+                                                                          (%is11 (prim eq %kind %k11))
+                                                                          ((%pend %kindout %kids)
+                                                                            (if %is11
+                                                                              (then
+                                                                                ((%cok %count %p1) (call @s1_u32 %blob %p0))
+                                                                                (%two3 (const i64 2))
+                                                                                (%slices (prim mul %count %two3))
+                                                                                ((%e %p2) (call @s2_pslice %blob %p1 %slices))
+                                                                                (results %p2 %kind %count))
+                                                                              (else
+                                                                                (%k12 (const i64 12))
+                                                                                (%is12 (prim eq %kind %k12))
+                                                                                ((%pend %kindout %kids)
+                                                                                  (if %is12
+                                                                                    (then
+                                                                                      (%need (const i64 32))
+                                                                                      (%end0 (prim add %p0 %need))
+                                                                                      ((%e1 %p1 %n1) (call @s2_types %blob %end0))
+                                                                                      ((%bok %bits %p2) (call @s1_u64 %blob %p1))
+                                                                                      (results %p2 %kind %zero))
+                                                                                    (else
+                                                                                      ((%ook %op %p1) (call @s1_u8 %blob %p0))
+                                                                                      (%k7b (const i64 7))
+                                                                                      (%k8b (const i64 8))
+                                                                                      (%k9b (const i64 9))
+                                                                                      (%k10b (const i64 10))
+                                                                                      (%is7b (prim eq %op %k7b))
+                                                                                      (%is10b (prim eq %op %k10b))
+                                                                                      (%onew (prim or %is7b %is10b))
+                                                                                      (%is8b (prim eq %op %k8b))
+                                                                                      (%is9b (prim eq %op %k9b))
+                                                                                      (%twow (prim or %is8b %is9b))
+                                                                                      ((%p2)
+                                                                                        (if %onew
+                                                                                          (then
+                                                                                            ((%wok %w %pA) (call @s1_u16 %blob %p1))
+                                                                                            (results %pA))
+                                                                                          (else
+                                                                                            ((%pB)
+                                                                                              (if %twow
+                                                                                                (then
+                                                                                                  ((%w1 %a %pA) (call @s1_u16 %blob %p1))
+                                                                                                  ((%w2 %b %pC) (call @s1_u16 %blob %pA))
+                                                                                                  (results %pC))
+                                                                                                (else (results %p1))))
+                                                                                            (results %pB))))
+                                                                                      ((%e %p3) (call @s2_type %blob %p2 %zero))
+                                                                                      (results %p3 %kind %zero))))
+                                                                                (results %pend %kindout %kids))))
+                                                                          (results %pend %kindout %kids))))
+                                                                    (results %pend %kindout %kids))))
+                                                              (results %pend %kindout %kids))))
+                                                        (results %pend %kindout %kids))))
+                                                  (results %pend %kindout %kids))))
+                                            (results %pend %kindout %kids))))
+                                      (results %pend %kindout %kids))))
+                                (results %pend %kindout %kids))))
+                          (results %pend %kindout %kids))))
+                    (results %pend %kindout %kids))))
+              (results %pend %kindout %kids))))
+        (results %pend %kindout %kids))
+      (else (results %pos %zero %zero))))
+  (results %pend %kindout %kids))

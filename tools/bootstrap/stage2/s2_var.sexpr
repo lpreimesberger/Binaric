@@ -1,0 +1,22 @@
+; Variant %tag of a canonical Sum type. Returns the variant's type slice.
+(program [] ((%sum bytes) (%tag i64)) -> (bytes)
+  (%one (const i64 1))
+  (%five (const i64 5))
+  ((%cok %nv %p1) (call @s1_u32 %sum %one))
+  (%zero (const i64 0))
+  ((%fi %fp)
+    (theta ((%i i64 %zero) (%p i64 %five))
+      (%more (prim lt %i %tag))
+      ((%i2 %p2)
+        (if %more
+          (then
+            ((%e %end %n) (call @s2_types %sum %p))
+            (%i3 (prim add %i %one))
+            (results %i3 %end))
+          (else (results %i %p))))
+      (%cont (prim lt %i2 %tag))
+      (results %cont %i2 %p2)))
+  ((%e %end %n) (call @s2_types %sum %fp))
+  (%len (prim sub %end %fp))
+  ((%ok %sl) (prim bytes_slice %sum %fp %len))
+  (results %sl))

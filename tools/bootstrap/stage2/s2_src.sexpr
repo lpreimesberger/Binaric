@@ -1,0 +1,41 @@
+; Resolve an edge source type. Returns (err, type bytes). err 20 means bad port.
+(program [] ((%blob bytes) (%contracts bytes) (%args bytes) (%atoff bytes) (%offs bytes) (%sk i64) (%si i64) (%sp i64) (%nodes bytes) (%cache bytes)) -> (i64 bytes)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%e20 (const i64 20))
+  (%empty (const bytes #x""))
+  (%isk (prim eq %sk %zero))
+  ((%err %ty)
+    (if %isk
+      (then
+        ((%ok %ty) (call @s2_nth %args %atoff %si))
+        (results %zero %ty))
+      (else
+        (%four (const i64 4))
+        (%off (prim mul %si %four))
+        (%npos (call @s2_at %offs %off))
+        ((%serr %ins %outs %eff %con) (call @s2_sget %nodes %cache %npos))
+        (%n (call @s2_at %outs %zero))
+        (%in (prim lt %sp %n))
+        ((%err2 %ty2)
+          (if %in
+            (then
+              ((%fi %fp)
+                (theta ((%i i64 %zero) (%p i64 %four))
+                  (%more (prim lt %i %sp))
+                  ((%i2 %p2)
+                    (if %more
+                      (then
+                        (%end (call @s2_tend %outs %p))
+                        (%i3 (prim add %i %one))
+                        (results %i3 %end))
+                      (else (results %i %p))))
+                  (%cont (prim lt %i2 %sp))
+                  (results %cont %i2 %p2)))
+              (%end (call @s2_tend %outs %fp))
+              (%len (prim sub %end %fp))
+              ((%sok %ty3) (prim bytes_slice %outs %fp %len))
+              (results %zero %ty3))
+            (else (results %e20 %empty))))
+        (results %err2 %ty2))))
+  (results %err %ty))

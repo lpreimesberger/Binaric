@@ -1,0 +1,46 @@
+; End offset of the canonical type starting at %pos. Leaf tags return immediately.
+(program [] ((%b bytes) (%pos i64)) -> (i64)
+  ((%aok %tag) (prim bytes_at %b %pos))
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%three (const i64 3))
+  (%four (const i64 4))
+  (%five (const i64 5))
+  (%six (const i64 6))
+  (%seven (const i64 7))
+  (%eight (const i64 8))
+  (%is0 (prim eq %tag %zero))
+  (%is1 (prim eq %tag %one))
+  (%is2 (prim eq %tag %two))
+  (%is4 (prim eq %tag %four))
+  (%is7 (prim eq %tag %seven))
+  (%l01 (prim or %is0 %is1))
+  (%l2 (prim or %l01 %is2))
+  (%l4 (prim or %l2 %is4))
+  (%leaf (prim or %l4 %is7))
+  ((%end)
+    (if %leaf
+      (then
+        (%e (prim add %pos %one))
+        (results %e))
+      (else
+        (%is3 (prim eq %tag %three))
+        ((%end2)
+          (if %is3
+            (then
+              (%e (prim add %pos %two))
+              (results %e))
+            (else
+              (%is6 (prim eq %tag %six))
+              ((%end3)
+                (if %is6
+                  (then
+                    (%e (prim add %pos %four))
+                    (results %e))
+                  (else
+                    ((%err %e) (call @s2_type %b %pos %zero))
+                    (results %e))))
+              (results %end3))))
+        (results %end2))))
+  (results %end))

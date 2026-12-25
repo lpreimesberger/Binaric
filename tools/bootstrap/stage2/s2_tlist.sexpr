@@ -1,0 +1,26 @@
+; Translate a BCT1 type list at %pos. Returns (ok, next, bytes).
+(program [] ((%tab bytes) (%pos i64) (%rw i64)) -> (bool i64 bytes)
+  (%zero (const i64 0))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%cok %n %p1) (call @s1_u16 %tab %pos))
+  ((%nok %chunk0) (prim buf_new %cap %zero))
+  ((%o1 %c1 %l1) (call @s1_put32 %empty %chunk0 %zero %n))
+  ((%fok %fp %fo %fc %fl %fi)
+    (theta ((%ok bool %cok) (%p i64 %p1) (%o bytes %o1) (%c buf %c1) (%l i64 %l1) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      (%go (prim and %ok %more))
+      ((%ok2 %p2 %o2 %c2 %l2 %i2)
+        (if %go
+          (then
+            ((%tok %p3 %o3 %c3 %l3) (call @s2_b2c %tab %p %rw %o %c %l))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %tok %p3 %o3 %c3 %l3 %i3))
+          (else
+            (results %ok %p %o %c %l %i))))
+      (%more2 (prim lt %i2 %n))
+      (%go2 (prim and %ok2 %more2))
+      (results %go2 %ok2 %p2 %o2 %c2 %l2 %i2)))
+  (%bytes (call @s1_finish %fo %fc %fl))
+  (results %fok %fp %bytes))

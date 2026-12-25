@@ -1,0 +1,23 @@
+; Well-formedness of every type in a canonical type slice.
+(program [] ((%sl bytes)) -> (i64)
+  (%zero (const i64 0))
+  (%n (call @s2_at %sl %zero))
+  (%four (const i64 4))
+  ((%fi %fp %ferr)
+    (theta ((%i i64 %zero) (%p i64 %four) (%err i64 %zero))
+      (%more (prim lt %i %n))
+      (%ok (prim eq %err %zero))
+      (%go (prim and %more %ok))
+      ((%i2 %p2 %e2)
+        (if %go
+          (then
+            ((%e %end) (call @s2_wf %sl %p %zero))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %i3 %end %e))
+          (else (results %i %p %err))))
+      (%more2 (prim lt %i2 %n))
+      (%ok2 (prim eq %e2 %zero))
+      (%cont (prim and %more2 %ok2))
+      (results %cont %i2 %p2 %e2)))
+  (results %ferr))

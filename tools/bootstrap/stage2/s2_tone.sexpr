@@ -1,0 +1,160 @@
+(program [] ((%blob bytes) (%pos i64) (%depth i64)) -> (i64 i64 i64 i64 i64)
+  (%k1 (const i64 0))
+  (%k2 (const i64 64))
+  (%p3 (prim lt %k2 %depth))
+  ((%r4 %r5 %r6 %r7 %r8)
+    (if %p3
+      (then
+        (%k9 (const i64 6))
+        (results %k9 %pos %k1 %k1 %k1))
+      (else
+        ((%c10 %c11 %c12) (call @s1_u8 %blob %pos))
+        ((%r13 %r14 %r15 %r16 %r17)
+          (if %c10
+            (then
+              (%k18 (const i64 0))
+              (%k19 (const i64 1))
+              (%k20 (const i64 2))
+              (%k21 (const i64 3))
+              (%k22 (const i64 4))
+              (%k23 (const i64 5))
+              (%k24 (const i64 6))
+              (%k25 (const i64 7))
+              (%k26 (const i64 8))
+              (%p27 (prim eq %c11 %k18))
+              (%p28 (prim eq %c11 %k19))
+              (%p29 (prim eq %c11 %k20))
+              (%p30 (prim eq %c11 %k22))
+              (%p31 (prim eq %c11 %k25))
+              (%p32 (prim or %p27 %p28))
+              (%p33 (prim or %p29 %p30))
+              (%p34 (prim or %p32 %p33))
+              (%p35 (prim or %p34 %p31))
+              ((%r36 %r37 %r38 %r39 %r40)
+                (if %p35
+                  (then
+                    (results %k1 %c12 %k1 %k1 %k1))
+                  (else
+                    (%p41 (prim eq %c11 %k21))
+                    ((%r42 %r43 %r44 %r45 %r46)
+                      (if %p41
+                        (then
+                          ((%c47 %c48 %c49) (call @s1_u8 %blob %c12))
+                          ((%r50 %r51 %r52 %r53 %r54)
+                            (if %c47
+                              (then
+                                (%k55 (const i64 31))
+                                (%p56 (prim lt %k55 %c48))
+                                ((%r57 %r58 %r59 %r60 %r61)
+                                  (if %p56
+                                    (then
+                                      (%k62 (const i64 10))
+                                      (results %k62 %c49 %k1 %k1 %k1))
+                                    (else
+                                      (results %k1 %c49 %k1 %k1 %k1))))
+                                (results %r57 %r58 %r59 %r60 %r61))
+                              (else
+                                (%k63 (const i64 3))
+                                (results %k63 %c12 %k1 %k1 %k1))))
+                          (results %r50 %r51 %r52 %r53 %r54))
+                        (else
+                          (%p64 (prim eq %c11 %k24))
+                          ((%r65 %r66 %r67 %r68 %r69)
+                            (if %p64
+                              (then
+                                ((%c70 %c71 %c72) (call @s1_u8 %blob %c12))
+                                ((%c73 %c74 %c75) (call @s1_u16 %blob %c72))
+                                (%p76 (prim and %c70 %c73))
+                                ((%r77 %r78 %r79 %r80 %r81)
+                                  (if %p76
+                                    (then
+                                      ((%c82) (call @s2_param %c71 %c74))
+                                      ((%r83 %r84 %r85 %r86 %r87)
+                                        (if %c82
+                                          (then
+                                            (results %k1 %c75 %k1 %k1 %k1))
+                                          (else
+                                            (%k88 (const i64 11))
+                                            (results %k88 %c75 %k1 %k1 %k1))))
+                                      (results %r83 %r84 %r85 %r86 %r87))
+                                    (else
+                                      (%k89 (const i64 3))
+                                      (results %k89 %c12 %k1 %k1 %k1))))
+                                (results %r77 %r78 %r79 %r80 %r81))
+                              (else
+                                (%p90 (prim eq %c11 %k26))
+                                ((%r91 %r92 %r93 %r94 %r95)
+                                  (if %p90
+                                    (then
+                                      ((%c96 %c97 %c98) (call @s1_u8 %blob %c12))
+                                      ((%r99 %r100 %r101 %r102 %r103)
+                                        (if %c96
+                                          (then
+                                            (%k104 (const i64 1))
+                                            (%p105 (prim add %depth %k104))
+                                            (%k106 (const i64 8))
+                                            (results %k1 %c98 %k106 %c97 %p105))
+                                          (else
+                                            (%k107 (const i64 3))
+                                            (results %k107 %c12 %k1 %k1 %k1))))
+                                      (results %r99 %r100 %r101 %r102 %r103))
+                                    (else
+                                      (%p108 (prim eq %c11 %k23))
+                                      ((%r109 %r110 %r111 %r112 %r113)
+                                        (if %p108
+                                          (then
+                                            ((%c114 %c115 %c116) (call @s1_u32 %blob %c12))
+                                            ((%r117 %r118 %r119 %r120 %r121)
+                                              (if %c114
+                                                (then
+                                                  (%p122 (prim eq %c115 %k1))
+                                                  ((%r123 %r124 %r125 %r126 %r127)
+                                                    (if %p122
+                                                      (then
+                                                        (%k128 (const i64 17))
+                                                        (results %k128 %c116 %k1 %k1 %k1))
+                                                      (else
+                                                        (%k129 (const i64 65535))
+                                                        (%p130 (prim lt %k129 %c115))
+                                                        ((%r131 %r132 %r133 %r134 %r135)
+                                                          (if %p130
+                                                            (then
+                                                              (%k136 (const i64 7))
+                                                              (results %k136 %c116 %k1 %k1 %k1))
+                                                            (else
+                                                              (%p137 (prim bytes_len %blob))
+                                                              (%p138 (prim sub %p137 %c116))
+                                                              (%k139 (const i64 4))
+                                                              (%p140 (prim mul %c115 %k139))
+                                                              (%p141 (prim lt %p138 %p140))
+                                                              ((%r142 %r143 %r144 %r145 %r146)
+                                                                (if %p141
+                                                                  (then
+                                                                    (%k147 (const i64 3))
+                                                                    (results %k147 %c116 %k1 %k1 %k1))
+                                                                  (else
+                                                                    (%k148 (const i64 1))
+                                                                    (%p149 (prim add %depth %k148))
+                                                                    (%k150 (const i64 3))
+                                                                    (results %k1 %c116 %k150 %p149 %c115))))
+                                                              (results %r142 %r143 %r144 %r145 %r146))))
+                                                        (results %r131 %r132 %r133 %r134 %r135))))
+                                                  (results %r123 %r124 %r125 %r126 %r127))
+                                                (else
+                                                  (%k151 (const i64 3))
+                                                  (results %k151 %c12 %k1 %k1 %k1))))
+                                            (results %r117 %r118 %r119 %r120 %r121))
+                                          (else
+                                            (%k152 (const i64 9))
+                                            (results %k152 %c12 %k1 %k1 %k1))))
+                                      (results %r109 %r110 %r111 %r112 %r113))))
+                                (results %r91 %r92 %r93 %r94 %r95))))
+                          (results %r65 %r66 %r67 %r68 %r69))))
+                    (results %r42 %r43 %r44 %r45 %r46))))
+              (results %r36 %r37 %r38 %r39 %r40))
+            (else
+              (%k153 (const i64 3))
+              (results %k153 %pos %k1 %k1 %k1))))
+        (results %r13 %r14 %r15 %r16 %r17))))
+  (results %r4 %r5 %r6 %r7 %r8)
+)

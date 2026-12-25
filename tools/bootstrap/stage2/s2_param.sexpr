@@ -1,0 +1,53 @@
+(program [] ((%fam i64) (%par i64)) -> (bool)
+  (%k1 (const i64 1))
+  (%k2 (const i64 11))
+  (%k3 (const i64 12))
+  (%k4 (const i64 8))
+  (%p5 (prim eq %fam %k1))
+  ((%r6)
+    (if %p5
+      (then
+        (%p7 (prim lt %k4 %par))
+        (%p8 (prim not %p7))
+        (results %p8))
+      (else
+        (%p9 (prim lt %k1 %fam))
+        (%p10 (prim lt %fam %k2))
+        (%p11 (prim and %p9 %p10))
+        ((%r12)
+          (if %p11
+            (then
+              (%k13 (const bool true))
+              (results %k13))
+            (else
+              (%p14 (prim eq %fam %k2))
+              (%p15 (prim eq %fam %k3))
+              (%p16 (prim or %p14 %p15))
+              ((%r17)
+                (if %p16
+                  (then
+                    (%k18 (const i64 10))
+                    (%p19 (prim eq %par %k18))
+                    (%k20 (const i64 14))
+                    (%p21 (prim eq %par %k20))
+                    (%k22 (const i64 15))
+                    (%p23 (prim eq %par %k22))
+                    (%k24 (const i64 22))
+                    (%p25 (prim eq %par %k24))
+                    (%k26 (const i64 23))
+                    (%p27 (prim eq %par %k26))
+                    (%k28 (const i64 26))
+                    (%p29 (prim eq %par %k28))
+                    (%p30 (prim or %p19 %p21))
+                    (%p31 (prim or %p23 %p25))
+                    (%p32 (prim or %p27 %p29))
+                    (%p33 (prim or %p30 %p31))
+                    (%p34 (prim or %p33 %p32))
+                    (results %p34))
+                  (else
+                    (%k35 (const bool false))
+                    (results %k35))))
+              (results %r17))))
+        (results %r12))))
+  (results %r6)
+)

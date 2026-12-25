@@ -1,0 +1,62 @@
+; Payload decode for node kinds 5 through 13.
+(program [] ((%blob bytes) (%p0 i64) (%contracts bytes) (%known i64) (%kind i64)) -> (i64 i64 i64 i64)
+  (%zero (const i64 0))
+  (%k5 (const i64 5))
+  (%is5 (prim eq %kind %k5))
+  ((%err %pend %kindout %kids)
+    (if %is5
+      (then
+        ((%e %p1) (call @s2_type %blob %p0 %zero))
+        (results %e %p1 %kind %zero))
+      (else
+        (%k6 (const i64 6))
+        (%is6 (prim eq %kind %k6))
+        ((%err %pend %kindout %kids)
+          (if %is6
+            (then
+              (%blen (prim bytes_len %blob))
+              (%need (const i64 32))
+              (%end0 (prim add %p0 %need))
+              (%short (prim lt %blen %end0))
+              ((%err %pend %kindout %kids)
+                (if %short
+                  (then
+                    (%e3 (const i64 3))
+                    (results %e3 %p0 %kind %zero))
+                  (else
+                    ((%e1 %p1 %n1) (call @s2_types %blob %end0))
+                    (%bad1 (prim lt %zero %e1))
+                    ((%err %pend %kindout %kids)
+                      (if %bad1
+                        (then (results %e1 %p1 %kind %zero))
+                        (else
+                          ((%e2 %p2 %n2) (call @s2_types %blob %p1))
+                          (%bad2 (prim lt %zero %e2))
+                          ((%err %pend %kindout %kids)
+                            (if %bad2
+                              (then (results %e2 %p2 %kind %zero))
+                              (else
+                                ((%bok %bits %p3) (call @s1_u64 %blob %p2))
+                                ((%err %pend %kindout %kids)
+                                  (if %bok
+                                    (then
+                                      (%okb (call @s1_bits_ok %bits %known))
+                                      ((%err %pend %kindout %kids)
+                                        (if %okb
+                                          (then (results %zero %p3 %kind %zero))
+                                          (else
+                                            (%e2b (const i64 2))
+                                            (results %e2b %p3 %kind %zero))))
+                                      (results %err %pend %kindout %kids))
+                                    (else
+                                      (%e3 (const i64 3))
+                                      (results %e3 %p2 %kind %zero))))
+                                (results %err %pend %kindout %kids))))
+                          (results %err %pend %kindout %kids))))
+                    (results %err %pend %kindout %kids))))
+              (results %err %pend %kindout %kids))
+            (else
+              ((%err %pend %kindout %kids) (call @s2_npay6 %blob %p0 %contracts %known %kind))
+              (results %err %pend %kindout %kids))))
+        (results %err %pend %kindout %kids))))
+  (results %err %pend %kindout %kids))

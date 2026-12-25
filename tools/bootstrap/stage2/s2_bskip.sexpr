@@ -1,0 +1,76 @@
+(program [] ((%tab bytes) (%pos i64) (%n i64)) -> (bool i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%five (const i64 5))
+  (%six (const i64 6))
+  (%false (const bool false))
+  (%true (const bool true))
+  (%tlen (prim bytes_len %tab))
+  ((%fp %fi %fbad)
+    (theta ((%p i64 %pos) (%i i64 %zero) (%bad bool %false))
+      (%more (prim lt %i %n))
+      (%live (prim not %bad))
+      (%go (prim and %more %live))
+      ((%p2 %i2 %bad2)
+        (if %go
+          (then
+            (%have (prim lt %p %tlen))
+            ((%p3 %bad3)
+              (if %have
+                (then
+                  ((%aok %tag) (prim bytes_at %tab %p))
+                  (%p1 (prim add %p %one))
+                  (%leaf (prim lt %tag %five))
+                  ((%p4 %bad4)
+                    (if %leaf
+                      (then (results %p1 %false))
+                      (else
+                        (%iscap (prim eq %tag %five))
+                        ((%p5 %bad5)
+                          (if %iscap
+                            (then
+                              (%pL (prim add %p1 %one))
+                              (%short (prim lt %tlen %pL))
+                              (%haveL (prim lt %p1 %tlen))
+                              (%miss (prim not %haveL))
+                              (%badL (prim or %short %miss))
+                              ((%p6 %bad6)
+                                (if %badL
+                                  (then (results %p1 %true))
+                                  (else
+                                    ((%c0 %lo) (prim bytes_at %tab %p1))
+                                    ((%c1 %hi) (prim bytes_at %tab %pL))
+                                    (%eight (const i64 8))
+                                    (%hs (prim shl %hi %eight))
+                                    (%nlen (prim bitor %lo %hs))
+                                    (%cp (prim add %pL %one))
+                                    (%end (prim add %cp %nlen))
+                                    (%short2 (prim lt %tlen %end))
+                                    ((%p7 %bad7)
+                                      (if %short2
+                                        (then (results %cp %true))
+                                        (else (results %end %false))))
+                                    (results %p7 %bad7))))
+                              (results %p6 %bad6))
+                            (else
+                              (%issum (prim eq %tag %six))
+                              ((%p8 %bad8)
+                                (if %issum
+                                  (then
+                                    ((%sok %sp) (call @s2_bslow %tab %p %one))
+                                    (%fail (prim not %sok))
+                                    (results %sp %fail))
+                                  (else (results %p1 %true))))
+                              (results %p8 %bad8))))
+                        (results %p5 %bad5))))
+                  (results %p4 %bad4))
+                (else (results %p %true))))
+            (%i3 (prim add %i %one))
+            (results %p3 %i3 %bad3))
+          (else (results %p %i %bad))))
+      (%more2 (prim lt %i2 %n))
+      (%live2 (prim not %bad2))
+      (%cont (prim and %more2 %live2))
+      (results %cont %p2 %i2 %bad2)))
+  (%ok (prim not %fbad))
+  (results %ok %fp))

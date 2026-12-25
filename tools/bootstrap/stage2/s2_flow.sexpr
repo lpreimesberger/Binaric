@@ -1,0 +1,12 @@
+; Acyclicity, hole degree, linearity, and unconsumed flags for one region.
+(program [] ((%blob bytes) (%contracts bytes) (%args bytes) (%results bytes) (%offs bytes) (%n i64) (%rend i64) (%hole i64) (%eff i64) (%nodes bytes) (%cache bytes)) -> (i64 i64 i64 i64)
+  (%zero (const i64 0))
+  (%kerr (call @s2_kahn %blob %offs %n %nodes))
+  (%kbad (prim lt %zero %kerr))
+  ((%err %holeo %unc %effo)
+    (if %kbad
+      (then (results %kerr %hole %zero %eff))
+      (else
+        ((%uerr %unc) (call @s2_uses %blob %contracts %args %results %offs %n %rend %nodes %cache))
+        (results %uerr %hole %unc %eff))))
+  (results %err %holeo %unc %effo))

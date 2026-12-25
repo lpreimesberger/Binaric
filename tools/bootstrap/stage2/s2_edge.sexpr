@@ -1,0 +1,68 @@
+(program [] ((%blob bytes) (%pos i64) (%nargs i64) (%ncount i64) (%dk i64) (%di i64) (%dp i64)) -> (i64 i64)
+  (%k1 (const i64 0))
+  ((%c2 %c3 %c4) (call @s1_u8 %blob %pos))
+  ((%c5 %c6 %c7) (call @s1_u32 %blob %c4))
+  ((%c8 %c9 %c10) (call @s1_u16 %blob %c7))
+  ((%c11 %c12 %c13) (call @s1_u8 %blob %c10))
+  ((%c14 %c15 %c16) (call @s1_u32 %blob %c13))
+  ((%c17 %c18 %c19) (call @s1_u16 %blob %c16))
+  (%p20 (prim and %c2 %c5))
+  (%p21 (prim and %c8 %c11))
+  (%p22 (prim and %c14 %c17))
+  (%p23 (prim and %p20 %p21))
+  (%p24 (prim and %p23 %p22))
+  ((%r25 %r26)
+    (if %p24
+      (then
+        (%p27 (prim eq %c12 %dk))
+        (%p28 (prim eq %c15 %di))
+        (%p29 (prim eq %c18 %dp))
+        (%p30 (prim and %p27 %p28))
+        (%p31 (prim and %p30 %p29))
+        ((%r32 %r33)
+          (if %p31
+            (then
+              (%p34 (prim eq %c3 %k1))
+              ((%r35 %r36)
+                (if %p34
+                  (then
+                    (%p37 (prim eq %c9 %k1))
+                    (%p38 (prim lt %c6 %nargs))
+                    (%p39 (prim and %p37 %p38))
+                    ((%r40 %r41)
+                      (if %p39
+                        (then
+                          (results %k1 %c19))
+                        (else
+                          (%k42 (const i64 17))
+                          (results %k42 %c19))))
+                    (results %r40 %r41))
+                  (else
+                    (%k43 (const i64 1))
+                    (%p44 (prim eq %c3 %k43))
+                    ((%r45 %r46)
+                      (if %p44
+                        (then
+                          (%p47 (prim lt %c6 %ncount))
+                          ((%r48 %r49)
+                            (if %p47
+                              (then
+                                (results %k1 %c19))
+                              (else
+                                (%k50 (const i64 17))
+                                (results %k50 %c19))))
+                          (results %r48 %r49))
+                        (else
+                          (%k51 (const i64 17))
+                          (results %k51 %c19))))
+                    (results %r45 %r46))))
+              (results %r35 %r36))
+            (else
+              (%k52 (const i64 17))
+              (results %k52 %c19))))
+        (results %r32 %r33))
+      (else
+        (%k53 (const i64 3))
+        (results %k53 %pos))))
+  (results %r25 %r26)
+)

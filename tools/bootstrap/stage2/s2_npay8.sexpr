@@ -1,0 +1,46 @@
+; Payload decode for node kinds 9 through 13.
+(program [] ((%blob bytes) (%p0 i64) (%contracts bytes) (%known i64) (%kind i64)) -> (i64 i64 i64 i64)
+  (%zero (const i64 0))
+  (%k9 (const i64 9))
+  (%is9 (prim eq %kind %k9))
+  ((%err %pend %kindout %kids)
+    (if %is9
+      (then
+        ((%e %p1 %id) (call @s2_str %blob %p0))
+        (%bad (prim lt %zero %e))
+        ((%err %pend %kindout %kids)
+          (if %bad
+            (then (results %e %p1 %kind %zero))
+            (else
+              (%one (const i64 1))
+              (%k1 (const i64 1))
+              ((%found %fat) (call @s2_find %contracts %zero %k1 %id %zero))
+              ((%err %pend %kindout %kids)
+                (if %found
+                  (then
+                    ((%pok %param %p2) (call @s1_u16 %blob %p1))
+                    ((%err %pend %kindout %kids)
+                      (if %pok
+                        (then (results %zero %p2 %kind %zero))
+                        (else
+                          (%e3 (const i64 3))
+                          (results %e3 %p1 %kind %zero))))
+                    (results %err %pend %kindout %kids))
+                  (else
+                    (%e15 (const i64 15))
+                    (results %e15 %p1 %kind %zero))))
+              (results %err %pend %kindout %kids))))
+        (results %err %pend %kindout %kids))
+      (else
+        (%k10 (const i64 10))
+        (%is10 (prim eq %kind %k10))
+        ((%err %pend %kindout %kids)
+          (if %is10
+            (then
+              ((%e %p1 %n) (call @s2_types %blob %p0))
+              (results %e %p1 %kind %zero))
+            (else
+              ((%err %pend %kindout %kids) (call @s2_npay9 %blob %p0 %contracts %known %kind))
+              (results %err %pend %kindout %kids))))
+        (results %err %pend %kindout %kids))))
+  (results %err %pend %kindout %kids))

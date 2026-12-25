@@ -1,0 +1,65 @@
+; True when record at %a is lexicographically greater than record at %b.
+(program [] ((%recs bytes) (%a i64) (%b i64)) -> (bool)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%four (const i64 4))
+  (%la (call @s2_at %recs %a))
+  (%lb (call @s2_at %recs %b))
+  (%pa (prim add %a %four))
+  (%pb (prim add %b %four))
+  (%ashort (prim lt %la %lb))
+  ((%n)
+    (if %ashort
+      (then (results %la))
+      (else (results %lb))))
+  ((%fi %ford)
+    (theta ((%i i64 %zero) (%ord i64 %zero))
+      (%more (prim lt %i %n))
+      (%same (prim eq %ord %zero))
+      (%go (prim and %more %same))
+      ((%i2 %o2)
+        (if %go
+          (then
+            (%ia (prim add %pa %i))
+            (%ib (prim add %pb %i))
+            ((%oka %ba) (prim bytes_at %recs %ia))
+            ((%okb %bb) (prim bytes_at %recs %ib))
+            (%agt (prim lt %bb %ba))
+            (%alt (prim lt %ba %bb))
+            ((%ord2)
+              (if %agt
+                (then (results %one))
+                (else
+                  ((%ord3)
+                    (if %alt
+                      (then (results %two))
+                      (else (results %zero))))
+                  (results %ord3))))
+            (%i3 (prim add %i %one))
+            (results %i3 %ord2))
+          (else (results %i %ord))))
+      (%more2 (prim lt %i2 %n))
+      (%same2 (prim eq %o2 %zero))
+      (%cont (prim and %more2 %same2))
+      (results %cont %i2 %o2)))
+  (%gt (prim eq %ford %one))
+  ((%ans)
+    (if %gt
+      (then
+        (%t (const bool true))
+        (results %t))
+      (else
+        (%same (prim eq %ford %zero))
+        (%along (prim lt %lb %la))
+        (%tie (prim and %same %along))
+        ((%ans2)
+          (if %tie
+            (then
+              (%t (const bool true))
+              (results %t))
+            (else
+              (%f (const bool false))
+              (results %f))))
+        (results %ans2))))
+  (results %ans))

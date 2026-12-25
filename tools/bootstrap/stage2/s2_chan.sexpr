@@ -1,0 +1,209 @@
+; Canonical input and output slices for a typed-channel op.
+(program [] ((%op i64) (%w0 i64) (%w1 i64) (%msg bytes)) -> (bytes bytes)
+  (%zero (const i64 0))
+  (%txh (const bytes #x"080d"))
+  (%rxh (const bytes #x"080e"))
+  (%tx (prim bytes_concat %txh %msg))
+  (%rx (prim bytes_concat %rxh %msg))
+  (%sched (const bytes #x"0315"))
+  (%mono (const bytes #x"0305"))
+  (%stdin (const bytes #x"0306"))
+  (%i64 (const bytes #x"00"))
+  (%bool (const bytes #x"01"))
+  (%bts (const bytes #x"04"))
+  (%sh (const i64 8))
+  (%p0 (prim bytes_of_u8 %w1))
+  (%hiw (prim shr_u %w1 %sh))
+  (%p1 (prim bytes_of_u8 %hiw))
+  (%pinh (const bytes #x"0602"))
+  (%pin0 (prim bytes_concat %pinh %p0))
+  (%pin (prim bytes_concat %pin0 %p1))
+  (%touchh (const bytes #x"0608"))
+  (%touch0 (prim bytes_concat %touchh %p0))
+  (%touch (prim bytes_concat %touch0 %p1))
+  ((%lin %lend) (call @s2_lin %msg %zero))
+  ; hand_sum(cap or msg): Sum[(), (T, I64)]
+  (%sumh (const bytes #x"05020000000000000002000000"))
+  (%handtx0 (prim bytes_concat %sumh %tx))
+  (%handtx (prim bytes_concat %handtx0 %i64))
+  (%handmsg0 (prim bytes_concat %sumh %msg))
+  (%handmsg (prim bytes_concat %handmsg0 %i64))
+  ; chan_new outs: sched, Sum[(tx, rx), (i64)]
+  (%newh (const bytes #x"050200000002000000"))
+  (%new0 (prim bytes_concat %newh %tx))
+  (%new1 (prim bytes_concat %new0 %rx))
+  (%new2 (const bytes #x"0100000000"))
+  (%newsum (prim bytes_concat %new1 %new2))
+  (%duph (const bytes #x"050200000001000000"))
+  (%dupt0 (prim bytes_concat %duph %tx))
+  (%dupt1 (const bytes #x"0100000000"))
+  (%dupts (prim bytes_concat %dupt0 %dupt1))
+  (%dupr0 (prim bytes_concat %duph %rx))
+  (%duprs (prim bytes_concat %dupr0 %dupt1))
+  (%recvh (const bytes #x"050200000001000000"))
+  (%recvl0 (prim bytes_concat %recvh %msg))
+  (%recvl1 (const bytes #x"0100000000"))
+  (%recvls (prim bytes_concat %recvl0 %recvl1))
+  (%k0 (const i64 0))
+  (%k1 (const i64 1))
+  (%k2 (const i64 2))
+  (%k3 (const i64 3))
+  (%k4 (const i64 4))
+  (%k5 (const i64 5))
+  (%k6 (const i64 6))
+  (%k7 (const i64 7))
+  (%k8 (const i64 8))
+  (%k9 (const i64 9))
+  (%k10 (const i64 10))
+  (%k11 (const i64 11))
+  (%is0 (prim eq %op %k0))
+  ((%ins %outs)
+    (if %is0
+      (then
+        (%inb (prim bytes_concat %sched %sched))
+        (%ins (call @s2_pack %k1 %sched))
+        (%outb0 (prim bytes_concat %sched %newsum))
+        (%outs (call @s2_pack %k2 %outb0))
+        (results %ins %outs))
+      (else
+        (%is1 (prim eq %op %k1))
+        ((%ins %outs)
+          (if %is1
+            (then
+              (%ins (call @s2_pack %k1 %tx))
+              (%ob (prim bytes_concat %tx %dupts))
+              (%outs (call @s2_pack %k2 %ob))
+              (results %ins %outs))
+            (else
+              (%is2 (prim eq %op %k2))
+              ((%ins %outs)
+                (if %is2
+                  (then
+                    (%ins (call @s2_pack %k1 %rx))
+                    (%ob (prim bytes_concat %rx %duprs))
+                    (%outs (call @s2_pack %k2 %ob))
+                    (results %ins %outs))
+                  (else
+                    (%is3 (prim eq %op %k3))
+                    ((%ins %outs)
+                      (if %is3
+                        (then
+                          (%ib (prim bytes_concat %tx %msg))
+                          (%ins (call @s2_pack %k2 %ib))
+                          ((%outs)
+                            (if %lin
+                              (then
+                                (%ob (prim bytes_concat %tx %handmsg))
+                                (%outs (call @s2_pack %k2 %ob))
+                                (results %outs))
+                              (else
+                                (%ob0 (prim bytes_concat %tx %bool))
+                                (%ob1 (prim bytes_concat %ob0 %i64))
+                                (%outs (call @s2_pack %k3 %ob1))
+                                (results %outs))))
+                          (results %ins %outs))
+                        (else
+                          (%is4 (prim eq %op %k4))
+                          ((%ins %outs)
+                            (if %is4
+                              (then
+                                (%ins (call @s2_pack %k1 %rx))
+                                ((%outs)
+                                  (if %lin
+                                    (then
+                                      (%ob (prim bytes_concat %rx %recvls))
+                                      (%outs (call @s2_pack %k2 %ob))
+                                      (results %outs))
+                                    (else
+                                      (%ob0 (prim bytes_concat %rx %bool))
+                                      (%ob1 (prim bytes_concat %ob0 %msg))
+                                      (%ob2 (prim bytes_concat %ob1 %i64))
+                                      (%outs (call @s2_pack %k4 %ob2))
+                                      (results %outs))))
+                                (results %ins %outs))
+                              (else
+                                (%is5 (prim eq %op %k5))
+                                ((%ins %outs)
+                                  (if %is5
+                                    (then
+                                      (%ins (call @s2_pack %k1 %tx))
+                                      (%outs (call @s2_pack %k1 %handtx))
+                                      (results %ins %outs))
+                                    (else
+                                      (%is6 (prim eq %op %k6))
+                                      ((%ins %outs)
+                                        (if %is6
+                                          (then
+                                            (%ins (call @s2_pack %k1 %rx))
+                                            (%handrx0 (prim bytes_concat %sumh %rx))
+                                            (%handrx (prim bytes_concat %handrx0 %i64))
+                                            (%outs (call @s2_pack %k1 %handrx))
+                                            (results %ins %outs))
+                                          (else
+                                            (%is7 (prim eq %op %k7))
+                                            ((%ins %outs)
+                                              (if %is7
+                                                (then
+                                                  (%ib0 (prim bytes_concat %mono %i64))
+                                                  (%ib1 (prim bytes_concat %ib0 %tx))
+                                                  (%ins (call @s2_pack %k3 %ib1))
+                                                  (%ob (prim bytes_concat %mono %handtx))
+                                                  (%outs (call @s2_pack %k2 %ob))
+                                                  (results %ins %outs))
+                                                (else
+                                                  (%is8 (prim eq %op %k8))
+                                                  ((%ins %outs)
+                                                    (if %is8
+                                                      (then
+                                                        (%ib0 (prim bytes_concat %pin %i64))
+                                                        (%ib1 (prim bytes_concat %ib0 %tx))
+                                                        (%ins (call @s2_pack %k3 %ib1))
+                                                        (%ob (prim bytes_concat %pin %handtx))
+                                                        (%outs (call @s2_pack %k2 %ob))
+                                                        (results %ins %outs))
+                                                      (else
+                                                        (%is9 (prim eq %op %k9))
+                                                        ((%ins %outs)
+                                                          (if %is9
+                                                            (then
+                                                              (%ib (prim bytes_concat %touch %tx))
+                                                              (%ins (call @s2_pack %k2 %ib))
+                                                              (%ob (prim bytes_concat %touch %handtx))
+                                                              (%outs (call @s2_pack %k2 %ob))
+                                                              (results %ins %outs))
+                                                            (else
+                                                              (%is10 (prim eq %op %k10))
+                                                              ((%ins %outs)
+                                                                (if %is10
+                                                                  (then
+                                                                    (%ib (prim bytes_concat %stdin %tx))
+                                                                    (%ins (call @s2_pack %k2 %ib))
+                                                                    (%ob (prim bytes_concat %stdin %handtx))
+                                                                    (%outs (call @s2_pack %k2 %ob))
+                                                                    (results %ins %outs))
+                                                                  (else
+                                                                    (%ibtx (prim eq %op %k11))
+                                                                    ((%ins %outs)
+                                                                      (if %ibtx
+                                                                        (then
+                                                                          (%ins (call @s2_pack %k1 %tx))
+                                                                          (%ob (prim bytes_concat %bool %i64))
+                                                                          (%outs (call @s2_pack %k2 %ob))
+                                                                          (results %ins %outs))
+                                                                        (else
+                                                                          (%ins (call @s2_pack %k1 %rx))
+                                                                          (%ob (prim bytes_concat %bool %i64))
+                                                                          (%outs (call @s2_pack %k2 %ob))
+                                                                          (results %ins %outs))))
+                                                                    (results %ins %outs))))
+                                                              (results %ins %outs))))
+                                                        (results %ins %outs))))
+                                                  (results %ins %outs))))
+                                            (results %ins %outs))))
+                                      (results %ins %outs))))
+                                (results %ins %outs))))
+                          (results %ins %outs))))
+                    (results %ins %outs))))
+              (results %ins %outs))))
+        (results %ins %outs))))
+  (results %ins %outs))

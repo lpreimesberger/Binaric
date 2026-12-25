@@ -1,0 +1,8 @@
+; True when two type slices have the same capability multiset.
+(program [] ((%a bytes) (%b bytes)) -> (bool)
+  (%ca0 (call @s2_caps %a))
+  (%cb0 (call @s2_caps %b))
+  (%ca (call @s2_sort %ca0))
+  (%cb (call @s2_sort %cb0))
+  (%eq (prim bytes_eq %ca %cb))
+  (results %eq))

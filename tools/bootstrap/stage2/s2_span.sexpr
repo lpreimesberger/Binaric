@@ -1,0 +1,50 @@
+; End offset of the region that starts at %pos. Starts are strictly increasing. Returns -1 if missing.
+(program [] ((%starts bytes) (%ends bytes) (%pos i64)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%four (const i64 4))
+  (%slen (prim bytes_len %starts))
+  ((%dok %n) (prim div_u %slen %four))
+  (%miss (const i64 -1))
+  ((%flo %fhi %fat)
+    (theta ((%lo i64 %zero) (%hi i64 %n) (%at i64 %miss))
+      (%more (prim lt %lo %hi))
+      (%none (prim lt %at %zero))
+      (%go (prim and %more %none))
+      ((%lo2 %hi2 %at2)
+        (if %go
+          (then
+            (%span (prim sub %hi %lo))
+            (%two (const i64 2))
+            ((%dok2 %half) (prim div_u %span %two))
+            (%mid (prim add %lo %half))
+            (%off (prim mul %mid %four))
+            (%st (call @s2_at %starts %off))
+            (%hit (prim eq %st %pos))
+            ((%lo3 %hi3 %at3)
+              (if %hit
+                (then (results %lo %hi %mid))
+                (else
+                  (%less (prim lt %st %pos))
+                  ((%lo4 %hi4 %at4)
+                    (if %less
+                      (then
+                        (%lo5 (prim add %mid %one))
+                        (results %lo5 %hi %at))
+                      (else (results %lo %mid %at))))
+                  (results %lo4 %hi4 %at4))))
+            (results %lo3 %hi3 %at3))
+          (else (results %lo %hi %at))))
+      (%more2 (prim lt %lo2 %hi2))
+      (%none2 (prim lt %at2 %zero))
+      (%cont (prim and %more2 %none2))
+      (results %cont %lo2 %hi2 %at2)))
+  (%bad (prim lt %fat %zero))
+  ((%out)
+    (if %bad
+      (then (results %miss))
+      (else
+        (%off (prim mul %fat %four))
+        (%end (call @s2_at %ends %off))
+        (results %end))))
+  (results %out))

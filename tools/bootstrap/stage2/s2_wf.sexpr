@@ -1,0 +1,55 @@
+; Well-formedness of one canonical type. %ban rejects Buf. Returns (err, end).
+(program [] ((%b bytes) (%pos i64) (%ban i64)) -> (i64 i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%three (const i64 3))
+  (%four (const i64 4))
+  (%six (const i64 6))
+  (%seven (const i64 7))
+  ((%aok %tag) (prim bytes_at %b %pos))
+  (%is0 (prim eq %tag %zero))
+  (%is1 (prim eq %tag %one))
+  (%is2 (prim eq %tag %two))
+  (%is4 (prim eq %tag %four))
+  (%l01 (prim or %is0 %is1))
+  (%l24 (prim or %is2 %is4))
+  (%plain (prim or %l01 %l24))
+  ((%err %end)
+    (if %plain
+      (then
+        (%e (prim add %pos %one))
+        (results %zero %e))
+      (else
+        (%is7 (prim eq %tag %seven))
+        ((%err2 %end2)
+          (if %is7
+            (then
+              (%banned (prim lt %zero %ban))
+              (%e (prim add %pos %one))
+              ((%errb)
+                (if %banned
+                  (then
+                    (%e20 (const i64 20))
+                    (results %e20))
+                  (else (results %zero))))
+              (results %errb %e))
+            (else
+              (%is3 (prim eq %tag %three))
+              ((%err3 %end3)
+                (if %is3
+                  (then
+                    (%e (prim add %pos %two))
+                    (results %zero %e))
+                  (else
+                    (%is6 (prim eq %tag %six))
+                    ((%err4 %end4)
+                      (if %is6
+                        (then
+                          (%e (prim add %pos %four))
+                          (results %zero %e))
+                        (else ((%e %n) (call @s2_wfslow %b %pos %ban)) (results %e %n))))
+                    (results %err4 %end4))))
+              (results %err3 %end3))))
+        (results %err2 %end2))))
+  (results %err %end))

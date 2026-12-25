@@ -1,0 +1,713 @@
+; Translate a BCT1 cap name to canonical cap bytes. %rw < 0 keeps the parsed instance.
+(program [] ((%name bytes) (%rw i64)) -> (bool bytes)
+  (%false (const bool false))
+  (%true (const bool true))
+  (%empty (const bytes #x""))
+  (%zero (const i64 0))
+  (%w0 (const bytes #x"7374646f7574"))
+  (%e0 (prim bytes_eq %name %w0))
+  ((%h0 %o0)
+    (if %e0
+      (then
+        (%by0 (const bytes #x"0300"))
+        (results %true %by0))
+      (else
+        (results %false %empty))))
+  (%w1 (const bytes #x"6b76"))
+  (%e1 (prim bytes_eq %name %w1))
+  ((%h1 %o1)
+    (if %e1
+      (then
+        (%by1 (const bytes #x"0301"))
+        (results %true %by1))
+      (else
+        (results %h0 %o0))))
+  (%w2 (const bytes #x"736563726574"))
+  (%e2 (prim bytes_eq %name %w2))
+  ((%h2 %o2)
+    (if %e2
+      (then
+        (%by2 (const bytes #x"0302"))
+        (results %true %by2))
+      (else
+        (results %h1 %o1))))
+  (%w3 (const bytes #x"636c6f636b"))
+  (%e3 (prim bytes_eq %name %w3))
+  ((%h3 %o3)
+    (if %e3
+      (then
+        (%by3 (const bytes #x"0303"))
+        (results %true %by3))
+      (else
+        (results %h2 %o2))))
+  (%w4 (const bytes #x"68747470"))
+  (%e4 (prim bytes_eq %name %w4))
+  ((%h4 %o4)
+    (if %e4
+      (then
+        (%by4 (const bytes #x"0304"))
+        (results %true %by4))
+      (else
+        (results %h3 %o3))))
+  (%w5 (const bytes #x"6d6f6e6f"))
+  (%e5 (prim bytes_eq %name %w5))
+  ((%h5 %o5)
+    (if %e5
+      (then
+        (%by5 (const bytes #x"0305"))
+        (results %true %by5))
+      (else
+        (results %h4 %o4))))
+  (%w6 (const bytes #x"737464696e"))
+  (%e6 (prim bytes_eq %name %w6))
+  ((%h6 %o6)
+    (if %e6
+      (then
+        (%by6 (const bytes #x"0306"))
+        (results %true %by6))
+      (else
+        (results %h5 %o5))))
+  (%w7 (const bytes #x"737464657272"))
+  (%e7 (prim bytes_eq %name %w7))
+  ((%h7 %o7)
+    (if %e7
+      (then
+        (%by7 (const bytes #x"0307"))
+        (results %true %by7))
+      (else
+        (results %h6 %o6))))
+  (%w8 (const bytes #x"6c6f67"))
+  (%e8 (prim bytes_eq %name %w8))
+  ((%h8 %o8)
+    (if %e8
+      (then
+        (%by8 (const bytes #x"0308"))
+        (results %true %by8))
+      (else
+        (results %h7 %o7))))
+  (%w9 (const bytes #x"66735f726f6f74"))
+  (%e9 (prim bytes_eq %name %w9))
+  ((%h9 %o9)
+    (if %e9
+      (then
+        (%by9 (const bytes #x"0309"))
+        (results %true %by9))
+      (else
+        (results %h8 %o8))))
+  (%w10 (const bytes #x"66696c65"))
+  (%e10 (prim bytes_eq %name %w10))
+  ((%h10 %o10)
+    (if %e10
+      (then
+        (%by10 (const bytes #x"030a"))
+        (results %true %by10))
+      (else
+        (results %h9 %o9))))
+  (%w11 (const bytes #x"646e73"))
+  (%e11 (prim bytes_eq %name %w11))
+  ((%h11 %o11)
+    (if %e11
+      (then
+        (%by11 (const bytes #x"030b"))
+        (results %true %by11))
+      (else
+        (results %h10 %o10))))
+  (%w12 (const bytes #x"6e6574"))
+  (%e12 (prim bytes_eq %name %w12))
+  ((%h12 %o12)
+    (if %e12
+      (then
+        (%by12 (const bytes #x"030c"))
+        (results %true %by12))
+      (else
+        (results %h11 %o11))))
+  (%w13 (const bytes #x"6e65745f73636f706564"))
+  (%e13 (prim bytes_eq %name %w13))
+  ((%h13 %o13)
+    (if %e13
+      (then
+        (%by13 (const bytes #x"030d"))
+        (results %true %by13))
+      (else
+        (results %h12 %o12))))
+  (%w14 (const bytes #x"636f6e6e"))
+  (%e14 (prim bytes_eq %name %w14))
+  ((%h14 %o14)
+    (if %e14
+      (then
+        (%by14 (const bytes #x"030e"))
+        (results %true %by14))
+      (else
+        (results %h13 %o13))))
+  (%w15 (const bytes #x"6c697374656e6572"))
+  (%e15 (prim bytes_eq %name %w15))
+  ((%h15 %o15)
+    (if %e15
+      (then
+        (%by15 (const bytes #x"030f"))
+        (results %true %by15))
+      (else
+        (results %h14 %o14))))
+  (%w16 (const bytes #x"7075626c69635f726e67"))
+  (%e16 (prim bytes_eq %name %w16))
+  ((%h16 %o16)
+    (if %e16
+      (then
+        (%by16 (const bytes #x"0310"))
+        (results %true %by16))
+      (else
+        (results %h15 %o15))))
+  (%w17 (const bytes #x"6b65795f726e67"))
+  (%e17 (prim bytes_eq %name %w17))
+  ((%h17 %o17)
+    (if %e17
+      (then
+        (%by17 (const bytes #x"0311"))
+        (results %true %by17))
+      (else
+        (results %h16 %o16))))
+  (%w18 (const bytes #x"6e6f6e63655f636f756e746572"))
+  (%e18 (prim bytes_eq %name %w18))
+  ((%h18 %o18)
+    (if %e18
+      (then
+        (%by18 (const bytes #x"0312"))
+        (results %true %by18))
+      (else
+        (results %h17 %o17))))
+  (%w19 (const bytes #x"6f7461"))
+  (%e19 (prim bytes_eq %name %w19))
+  ((%h19 %o19)
+    (if %e19
+      (then
+        (%by19 (const bytes #x"0313"))
+        (results %true %by19))
+      (else
+        (results %h18 %o18))))
+  (%w20 (const bytes #x"746c73"))
+  (%e20 (prim bytes_eq %name %w20))
+  ((%h20 %o20)
+    (if %e20
+      (then
+        (%by20 (const bytes #x"0314"))
+        (results %true %by20))
+      (else
+        (results %h19 %o19))))
+  (%w21 (const bytes #x"7363686564"))
+  (%e21 (prim bytes_eq %name %w21))
+  ((%h21 %o21)
+    (if %e21
+      (then
+        (%by21 (const bytes #x"0315"))
+        (results %true %by21))
+      (else
+        (results %h20 %o20))))
+  (%w22 (const bytes #x"7478"))
+  (%e22 (prim bytes_eq %name %w22))
+  ((%h22 %o22)
+    (if %e22
+      (then
+        (%by22 (const bytes #x"0316"))
+        (results %true %by22))
+      (else
+        (results %h21 %o21))))
+  (%w23 (const bytes #x"7278"))
+  (%e23 (prim bytes_eq %name %w23))
+  ((%h23 %o23)
+    (if %e23
+      (then
+        (%by23 (const bytes #x"0317"))
+        (results %true %by23))
+      (else
+        (results %h22 %o22))))
+  (%w24 (const bytes #x"656e76"))
+  (%e24 (prim bytes_eq %name %w24))
+  ((%h24 %o24)
+    (if %e24
+      (then
+        (%by24 (const bytes #x"0318"))
+        (results %true %by24))
+      (else
+        (results %h23 %o23))))
+  (%w25 (const bytes #x"70726f63"))
+  (%e25 (prim bytes_eq %name %w25))
+  ((%h25 %o25)
+    (if %e25
+      (then
+        (%by25 (const bytes #x"0319"))
+        (results %true %by25))
+      (else
+        (results %h24 %o24))))
+  (%w26 (const bytes #x"6368696c64"))
+  (%e26 (prim bytes_eq %name %w26))
+  ((%h26 %o26)
+    (if %e26
+      (then
+        (%by26 (const bytes #x"031a"))
+        (results %true %by26))
+      (else
+        (results %h25 %o25))))
+  (%w27 (const bytes #x"61726773"))
+  (%e27 (prim bytes_eq %name %w27))
+  ((%h27 %o27)
+    (if %e27
+      (then
+        (%by27 (const bytes #x"031b"))
+        (results %true %by27))
+      (else
+        (results %h26 %o26))))
+  (%w28 (const bytes #x"6b657973746f7265"))
+  (%e28 (prim bytes_eq %name %w28))
+  ((%h28 %o28)
+    (if %e28
+      (then
+        (%by28 (const bytes #x"031c"))
+        (results %true %by28))
+      (else
+        (results %h27 %o27))))
+  (%w29 (const bytes #x"77696e646f77"))
+  (%e29 (prim bytes_eq %name %w29))
+  ((%h29 %o29)
+    (if %e29
+      (then
+        (%by29 (const bytes #x"031d"))
+        (results %true %by29))
+      (else
+        (results %h28 %o28))))
+  (%w30 (const bytes #x"636c6970626f617264"))
+  (%e30 (prim bytes_eq %name %w30))
+  ((%h30 %o30)
+    (if %e30
+      (then
+        (%by30 (const bytes #x"031e"))
+        (results %true %by30))
+      (else
+        (results %h29 %o29))))
+  (%w31 (const bytes #x"7472757374"))
+  (%e31 (prim bytes_eq %name %w31))
+  ((%h31 %o31)
+    (if %e31
+      (then
+        (%by31 (const bytes #x"031f"))
+        (results %true %by31))
+      (else
+        (results %h30 %o30))))
+  (%w32 (const bytes #x"6b65793a6d6c5f6473615f3837"))
+  (%e32 (prim bytes_eq %name %w32))
+  ((%h32 %o32)
+    (if %e32
+      (then
+        (%by32 (const bytes #x"06010000"))
+        (results %true %by32))
+      (else
+        (results %h31 %o31))))
+  (%w33 (const bytes #x"6b65793a65643235353139"))
+  (%e33 (prim bytes_eq %name %w33))
+  ((%h33 %o33)
+    (if %e33
+      (then
+        (%by33 (const bytes #x"06010100"))
+        (results %true %by33))
+      (else
+        (results %h32 %o32))))
+  (%w34 (const bytes #x"6b65793a6165735f3235365f67636d"))
+  (%e34 (prim bytes_eq %name %w34))
+  ((%h34 %o34)
+    (if %e34
+      (then
+        (%by34 (const bytes #x"06010200"))
+        (results %true %by34))
+      (else
+        (results %h33 %o33))))
+  (%w35 (const bytes #x"6b65793a686d61635f736861323536"))
+  (%e35 (prim bytes_eq %name %w35))
+  ((%h35 %o35)
+    (if %e35
+      (then
+        (%by35 (const bytes #x"06010300"))
+        (results %true %by35))
+      (else
+        (results %h34 %o34))))
+  (%w36 (const bytes #x"6b65793a686d61635f736861333834"))
+  (%e36 (prim bytes_eq %name %w36))
+  ((%h36 %o36)
+    (if %e36
+      (then
+        (%by36 (const bytes #x"06010400"))
+        (results %true %by36))
+      (else
+        (results %h35 %o35))))
+  (%w37 (const bytes #x"6b65793a686d61635f736861353132"))
+  (%e37 (prim bytes_eq %name %w37))
+  ((%h37 %o37)
+    (if %e37
+      (then
+        (%by37 (const bytes #x"06010500"))
+        (results %true %by37))
+      (else
+        (results %h36 %o36))))
+  (%w38 (const bytes #x"6b65793a6d6c5f6b656d5f31303234"))
+  (%e38 (prim bytes_eq %name %w38))
+  ((%h38 %o38)
+    (if %e38
+      (then
+        (%by38 (const bytes #x"06010600"))
+        (results %true %by38))
+      (else
+        (results %h37 %o37))))
+  (%w39 (const bytes #x"6b65793a6b64665f736563726574"))
+  (%e39 (prim bytes_eq %name %w39))
+  ((%h39 %o39)
+    (if %e39
+      (then
+        (%by39 (const bytes #x"06010700"))
+        (results %true %by39))
+      (else
+        (results %h38 %o38))))
+  (%w40 (const bytes #x"6b65793a65636473615f70333834"))
+  (%e40 (prim bytes_eq %name %w40))
+  ((%h40 %o40)
+    (if %e40
+      (then
+        (%by40 (const bytes #x"06010800"))
+        (results %true %by40))
+      (else
+        (results %h39 %o39))))
+  (%w41 (const bytes #x"74783a636f6e6e"))
+  (%e41 (prim bytes_eq %name %w41))
+  ((%h41 %o41)
+    (if %e41
+      (then
+        (%by41 (const bytes #x"060b0e00"))
+        (results %true %by41))
+      (else
+        (results %h40 %o40))))
+  (%w42 (const bytes #x"74783a6c697374656e6572"))
+  (%e42 (prim bytes_eq %name %w42))
+  ((%h42 %o42)
+    (if %e42
+      (then
+        (%by42 (const bytes #x"060b0f00"))
+        (results %true %by42))
+      (else
+        (results %h41 %o41))))
+  (%w43 (const bytes #x"74783a66696c65"))
+  (%e43 (prim bytes_eq %name %w43))
+  ((%h43 %o43)
+    (if %e43
+      (then
+        (%by43 (const bytes #x"060b0a00"))
+        (results %true %by43))
+      (else
+        (results %h42 %o42))))
+  (%w44 (const bytes #x"74783a6368696c64"))
+  (%e44 (prim bytes_eq %name %w44))
+  ((%h44 %o44)
+    (if %e44
+      (then
+        (%by44 (const bytes #x"060b1a00"))
+        (results %true %by44))
+      (else
+        (results %h43 %o43))))
+  (%w45 (const bytes #x"74783a7478"))
+  (%e45 (prim bytes_eq %name %w45))
+  ((%h45 %o45)
+    (if %e45
+      (then
+        (%by45 (const bytes #x"060b1600"))
+        (results %true %by45))
+      (else
+        (results %h44 %o44))))
+  (%w46 (const bytes #x"74783a7278"))
+  (%e46 (prim bytes_eq %name %w46))
+  ((%h46 %o46)
+    (if %e46
+      (then
+        (%by46 (const bytes #x"060b1700"))
+        (results %true %by46))
+      (else
+        (results %h45 %o45))))
+  (%w47 (const bytes #x"72783a636f6e6e"))
+  (%e47 (prim bytes_eq %name %w47))
+  ((%h47 %o47)
+    (if %e47
+      (then
+        (%by47 (const bytes #x"060c0e00"))
+        (results %true %by47))
+      (else
+        (results %h46 %o46))))
+  (%w48 (const bytes #x"72783a6c697374656e6572"))
+  (%e48 (prim bytes_eq %name %w48))
+  ((%h48 %o48)
+    (if %e48
+      (then
+        (%by48 (const bytes #x"060c0f00"))
+        (results %true %by48))
+      (else
+        (results %h47 %o47))))
+  (%w49 (const bytes #x"72783a66696c65"))
+  (%e49 (prim bytes_eq %name %w49))
+  ((%h49 %o49)
+    (if %e49
+      (then
+        (%by49 (const bytes #x"060c0a00"))
+        (results %true %by49))
+      (else
+        (results %h48 %o48))))
+  (%w50 (const bytes #x"72783a6368696c64"))
+  (%e50 (prim bytes_eq %name %w50))
+  ((%h50 %o50)
+    (if %e50
+      (then
+        (%by50 (const bytes #x"060c1a00"))
+        (results %true %by50))
+      (else
+        (results %h49 %o49))))
+  (%w51 (const bytes #x"72783a7478"))
+  (%e51 (prim bytes_eq %name %w51))
+  ((%h51 %o51)
+    (if %e51
+      (then
+        (%by51 (const bytes #x"060c1600"))
+        (results %true %by51))
+      (else
+        (results %h50 %o50))))
+  (%w52 (const bytes #x"72783a7278"))
+  (%e52 (prim bytes_eq %name %w52))
+  ((%h52 %o52)
+    (if %e52
+      (then
+        (%by52 (const bytes #x"060c1700"))
+        (results %true %by52))
+      (else
+        (results %h51 %o51))))
+  ((%ok %out)
+    (if %h52
+      (then
+        (results %true %o52))
+      (else
+        (%nlen (prim bytes_len %name))
+        (%colon (const i64 58))
+        ((%cpos %found)
+          (theta ((%i i64 %zero) (%hitc bool %false))
+            (%more (prim lt %i %nlen))
+            (%miss (prim not %hitc))
+            (%go (prim and %more %miss))
+            ((%i2 %h2)
+              (if %go
+                (then
+                  ((%okb %by) (prim bytes_at %name %i))
+                  (%isc (prim eq %by %colon))
+                  ((%n %h)
+                    (if %isc
+                      (then (results %i %true))
+                      (else
+                        (%one (const i64 1))
+                        (%j (prim add %i %one))
+                        (results %j %false))))
+                  (results %n %h))
+                (else (results %i %hitc))))
+            (%more2 (prim lt %i2 %nlen))
+            (%miss2 (prim not %h2))
+            (%cont (prim and %more2 %miss2))
+            (results %cont %i2 %h2)))
+        ((%ok %out)
+          (if %found
+            (then
+              ((%fok %fam) (prim bytes_slice %name %zero %cpos))
+              (%one (const i64 1))
+              (%istart (prim add %cpos %one))
+              (%ilen (prim sub %nlen %istart))
+              ((%pok %instb) (prim bytes_slice %name %istart %ilen))
+              ((%inst %digits)
+                (theta ((%v i64 %zero) (%k i64 %zero))
+                  (%more (prim lt %k %ilen))
+                  ((%v2 %k2)
+                    (if %more
+                      (then
+                        ((%okd %d) (prim bytes_at %instb %k))
+                        (%zeroch (const i64 48))
+                        (%nine (const i64 57))
+                        (%lo (prim lt %d %zeroch))
+                        (%hi (prim lt %nine %d))
+                        (%bad (prim or %lo %hi))
+                        ((%nv)
+                          (if %bad
+                            (then (results %v))
+                            (else
+                              (%ten (const i64 10))
+                              (%mul (prim mul %v %ten))
+                              (%dig (prim sub %d %zeroch))
+                              (%sum (prim add %mul %dig))
+                              (results %sum))))
+                        (%k3 (prim add %k %one))
+                        (results %nv %k3))
+                      (else (results %v %k))))
+                  (%cont (prim lt %k2 %ilen))
+                  (results %cont %v2 %k2)))
+              (%rwpos (prim lt %zero %rw))
+              (%rwz (prim eq %rw %zero))
+              (%use (prim or %rwpos %rwz))
+              ((%inst2)
+                (if %use
+                  (then (results %rw))
+                  (else (results %inst))))
+              (%fam2 (const i64 2))
+              (%hw0 (const bytes #x"70696e"))
+              (%he0 (prim bytes_eq %fam %hw0))
+              ((%hh0 %ho0)
+                (if %he0
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"02"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %false %empty))))
+              (%hw1 (const bytes #x"70776d"))
+              (%he1 (prim bytes_eq %fam %hw1))
+              ((%hh1 %ho1)
+                (if %he1
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"03"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh0 %ho0))))
+              (%hw2 (const bytes #x"693263"))
+              (%he2 (prim bytes_eq %fam %hw2))
+              ((%hh2 %ho2)
+                (if %he2
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"04"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh1 %ho1))))
+              (%hw3 (const bytes #x"737069"))
+              (%he3 (prim bytes_eq %fam %hw3))
+              ((%hh3 %ho3)
+                (if %he3
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"05"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh2 %ho2))))
+              (%hw4 (const bytes #x"617564696f"))
+              (%he4 (prim bytes_eq %fam %hw4))
+              ((%hh4 %ho4)
+                (if %he4
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"06"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh3 %ho3))))
+              (%hw5 (const bytes #x"6c6564"))
+              (%he5 (prim bytes_eq %fam %hw5))
+              ((%hh5 %ho5)
+                (if %he5
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"07"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh4 %ho4))))
+              (%hw6 (const bytes #x"746f756368"))
+              (%he6 (prim bytes_eq %fam %hw6))
+              ((%hh6 %ho6)
+                (if %he6
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"08"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh5 %ho5))))
+              (%hw7 (const bytes #x"646973706c6179"))
+              (%he7 (prim bytes_eq %fam %hw7))
+              ((%hh7 %ho7)
+                (if %he7
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"09"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh6 %ho6))))
+              (%hw8 (const bytes #x"646972"))
+              (%he8 (prim bytes_eq %fam %hw8))
+              ((%hh8 %ho8)
+                (if %he8
+                  (then
+                    (%tag (const bytes #x"06"))
+                    (%fb (const bytes #x"0a"))
+                    (%b0 (prim bytes_of_u8 %inst2))
+                    (%sh (const i64 8))
+                    (%hi (prim shr_u %inst2 %sh))
+                    (%b1 (prim bytes_of_u8 %hi))
+                    (%p01 (prim bytes_concat %tag %fb))
+                    (%p02 (prim bytes_concat %p01 %b0))
+                    (%enc (prim bytes_concat %p02 %b1))
+                    (results %true %enc))
+                  (else
+                    (results %hh7 %ho7))))
+              (results %hh8 %ho8))
+            (else
+              (results %false %empty))))
+        (results %ok %out))))
+  (results %ok %out))

@@ -1,0 +1,84 @@
+; Semantic passes after a successful decode. Returns (ok, err, effects).
+(program [] ((%blob bytes) (%contracts bytes) (%known i64) (%starts bytes) (%ends bytes) (%declared i64) (%nodes bytes) (%cache bytes)) -> (bool i64 i64)
+  (%zero (const i64 0))
+  (%st (call @s2_st1 %blob %contracts %known %starts %ends %nodes %cache))
+  (%sbad (prim lt %zero %st))
+  ((%ok %err %eff)
+    (if %sbad
+      (then
+        (%f (const bool false))
+        (results %f %st %zero))
+      (else
+        (%four (const i64 4))
+        (%slen (prim bytes_len %starts))
+        ((%dok %n) (prim div_u %slen %four))
+        ((%fi %ferr %fhole %func %feff)
+          (theta ((%i i64 %zero) (%err i64 %zero) (%hole i64 %zero) (%unc i64 %zero) (%eff i64 %zero))
+            (%more (prim lt %i %n))
+            (%good (prim eq %err %zero))
+            (%go (prim and %more %good))
+            ((%i2 %e2 %h2 %u2 %f2)
+              (if %go
+                (then
+                  (%off (prim mul %i %four))
+                  (%start (call @s2_at %starts %off))
+                  ((%e %h %u %f) (call @s2_fl1 %blob %contracts %known %start %starts %ends %nodes %cache))
+                  (%hb (prim lt %zero %h))
+                  ((%h3)
+                    (if %hb
+                      (then (results %h))
+                      (else (results %hole))))
+                  (%ub (prim lt %zero %u))
+                  ((%u3)
+                    (if %ub
+                      (then (results %u))
+                      (else (results %unc))))
+                  (%f3 (prim bitor %eff %f))
+                  (%one (const i64 1))
+                  (%i3 (prim add %i %one))
+                  (results %i3 %e %h3 %u3 %f3))
+                (else (results %i %err %hole %unc %eff))))
+            (%more2 (prim lt %i2 %n))
+            (%good2 (prim eq %e2 %zero))
+            (%cont (prim and %more2 %good2))
+            (results %cont %i2 %e2 %h2 %u2 %f2)))
+        (%fbad (prim lt %zero %ferr))
+        ((%ok %err %eff)
+          (if %fbad
+            (then
+              (%f (const bool false))
+              (results %f %ferr %zero))
+            (else
+              (%hashole (prim lt %zero %fhole))
+              ((%ok %err %eff)
+                (if %hashole
+                  (then
+                    (%f (const bool false))
+                    (%e25 (const i64 25))
+                    (results %f %e25 %zero))
+                  (else
+                    (%hasunc (prim lt %zero %func))
+                    ((%ok %err %eff)
+                      (if %hasunc
+                        (then
+                          (%f (const bool false))
+                          (%e26 (const i64 26))
+                          (results %f %e26 %zero))
+                        (else
+                          (%notd (prim bitnot %declared))
+                          (%extra (prim bitand %feff %notd))
+                          (%viol (prim lt %zero %extra))
+                          ((%ok %err %eff)
+                            (if %viol
+                              (then
+                                (%f (const bool false))
+                                (%e27 (const i64 27))
+                                (results %f %e27 %zero))
+                              (else
+                                (%t (const bool true))
+                                (results %t %zero %feff))))
+                          (results %ok %err %eff))))
+                    (results %ok %err %eff))))
+              (results %ok %err %eff))))
+        (results %ok %err %eff))))
+  (results %ok %err %eff))

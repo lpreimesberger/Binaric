@@ -1,0 +1,23 @@
+; Nth type in a canonical slice, using offsets from @s2_offs. Returns (ok, type bytes).
+(program [] ((%sl bytes) (%toff bytes) (%idx i64)) -> (bool bytes)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%four (const i64 4))
+  (%false (const bool false))
+  (%empty (const bytes #x""))
+  (%n (call @s2_at %sl %zero))
+  (%in (prim lt %idx %n))
+  ((%ok %ty)
+    (if %in
+      (then
+        (%off (prim mul %idx %four))
+        (%start (call @s2_at %toff %off))
+        (%next (prim add %idx %one))
+        (%off2 (prim mul %next %four))
+        (%end (call @s2_at %toff %off2))
+        (%len (prim sub %end %start))
+        ((%sok %ty) (prim bytes_slice %sl %start %len))
+        (%true (const bool true))
+        (results %true %ty))
+      (else (results %false %empty))))
+  (results %ok %ty))

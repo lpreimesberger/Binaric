@@ -1,0 +1,15 @@
+; Copy a canonical type slice from %blob at %pos. Returns (err, end, bytes).
+(program [] ((%blob bytes) (%pos i64)) -> (i64 i64 bytes)
+  ((%err %end %n) (call @s2_types %blob %pos))
+  (%zero (const i64 0))
+  (%bad (prim lt %zero %err))
+  ((%out)
+    (if %bad
+      (then
+        (%empty (const bytes #x""))
+        (results %empty))
+      (else
+        (%len (prim sub %end %pos))
+        ((%ok %sl) (prim bytes_slice %blob %pos %len))
+        (results %sl))))
+  (results %err %end %out))

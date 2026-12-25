@@ -1,0 +1,4 @@
+; End offset of the region that starts at %pos.
+(program [] ((%starts bytes) (%ends bytes) (%pos i64)) -> (i64)
+  (%end (call @s2_span %starts %ends %pos))
+  (results %end))

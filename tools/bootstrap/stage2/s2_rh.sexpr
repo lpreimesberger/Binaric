@@ -1,0 +1,10 @@
+; Region header slices. Returns (args, results, ncount, nodes_start).
+(program [] ((%blob bytes) (%start i64)) -> (bytes bytes i64 i64)
+  ((%e1 %aend %na) (call @s2_types %blob %start))
+  (%alen (prim sub %aend %start))
+  ((%aok %args) (prim bytes_slice %blob %start %alen))
+  ((%e2 %rend %nr) (call @s2_types %blob %aend))
+  (%rlen (prim sub %rend %aend))
+  ((%rok %results) (prim bytes_slice %blob %aend %rlen))
+  ((%cok %n %p) (call @s1_u32 %blob %rend))
+  (results %args %results %n %p))

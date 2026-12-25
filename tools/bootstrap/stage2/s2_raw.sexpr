@@ -1,0 +1,21 @@
+(program [] ((%blob bytes) (%pos i64)) -> (i64 i64 bytes)
+  (%k1 (const i64 0))
+  ((%c2 %c3 %c4) (call @s1_u32 %blob %pos))
+  (%k5 (const bytes #x""))
+  ((%r6 %r7 %r8)
+    (if %c2
+      (then
+        ((%c9 %c10 %c11) (call @s1_slice %blob %c4 %c3))
+        ((%r12 %r13 %r14)
+          (if %c9
+            (then
+              (results %k1 %c11 %c10))
+            (else
+              (%k15 (const i64 3))
+              (results %k15 %c4 %k5))))
+        (results %r12 %r13 %r14))
+      (else
+        (%k16 (const i64 3))
+        (results %k16 %pos %k5))))
+  (results %r6 %r7 %r8)
+)

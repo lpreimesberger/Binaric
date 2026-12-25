@@ -1,0 +1,111 @@
+; Skip one BCT1 cap law. Returns (ok, next).
+(program [] ((%tab bytes) (%pos i64)) -> (bool i64)
+  (%false (const bool false))
+  (%true (const bool true))
+  (%tlen (prim bytes_len %tab))
+  (%has (prim lt %pos %tlen))
+  ((%ok %next)
+    (if %has
+      (then
+        ((%aok %law) (prim bytes_at %tab %pos))
+        (%one (const i64 1))
+        (%p1 (prim add %pos %one))
+        (%k0 (const i64 0))
+        (%is0 (prim eq %law %k0))
+        ((%ok2 %next2)
+          (if %is0
+            (then (results %true %p1))
+            (else
+              (%k1 (const i64 1))
+              (%is1 (prim eq %law %k1))
+              ((%ok3 %next3)
+                (if %is1
+                  (then
+                    ((%sok %n %sp) (call @s1_u16 %tab %p1))
+                    ((%ok4 %n4)
+                      (if %sok
+                        (then
+                          (%end (prim add %sp %n))
+                          (%short (prim lt %tlen %end))
+                          ((%ok5 %n5)
+                            (if %short
+                              (then (results %false %sp))
+                              (else
+                                          (%oneb (const i64 1))
+                                          ((%tok %tp) (call @s2_bskip %tab %end %oneb))
+                                          (results %tok %tp))))
+                          (results %ok5 %n5))
+                        (else (results %false %p1))))
+                    (results %ok4 %n4))
+                  (else
+                    (%k2 (const i64 2))
+                    (%is2 (prim eq %law %k2))
+                    ((%ok6 %next6)
+                      (if %is2
+                        (then
+                          ((%s1 %a) (call @s1_bstr %tab %p1))
+                          ((%ok7 %n7)
+                            (if %s1
+                              (then
+                                ((%s2 %b) (call @s1_bstr %tab %a))
+                                ((%ok8 %n8)
+                                  (if %s2
+                                    (then
+                                      ((%s3 %c) (call @s1_bstr %tab %b))
+                                      (results %s3 %c))
+                                    (else (results %false %b))))
+                                (results %ok8 %n8))
+                              (else (results %false %a))))
+                          (results %ok7 %n7))
+                        (else
+                          (%k3 (const i64 3))
+                          (%k5 (const i64 5))
+                          (%is3 (prim eq %law %k3))
+                          (%is5 (prim eq %law %k5))
+                          (%str (prim or %is3 %is5))
+                          ((%ok9 %next9)
+                            (if %str
+                              (then
+                                ((%sok %n %sp) (call @s1_u16 %tab %p1))
+                                ((%okA %nA)
+                                  (if %sok
+                                    (then
+                                      (%end (prim add %sp %n))
+                                      (%short (prim lt %tlen %end))
+                                      ((%okB %nB)
+                                        (if %short
+                                          (then (results %false %sp))
+                                          (else (results %true %end))))
+                                      (results %okB %nB))
+                                    (else (results %false %p1))))
+                                (results %okA %nA))
+                              (else
+                                (%k4 (const i64 4))
+                                (%is4 (prim eq %law %k4))
+                                ((%okC %nextC)
+                                  (if %is4
+                                    (then
+                                      ((%sok %n %sp) (call @s1_u16 %tab %p1))
+                                      ((%okD %nD)
+                                        (if %sok
+                                          (then
+                                            (%end (prim add %sp %n))
+                                            (%short (prim lt %tlen %end))
+                                            ((%okE %nE)
+                                              (if %short
+                                                (then (results %false %sp))
+                                                (else
+                                          (%oneb (const i64 1))
+                                          ((%tok %tp) (call @s2_bskip %tab %end %oneb))
+                                          (results %tok %tp))))
+                                            (results %okE %nE))
+                                          (else (results %false %p1))))
+                                      (results %okD %nD))
+                                    (else (results %false %p1))))
+                                (results %okC %nextC))))
+                          (results %ok9 %next9))))
+                    (results %ok6 %next6))))
+              (results %ok3 %next3))))
+        (results %ok2 %next2))
+      (else (results %false %pos))))
+  (results %ok %next))

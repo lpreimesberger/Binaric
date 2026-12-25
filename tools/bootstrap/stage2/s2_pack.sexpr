@@ -1,0 +1,11 @@
+; Build a canonical type slice from already-encoded types passed as a bytes list via concat pieces.
+; %n is the count, %body is the concatenated type encodings.
+(program [] ((%n i64) (%body bytes)) -> (bytes)
+  (%zero (const i64 0))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%nok %chunk) (prim buf_new %cap %zero))
+  ((%o1 %c1 %l1) (call @s1_put32 %empty %chunk %zero %n))
+  ((%o2 %c2 %l2) (call @s1_append %o1 %c1 %l1 %body))
+  (%fin (call @s1_finish %o2 %c2 %l2))
+  (results %fin))

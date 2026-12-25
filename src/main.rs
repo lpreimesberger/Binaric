@@ -9,8 +9,9 @@ use binaric::bundle::{
 use binaric::bytecode::{compile_to_bytecode, vm_exec, vm_exec_with_fastpath};
 use binaric::cloud::{
     audit_cloud_function, check_crypto_profile, check_policy, enforce_crypto_profile,
-    format_effect_names, init_cloud_demo_store, parse_query_string, serve_http, CloudCbom,
-    CloudEngine, CloudRuntime, CryptoProfile, HttpRequest, ServeConfig,
+    format_effect_names, init_cloud_demo_store, parse_query_string, serve_http, serve_multi_tenant,
+    CloudCbom, CloudEngine, CloudRuntime, CryptoProfile, HostServeConfig, HttpRequest,
+    MultiTenantHost, ServeConfig,
 };
 use binaric::device::DevicePolicy;
 use binaric::diff::{
@@ -221,7 +222,7 @@ const STORE_SUBS: &str = "put, list, show, run, propagate, unbind, rm, migrate, 
 const SESSION_SUBS: &str = "new, from-demo, show, apply, apply-batch, inspect, run";
 const PROJECT_SUBS: &str = "check, test, build, import-dir, export-sexpr, sbom";
 const BUNDLE_SUBS: &str = "keygen, sign, verify, inspect";
-const CLOUD_SUBS: &str = "demo, init-demo, audit, invoke, serve";
+const CLOUD_SUBS: &str = "demo, init-demo, audit, invoke, serve, host";
 
 /// One-line error for a missing or unknown subcommand of a dispatcher command.
 fn sub_error(cmd: &str, got: Option<&str>, subs: &str) -> String {
@@ -255,6 +256,7 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("cloud", "audit") => Some("usage: binaric cloud audit <target> [--root <name>] [--store <dir>] [--allow <effects>] [--deny <effects>] [--profile <default|cnsa-2.0>]"),
         ("cloud", "invoke") => Some("usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query k=v] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"),
         ("cloud", "serve") => Some("usage: binaric cloud serve <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--host <ip>] [--port <p>] [--max-requests <n>] [--secret K=V]... [--clock-ms <ms>]"),
+        ("cloud", "host") => Some("usage: binaric cloud host --manifest <tenants.json> [--listen 127.0.0.1:8080] [--workers N] [--max-queue M] [--trust-dir <dir>] [--trust <file.bpub.json>]... [--allow-unsigned] [--profile default|cnsa-2.0] [--admin-listen 127.0.0.1:9090 --admin-token <tok>]"),
         ("project", "check") => Some("usage: binaric project check [--path <binaric.json>] [--profile <default|cnsa-2.0>]"),
         ("project", "test") => Some("usage: binaric project test [--path <binaric.json>]"),
         ("project", "build") => Some("usage: binaric project build [--target <name> | --all] [--path <binaric.json>]"),
@@ -5372,6 +5374,10 @@ fn cloud_help() -> String {
         "      [--body <text>] [--api-key <k>] [--secret K=V]... [--arg <value>]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>]",
         "  serve <target> [--root <name>] [--store <dir>] [--host 127.0.0.1] [--port 8080] [--engine birc|interp]",
         "      [--secret K=V]... [--arg <value>]... [--clock-ms <ms>] [--allow <effects>] [--deny <effects>] [--max-requests <n>]",
+        "  host --manifest <tenants.json> [--listen 127.0.0.1:8080] [--workers N] [--max-queue M]",
+        "      [--trust-dir <dir>] [--trust <file.bpub.json>]... [--allow-unsigned] [--profile default|cnsa-2.0]",
+        "      [--admin-listen 127.0.0.1:9090 --admin-token <tok>]",
+        "      Multi-tenant isolate host: signed .bnr routes, per-isolate fuel and memory budgets, shared ImageCache",
         "  demo",
         "      Run end-to-end CBOM policy audit, persistent KV/secret invocation, and 3-way equivalence",
     ]
@@ -5867,8 +5873,116 @@ fn cmd_cloud(args: &[String]) -> Result<(), String> {
                 cfg,
             )
         }
+        Some("host") => cmd_cloud_host(&args[1..]),
         Some(other) => Err(sub_error("cloud", Some(other), CLOUD_SUBS)),
     }
+}
+
+fn cmd_cloud_host(args: &[String]) -> Result<(), String> {
+    let mut manifest: Option<PathBuf> = None;
+    let mut cfg = HostServeConfig::default();
+    let mut trust_dir: Option<PathBuf> = None;
+    let mut trust_files: Vec<PathBuf> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                manifest = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--manifest requires a path".to_string())?,
+                ));
+                i += 2;
+            }
+            "--listen" => {
+                cfg.listen = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--listen requires host:port".to_string())?
+                    .clone();
+                i += 2;
+            }
+            "--workers" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--workers requires an integer".to_string())?;
+                cfg.workers = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --workers '{raw}': {e}"))?;
+                i += 2;
+            }
+            "--max-queue" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-queue requires an integer".to_string())?;
+                cfg.max_queue = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-queue '{raw}': {e}"))?;
+                i += 2;
+            }
+            "--trust-dir" => {
+                trust_dir =
+                    Some(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        "--trust-dir requires a directory".to_string()
+                    })?));
+                i += 2;
+            }
+            "--trust" => {
+                trust_files
+                    .push(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        "--trust requires a .bpub.json path".to_string()
+                    })?));
+                i += 2;
+            }
+            "--allow-unsigned" => {
+                cfg.allow_unsigned = true;
+                i += 1;
+            }
+            "--profile" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--profile requires default or cnsa-2.0".to_string())?;
+                cfg.profile = CryptoProfile::parse(raw)?;
+                i += 2;
+            }
+            "--admin-listen" => {
+                cfg.admin_listen = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--admin-listen requires host:port".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--admin-token" => {
+                cfg.admin_token = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--admin-token requires a token".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            other => return Err(format!("unknown option '{other}' for cloud host")),
+        }
+    }
+    let manifest = manifest.ok_or_else(|| {
+        "usage: binaric cloud host --manifest <tenants.json> [--listen 127.0.0.1:8080] [--workers N] [--max-queue M] [--trust-dir <dir>] [--trust <file.bpub.json>]... [--allow-unsigned] [--profile default|cnsa-2.0] [--admin-listen 127.0.0.1:9090 --admin-token <tok>]"
+            .to_string()
+    })?;
+    if let Some(dir) = trust_dir.as_deref() {
+        let ring =
+            binaric::trust::merge_bpub_files(binaric::trust::load_trust_dir(dir)?, &trust_files)?;
+        cfg.trusted = ring
+            .entries()
+            .iter()
+            .map(|e| binaric::bundle::TrustedPubKey {
+                alg: e.alg,
+                pubkey: e.pubkey.clone(),
+            })
+            .collect();
+    } else {
+        cfg.trusted = load_trusted_keys(&trust_files)?;
+    }
+    let host = std::sync::Arc::new(MultiTenantHost::new(&cfg));
+    host.load_manifest(&manifest)?;
+    serve_multi_tenant(host, cfg)
 }
 
 fn cmd_cloud_demo() -> Result<(), String> {

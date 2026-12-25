@@ -170,6 +170,119 @@ pub enum InterpError {
     TokenMismatch(String),
     #[error("runtime error: {0}")]
     RuntimeError(String),
+    #[error("memory limit exceeded: limit {limit} bytes")]
+    MemoryLimitExceeded { limit: u64 },
+}
+
+/// Per-run execution ceilings. `max_mem_bytes: None` leaves allocation unbounded
+/// (the historical behavior of `exec`, `exec_with_resolver`, and `vm_exec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecLimits {
+    pub fuel: u64,
+    pub max_mem_bytes: Option<u64>,
+}
+
+impl ExecLimits {
+    pub fn fuel_only(fuel: u64) -> Self {
+        Self {
+            fuel,
+            max_mem_bytes: None,
+        }
+    }
+}
+
+/// Cumulative payload bytes charged to one isolate. `par` branches and `spawn`
+/// tasks share the same budget, matching how they share fuel.
+#[derive(Debug)]
+pub struct MemBudget {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl MemBudget {
+    pub fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicU64::new(0),
+            limit,
+        })
+    }
+
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Charges `needed` bytes. On overflow or over-limit the counter is left
+    /// unchanged and the allocation must not proceed.
+    pub fn charge(&self, needed: u64) -> Result<(), InterpError> {
+        let mut cur = self.used.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = cur
+                .checked_add(needed)
+                .ok_or(InterpError::MemoryLimitExceeded { limit: self.limit })?;
+            if next > self.limit {
+                return Err(InterpError::MemoryLimitExceeded { limit: self.limit });
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+thread_local! {
+    static MEM_BUDGET: std::cell::RefCell<Option<Arc<MemBudget>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs `budget` on this thread for the duration of the guard. Nested
+/// frames restore the previous budget, and `par` / `spawn` threads install the
+/// shared isolate budget from [`RunCx`].
+pub(crate) struct BudgetGuard {
+    prev: Option<Arc<MemBudget>>,
+}
+
+impl BudgetGuard {
+    pub(crate) fn enter(budget: Option<Arc<MemBudget>>) -> Self {
+        let prev = MEM_BUDGET.with(|slot| slot.replace(budget));
+        Self { prev }
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        MEM_BUDGET.with(|slot| {
+            slot.replace(self.prev.take());
+        });
+    }
+}
+
+/// Charges `needed` payload bytes against the isolate budget, if one is active.
+/// Call this *before* the allocation it accounts for.
+pub(crate) fn charge_alloc(needed: u64) -> Result<(), InterpError> {
+    MEM_BUDGET.with(|slot| match slot.borrow().as_ref() {
+        None => Ok(()),
+        Some(budget) => budget.charge(needed),
+    })
+}
+
+pub(crate) fn charged_bytes(data: Vec<u8>) -> Result<SharedBytes, InterpError> {
+    charge_alloc(data.len() as u64)?;
+    Ok(data.into())
+}
+
+pub(crate) fn charged_str(data: String) -> Result<SharedStr, InterpError> {
+    charge_alloc(data.len() as u64)?;
+    Ok(data.into())
 }
 
 /// `Sync` so `par` branches on scoped threads can share one resolver (v0.9a).
@@ -1436,18 +1549,19 @@ fn decode_typed_from(
         Type::Str => {
             let n = take_codec_u32(bytes)? as usize;
             let s = take_codec_bytes(bytes, n)?;
-            Ok(Value::Str(
-                (String::from_utf8(s.to_vec())
-                    .map_err(|_| err("typed Str is not UTF-8".to_string()))?)
-                .into(),
-            ))
+            let text = String::from_utf8(s.to_vec())
+                .map_err(|_| err("typed Str is not UTF-8".to_string()))?;
+            Ok(Value::Str(charged_str(text)?))
         }
         Type::Bytes => {
             let n = take_codec_u32(bytes)? as usize;
-            Ok(Value::Bytes(take_codec_bytes(bytes, n)?.into()))
+            Ok(Value::Bytes(charged_bytes(
+                take_codec_bytes(bytes, n)?.to_vec(),
+            )?))
         }
         Type::Buf => {
             let n = take_codec_u32(bytes)? as usize;
+            charge_alloc(n as u64)?;
             Ok(Value::Buf(take_codec_bytes(bytes, n)?.to_vec()))
         }
         Type::Cap(res) => {
@@ -1719,21 +1833,28 @@ pub(crate) struct RunCx<'s, 'e> {
     scope: &'s std::thread::Scope<'s, 'e>,
     tasks: &'s TaskState,
     pub(crate) images: &'s crate::bytecode::ImageCache,
+    pub(crate) mem: Option<&'s Arc<MemBudget>>,
 }
 
 impl<'s, 'e> RunCx<'s, 'e> {
-    pub(crate) fn new(
+    pub(crate) fn with_budget(
         resolver: &'e dyn SubgraphResolver,
         scope: &'s std::thread::Scope<'s, 'e>,
         tasks: &'s TaskState,
         images: &'s crate::bytecode::ImageCache,
+        mem: Option<&'s Arc<MemBudget>>,
     ) -> Self {
         Self {
             resolver,
             scope,
             tasks,
             images,
+            mem,
         }
+    }
+
+    pub(crate) fn budget_arc(&self) -> Option<Arc<MemBudget>> {
+        self.mem.cloned()
     }
 }
 
@@ -4185,8 +4306,8 @@ fn mint_host_arg(
     match arg {
         HostArg::I64(v) => Ok(Value::I64(v)),
         HostArg::Bool(v) => Ok(Value::Bool(v)),
-        HostArg::Str(s) => Ok(Value::Str(s.into())),
-        HostArg::Bytes(b) => Ok(Value::Bytes(b.into())),
+        HostArg::Str(s) => Ok(Value::Str(charged_str(s)?)),
+        HostArg::Bytes(b) => Ok(Value::Bytes(charged_bytes(b)?)),
         HostArg::Cap(resource) => {
             let token_id = tracker.alloc_id();
             tracker.mint_live(resource.clone(), token_id);
@@ -4291,8 +4412,22 @@ pub fn exec_with_resolver(
     args: Vec<HostArg>,
     host: &mut dyn HostEnv,
     resolver: &dyn SubgraphResolver,
-    mut fuel: u64,
+    fuel: u64,
 ) -> Result<Vec<HostResult>, InterpError> {
+    exec_with_limits(prog, args, host, resolver, ExecLimits::fuel_only(fuel))
+}
+
+/// Interpreter entry that honors an optional per-isolate memory budget.
+pub fn exec_with_limits(
+    prog: &CommittedProgram,
+    args: Vec<HostArg>,
+    host: &mut dyn HostEnv,
+    resolver: &dyn SubgraphResolver,
+    limits: ExecLimits,
+) -> Result<Vec<HostResult>, InterpError> {
+    let mut fuel = limits.fuel;
+    let budget = limits.max_mem_bytes.map(MemBudget::new);
+    let _budget_guard = BudgetGuard::enter(budget.clone());
     let ir = &prog.program;
     let body = ir
         .regions
@@ -4325,7 +4460,7 @@ pub fn exec_with_resolver(
             ir.body,
             init_values,
             host,
-            RunCx::new(resolver, scope, &tasks, &images),
+            RunCx::with_budget(resolver, scope, &tasks, &images, budget.as_ref()),
             &mut tracker,
             &mut fuel,
         );
@@ -4512,6 +4647,7 @@ fn eval_region<'s, 'e>(
     tracker: &mut TokenTracker,
     fuel: &mut u64,
 ) -> Result<Vec<Value>, InterpError> {
+    let _budget_guard = BudgetGuard::enter(cx.budget_arc());
     let resolver = cx.resolver;
     let region = prog
         .regions
@@ -5041,7 +5177,7 @@ fn eval_periph_call(
             Ok(vec![
                 cap,
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -5093,7 +5229,7 @@ fn eval_periph_call(
             Ok(vec![
                 cap,
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -5104,7 +5240,7 @@ fn eval_periph_call(
             Ok(vec![
                 cap,
                 Value::Bool(ok),
-                Value::Bytes(rx.into()),
+                Value::Bytes(charged_bytes(rx)?),
                 Value::I64(err),
             ])
         }
@@ -5715,7 +5851,7 @@ pub fn eval_carry_bedrock(
                     Value::Sum {
                         variants,
                         tag: 0,
-                        fields: vec![Value::Bytes(msg.into()), cap(f_res, new_tok)],
+                        fields: vec![Value::Bytes(charged_bytes(msg)?), cap(f_res, new_tok)],
                     }
                 }
                 Err(e) => Value::Sum {
@@ -6139,7 +6275,7 @@ fn eval_bedrock_call(
                     resource: ResourceId::Secret,
                     token_id,
                 },
-                Value::Str(val.into()),
+                Value::Str(charged_str(val)?),
             ])
         }
         BedrockId::ClockNowMs => {
@@ -6299,7 +6435,7 @@ fn eval_bedrock_call(
                     token_id,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -6393,7 +6529,7 @@ fn eval_bedrock_call(
                     token_id: tok,
                 },
                 Value::Bool(value.is_some()),
-                Value::Bytes(value.unwrap_or_default().into()),
+                Value::Bytes(charged_bytes(value.unwrap_or_default())?),
             ])
         }
         BedrockId::EnvGet => {
@@ -6410,7 +6546,7 @@ fn eval_bedrock_call(
                     token_id: etok,
                 },
                 Value::Bool(value.is_some()),
-                Value::Bytes(value.unwrap_or_default().into()),
+                Value::Bytes(charged_bytes(value.unwrap_or_default())?),
             ])
         }
         BedrockId::ProcSpawn => {
@@ -6486,7 +6622,7 @@ fn eval_bedrock_call(
                     token_id: ctok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -6604,7 +6740,7 @@ fn eval_bedrock_call(
                     token_id: rtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -6652,7 +6788,7 @@ fn eval_bedrock_call(
                     token_id: ttok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -6735,7 +6871,7 @@ fn eval_bedrock_call(
                     token_id: ftok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -6849,7 +6985,7 @@ fn eval_bedrock_call(
                     token_id: ctok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(ip.into()),
+                Value::Bytes(charged_bytes(ip)?),
                 Value::I64(port),
                 Value::I64(err),
             ])
@@ -6885,7 +7021,7 @@ fn eval_bedrock_call(
             let (ok, gz, err) = binaric_crypto_rt::gzip_compress(data, level);
             Ok(vec![
                 Value::Bool(ok),
-                Value::Bytes(gz.into()),
+                Value::Bytes(charged_bytes(gz)?),
                 Value::I64(err),
             ])
         }
@@ -6900,7 +7036,7 @@ fn eval_bedrock_call(
             let (ok, data, err) = binaric_crypto_rt::gzip_decompress(gz, max_out);
             Ok(vec![
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -6918,7 +7054,7 @@ fn eval_bedrock_call(
                     token_id: rtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -6996,7 +7132,7 @@ fn eval_bedrock_call(
                     token_id: dtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(addrs.into()),
+                Value::Bytes(charged_bytes(addrs)?),
                 Value::I64(err),
             ])
         }
@@ -7128,7 +7264,7 @@ fn eval_bedrock_call(
                     token_id: ctok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
+                Value::Bytes(charged_bytes(data)?),
                 Value::I64(err),
             ])
         }
@@ -7191,8 +7327,8 @@ fn eval_bedrock_call(
                     token_id: ntok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(data.into()),
-                Value::Bytes(ph.into()),
+                Value::Bytes(charged_bytes(data)?),
+                Value::Bytes(charged_bytes(ph)?),
                 Value::I64(pp),
                 Value::I64(err),
             ])
@@ -7213,7 +7349,7 @@ fn eval_bedrock_call(
                     token_id: rtok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(bytes.into()),
+                Value::Bytes(charged_bytes(bytes)?),
                 Value::I64(err),
             ])
         }
@@ -7222,7 +7358,7 @@ fn eval_bedrock_call(
                 return Err(InterpError::RuntimeError("Sha256 expected 1 input".into()));
             }
             let data = extract_bytes(&inputs[0], "Sha256", 0)?;
-            Ok(vec![Value::Bytes(host.crypto_sha256(data).into())])
+            Ok(vec![Value::Bytes(charged_bytes(host.crypto_sha256(data))?)])
         }
         BedrockId::KeygenMlDsa87 => {
             if inputs.len() != 1 {
@@ -7263,7 +7399,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(sig.into()),
+                Value::Bytes(charged_bytes(sig)?),
                 Value::I64(err),
             ])
         }
@@ -7338,7 +7474,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(sig.into()),
+                Value::Bytes(charged_bytes(sig)?),
                 Value::I64(err),
             ])
         }
@@ -7406,7 +7542,7 @@ fn eval_bedrock_call(
                     token_id: ntok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(ct.into()),
+                Value::Bytes(charged_bytes(ct)?),
                 Value::I64(err),
             ])
         }
@@ -7428,7 +7564,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(pt.into()),
+                Value::Bytes(charged_bytes(pt)?),
                 Value::I64(err),
             ])
         }
@@ -7478,7 +7614,7 @@ fn eval_bedrock_call(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(tag.into()),
+                Value::Bytes(charged_bytes(tag)?),
                 Value::I64(err),
             ])
         }
@@ -7599,9 +7735,9 @@ pub fn eval_trust_bedrock(
                 cap,
                 Value::Bool(found),
                 Value::I64(alg),
-                Value::Bytes(pk.into()),
-                Value::Str(label.into()),
-                Value::Str(roles.into()),
+                Value::Bytes(charged_bytes(pk)?),
+                Value::Str(charged_str(label)?),
+                Value::Str(charged_str(roles)?),
                 Value::I64(err),
             ])
         }
@@ -7619,10 +7755,10 @@ pub fn eval_trust_bedrock(
                 cap,
                 Value::Bool(found),
                 Value::I64(alg),
-                Value::Bytes(pk.into()),
-                Value::Bytes(fp.to_vec().into()),
-                Value::Str(label.into()),
-                Value::Str(roles.into()),
+                Value::Bytes(charged_bytes(pk)?),
+                Value::Bytes(charged_bytes(fp.to_vec())?),
+                Value::Str(charged_str(label)?),
+                Value::Str(charged_str(roles)?),
                 Value::I64(err),
             ])
         }
@@ -7669,7 +7805,7 @@ pub fn eval_clipboard_bedrock(
             Ok(vec![
                 cap,
                 Value::Bool(ok),
-                Value::Str(text.into()),
+                Value::Str(charged_str(text)?),
                 Value::I64(err),
             ])
         }
@@ -7837,7 +7973,7 @@ pub fn eval_ui_bedrock(
         BedrockId::UiImageEncodePng => {
             let (ok, png, err) = host.ui_image_encode_png(int(1)?);
             out.push(Value::Bool(ok));
-            out.push(Value::Bytes(png.into()));
+            out.push(Value::Bytes(charged_bytes(png)?));
             out.push(Value::I64(err));
         }
         BedrockId::UiImageFree => out.extend(status(host.ui_image_free(int(1)?))),
@@ -7852,7 +7988,7 @@ pub fn eval_ui_bedrock(
             let (kind, a, b, c, event_text) =
                 host.ui_poll_event(clamp_timeout_ms(int(1)?)).to_abi();
             out.extend([kind, a, b, c].map(Value::I64));
-            out.push(Value::Str(event_text.into()));
+            out.push(Value::Str(charged_str(event_text)?));
         }
         _ => {
             return Err(InterpError::RuntimeError(format!(
@@ -7918,11 +8054,12 @@ pub fn eval_v019a_bedrock(
                 )));
             }
             let data = extract_bytes(&inputs[0], id.name(), 0)?;
-            Ok(vec![Value::Bytes(if id == BedrockId::Sha384 {
-                host.crypto_sha384(data).into()
+            let digest = if id == BedrockId::Sha384 {
+                host.crypto_sha384(data)
             } else {
-                host.crypto_sha512(data).into()
-            })])
+                host.crypto_sha512(data)
+            };
+            Ok(vec![Value::Bytes(charged_bytes(digest)?)])
         }
         BedrockId::KeygenHmacSha384 | BedrockId::KeygenHmacSha512 => {
             let name = id.name();
@@ -7984,7 +8121,7 @@ pub fn eval_v019a_bedrock(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(tag.into()),
+                Value::Bytes(charged_bytes(tag)?),
                 Value::I64(err),
             ])
         }
@@ -8060,7 +8197,7 @@ pub fn eval_v019a_bedrock(
                     token_id: ktok,
                 },
                 Value::Bool(ok),
-                Value::Bytes(sig.into()),
+                Value::Bytes(charged_bytes(sig)?),
                 Value::I64(err),
             ])
         }
@@ -8138,7 +8275,7 @@ pub fn eval_v019a_bedrock(
                     variants,
                     tag: 0,
                     fields: vec![
-                        Value::Bytes(ct.into()),
+                        Value::Bytes(charged_bytes(ct)?),
                         Value::Cap {
                             resource: child_res,
                             token_id: ktok,
@@ -8262,6 +8399,7 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, 
             let len = extract_i64(&len_v, name, 0)?;
             let fill = extract_i64(&fill_v, name, 1)?;
             if (0..=crate::ir::BUF_MAX_LEN).contains(&len) {
+                charge_alloc(len as u64)?;
                 Ok(vec![
                     Value::Bool(true),
                     Value::Buf(vec![(fill & 0xff) as u8; len as usize]),
@@ -8273,6 +8411,7 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, 
         PrimOp::BufOfBytes => {
             let b_v = it.next().unwrap();
             let b = extract_bytes(&b_v, name, 0)?;
+            charge_alloc(b.len() as u64)?;
             Ok(vec![Value::Buf(b.to_vec())])
         }
         PrimOp::BufLen => {
@@ -8327,7 +8466,10 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, 
             let off = extract_i64(&off_v, name, 1)?;
             let len = extract_i64(&len_v, name, 2)?;
             let (ok, out) = match buf_range(off, len, b.len()) {
-                Some(r) => (true, b[r].to_vec()),
+                Some(r) => {
+                    charge_alloc(r.len() as u64)?;
+                    (true, b[r].to_vec())
+                }
                 None => (false, Vec::new()),
             };
             Ok(vec![
@@ -8338,6 +8480,7 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, 
         }
         PrimOp::BufFreeze => {
             let b = into_buf(it.next().unwrap(), name, 0)?;
+            charge_alloc(b.len() as u64)?;
             Ok(vec![Value::Bytes(b.into())])
         }
         _ => Err(InterpError::RuntimeError(format!(
@@ -8461,14 +8604,20 @@ fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpErro
             let b = extract_str(&inputs[1], "PrimOp", 1)?;
             let v = match op {
                 PrimOp::StrEq => Value::Bool(a == b),
-                PrimOp::StrConcat => Value::Str(format!("{a}{b}").into()),
+                PrimOp::StrConcat => {
+                    let needed = (a.len() as u64).saturating_add(b.len() as u64);
+                    charge_alloc(needed)?;
+                    Value::Str(format!("{a}{b}").into())
+                }
                 _ => unreachable!(),
             };
             Ok(vec![v])
         }
         PrimOp::I64ToStr => {
             let a = extract_i64(&inputs[0], "I64ToStr", 0)?;
-            Ok(vec![Value::Str(a.to_string().into())])
+            let text = a.to_string();
+            charge_alloc(text.len() as u64)?;
+            Ok(vec![Value::Str(text.into())])
         }
         PrimOp::Not => {
             let a = match inputs[0] {
@@ -8516,6 +8665,11 @@ fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpErro
         PrimOp::BytesConcat => {
             let a = extract_bytes(&inputs[0], "BytesConcat", 0)?;
             let b = extract_bytes(&inputs[1], "BytesConcat", 1)?;
+            let needed = a
+                .len()
+                .checked_add(b.len())
+                .ok_or_else(|| InterpError::RuntimeError("bytes concat length overflow".into()))?;
+            charge_alloc(needed as u64)?;
             let mut out = Vec::with_capacity(a.len() + b.len());
             out.extend_from_slice(a);
             out.extend_from_slice(b);
@@ -8532,6 +8686,7 @@ fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpErro
             let l = len as usize;
             match s.checked_add(l) {
                 Some(end) if end <= b.len() => {
+                    charge_alloc(l as u64)?;
                     Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].into())])
                 }
                 _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new().into())]),
@@ -8539,16 +8694,21 @@ fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpErro
         }
         PrimOp::BytesOfU8 => {
             let v = extract_i64(&inputs[0], "BytesOfU8", 0)?;
+            charge_alloc(1)?;
             Ok(vec![Value::Bytes(vec![(v & 0xff) as u8].into())])
         }
         PrimOp::StrAsBytes => {
             let s = extract_str(&inputs[0], "StrAsBytes", 0)?;
+            charge_alloc(s.len() as u64)?;
             Ok(vec![Value::Bytes(s.as_bytes().into())])
         }
         PrimOp::StrFromBytes => {
             let b = extract_bytes(&inputs[0], "StrFromBytes", 0)?;
             match std::str::from_utf8(b) {
-                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.into())]),
+                Ok(s) => {
+                    charge_alloc(s.len() as u64)?;
+                    Ok(vec![Value::Bool(true), Value::Str(s.into())])
+                }
                 Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new().into())]),
             }
         }

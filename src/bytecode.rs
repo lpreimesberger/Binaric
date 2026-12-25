@@ -4,8 +4,8 @@ use crate::interp::{
     eval_carry_bedrock, eval_chan_typed, eval_clipboard_bedrock, eval_tls_accept_with_key,
     eval_total_close, eval_trust_bedrock, eval_ui_bedrock, eval_v019a_bedrock, eval_v019b_bedrock,
     host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn,
-    HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker,
-    TraceRecord, Value,
+    BudgetGuard, ExecLimits, HostArg, HostEnv, HostResult, InterpError, MemBudget, RunCx,
+    SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
@@ -15,6 +15,7 @@ use crate::ir::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -1109,21 +1110,38 @@ pub struct BytecodeImage {
     pub source_map: Vec<SourceMapEntry>,
 }
 
-/// Compiled callee images for one run, shared by its frames, par branches and tasks. The key
-/// is the callee's content hash, so an entry cannot go stale. Call sites are still checked
-/// against each image, since they carry their own metadata.
+/// Hit, miss, and entry counts for a shared [`ImageCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImageCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+}
+
+/// Compiled callee images keyed by verified BLAKE3 [`SubgraphHash`]. A multi-tenant host
+/// shares one cache so identical cells compile once. Call sites still check
+/// `declared_effects`, `arg_types`, and `result_types` on every hit, so sharing an
+/// `Arc<BytecodeImage>` across tenants is sound.
 #[derive(Default)]
-pub(crate) struct ImageCache {
+pub struct ImageCache {
     images: std::sync::Mutex<HashMap<SubgraphHash, std::sync::Arc<BytecodeImage>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl ImageCache {
-    pub(crate) fn get(&self, hash: SubgraphHash) -> Option<std::sync::Arc<BytecodeImage>> {
-        self.lock().get(&hash).cloned()
+    pub fn get(&self, hash: SubgraphHash) -> Option<std::sync::Arc<BytecodeImage>> {
+        let found = self.lock().get(&hash).cloned();
+        if found.is_some() {
+            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        found
     }
 
     /// Stores `image` unless another thread already did; returns the stored image.
-    pub(crate) fn insert(
+    pub fn insert(
         &self,
         hash: SubgraphHash,
         image: BytecodeImage,
@@ -1132,6 +1150,28 @@ impl ImageCache {
             .entry(hash)
             .or_insert_with(|| std::sync::Arc::new(image))
             .clone()
+    }
+
+    pub fn stats(&self) -> ImageCacheStats {
+        ImageCacheStats {
+            hits: self.hits.load(AtomicOrdering::Relaxed),
+            misses: self.misses.load(AtomicOrdering::Relaxed),
+            entries: self.len(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drops cached images whose hash is not in `live`. Shared cells still referenced by
+    /// another tenant stay warm.
+    pub fn retain_hashes(&self, live: &HashSet<SubgraphHash>) {
+        self.lock().retain(|hash, _| live.contains(hash));
     }
 
     fn lock(
@@ -1187,6 +1227,11 @@ pub enum VmError {
     },
     #[error(transparent)]
     Decode(#[from] BytecodeError),
+    #[error("VM memory limit exceeded: limit {limit} bytes")]
+    MemoryLimitExceeded {
+        limit: u64,
+        provenance: Option<CrashProvenance>,
+    },
 }
 
 struct Compiler<'a> {
@@ -4218,14 +4263,22 @@ fn eval_bytecode_prim(
             let b = read_str_ref(regs, args[1], image, pc, "Str rhs")?;
             Ok(vec![match op {
                 PrimOp::StrEq => Value::Bool(a == b),
-                PrimOp::StrConcat => Value::Str(format!("{a}{b}").into()),
+                PrimOp::StrConcat => {
+                    let needed = (a.len() as u64)
+                        .checked_add(b.len() as u64)
+                        .ok_or_else(|| vm_err(image, pc, "string concat length overflow"))?;
+                    vm_charge(needed, image, pc)?;
+                    Value::Str(format!("{a}{b}").into())
+                }
                 _ => unreachable!(),
             }])
         }
         PrimOp::I64ToStr => {
             expect(1)?;
             let a = read_i64(regs, args[0], image, pc, "I64ToStr src")?;
-            Ok(vec![Value::Str(a.to_string().into())])
+            let text = a.to_string();
+            vm_charge(text.len() as u64, image, pc)?;
+            Ok(vec![Value::Str(text.into())])
         }
         PrimOp::Not => {
             expect(1)?;
@@ -4257,7 +4310,12 @@ fn eval_bytecode_prim(
             expect(2)?;
             let a = read_bytes_ref(regs, args[0], image, pc, "BytesConcat lhs")?;
             let b = read_bytes_ref(regs, args[1], image, pc, "BytesConcat rhs")?;
-            let mut out = Vec::with_capacity(a.len() + b.len());
+            let needed = a
+                .len()
+                .checked_add(b.len())
+                .ok_or_else(|| vm_err(image, pc, "bytes concat length overflow"))?;
+            vm_charge(needed as u64, image, pc)?;
+            let mut out = Vec::with_capacity(needed);
             out.extend_from_slice(a);
             out.extend_from_slice(b);
             Ok(vec![Value::Bytes(out.into())])
@@ -4287,6 +4345,7 @@ fn eval_bytecode_prim(
             let l = len as usize;
             match s.checked_add(l) {
                 Some(end) if end <= b.len() => {
+                    vm_charge(l as u64, image, pc)?;
                     Ok(vec![Value::Bool(true), Value::Bytes(b[s..end].into())])
                 }
                 _ => Ok(vec![Value::Bool(false), Value::Bytes(Vec::new().into())]),
@@ -4295,18 +4354,23 @@ fn eval_bytecode_prim(
         PrimOp::BytesOfU8 => {
             expect(1)?;
             let v = read_i64(regs, args[0], image, pc, "BytesOfU8 src")?;
+            vm_charge(1, image, pc)?;
             Ok(vec![Value::Bytes(vec![(v & 0xff) as u8].into())])
         }
         PrimOp::StrAsBytes => {
             expect(1)?;
             let s = read_str_ref(regs, args[0], image, pc, "StrAsBytes src")?;
+            vm_charge(s.len() as u64, image, pc)?;
             Ok(vec![Value::Bytes(s.as_bytes().into())])
         }
         PrimOp::StrFromBytes => {
             expect(1)?;
             let b = read_bytes_ref(regs, args[0], image, pc, "StrFromBytes src")?;
             match std::str::from_utf8(b) {
-                Ok(s) => Ok(vec![Value::Bool(true), Value::Str(s.into())]),
+                Ok(s) => {
+                    vm_charge(s.len() as u64, image, pc)?;
+                    Ok(vec![Value::Bool(true), Value::Str(s.into())])
+                }
                 Err(_) => Ok(vec![Value::Bool(false), Value::Str(String::new().into())]),
             }
         }
@@ -4348,8 +4412,32 @@ fn write_reg(
 fn vm_err_from_interp(image: &BytecodeImage, pc: usize, err: InterpError) -> VmError {
     match err {
         InterpError::TokenMismatch(msg) => VmError::TokenMismatch(msg),
+        InterpError::MemoryLimitExceeded { limit } => VmError::MemoryLimitExceeded {
+            limit,
+            provenance: prov_at(image, pc),
+        },
         other => vm_err(image, pc, other.to_string()),
     }
+}
+
+fn vm_charged_bytes(
+    data: Vec<u8>,
+    image: &BytecodeImage,
+    pc: usize,
+) -> Result<crate::interp::SharedBytes, VmError> {
+    crate::interp::charged_bytes(data).map_err(|e| vm_err_from_interp(image, pc, e))
+}
+
+fn vm_charged_str(
+    data: String,
+    image: &BytecodeImage,
+    pc: usize,
+) -> Result<crate::interp::SharedStr, VmError> {
+    crate::interp::charged_str(data).map_err(|e| vm_err_from_interp(image, pc, e))
+}
+
+fn vm_charge(needed: u64, image: &BytecodeImage, pc: usize) -> Result<(), VmError> {
+    crate::interp::charge_alloc(needed).map_err(|e| vm_err_from_interp(image, pc, e))
 }
 
 fn vm_make_mint_sum(
@@ -4586,7 +4674,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::OtaApply => {
@@ -4698,7 +4792,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(ip.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(ip, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(port), image, pc)?;
             write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
         }
@@ -4737,7 +4837,13 @@ fn exec_vm_bedrock_ext(
                 binaric_crypto_rt::gzip_decompress(&data, param)
             };
             write_reg(regs, outputs[0], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[1], Value::Bytes(out.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[1],
+                Value::Bytes(vm_charged_bytes(out, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
         }
         BedrockId::FsList => {
@@ -4756,7 +4862,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::FsRemove => {
@@ -4830,7 +4942,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(addrs.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(addrs, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::NetConnect => {
@@ -5012,7 +5130,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::ConnWrite => {
@@ -5315,7 +5439,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::ArgsCount => {
@@ -5353,7 +5483,7 @@ fn exec_vm_bedrock_ext(
             write_reg(
                 regs,
                 outputs[2],
-                Value::Bytes(value.unwrap_or_default().into()),
+                Value::Bytes(vm_charged_bytes(value.unwrap_or_default(), image, pc)?),
                 image,
                 pc,
             )?;
@@ -5377,7 +5507,7 @@ fn exec_vm_bedrock_ext(
             write_reg(
                 regs,
                 outputs[2],
-                Value::Bytes(value.unwrap_or_default().into()),
+                Value::Bytes(vm_charged_bytes(value.unwrap_or_default(), image, pc)?),
                 image,
                 pc,
             )?;
@@ -5460,7 +5590,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::ChildWait => {
@@ -5490,7 +5626,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::TlsWrite => {
@@ -5550,8 +5692,20 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
-            write_reg(regs, outputs[3], Value::Bytes(ph.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[3],
+                Value::Bytes(vm_charged_bytes(ph, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[4], Value::I64(pp), image, pc)?;
             write_reg(regs, outputs[5], Value::I64(err), image, pc)?;
         }
@@ -5578,13 +5732,25 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::Sha256 => {
             let data = read_bytes(regs, inputs[0], image, pc, "Sha256 data")?;
             let digest = host.crypto_sha256(&data);
-            write_reg(regs, outputs[0], Value::Bytes(digest.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Bytes(vm_charged_bytes(digest, image, pc)?),
+                image,
+                pc,
+            )?;
         }
         BedrockId::KeygenMlDsa87 => {
             let rtok = read_cap(
@@ -5638,7 +5804,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(sig.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(sig, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::VerifyMlDsa87 => {
@@ -5708,7 +5880,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(sig.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(sig, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::VerifyEd25519 => {
@@ -5797,7 +5975,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[2], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[3], Value::Bytes(sealed.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[3],
+                Value::Bytes(vm_charged_bytes(sealed, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[4], Value::I64(err), image, pc)?;
         }
         BedrockId::AeadOpenAes256Gcm => {
@@ -5825,7 +6009,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(pt.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(pt, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::KeygenHmacSha256 => {
@@ -5887,7 +6077,13 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
-            write_reg(regs, outputs[2], Value::Bytes(tag.into()), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(tag, image, pc)?),
+                image,
+                pc,
+            )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
         }
         BedrockId::HmacSha256Verify => {
@@ -6010,6 +6206,7 @@ fn vm_run_code<'s, 'e>(
     fuel: &mut u64,
     enable_fastpath: bool,
 ) -> Result<Vec<Value>, VmError> {
+    let _budget_guard = BudgetGuard::enter(cx.budget_arc());
     let resolver = cx.resolver;
     let mut regs: Vec<Option<Value>> = vec![None; nregs as usize];
     if args.len() > regs.len() {
@@ -6112,7 +6309,9 @@ fn vm_run_code<'s, 'e>(
             }
             Instr::I64ToStr { dst, src } => {
                 let a = read_i64(&regs, *src, image, pc, "I64ToStr src")?;
-                write_reg(&mut regs, *dst, Value::Str(a.to_string().into()), image, pc)?;
+                let text = a.to_string();
+                vm_charge(text.len() as u64, image, pc)?;
+                write_reg(&mut regs, *dst, Value::Str(text.into()), image, pc)?;
                 pc += 1;
             }
             Instr::KvLookup {
@@ -6289,7 +6488,13 @@ fn vm_run_code<'s, 'e>(
                     pc,
                 )?;
                 write_reg(&mut regs, *ok_dst, Value::Bool(ok), image, pc)?;
-                write_reg(&mut regs, *data_dst, Value::Bytes(data.into()), image, pc)?;
+                write_reg(
+                    &mut regs,
+                    *data_dst,
+                    Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                    image,
+                    pc,
+                )?;
                 write_reg(&mut regs, *err_dst, Value::I64(err), image, pc)?;
                 pc += 1;
             }
@@ -6313,7 +6518,13 @@ fn vm_run_code<'s, 'e>(
                     image,
                     pc,
                 )?;
-                write_reg(&mut regs, *val_dst, Value::Str(v.into()), image, pc)?;
+                write_reg(
+                    &mut regs,
+                    *val_dst,
+                    Value::Str(vm_charged_str(v, image, pc)?),
+                    image,
+                    pc,
+                )?;
                 pc += 1;
             }
             Instr::ClockNowMs {
@@ -6513,6 +6724,12 @@ fn vm_run_code<'s, 'e>(
                     None => {
                         let callee = resolver.resolve(meta.target).map_err(|e| match e {
                             InterpError::OutOfFuel => VmError::OutOfFuel(prov_at(image, pc)),
+                            InterpError::MemoryLimitExceeded { limit } => {
+                                VmError::MemoryLimitExceeded {
+                                    limit,
+                                    provenance: prov_at(image, pc),
+                                }
+                            }
                             other => vm_err(image, pc, other.to_string()),
                         })?;
 
@@ -6581,6 +6798,13 @@ fn vm_run_code<'s, 'e>(
                 )
                 .map_err(|err| match err {
                     VmError::OutOfFuel(None) => VmError::OutOfFuel(prov_at(image, pc)),
+                    VmError::MemoryLimitExceeded {
+                        limit,
+                        provenance: None,
+                    } => VmError::MemoryLimitExceeded {
+                        limit,
+                        provenance: prov_at(image, pc),
+                    },
                     VmError::RuntimeError {
                         message,
                         provenance: None,
@@ -6803,6 +7027,10 @@ fn vm_run_code<'s, 'e>(
                 )
                 .map_err(|e| match e {
                     InterpError::OutOfFuel => VmError::OutOfFuel(prov_at(image, pc)),
+                    InterpError::MemoryLimitExceeded { limit } => VmError::MemoryLimitExceeded {
+                        limit,
+                        provenance: prov_at(image, pc),
+                    },
                     other => vm_err_from_interp(image, pc, other),
                 })?;
                 let mut outs = outs.into_iter();
@@ -6997,7 +7225,13 @@ fn vm_run_code<'s, 'e>(
                         let data = if ok { data } else { Vec::new() };
                         write_reg(&mut regs, outputs[0], cap, image, pc)?;
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
-                        write_reg(&mut regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+                        write_reg(
+                            &mut regs,
+                            outputs[2],
+                            Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                            image,
+                            pc,
+                        )?;
                         write_reg(&mut regs, outputs[3], Value::I64(err), image, pc)?;
                     }
                     PeriphOp::FileWrite => {
@@ -7056,7 +7290,13 @@ fn vm_run_code<'s, 'e>(
                         let data = if ok { data } else { Vec::new() };
                         write_reg(&mut regs, outputs[0], cap, image, pc)?;
                         write_reg(&mut regs, outputs[1], Value::Bool(ok), image, pc)?;
-                        write_reg(&mut regs, outputs[2], Value::Bytes(data.into()), image, pc)?;
+                        write_reg(
+                            &mut regs,
+                            outputs[2],
+                            Value::Bytes(vm_charged_bytes(data, image, pc)?),
+                            image,
+                            pc,
+                        )?;
                         write_reg(&mut regs, outputs[3], Value::I64(err), image, pc)?;
                     }
                 }
@@ -7082,8 +7322,30 @@ fn mint_vm_host_arg(
     match arg {
         HostArg::I64(v) => Ok(Value::I64(v)),
         HostArg::Bool(v) => Ok(Value::Bool(v)),
-        HostArg::Str(s) => Ok(Value::Str(s.into())),
-        HostArg::Bytes(b) => Ok(Value::Bytes(b.into())),
+        HostArg::Str(s) => Ok(Value::Str(crate::interp::charged_str(s).map_err(
+            |e| match e {
+                InterpError::MemoryLimitExceeded { limit } => VmError::MemoryLimitExceeded {
+                    limit,
+                    provenance: None,
+                },
+                other => VmError::RuntimeError {
+                    message: other.to_string(),
+                    provenance: None,
+                },
+            },
+        )?)),
+        HostArg::Bytes(b) => Ok(Value::Bytes(crate::interp::charged_bytes(b).map_err(
+            |e| match e {
+                InterpError::MemoryLimitExceeded { limit } => VmError::MemoryLimitExceeded {
+                    limit,
+                    provenance: None,
+                },
+                other => VmError::RuntimeError {
+                    message: other.to_string(),
+                    provenance: None,
+                },
+            },
+        )?)),
         HostArg::Cap(resource) => {
             let token_id = tracker.alloc_id();
             tracker.mint_live(resource.clone(), token_id);
@@ -7202,8 +7464,33 @@ pub fn vm_exec_with_fastpath(
     args: Vec<HostArg>,
     host: &mut dyn HostEnv,
     resolver: &dyn SubgraphResolver,
-    mut fuel: u64,
+    fuel: u64,
     enable_fastpath: bool,
+) -> Result<Vec<HostResult>, VmError> {
+    vm_exec_with_options(
+        image,
+        args,
+        host,
+        resolver,
+        ExecLimits::fuel_only(fuel),
+        enable_fastpath,
+        None,
+    )
+}
+
+/// BIRC entry that honors [`ExecLimits`] and an optional shared [`ImageCache`].
+///
+/// `images: None` allocates a fresh per-run cache (the historical `vm_exec` behavior).
+/// A caller-provided cache is borrowed for the run, so a multi-tenant host can compile
+/// each verified `SubgraphHash` once.
+pub fn vm_exec_with_options(
+    image: &BytecodeImage,
+    args: Vec<HostArg>,
+    host: &mut dyn HostEnv,
+    resolver: &dyn SubgraphResolver,
+    limits: ExecLimits,
+    enable_fastpath: bool,
+    images: Option<&ImageCache>,
 ) -> Result<Vec<HostResult>, VmError> {
     if args.len() != image.arg_types.len() {
         return Err(VmError::ArgMismatch(format!(
@@ -7212,6 +7499,10 @@ pub fn vm_exec_with_fastpath(
             args.len()
         )));
     }
+
+    let mut fuel = limits.fuel;
+    let budget = limits.max_mem_bytes.map(MemBudget::new);
+    let _budget_guard = BudgetGuard::enter(budget.clone());
 
     let mut tracker = TokenTracker::new();
     let mut init_values = Vec::with_capacity(args.len());
@@ -7222,13 +7513,20 @@ pub fn vm_exec_with_fastpath(
 
     // v0.9b: the run's task scope (see `interp::RunCx`); tasks' hosts join the root's at the end.
     let tasks = TaskState::default();
-    let images = ImageCache::default();
+    let owned_images;
+    let images = match images {
+        Some(shared) => shared,
+        None => {
+            owned_images = ImageCache::default();
+            &owned_images
+        }
+    };
     let results = std::thread::scope(|scope| {
         let res = vm_run_frame(
             image,
             init_values,
             host,
-            RunCx::new(resolver, scope, &tasks, &images),
+            RunCx::with_budget(resolver, scope, &tasks, images, budget.as_ref()),
             &mut tracker,
             &mut fuel,
             enable_fastpath,

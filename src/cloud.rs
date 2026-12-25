@@ -1132,6 +1132,14 @@ pub fn serve_http_on(
     Ok(())
 }
 
+#[path = "cloud_host.rs"]
+mod cloud_host;
+pub use cloud_host::{
+    serve_multi_tenant, serve_multi_tenant_on, HostServeConfig, LoadedTenantInfo, MultiTenantHost,
+    TenantConfig, TenantLoadReport, DEFAULT_TENANT_EFFECTS, DEFAULT_TENANT_FUEL,
+    DEFAULT_TENANT_MAX_MEM_BYTES, DEFAULT_TENANT_MAX_REQUEST_BYTES,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

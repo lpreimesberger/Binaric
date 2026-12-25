@@ -649,3 +649,227 @@ fn trust_is_opt_in_and_checks_a_signed_bundle_fingerprint() {
     let (_, _, px) = read_png(&dir.0.join("empty.png"));
     assert_eq!(px[0], 0x0000ff);
 }
+
+/// Loads `font`, measures "Hx" with it, and draws it at 40 px and 16 px on one baseline (row 60),
+/// each over a blue box of its measured size.
+fn font_app(font: &[u8]) -> String {
+    let text = |x: &str, y: &str, size: &str| {
+        format!(
+            r#"#x"05{x}000000" (prim bytes_of_u8 {y}) #x"000000" #x"00000000" (prim bytes_of_u8 %id) #x"00" #x"{size}00" #x"ff0000ff" #x"0200" #x"4878""#
+        )
+    };
+    let under = |x: &str, y: &str, w: &str, h: &str| {
+        format!(
+            r#"#x"02{x}000000" (prim bytes_of_u8 {y}) #x"000000" (prim bytes_of_u8 {w}) #x"000000" (prim bytes_of_u8 {h}) #x"000000" #x"0000" #x"0000ffff""#
+        )
+    };
+    format!(
+        r#"(program [ui] ((%w (cap window))) -> ((cap window))
+  ((%w1 %id %lerr) (bedrock ui_font_load %w #x"{font}" 0))
+  ((%w2 %aw %ah) (bedrock ui_measure_text %w1 %id 40 0 "Hx"))
+  ((%w3 %bw %bh) (bedrock ui_measure_text %w2 %id 16 0 "Hx"))
+  ((%w4 %aok %aasc %adesc %aline %auy %aupx %aerr) (bedrock ui_font_metrics %w3 %id 40))
+  ((%w5 %bok %basc %bdesc %bline %buy %bupx %berr) (bedrock ui_font_metrics %w4 %id 16))
+  ((%adiv %apx) (prim div_s %aasc 1000))
+  ((%bdiv %bpx) (prim div_s %basc 1000))
+  (%ay (prim sub 60 %apx))
+  (%by (prim sub 60 %bpx))
+  (%frame (prim bytes_concat #x"42554931" {} {} {} {}))
+  ((%w6 %ok %err) (bedrock ui_present %w5 %frame))
+  (results %w6))"#,
+        under("0a", "%ay", "%aw", "%ah"),
+        under("78", "%by", "%bw", "%bh"),
+        text("0a", "%ay", "28"),
+        text("78", "%by", "10"),
+        font = hex(font),
+    )
+}
+
+#[test]
+fn a_loaded_font_draws_as_measured_on_one_baseline() {
+    let dir = Dir::new("font");
+    for (name, font) in [
+        ("sans", &include_bytes!("../fonts/sans.ttf")[..]),
+        ("mono", include_bytes!("../fonts/mono.ttf")),
+    ] {
+        dir.write("app.sexpr", font_app(font));
+        for engine in ["birc", "interp"] {
+            let o = run(
+                &dir,
+                &[
+                    "run",
+                    "app.sexpr",
+                    "--engine",
+                    engine,
+                    "--width",
+                    "200",
+                    "--height",
+                    "100",
+                    "--screenshot",
+                    "out.png",
+                ],
+            );
+            assert!(o.status.success(), "{}", stderr(&o));
+            let (w, _, px) = read_png(&dir.0.join("out.png"));
+            // For the run in columns `range`: the first and last column and the last row of ink,
+            // and the columns of the box.
+            let side = |range: std::ops::Range<u32>| {
+                let hit = |test: &dyn Fn(u32) -> bool| {
+                    let at: Vec<(u32, u32)> = (0..100)
+                        .flat_map(|y| range.clone().map(move |x| (x, y)))
+                        .filter(|&(x, y)| test(px[(y * w + x) as usize]))
+                        .collect();
+                    assert!(!at.is_empty(), "{name}: nothing drawn");
+                    let xs = || at.iter().map(|p| p.0);
+                    (
+                        xs().min().unwrap(),
+                        xs().max().unwrap(),
+                        at.iter().map(|p| p.1).max().unwrap(),
+                    )
+                };
+                (hit(&|p| p >> 16 > 100), hit(&|p| p != 0))
+            };
+            let (large, small) = (side(0..110), side(110..200));
+            assert_eq!((large.0 .2, small.0 .2), (59, 59), "{name}: baselines");
+            for (ink, area) in [large, small] {
+                assert!(area.0 <= ink.0 && ink.1 <= area.1, "{name}: ink outside");
+                assert!(area.1 - ink.1 <= 4, "{name}: the measure is too wide");
+            }
+        }
+    }
+}
+
+/// Draws a square whose x is `value`, one of the outputs of `op`.
+fn probe_app(op: &str, value: &str) -> String {
+    format!(
+        r#"(program [ui] ((%w (cap window))) -> ((cap window))
+  {op}
+  (%frame (prim bytes_concat #x"42554931" #x"02" (prim bytes_of_u8 {value})
+    #x"000000" #x"000000000100000001000000" #x"0000" #x"ff0000ff"))
+  ((%end %ok %err) (bedrock ui_present %w9 %frame))
+  (results %end))"#
+    )
+}
+
+/// The x of the square of a [`probe_app`] run.
+fn probe(dir: &Dir, app: &str, extra: &[&str]) -> (usize, String) {
+    dir.write("app.sexpr", app);
+    let mut args = vec!["run", "app.sexpr", "--width", "256", "--height", "1"];
+    args.extend(["--screenshot", "probe.png"]);
+    args.extend(extra);
+    let o = run(dir, &args);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (_, _, px) = read_png(&dir.0.join("probe.png"));
+    let x = px.iter().position(|p| *p == 0xff0000).expect("no square");
+    (x, stderr(&o))
+}
+
+#[test]
+fn bad_fonts_and_freed_fonts_are_refused_headless() {
+    let dir = Dir::new("badfont");
+    let sans = include_bytes!("../fonts/sans.ttf");
+    let mut corrupt = sans.to_vec();
+    corrupt[12..400].fill(0xff);
+    let load = |font: &[u8], face: i64| {
+        let op = format!(
+            r#"((%w9 %id %code) (bedrock ui_font_load %w #x"{}" {face}))"#,
+            hex(font)
+        );
+        probe(&dir, &probe_app(&op, "%code"), &[]).0
+    };
+    assert_eq!(load(sans, 0), 0);
+    assert_eq!(load(sans, 1), 22);
+    assert_eq!(load(b"not a font", 0), 22);
+    assert_eq!(load(&sans[..sans.len() / 2], 0), 22);
+    assert_eq!(load(&corrupt, 0), 22);
+
+    // A frame naming a font that was never loaded, and one naming a freed font.
+    let text = r#"#x"42554931050000000000000000000000000300100 0ffffffff010041""#.replace(' ', "");
+    let never = format!("((%w9 %shown %code) (bedrock ui_present %w {text}))");
+    assert_eq!(probe(&dir, &probe_app(&never, "%code"), &[]).0, 2);
+    let freed = |code: &str| {
+        let op = format!(
+            r#"((%w1 %id %lerr) (bedrock ui_font_load %w #x"{}" 0))
+  ((%w2 %shown %before) (bedrock ui_present %w1 {text}))
+  ((%w3 %gone %ferr) (bedrock ui_font_free %w2 %id))
+  ((%w9 %again %after) (bedrock ui_present %w3 {text}))"#,
+            hex(sans)
+        );
+        probe(&dir, &probe_app(&op, code), &[]).0
+    };
+    assert_eq!((freed("%id"), freed("%before")), (3, 0));
+    assert_eq!((freed("%ferr"), freed("%after")), (0, 2));
+}
+
+#[test]
+fn extended_keys_reach_a_headless_app() {
+    let dir = Dir::new("keys");
+    // The codes are past one byte: show the distance from F1 - 6, the first of them.
+    let app = probe_app(
+        r#"((%w9 %kind %a %b %c %text) (bedrock ui_poll_event %w 0))
+  (%from (prim sub %a 1114116))"#,
+        "%from",
+    );
+    for (key, at) in [("PageUp", 0), ("Delete", 5), ("F1", 6), ("F12", 17)] {
+        let script = format!(r#"[{{"kind":"key_down","key":"{key}"}}]"#);
+        dir.write("events.json", script);
+        let got = probe(&dir, &app, &["--events", "events.json"]);
+        assert_eq!(got.0, at, "{key}");
+    }
+}
+
+#[test]
+fn fullscreen_is_opt_in_and_needs_a_display_to_start() {
+    let dir = Dir::new("fullscreen");
+    dir.write("app.sexpr", static_app());
+    for extra in [
+        &["--fullscreen"][..],
+        &["--allow-fullscreen", "--fullscreen"],
+    ] {
+        let mut args = vec!["run", "app.sexpr", "--screenshot", "no.png"];
+        args.extend(extra);
+        refused(
+            &run(&dir, &args),
+            "--fullscreen needs a display and cannot be combined with --screenshot",
+        );
+        assert!(!dir.0.join("no.png").exists());
+    }
+
+    let set = |on: bool| {
+        let op = format!("((%w9 %did %code) (bedrock ui_set_fullscreen %w {on}))");
+        probe_app(&op, "%code")
+    };
+    let (code, err) = probe(&dir, &set(true), &[]);
+    assert_eq!(code, 13);
+    assert_eq!(err.trim(), BANNER);
+    assert_eq!(probe(&dir, &set(false), &[]).0, 0);
+    let (code, err) = probe(&dir, &set(true), &["--allow-fullscreen"]);
+    assert_eq!(code, 0);
+    assert!(err.contains("caps=[window fullscreen]"), "{err}");
+    assert!(
+        err.contains("Alt+F11 or Super+Escape always returns to the window"),
+        "{err}"
+    );
+
+    // Entering delivers a resize and then a redraw, ahead of the script.
+    let polls = |code: &str| {
+        let op = r#"((%w1 %did %e) (bedrock ui_set_fullscreen %w true))
+  ((%w2 %first %a1 %b1 %c1 %t1) (bedrock ui_poll_event %w1 0))
+  ((%w9 %second %a2 %b2 %c2 %t2) (bedrock ui_poll_event %w2 0))"#;
+        probe(&dir, &probe_app(op, code), &["--allow-fullscreen"]).0 as i64
+    };
+    let (w, h) = (256, 1);
+    let kind = |event: binaric::ui::UiEvent| event.to_abi().0;
+    assert_eq!(
+        polls("%first"),
+        kind(binaric::ui::UiEvent::Resized {
+            w,
+            h,
+            scale_x1000: 1000
+        })
+    );
+    assert_eq!(
+        polls("%second"),
+        kind(binaric::ui::UiEvent::RedrawRequested { w, h })
+    );
+}

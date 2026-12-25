@@ -1215,6 +1215,31 @@ pub fn gzip_decompress(gz: &[u8], max_out: i64) -> (bool, Vec<u8>, i64) {
     (true, out, 0)
 }
 
+/// v0.24 `inflate_raw`: `(ok, data, err)` for one raw DEFLATE stream (RFC 1951: no zlib or gzip
+/// wrapper, so no checksum), as a ZIP method-8 member holds it. The limits and errors are those
+/// of [`gzip_decompress`]: `max_out` outside `0..=GZIP_MAX_OUT`, a corrupt or truncated stream,
+/// or bytes after the final block are `EINVAL` (22); output over `max_out` is `EFBIG` (27).
+pub fn inflate_raw(data: &[u8], max_out: i64) -> (bool, Vec<u8>, i64) {
+    use flate2::bufread::DeflateDecoder;
+    use std::io::Read;
+    if !(0..=GZIP_MAX_OUT).contains(&max_out) {
+        return (false, Vec::new(), 22);
+    }
+    let mut dec = DeflateDecoder::new(data);
+    let mut out = Vec::new();
+    let limit = max_out as u64 + 1;
+    if (&mut dec).take(limit).read_to_end(&mut out).is_err() {
+        return (false, Vec::new(), 22);
+    }
+    if out.len() as u64 > max_out as u64 {
+        return (false, Vec::new(), 27);
+    }
+    if !dec.get_ref().is_empty() {
+        return (false, Vec::new(), 22);
+    }
+    (true, out, 0)
+}
+
 /// # Safety
 /// `in_ptr` must be valid for `in_len` bytes when `in_len > 0`; `out_ptr` and `out_len` must be
 /// writable. Returns 0 on success or an errno (output untouched).
@@ -1245,6 +1270,23 @@ pub unsafe extern "C" fn binaric_rt_gzip_decompress(
 ) -> i32 {
     let data = unsafe { bytes_from_raw(in_ptr, in_len) };
     match gzip_decompress(data, max_out) {
+        (true, v, _) => unsafe { write_out_buf(&v, out_ptr, out_len) },
+        (false, _, e) => e as i32,
+    }
+}
+
+/// # Safety
+/// As [`binaric_rt_gzip_compress`].
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_inflate_raw(
+    in_ptr: *const u8,
+    in_len: usize,
+    max_out: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let data = unsafe { bytes_from_raw(in_ptr, in_len) };
+    match inflate_raw(data, max_out) {
         (true, v, _) => unsafe { write_out_buf(&v, out_ptr, out_len) },
         (false, _, e) => e as i32,
     }
@@ -2691,5 +2733,90 @@ mod v019a_tests {
         // Destroying a KdfSecret with the wrong alg code still releases it.
         assert_eq!(v.destroy_key_total(6, KEY_ALG_ML_KEM_1024), Err(22));
         assert_eq!(v.destroy_key_total(6, KEY_ALG_KDF_SECRET), Err(9));
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::{inflate_raw, GZIP_MAX_OUT};
+    use std::io::Write;
+
+    fn deflate(data: &[u8], level: u32) -> Vec<u8> {
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// Text-like bytes: enough symbol skew for a dynamic Huffman block.
+    fn prose(n: usize) -> Vec<u8> {
+        let mut x = 7u32;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                b"etaoin shrdlu, etaoin e e t a"[(x >> 16) as usize % 29]
+            })
+            .collect()
+    }
+
+    /// The first block's `BTYPE`: 0 stored, 1 fixed, 2 dynamic.
+    fn block_type(stream: &[u8]) -> u8 {
+        (stream[0] >> 1) & 3
+    }
+
+    #[test]
+    fn every_block_type_decodes_and_every_cut_is_refused() {
+        let text = prose(6000);
+        let cases: [(u8, Vec<u8>, Vec<u8>); 3] = [
+            (0, deflate(&text[..300], 0), text[..300].to_vec()),
+            // zlib's own output for "hello".
+            (
+                1,
+                vec![0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00],
+                b"hello".to_vec(),
+            ),
+            (2, deflate(&text, 9), text.clone()),
+        ];
+        for (kind, stream, want) in cases {
+            assert_eq!(block_type(&stream), kind);
+            assert_eq!(inflate_raw(&stream, 1 << 20), (true, want.clone(), 0));
+            for cut in 0..stream.len() {
+                assert_eq!(
+                    inflate_raw(&stream[..cut], 1 << 20),
+                    (false, Vec::new(), 22),
+                    "type {kind} cut at {cut}"
+                );
+            }
+            let mut trailing = stream.clone();
+            trailing.push(0);
+            assert_eq!(inflate_raw(&trailing, 1 << 20), (false, Vec::new(), 22));
+            let n = want.len() as i64;
+            assert_eq!(inflate_raw(&stream, n), (true, want, 0), "exact cap");
+            assert_eq!(inflate_raw(&stream, n - 1), (false, Vec::new(), 27));
+        }
+    }
+
+    #[test]
+    fn empty_stream_caps_and_corruption() {
+        // An empty fixed block and an empty stored block both decode to nothing.
+        for empty in [&[0x03, 0x00][..], &[0x01, 0, 0, 0xff, 0xff]] {
+            assert_eq!(inflate_raw(empty, 0), (true, Vec::new(), 0));
+        }
+        for cap in [-1, i64::MIN, GZIP_MAX_OUT + 1, i64::MAX] {
+            assert_eq!(inflate_raw(&[0x03, 0x00], cap), (false, Vec::new(), 22));
+        }
+        assert!(inflate_raw(&[0x03, 0x00], GZIP_MAX_OUT).0);
+        // Reserved block type, a bad stored length, and a zlib wrapper.
+        for bad in [
+            &[0x07, 0x00][..],
+            &[0x01, 1, 0, 0, 0, 9],
+            &[0x78, 0x9c, 0x03, 0x00, 0, 0, 0, 1],
+        ] {
+            assert_eq!(inflate_raw(bad, 100), (false, Vec::new(), 22), "{bad:?}");
+        }
+        // A bomb stops at the cap.
+        let bomb = deflate(&vec![0; 8 << 20], 9);
+        assert!(bomb.len() < 16384);
+        assert_eq!(inflate_raw(&bomb, 4096), (false, Vec::new(), 27));
     }
 }

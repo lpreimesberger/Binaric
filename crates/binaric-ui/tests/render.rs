@@ -39,7 +39,7 @@ fn text(x: i32, y: i32, font: Font, text: &str) -> Cmd {
         x,
         y,
         max_w: 0,
-        font,
+        font_id: font.id(),
         size_px: 20,
         rgba: WHITE,
         text: text.to_string(),
@@ -211,7 +211,7 @@ fn builtin_fonts_draw_text() {
             .filter(|px| px[0] > 128)
             .count();
         assert!(lit > 50, "{font:?}: {lit} lit pixels");
-        let (w, h) = r.measure_text(font, 20, None, "Wiring 0123");
+        let (w, h) = r.measure_text(font.id(), 20, None, "Wiring 0123");
         for (i, px) in p.data().as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (i as i64 % 200, i as i64 / 200);
             if px[0] > 0 {
@@ -252,22 +252,25 @@ fn measure_is_monotonic_and_wraps() {
     for font in [Font::Sans, Font::Mono, Font::Bold] {
         let mut last = 0;
         for n in 1..30 {
-            let (w, _) = r.measure_text(font, 16, None, &"a".repeat(n));
+            let (w, _) = r.measure_text(font.id(), 16, None, &"a".repeat(n));
             assert!(w > last, "{font:?} length {n}");
             last = w;
         }
         let mut last = (0, 0);
         for size in [1, 8, 12, 24, 96, 512] {
-            let m = r.measure_text(font, size, None, "measure me");
+            let m = r.measure_text(font.id(), size, None, "measure me");
             assert!(m.0 > last.0 && m.1 > last.1, "{font:?} size {size}: {m:?}");
             last = m;
         }
     }
-    let one = r.measure_text(Font::Sans, 16, None, "one two three four");
-    let wrapped = r.measure_text(Font::Sans, 16, Some(60), "one two three four");
+    let one = r.measure_text(Font::Sans.id(), 16, None, "one two three four");
+    let wrapped = r.measure_text(Font::Sans.id(), 16, Some(60), "one two three four");
     assert!(wrapped.0 <= 60 && wrapped.1 > one.1);
-    assert_eq!(r.measure_text(Font::Sans, 16, None, "a\nb").1, 2 * one.1);
-    assert_eq!(r.measure_text(Font::Sans, 16, None, ""), (0, one.1));
+    assert_eq!(
+        r.measure_text(Font::Sans.id(), 16, None, "a\nb").1,
+        2 * one.1
+    );
+    assert_eq!(r.measure_text(Font::Sans.id(), 16, None, ""), (0, one.1));
 }
 
 #[test]

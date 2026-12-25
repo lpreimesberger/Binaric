@@ -6,23 +6,32 @@
 //!
 //! Commands are in logical pixels and `scale` maps them to device pixels. Text is shaped and
 //! laid out in logical pixels, by the same code `measure_text` uses, and only the glyphs are
-//! rasterized at the device size, so a measurement matches the drawing at every scale.
+//! rasterized at the device size, so a measurement matches the drawing at every scale. Baselines
+//! are whole logical pixels, which is what lets `font_metrics` state them exactly.
+//!
+//! Every loaded font has a font system of its own holding that face and the ordinary fonts, so
+//! it can neither replace nor lend glyphs to another font.
 //!
 //! Where BUI1 leaves a choice open: `StrokeRect` strokes inside its rect; `Line` coordinates
 //! name pixel centers for odd stroke widths (a 1 px line is crisp) and caps are butt.
 
+use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use binaric::bui::{Cmd, Font, MAX_FONT_SIZE_PX};
+use binaric::bui::{Cmd, FONT_BOLD, FONT_MONO, FONT_SANS, MAX_FONT_SIZE_PX};
+use binaric::ui::{text_line_height, FontMetrics, FIRST_LOADED_FONT_ID};
 use cosmic_text::{
-    fontdb, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight,
-    Wrap,
+    fontdb, Attrs, Buffer, CacheKey, Command, Fallback, Family, FontSystem, LayoutRun, Metrics,
+    PlatformFallback, Shaping, SwashCache, SwashContent, SwashImage, Weight, Wrap,
 };
 pub use tiny_skia::Pixmap;
 use tiny_skia::{
     BlendMode, FillRule, FilterQuality, IntSize, Mask, Paint, Path, PathBuilder, PixmapPaint,
     PixmapRef, Rect, Stroke, Transform,
 };
+
+use crate::fonts::{self, FontSet, LoadedFont};
 
 /// Largest canvas side in device pixels.
 pub const MAX_CANVAS: u32 = 8192;
@@ -37,10 +46,16 @@ const BUILTIN_FONTS: [&[u8]; 3] = [
     include_bytes!("../fonts/mono.ttf"),
 ];
 
-/// Rasterized glyphs kept before the cache is dropped, and the largest device size that is
-/// cached at all: together they bound the cache's memory.
+/// Rasterized glyphs and their bytes kept before the caches are dropped, and the largest device
+/// size that is cached at all: together they bound the caches' memory.
 const MAX_CACHED_GLYPHS: usize = 4096;
+const MAX_CACHED_BYTES: usize = 64 << 20;
 const MAX_CACHED_SIZE_PX: f32 = 64.0;
+
+/// A glyph reaches at most this many times its device size from its origin.
+const MAX_GLYPH_REACH: f32 = 8.0;
+/// Largest bitmap a loaded font's glyph may need, in device pixels.
+const MAX_GLYPH_AREA: f32 = (64 << 20) as f32;
 
 /// Which fonts are loaded. `sans`, `mono` and `bold` are always the embedded faces; system
 /// fonts only supply glyphs those lack.
@@ -135,10 +150,122 @@ impl ClipMask {
     }
 }
 
-/// Owns the fonts and glyph cache.
-pub struct Renderer {
+/// A font system and its glyph cache. Glyph cache keys only mean something within one system.
+struct Face {
     fonts: FontSystem,
     glyphs: SwashCache,
+    /// The loaded face, in the system of a loaded font.
+    own: Option<fontdb::ID>,
+}
+
+impl Face {
+    fn new(db: fontdb::Database, own: Option<fontdb::ID>) -> Self {
+        Face {
+            fonts: FontSystem::new_with_locale_and_db("en-US".to_string(), db),
+            glyphs: SwashCache::new(),
+            own,
+        }
+    }
+
+    /// The system for one loaded font over the ordinary fonts in `db`.
+    fn for_loaded(db: &fontdb::Database, font: &LoadedFont) -> Self {
+        let mut own_db = fontdb::Database::new();
+        for (i, face) in db.faces().enumerate() {
+            let mut face = face.clone();
+            // cosmic-text tries fallback fonts by family name, then in database order. The
+            // embedded sans (first in `db`) takes the first name, ahead of installed fonts.
+            if let (0, Some(first)) = (i, PlatformFallback.common_fallback().first()) {
+                let language = fontdb::Language::English_UnitedStates;
+                face.families.push(((*first).to_string(), language));
+            }
+            own_db.push_face_info(face);
+        }
+        own_db.set_sans_serif_family(SANS);
+        own_db.set_monospace_family(MONO);
+        own_db.push_face_info(font.face_info());
+        let own = own_db.faces().last().map(|face| face.id);
+        Self::new(own_db, own)
+    }
+
+    fn layout(
+        &mut self,
+        attrs: &Attrs<'_>,
+        size_px: u16,
+        max_w: Option<u32>,
+        text: &str,
+    ) -> Buffer {
+        let size_px = size_px.clamp(1, MAX_FONT_SIZE_PX);
+        let metrics = Metrics::new(f32::from(size_px), text_line_height(size_px) as f32);
+        let mut buffer = Buffer::new_empty(metrics);
+        buffer.set_wrap(Wrap::WordOrGlyph);
+        buffer.set_size(max_w.map(|w| w as f32), None);
+        buffer.set_text(text, attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        buffer
+    }
+
+    /// Rasterizes one glyph. For a loaded font's own glyph the outline is measured first, so
+    /// that the file cannot ask for a bitmap of any size it likes.
+    fn rasterize(&mut self, key: CacheKey, device_size: f32) -> Option<SwashImage> {
+        if self.own != Some(key.font_id) {
+            return self.glyphs.get_image_uncached(&mut self.fonts, key);
+        }
+        let drawn = catch_unwind(AssertUnwindSafe(|| {
+            let outline = self
+                .glyphs
+                .get_outline_commands_uncached(&mut self.fonts, key)?;
+            if !outline_fits(&outline, device_size) {
+                return None;
+            }
+            self.glyphs.get_image_uncached(&mut self.fonts, key)
+        }));
+        drawn.unwrap_or_else(|_| {
+            self.glyphs = SwashCache::new();
+            None
+        })
+    }
+}
+
+/// Whether an outline is within [`MAX_GLYPH_REACH`] and [`MAX_GLYPH_AREA`].
+fn outline_fits(outline: &[Command], device_size: f32) -> bool {
+    let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+    let reach = device_size * MAX_GLYPH_REACH;
+    for command in outline {
+        let (points, n) = match *command {
+            Command::MoveTo(p) | Command::LineTo(p) => ([p; 3], 1),
+            Command::QuadTo(a, b) => ([a, b, b], 2),
+            Command::CurveTo(a, b, c) => ([a, b, c], 3),
+            Command::Close => continue,
+        };
+        for p in &points[..n] {
+            // Also false for NaN.
+            if !(p.x.abs() <= reach && p.y.abs() <= reach) {
+                return false;
+            }
+            lo = (lo.0.min(p.x), lo.1.min(p.y));
+            hi = (hi.0.max(p.x), hi.1.max(p.y));
+        }
+    }
+    hi.0 < lo.0 || (hi.0 - lo.0 + 2.0) * (hi.1 - lo.1 + 2.0) <= MAX_GLYPH_AREA
+}
+
+/// The baseline of `run` in whole logical pixels below the top of the text box, kept inside the
+/// line whatever ascent the font claims. The only baseline drawing and metrics use.
+fn baseline(run: &LayoutRun<'_>) -> f64 {
+    let within = f64::from(run.line_y - run.line_top).round();
+    // `max` first: it turns a NaN into 0.
+    f64::from(run.line_top) + within.max(0.0).min(f64::from(run.line_height))
+}
+
+/// Owns the fonts and glyph caches.
+pub struct Renderer {
+    /// The embedded and installed fonts, copied into the system of each loaded font.
+    db: fontdb::Database,
+    builtin: Face,
+    /// The loaded fonts, each with its system once it has been used.
+    loaded: BTreeMap<u16, (Arc<LoadedFont>, Option<Face>)>,
+    /// Glyphs and bytes put in the caches since they were last dropped.
+    cached: (usize, usize),
 }
 
 impl Renderer {
@@ -148,43 +275,155 @@ impl Renderer {
 
     pub fn with_database(db: fontdb::Database) -> Self {
         Renderer {
-            fonts: FontSystem::new_with_locale_and_db("en-US".to_string(), db),
-            glyphs: SwashCache::new(),
+            builtin: Face::new(db.clone(), None),
+            db,
+            loaded: BTreeMap::new(),
+            cached: (0, 0),
         }
     }
 
-    /// Lays `text` out in logical pixels.
-    fn layout(&mut self, font: Font, size_px: u16, max_w: Option<u32>, text: &str) -> Buffer {
-        let size = f32::from(size_px.clamp(1, MAX_FONT_SIZE_PX));
-        let metrics = Metrics::new(size, (size * 1.2).ceil());
-        let attrs = match font {
-            Font::Sans => Attrs::new().family(Family::Name(SANS)),
-            Font::Mono => Attrs::new().family(Family::Name(MONO)),
-            Font::Bold => Attrs::new().family(Family::Name(SANS)).weight(Weight::BOLD),
-        };
-        let mut buffer = Buffer::new_empty(metrics);
-        buffer.set_wrap(Wrap::WordOrGlyph);
-        buffer.set_size(max_w.map(|w| w as f32), None);
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.fonts, false);
-        buffer
+    /// Makes `set` the loaded fonts. What is kept from the current set keeps its caches.
+    pub fn set_fonts(&mut self, set: &FontSet) {
+        self.loaded
+            .retain(|id, (font, _)| set.get(id).is_some_and(|new| Arc::ptr_eq(new, font)));
+        for (id, font) in set.iter() {
+            self.loaded
+                .entry(*id)
+                .or_insert_with(|| (Arc::clone(font), None));
+        }
     }
 
-    /// The `(width, height)` in logical pixels of `text` as `DrawText` would lay it out.
+    /// The system that draws `font_id`; the built-in one for an id that is not loaded.
+    fn face(&mut self, font_id: u16) -> &mut Face {
+        match self.loaded.get_mut(&font_id) {
+            Some((font, face)) => face.get_or_insert_with(|| Face::for_loaded(&self.db, font)),
+            None => &mut self.builtin,
+        }
+    }
+
+    /// Lays `text` out in logical pixels, and names the font whose system did it. `None` for a
+    /// font that is neither built in nor loaded.
+    fn layout(
+        &mut self,
+        font_id: u16,
+        size_px: u16,
+        max_w: Option<u32>,
+        text: &str,
+    ) -> Option<(Buffer, u16)> {
+        let named = |family| Attrs::new().family(Family::Name(family));
+        let attrs = match font_id {
+            FONT_SANS => named(SANS),
+            FONT_MONO => named(MONO),
+            FONT_BOLD => named(SANS).weight(Weight::BOLD),
+            id => {
+                self.loaded.get(&id)?;
+                let face = self.face(id);
+                let laid_out = catch_unwind(AssertUnwindSafe(|| {
+                    face.layout(&named(fonts::FAMILY), size_px, max_w, text)
+                }));
+                if let Ok(buffer) = laid_out {
+                    return Some((buffer, id));
+                }
+                // The shaper gave up on this font and text. Every renderer does the same with
+                // the same input, so measuring and drawing still agree.
+                if let Some((_, face)) = self.loaded.get_mut(&id) {
+                    *face = None;
+                }
+                named(SANS)
+            }
+        };
+        let buffer = self.builtin.layout(&attrs, size_px, max_w, text);
+        Some((buffer, FONT_SANS))
+    }
+
+    /// The `(width, height)` in logical pixels of `text` as `DrawText` would lay it out;
+    /// `(0, 0)` for a font that is not live.
     pub fn measure_text(
         &mut self,
-        font: Font,
+        font_id: u16,
         size_px: u16,
         max_w_px: Option<u32>,
         text: &str,
     ) -> (i64, i64) {
-        let buffer = self.layout(font, size_px, max_w_px, text);
+        let Some((buffer, _)) = self.layout(font_id, size_px, max_w_px, text) else {
+            return (0, 0);
+        };
         let (mut width, mut height) = (0f32, 0f32);
         for run in buffer.layout_runs() {
             width = width.max(run.line_w);
             height += run.line_height;
         }
         (width.ceil() as i64, height.ceil() as i64)
+    }
+
+    /// The metrics of a line of `font_id`'s own glyphs. `None` for a font that is not live.
+    pub fn font_metrics(&mut self, font_id: u16, size_px: u16) -> Option<FontMetrics> {
+        let sample = match self.loaded.get(&font_id) {
+            Some((font, _)) => font.probe,
+            None if font_id < FIRST_LOADED_FONT_ID => 'x',
+            None => return None,
+        };
+        let (buffer, used) =
+            self.layout(font_id, size_px, None, sample.encode_utf8(&mut [0; 4]))?;
+        let run = buffer.layout_runs().next()?;
+        let milli = |px: f64| (px * 1000.0).round() as i64;
+        let ascent = milli(baseline(&run));
+        let line_height = milli(run.line_height.into());
+        let size = f64::from(size_px);
+        // The font's own underline: a distance below the baseline and a thickness.
+        let own = run.glyphs.first().and_then(|glyph| {
+            let font = self
+                .face(used)
+                .fonts
+                .get_font(glyph.font_id, glyph.font_weight)?;
+            let metrics = font.metrics();
+            let line = metrics.underline?;
+            let px = |units: f32| f64::from(units) * size / f64::from(metrics.units_per_em);
+            Some((px(-line.offset), px(line.thickness)))
+        });
+        let usable = |px: Option<f64>, fallback: f64| {
+            px.filter(|px| *px > 0.0 && *px <= size).unwrap_or(fallback)
+        };
+        let drop = usable(own.map(|o| o.0), (size * 0.1).max(1.0));
+        let thickness = usable(own.map(|o| o.1), size * 0.05).max(1.0);
+        Some(FontMetrics {
+            ascent_x1000: ascent,
+            descent_x1000: line_height - ascent,
+            line_height_x1000: line_height,
+            underline_y_x1000: ascent + milli(drop).max(1),
+            underline_px_x1000: milli(thickness),
+        })
+    }
+
+    /// The bitmap of a glyph laid out by `font_id`'s system. `large` holds one too big to cache.
+    fn glyph_image<'a>(
+        &'a mut self,
+        font_id: u16,
+        key: CacheKey,
+        device_size: f32,
+        large: &'a mut Option<SwashImage>,
+    ) -> Option<&'a SwashImage> {
+        if device_size > MAX_CACHED_SIZE_PX {
+            *large = self.face(font_id).rasterize(key, device_size);
+            return large.as_ref();
+        }
+        if !self.face(font_id).glyphs.image_cache.contains_key(&key) {
+            if self.cached.0 >= MAX_CACHED_GLYPHS || self.cached.1 >= MAX_CACHED_BYTES {
+                self.cached = (0, 0);
+                self.builtin.glyphs.image_cache.clear();
+                for (_, face) in self.loaded.values_mut() {
+                    if let Some(face) = face {
+                        face.glyphs.image_cache.clear();
+                    }
+                }
+            }
+            let face = self.face(font_id);
+            let image = face.rasterize(key, device_size);
+            let bytes = image.as_ref().map_or(0, |image| image.data.len());
+            face.glyphs.image_cache.insert(key, image);
+            self.cached = (self.cached.0 + 1, self.cached.1 + bytes);
+        }
+        self.face(font_id).glyphs.image_cache.get(&key)?.as_ref()
     }
 
     /// Renders a frame of a `width` x `height` logical window at `scale`.
@@ -414,7 +653,7 @@ impl Renderer {
                     x,
                     y,
                     max_w,
-                    font,
+                    font_id,
                     size_px,
                     rgba,
                     text,
@@ -424,7 +663,7 @@ impl Renderer {
                         pixmap,
                         clip,
                         (*x, *y),
-                        (*font, *size_px, max_w, text),
+                        (*font_id, *size_px, max_w, text),
                         *rgba,
                         scale,
                     );
@@ -497,7 +736,7 @@ impl Renderer {
         pixmap: &mut Pixmap,
         clip: Clip,
         (x, y): (i32, i32),
-        (font, size_px, max_w, text): (Font, u16, Option<u32>, &str),
+        (font_id, size_px, max_w, text): (u16, u16, Option<u32>, &str),
         rgba: u32,
         scale: f32,
     ) {
@@ -510,12 +749,14 @@ impl Renderer {
         if origin.0 < FAR || origin.1 < FAR {
             return;
         }
-        let buffer = self.layout(font, size_px, max_w, text);
+        let Some((buffer, used)) = self.layout(font_id, size_px, max_w, text) else {
+            return;
+        };
         let width = i64::from(pixmap.width());
         let color = rgba.to_be_bytes();
         // Glyphs further than this from the clip cannot touch it.
         let device_size = f32::from(size_px) * scale;
-        let reach = i64::from((device_size * 8.0) as u32) + 2;
+        let reach = i64::from((device_size * MAX_GLYPH_REACH) as u32) + 2;
         let near = Clip {
             x0: clip.x0 - reach,
             y0: clip.y0 - reach,
@@ -523,7 +764,9 @@ impl Renderer {
             y1: clip.y1 + reach,
         };
         for run in buffer.layout_runs() {
-            let offset = (origin.0, origin.1 + (run.line_y * scale).round());
+            // Summed in logical pixels: equal baselines give equal device rows at every scale.
+            let line = ((f64::from(y) + baseline(&run)) * f64::from(scale)).round();
+            let offset = (origin.0, line as f32);
             if !(near.y0..near.y1).contains(&(offset.1 as i64)) {
                 continue;
             }
@@ -532,18 +775,8 @@ impl Renderer {
                 if !near.contains(at.x.into(), at.y.into()) {
                     continue;
                 }
-                let large;
-                let image = if device_size > MAX_CACHED_SIZE_PX {
-                    large = self
-                        .glyphs
-                        .get_image_uncached(&mut self.fonts, at.cache_key);
-                    &large
-                } else {
-                    if self.glyphs.image_cache.len() >= MAX_CACHED_GLYPHS {
-                        self.glyphs.image_cache.clear();
-                    }
-                    self.glyphs.get_image(&mut self.fonts, at.cache_key)
-                };
+                let mut large = None;
+                let image = self.glyph_image(used, at.cache_key, device_size, &mut large);
                 let Some(image) = image else { continue };
                 let left = i64::from(at.x) + i64::from(image.placement.left);
                 let top = i64::from(at.y) - i64::from(image.placement.top);

@@ -29,7 +29,13 @@ pub const OP_DRAW_IMAGE: u8 = 0x09;
 const EINVAL: i64 = 22;
 const EFBIG: i64 = 27;
 
-/// The three fonts a host provides.
+/// The built-in font ids. Ids from [`crate::ui::FIRST_LOADED_FONT_ID`] up name loaded fonts.
+pub const FONT_SANS: u16 = 0;
+pub const FONT_MONO: u16 = 1;
+pub const FONT_BOLD: u16 = 2;
+
+/// The three fonts every window has. `DrawText` holds a plain id, which may also name a font
+/// loaded with `ui_font_load`; use [`Font::id`] to build one for a built-in font.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Font {
     Sans,
@@ -40,9 +46,9 @@ pub enum Font {
 impl Font {
     pub const fn id(self) -> u16 {
         match self {
-            Font::Sans => 0,
-            Font::Mono => 1,
-            Font::Bold => 2,
+            Font::Sans => FONT_SANS,
+            Font::Mono => FONT_MONO,
+            Font::Bold => FONT_BOLD,
         }
     }
 
@@ -89,12 +95,13 @@ pub enum Cmd {
         stroke_px: u16,
         rgba: u32,
     },
-    /// `(x, y)` is the top-left of the text box; `max_w <= 0` does not wrap.
+    /// `(x, y)` is the top-left of the text box; `max_w <= 0` does not wrap. `font_id` is any
+    /// `u16`: the window that draws the frame checks that it is live ([`draw_text_font_ids`]).
     DrawText {
         x: i32,
         y: i32,
         max_w: i32,
-        font: Font,
+        font_id: u16,
         size_px: u16,
         rgba: u32,
         text: String,
@@ -135,7 +142,6 @@ pub enum BuiError {
     UnknownOpcode { opcode: u8, offset: usize },
     TooManyCommands,
     NegativeSize { offset: usize },
-    UnknownFont { font_id: u16, offset: usize },
     BadFontSize { size_px: u16, offset: usize },
     InvalidUtf8 { offset: usize },
     ClipOverflow { offset: usize },
@@ -271,8 +277,6 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Cmd>, BuiError> {
                 let rgba = r.u32()?;
                 let len = usize::from(r.u16()?);
                 let raw = r.take(len)?;
-                let font = Font::from_id(i64::from(font_id))
-                    .ok_or(BuiError::UnknownFont { font_id, offset })?;
                 if size_px == 0 || size_px > MAX_FONT_SIZE_PX {
                     return Err(BuiError::BadFontSize { size_px, offset });
                 }
@@ -283,7 +287,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Cmd>, BuiError> {
                     x,
                     y,
                     max_w,
-                    font,
+                    font_id,
                     size_px,
                     rgba,
                     text,
@@ -443,7 +447,7 @@ impl BuiWriter {
                 x,
                 y,
                 max_w,
-                font,
+                font_id,
                 size_px,
                 rgba,
                 ref text,
@@ -451,7 +455,7 @@ impl BuiWriter {
                 let len = text.len().min(usize::from(u16::MAX));
                 self.op(OP_DRAW_TEXT)
                     .i32s(&[x, y, max_w])
-                    .u16(font.id())
+                    .u16(font_id)
                     .u16(size_px)
                     .u32(rgba)
                     .u16(len as u16);
@@ -497,6 +501,14 @@ pub fn draw_image_ids(cmds: &[Cmd]) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
+/// Every `DrawText` font id in `cmds`, in order.
+pub fn draw_text_font_ids(cmds: &[Cmd]) -> impl Iterator<Item = u16> + '_ {
+    cmds.iter().filter_map(|cmd| match cmd {
+        Cmd::DrawText { font_id, .. } => Some(*font_id),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,7 +545,7 @@ mod tests {
                 x: 1,
                 y: 2,
                 max_w: -1,
-                font: Font::Bold,
+                font_id: FONT_BOLD,
                 size_px: 14,
                 rgba: 7,
                 text: "h\u{e9}llo".to_string(),
@@ -717,7 +729,7 @@ mod tests {
             x: 0,
             y: 0,
             max_w: 0,
-            font: Font::Sans,
+            font_id: FONT_SANS,
             size_px,
             rgba: 0,
             text: "a".to_string(),
@@ -731,12 +743,11 @@ mod tests {
         }
         let good = frame(&[text(12)]);
         // magic 4, opcode 1, x y max_w 12, then font_id.
-        let mut bad_font = good.clone();
-        bad_font[17] = 3;
-        assert!(matches!(
-            decode(&bad_font),
-            Err(BuiError::UnknownFont { font_id: 3, .. })
-        ));
+        // Any id decodes; whether it is live is the window's check.
+        let mut loaded = good.clone();
+        loaded[17..19].copy_from_slice(&u16::MAX.to_le_bytes());
+        let cmds = decode(&loaded).unwrap();
+        assert_eq!(draw_text_font_ids(&cmds).collect::<Vec<_>>(), [u16::MAX]);
         let mut bad_utf8 = good;
         *bad_utf8.last_mut().unwrap() = 0xff;
         assert!(matches!(

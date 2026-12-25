@@ -5,6 +5,7 @@ contracts. It describes each frame as data (a BUI1 display list); the host valid
 draws it. Sections 1 to 7 are the language, engines and host interface; section 8 is the window
 shell, `crates/binaric-ui`. Section 9 is `v0.21b`: retained window images, BUI1 `DrawImage`, and
 the opt-in `--fs-root` grant. Section 10 is `v0.21c`: the separate `(cap clipboard)`.
+Section 12 is `v0.24`: loaded fonts, font metrics, more keys and fullscreen.
 
 ## 1. Capability guarantees
 
@@ -32,8 +33,8 @@ All five are `CapLaw::Preserve` on `Cap<Window>` with effect `ui`. `HASH_FORMAT_
 | 190 | `ui_poll_event` | `binaric.ui.poll_event/1` | window, `i64` timeout_ms | window, `i64` kind, `i64` a, `i64` b, `i64` c, `str` text |
 
 * Sizes and coordinates are logical pixels. `scale_x1000` is the display scale factor times 1000.
-* `font_id`: `0` sans, `1` mono, `2` bold. `size_px`: `1..=512`. `max_w_px <= 0` does not wrap.
-  `ui_measure_text` has no errno: an unknown font, a size out of range or text over 65535 bytes
+* `font_id`: `0` sans, `1` mono, `2` bold, or a font loaded with `ui_font_load` (section 12). `size_px`: `1..=512`. `max_w_px <= 0` does not wrap.
+  `ui_measure_text` has no errno: a font that is not live, a size out of range or text over 65535 bytes
   gives `(0, 0)`.
 * `timeout_ms`: negative blocks, `0` does not block, positive is capped at `60000`.
 
@@ -70,8 +71,13 @@ once the window is gone every poll returns it.
 | ArrowDown | 1114113 | `ArrowDown` |
 | ArrowLeft | 1114114 | `ArrowLeft` |
 | ArrowRight | 1114115 | `ArrowRight` |
+| PageUp, PageDown | 1114116 (`0x110004`), 1114117 | `PageUp`, `PageDown` |
+| Home, End | 1114118, 1114119 | `Home`, `End` |
+| Insert, Delete | 1114120, 1114121 | `Insert`, `Delete` |
+| F1 to F12 | 1114122 (`0x11000A`) to 1114133 (`0x110015`) | `F1` to `F12` |
 
-Other keys (function keys, bare modifiers, ...) are not delivered. A typed character arrives both
+The keys from PageUp on are new in v0.24. Later versions may deliver more, so a program must ignore
+key codes it does not know. Other keys (F13 and up, bare modifiers, ...) are not delivered. A typed character arrives both
 as a key down (for shortcuts) and as text input (for text entry): use one of the two for editing.
 
 ## 4. BUI1 display list
@@ -97,7 +103,9 @@ Limits, all fail-closed:
 * `w` and `h` of FillRect, StrokeRect and ClipPush are non-negative;
 * clip depth at most 16; a ClipPop with nothing pushed is invalid; clips still open at the end of
   the frame end with it;
-* DrawText: font 0..=2, size `1..=512`, valid UTF-8;
+* DrawText: size `1..=512`, valid UTF-8. Any `u16` font_id is well formed; the window then refuses
+  the whole frame with `2` `ENOENT` if any font in it is not live (since v0.24; before, a font over
+  2 was malformed);
 * unknown opcodes, truncated commands and a wrong magic are invalid;
 * `DrawImage`: `w` and `h` are non-negative and `image_id` is not `0`.
 
@@ -110,6 +118,7 @@ a ClipPush intersects the current clip; radius may exceed half the rect (clamp i
 | errno | where | meaning |
 | --- | --- | --- |
 | 22 `EINVAL` | `ui_present` | malformed frame or a limit other than size exceeded |
+| 2 `ENOENT` | `ui_present` | the frame names a font or image that is not live |
 | 27 `EFBIG` | `ui_present` | frame over 262144 bytes |
 | 38 `ENOSYS` | `ui_present`, `ui_set_title` | this host has no window (embedded VM, `OsHost` without a backend) |
 | other | `ui_present`, `ui_set_title` | backend-defined; `32` `EPIPE` is the recommended code once the window is gone |
@@ -126,7 +135,7 @@ Frame validation happens first, so a malformed frame is `22` even on a host with
 | `OsHost` without a backend | ENOSYS shapes; size and measure are zeros; every poll is close requested |
 | `binaric run` | `RecordingHost`, so a UI program runs headless and sees close requested at once; with `--fs-root` (an `OsHost`) it is refused at entry |
 | `binaric bundle run`, `binaric-runtime` | refused at entry: no flag grants `window` |
-| `binaric-embed` | validates ops 186..=190; ENOSYS, zeros, close requested |
+| `binaric-embed` | validates ops 186..=196 and 204..=207 and their frames; ENOSYS, zeros, close requested |
 | native (LLVM) | refused at compile: UI apps run as `.bnr` bundles inside binaric-ui |
 
 `--profile cnsa-2.0` is unaffected: the UI contracts are not cryptography.
@@ -144,14 +153,16 @@ The result is the longest line's width and the summed line heights.
 pub trait UiHost {
     fn size(&mut self) -> (i64, i64, i64);
     fn set_title(&mut self, title: &str) -> Result<(), i64>;
-    fn measure_text(&mut self, font: Font, size_px: u16, max_w_px: Option<u32>, text: &str)
+    fn measure_text(&mut self, font_id: u16, size_px: u16, max_w_px: Option<u32>, text: &str)
         -> (i64, i64);
     fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64>;
     fn poll_event(&mut self, timeout_ms: i64) -> UiEvent;
+    // Defaults answer ENOSYS: the image ops (section 9), and the v0.24 ops (section 12)
+    // font_load, font_free, font_metrics and set_fullscreen.
 }
 ```
 
-Attach it with `OsHost::with_ui(Box<dyn UiHost + Send>)`. `Cmd`, `Font`, `decode` and `BuiWriter`
+Attach it with `OsHost::with_ui(Box<dyn UiHost + Send>)`. `Cmd`, `decode` and `BuiWriter`
 are in `binaric::bui`; `UiEvent`, `Key` and the constants are in `binaric::ui`.
 
 The trait is called on the thread running the VM and is allowed to block: `poll_event(-1)` waits
@@ -169,6 +180,7 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
   [--fs-root <dir>]
   [--allow-clipboard] [--clipboard <text>]
   [--allow-trust] [--trust-dir <dir>]
+  [--fullscreen | --allow-fullscreen]
 ```
 
 `--width` and `--height` are logical pixels, `1..=8192`. `--fuel` defaults to unlimited for a
@@ -266,7 +278,7 @@ Every poll after the last reports close requested. Without `--events` the script
 | `redraw_requested` | `w`, `h` (default: the window size) |
 
 `key` is `Enter`, `Escape`, `Backspace`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
-`ArrowRight` or a single printable character (`" "` is space). `modifiers` is the bit mask of
+`ArrowRight`, `PageUp`, `PageDown`, `Home`, `End`, `Insert`, `Delete`, `F1` to `F12`, or a single printable character (`" "` is space). `modifiers` is the bit mask of
 section 3. Unknown kinds and fields are errors.
 
 ## 9. v0.21b: retained window images
@@ -413,3 +425,96 @@ and fails if `<dir>` does not exist. `--trust <file.bpub.json>` keys are merged 
 when trust is granted. The banner and the title name `trust`, for example
 `[binaric-ui caps=window trust]`. `--screenshot` accepts the same flags. The ring is read-only:
 the app can count, look up, and walk keys, and cannot add or remove one.
+
+## 12. v0.24: loaded fonts, metrics, more keys, fullscreen
+
+Four contracts, all `CapLaw::Preserve` on `Cap<Window>` with effect `ui`. `HASH_FORMAT_VERSION`
+stays 3. The key codes added in v0.24 are in section 3. Op 203, the pure `inflate_raw`, is in
+`BEDROCK_CONTRACTS.md`.
+
+| op | name | contract | in | out |
+| --- | --- | --- | --- | --- |
+| 204 | `ui_font_load` | `binaric.ui.font_load/1` | window, `bytes` font, `i64` face_index | window, `i64` font_id, `i64` err |
+| 205 | `ui_font_free` | `binaric.ui.font_free/1` | window, `i64` font_id | window, `bool` ok, `i64` err |
+| 206 | `ui_font_metrics` | `binaric.ui.font_metrics/1` | window, `i64` font_id, `i64` size_px | window, `bool` ok, `i64` ascent, `i64` descent, `i64` line_height, `i64` underline_y, `i64` underline_px (all times 1000), `i64` err |
+| 207 | `ui_set_fullscreen` | `binaric.ui.set_fullscreen/1` | window, `bool` enabled | window, `bool` ok, `i64` err |
+
+### Loaded fonts
+
+`ui_font_load` retains one face of a TrueType, OpenType or collection file. `face_index` picks the
+face of a collection and is `0` otherwise. The id works wherever a built-in one does:
+`ui_measure_text`, `ui_font_metrics` and `DrawText`.
+
+| errno | when |
+| --- | --- |
+| 27 `EFBIG` | the file is over 8 MiB |
+| 22 `EINVAL` | not a font, a corrupt font, no outlines, or no such face |
+| 12 `ENOMEM` | 64 loaded fonts are live, or the ids have run out |
+| 105 `ENOBUFS` | the live files would exceed 32 MiB together |
+
+* Ids start at 3, rise to 65535 and are never reused. `ui_font_free` releases the font and its
+  bytes at once; `0..=2` is `22`, an id that is not live is `2`.
+* **A frame is all or nothing.** `ui_present` and `ui_image_render` check every font (and image) in
+  the frame first. One that is not live gives `(false, 2)` and nothing is drawn. A frame already
+  accepted keeps its fonts, so freeing one does not change what is on screen.
+* **Names mean nothing.** The names inside a file are never read, so a font cannot replace a
+  built-in one, or another loaded one, by calling itself `Binaric UI Sans`.
+* Characters a loaded font lacks come from the embedded fonts, then installed ones. A loaded font
+  never supplies characters to any other font.
+* **Italic, bold italic, mono bold** and other styles are not flags on a font: load each face and
+  use its id. A variable font is drawn as its default instance, so ship one static instance per
+  style.
+* Loaded fonts are drawn as plain outlines in the text color. Color and bitmap glyphs are ignored,
+  and a font with only those is `22`.
+* A file that passes the load checks but breaks while text is laid out is drawn and measured as
+  sans. Outlines reaching absurdly far from their origin are not drawn.
+
+### Font metrics
+
+Lengths are thousandths of a logical pixel and never negative. `size_px` outside `1..=512` is
+`22`; a font that is not live is `2`; failures return zeros.
+
+* `ascent`: from the DrawText `y` down to the baseline, exactly as drawn. It is always a whole
+  number of pixels. To put runs of any font and size on one baseline `b`, draw each at
+  `y = b - ascent / 1000`.
+* `line_height`: `ceil(size_px * 1.2) * 1000`, the height `ui_measure_text` reports per line.
+  `descent` is `line_height - ascent`, so it includes the line's leading.
+* `underline_y`: from the DrawText `y` down to the top edge of the underline. `underline_px`: its
+  thickness, at least 1000. Fonts without usable values get a tenth of `size_px` below the baseline
+  and a twentieth thick.
+
+The metrics are those of the font itself. A line that needs characters from a fallback font may
+have its baseline elsewhere.
+
+`RecordingHost` metrics are the same for every font: ascent `size_px * 1000`, line height as above,
+the underline `max(1000, size_px * 100)` below the baseline and `max(1000, size_px * 50)` thick. It
+checks only a font file's header.
+
+### Fullscreen
+
+An app cannot take over the screen unless the user started it with one of:
+
+* `--fullscreen`: starts borderless fullscreen; the app may switch. Refused with `--screenshot`.
+* `--allow-fullscreen`: starts in a window; the app may switch. With `--screenshot` the switch
+  succeeds, the size stays, and the app sees the events below.
+
+Without a grant `ui_set_fullscreen(true)` is `13` `EACCES`. `ui_set_fullscreen(false)` always
+succeeds. Entering and leaving send the usual `Resized` and `RedrawRequested`.
+
+With a grant the banner's and the title's caps list `fullscreen`, and because fullscreen hides the
+title bar, the banner gets a second line:
+
+```
+[binaric-ui] effects=[ui] caps=[window fullscreen] (no fs, no net, no env, no proc)
+[binaric-ui] fullscreen: Alt+F11 or Super+Escape always returns to the window
+```
+
+The shell handles those chords itself while fullscreen; the app never sees them. After one,
+`ui_set_fullscreen(true)` is `13` until the user next presses a key or button in the window, so an
+app cannot jump straight back.
+
+### Hosts without a window
+
+Requests are checked first, as frames are: `22` and `27` for a file over 8 MiB, a negative
+`face_index`, freeing a built-in font, or a bad `size_px`; everything else is `38` `ENOSYS`. This
+holds for `OsHost` without a backend and `binaric-embed`. Native compilation refuses ops 204..=207.

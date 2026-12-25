@@ -192,8 +192,11 @@ fn contracts_are_additive_and_pinned() {
             Some(id)
         );
     }
-    assert_eq!(BedrockExtOp::from_u8(203), None);
-    assert_eq!(&BedrockId::ALL[BedrockId::ALL.len() - 4..], &V022_BEDROCKS);
+    assert_eq!(BedrockExtOp::from_u8(208), None);
+    assert_eq!(
+        &BedrockId::ALL[BedrockId::ALL.len() - 9..BedrockId::ALL.len() - 5],
+        &V022_BEDROCKS
+    );
 }
 
 const VERIFY: &str = r#"(program [crypto] ((%pk bytes) (%msg bytes) (%ctx bytes) (%sig bytes)) -> (bool)

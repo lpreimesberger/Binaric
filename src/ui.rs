@@ -2,11 +2,12 @@
 //! [`UiHost`] backend trait, and the rules every backend shares.
 //!
 //! The engines validate before they call a host: `ui_present` frames are decoded with
-//! [`crate::bui::decode`], `ui_measure_text` font and size are range-checked, and
+//! [`crate::bui::decode`], `ui_measure_text` font and size are range-checked, font requests go
+//! through `font_*_request`, and
 //! `ui_poll_event` timeouts are clamped with [`clamp_timeout_ms`]. A backend sees only valid
 //! requests.
 
-use crate::bui::{Cmd, Font, MAX_FONT_SIZE_PX};
+use crate::bui::{Cmd, MAX_FONT_SIZE_PX};
 
 /// Longest wait `ui_poll_event` accepts; longer positive timeouts are cut to this.
 pub const MAX_POLL_TIMEOUT_MS: i64 = 60_000;
@@ -57,11 +58,30 @@ pub const KEY_BACKSPACE: i64 = 8;
 pub const KEY_TAB: i64 = 9;
 pub const KEY_ENTER: i64 = 13;
 pub const KEY_ESCAPE: i64 = 27;
-/// Arrow codes sit just past the last Unicode scalar, so they never collide with a character.
+/// Arrow and later codes sit just past the last Unicode scalar, so they never collide with a
+/// character.
 pub const KEY_ARROW_UP: i64 = 0x11_0000;
 pub const KEY_ARROW_DOWN: i64 = 0x11_0001;
 pub const KEY_ARROW_LEFT: i64 = 0x11_0002;
 pub const KEY_ARROW_RIGHT: i64 = 0x11_0003;
+pub const KEY_PAGE_UP: i64 = 0x11_0004;
+pub const KEY_PAGE_DOWN: i64 = 0x11_0005;
+pub const KEY_HOME: i64 = 0x11_0006;
+pub const KEY_END: i64 = 0x11_0007;
+pub const KEY_INSERT: i64 = 0x11_0008;
+pub const KEY_DELETE: i64 = 0x11_0009;
+pub const KEY_F1: i64 = 0x11_000A;
+pub const KEY_F2: i64 = 0x11_000B;
+pub const KEY_F3: i64 = 0x11_000C;
+pub const KEY_F4: i64 = 0x11_000D;
+pub const KEY_F5: i64 = 0x11_000E;
+pub const KEY_F6: i64 = 0x11_000F;
+pub const KEY_F7: i64 = 0x11_0010;
+pub const KEY_F8: i64 = 0x11_0011;
+pub const KEY_F9: i64 = 0x11_0012;
+pub const KEY_F10: i64 = 0x11_0013;
+pub const KEY_F11: i64 = 0x11_0014;
+pub const KEY_F12: i64 = 0x11_0015;
 
 /// A key an event can name. Keys outside this set are not delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +96,62 @@ pub enum Key {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Insert,
+    Delete,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
 }
 
 impl Key {
+    /// Every key with a name, that is all but `Char`.
+    pub const NAMED: [Key; 26] = [
+        Key::Enter,
+        Key::Escape,
+        Key::Backspace,
+        Key::Tab,
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::ArrowLeft,
+        Key::ArrowRight,
+        Key::PageUp,
+        Key::PageDown,
+        Key::Home,
+        Key::End,
+        Key::Insert,
+        Key::Delete,
+        Key::F1,
+        Key::F2,
+        Key::F3,
+        Key::F4,
+        Key::F5,
+        Key::F6,
+        Key::F7,
+        Key::F8,
+        Key::F9,
+        Key::F10,
+        Key::F11,
+        Key::F12,
+    ];
+
+    /// The named key whose [`Key::text`] is `name`.
+    pub fn from_name(name: &str) -> Option<Key> {
+        Self::NAMED.into_iter().find(|key| key.text() == name)
+    }
+
     /// The `key_code` output: the Unicode scalar for a character, else a `KEY_*` code.
     pub fn code(self) -> i64 {
         match self {
@@ -91,21 +164,32 @@ impl Key {
             Key::ArrowDown => KEY_ARROW_DOWN,
             Key::ArrowLeft => KEY_ARROW_LEFT,
             Key::ArrowRight => KEY_ARROW_RIGHT,
+            Key::PageUp => KEY_PAGE_UP,
+            Key::PageDown => KEY_PAGE_DOWN,
+            Key::Home => KEY_HOME,
+            Key::End => KEY_END,
+            Key::Insert => KEY_INSERT,
+            Key::Delete => KEY_DELETE,
+            Key::F1 => KEY_F1,
+            Key::F2 => KEY_F2,
+            Key::F3 => KEY_F3,
+            Key::F4 => KEY_F4,
+            Key::F5 => KEY_F5,
+            Key::F6 => KEY_F6,
+            Key::F7 => KEY_F7,
+            Key::F8 => KEY_F8,
+            Key::F9 => KEY_F9,
+            Key::F10 => KEY_F10,
+            Key::F11 => KEY_F11,
+            Key::F12 => KEY_F12,
         }
     }
 
-    /// The `text` output: the canonical key name, or the character itself.
+    /// The `text` output: the canonical key name (the variant's own), or the character itself.
     pub fn text(self) -> String {
         match self {
             Key::Char(c) => c.to_string(),
-            Key::Enter => "Enter".to_string(),
-            Key::Escape => "Escape".to_string(),
-            Key::Backspace => "Backspace".to_string(),
-            Key::Tab => "Tab".to_string(),
-            Key::ArrowUp => "ArrowUp".to_string(),
-            Key::ArrowDown => "ArrowDown".to_string(),
-            Key::ArrowLeft => "ArrowLeft".to_string(),
-            Key::ArrowRight => "ArrowRight".to_string(),
+            named => format!("{named:?}"),
         }
     }
 }
@@ -209,15 +293,16 @@ pub trait UiHost {
     /// `Err(errno)` if the title could not be set.
     fn set_title(&mut self, title: &str) -> Result<(), i64>;
     /// The `(width, height)` in logical pixels of `text`; `max_w_px: None` does not wrap.
-    /// `size_px` is in `1..=MAX_FONT_SIZE_PX`.
+    /// `size_px` is in `1..=MAX_FONT_SIZE_PX`. A `font_id` that is not live measures `(0, 0)`.
     fn measure_text(
         &mut self,
-        font: Font,
+        font_id: u16,
         size_px: u16,
         max_w_px: Option<u32>,
         text: &str,
     ) -> (i64, i64);
-    /// Draws one whole validated frame; `Err(errno)` if it was not shown.
+    /// Draws one whole decoded frame; `Err(errno)` if it was not shown. The backend first checks
+    /// that every font and image the frame names is live ([`ENOENT`], nothing drawn).
     fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64>;
     /// Header probe. Default: no window.
     fn image_stat(&mut self, _data: &[u8]) -> ImageStat {
@@ -242,6 +327,23 @@ pub trait UiHost {
     fn image_live(&mut self, _img_id: u32) -> bool {
         false
     }
+    /// Retains face `face_index` of a font file and returns its id. The size and the sign of
+    /// the index are already checked ([`font_load_request`]). Default: no fonts.
+    fn font_load(&mut self, _data: &[u8], _face_index: u32) -> Result<u16, i64> {
+        Err(ENOSYS)
+    }
+    /// Drops a loaded font. `font_id` is not a built-in one ([`font_free_request`]).
+    fn font_free(&mut self, _font_id: i64) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
+    /// `size_px` is in `1..=MAX_FONT_SIZE_PX`.
+    fn font_metrics(&mut self, _font_id: i64, _size_px: u16) -> Result<FontMetrics, i64> {
+        Err(ENOSYS)
+    }
+    /// Enters or leaves fullscreen. [`EACCES`] to enter it without a grant; leaving always works.
+    fn set_fullscreen(&mut self, _enabled: bool) -> Result<(), i64> {
+        Err(ENOSYS)
+    }
     /// The next event. `timeout_ms` is `-1` (block), `0` (do not block) or
     /// `1..=MAX_POLL_TIMEOUT_MS`. A backend whose window is gone returns
     /// [`UiEvent::CloseRequested`] on every call.
@@ -260,18 +362,16 @@ pub const fn clamp_timeout_ms(timeout_ms: i64) -> i64 {
 }
 
 /// The checked arguments of a `ui_measure_text` request, or `None` for one that measures
-/// `(0, 0)`: unknown font, size outside `1..=MAX_FONT_SIZE_PX`, or text over
-/// [`MAX_MEASURE_BYTES`].
+/// `(0, 0)`: a font id that is not a `u16`, size outside `1..=MAX_FONT_SIZE_PX`, or text over
+/// [`MAX_MEASURE_BYTES`]. Whether the font is live is the host's check.
 pub fn measure_request(
     font_id: i64,
     size_px: i64,
     max_w_px: i64,
     text: &str,
-) -> Option<(Font, u16, Option<u32>)> {
-    let font = Font::from_id(font_id)?;
-    let size = u16::try_from(size_px)
-        .ok()
-        .filter(|s| (1..=MAX_FONT_SIZE_PX).contains(s))?;
+) -> Option<(u16, u16, Option<u32>)> {
+    let font = u16::try_from(font_id).ok()?;
+    let size = font_metrics_request(size_px).ok()?;
     if text.len() > MAX_MEASURE_BYTES {
         return None;
     }
@@ -305,6 +405,7 @@ pub fn recording_measure(size_px: u16, max_w_px: Option<u32>, text: &str) -> (i6
 
 // ---- v0.21b retained images -------------------------------------------------
 
+pub const EACCES: i64 = 13;
 pub const EINVAL: i64 = 22;
 pub const EFBIG: i64 = 27;
 pub const ENOENT: i64 = 2;
@@ -1121,4 +1222,213 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % 65521;
     }
     (b << 16) | a
+}
+
+// ---- v0.24 loaded fonts -----------------------------------------------------
+
+/// Largest font file `ui_font_load` accepts.
+pub const MAX_FONT_INPUT: usize = 8 * 1024 * 1024;
+/// Most live loaded fonts in one window.
+pub const MAX_FONTS: usize = 64;
+/// Most bytes of live loaded font files in one window.
+pub const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
+/// The first id `ui_font_load` hands out; lower ids are the built-in fonts.
+pub const FIRST_LOADED_FONT_ID: u16 = 3;
+
+/// Vertical text metrics in thousandths of a logical pixel, all positive. `ascent` and
+/// `underline_y` are measured down from the `DrawText` `y`; `underline_y` is the top edge of the
+/// underline. `ascent + descent == line_height`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FontMetrics {
+    pub ascent_x1000: i64,
+    pub descent_x1000: i64,
+    pub line_height_x1000: i64,
+    pub underline_y_x1000: i64,
+    pub underline_px_x1000: i64,
+}
+
+impl FontMetrics {
+    /// The five metric outputs of `ui_font_metrics`, in order.
+    pub const fn to_abi(self) -> [i64; 5] {
+        [
+            self.ascent_x1000,
+            self.descent_x1000,
+            self.line_height_x1000,
+            self.underline_y_x1000,
+            self.underline_px_x1000,
+        ]
+    }
+}
+
+/// The `DrawText` line height in logical pixels: `ceil(size_px * 1.2)`.
+pub const fn text_line_height(size_px: u16) -> i64 {
+    (size_px as i64 * 12 + 9) / 10
+}
+
+/// Checks a `ui_font_load` request that needs no window: the face index, or an errno.
+pub fn font_load_request(len: usize, face_index: i64) -> Result<u32, i64> {
+    if len > MAX_FONT_INPUT {
+        return Err(EFBIG);
+    }
+    u32::try_from(face_index).map_err(|_| EINVAL)
+}
+
+/// Checks a `ui_font_free` request that needs no window: built-in fonts cannot be freed.
+pub fn font_free_request(font_id: i64) -> Result<i64, i64> {
+    if (0..i64::from(FIRST_LOADED_FONT_ID)).contains(&font_id) {
+        Err(EINVAL)
+    } else {
+        Ok(font_id)
+    }
+}
+
+/// The checked `size_px` of a `ui_font_metrics` request.
+pub fn font_metrics_request(size_px: i64) -> Result<u16, i64> {
+    u16::try_from(size_px)
+        .ok()
+        .filter(|s| (1..=MAX_FONT_SIZE_PX).contains(s))
+        .ok_or(EINVAL)
+}
+
+/// The offset of face `face_index` in a TrueType, OpenType or collection file, or `EINVAL`.
+/// Checks the header and that the face's table directory lies inside the file; the tables
+/// themselves are not looked at.
+pub fn probe_font(data: &[u8], face_index: u32) -> Result<usize, i64> {
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes = data.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    };
+    let face = || -> Option<usize> {
+        let at = if data.starts_with(b"ttcf") {
+            if face_index >= u32_at(8)? {
+                return None;
+            }
+            let entry = usize::try_from(face_index).ok()?.checked_mul(4)?;
+            usize::try_from(u32_at(entry.checked_add(12)?)?).ok()?
+        } else if face_index == 0 {
+            0
+        } else {
+            return None;
+        };
+        // TrueType 1.0, OpenType CFF, and Apple's TrueType tag.
+        if ![0x0001_0000, 0x4f54_544f, 0x7472_7565].contains(&u32_at(at)?) {
+            return None;
+        }
+        let tables = usize::from(u16::from_be_bytes([*data.get(at + 4)?, *data.get(at + 5)?]));
+        let end = at.checked_add(12 + tables * 16)?;
+        (tables > 0 && end <= data.len()).then_some(at)
+    };
+    face().ok_or(EINVAL)
+}
+
+/// The live loaded fonts of one window: ids, limits and the byte budget. `T` is whatever the
+/// host keeps per font. Ids rise from [`FIRST_LOADED_FONT_ID`] and are never reused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontTable<T> {
+    next: u32,
+    bytes: usize,
+    live: std::collections::BTreeMap<u16, (usize, T)>,
+}
+
+impl<T> Default for FontTable<T> {
+    fn default() -> Self {
+        Self {
+            next: u32::from(FIRST_LOADED_FONT_ID),
+            bytes: 0,
+            live: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> FontTable<T> {
+    /// Whether text may use `font_id`: built in, or loaded and not freed.
+    pub fn contains(&self, font_id: u16) -> bool {
+        font_id < FIRST_LOADED_FONT_ID || self.live.contains_key(&font_id)
+    }
+
+    /// As [`FontTable::contains`] for an id straight from a program.
+    pub fn live_id(&self, font_id: i64) -> Option<u16> {
+        u16::try_from(font_id).ok().filter(|id| self.contains(*id))
+    }
+
+    /// The loaded fonts by id.
+    pub fn iter(&self) -> impl Iterator<Item = (u16, &T)> {
+        self.live.iter().map(|(id, (_, font))| (*id, font))
+    }
+
+    /// Retains a font of `len` bytes: `ENOMEM` past [`MAX_FONTS`] or the last id, `ENOBUFS`
+    /// past [`MAX_FONT_BYTES`].
+    pub fn insert(&mut self, len: usize, font: T) -> Result<u16, i64> {
+        let id = u16::try_from(self.next).map_err(|_| ENOMEM)?;
+        if self.live.len() >= MAX_FONTS {
+            return Err(ENOMEM);
+        }
+        if self.bytes.saturating_add(len) > MAX_FONT_BYTES {
+            return Err(ENOBUFS);
+        }
+        self.next += 1;
+        self.bytes += len;
+        self.live.insert(id, (len, font));
+        Ok(id)
+    }
+
+    /// Drops a loaded font and its bytes. `EINVAL` for a built-in font, `ENOENT` if not live.
+    pub fn remove(&mut self, font_id: i64) -> Result<(), i64> {
+        let id = u16::try_from(font_free_request(font_id)?).map_err(|_| ENOENT)?;
+        let (len, _) = self.live.remove(&id).ok_or(ENOENT)?;
+        self.bytes -= len;
+        Ok(())
+    }
+
+    /// `ENOENT` if any `DrawText` names a font that is not live.
+    pub fn check_draws(&self, cmds: &[Cmd]) -> Result<(), i64> {
+        if crate::bui::draw_text_font_ids(cmds).all(|id| self.contains(id)) {
+            Ok(())
+        } else {
+            Err(ENOENT)
+        }
+    }
+}
+
+/// The loaded fonts of `RecordingHost`. Only the file header is checked; every font measures
+/// alike.
+pub type RecordingFonts = FontTable<()>;
+
+impl RecordingFonts {
+    pub fn load(&mut self, data: &[u8], face_index: u32) -> (i64, i64) {
+        let got = font_load_request(data.len(), face_index.into())
+            .and_then(|index| probe_font(data, index))
+            .and_then(|_| self.insert(data.len(), ()));
+        match got {
+            Ok(id) => (i64::from(id), 0),
+            Err(err) => (0, err),
+        }
+    }
+
+    pub fn free(&mut self, font_id: i64) -> (bool, i64) {
+        match self.remove(font_id) {
+            Ok(()) => (true, 0),
+            Err(err) => (false, err),
+        }
+    }
+
+    pub fn metrics(&self, font_id: i64, size_px: u16) -> Result<FontMetrics, i64> {
+        self.live_id(font_id).ok_or(ENOENT)?;
+        Ok(recording_metrics(size_px))
+    }
+}
+
+/// The deterministic font metrics of `RecordingHost` (every font alike): the baseline is
+/// `size_px` below the top, the underline a tenth of `size_px` below it and a twentieth thick,
+/// each at least one pixel.
+pub fn recording_metrics(size_px: u16) -> FontMetrics {
+    let size = i64::from(size_px);
+    let line_height = text_line_height(size_px) * 1000;
+    FontMetrics {
+        ascent_x1000: size * 1000,
+        descent_x1000: line_height - size * 1000,
+        line_height_x1000: line_height,
+        underline_y_x1000: size * 1000 + (size * 100).max(1000),
+        underline_px_x1000: (size * 50).max(1000),
+    }
 }

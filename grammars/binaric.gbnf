@@ -252,7 +252,7 @@ bedrock-2 ::=
   "key_open_hmac_sha384" | "key_open_hmac_sha512" | "key_open_ml_kem_1024" | "key_open_kdf_secret" |
   "sign_ecdsa_p384" | "key_open_ecdsa_p384" | "ui_set_title" | "ui_present" | "ui_poll_event" |
   "ui_image_stat" | "ui_image_encode_png" | "ui_image_free" | "clipboard_set" |
-  "trust_lookup" | "trust_at"
+  "trust_lookup" | "trust_at" | "inflate_raw" | "ui_font_free" | "ui_set_fullscreen"
 
 bedrock-3 ::=
   "kv_put" | "http_respond" | "secret_eq" | "trace_emit" | "fs_open" | "fs_rename" | "net_connect" |
@@ -262,7 +262,7 @@ bedrock-3 ::=
   "hmac_sha384_verify" | "hmac_sha512_verify" | "hkdf_sha384_derive_aes256gcm" |
   "hkdf_sha384_derive_hmac_sha384" | "hkdf_sha512_derive_hmac_sha512" |
   "hkdf_sha384_derive_kdf_secret" | "verify_ecdsa_p384" | "tls_accept_with_key" |
-  "ui_image_render"
+  "ui_image_render" | "ui_font_load" | "ui_font_metrics"
 
 bedrock-4 ::=
   "udp_send" | "aead_seal_aes256gcm" | "proc_spawn" | "chan_send_after" | "ui_image_load" |

@@ -1,8 +1,12 @@
 //! The events script, the live event queue and the winit translations.
 
-use binaric::ui::{Key, UiEvent, MOD_CTRL, MOD_SHIFT};
+use binaric::ui::{Key, UiEvent, EACCES, MOD_CTRL, MOD_SHIFT};
+use binaric_ui::app::Grants;
 use binaric_ui::events::parse_events;
-use binaric_ui::live::{map_key, modifier_bits, scroll_delta, window_title, EventQueue};
+use binaric_ui::live::{
+    is_fullscreen_exit, map_key, modifier_bits, scroll_delta, window_title, window_title_for,
+    EventQueue, FullscreenGate,
+};
 use winit::dpi::PhysicalPosition;
 use winit::event::MouseScrollDelta;
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
@@ -82,7 +86,7 @@ fn bad_scripts_are_refused() {
         r#"[{"kind":"pointer_down","x":1}]"#,
         r#"[{"kind":"pointer_down","x":1,"y":"2"}]"#,
         r#"[{"kind":"pointer_down","x":1,"y":2,"buton":1}]"#,
-        r#"[{"kind":"key_down","key":"F1"}]"#,
+        r#"[{"kind":"key_down","key":"F13"}]"#,
         "not json",
     ] {
         assert!(parse_events(bad).is_err(), "{bad}");
@@ -127,7 +131,7 @@ fn winit_translations() {
         map_key(&WinitKey::Named(NamedKey::ArrowLeft)),
         Some(Key::ArrowLeft)
     );
-    assert_eq!(map_key(&WinitKey::Named(NamedKey::F1)), None);
+    assert_eq!(map_key(&WinitKey::Named(NamedKey::F13)), None);
     assert_eq!(map_key(&WinitKey::Named(NamedKey::Shift)), None);
     assert_eq!(
         modifier_bits(ModifiersState::SHIFT | ModifiersState::CONTROL),
@@ -147,7 +151,101 @@ fn winit_translations() {
     );
     assert_eq!(window_title("a\nb"), "[binaric-ui caps=window] ab");
     assert_eq!(
-        binaric_ui::live::window_title_for("ab", false, true, false),
+        binaric_ui::live::window_title_for(
+            "ab",
+            Grants {
+                clipboard: true,
+                ..Grants::default()
+            }
+        ),
         "[binaric-ui caps=window clipboard] ab"
+    );
+}
+
+#[test]
+fn extended_keys_translate_and_script() {
+    let keys = [
+        (NamedKey::PageUp, Key::PageUp, 0x11_0004),
+        (NamedKey::PageDown, Key::PageDown, 0x11_0005),
+        (NamedKey::Home, Key::Home, 0x11_0006),
+        (NamedKey::End, Key::End, 0x11_0007),
+        (NamedKey::Insert, Key::Insert, 0x11_0008),
+        (NamedKey::Delete, Key::Delete, 0x11_0009),
+        (NamedKey::F1, Key::F1, 0x11_000a),
+        (NamedKey::F2, Key::F2, 0x11_000b),
+        (NamedKey::F3, Key::F3, 0x11_000c),
+        (NamedKey::F4, Key::F4, 0x11_000d),
+        (NamedKey::F5, Key::F5, 0x11_000e),
+        (NamedKey::F6, Key::F6, 0x11_000f),
+        (NamedKey::F7, Key::F7, 0x11_0010),
+        (NamedKey::F8, Key::F8, 0x11_0011),
+        (NamedKey::F9, Key::F9, 0x11_0012),
+        (NamedKey::F10, Key::F10, 0x11_0013),
+        (NamedKey::F11, Key::F11, 0x11_0014),
+        (NamedKey::F12, Key::F12, 0x11_0015),
+    ];
+    for (named, key, code) in keys {
+        assert_eq!(map_key(&WinitKey::Named(named)), Some(key));
+        let name = format!("{named:?}");
+        let script = format!(r#"[{{"kind":"key_down","key":"{name}"}}]"#);
+        let events = parse_events(&script).unwrap();
+        let want = UiEvent::KeyDown {
+            key,
+            modifiers: 0,
+            repeat: false,
+        };
+        assert_eq!(events, std::slice::from_ref(&want));
+        let abi = want.to_abi();
+        assert_eq!((abi.1, abi.4.as_str()), (code, name.as_str()));
+    }
+}
+
+#[test]
+fn only_the_exit_chords_leave_fullscreen() {
+    let f11 = WinitKey::Named(NamedKey::F11);
+    let escape = WinitKey::Named(NamedKey::Escape);
+    let (alt, meta) = (ModifiersState::ALT, ModifiersState::SUPER);
+    assert!(is_fullscreen_exit(&f11, alt));
+    assert!(is_fullscreen_exit(&f11, alt | ModifiersState::SHIFT));
+    assert!(is_fullscreen_exit(&escape, meta));
+    // These stay the app's.
+    for (key, modifiers) in [
+        (&f11, ModifiersState::empty()),
+        (&f11, meta),
+        (&escape, ModifiersState::empty()),
+        (&escape, alt),
+        (&WinitKey::Character("f".into()), alt | meta),
+    ] {
+        assert!(!is_fullscreen_exit(key, modifiers), "{key:?} {modifiers:?}");
+    }
+}
+
+#[test]
+fn the_user_outranks_the_app_on_fullscreen() {
+    let mut denied = FullscreenGate::new(false);
+    assert_eq!(denied.request(true), Err(EACCES));
+    assert_eq!(denied.take(), None);
+    assert_eq!(denied.request(false), Ok(()));
+
+    let mut gate = FullscreenGate::new(true);
+    assert_eq!(gate.request(true), Ok(()));
+    assert_eq!((gate.take(), gate.take()), (Some(true), None));
+    // The chord drops a switch in flight and refuses new ones until the user acts again.
+    assert_eq!(gate.request(true), Ok(()));
+    gate.force_exit();
+    assert_eq!(gate.take(), None);
+    assert_eq!(gate.request(true), Err(EACCES));
+    assert_eq!(gate.request(false), Ok(()));
+    gate.user_input();
+    assert_eq!(gate.request(true), Ok(()));
+    assert_eq!(gate.take(), Some(true));
+
+    let granted = Grants {
+        fullscreen: true,
+        ..Grants::default()
+    };
+    assert_eq!(
+        window_title_for("ab", granted),
+        "[binaric-ui caps=window fullscreen] ab"
     );
 }

@@ -1,7 +1,7 @@
 //! v0.21a capability-safe display-list UI (wire ops `186..=190`, UI_BEDROCK_v0.21.md):
 //! `(cap window)`, the `[ui]` effect, BUI1 frame validation and the event ABI.
 
-use binaric::bui::{BuiWriter, Cmd, Font, MAX_COMMANDS, MAX_FRAME_BYTES};
+use binaric::bui::{BuiWriter, Cmd, FONT_SANS, MAX_COMMANDS, MAX_FRAME_BYTES};
 use binaric::bytecode::{compile_to_bytecode, vm_exec, BedrockExtOp};
 use binaric::hash::{canonicalize_and_hash, CommittedProgram, HASH_FORMAT_VERSION};
 use binaric::interp::{
@@ -105,7 +105,7 @@ fn sample_frame() -> Vec<u8> {
             x: 4,
             y: 4,
             max_w: 0,
-            font: Font::Sans,
+            font_id: FONT_SANS,
             size_px: 16,
             rgba: 0xffff_ffff,
             text: "hi".to_string(),
@@ -374,7 +374,7 @@ impl UiHost for FakeUi {
         self.0.lock().unwrap().titles.push(title.to_string());
         Ok(())
     }
-    fn measure_text(&mut self, _: Font, _: u16, _: Option<u32>, _: &str) -> (i64, i64) {
+    fn measure_text(&mut self, _: u16, _: u16, _: Option<u32>, _: &str) -> (i64, i64) {
         (7, 9)
     }
     fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64> {

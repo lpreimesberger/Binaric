@@ -6,20 +6,21 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use binaric::bui::{Cmd, Font};
+use binaric::bui::Cmd;
 use binaric::ui::{
-    ImageCreate, ImageEncode, ImageLoad, ImageStat, Key, UiEvent, UiHost, BUTTONS_LEFT,
-    BUTTONS_MIDDLE, BUTTONS_RIGHT, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, MOD_ALT, MOD_CTRL,
-    MOD_SHIFT, MOD_SUPER,
+    FontMetrics, ImageCreate, ImageEncode, ImageLoad, ImageStat, Key, UiEvent, UiHost,
+    BUTTONS_LEFT, BUTTONS_MIDDLE, BUTTONS_RIGHT, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, EACCES,
+    ENOENT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen as WinitFullscreen, Window, WindowId};
 
-use crate::app::{App, Engine};
+use crate::app::{App, Engine, Fullscreen, Grants};
+use crate::fonts::{FontSet, FontStore};
 use crate::images::ImageStore;
 use crate::render::{font_database, to_softbuffer, FontMode, Renderer};
 
@@ -111,11 +112,73 @@ impl EventQueue {
     }
 }
 
-/// The newest frame and title the main thread has not taken yet.
+/// The app's side of the fullscreen switch. The user's exit chord always wins: it also drops a
+/// switch still in flight, and the app cannot go back until the user presses something new.
+#[derive(Debug, Default)]
+pub struct FullscreenGate {
+    granted: bool,
+    /// The user left with the chord and has not pressed anything since.
+    held_off: bool,
+    /// The newest switch the main thread has not carried out.
+    wanted: Option<bool>,
+}
+
+impl FullscreenGate {
+    pub fn new(granted: bool) -> Self {
+        Self {
+            granted,
+            ..Self::default()
+        }
+    }
+
+    /// The app asks. `EACCES` to enter without a grant, or right after the user left.
+    pub fn request(&mut self, enabled: bool) -> Result<(), i64> {
+        if enabled && (!self.granted || self.held_off) {
+            return Err(EACCES);
+        }
+        self.wanted = Some(enabled);
+        Ok(())
+    }
+
+    /// The switch to carry out now.
+    pub fn take(&mut self) -> Option<bool> {
+        self.wanted.take()
+    }
+
+    /// The user pressed the exit chord.
+    pub fn force_exit(&mut self) {
+        self.wanted = None;
+        self.held_off = true;
+    }
+
+    /// The user pressed a key or button that went to the app.
+    pub fn user_input(&mut self) {
+        self.held_off = false;
+    }
+}
+
+/// Whether a key press is the shell's own way out of fullscreen: `Alt+F11` or `Super+Escape`.
+pub fn is_fullscreen_exit(key: &WinitKey, modifiers: ModifiersState) -> bool {
+    match key {
+        WinitKey::Named(NamedKey::F11) => modifiers.alt_key(),
+        WinitKey::Named(NamedKey::Escape) => modifiers.super_key(),
+        _ => false,
+    }
+}
+
+/// What the main thread has not taken yet: the newest frame, with the fonts it was accepted
+/// with, the newest title, and the fullscreen switch.
 #[derive(Default)]
 struct Mailbox {
-    frame: Option<Vec<Cmd>>,
+    frame: Option<(Vec<Cmd>, FontSet)>,
     title: Option<String>,
+    fullscreen: FullscreenGate,
+}
+
+impl Mailbox {
+    fn is_empty(&self) -> bool {
+        self.frame.is_none() && self.title.is_none() && self.fullscreen.wanted.is_none()
+    }
 }
 
 struct Shared {
@@ -134,18 +197,19 @@ struct LiveHost {
     shared: Arc<Shared>,
     proxy: EventLoopProxy<Wake>,
     renderer: Renderer,
+    fonts: FontStore,
 }
 
 impl LiveHost {
     /// Posts to the mailbox, waking the main thread only if it was empty.
-    fn post(&self, put: impl FnOnce(&mut Mailbox)) -> Result<(), i64> {
+    fn post(&self, put: impl FnOnce(&mut Mailbox) -> Result<(), i64>) -> Result<(), i64> {
         if self.shared.events.is_closed() {
             return Err(EPIPE);
         }
         let wake = {
             let mut mail = lock(&self.shared.mailbox);
-            let empty = mail.frame.is_none() && mail.title.is_none();
-            put(&mut mail);
+            let empty = mail.is_empty();
+            put(&mut mail)?;
             empty
         };
         if wake {
@@ -161,22 +225,30 @@ impl UiHost for LiveHost {
     }
 
     fn set_title(&mut self, title: &str) -> Result<(), i64> {
-        self.post(|mail| mail.title = Some(title.to_string()))
+        self.post(|mail| {
+            mail.title = Some(title.to_string());
+            Ok(())
+        })
     }
 
     fn measure_text(
         &mut self,
-        font: Font,
+        font_id: u16,
         size_px: u16,
         max_w_px: Option<u32>,
         text: &str,
     ) -> (i64, i64) {
-        self.renderer.measure_text(font, size_px, max_w_px, text)
+        self.renderer.measure_text(font_id, size_px, max_w_px, text)
     }
 
     fn present(&mut self, frame: Vec<Cmd>) -> Result<(), i64> {
+        self.fonts.check_draws(&frame)?;
         lock(&self.shared.images).check_draws(&frame)?;
-        self.post(|mail| mail.frame = Some(frame))
+        let fonts = self.fonts.set();
+        self.post(|mail| {
+            mail.frame = Some((frame, fonts));
+            Ok(())
+        })
     }
 
     fn image_stat(&mut self, data: &[u8]) -> ImageStat {
@@ -200,11 +272,33 @@ impl UiHost for LiveHost {
     }
 
     fn image_render(&mut self, img_id: i64, _frame: &[u8], cmds: Vec<Cmd>) -> Result<(), i64> {
+        self.fonts.check_draws(&cmds)?;
         lock(&self.shared.images).render_into(img_id, &cmds, &mut self.renderer)
     }
 
     fn image_live(&mut self, img_id: u32) -> bool {
         lock(&self.shared.images).contains(img_id)
+    }
+
+    fn font_load(&mut self, data: &[u8], face_index: u32) -> Result<u16, i64> {
+        let id = self.fonts.load(data, face_index)?;
+        self.renderer.set_fonts(&self.fonts.set());
+        Ok(id)
+    }
+
+    fn font_free(&mut self, font_id: i64) -> Result<(), i64> {
+        self.fonts.free(font_id)?;
+        self.renderer.set_fonts(&self.fonts.set());
+        Ok(())
+    }
+
+    fn font_metrics(&mut self, font_id: i64, size_px: u16) -> Result<FontMetrics, i64> {
+        let id = self.fonts.live_id(font_id).ok_or(ENOENT)?;
+        self.renderer.font_metrics(id, size_px).ok_or(ENOENT)
+    }
+
+    fn set_fullscreen(&mut self, enabled: bool) -> Result<(), i64> {
+        self.post(|mail| mail.fullscreen.request(enabled))
     }
 
     fn poll_event(&mut self, timeout_ms: i64) -> UiEvent {
@@ -215,30 +309,26 @@ impl UiHost for LiveHost {
 /// The title bar is outside what frames can paint: the shell's grant notice goes first, so a
 /// program's title can neither replace it nor push it out of view.
 pub fn window_title(title: &str) -> String {
-    let title: String = title
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect();
-    window_title_for(&title, false, false, false)
+    window_title_for(title, Grants::default())
 }
 
-/// As [`window_title`], naming `fs_root`, `clipboard` and `trust` when those grants are present.
-pub fn window_title_for(title: &str, fs_root: bool, clipboard: bool, trust: bool) -> String {
+/// As [`window_title`], naming what else was granted.
+pub fn window_title_for(title: &str, grants: Grants) -> String {
     let title: String = title
         .chars()
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
     let mut caps = String::from("window");
-    if fs_root {
-        caps.push_str(" fs_root");
-    }
-    if clipboard {
-        caps.push_str(" clipboard");
-    }
-    if trust {
-        caps.push_str(" trust");
+    for (granted, name) in [
+        (grants.fs_root, " fs_root"),
+        (grants.clipboard, " clipboard"),
+        (grants.trust, " trust"),
+        (grants.fullscreen, " fullscreen"),
+    ] {
+        if granted {
+            caps.push_str(name);
+        }
     }
     format!("[binaric-ui caps={caps}] {title}")
 }
@@ -255,6 +345,24 @@ pub fn map_key(key: &WinitKey) -> Option<Key> {
         WinitKey::Named(NamedKey::ArrowDown) => Key::ArrowDown,
         WinitKey::Named(NamedKey::ArrowLeft) => Key::ArrowLeft,
         WinitKey::Named(NamedKey::ArrowRight) => Key::ArrowRight,
+        WinitKey::Named(NamedKey::PageUp) => Key::PageUp,
+        WinitKey::Named(NamedKey::PageDown) => Key::PageDown,
+        WinitKey::Named(NamedKey::Home) => Key::Home,
+        WinitKey::Named(NamedKey::End) => Key::End,
+        WinitKey::Named(NamedKey::Insert) => Key::Insert,
+        WinitKey::Named(NamedKey::Delete) => Key::Delete,
+        WinitKey::Named(NamedKey::F1) => Key::F1,
+        WinitKey::Named(NamedKey::F2) => Key::F2,
+        WinitKey::Named(NamedKey::F3) => Key::F3,
+        WinitKey::Named(NamedKey::F4) => Key::F4,
+        WinitKey::Named(NamedKey::F5) => Key::F5,
+        WinitKey::Named(NamedKey::F6) => Key::F6,
+        WinitKey::Named(NamedKey::F7) => Key::F7,
+        WinitKey::Named(NamedKey::F8) => Key::F8,
+        WinitKey::Named(NamedKey::F9) => Key::F9,
+        WinitKey::Named(NamedKey::F10) => Key::F10,
+        WinitKey::Named(NamedKey::F11) => Key::F11,
+        WinitKey::Named(NamedKey::F12) => Key::F12,
         WinitKey::Character(s) => {
             let mut chars = s.chars();
             match (chars.next(), chars.next()) {
@@ -294,10 +402,16 @@ struct Surface {
 }
 
 impl Surface {
-    fn open(event_loop: &ActiveEventLoop, title: &str, size: (u32, u32)) -> Result<Self, String> {
+    fn open(
+        event_loop: &ActiveEventLoop,
+        title: &str,
+        size: (u32, u32),
+        fullscreen: bool,
+    ) -> Result<Self, String> {
         let attributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(size.0, size.1));
+            .with_inner_size(LogicalSize::new(size.0, size.1))
+            .with_fullscreen(fullscreen.then_some(WinitFullscreen::Borderless(None)));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -309,6 +423,15 @@ impl Surface {
         let surface = softbuffer::Surface::new(&context, Arc::clone(&window))
             .map_err(|e| format!("cannot create a drawing surface: {e}"))?;
         Ok(Surface { window, surface })
+    }
+
+    /// Borderless on the window's current monitor, or back to a window with its title bar. The
+    /// window system answers with ordinary resize events.
+    fn set_fullscreen(&self, enabled: bool) {
+        if enabled != self.window.fullscreen().is_some() {
+            self.window
+                .set_fullscreen(enabled.then_some(WinitFullscreen::Borderless(None)));
+        }
     }
 
     /// `(logical width, logical height, scale x 1000)`.
@@ -357,9 +480,8 @@ struct Pending {
 
 struct Shell {
     title: String,
-    fs_root: bool,
-    clipboard: bool,
-    trust: bool,
+    grants: Grants,
+    start_fullscreen: bool,
     initial_size: (u32, u32),
     pending: Option<Pending>,
     shared: Arc<Shared>,
@@ -369,6 +491,8 @@ struct Shell {
     cursor: (i64, i64),
     buttons: i64,
     modifiers: ModifiersState,
+    /// The exit chord's key, until it is released: neither it nor its repeats reach the app.
+    exit_key: Option<WinitKey>,
     close_deadline: Option<Instant>,
     outcome: Option<Result<(), String>>,
 }
@@ -386,6 +510,7 @@ impl Shell {
                     shared,
                     proxy: p.proxy,
                     renderer: p.renderer,
+                    fonts: FontStore::default(),
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let clip = if p.app.clipboard_granted() {
@@ -433,6 +558,30 @@ impl Shell {
         }
     }
 
+    /// Handles the exit chord before the app can see it. True if the event was the shell's.
+    fn intercept_key(&mut self, key: &WinitKey, pressed: bool) -> bool {
+        if self.exit_key.as_ref() == Some(key) {
+            if !pressed {
+                self.exit_key = None;
+            }
+            return true;
+        }
+        let fullscreen = self
+            .surface
+            .as_ref()
+            .filter(|s| s.window.fullscreen().is_some());
+        let Some(surface) = fullscreen else {
+            return false;
+        };
+        if !pressed || !is_fullscreen_exit(key, self.modifiers) {
+            return false;
+        }
+        lock(&self.shared.mailbox).fullscreen.force_exit();
+        surface.set_fullscreen(false);
+        self.exit_key = Some(key.clone());
+        true
+    }
+
     fn close_window(&mut self) {
         if self.close_deadline.is_none() {
             self.close_deadline = Some(Instant::now() + CLOSE_GRACE);
@@ -447,8 +596,8 @@ impl ApplicationHandler<Wake> for Shell {
         if self.surface.is_some() || self.close_deadline.is_some() {
             return;
         }
-        let title = window_title_for(&self.title, self.fs_root, self.clipboard, self.trust);
-        match Surface::open(event_loop, &title, self.initial_size) {
+        let title = window_title_for(&self.title, self.grants);
+        match Surface::open(event_loop, &title, self.initial_size, self.start_fullscreen) {
             Ok(surface) => {
                 let (w, h, scale) = surface.size();
                 *lock(&self.shared.size) = (w, h, scale);
@@ -466,17 +615,20 @@ impl ApplicationHandler<Wake> for Shell {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
         match wake {
             Wake::Mail => {
-                let mail = std::mem::take(&mut *lock(&self.shared.mailbox));
-                if let (Some(title), Some(s)) = (mail.title, &self.surface) {
-                    s.window.set_title(&window_title_for(
-                        &title,
-                        self.fs_root,
-                        self.clipboard,
-                        self.trust,
-                    ));
+                let (frame, title, fullscreen) = {
+                    let mut mail = lock(&self.shared.mailbox);
+                    let fullscreen = mail.fullscreen.take();
+                    (mail.frame.take(), mail.title.take(), fullscreen)
+                };
+                if let (Some(title), Some(s)) = (title, &self.surface) {
+                    s.window.set_title(&window_title_for(&title, self.grants));
                 }
-                if let Some(frame) = mail.frame {
+                if let (Some(enabled), Some(s)) = (fullscreen, &self.surface) {
+                    s.set_fullscreen(enabled);
+                }
+                if let Some((frame, fonts)) = frame {
                     self.frame = frame;
+                    self.renderer.set_fonts(&fonts);
                     self.redraw();
                 }
             }
@@ -525,6 +677,9 @@ impl ApplicationHandler<Wake> for Shell {
                     _ => return,
                 };
                 let (x, y) = self.cursor;
+                if state == ElementState::Pressed {
+                    lock(&self.shared.mailbox).fullscreen.user_input();
+                }
                 self.shared.events.push(if state == ElementState::Pressed {
                     self.buttons |= bit;
                     UiEvent::PointerDown { x, y, button }
@@ -545,7 +700,13 @@ impl ApplicationHandler<Wake> for Shell {
             WindowEvent::KeyboardInput { event, .. } => {
                 let modifiers = modifier_bits(self.modifiers);
                 let pressed = event.state == ElementState::Pressed;
+                if self.intercept_key(&event.logical_key, pressed) {
+                    return;
+                }
                 if let Some(key) = map_key(&event.logical_key) {
+                    if pressed && !event.repeat {
+                        lock(&self.shared.mailbox).fullscreen.user_input();
+                    }
                     self.shared.events.push(if pressed {
                         UiEvent::KeyDown {
                             key,
@@ -578,6 +739,7 @@ impl ApplicationHandler<Wake> for Shell {
                 // Releases may happen elsewhere; do not report keys or buttons as held.
                 self.buttons = 0;
                 self.modifiers = ModifiersState::empty();
+                self.exit_key = None;
             }
             _ => {}
         }
@@ -613,18 +775,17 @@ pub fn run(
     let db = font_database(FontMode::System);
     let shared = Arc::new(Shared {
         events: EventQueue::default(),
-        mailbox: Mutex::default(),
+        mailbox: Mutex::new(Mailbox {
+            fullscreen: FullscreenGate::new(app.grants().fullscreen),
+            ..Mailbox::default()
+        }),
         size: Mutex::new((size.0.into(), size.1.into(), 1000)),
         images: Mutex::new(ImageStore::default()),
     });
-    let fs_root = app.fs_granted();
-    let clipboard = app.clipboard_granted();
-    let trust = app.trust_granted();
     let mut shell = Shell {
         title,
-        fs_root,
-        clipboard,
-        trust,
+        grants: app.grants(),
+        start_fullscreen: app.fullscreen() == Fullscreen::Start,
         initial_size: size,
         pending: Some(Pending {
             app,
@@ -640,6 +801,7 @@ pub fn run(
         cursor: (0, 0),
         buttons: 0,
         modifiers: ModifiersState::empty(),
+        exit_key: None,
         close_deadline: None,
         outcome: None,
     };

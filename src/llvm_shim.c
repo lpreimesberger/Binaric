@@ -278,6 +278,7 @@ extern int32_t binaric_rt_random_bytes(int64_t len, uint8_t **out_ptr, size_t *o
 extern int32_t binaric_rt_sha256(const uint8_t *in_ptr, size_t in_len, uint8_t **out_ptr, size_t *out_len);
 extern int32_t binaric_rt_gzip_compress(const uint8_t *in_ptr, size_t in_len, int64_t level, uint8_t **out_ptr, size_t *out_len);
 extern int32_t binaric_rt_gzip_decompress(const uint8_t *in_ptr, size_t in_len, int64_t max_out, uint8_t **out_ptr, size_t *out_len);
+extern int32_t binaric_rt_inflate_raw(const uint8_t *in_ptr, size_t in_len, int64_t max_out, uint8_t **out_ptr, size_t *out_len);
 extern int32_t binaric_rt_keygen_mldsa87(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
 extern int32_t binaric_rt_sign_mldsa87(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
 extern int64_t binaric_rt_verify_mldsa87(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *sig_ptr, size_t sig_len);
@@ -3111,15 +3112,16 @@ const BinaricBytes *binaric_crypto_sha256(const BinaricBytes *data) {
     return copy_err == 0 ? res : &g_empty_bytes;
 }
 
-static void binaric_gzip_run(int decompress, const BinaricBytes *data, int64_t param, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
+typedef int32_t (*binaric_flate_fn)(const uint8_t *, size_t, int64_t, uint8_t **, size_t *);
+
+static void binaric_flate_run(binaric_flate_fn run, const BinaricBytes *data, int64_t param, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
     *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 22;
     if (data && data->len < 0) { return; }
     size_t in_len = 0u;
     const uint8_t *in_ptr = binaric_crypto_bytes_ptr(data, &in_len);
     uint8_t *raw = NULL;
     size_t raw_len = 0u;
-    int32_t rc = decompress ? binaric_rt_gzip_decompress(in_ptr, in_len, param, &raw, &raw_len)
-                            : binaric_rt_gzip_compress(in_ptr, in_len, param, &raw, &raw_len);
+    int32_t rc = run(in_ptr, in_len, param, &raw, &raw_len);
     if (rc != 0) {
         if (raw) { binaric_rt_free(raw, raw_len); }
         *out_err = (int64_t)rc;
@@ -3132,11 +3134,15 @@ static void binaric_gzip_run(int decompress, const BinaricBytes *data, int64_t p
 }
 
 void binaric_gzip_compress(const BinaricBytes *data, int64_t level, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
-    binaric_gzip_run(0, data, level, out_ok, out_data, out_err);
+    binaric_flate_run(binaric_rt_gzip_compress, data, level, out_ok, out_data, out_err);
 }
 
 void binaric_gzip_decompress(const BinaricBytes *data, int64_t max_out, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
-    binaric_gzip_run(1, data, max_out, out_ok, out_data, out_err);
+    binaric_flate_run(binaric_rt_gzip_decompress, data, max_out, out_ok, out_data, out_err);
+}
+
+void binaric_inflate_raw(const BinaricBytes *data, int64_t max_out, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
+    binaric_flate_run(binaric_rt_inflate_raw, data, max_out, out_ok, out_data, out_err);
 }
 
 int64_t binaric_crypto_keygen_mldsa87(int64_t rtok, const BinaricSum **out_sum) {

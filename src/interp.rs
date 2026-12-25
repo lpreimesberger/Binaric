@@ -1,11 +1,14 @@
-use crate::bui::{self, Cmd, Font};
+use crate::bui::{self, Cmd};
 use crate::hash::CommittedProgram;
 use crate::ir::{
     BedrockId, Carry, ChanCarryOp, ChanTypedOp, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp,
     RegionId, ResourceId, SrcPort, SubgraphHash, TotalClose, Type, FS_O_APPEND, FS_O_CREATE,
     FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
-use crate::ui::{clamp_timeout_ms, measure_request, recording_measure, UiEvent};
+use crate::ui::{
+    clamp_timeout_ms, font_free_request, font_load_request, font_metrics_request, measure_request,
+    recording_measure, FontMetrics, UiEvent,
+};
 use binaric_crypto_rt::{
     ed25519_verify, mldsa87_verify, sha256_digest, sha384_digest, sha512_digest, KeyVault,
     RUNTIME_CRYPTO_CTX,
@@ -892,7 +895,7 @@ pub trait HostEnv {
     /// `ui_measure_text` for a request that passed [`crate::ui::measure_request`].
     fn ui_measure_text(
         &mut self,
-        _font: Font,
+        _font_id: u16,
         _size_px: u16,
         _max_w_px: Option<u32>,
         _text: &str,
@@ -931,6 +934,23 @@ pub trait HostEnv {
     /// Whether retained image `img_id` is live. Used to reject a frame before it is drawn.
     fn ui_image_live(&mut self, _img_id: u32) -> bool {
         false
+    }
+    // ---- v0.24 fonts and fullscreen. Defaults: no window (`ENOSYS`).
+    /// `ui_font_load` for a request that passed [`crate::ui::font_load_request`]:
+    /// `(font_id, errno)`.
+    fn ui_font_load(&mut self, _data: &[u8], _face_index: u32) -> (i64, i64) {
+        (0, 38)
+    }
+    /// `ui_font_free` for an id that is not a built-in font.
+    fn ui_font_free(&mut self, _font_id: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// `ui_font_metrics` with `size_px` in range. `Err` is an errno.
+    fn ui_font_metrics(&mut self, _font_id: i64, _size_px: u16) -> Result<FontMetrics, i64> {
+        Err(38)
+    }
+    fn ui_set_fullscreen(&mut self, _enabled: bool) -> (bool, i64) {
+        (false, 38)
     }
     // ---- v0.21c clipboard (`Cap<Clipboard>`). Size limits are enforced by
     // `eval_clipboard_bedrock`. Defaults: this host has no clipboard (`ENOSYS`).
@@ -2210,6 +2230,13 @@ pub struct RecordingUi {
     pub polls: Vec<i64>,
     /// v0.21b retained images.
     pub images: crate::ui::RecordingImages,
+    /// v0.24 loaded fonts.
+    pub fonts: crate::ui::RecordingFonts,
+    /// v0.24: whether the host was started with a fullscreen grant. Without it
+    /// `ui_set_fullscreen(true)` is `EACCES`.
+    pub allow_fullscreen: bool,
+    /// v0.24: whether the window is fullscreen now.
+    pub fullscreen: bool,
 }
 
 impl Default for RecordingUi {
@@ -2221,6 +2248,9 @@ impl Default for RecordingUi {
             titles: Vec::new(),
             polls: Vec::new(),
             images: crate::ui::RecordingImages::default(),
+            fonts: crate::ui::RecordingFonts::default(),
+            allow_fullscreen: false,
+            fullscreen: false,
         }
     }
 }
@@ -3634,15 +3664,21 @@ impl HostEnv for RecordingHost {
 
     fn ui_measure_text(
         &mut self,
-        _font: Font,
+        font_id: u16,
         size_px: u16,
         max_w_px: Option<u32>,
         text: &str,
     ) -> (i64, i64) {
+        if !self.ui.fonts.contains(font_id) {
+            return (0, 0);
+        }
         recording_measure(size_px, max_w_px, text)
     }
 
     fn ui_present(&mut self, frame: &[u8], cmds: Vec<Cmd>) -> (bool, i64) {
+        if let Err(err) = self.ui.fonts.check_draws(&cmds) {
+            return (false, err);
+        }
         if let Err(err) = self.ui.images.check_draws(&cmds, None) {
             return (false, err);
         }
@@ -3671,11 +3707,34 @@ impl HostEnv for RecordingHost {
     }
 
     fn ui_image_render(&mut self, img_id: i64, frame: &[u8], cmds: Vec<Cmd>) -> (bool, i64) {
+        if let Err(err) = self.ui.fonts.check_draws(&cmds) {
+            return (false, err);
+        }
         self.ui.images.render(img_id, frame, &cmds)
     }
 
     fn ui_image_live(&mut self, img_id: u32) -> bool {
         self.ui.images.contains(img_id)
+    }
+
+    fn ui_font_load(&mut self, data: &[u8], face_index: u32) -> (i64, i64) {
+        self.ui.fonts.load(data, face_index)
+    }
+
+    fn ui_font_free(&mut self, font_id: i64) -> (bool, i64) {
+        self.ui.fonts.free(font_id)
+    }
+
+    fn ui_font_metrics(&mut self, font_id: i64, size_px: u16) -> Result<FontMetrics, i64> {
+        self.ui.fonts.metrics(font_id, size_px)
+    }
+
+    fn ui_set_fullscreen(&mut self, enabled: bool) -> (bool, i64) {
+        if enabled && !self.ui.allow_fullscreen {
+            return (false, crate::ui::EACCES);
+        }
+        self.ui.fullscreen = enabled;
+        (true, 0)
     }
 
     fn clipboard_get(&mut self) -> (bool, String, i64) {
@@ -7040,6 +7099,21 @@ fn eval_bedrock_call(
                 Value::I64(err),
             ])
         }
+        BedrockId::InflateRaw => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "InflateRaw expected 2 inputs".into(),
+                ));
+            }
+            let stream = extract_bytes(&inputs[0], "InflateRaw", 0)?;
+            let max_out = extract_i64(&inputs[1], "InflateRaw", 1)?;
+            let (ok, data, err) = binaric_crypto_rt::inflate_raw(stream, max_out);
+            Ok(vec![
+                Value::Bool(ok),
+                Value::Bytes(charged_bytes(data)?),
+                Value::I64(err),
+            ])
+        }
         BedrockId::FsList => {
             if inputs.len() != 2 {
                 return Err(InterpError::RuntimeError("FsList expected 2 inputs".into()));
@@ -7681,7 +7755,11 @@ fn eval_bedrock_call(
         | BedrockId::UiImageCreate
         | BedrockId::UiImageEncodePng
         | BedrockId::UiImageFree
-        | BedrockId::UiImageRender => eval_ui_bedrock(id, inputs, host, tracker),
+        | BedrockId::UiImageRender
+        | BedrockId::UiFontLoad
+        | BedrockId::UiFontFree
+        | BedrockId::UiFontMetrics
+        | BedrockId::UiSetFullscreen => eval_ui_bedrock(id, inputs, host, tracker),
         BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
             eval_clipboard_bedrock(id, inputs, host, tracker)
         }
@@ -7891,8 +7969,8 @@ pub fn eval_v019b_bedrock(
     }
 }
 
-/// The v0.21a window bedrocks, shared by the interpreter and the BIRC VM. All five preserve
-/// `Cap<Window>`. Every argument is checked here, so no `HostEnv` sees an invalid frame, font,
+/// The window bedrocks (v0.21a, v0.21b, v0.24), shared by the interpreter and the BIRC VM. All
+/// preserve `Cap<Window>`. Every argument is checked here, so no `HostEnv` sees an invalid frame, font,
 /// size or timeout.
 pub fn eval_ui_bedrock(
     id: BedrockId,
@@ -7983,6 +8061,39 @@ pub fn eval_ui_bedrock(
                 Ok(cmds) => host.ui_image_render(int(1)?, frame, cmds),
                 Err(e) => (false, e.errno()),
             }));
+        }
+        BedrockId::UiFontLoad => {
+            let data = extract_bytes(&inputs[1], name, 1)?;
+            let (id, err) = match font_load_request(data.len(), int(2)?) {
+                Ok(face_index) => host.ui_font_load(data, face_index),
+                Err(err) => (0, err),
+            };
+            out.extend([id, err].map(Value::I64));
+        }
+        BedrockId::UiFontFree => out.extend(status(match font_free_request(int(1)?) {
+            Ok(font_id) => host.ui_font_free(font_id),
+            Err(err) => (false, err),
+        })),
+        BedrockId::UiFontMetrics => {
+            let font_id = int(1)?;
+            let got = font_metrics_request(int(2)?)
+                .and_then(|size_px| host.ui_font_metrics(font_id, size_px));
+            out.push(Value::Bool(got.is_ok()));
+            let (m, err) = match got {
+                Ok(m) => (m, 0),
+                Err(err) => (FontMetrics::default(), err),
+            };
+            out.extend(m.to_abi().map(Value::I64));
+            out.push(Value::I64(err));
+        }
+        BedrockId::UiSetFullscreen => {
+            let Value::Bool(enabled) = &inputs[1] else {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name}: input 1 must be bool, got {:?}",
+                    inputs[1]
+                )));
+            };
+            out.extend(status(host.ui_set_fullscreen(*enabled)));
         }
         BedrockId::UiPollEvent => {
             let (kind, a, b, c, event_text) =

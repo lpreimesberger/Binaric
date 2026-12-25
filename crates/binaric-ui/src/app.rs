@@ -39,11 +39,35 @@ const EFFECT_NAMES: [(EffectMask, &str); 16] = [
     (EffectMask::TRUST, "trust"),
 ];
 
+/// The key chords the shell keeps for itself in fullscreen.
+pub const EXIT_CHORDS: &str = "Alt+F11 or Super+Escape";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Engine {
     #[default]
     Birc,
     Interp,
+}
+
+/// Whether the app's window may cover the whole screen, title bar notice included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Fullscreen {
+    /// `ui_set_fullscreen(true)` is `EACCES`.
+    #[default]
+    Denied,
+    /// `--allow-fullscreen`: starts windowed; the app may switch.
+    Allowed,
+    /// `--fullscreen`: starts fullscreen; the app may switch.
+    Start,
+}
+
+/// What the shell granted beyond the window, as the title bar names it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Grants {
+    pub fs_root: bool,
+    pub clipboard: bool,
+    pub trust: bool,
+    pub fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +109,7 @@ pub struct App {
     clipboard: bool,
     /// `--allow-trust` / `--trust-dir` granted `(cap trust)`.
     trust: Option<TrustRing>,
+    fullscreen: Fullscreen,
 }
 
 impl App {
@@ -126,22 +151,35 @@ impl App {
             fs_root,
             clipboard,
             trust,
+            fullscreen: Fullscreen::Denied,
         })
     }
 
-    pub fn fs_granted(&self) -> bool {
-        self.fs_root.is_some()
+    /// Sets the fullscreen grant; it is denied until then.
+    pub fn with_fullscreen(mut self, fullscreen: Fullscreen) -> App {
+        self.fullscreen = fullscreen;
+        self
+    }
+
+    pub fn fullscreen(&self) -> Fullscreen {
+        self.fullscreen
     }
 
     pub fn clipboard_granted(&self) -> bool {
         self.clipboard
     }
 
-    pub fn trust_granted(&self) -> bool {
-        self.trust.is_some()
+    pub fn grants(&self) -> Grants {
+        Grants {
+            fs_root: self.fs_root.is_some(),
+            clipboard: self.clipboard,
+            trust: self.trust.is_some(),
+            fullscreen: self.fullscreen != Fullscreen::Denied,
+        }
     }
 
-    /// What the app was granted, from its verified effects and entry capabilities.
+    /// What the app was granted, from its verified effects and entry capabilities, and how to
+    /// leave fullscreen if it may use it.
     pub fn banner(&self) -> String {
         let absent: Vec<String> = [
             (EffectMask::FS, "fs"),
@@ -153,10 +191,15 @@ impl App {
         .filter(|(mask, _)| !self.effects.contains(*mask))
         .map(|(_, name)| format!("no {name}"))
         .collect();
+        let mut caps = self.entry_caps.join(" ");
+        let mut exit = String::new();
+        if self.grants().fullscreen {
+            caps.push_str(" fullscreen");
+            exit = format!("\n[binaric-ui] fullscreen: {EXIT_CHORDS} always returns to the window");
+        }
         format!(
-            "[binaric-ui] effects=[{}] caps=[{}] ({})",
+            "[binaric-ui] effects=[{}] caps=[{caps}] ({}){exit}",
             effect_names(self.effects).join(" "),
-            self.entry_caps.join(" "),
             absent.join(", ")
         )
     }

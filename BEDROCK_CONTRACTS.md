@@ -1113,3 +1113,19 @@ Ops 191..=196, appended after `V021A_BEDROCKS`, all `CapLaw::Preserve` on `Cap<W
 * `trust_at` / `binaric.trust.at/1`: `(cap trust)`, `i64 index` -> the same fields plus the 32-byte `pubkey_sha256`. Entries are sorted by that digest. No ring is `ENOSYS`. A negative or out-of-range index is `ENOENT`.
 
 Nothing in the language adds or removes a key. `binaric trust` is the only writer. `HASH_FORMAT_VERSION` stays 3.
+
+## v0.24 additive bedrocks: raw DEFLATE, loaded fonts, font metrics, fullscreen
+
+Ops 203..=207, appended in `V024_BEDROCKS` after `V022_BEDROCKS`, all `CapLaw::Preserve`. `HASH_FORMAT_VERSION` stays 3.
+
+| Surface name | Contract id | Op | Effect | Signature |
+| :--- | :--- | :--- | :--- | :--- |
+| `inflate_raw` | `binaric.compress.inflate_raw/1` | 203 | pure | `(Bytes data, I64 max_out) -> (Bool ok, Bytes out, I64 err)` |
+| `ui_font_load` | `binaric.ui.font_load/1` | 204 | `UI` | `(Cap<Window>, Bytes font, I64 face_index) -> (Cap<Window>, I64 font_id, I64 err)` |
+| `ui_font_free` | `binaric.ui.font_free/1` | 205 | `UI` | `(Cap<Window>, I64 font_id) -> (Cap<Window>, Bool ok, I64 err)` |
+| `ui_font_metrics` | `binaric.ui.font_metrics/1` | 206 | `UI` | `(Cap<Window>, I64 font_id, I64 size_px) -> (Cap<Window>, Bool ok, I64 ascent_x1000, I64 descent_x1000, I64 line_height_x1000, I64 underline_y_x1000, I64 underline_px_x1000, I64 err)` |
+| `ui_set_fullscreen` | `binaric.ui.set_fullscreen/1` | 207 | `UI` | `(Cap<Window>, Bool enabled) -> (Cap<Window>, Bool ok, I64 err)` |
+
+**`inflate_raw`.** Decompresses exactly one raw DEFLATE stream (RFC 1951), as a ZIP method-8 member stores it: no zlib or gzip header. The rules are those of `gzip_decompress`: `max_out` outside `0..=64 MiB` is `(false, b"", 22)`; output over `max_out` is `(false, b"", 27)`, having produced at most `max_out + 1` bytes; a corrupt, empty or truncated stream, or any byte after the final block, is `(false, b"", 22)`. Raw DEFLATE has no checksum, so a program reading a ZIP should compare the size and CRC-32 of the archive's directory itself. The one implementation is `inflate_raw` in `crates/binaric-crypto-rt`, used by the interpreter, the BIRC VM, `binaric-embed` with its `gzip` feature, and native code (which links `libbinaric_crypto_rt`). `binaric-embed` without `gzip` answers `(false, b"", 38)`.
+
+**Window ops.** Semantics, limits, the shell's `--fullscreen` and `--allow-fullscreen` grants, and the key codes added in v0.24 are in `UI_BEDROCK_v0.21.md` sections 3 and 12.

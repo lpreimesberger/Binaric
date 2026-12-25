@@ -12,7 +12,10 @@ binaric-ui run app.bnr --require-signed --trust author.bpub.json
 binaric-ui run app.sexpr --screenshot out.png --events events.json   # no display needed
 ```
 
-The CLI, the events format, fonts and threading are specified in section 8 of
+Apps may load their own fonts. Covering the whole screen needs `--fullscreen` or
+`--allow-fullscreen`; Alt+F11 or Super+Escape always returns to the window.
+
+The CLI, the events format, fonts and threading are specified in sections 8 and 12 of
 [`UI_BEDROCK_v0.21.md`](../../UI_BEDROCK_v0.21.md).
 
 No C libraries are needed to build. On Linux the X11, Wayland and xkbcommon libraries are

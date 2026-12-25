@@ -1952,6 +1952,20 @@ pub enum BedrockId {
     TrustLookup,
     /// v0.22 (wire op 202): entry at a fingerprint-sorted index.
     TrustAt,
+    /// v0.24 (wire op 203): pure raw DEFLATE (RFC 1951) with a mandatory output cap:
+    /// `(Bytes, I64 max_out) -> (Bool, Bytes, I64 err)`.
+    InflateRaw,
+    /// v0.24 (wire op 204): retain one TTF / OTF / TTC face:
+    /// `(Cap<Window>, Bytes, I64 face_index) -> (Cap<Window>, I64 font_id, I64 err)`.
+    UiFontLoad,
+    /// v0.24 (wire op 205): `(Cap<Window>, I64 font_id) -> (Cap<Window>, Bool, I64 err)`.
+    UiFontFree,
+    /// v0.24 (wire op 206): `(Cap<Window>, I64 font_id, I64 size_px) -> (Cap<Window>, Bool,
+    /// I64 ascent, I64 descent, I64 line_height, I64 underline_y, I64 underline_px, I64 err)`,
+    /// all metrics in thousandths of a logical pixel.
+    UiFontMetrics,
+    /// v0.24 (wire op 207): `(Cap<Window>, Bool enabled) -> (Cap<Window>, Bool, I64 err)`.
+    UiSetFullscreen,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2061,6 +2075,16 @@ pub const V022_BEDROCKS: [BedrockId; 4] = [
     BedrockId::TrustAt,
 ];
 
+/// The v0.24 (raw DEFLATE, window fonts, fullscreen) additive bedrocks, wire ops `203..=207`,
+/// appended after [`V022_BEDROCKS`].
+pub const V024_BEDROCKS: [BedrockId; 5] = [
+    BedrockId::InflateRaw,
+    BedrockId::UiFontLoad,
+    BedrockId::UiFontFree,
+    BedrockId::UiFontMetrics,
+    BedrockId::UiSetFullscreen,
+];
+
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
 pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
 
@@ -2163,7 +2187,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V021A_BEDROCKS.len()
     + V021B_BEDROCKS.len()
     + V021C_BEDROCKS.len()
-    + V022_BEDROCKS.len();
+    + V022_BEDROCKS.len()
+    + V024_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2253,6 +2278,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V022_BEDROCKS[v22];
         i += 1;
         v22 += 1;
+    }
+    let mut v24 = 0;
+    while v24 < V024_BEDROCKS.len() {
+        out[i] = V024_BEDROCKS[v24];
+        i += 1;
+        v24 += 1;
     }
     out
 }
@@ -2414,6 +2445,11 @@ impl BedrockId {
             BedrockId::TrustCount => "trust_count",
             BedrockId::TrustLookup => "trust_lookup",
             BedrockId::TrustAt => "trust_at",
+            BedrockId::InflateRaw => "inflate_raw",
+            BedrockId::UiFontLoad => "ui_font_load",
+            BedrockId::UiFontFree => "ui_font_free",
+            BedrockId::UiFontMetrics => "ui_font_metrics",
+            BedrockId::UiSetFullscreen => "ui_set_fullscreen",
         }
     }
 
@@ -2586,6 +2622,11 @@ impl BedrockId {
             BedrockId::TrustCount => "binaric.trust.count/1",
             BedrockId::TrustLookup => "binaric.trust.lookup/1",
             BedrockId::TrustAt => "binaric.trust.at/1",
+            BedrockId::InflateRaw => "binaric.compress.inflate_raw/1",
+            BedrockId::UiFontLoad => "binaric.ui.font_load/1",
+            BedrockId::UiFontFree => "binaric.ui.font_free/1",
+            BedrockId::UiFontMetrics => "binaric.ui.font_metrics/1",
+            BedrockId::UiSetFullscreen => "binaric.ui.set_fullscreen/1",
         }
     }
 
@@ -2886,7 +2927,12 @@ impl BedrockId {
             | BedrockId::VerifyMlDsa87Ctx
             | BedrockId::TrustCount
             | BedrockId::TrustLookup
-            | BedrockId::TrustAt => CapLaw::Preserve,
+            | BedrockId::TrustAt
+            | BedrockId::InflateRaw
+            | BedrockId::UiFontLoad
+            | BedrockId::UiFontFree
+            | BedrockId::UiFontMetrics
+            | BedrockId::UiSetFullscreen => CapLaw::Preserve,
         }
     }
 
@@ -3126,6 +3172,15 @@ impl BedrockId {
             BedrockId::TrustCount => vec![Type::Cap(ResourceId::Trust)],
             BedrockId::TrustLookup => vec![Type::Cap(ResourceId::Trust), Type::Bytes],
             BedrockId::TrustAt => vec![Type::Cap(ResourceId::Trust), Type::I64],
+            BedrockId::InflateRaw => vec![Type::Bytes, Type::I64],
+            BedrockId::UiFontLoad => {
+                vec![Type::Cap(ResourceId::Window), Type::Bytes, Type::I64]
+            }
+            BedrockId::UiFontFree => vec![Type::Cap(ResourceId::Window), Type::I64],
+            BedrockId::UiFontMetrics => {
+                vec![Type::Cap(ResourceId::Window), Type::I64, Type::I64]
+            }
+            BedrockId::UiSetFullscreen => vec![Type::Cap(ResourceId::Window), Type::Bool],
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3531,9 +3586,26 @@ impl BedrockId {
                 Type::Bytes,
                 Type::I64,
             ],
-            BedrockId::UiImageFree | BedrockId::UiImageRender => {
+            BedrockId::UiImageFree
+            | BedrockId::UiImageRender
+            | BedrockId::UiFontFree
+            | BedrockId::UiSetFullscreen => {
                 vec![Type::Cap(ResourceId::Window), Type::Bool, Type::I64]
             }
+            BedrockId::InflateRaw => vec![Type::Bool, Type::Bytes, Type::I64],
+            BedrockId::UiFontLoad => {
+                vec![Type::Cap(ResourceId::Window), Type::I64, Type::I64]
+            }
+            BedrockId::UiFontMetrics => vec![
+                Type::Cap(ResourceId::Window),
+                Type::Bool,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
             BedrockId::UiClipboardGet => vec![
                 Type::Cap(ResourceId::Clipboard),
                 Type::Bool,
@@ -3687,7 +3759,11 @@ impl BedrockId {
             | BedrockId::UiImageCreate
             | BedrockId::UiImageEncodePng
             | BedrockId::UiImageFree
-            | BedrockId::UiImageRender => EffectMask::UI,
+            | BedrockId::UiImageRender
+            | BedrockId::UiFontLoad
+            | BedrockId::UiFontFree
+            | BedrockId::UiFontMetrics
+            | BedrockId::UiSetFullscreen => EffectMask::UI,
             BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => EffectMask::CLIPBOARD,
             BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
                 EffectMask::TRUST
@@ -3704,7 +3780,9 @@ impl BedrockId {
             // v0.15: a total destructor has the effects of its `/1` contract.
             BedrockId::Total(t) => t.base().effect(),
             // v0.16: compression is pure computation over its inputs.
-            BedrockId::GzipCompress | BedrockId::GzipDecompress => EffectMask::PURE,
+            BedrockId::GzipCompress | BedrockId::GzipDecompress | BedrockId::InflateRaw => {
+                EffectMask::PURE
+            }
         }
     }
 

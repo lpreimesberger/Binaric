@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process;
 
-use binaric_ui::app::{App, Engine, LoadOptions};
+use binaric_ui::app::{App, Engine, Fullscreen, LoadOptions};
 use binaric_ui::render::{to_png, FontMode, MAX_CANVAS};
 use binaric_ui::{events, headless, live};
 
@@ -27,8 +27,10 @@ options:
   --clipboard <text>       Initial headless clipboard text (with --screenshot and --allow-clipboard)
   --allow-trust            Grant (cap trust) loaded from the default user trust directory
   --trust-dir <dir>        Grant (cap trust) loaded from this directory (implies --allow-trust)
+  --fullscreen             Start fullscreen and let the app switch (not with --screenshot)
+  --allow-fullscreen       Start windowed and let the app switch to fullscreen
 
-The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard). --allow-trust or --trust-dir grants (cap trust). Keyless crypto (hashes and signature verify) needs no extra flag.";
+The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard). --allow-trust or --trust-dir grants (cap trust). Keyless crypto (hashes and signature verify) needs no extra flag. Alt+F11 or Super+Escape always leaves fullscreen.";
 
 struct RunArgs {
     app: PathBuf,
@@ -44,6 +46,7 @@ struct RunArgs {
     clipboard: Option<String>,
     allow_trust: bool,
     trust_dir: Option<PathBuf>,
+    fullscreen: Fullscreen,
 }
 
 fn main() {
@@ -90,6 +93,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         clipboard: None,
         allow_trust: false,
         trust_dir: None,
+        fullscreen: Fullscreen::Denied,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -110,6 +114,16 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         }
         if flag == "--allow-trust" {
             out.allow_trust = true;
+            continue;
+        }
+        if flag == "--fullscreen" {
+            out.fullscreen = Fullscreen::Start;
+            continue;
+        }
+        if flag == "--allow-fullscreen" {
+            if out.fullscreen == Fullscreen::Denied {
+                out.fullscreen = Fullscreen::Allowed;
+            }
             continue;
         }
         if !matches!(
@@ -174,6 +188,12 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
     if out.events.is_some() && out.screenshot.is_none() {
         return Err("--events applies only with --screenshot".to_string());
     }
+    if out.fullscreen == Fullscreen::Start && out.screenshot.is_some() {
+        return Err(
+            "--fullscreen needs a display and cannot be combined with --screenshot (use --allow-fullscreen to let the app call ui_set_fullscreen headless)"
+                .to_string(),
+        );
+    }
     if out.clipboard.is_some() && (!out.allow_clipboard || out.screenshot.is_none()) {
         return Err("--clipboard applies only with --screenshot and --allow-clipboard".to_string());
     }
@@ -215,7 +235,8 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         args.fs_root.clone(),
         args.allow_clipboard,
         trust,
-    )?;
+    )?
+    .with_fullscreen(args.fullscreen);
     eprintln!("{}", app.banner());
     match args.screenshot {
         Some(out) => {

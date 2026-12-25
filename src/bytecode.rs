@@ -241,6 +241,13 @@ pub enum BedrockExtOp {
     TrustCount = 200,
     TrustLookup = 201,
     TrustAt = 202,
+    /// v0.24 (`203`): pure raw DEFLATE.
+    InflateRaw = 203,
+    /// v0.24 (`204..=207`): window fonts and fullscreen.
+    UiFontLoad = 204,
+    UiFontFree = 205,
+    UiFontMetrics = 206,
+    UiSetFullscreen = 207,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -464,6 +471,11 @@ impl BedrockExtOp {
             200 => Some(Self::TrustCount),
             201 => Some(Self::TrustLookup),
             202 => Some(Self::TrustAt),
+            203 => Some(Self::InflateRaw),
+            204 => Some(Self::UiFontLoad),
+            205 => Some(Self::UiFontFree),
+            206 => Some(Self::UiFontMetrics),
+            207 => Some(Self::UiSetFullscreen),
             _ => None,
         }
     }
@@ -607,6 +619,11 @@ impl BedrockExtOp {
             BedrockId::TrustCount => Some(Self::TrustCount),
             BedrockId::TrustLookup => Some(Self::TrustLookup),
             BedrockId::TrustAt => Some(Self::TrustAt),
+            BedrockId::InflateRaw => Some(Self::InflateRaw),
+            BedrockId::UiFontLoad => Some(Self::UiFontLoad),
+            BedrockId::UiFontFree => Some(Self::UiFontFree),
+            BedrockId::UiFontMetrics => Some(Self::UiFontMetrics),
+            BedrockId::UiSetFullscreen => Some(Self::UiSetFullscreen),
             _ => None,
         }
     }
@@ -780,6 +797,11 @@ impl BedrockExtOp {
             Self::TrustCount => BedrockId::TrustCount,
             Self::TrustLookup => BedrockId::TrustLookup,
             Self::TrustAt => BedrockId::TrustAt,
+            Self::InflateRaw => BedrockId::InflateRaw,
+            Self::UiFontLoad => BedrockId::UiFontLoad,
+            Self::UiFontFree => BedrockId::UiFontFree,
+            Self::UiFontMetrics => BedrockId::UiFontMetrics,
+            Self::UiSetFullscreen => BedrockId::UiSetFullscreen,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4828,13 +4850,13 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
             write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
         }
-        BedrockId::GzipCompress | BedrockId::GzipDecompress => {
+        BedrockId::GzipCompress | BedrockId::GzipDecompress | BedrockId::InflateRaw => {
             let data = read_bytes(regs, inputs[0], image, pc, "Gzip data")?;
             let param = read_i64(regs, inputs[1], image, pc, "Gzip param")?;
-            let (ok, out, err) = if bid == BedrockId::GzipCompress {
-                binaric_crypto_rt::gzip_compress(&data, param)
-            } else {
-                binaric_crypto_rt::gzip_decompress(&data, param)
+            let (ok, out, err) = match bid {
+                BedrockId::GzipCompress => binaric_crypto_rt::gzip_compress(&data, param),
+                BedrockId::InflateRaw => binaric_crypto_rt::inflate_raw(&data, param),
+                _ => binaric_crypto_rt::gzip_decompress(&data, param),
             };
             write_reg(regs, outputs[0], Value::Bool(ok), image, pc)?;
             write_reg(
@@ -5266,7 +5288,11 @@ fn exec_vm_bedrock_ext(
         | BedrockId::UiImageCreate
         | BedrockId::UiImageEncodePng
         | BedrockId::UiImageFree
-        | BedrockId::UiImageRender => {
+        | BedrockId::UiImageRender
+        | BedrockId::UiFontLoad
+        | BedrockId::UiFontFree
+        | BedrockId::UiFontMetrics
+        | BedrockId::UiSetFullscreen => {
             let args = inputs
                 .iter()
                 .map(|&r| read_reg(regs, r, image, pc))

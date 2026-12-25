@@ -48,23 +48,14 @@ impl Fields {
 }
 
 fn parse_key(name: &str) -> Result<Key, String> {
-    Ok(match name {
-        "Enter" => Key::Enter,
-        "Escape" => Key::Escape,
-        "Backspace" => Key::Backspace,
-        "Tab" => Key::Tab,
-        "ArrowUp" => Key::ArrowUp,
-        "ArrowDown" => Key::ArrowDown,
-        "ArrowLeft" => Key::ArrowLeft,
-        "ArrowRight" => Key::ArrowRight,
-        other => {
-            let mut chars = other.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) if !c.is_control() => Key::Char(c),
-                _ => return Err(format!("unknown key '{other}'")),
-            }
-        }
-    })
+    if let Some(key) = Key::from_name(name) {
+        return Ok(key);
+    }
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Ok(Key::Char(c)),
+        _ => Err(format!("unknown key '{name}'")),
+    }
 }
 
 fn parse_event(value: &Value) -> Result<UiEvent, String> {

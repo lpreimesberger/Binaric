@@ -710,7 +710,11 @@ fn lower_region(
                 | BedrockId::UiImageCreate
                 | BedrockId::UiImageEncodePng
                 | BedrockId::UiImageFree
-                | BedrockId::UiImageRender => {
+                | BedrockId::UiImageRender
+                | BedrockId::UiFontLoad
+                | BedrockId::UiFontFree
+                | BedrockId::UiFontMetrics
+                | BedrockId::UiSetFullscreen => {
                     return Err(LlvmError::Unsupported(format!(
                         "{} (window UI) has no native lowering; {UI_HINT}",
                         bedrock.name()
@@ -1310,7 +1314,7 @@ fn lower_region(
                     let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
                     vec![cap_reg, ok_reg, err_reg]
                 }
-                BedrockId::GzipCompress | BedrockId::GzipDecompress => {
+                BedrockId::GzipCompress | BedrockId::GzipDecompress | BedrockId::InflateRaw => {
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
                             "{} expected 2 inputs, got {}",
@@ -1323,10 +1327,10 @@ fn lower_region(
                     let data_reg = format!("%n{id}_1");
                     let err_reg = format!("%n{id}_2");
                     let ok_raw = format!("%bx{id}_oraw");
-                    let sym = if matches!(bedrock, BedrockId::GzipCompress) {
-                        "binaric_gzip_compress"
-                    } else {
-                        "binaric_gzip_decompress"
+                    let sym = match bedrock {
+                        BedrockId::GzipCompress => "binaric_gzip_compress",
+                        BedrockId::InflateRaw => "binaric_inflate_raw",
+                        _ => "binaric_gzip_decompress",
                     };
                     let _ = writeln!(
                         out,
@@ -3110,7 +3114,8 @@ fn lower_function(
                 | BedrockId::HmacSha512Sign
                 | BedrockId::SignEcdsaP384
                 | BedrockId::GzipCompress
-                | BedrockId::GzipDecompress,
+                | BedrockId::GzipDecompress
+                | BedrockId::InflateRaw,
             ) => {
                 let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_data = alloca ptr");
@@ -3362,6 +3367,7 @@ fn is_crypto_bedrock(b: BedrockId) -> bool {
         b,
         BedrockId::GzipCompress
             | BedrockId::GzipDecompress
+            | BedrockId::InflateRaw
             | BedrockId::RandomBytes
             | BedrockId::Sha256
             | BedrockId::KeygenMlDsa87
@@ -4343,6 +4349,10 @@ pub fn emit_llvm_module_with_options(
         let _ = writeln!(
             ir_text,
             "declare void @binaric_gzip_decompress(ptr, i64, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare void @binaric_inflate_raw(ptr, i64, ptr, ptr, ptr)"
         );
         let _ = writeln!(
             ir_text,

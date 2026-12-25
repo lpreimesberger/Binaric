@@ -66,6 +66,8 @@ pub const PERIPH_FILE_WRITE: u8 = 10;
 pub const PERIPH_DRAW_TEXT: u8 = 11;
 pub const PERIPH_DRAW_TEXT2: u8 = 12;
 
+mod bui_check;
+pub use bui_check::bui_frame_errno;
 mod font5x7;
 pub use font5x7::{glyph, FONT_5X7, GLYPH_ADVANCE, GLYPH_H, GLYPH_W};
 mod font_mono;
@@ -341,7 +343,7 @@ pub const OP_V020A_FIRST: u8 = 179;
 pub const OP_V020A_LAST: u8 = 185;
 /// v0.21a window UI, ops `186..=190` (`ui_size`, `ui_set_title`, `ui_measure_text`,
 /// `ui_present`, `ui_poll_event`). This VM has no window: it validates them (arity, effect,
-/// input types) and answers `ENOSYS` (38) where the contract has an errno, zeros where it does
+/// input types, and the frame itself in `ui_present`) and answers `ENOSYS` (38) where the contract has an errno, zeros where it does
 /// not, and `CloseRequested` to every poll. The window cap is always handed back.
 pub const OP_UI_SIZE: u8 = 186;
 pub const OP_UI_SET_TITLE: u8 = 187;
@@ -367,6 +369,19 @@ pub const OP_VERIFY_MLDSA87_CTX: u8 = 199;
 pub const OP_TRUST_COUNT: u8 = 200;
 pub const OP_TRUST_LOOKUP: u8 = 201;
 pub const OP_TRUST_AT: u8 = 202;
+/// v0.24 pure `inflate_raw`: `(Bytes, I64 max_out) -> (Bool, Bytes, I64 err)`. As the gzip ops,
+/// it always decodes and answers `ENOSYS` (38) without the `gzip` feature.
+pub const OP_INFLATE_RAW: u8 = 203;
+/// v0.24 window fonts and fullscreen, ops `204..=207`. This VM has no window: it validates them,
+/// then answers `ENOSYS` (38) with the contract's failure shape. Errors that need no window come
+/// first, as on every host: `EINVAL` for a negative face index, a built-in font in
+/// `ui_font_free` or a size outside `1..=512`, and `EFBIG` for a font file over 8 MiB.
+pub const OP_UI_FONT_LOAD: u8 = 204;
+pub const OP_UI_FONT_FREE: u8 = 205;
+pub const OP_UI_FONT_METRICS: u8 = 206;
+pub const OP_UI_SET_FULLSCREEN: u8 = 207;
+/// Largest font file `ui_font_load` accepts, in bytes.
+pub const MAX_FONT_INPUT: usize = 8 * 1024 * 1024;
 /// Longest clipboard text accepted by `clipboard_set`, in bytes.
 pub const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
@@ -6067,7 +6082,7 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_NET,
             sum: ExtSumSpec::None,
         },
-        OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS => BedrockExtSpec {
+        OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS | OP_INFLATE_RAW => BedrockExtSpec {
             in_len: 2,
             out_len: 3,
             effect: EFFECT_PURE,
@@ -6205,7 +6220,7 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             sum: ExtSumSpec::Open(ResourceId::Tls),
         },
         // v0.21a window UI: `(Cap<Window>, args..) -> (Cap<Window>, results..)`.
-        OP_UI_SIZE..=OP_UI_IMAGE_RENDER => {
+        OP_UI_SIZE..=OP_UI_IMAGE_RENDER | OP_UI_FONT_LOAD..=OP_UI_SET_FULLSCREEN => {
             let (in_len, out_len) = match op_byte {
                 OP_UI_SIZE => (1, 4),
                 OP_UI_SET_TITLE | OP_UI_PRESENT => (2, 3),
@@ -6216,7 +6231,9 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
                 OP_UI_IMAGE_CREATE => (4, 3),
                 OP_UI_IMAGE_ENCODE_PNG => (2, 4),
                 OP_UI_IMAGE_FREE => (2, 3),
-                OP_UI_IMAGE_RENDER => (3, 3),
+                OP_UI_IMAGE_RENDER | OP_UI_FONT_LOAD => (3, 3),
+                OP_UI_FONT_FREE | OP_UI_SET_FULLSCREEN => (2, 3),
+                OP_UI_FONT_METRICS => (3, 8),
                 _ => return Err(EmbedError::BadOpcode(op_byte)),
             };
             BedrockExtSpec {
@@ -7957,15 +7974,23 @@ fn resolve_bytes_split<'x>(
     }
 }
 
-/// v0.16 gzip over the shared `binaric-crypto-rt` implementation, so the VM produces the same
+/// What a VM with no window answers to `frame`: its own error if it is malformed.
+fn frame_errno(frame: &[u8]) -> i64 {
+    match bui_frame_errno(frame) {
+        0 => ERRNO_ENOSYS,
+        err => err,
+    }
+}
+
+/// v0.16 gzip and v0.24 raw DEFLATE over the shared `binaric-crypto-rt` implementation, so the VM produces the same
 /// bytes as the interpreter, the BIRC VM and native code. Output that does not fit the string
 /// arena is `ENOMEM` (12). Returns `(ok, written, err)`.
 #[cfg(feature = "gzip")]
-fn gzip_exec(compress: bool, data: &[u8], param: i64, out: &mut [u8]) -> (bool, usize, i64) {
-    let (ok, bytes, err) = if compress {
-        binaric_crypto_rt::gzip_compress(data, param)
-    } else {
-        binaric_crypto_rt::gzip_decompress(data, param)
+fn gzip_exec(op_byte: u8, data: &[u8], param: i64, out: &mut [u8]) -> (bool, usize, i64) {
+    let (ok, bytes, err) = match op_byte {
+        OP_GZIP_COMPRESS => binaric_crypto_rt::gzip_compress(data, param),
+        OP_INFLATE_RAW => binaric_crypto_rt::inflate_raw(data, param),
+        _ => binaric_crypto_rt::gzip_decompress(data, param),
     };
     if !ok {
         return (false, 0, err);
@@ -7980,7 +8005,7 @@ fn gzip_exec(compress: bool, data: &[u8], param: i64, out: &mut [u8]) -> (bool, 
 /// Without the `gzip` feature (the `no_std`, no-allocator MCU build) the gzip ops decode but
 /// answer `ENOSYS`.
 #[cfg(not(feature = "gzip"))]
-fn gzip_exec(_compress: bool, _data: &[u8], _param: i64, _out: &mut [u8]) -> (bool, usize, i64) {
+fn gzip_exec(_op_byte: u8, _data: &[u8], _param: i64, _out: &mut [u8]) -> (bool, usize, i64) {
     (false, 0, ERRNO_ENOSYS)
 }
 
@@ -9726,7 +9751,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
-        OP_UI_SIZE..=OP_UI_IMAGE_RENDER => {
+        OP_UI_SIZE..=OP_UI_IMAGE_RENDER | OP_UI_FONT_LOAD..=OP_UI_SET_FULLSCREEN => {
             let tok = read_cap_slot(
                 scratch,
                 reg_base,
@@ -9736,7 +9761,9 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 pc_u32,
             )?;
             ledger.require_live(ResourceId::Window, tok)?;
-            // Inputs are still type-checked, so a bad image traps here as it does elsewhere.
+            // Inputs are still type-checked, so a bad image traps here as it does elsewhere, and
+            // the errors that need no window take precedence over `ENOSYS`.
+            let mut err = ERRNO_ENOSYS;
             match op_byte {
                 OP_UI_SET_TITLE => {
                     let title = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
@@ -9755,12 +9782,34 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 }
                 OP_UI_PRESENT => {
                     let frame = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
-                    if !matches!(
-                        frame,
-                        SlotVal::ConstBytes { .. } | SlotVal::ArenaBytes { .. }
-                    ) {
-                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    let frame = resolve_bytes_split(frame, image, &scratch.str_arena, pc_u32)?;
+                    err = frame_errno(frame);
+                }
+                OP_UI_FONT_LOAD => {
+                    let data = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    let len = resolve_bytes_split(data, image, &scratch.str_arena, pc_u32)?.len();
+                    let index = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+                    if len > MAX_FONT_INPUT {
+                        err = ERRNO_EFBIG;
+                    } else if u32::try_from(index).is_err() {
+                        err = ERRNO_EINVAL;
                     }
+                }
+                OP_UI_FONT_FREE => {
+                    let font_id = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    if (0..=2).contains(&font_id) {
+                        err = ERRNO_EINVAL;
+                    }
+                }
+                OP_UI_FONT_METRICS => {
+                    read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    let size_px = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+                    if !(1..=512).contains(&size_px) {
+                        err = ERRNO_EINVAL;
+                    }
+                }
+                OP_UI_SET_FULLSCREEN => {
+                    read_bool_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
                 }
                 OP_UI_POLL_EVENT | OP_UI_IMAGE_ENCODE_PNG | OP_UI_IMAGE_FREE => {
                     read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
@@ -9793,12 +9842,8 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 OP_UI_IMAGE_RENDER => {
                     read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
                     let frame = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
-                    if !matches!(
-                        frame,
-                        SlotVal::ConstBytes { .. } | SlotVal::ArenaBytes { .. }
-                    ) {
-                        return Err(EmbedError::TypeMismatch { pc: pc_u32 });
-                    }
+                    let frame = resolve_bytes_split(frame, image, &scratch.str_arena, pc_u32)?;
+                    err = frame_errno(frame);
                 }
                 _ => {}
             }
@@ -9814,7 +9859,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             let zero = SlotVal::I64(0);
             let no_text = SlotVal::ArenaStr { off: 0, len: 0 };
-            let failed = [SlotVal::Bool(false), SlotVal::I64(ERRNO_ENOSYS)];
+            let failed = [SlotVal::Bool(false), SlotVal::I64(err)];
             // `CloseRequested` (kind 1), so an event loop terminates.
             let closed = [SlotVal::I64(1), zero, zero, zero, no_text];
             let empty = SlotVal::ArenaBytes { off: 0, len: 0 };
@@ -9827,16 +9872,27 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 SlotVal::I64(ERRNO_ENOSYS),
             ];
             let load = [zero, zero, zero, SlotVal::I64(ERRNO_ENOSYS)];
-            let create = [zero, SlotVal::I64(ERRNO_ENOSYS)];
+            let create = [zero, SlotVal::I64(err)];
+            let metrics = [
+                SlotVal::Bool(false),
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                SlotVal::I64(err),
+            ];
             let encode = [SlotVal::Bool(false), empty, SlotVal::I64(ERRNO_ENOSYS)];
             let rest: &[SlotVal] = match op_byte {
                 OP_UI_SIZE => &[zero, zero, zero],
-                OP_UI_SET_TITLE | OP_UI_PRESENT | OP_UI_IMAGE_FREE | OP_UI_IMAGE_RENDER => &failed,
+                OP_UI_SET_TITLE | OP_UI_PRESENT | OP_UI_IMAGE_FREE | OP_UI_IMAGE_RENDER
+                | OP_UI_FONT_FREE | OP_UI_SET_FULLSCREEN => &failed,
                 OP_UI_MEASURE_TEXT => &[zero, zero],
                 OP_UI_POLL_EVENT => &closed,
                 OP_UI_IMAGE_STAT => &stat,
                 OP_UI_IMAGE_LOAD => &load,
-                OP_UI_IMAGE_CREATE => &create,
+                OP_UI_IMAGE_CREATE | OP_UI_FONT_LOAD => &create,
+                OP_UI_FONT_METRICS => &metrics,
                 OP_UI_IMAGE_ENCODE_PNG => &encode,
                 _ => &closed,
             };
@@ -10026,7 +10082,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[2], data_slot)?;
         }
-        OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS => {
+        OP_GZIP_COMPRESS | OP_GZIP_DECOMPRESS | OP_INFLATE_RAW => {
             let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
             let param = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
             let off = scratch.str_used;
@@ -10034,12 +10090,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let (ok, written, err) = {
                 let (used, free) = scratch.str_arena.split_at_mut(off);
                 let data = resolve_bytes_split(data_slot, image, used, pc_u32)?;
-                gzip_exec(
-                    op_byte == OP_GZIP_COMPRESS,
-                    data,
-                    param,
-                    &mut free[..free_len],
-                )
+                gzip_exec(op_byte, data, param, &mut free[..free_len])
             };
             let out_slot = finish_arena_bytes(scratch, off, ok, written);
             write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(ok))?;

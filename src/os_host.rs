@@ -1,4 +1,4 @@
-use crate::bui::{Cmd, Font};
+use crate::bui::Cmd;
 use crate::interp::{
     decode_typed_value, encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord, Value,
 };
@@ -7,7 +7,7 @@ use crate::ir::{
     MAX_CONN_TIMEOUT_MS,
 };
 use crate::trust::TrustRing;
-use crate::ui::{ClipboardHost, UiEvent, UiHost};
+use crate::ui::{ClipboardHost, FontMetrics, UiEvent, UiHost};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1858,14 +1858,14 @@ impl HostEnv for OsHost {
 
     fn ui_measure_text(
         &mut self,
-        font: Font,
+        font_id: u16,
         size_px: u16,
         max_w_px: Option<u32>,
         text: &str,
     ) -> (i64, i64) {
-        self.ui
-            .as_mut()
-            .map_or((0, 0), |ui| ui.measure_text(font, size_px, max_w_px, text))
+        self.ui.as_mut().map_or((0, 0), |ui| {
+            ui.measure_text(font_id, size_px, max_w_px, text)
+        })
     }
 
     fn ui_present(&mut self, _frame: &[u8], cmds: Vec<Cmd>) -> (bool, i64) {
@@ -1918,6 +1918,28 @@ impl HostEnv for OsHost {
 
     fn ui_image_live(&mut self, img_id: u32) -> bool {
         self.ui.as_mut().is_some_and(|ui| ui.image_live(img_id))
+    }
+
+    fn ui_font_load(&mut self, data: &[u8], face_index: u32) -> (i64, i64) {
+        match self.ui.as_mut().map(|ui| ui.font_load(data, face_index)) {
+            Some(Ok(id)) => (i64::from(id), 0),
+            Some(Err(err)) => (0, err),
+            None => (0, 38),
+        }
+    }
+
+    fn ui_font_free(&mut self, font_id: i64) -> (bool, i64) {
+        ui_status(self.ui.as_mut().map(|ui| ui.font_free(font_id)))
+    }
+
+    fn ui_font_metrics(&mut self, font_id: i64, size_px: u16) -> Result<FontMetrics, i64> {
+        self.ui
+            .as_mut()
+            .map_or(Err(38), |ui| ui.font_metrics(font_id, size_px))
+    }
+
+    fn ui_set_fullscreen(&mut self, enabled: bool) -> (bool, i64) {
+        ui_status(self.ui.as_mut().map(|ui| ui.set_fullscreen(enabled)))
     }
 
     fn clipboard_get(&mut self) -> (bool, String, i64) {

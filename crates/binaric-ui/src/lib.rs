@@ -7,6 +7,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod events;
+pub mod fonts;
 pub mod headless;
 pub mod images;
 pub mod live;

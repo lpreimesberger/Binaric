@@ -1,0 +1,3 @@
+(program [] ((%b bytes)) -> (bool)
+  ((%ok %s) (prim str_from_bytes %b))
+  (results %ok))

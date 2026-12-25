@@ -1,0 +1,38 @@
+(program [] ((%out bytes) (%chunk buf) (%clen i64) (%piece bytes)) -> (bytes buf i64)
+  (%plen (prim bytes_len %piece))
+  (%zero (const i64 0))
+  (%cap (const i64 32768))
+  ((%fout %fchunk %fclen %foff)
+    (theta ((%to bytes %out) (%tc buf %chunk) (%tl i64 %clen) (%off i64 %zero))
+      (%left (prim sub %plen %off))
+      (%more (prim lt %zero %left))
+      ((%nto %ntc %ntl %noff)
+        (if %more
+          (then
+            (%space (prim sub %cap %tl))
+            (%fits (prim lt %left %space))
+            (%take
+              (if %fits
+                (then (results %left))
+                (else (results %space))))
+            ((%sok %part) (prim bytes_slice %piece %off %take))
+            ((%tc1 %wok) (prim buf_write %tc %tl %part))
+            (%tl1 (prim add %tl %take))
+            (%full (prim eq %tl1 %cap))
+            ((%to2 %tc2 %tl2)
+              (if %full
+                (then
+                  (%frozen (prim buf_freeze %tc1))
+                  (%joined (prim bytes_concat %to %frozen))
+                  ((%nok %fresh) (prim buf_new %cap %zero))
+                  (results %joined %fresh %zero))
+                (else
+                  (results %to %tc1 %tl1))))
+            (%off2 (prim add %off %take))
+            (results %to2 %tc2 %tl2 %off2))
+          (else
+            (results %to %tc %tl %off))))
+      (%left2 (prim sub %plen %noff))
+      (%cont (prim lt %zero %left2))
+      (results %cont %nto %ntc %ntl %noff)))
+  (results %fout %fchunk %fclen))

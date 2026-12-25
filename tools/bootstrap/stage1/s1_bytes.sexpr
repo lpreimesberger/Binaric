@@ -1,0 +1,27 @@
+; Length-prefixed bytes. Returns (err, pos, slice, out, chunk, clen). err 3 on EOF.
+(program [] ((%blob bytes) (%pos i64) (%out bytes) (%chunk buf) (%clen i64)) -> (i64 i64 bytes bytes buf i64)
+  ((%cok %n %p1) (call @s1_u32 %blob %pos))
+  ((%err %fp %sl %fo %fc %fl)
+    (if %cok
+      (then
+        (%blen (prim bytes_len %blob))
+        (%rem (prim sub %blen %p1))
+        (%short (prim lt %rem %n))
+        ((%e %p2 %s %o2 %c2 %l2)
+          (if %short
+            (then
+              (%empty (const bytes #x""))
+              (%e3 (const i64 3))
+              (results %e3 %p1 %empty %out %chunk %clen))
+            (else
+              ((%sok %slice %p3) (call @s1_slice %blob %p1 %n))
+              ((%oA %cA %lA) (call @s1_put32 %out %chunk %clen %n))
+              ((%oB %cB %lB) (call @s1_append %oA %cA %lA %slice))
+              (%z (const i64 0))
+              (results %z %p3 %slice %oB %cB %lB))))
+        (results %e %p2 %s %o2 %c2 %l2))
+      (else
+        (%empty (const bytes #x""))
+        (%e3 (const i64 3))
+        (results %e3 %pos %empty %out %chunk %clen))))
+  (results %err %fp %sl %fo %fc %fl))

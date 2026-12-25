@@ -1,0 +1,50 @@
+; Decode a canonical type slice and re-emit it. Returns (err, pos, count, out, chunk, clen).
+(program [] ((%blob bytes) (%pos i64) (%out bytes) (%chunk buf) (%clen i64)) -> (i64 i64 i64 bytes buf i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  ((%cok %n %p1) (call @s1_u32 %blob %pos))
+  ((%err %fp %fo %fc %fl)
+    (if %cok
+      (then
+        ((%o1 %c1 %l1) (call @s1_put32 %out %chunk %clen %n))
+        (%kmax (const i64 65535))
+        (%big (prim lt %kmax %n))
+        ((%e2 %p2 %o2 %c2 %l2)
+          (if %big
+            (then
+              (%e7 (const i64 7))
+              (results %e7 %p1 %o1 %c1 %l1))
+            (else
+              (%blen (prim bytes_len %blob))
+              (%rem (prim sub %blen %p1))
+              (%short (prim lt %rem %n))
+              ((%e3 %p3 %o3 %c3 %l3)
+                (if %short
+                  (then
+                    (%ee (const i64 3))
+                    (results %ee %p1 %o1 %c1 %l1))
+                  (else
+                    ((%fpos %fo2 %fc2 %fl2 %fi %fe)
+                      (theta ((%p i64 %p1) (%o bytes %o1) (%c buf %c1) (%l i64 %l1) (%i i64 %zero) (%e i64 %zero))
+                        (%more (prim lt %i %n))
+                        (%clean (prim eq %e %zero))
+                        (%go (prim and %more %clean))
+                        ((%np %no %nc %nl %ni %ne)
+                          (if %go
+                            (then
+                              ((%te %tp %ts %tv %to %tc %tl) (call @s1_type %blob %p %zero %o %c %l))
+                              (%i2 (prim add %i %one))
+                              (results %tp %to %tc %tl %i2 %te))
+                            (else
+                              (results %p %o %c %l %i %e))))
+                        (%more2 (prim lt %ni %n))
+                        (%clean2 (prim eq %ne %zero))
+                        (%cont (prim and %more2 %clean2))
+                        (results %cont %np %no %nc %nl %ni %ne)))
+                    (results %fe %fpos %fo2 %fc2 %fl2))))
+              (results %e3 %p3 %o3 %c3 %l3))))
+        (results %e2 %p2 %o2 %c2 %l2))
+      (else
+        (%e3 (const i64 3))
+        (results %e3 %pos %out %chunk %clen))))
+  (results %err %fp %n %fo %fc %fl))

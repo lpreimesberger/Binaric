@@ -1,0 +1,208 @@
+; OR of every BCT1 effect field, plus RAW (1<<9). Returns -1 if the table is malformed.
+(program [] ((%tab bytes)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%tlen (prim bytes_len %tab))
+  (%k4 (const i64 4))
+  (%k8 (const i64 8))
+  (%short (prim lt %tlen %k8))
+  ((%mask)
+    (if %short
+      (then
+        (%bad (const i64 -1))
+        (results %bad))
+      (else
+        ((%a0 %b0) (prim bytes_at %tab %zero))
+        (%o1 (const i64 1))
+        ((%a1 %b1) (prim bytes_at %tab %o1))
+        (%o2 (const i64 2))
+        ((%a2 %b2) (prim bytes_at %tab %o2))
+        (%o3 (const i64 3))
+        ((%a3 %b3) (prim bytes_at %tab %o3))
+        (%m0 (const i64 66))
+        (%m1 (const i64 67))
+        (%m2 (const i64 84))
+        (%m3 (const i64 49))
+        (%e0 (prim eq %b0 %m0))
+        (%e1 (prim eq %b1 %m1))
+        (%e2 (prim eq %b2 %m2))
+        (%e3 (prim eq %b3 %m3))
+        (%e01 (prim and %e0 %e1))
+        (%e23 (prim and %e2 %e3))
+        (%magic (prim and %e01 %e23))
+        ((%out)
+          (if %magic
+            (then
+              ((%cok %count %p0) (call @s1_u32 %tab %k4))
+              ((%mout)
+                (if %cok
+                  (then
+                    ((%fm %fp %fi %fbad)
+                      (theta ((%mask i64 %zero) (%p i64 %p0) (%i i64 %zero) (%bad bool false))
+                        (%more (prim lt %i %count))
+                        (%live (prim not %bad))
+                        (%go (prim and %more %live))
+                        ((%mask2 %p2 %bad2)
+                          (if %go
+                            (then
+                              ((%eok %elen %ep) (call @s1_u32 %tab %p))
+                              ((%mask3 %p3 %bad3)
+                                (if %eok
+                                  (then
+                                    (%bend (prim add %ep %elen))
+                                    (%tlen2 (prim bytes_len %tab))
+                                    (%short2 (prim lt %tlen2 %bend))
+                                    (%has_kind (prim lt %ep %bend))
+                                    (%bad_ent (prim or %short2 %has_kind))
+                                    (%bad_ent2 (prim not %has_kind))
+                                    (%bad_ent3 (prim or %short2 %bad_ent2))
+                                    ((%mask4 %bad4)
+                                      (if %bad_ent3
+                                        (then
+                                          (%tr (const bool true))
+                                          (results %mask %tr))
+                                        (else
+                                          ((%kok %kind) (prim bytes_at %tab %ep))
+                                          (%body (prim add %ep %one))
+                                          ((%sok %sp) (call @s1_bstr %tab %body))
+                                          ((%mask5 %bad5)
+                                            (if %sok
+                                              (then
+                                                ((%nok %np) (call @s1_bstr %tab %sp))
+                                                ((%mask6 %bad6)
+                                                  (if %nok
+                                                    (then
+                                                      (%k0 (const i64 0))
+                                                      (%k1 (const i64 1))
+                                                      (%k2 (const i64 2))
+                                                      (%k3 (const i64 3))
+                                                      (%is0 (prim eq %kind %k0))
+                                                      (%is1 (prim eq %kind %k1))
+                                                      (%is2 (prim eq %kind %k2))
+                                                      (%is3 (prim eq %kind %k3))
+                                                      ((%effpos %walk_ok)
+                                                        (if %is0
+                                                          (then
+                                                            ((%t1 %pA) (call @s1_btypes %tab %np))
+                                                            ((%t2 %pB)
+                                                              (if %t1
+                                                                (then ((%ca %cb) (call @s1_btypes %tab %pA)) (results %ca %cb))
+                                                                (else
+                                                                  (%f (const bool false))
+                                                                  (results %f %pA))))
+                                                            (results %pB %t2))
+                                                          (else
+                                                            ((%effpos2 %walk2)
+                                                              (if %is1
+                                                                (then
+                                                                  (%pW (prim add %np %one))
+                                                                  (%tlen3 (prim bytes_len %tab))
+                                                                  (%wok (prim lt %np %tlen3))
+                                                                  ((%t1 %pA)
+                                                                    (if %wok
+                                                                      (then ((%ca %cb) (call @s1_btypes %tab %pW)) (results %ca %cb))
+                                                                      (else
+                                                                        (%f (const bool false))
+                                                                        (results %f %pW))))
+                                                                  ((%t2 %pB)
+                                                                    (if %t1
+                                                                      (then ((%ca %cb) (call @s1_btypes %tab %pA)) (results %ca %cb))
+                                                                      (else
+                                                                        (%f (const bool false))
+                                                                        (results %f %pA))))
+                                                                  (results %pB %t2))
+                                                                (else
+                                                                  ((%effpos3 %walk3)
+                                                                    (if %is2
+                                                                      (then
+                                                                        ((%ls %lp) (call @s1_bstr %tab %np))
+                                                                        (%pOp (prim add %lp %one))
+                                                                        (%pTy (prim add %pOp %k2))
+                                                                        ((%t1 %pA)
+                                                                          (if %ls
+                                                                            (then ((%ca %cb) (call @s1_btypes %tab %pTy)) (results %ca %cb))
+                                                                            (else
+                                                                              (%f (const bool false))
+                                                                              (results %f %pTy))))
+                                                                        ((%t2 %pB)
+                                                                          (if %t1
+                                                                            (then ((%ca %cb) (call @s1_btypes %tab %pA)) (results %ca %cb))
+                                                                            (else
+                                                                              (%f (const bool false))
+                                                                              (results %f %pA))))
+                                                                        (results %pB %t2))
+                                                                      (else
+                                                                        (%f (const bool false))
+                                                                        (results %np %f))))
+                                                                  (results %effpos3 %walk3))))
+                                                            (results %effpos2 %walk2))))
+                                                      ((%mask7 %bad7)
+                                                        (if %is3
+                                                          (then
+                                                            (%fa (const bool false))
+                                                            (results %mask %fa))
+                                                          (else
+                                                            ((%mask8 %bad8)
+                                                              (if %walk_ok
+                                                                (then
+                                                                  ((%uok %bits %up) (call @s1_u64 %tab %effpos))
+                                                                  ((%lok %lp) 
+                                                                    (if %uok
+                                                                      (then ((%ca %cb) (call @s1_blaw %tab %up)) (results %ca %cb))
+                                                                      (else
+                                                                        (%f (const bool false))
+                                                                        (results %f %up))))
+                                                                  ((%m9 %b9)
+                                                                    (if %lok
+                                                                      (then
+                                                                        (%ored (prim bitor %mask %bits))
+                                                                        (%fa (const bool false))
+                                                                        (results %ored %fa))
+                                                                      (else
+                                                                        (%tr (const bool true))
+                                                                        (results %mask %tr))))
+                                                                  (results %m9 %b9))
+                                                                (else
+                                                                  (%tr (const bool true))
+                                                                  (results %mask %tr))))
+                                                            (results %mask8 %bad8))))
+                                                      (results %mask7 %bad7))
+                                                    (else
+                                                      (%tr (const bool true))
+                                                      (results %mask %tr))))
+                                              (results %mask6 %bad6))
+                                            (else
+                                              (%tr (const bool true))
+                                              (results %mask %tr))))
+                                          (results %mask5 %bad5))))
+                                    (results %mask4 %bend %bad4))
+                                  (else
+                                    (%tr (const bool true))
+                                    (results %mask %ep %tr))))
+                              (results %mask3 %p3 %bad3))
+                            (else
+                              (results %mask %p %bad))))
+                        (%i3 (prim add %i %one))
+                      (%more2 (prim lt %i3 %count))
+                      (%live2 (prim not %bad2))
+                      (%cont (prim and %more2 %live2))
+                      (results %cont %mask2 %p2 %i3 %bad2)))
+                    ((%final)
+                      (if %fbad
+                        (then
+                          (%bad (const i64 -1))
+                          (results %bad))
+                        (else
+                          (%raw (const i64 512))
+                          (%ored (prim bitor %fm %raw))
+                          (results %ored))))
+                    (results %final))
+                  (else
+                    (%bad (const i64 -1))
+                    (results %bad))))
+              (results %mout))
+            (else
+              (%bad (const i64 -1))
+              (results %bad))))
+        (results %out))))
+  (results %mask))

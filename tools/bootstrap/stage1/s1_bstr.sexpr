@@ -1,0 +1,21 @@
+(program [] ((%tab bytes) (%pos i64)) -> (bool i64)
+  ((%ok %n %p1) (call @s1_u16 %tab %pos))
+  ((%good %npos)
+    (if %ok
+      (then
+        (%end (prim add %p1 %n))
+        (%tlen (prim bytes_len %tab))
+        (%short (prim lt %tlen %end))
+        ((%g %p2)
+          (if %short
+            (then
+              (%f (const bool false))
+              (results %f %p1))
+            (else
+              (%t (const bool true))
+              (results %t %end))))
+        (results %g %p2))
+      (else
+        (%f (const bool false))
+        (results %f %pos))))
+  (results %good %npos))

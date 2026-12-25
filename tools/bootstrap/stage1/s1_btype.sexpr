@@ -1,0 +1,149 @@
+; Skip one BCT1 type. Packed u32 stack: 0 type, 0xffffffff slice header, n>0 types remain.
+(program [] ((%tab bytes) (%pos i64)) -> (bool i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%slice (const i64 4294967295))
+  (%bytes (const i64 64000))
+  (%false (const bool false))
+  (%true (const bool true))
+  ((%nok %st0) (prim buf_new %bytes %zero))
+  (%st1 (call @s1_bput %st0 %zero %zero))
+  ((%fpos %fst %fsp %fbad)
+    (theta ((%p i64 %pos) (%st buf %st1) (%sp i64 %one) (%bad bool false))
+      (%sp0 (prim eq %sp %zero))
+      (%idle (prim or %sp0 %bad))
+      ((%np %nst %nsp %nbad)
+        (if %idle
+          (then (results %p %st %sp %bad))
+          (else
+            (%idx (prim sub %sp %one))
+            ((%st2 %task) (call @s1_bget %st %idx))
+            (%is_type (prim eq %task %zero))
+            ((%np2 %nst2 %nsp2 %nbad2)
+              (if %is_type
+                (then
+                  (%tlen (prim bytes_len %tab))
+                  (%has (prim lt %p %tlen))
+                  ((%np3 %nst3 %nsp3 %nbad3)
+                    (if %has
+                      (then
+                        ((%aok %tag) (prim bytes_at %tab %p))
+                        (%p4 (prim add %p %one))
+                        (%k5 (const i64 5))
+                        (%k6 (const i64 6))
+                        (%is_cap (prim eq %tag %k5))
+                        (%is_sum (prim eq %tag %k6))
+                        (%is_leaf (prim lt %tag %k5))
+                        ((%np4 %nst4 %nsp4 %nbad4)
+                          (if %is_leaf
+                            (then (results %p4 %st2 %idx %false))
+                            (else
+                              ((%np5 %nst5 %nsp5 %nbad5)
+                                (if %is_cap
+                                  (then
+                                    ((%cok %nlen %cp) (call @s1_u16 %tab %p4))
+                                    ((%np6 %nb6)
+                                      (if %cok
+                                        (then
+                                          (%end (prim add %cp %nlen))
+                                          (%tlen2 (prim bytes_len %tab))
+                                          (%short (prim lt %tlen2 %end))
+                                          ((%np7 %nb7)
+                                            (if %short
+                                              (then (results %cp %true))
+                                              (else (results %end %false))))
+                                          (results %np7 %nb7))
+                                        (else (results %p4 %true))))
+                                    (results %np6 %st2 %idx %nb6))
+                                  (else
+                                    ((%np8 %nst8 %nsp8 %nbad8)
+                                      (if %is_sum
+                                        (then
+                                          ((%cok %vc %cp) (call @s1_u16 %tab %p4))
+                                          ((%np9 %nst9 %nsp9 %nbad9)
+                                            (if %cok
+                                              (then
+                                                (%need (prim add %idx %vc))
+                                                (%limit (const i64 16000))
+                                                (%fit (prim lt %need %limit))
+                                                (%fit2 (prim eq %need %limit))
+                                                (%fits (prim or %fit %fit2))
+                                                ((%nstA %nspA %nbA)
+                                                  (if %fits
+                                                    (then
+                                                      ((%stB %iB)
+                                                        (theta ((%s buf %st2) (%i i64 %zero))
+                                                          (%go (prim lt %i %vc))
+                                                          ((%s2 %i2)
+                                                            (if %go
+                                                              (then
+                                                                (%slot0 (prim sub %vc %i))
+                                                                (%slot1 (prim sub %slot0 %one))
+                                                                (%slot (prim add %idx %slot1))
+                                                                (%s3 (call @s1_bput %s %slot %slice))
+                                                                (%i3 (prim add %i %one))
+                                                                (results %s3 %i3))
+                                                              (else (results %s %i))))
+                                                          (%cont (prim lt %i2 %vc))
+                                                          (results %cont %s2 %i2)))
+                                                      (%spn (prim add %idx %vc))
+                                                      (results %stB %spn %false))
+                                                    (else (results %st2 %idx %true))))
+                                                (results %cp %nstA %nspA %nbA))
+                                              (else (results %p4 %st2 %idx %true))))
+                                          (results %np9 %nst9 %nsp9 %nbad9))
+                                        (else (results %p4 %st2 %idx %true))))
+                                  (results %np8 %nst8 %nsp8 %nbad8))))
+                            (results %np5 %nst5 %nsp5 %nbad5))))
+                        (results %np4 %nst4 %nsp4 %nbad4))
+                      (else (results %p %st2 %idx %true))))
+                  (results %np3 %nst3 %nsp3 %nbad3))
+                (else
+                  (%is_slice (prim eq %task %slice))
+                  ((%npC %nstC %nspC %nbadC)
+                    (if %is_slice
+                      (then
+                        ((%cok %n %cp) (call @s1_u16 %tab %p))
+                        ((%npD %nstD %nspD %nbadD)
+                          (if %cok
+                            (then
+                              (%nz (prim lt %zero %n))
+                              ((%nstE %nspE %nbE)
+                                (if %nz
+                                  (then
+                                    (%stF (call @s1_bput %st2 %idx %n))
+                                    (%spn (prim add %idx %one))
+                                    (results %stF %spn %false))
+                                  (else (results %st2 %idx %false))))
+                              (results %cp %nstE %nspE %nbE))
+                            (else (results %p %st2 %idx %true))))
+                        (results %npD %nstD %nspD %nbadD))
+                      (else
+                        (%pos_n (prim lt %zero %task))
+                        ((%nstH %nspH %nbH)
+                          (if %pos_n
+                            (then
+                              (%left (prim sub %task %one))
+                              (%more (prim lt %zero %left))
+                              ((%stJ %spJ)
+                                (if %more
+                                  (then
+                                    (%stK (call @s1_bput %st2 %idx %left))
+                                    (%spa (prim add %idx %one))
+                                    (results %stK %spa))
+                                  (else (results %st2 %idx))))
+                              (%stL (call @s1_bput %stJ %spJ %zero))
+                              (%spb (prim add %spJ %one))
+                              (results %stL %spb %false))
+                            (else (results %st2 %idx %true))))
+                        (results %p %nstH %nspH %nbH))))
+                  (results %npC %nstC %nspC %nbadC))))
+            (results %np2 %nst2 %nsp2 %nbad2))))
+      (%spz (prim eq %nsp %zero))
+      (%live (prim not %spz))
+      (%ok (prim not %nbad))
+      (%cont (prim and %live %ok))
+      (results %cont %np %nst %nsp %nbad)))
+  (%drop (prim buf_freeze %fst))
+  (%good (prim not %fbad))
+  (results %good %fpos))

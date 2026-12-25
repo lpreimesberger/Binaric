@@ -1,0 +1,4 @@
+(program [] ((%out bytes) (%chunk buf) (%clen i64) (%v i64)) -> (bytes buf i64)
+  (%byte (prim bytes_of_u8 %v))
+  ((%out2 %chunk2 %clen2) (call @s1_append %out %chunk %clen %byte))
+  (results %out2 %chunk2 %clen2))

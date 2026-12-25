@@ -1,0 +1,487 @@
+(program [] ((%blob bytes) (%p i64) (%st buf) (%sp i64) (%err i64) (%o bytes) (%c buf) (%l i64) (%rsum i64) (%rvc i64) (%seen bool)) -> (i64 buf i64 i64 bytes buf i64 i64 i64 bool)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%true (const bool true))
+  (%false (const bool false))
+  (%sp0 (prim eq %sp %zero))
+  (%bad (prim lt %zero %err))
+  (%idle (prim or %sp0 %bad))
+  ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+    (if %idle
+      (then
+        (results %p %st %sp %err %o %c %l %rsum %rvc %seen)
+      )
+      (else
+        (%idx (prim sub %sp %one))
+        ((%st2 %frame) (call @s1_bget %st %idx))
+        (%255 (const i64 255))
+        (%eight0 (const i64 8))
+        (%sixteen0 (const i64 16))
+        (%kind (prim bitand %frame %255))
+        (%d1 (prim shr_u %frame %eight0))
+        (%fdepth (prim bitand %d1 %255))
+        (%extra (prim shr_u %frame %sixteen0))
+        (%is_type (prim eq %kind %zero))
+        ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+          (if %is_type
+            (then
+              (%k64 (const i64 64))
+              (%too (prim lt %k64 %fdepth))
+              ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                (if %too
+                  (then
+                    (%e6 (const i64 6))
+                    (results %p %st2 %idx %e6 %o %c %l %rsum %rvc %seen)
+                  )
+                  (else
+                    ((%rok %tag %p1) (call @s1_u8 %blob %p))
+                    ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                      (if %rok
+                        (then
+                          ((%oA %cA %lA) (call @s1_put8 %o %c %l %tag))
+                          (%k0 (const i64 0))
+                          (%k1b (const i64 1))
+                          (%k2b (const i64 2))
+                          (%k3b (const i64 3))
+                          (%k4b (const i64 4))
+                          (%k5b (const i64 5))
+                          (%k6b (const i64 6))
+                          (%k7b (const i64 7))
+                          (%k8b (const i64 8))
+                          (%t0 (prim eq %tag %k0))
+                          (%t1 (prim eq %tag %k1b))
+                          (%t2 (prim eq %tag %k2b))
+                          (%t4 (prim eq %tag %k4b))
+                          (%t7 (prim eq %tag %k7b))
+                          (%la (prim or %t0 %t1))
+                          (%lb (prim or %t2 %t4))
+                          (%lc (prim or %la %lb))
+                          (%leaf (prim or %lc %t7))
+                          ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                            (if %leaf
+                              (then
+                                (%root (prim not %seen))
+                                ((%lse)
+                                  (if %root
+                                    (then
+                                      (results %true)
+                                    )
+                                    (else
+                                      (results %seen)
+                                    )))
+                                (results %p1 %st2 %idx %zero %oA %cA %lA %rsum %rvc %lse)
+                              )
+                              (else
+                                (%is3 (prim eq %tag %k3b))
+                                ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                  (if %is3
+                                    (then
+                                      ((%cok %code %p2) (call @s1_u8 %blob %p1))
+                                      ((%pC %eC %oC %cC %lC)
+                                        (if %cok
+                                          (then
+                                            (%k31 (const i64 31))
+                                            (%badc (prim lt %k31 %code))
+                                            ((%pC %eC %oC %cC %lC)
+                                              (if %badc
+                                                (then
+                                                  (%e10 (const i64 10))
+                                                  (results %p2 %e10 %oA %cA %lA)
+                                                )
+                                                (else
+                                                  ((%oB %cB %lB) (call @s1_put8 %oA %cA %lA %code))
+                                                  (results %p2 %zero %oB %cB %lB)
+                                                )))
+                                            (results %pC %eC %oC %cC %lC)
+                                          )
+                                          (else
+                                            (%e3 (const i64 3))
+                                            (results %p1 %e3 %oA %cA %lA)
+                                          )))
+                                      (%root (prim not %seen))
+                                      ((%sse)
+                                        (if %root
+                                          (then
+                                            (results %true)
+                                          )
+                                          (else
+                                            (results %seen)
+                                          )))
+                                      (results %pC %st2 %idx %eC %oC %cC %lC %rsum %rvc %sse)
+                                    )
+                                    (else
+                                      (%is6 (prim eq %tag %k6b))
+                                      ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                        (if %is6
+                                          (then
+                                            ((%fok %fam %p2) (call @s1_u8 %blob %p1))
+                                            ((%pok %param %p3)
+                                              (if %fok
+                                                (then
+                                                  ((%pok %param %p3) (call @s1_u16 %blob %p2))
+                                                  (results %pok %param %p3)
+                                                )
+                                                (else
+                                                  (%f (const bool false))
+                                                  (%z (const i64 0))
+                                                  (results %f %z %p2)
+                                                )))
+                                            ((%pB %eB %oB %cB %lB)
+                                              (if %pok
+                                                (then
+                                                  (%k1 (const i64 1))
+                                                  (%k9 (const i64 9))
+                                                  (%k10 (const i64 10))
+                                                  (%k11 (const i64 11))
+                                                  (%k12 (const i64 12))
+                                                  (%fam1 (prim eq %fam %k1))
+                                                  (%key_bad (prim lt %k9 %param))
+                                                  (%key_ok0 (prim not %key_bad))
+                                                  (%key_ok (prim and %fam1 %key_ok0))
+                                                  (%ge2 (prim lt %k1 %fam))
+                                                  (%le10a (prim lt %fam %k10))
+                                                  (%eq10 (prim eq %fam %k10))
+                                                  (%mid0 (prim and %ge2 %le10a))
+                                                  (%mid (prim or %mid0 %eq10))
+                                                  (%f11 (prim eq %fam %k11))
+                                                  (%f12 (prim eq %fam %k12))
+                                                  (%carry_f (prim or %f11 %f12))
+                                                  (%k14 (const i64 14))
+                                                  (%k15 (const i64 15))
+                                                  (%k22 (const i64 22))
+                                                  (%k23 (const i64 23))
+                                                  (%k26 (const i64 26))
+                                                  (%c10 (prim eq %param %k10))
+                                                  (%c14 (prim eq %param %k14))
+                                                  (%c15 (prim eq %param %k15))
+                                                  (%c22 (prim eq %param %k22))
+                                                  (%c23 (prim eq %param %k23))
+                                                  (%c26 (prim eq %param %k26))
+                                                  (%ca (prim or %c10 %c14))
+                                                  (%cb (prim or %c15 %c22))
+                                                  (%cc (prim or %c23 %c26))
+                                                  (%cd (prim or %ca %cb))
+                                                  (%carry_p (prim or %cd %cc))
+                                                  (%carry_ok (prim and %carry_f %carry_p))
+                                                  (%ok0 (prim or %key_ok %mid))
+                                                  (%param_ok (prim or %ok0 %carry_ok))
+                                                  ((%pB %eB %oB %cB %lB)
+                                                    (if %param_ok
+                                                      (then
+                                                        ((%oC %cC %lC) (call @s1_put8 %oA %cA %lA %fam))
+                                                        ((%oD %cD %lD) (call @s1_put16 %oC %cC %lC %param))
+                                                        (results %p3 %zero %oD %cD %lD)
+                                                      )
+                                                      (else
+                                                        (%e11 (const i64 11))
+                                                        (results %p3 %e11 %oA %cA %lA)
+                                                      )))
+                                                  (results %pB %eB %oB %cB %lB)
+                                                )
+                                                (else
+                                                  (%e3 (const i64 3))
+                                                  ((%pmiss)
+                                                    (if %fok
+                                                      (then
+                                                        (results %p2)
+                                                      )
+                                                      (else
+                                                        (results %p1)
+                                                      )))
+                                                  (results %pmiss %e3 %oA %cA %lA)
+                                                )))
+                                            (%root (prim not %seen))
+                                            ((%pse)
+                                              (if %root
+                                                (then
+                                                  (results %true)
+                                                )
+                                                (else
+                                                  (results %seen)
+                                                )))
+                                            (results %pB %st2 %idx %eB %oB %cB %lB %rsum %rvc %pse)
+                                          )
+                                          (else
+                                            (%is8 (prim eq %tag %k8b))
+                                            ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                              (if %is8
+                                                (then
+                                                  ((%fok %fam %p2) (call @s1_u8 %blob %p1))
+                                                  ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                    (if %fok
+                                                      (then
+                                                        ((%oB %cB %lB) (call @s1_put8 %oA %cA %lA %fam))
+                                                        (%dnext (prim add %fdepth %one))
+                                                        (%eight (const i64 8))
+                                                        (%sixteen (const i64 16))
+                                                        (%fd (prim shl %dnext %eight))
+                                                        (%famsh (prim shl %fam %sixteen))
+                                                        (%k3s (const i64 3))
+                                                        (%fr0 (prim bitor %k3s %fd))
+                                                        (%fr (prim bitor %fr0 %famsh))
+                                                        (%ty (prim shl %dnext %eight))
+                                                        (%lim (const i64 16000))
+                                                        (%k2 (const i64 2))
+                                                        (%need (prim add %idx %k2))
+                                                        (%fits (prim lt %need %lim))
+                                                        ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                          (if %fits
+                                                            (then
+                                                              (%stQ (call @s1_bput %st2 %idx %fr))
+                                                              (%idx1 (prim add %idx %one))
+                                                              (%stR (call @s1_bput %stQ %idx1 %ty))
+                                                              (%spn (prim add %idx %k2))
+                                                              (results %p2 %stR %spn %zero %oB %cB %lB %rsum %rvc %seen)
+                                                            )
+                                                            (else
+                                                              (%e7 (const i64 7))
+                                                              (results %p2 %st2 %idx %e7 %oB %cB %lB %rsum %rvc %seen)
+                                                            )))
+                                                        (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                      )
+                                                      (else
+                                                        (%e3 (const i64 3))
+                                                        (results %p1 %st2 %idx %e3 %oA %cA %lA %rsum %rvc %seen)
+                                                      )))
+                                                  (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                )
+                                                (else
+                                                  (%is5 (prim eq %tag %k5b))
+                                                  ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                    (if %is5
+                                                      (then
+                                                        ((%cok %vc %p2) (call @s1_u32 %blob %p1))
+                                                        ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                          (if %cok
+                                                            (then
+                                                              ((%oB %cB %lB) (call @s1_put32 %oA %cA %lA %vc))
+                                                              (%vc0 (prim eq %vc %zero))
+                                                              (%k65535 (const i64 65535))
+                                                              (%vc_big (prim lt %k65535 %vc))
+                                                              ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                                (if %vc0
+                                                                  (then
+                                                                    (%e17 (const i64 17))
+                                                                    (results %p2 %st2 %idx %e17 %oB %cB %lB %rsum %rvc %seen)
+                                                                  )
+                                                                  (else
+                                                                    ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                                      (if %vc_big
+                                                                        (then
+                                                                          (%e7 (const i64 7))
+                                                                          (results %p2 %st2 %idx %e7 %oB %cB %lB %rsum %rvc %seen)
+                                                                        )
+                                                                        (else
+                                                                          (%blen (prim bytes_len %blob))
+                                                                          (%rem (prim sub %blen %p2))
+                                                                          (%k4 (const i64 4))
+                                                                          (%needb (prim mul %vc %k4))
+                                                                          (%short (prim lt %rem %needb))
+                                                                          ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                                            (if %short
+                                                                              (then
+                                                                                (%e3 (const i64 3))
+                                                                                (results %p2 %st2 %idx %e3 %oB %cB %lB %rsum %rvc %seen)
+                                                                              )
+                                                                              (else
+                                                                                (%dnext (prim add %fdepth %one))
+                                                                                (%root (prim not %seen))
+                                                                                ((%ns %nv %nse)
+                                                                                  (if %root
+                                                                                    (then
+                                                                                      (results %one %vc %true)
+                                                                                    )
+                                                                                    (else
+                                                                                      (results %rsum %rvc %seen)
+                                                                                    )))
+                                                                                (%lim (const i64 16000))
+                                                                                (%need (prim add %idx %vc))
+                                                                                (%fits (prim lt %need %lim))
+                                                                                (%fits2 (prim eq %need %lim))
+                                                                                (%fit (prim or %fits %fits2))
+                                                                                ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                                                  (if %fit
+                                                                                    (then
+                                                                                      (%eight (const i64 8))
+                                                                                      (%fd (prim shl %dnext %eight))
+                                                                                      (%fr (prim bitor %one %fd))
+                                                                                      (%push0 (const i64 0))
+                                                                                      ((%stB %iB) (theta ((%s buf %st2) (%i i64 %push0)) (%go (prim lt %i %vc)) ((%s2 %i2) (if %go (then (%slot0 (prim sub %vc %i)) (%onep (const i64 1)) (%slot1 (prim sub %slot0 %onep)) (%slot (prim add %idx %slot1)) (%s3 (call @s1_bput %s %slot %fr)) (%i3 (prim add %i %onep)) (results %s3 %i3)) (else (results %s %i)))) (%cont (prim lt %i2 %vc)) (results %cont %s2 %i2)))
+                                                                                      (%spn (prim add %idx %vc))
+                                                                                      (results %p2 %stB %spn %zero %oB %cB %lB %ns %nv %nse)
+                                                                                    )
+                                                                                    (else
+                                                                                      (%e7 (const i64 7))
+                                                                                      (results %p2 %st2 %idx %e7 %oB %cB %lB %ns %nv %nse)
+                                                                                    )))
+                                                                                (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                                              )))
+                                                                          (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                                        )))
+                                                                    (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                                  )))
+                                                              (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                            )
+                                                            (else
+                                                              (%e3 (const i64 3))
+                                                              (results %p1 %st2 %idx %e3 %oA %cA %lA %rsum %rvc %seen)
+                                                            )))
+                                                        (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                      )
+                                                      (else
+                                                        (%e9 (const i64 9))
+                                                        (%root (prim not %seen))
+                                                        ((%use)
+                                                          (if %root
+                                                            (then
+                                                              (results %true)
+                                                            )
+                                                            (else
+                                                              (results %seen)
+                                                            )))
+                                                        (results %p1 %st2 %idx %e9 %oA %cA %lA %rsum %rvc %use)
+                                                      )))
+                                                  (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                                )))
+                                            (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                          )))
+                                      (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                    )))
+                                (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                              )))
+                          (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                        )
+                        (else
+                          (%e3 (const i64 3))
+                          (results %p %st2 %idx %e3 %o %c %l %rsum %rvc %seen)
+                        )))
+                    (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                  )))
+              (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+            )
+            (else
+              (%is_slice (prim eq %kind %one))
+              ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                (if %is_slice
+                  (then
+                    ((%cok %n %p1) (call @s1_u32 %blob %p))
+                    ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                      (if %cok
+                        (then
+                          ((%oA %cA %lA) (call @s1_put32 %o %c %l %n))
+                          (%k65535 (const i64 65535))
+                          (%big (prim lt %k65535 %n))
+                          (%blen (prim bytes_len %blob))
+                          (%rem (prim sub %blen %p1))
+                          (%short (prim lt %rem %n))
+                          ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                            (if %big
+                              (then
+                                (%e7 (const i64 7))
+                                (results %p1 %st2 %idx %e7 %oA %cA %lA %rsum %rvc %seen)
+                              )
+                              (else
+                                ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                  (if %short
+                                    (then
+                                      (%e3 (const i64 3))
+                                      (results %p1 %st2 %idx %e3 %oA %cA %lA %rsum %rvc %seen)
+                                    )
+                                    (else
+                                      (%nz (prim lt %zero %n))
+                                      ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                        (if %nz
+                                          (then
+                                            (%sixteen (const i64 16))
+                                            (%eight (const i64 8))
+                                            (%nsh (prim shl %n %sixteen))
+                                            (%fd (prim shl %fdepth %eight))
+                                            (%k2s (const i64 2))
+                                            (%fr0 (prim bitor %k2s %fd))
+                                            (%fr (prim bitor %fr0 %nsh))
+                                            (%stQ (call @s1_bput %st2 %idx %fr))
+                                            (%spn (prim add %idx %one))
+                                            (results %p1 %stQ %spn %zero %oA %cA %lA %rsum %rvc %seen)
+                                          )
+                                          (else
+                                            (results %p1 %st2 %idx %zero %oA %cA %lA %rsum %rvc %seen)
+                                          )))
+                                      (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                                    )))
+                                (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                              )))
+                          (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                        )
+                        (else
+                          (%e3 (const i64 3))
+                          (results %p %st2 %idx %e3 %o %c %l %rsum %rvc %seen)
+                        )))
+                    (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                  )
+                  (else
+                    (%k2s0 (const i64 2))
+                    (%is_rest (prim eq %kind %k2s0))
+                    ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                      (if %is_rest
+                        (then
+                          (%left (prim sub %extra %one))
+                          (%more (prim lt %zero %left))
+                          ((%stS %spS)
+                            (if %more
+                              (then
+                                (%sixteen (const i64 16))
+                                (%eight (const i64 8))
+                                (%lsh (prim shl %left %sixteen))
+                                (%fd (prim shl %fdepth %eight))
+                                (%k2s (const i64 2))
+                                (%fr0 (prim bitor %k2s %fd))
+                                (%fr (prim bitor %fr0 %lsh))
+                                (%stT (call @s1_bput %st2 %idx %fr))
+                                (%spa (prim add %idx %one))
+                                (results %stT %spa)
+                              )
+                              (else
+                                (results %st2 %idx)
+                              )))
+                          (%eight2 (const i64 8))
+                          (%fd2 (prim shl %fdepth %eight2))
+                          (%stU (call @s1_bput %stS %spS %fd2))
+                          (%spb (prim add %spS %one))
+                          (results %p %stU %spb %zero %o %c %l %rsum %rvc %seen)
+                        )
+                        (else
+                          (%k3s0 (const i64 3))
+                          (%is_chk (prim eq %kind %k3s0))
+                          ((%np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                            (if %is_chk
+                              (then
+                                (%k13 (const i64 13))
+                                (%k14 (const i64 14))
+                                (%a (prim eq %extra %k13))
+                                (%b (prim eq %extra %k14))
+                                (%okf (prim or %a %b))
+                                ((%e)
+                                  (if %okf
+                                    (then
+                                      (results %zero)
+                                    )
+                                    (else
+                                      (%e11 (const i64 11))
+                                      (results %e11)
+                                    )))
+                                (results %p %st2 %idx %e %o %c %l %rsum %rvc %seen)
+                              )
+                              (else
+                                (%e9 (const i64 9))
+                                (results %p %st2 %idx %e9 %o %c %l %rsum %rvc %seen)
+                              )))
+                          (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                        )))
+                    (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+                  )))
+              (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+            )))
+        (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+      )))
+  (results %np %nst %nsp %nerr %no %nc %nl %nsum %nvc %nseen)
+)

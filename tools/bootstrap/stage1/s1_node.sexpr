@@ -1,0 +1,502 @@
+; Decode one node payload (kind through payload, not inputs).
+; Returns (err, pos, kids, out, chunk, clen). kids is the child-region count.
+(program [] ((%blob bytes) (%pos i64) (%contracts bytes) (%known i64) (%out bytes) (%chunk buf) (%clen i64)) -> (i64 i64 i64 bytes buf i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  ((%kok %kind %p0) (call @s1_u8 %blob %pos))
+  ((%err %fp %kids %fo %fc %fl)
+    (if %kok
+      (then
+        ((%o0 %c0 %l0) (call @s1_put8 %out %chunk %clen %kind))
+        (%k0 (const i64 0))
+        (%k1 (const i64 1))
+        (%k2 (const i64 2))
+        (%k3 (const i64 3))
+        (%k4 (const i64 4))
+        (%k5 (const i64 5))
+        (%k6 (const i64 6))
+        (%k7 (const i64 7))
+        (%k8 (const i64 8))
+        (%k9 (const i64 9))
+        (%k10 (const i64 10))
+        (%k11 (const i64 11))
+        (%k12 (const i64 12))
+        (%k13 (const i64 13))
+        (%is0 (prim eq %kind %k0))
+        ((%e %p %kd %o %c %l)
+          (if %is0
+            (then
+              ((%lok %lit %p1) (call @s1_u8 %blob %p0))
+              ((%e1 %p2 %o1 %c1 %l1)
+                (if %lok
+                  (then
+                    ((%oA %cA %lA) (call @s1_put8 %o0 %c0 %l0 %lit))
+                    (%l0b (prim eq %lit %k0))
+                    ((%e2 %p3 %o2 %c2 %l2)
+                      (if %l0b
+                        (then
+                          ((%iok %iv %p4) (call @s1_u64 %blob %p1))
+                          ((%e3 %p5 %o3 %c3 %l3)
+                            (if %iok
+                              (then
+                                ((%oB %cB %lB) (call @s1_put64 %oA %cA %lA %iv))
+                                (results %zero %p4 %oB %cB %lB))
+                              (else
+                                (%e3 (const i64 3))
+                                (results %e3 %p1 %oA %cA %lA))))
+                          (results %e3 %p5 %o3 %c3 %l3))
+                        (else
+                          (%l1b (prim eq %lit %k1))
+                          ((%e3 %p5 %o3 %c3 %l3)
+                            (if %l1b
+                              (then
+                                ((%bok %bv %p4) (call @s1_u8 %blob %p1))
+                                ((%e4 %p6 %o4 %c4 %l4)
+                                  (if %bok
+                                    (then
+                                      ((%oB %cB %lB) (call @s1_put8 %oA %cA %lA %bv))
+                                      (%z (prim eq %bv %zero))
+                                      (%oneb (prim eq %bv %k1))
+                                      (%bok2 (prim or %z %oneb))
+                                      ((%e5)
+                                        (if %bok2
+                                          (then (results %zero))
+                                          (else
+                                            (%e16 (const i64 16))
+                                            (results %e16))))
+                                      (results %e5 %p4 %oB %cB %lB))
+                                    (else
+                                      (%e3 (const i64 3))
+                                      (results %e3 %p1 %oA %cA %lA))))
+                                (results %e4 %p6 %o4 %c4 %l4))
+                              (else
+                                (%l2b (prim eq %lit %k2))
+                                ((%e4 %p6 %o4 %c4 %l4)
+                                  (if %l2b
+                                    (then
+                                      ((%te %tp %ts %to %tc %tl) (call @s1_text %blob %p1 %oA %cA %lA))
+                                      (results %te %tp %to %tc %tl))
+                                    (else
+                                      (%l3b (prim eq %lit %k3))
+                                      ((%e5 %p7 %o5 %c5 %l5)
+                                        (if %l3b
+                                          (then
+                                            ((%be %bp %bs %bo %bc %bl) (call @s1_bytes %blob %p1 %oA %cA %lA))
+                                            (results %be %bp %bo %bc %bl))
+                                          (else
+                                            (%e13 (const i64 13))
+                                            (results %e13 %p1 %oA %cA %lA))))
+                                      (results %e5 %p7 %o5 %c5 %l5))))
+                                  (results %e4 %p6 %o4 %c4 %l4))))
+                            (results %e3 %p5 %o3 %c3 %l3))))
+                      (results %e2 %p3 %o2 %c2 %l2))
+                  (else
+                    (%e3 (const i64 3))
+                    (results %e3 %p0 %o0 %c0 %l0))))
+              (results %e1 %p2 %zero %o1 %c1 %l1))
+            (else
+              (%is1 (prim eq %kind %k1))
+              ((%e1 %p2 %kd1 %o1 %c1 %l1)
+                (if %is1
+                  (then
+                    ((%cok %code %p1) (call @s1_u8 %blob %p0))
+                    ((%e2 %p3 %o2 %c2 %l2)
+                      (if %cok
+                        (then
+                          ((%oA %cA %lA) (call @s1_put8 %o0 %c0 %l0 %code))
+                          (%hit (call @s1_has_prim %contracts %code))
+                          ((%e3)
+                            (if %hit
+                              (then (results %zero))
+                              (else
+                                (%e14 (const i64 14))
+                                (results %e14))))
+                          (results %e3 %p1 %oA %cA %lA))
+                        (else
+                          (%e3 (const i64 3))
+                          (results %e3 %p0 %o0 %c0 %l0))))
+                    (results %e2 %p3 %zero %o2 %c2 %l2))
+                  (else
+                    (%is2 (prim eq %kind %k2))
+                    ((%e2 %p3 %kd2 %o2 %c2 %l2)
+                      (if %is2
+                        (then
+                          ((%te %tp %tid %to %tc %tl) (call @s1_text %blob %p0 %o0 %c0 %l0))
+                          (%tebad (prim lt %zero %te))
+                          ((%e3 %p4 %o3 %c3 %l3)
+                            (if %tebad
+                              (then (results %te %tp %to %tc %tl))
+                              (else
+                                (%hit (call @s1_has_id %contracts %zero %tid))
+                                ((%ee)
+                                  (if %hit
+                                    (then (results %zero))
+                                    (else
+                                      (%e15 (const i64 15))
+                                      (results %e15))))
+                                (results %ee %tp %to %tc %tl))))
+                          (results %e3 %p4 %zero %o3 %c3 %l3))
+                        (else
+                          (%is3 (prim eq %kind %k3))
+                          ((%e3 %p4 %kd3 %o3 %c3 %l3)
+                            (if %is3
+                              (then
+                                ((%fe %fp1 %fn %fo1 %fc1 %fl1) (call @s1_types %blob %p0 %o0 %c0 %l0))
+                                (%febad (prim lt %zero %fe))
+                                ((%e4 %p5 %kd4 %o4 %c4 %l4)
+                                  (if %febad
+                                    (then (results %fe %fp1 %zero %fo1 %fc1 %fl1))
+                                    (else
+                                      ((%oe %op %on %oo %oc %ol) (call @s1_types %blob %fp1 %fo1 %fc1 %fl1))
+                                      (%two (const i64 2))
+                                      (results %oe %op %two %oo %oc %ol))))
+                                (results %e4 %p5 %kd4 %o4 %c4 %l4))
+                              (else
+                                (%is4 (prim eq %kind %k4))
+                                ((%e4 %p5 %kd4 %o4 %c4 %l4)
+                                  (if %is4
+                                    (then
+                                      ((%le %lp %ln %lo %lc %ll) (call @s1_types %blob %p0 %o0 %c0 %l0))
+                                      (%one (const i64 1))
+                                      (results %le %lp %one %lo %lc %ll))
+                                    (else
+                                      (%is5 (prim eq %kind %k5))
+                                      ((%e5 %p6 %kd5 %o5 %c5 %l5)
+                                        (if %is5
+                                          (then
+                                            (%e5c (const i64 5))
+                                            (results %e5c %p0 %zero %o0 %c0 %l0))
+                                          (else
+                                            (%is6 (prim eq %kind %k6))
+                                            ((%e6 %p7 %kd6 %o6 %c6 %l6)
+                                              (if %is6
+                                                (then
+                                                  (%n32 (const i64 32))
+                                                  ((%hok %hash %p1) (call @s1_slice %blob %p0 %n32))
+                                                  ((%e7 %p8 %kd7 %o7 %c7 %l7)
+                                                    (if %hok
+                                                      (then
+                                                        ((%oA %cA %lA) (call @s1_append %o0 %c0 %l0 %hash))
+                                                        ((%ae %ap %an %ao %ac %al) (call @s1_types %blob %p1 %oA %cA %lA))
+                                                        (%aebad (prim lt %zero %ae))
+                                                        ((%e8 %p9 %kd8 %o8 %c8 %l8)
+                                                          (if %aebad
+                                                            (then (results %ae %ap %zero %ao %ac %al))
+                                                            (else
+                                                              ((%re %rp %rn %ro %rc %rl) (call @s1_types %blob %ap %ao %ac %al))
+                                                              (%rebad (prim lt %zero %re))
+                                                              ((%e9 %pA %oA2 %cA2 %lA2)
+                                                                (if %rebad
+                                                                  (then (results %re %rp %ro %rc %rl))
+                                                                  (else
+                                                                    ((%eok %bits %pB) (call @s1_u64 %blob %rp))
+                                                                    ((%eA %pC %oB %cB %lB)
+                                                                      (if %eok
+                                                                        (then
+                                                                          ((%oC %cC %lC) (call @s1_put64 %ro %rc %rl %bits))
+                                                                          (%bok (call @s1_bits_ok %bits %known))
+                                                                          ((%eB)
+                                                                            (if %bok
+                                                                              (then (results %zero))
+                                                                              (else
+                                                                                (%e2b (const i64 2))
+                                                                                (results %e2b))))
+                                                                          (results %eB %pB %oC %cC %lC))
+                                                                        (else
+                                                                          (%e3b (const i64 3))
+                                                                          (results %e3b %rp %ro %rc %rl))))
+                                                                    (results %eA %pC %oB %cB %lB))))
+                                                              (results %e9 %pA %zero %oA2 %cA2 %lA2))))
+                                                        (results %e8 %p9 %kd8 %o8 %c8 %l8))
+                                                      (else
+                                                        (%e3b (const i64 3))
+                                                        (results %e3b %p0 %zero %o0 %c0 %l0))))
+                                                  (results %e7 %p8 %kd7 %o7 %c7 %l7))
+                                                (else
+                                                  (%is7 (prim eq %kind %k7))
+                                                  ((%e7 %p8 %kd7 %o7 %c7 %l7)
+                                                    (if %is7
+                                                      (then
+                                                        ((%te %tp %sum %vc %to %tc %tl) (call @s1_type %blob %p0 %zero %o0 %c0 %l0))
+                                                        (%tebad (prim lt %zero %te))
+                                                        ((%e8 %p9 %o8 %c8 %l8)
+                                                          (if %tebad
+                                                            (then (results %te %tp %to %tc %tl))
+                                                            (else
+                                                              (%iss (prim lt %zero %sum))
+                                                              ((%e9 %pA %o9 %c9 %l9)
+                                                                (if %iss
+                                                                  (then
+                                                                    ((%tok %tag %pT) (call @s1_u16 %blob %tp))
+                                                                    ((%eA %pB %oA %cA %lA)
+                                                                      (if %tok
+                                                                        (then
+                                                                          ((%oB %cB %lB) (call @s1_put16 %to %tc %tl %tag))
+                                                                          (%in (prim lt %tag %vc))
+                                                                          ((%eB)
+                                                                            (if %in
+                                                                              (then (results %zero))
+                                                                              (else
+                                                                                (%e17 (const i64 17))
+                                                                                (results %e17))))
+                                                                          (results %eB %pT %oB %cB %lB))
+                                                                        (else
+                                                                          (%e3b (const i64 3))
+                                                                          (results %e3b %tp %to %tc %tl))))
+                                                                    (results %eA %pB %oA %cA %lA))
+                                                                  (else
+                                                                    (%e17 (const i64 17))
+                                                                    (results %e17 %tp %to %tc %tl))))
+                                                              (results %e9 %pA %o9 %c9 %l9))))
+                                                        (results %e8 %p9 %zero %o8 %c8 %l8))
+                                                      (else
+                                                        (%is8 (prim eq %kind %k8))
+                                                        ((%e8 %p9 %kd8 %o8 %c8 %l8)
+                                                          (if %is8
+                                                            (then
+                                                              ((%te %tp %sum %vc %to %tc %tl) (call @s1_type %blob %p0 %zero %o0 %c0 %l0))
+                                                              (%tebad (prim lt %zero %te))
+                                                              ((%e9 %pA %kd9 %o9 %c9 %l9)
+                                                                (if %tebad
+                                                                  (then (results %te %tp %zero %to %tc %tl))
+                                                                  (else
+                                                                    (%iss (prim lt %zero %sum))
+                                                                    ((%eA %pB %kdA %oA %cA %lA)
+                                                                      (if %iss
+                                                                        (then
+                                                                          ((%fe %fp1 %fn %fo1 %fc1 %fl1) (call @s1_types %blob %tp %to %tc %tl))
+                                                                          (%febad (prim lt %zero %fe))
+                                                                          ((%eB %pC %kdB %oB %cB %lB)
+                                                                            (if %febad
+                                                                              (then (results %fe %fp1 %zero %fo1 %fc1 %fl1))
+                                                                              (else
+                                                                                ((%oe %op %on %oo %oc %ol) (call @s1_types %blob %fp1 %fo1 %fc1 %fl1))
+                                                                                (results %oe %op %vc %oo %oc %ol))))
+                                                                          (results %eB %pC %kdB %oB %cB %lB))
+                                                                        (else
+                                                                          (%e17 (const i64 17))
+                                                                          (results %e17 %tp %zero %to %tc %tl))))
+                                                                    (results %eA %pB %kdA %oA %cA %lA))))
+                                                              (results %e9 %pA %kd9 %o9 %c9 %l9))
+                                                            (else
+                                                              (%is9 (prim eq %kind %k9))
+                                                              ((%e9 %pA %kd9 %o9 %c9 %l9)
+                                                                (if %is9
+                                                                  (then
+                                                                    ((%te %tp %tid %to %tc %tl) (call @s1_text %blob %p0 %o0 %c0 %l0))
+                                                                    (%tebad (prim lt %zero %te))
+                                                                    ((%eA %pB %oA %cA %lA)
+                                                                      (if %tebad
+                                                                        (then (results %te %tp %to %tc %tl))
+                                                                        (else
+                                                                          (%one (const i64 1))
+                                                                          (%hit (call @s1_has_id %contracts %one %tid))
+                                                                          ((%eB %pC %oB %cB %lB)
+                                                                            (if %hit
+                                                                              (then
+                                                                                ((%pok %param %pP) (call @s1_u16 %blob %tp))
+                                                                                ((%eC %pD %oC %cC %lC)
+                                                                                  (if %pok
+                                                                                    (then
+                                                                                      ((%oD %cD %lD) (call @s1_put16 %to %tc %tl %param))
+                                                                                      (results %zero %pP %oD %cD %lD))
+                                                                                    (else
+                                                                                      (%e3b (const i64 3))
+                                                                                      (results %e3b %tp %to %tc %tl))))
+                                                                                (results %eC %pD %oC %cC %lC))
+                                                                              (else
+                                                                                (%e15 (const i64 15))
+                                                                                (results %e15 %tp %to %tc %tl))))
+                                                                          (results %eB %pC %oB %cB %lB))))
+                                                                    (results %eA %pB %zero %oA %cA %lA))
+                                                                  (else
+                                                                    (%is10 (prim eq %kind %k10))
+                                                                    ((%eA %pB %kdA %oA %cA %lA)
+                                                                      (if %is10
+                                                                        (then
+                                                                          ((%se %sp %sn %so %sc %sl) (call @s1_types %blob %p0 %o0 %c0 %l0))
+                                                                          (results %se %sp %zero %so %sc %sl))
+                                                                        (else
+                                                                          (%is11 (prim eq %kind %k11))
+                                                                          ((%eB %pC %kdB %oB %cB %lB)
+                                                                            (if %is11
+                                                                              (then
+                                                                                ((%cok %count %p1) (call @s1_u32 %blob %p0))
+                                                                                ((%eC %pD %kdC %oC %cC %lC)
+                                                                                  (if %cok
+                                                                                    (then
+                                                                                      ((%oD %cD %lD) (call @s1_put32 %o0 %c0 %l0 %count))
+                                                                                      (%z (prim eq %count %zero))
+                                                                                      (%k64 (const i64 64))
+                                                                                      (%big (prim lt %k64 %count))
+                                                                                      (%bad (prim or %z %big))
+                                                                                      ((%eD %pE %kdD %oD2 %cD2 %lD2)
+                                                                                        (if %bad
+                                                                                          (then
+                                                                                            (%e18 (const i64 18))
+                                                                                            (results %e18 %p1 %zero %oD %cD %lD))
+                                                                                          (else
+                                                                                            ((%fp %fo %fc %fl %fi %fe)
+                                                                                              (theta ((%p i64 %p1) (%o bytes %oD) (%c buf %cD) (%l i64 %lD) (%i i64 %zero) (%e i64 %zero))
+                                                                                                (%more (prim lt %i %count))
+                                                                                                (%clean (prim eq %e %zero))
+                                                                                                (%go (prim and %more %clean))
+                                                                                                ((%np %no %nc %nl %ni %ne)
+                                                                                                  (if %go
+                                                                                                    (then
+                                                                                                      ((%ae %ap %an %ao %ac %al) (call @s1_types %blob %p %o %c %l))
+                                                                                                      (%aebad (prim lt %zero %ae))
+                                                                                                      ((%np2 %no2 %nc2 %nl2 %ne2)
+                                                                                                        (if %aebad
+                                                                                                          (then (results %ap %ao %ac %al %ae))
+                                                                                                          (else
+                                                                                                            ((%be %bp %bn %bo %bc %bl) (call @s1_types %blob %ap %ao %ac %al))
+                                                                                                            (results %bp %bo %bc %bl %be))))
+                                                                                                      (%i2 (prim add %i %one))
+                                                                                                      (results %np2 %no2 %nc2 %nl2 %i2 %ne2))
+                                                                                                    (else
+                                                                                                      (results %p %o %c %l %i %e))))
+                                                                                                (%more2 (prim lt %ni %count))
+                                                                                                (%clean2 (prim eq %ne %zero))
+                                                                                                (%cont (prim and %more2 %clean2))
+                                                                                                (results %cont %np %no %nc %nl %ni %ne)))
+                                                                                            (results %fe %fp %count %fo %fc %fl))))
+                                                                                      (results %eD %pE %kdD %oD2 %cD2 %lD2))
+                                                                                    (else
+                                                                                      (%e3b (const i64 3))
+                                                                                      (results %e3b %p0 %zero %o0 %c0 %l0))))
+                                                                                (results %eC %pD %kdC %oC %cC %lC))
+                                                                              (else
+                                                                                (%is12 (prim eq %kind %k12))
+                                                                                ((%eC %pD %kdC %oC %cC %lC)
+                                                                                  (if %is12
+                                                                                    (then
+                                                                                      (%n32 (const i64 32))
+                                                                                      ((%hok %hash %p1) (call @s1_slice %blob %p0 %n32))
+                                                                                      ((%eD %pE %oD %cD %lD)
+                                                                                        (if %hok
+                                                                                          (then
+                                                                                            ((%oE %cE %lE) (call @s1_append %o0 %c0 %l0 %hash))
+                                                                                            ((%ae %ap %an %ao %ac %al) (call @s1_types %blob %p1 %oE %cE %lE))
+                                                                                            (%aebad (prim lt %zero %ae))
+                                                                                            ((%eE %pF %oF %cF %lF)
+                                                                                              (if %aebad
+                                                                                                (then (results %ae %ap %ao %ac %al))
+                                                                                                (else
+                                                                                                  ((%eok %bits %pB) (call @s1_u64 %blob %ap))
+                                                                                                  ((%eF %pG %oG %cG %lG)
+                                                                                                    (if %eok
+                                                                                                      (then
+                                                                                                        ((%oH %cH %lH) (call @s1_put64 %ao %ac %al %bits))
+                                                                                                        (%bok (call @s1_bits_ok %bits %known))
+                                                                                                        ((%eG)
+                                                                                                          (if %bok
+                                                                                                            (then (results %zero))
+                                                                                                            (else
+                                                                                                              (%e2b (const i64 2))
+                                                                                                              (results %e2b))))
+                                                                                                        (results %eG %pB %oH %cH %lH))
+                                                                                                      (else
+                                                                                                        (%e3b (const i64 3))
+                                                                                                        (results %e3b %ap %ao %ac %al))))
+                                                                                                  (results %eF %pG %oG %cG %lG))))
+                                                                                            (results %eE %pF %oF %cF %lF))
+                                                                                          (else
+                                                                                            (%e3b (const i64 3))
+                                                                                            (results %e3b %p0 %o0 %c0 %l0))))
+                                                                                      (results %eD %pE %zero %oD %cD %lD))
+                                                                                    (else
+                                                                                      (%is13 (prim eq %kind %k13))
+                                                                                      ((%eD %pE %kdD %oD %cD %lD)
+                                                                                        (if %is13
+                                                                                          (then
+                                                                                            ((%ook %op %p1) (call @s1_u8 %blob %p0))
+                                                                                            ((%eE %pF %oE %cE %lE)
+                                                                                              (if %ook
+                                                                                                (then
+                                                                                                  ((%oF %cF %lF) (call @s1_put8 %o0 %c0 %l0 %op))
+                                                                                                  (%k7b (const i64 7))
+                                                                                                  (%k8b (const i64 8))
+                                                                                                  (%k9b (const i64 9))
+                                                                                                  (%k10b (const i64 10))
+                                                                                                  (%w1a (prim eq %op %k7b))
+                                                                                                  (%w1b (prim eq %op %k10b))
+                                                                                                  (%w1 (prim or %w1a %w1b))
+                                                                                                  (%w2a (prim eq %op %k8b))
+                                                                                                  (%w2b (prim eq %op %k9b))
+                                                                                                  (%w2 (prim or %w2a %w2b))
+                                                                                                  ((%we %wp %wo %wc %wl)
+                                                                                                    (if %w1
+                                                                                                      (then
+                                                                                                        ((%uok %w %pW) (call @s1_u16 %blob %p1))
+                                                                                                        ((%eW %pX %oX %cX %lX)
+                                                                                                          (if %uok
+                                                                                                            (then
+                                                                                                              ((%oY %cY %lY) (call @s1_put16 %oF %cF %lF %w))
+                                                                                                              (results %zero %pW %oY %cY %lY))
+                                                                                                            (else
+                                                                                                              (%e3b (const i64 3))
+                                                                                                              (results %e3b %p1 %oF %cF %lF))))
+                                                                                                        (results %eW %pX %oX %cX %lX))
+                                                                                                      (else
+                                                                                                        ((%eW %pX %oX %cX %lX)
+                                                                                                          (if %w2
+                                                                                                            (then
+                                                                                                              ((%u1 %wA %pA) (call @s1_u16 %blob %p1))
+                                                                                                              ((%u2 %wB %pB) (call @s1_u16 %blob %pA))
+                                                                                                              (%both (prim and %u1 %u2))
+                                                                                                              ((%eZ %pZ %oZ %cZ %lZ)
+                                                                                                                (if %both
+                                                                                                                  (then
+                                                                                                                    ((%o1 %c1 %l1) (call @s1_put16 %oF %cF %lF %wA))
+                                                                                                                    ((%o2 %c2 %l2) (call @s1_put16 %o1 %c1 %l1 %wB))
+                                                                                                                    (results %zero %pB %o2 %c2 %l2))
+                                                                                                                  (else
+                                                                                                                    (%e3b (const i64 3))
+                                                                                                                    (results %e3b %p1 %oF %cF %lF))))
+                                                                                                              (results %eZ %pZ %oZ %cZ %lZ))
+                                                                                                            (else
+                                                                                                              (results %zero %p1 %oF %cF %lF))))
+                                                                                                        (results %eW %pX %oX %cX %lX))))
+                                                                                                  (%k12b (const i64 12))
+                                                                                                  (%knownop (prim lt %op %k13))
+                                                                                                  (%webad (prim lt %zero %we))
+                                                                                                  ((%eG %pG %oG %cG %lG)
+                                                                                                    (if %webad
+                                                                                                      (then (results %we %wp %wo %wc %wl))
+                                                                                                      (else
+                                                                                                        ((%eH %pH %oH %cH %lH)
+                                                                                                          (if %knownop
+                                                                                                            (then
+                                                                                                              ((%te %tp %ts %tv %to %tc %tl) (call @s1_type %blob %wp %zero %wo %wc %wl))
+                                                                                                              (results %te %tp %to %tc %tl))
+                                                                                                            (else
+                                                                                                              (%e18 (const i64 18))
+                                                                                                              (results %e18 %wp %wo %wc %wl))))
+                                                                                                        (results %eH %pH %oH %cH %lH))))
+                                                                                                  (results %eG %pG %oG %cG %lG))
+                                                                                                (else
+                                                                                                  (%e3b (const i64 3))
+                                                                                                  (results %e3b %p0 %o0 %c0 %l0))))
+                                                                                            (results %eE %pF %zero %oE %cE %lE))
+                                                                                          (else
+                                                                                            (%e12 (const i64 12))
+                                                                                            (results %e12 %p0 %zero %o0 %c0 %l0))))
+                                                                                      (results %eD %pE %kdD %oD %cD %lD))))
+                                                                                (results %eC %pD %kdC %oC %cC %lC))))
+                                                                          (results %eB %pC %kdB %oB %cB %lB))))
+                                                                    (results %eA %pB %kdA %oA %cA %lA))))
+                                                              (results %e9 %pA %kd9 %o9 %c9 %l9))))
+                                                        (results %e8 %p9 %kd8 %o8 %c8 %l8))))
+                                                  (results %e7 %p8 %kd7 %o7 %c7 %l7))))
+                                            (results %e6 %p7 %kd6 %o6 %c6 %l6))))
+                                      (results %e5 %p6 %kd5 %o5 %c5 %l5))))
+                                (results %e4 %p5 %kd4 %o4 %c4 %l4))))
+                          (results %e3 %p4 %kd3 %o3 %c3 %l3))))
+                    (results %e2 %p3 %kd2 %o2 %c2 %l2))))
+              (results %e1 %p2 %kd1 %o1 %c1 %l1))))
+        (results %e %p %kd %o %c %l))
+      (else
+        (%e3 (const i64 3))
+        (results %e3 %pos %zero %out %chunk %clen))))
+  (results %err %fp %kids %fo %fc %fl))

@@ -1,0 +1,85 @@
+(program [] ((%tab bytes) (%pos i64)) -> (bool i64)
+  (%tlen (prim bytes_len %tab))
+  (%has (prim lt %pos %tlen))
+  ((%ok %npos)
+    (if %has
+      (then
+        ((%aok %law) (prim bytes_at %tab %pos))
+        (%one (const i64 1))
+        (%p1 (prim add %pos %one))
+        (%k0 (const i64 0))
+        (%k1 (const i64 1))
+        (%k2 (const i64 2))
+        (%k3 (const i64 3))
+        (%k4 (const i64 4))
+        (%k5 (const i64 5))
+        (%is0 (prim eq %law %k0))
+        ((%g %p)
+          (if %is0
+            (then
+              (%t (const bool true))
+              (results %t %p1))
+            (else
+              (%is1 (prim eq %law %k1))
+              ((%g1 %p2)
+                (if %is1
+                  (then
+                    ((%sok %sp) (call @s1_bstr %tab %p1))
+                    ((%g2 %p3)
+                      (if %sok
+                        (then ((%ca %cb) (call @s1_btype %tab %sp)) (results %ca %cb))
+                        (else
+                          (%f (const bool false))
+                          (results %f %sp))))
+                    (results %g2 %p3))
+                  (else
+                    (%is2 (prim eq %law %k2))
+                    ((%g3 %p4)
+                      (if %is2
+                        (then
+                          ((%s1 %a) (call @s1_bstr %tab %p1))
+                          ((%s2 %b)
+                            (if %s1
+                              (then ((%ca %cb) (call @s1_bstr %tab %a)) (results %ca %cb))
+                              (else
+                                (%f (const bool false))
+                                (results %f %a))))
+                          ((%s3 %c)
+                            (if %s2
+                              (then ((%ca %cb) (call @s1_bstr %tab %b)) (results %ca %cb))
+                              (else
+                                (%f (const bool false))
+                                (results %f %b))))
+                          (results %s3 %c))
+                        (else
+                          (%is3 (prim eq %law %k3))
+                          (%is5 (prim eq %law %k5))
+                          (%str_only (prim or %is3 %is5))
+                          ((%g4 %p5)
+                            (if %str_only
+                              (then ((%ca %cb) (call @s1_bstr %tab %p1)) (results %ca %cb))
+                              (else
+                                (%is4 (prim eq %law %k4))
+                                ((%g5 %p6)
+                                  (if %is4
+                                    (then
+                                      ((%sok %sp) (call @s1_bstr %tab %p1))
+                                      ((%g6 %p7)
+                                        (if %sok
+                                          (then ((%ca %cb) (call @s1_btype %tab %sp)) (results %ca %cb))
+                                          (else
+                                            (%f (const bool false))
+                                            (results %f %sp))))
+                                      (results %g6 %p7))
+                                    (else
+                                      (%f (const bool false))
+                                      (results %f %p1))))
+                                (results %g5 %p6))))
+                          (results %g4 %p5))))
+                    (results %g3 %p4))))
+              (results %g1 %p2))))
+        (results %g %p))
+      (else
+        (%f (const bool false))
+        (results %f %pos))))
+  (results %ok %npos))

@@ -1,0 +1,6 @@
+(program [] ((%bits i64) (%known i64)) -> (bool)
+  (%inv (prim bitnot %known))
+  (%extra (prim bitand %bits %inv))
+  (%zero (const i64 0))
+  (%ok (prim eq %extra %zero))
+  (results %ok))

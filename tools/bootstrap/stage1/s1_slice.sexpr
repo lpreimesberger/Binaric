@@ -1,0 +1,20 @@
+(program [] ((%b bytes) (%pos i64) (%n i64)) -> (bool bytes i64)
+  (%len (prim bytes_len %b))
+  (%zero (const i64 0))
+  (%negp (prim lt %pos %zero))
+  (%negn (prim lt %n %zero))
+  (%end (prim add %pos %n))
+  (%over (prim lt %len %end))
+  (%bad0 (prim or %negp %negn))
+  (%bad (prim or %bad0 %over))
+  ((%ok %out %npos)
+    (if %bad
+      (then
+        (%f (const bool false))
+        (%e (const bytes #x""))
+        (results %f %e %pos))
+      (else
+        ((%sok %sl) (prim bytes_slice %b %pos %n))
+        (%np (prim add %pos %n))
+        (results %sok %sl %np))))
+  (results %ok %out %npos))

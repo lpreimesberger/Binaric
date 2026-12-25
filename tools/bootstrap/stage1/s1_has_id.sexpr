@@ -1,0 +1,86 @@
+(program [] ((%tab bytes) (%kind i64) (%id bytes)) -> (bool)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%k4 (const i64 4))
+  (%idlen (prim bytes_len %id))
+  ((%cok %count %p0) (call @s1_u32 %tab %k4))
+  ((%found)
+    (if %cok
+      (then
+        ((%ff %fp %fi)
+          (theta ((%hit bool false) (%p i64 %p0) (%i i64 %zero))
+            (%more (prim lt %i %count))
+            (%miss (prim not %hit))
+            (%go (prim and %more %miss))
+            ((%hit2 %p2)
+              (if %go
+                (then
+                  ((%eok %elen %ep) (call @s1_u32 %tab %p))
+                  ((%hit3 %p3)
+                    (if %eok
+                      (then
+                        (%bend (prim add %ep %elen))
+                        (%body (prim add %ep %one))
+                        (%tlen (prim bytes_len %tab))
+                        (%in (prim lt %ep %bend))
+                        ((%hit4)
+                          (if %in
+                            (then
+                              ((%kok %ek) (prim bytes_at %tab %ep))
+                              (%same (prim eq %ek %kind))
+                              ((%hit5)
+                                (if %same
+                                  (then
+                                    ((%lok %n %lp) (call @s1_u16 %tab %body))
+                                    ((%hit6)
+                                      (if %lok
+                                        (then
+                                          (%same_n (prim eq %n %idlen))
+                                          ((%h)
+                                            (if %same_n
+                                              (then
+                                                (%end (prim add %lp %n))
+                                                (%tlen2 (prim bytes_len %tab))
+                                                (%short (prim lt %tlen2 %end))
+                                                ((%h2)
+                                                  (if %short
+                                                    (then
+                                                      (%f (const bool false))
+                                                      (results %f))
+                                                    (else
+                                                      ((%sok %sl) (prim bytes_slice %tab %lp %n))
+                                                      (%eq (prim bytes_eq %sl %id))
+                                                      (results %eq))))
+                                                (results %h2))
+                                              (else
+                                                (%f (const bool false))
+                                                (results %f))))
+                                          (results %h))
+                                        (else
+                                          (%f (const bool false))
+                                          (results %f))))
+                                    (results %hit6))
+                                  (else
+                                    (%f (const bool false))
+                                    (results %f))))
+                              (results %hit5))
+                            (else
+                              (%f (const bool false))
+                              (results %f))))
+                        (results %hit4 %bend))
+                      (else
+                        (%f (const bool false))
+                        (results %f %p))))
+                  (results %hit3 %p3))
+                (else
+                  (results %hit %p))))
+            (%i3 (prim add %i %one))
+            (%more2 (prim lt %i3 %count))
+            (%miss2 (prim not %hit2))
+            (%cont (prim and %more2 %miss2))
+            (results %cont %hit2 %p2 %i3)))
+        (results %ff))
+      (else
+        (%f (const bool false))
+        (results %f))))
+  (results %found))

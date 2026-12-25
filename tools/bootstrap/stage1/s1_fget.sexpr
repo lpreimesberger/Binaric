@@ -1,0 +1,6 @@
+(program [] ((%st buf) (%frame i64) (%word i64)) -> (buf i64)
+  (%eight (const i64 8))
+  (%base (prim mul %frame %eight))
+  (%idx (prim add %base %word))
+  ((%st2 %v) (call @s1_bget %st %idx))
+  (results %st2 %v))

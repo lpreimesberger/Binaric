@@ -1,0 +1,18 @@
+; Length-prefixed UTF-8. Returns (err, pos, bytes, out, chunk, clen). err 8 if not UTF-8.
+(program [] ((%blob bytes) (%pos i64) (%out bytes) (%chunk buf) (%clen i64)) -> (i64 i64 bytes bytes buf i64)
+  ((%e %p %sl %o %c %l) (call @s1_bytes %blob %pos %out %chunk %clen))
+  (%zero (const i64 0))
+  (%bad (prim lt %zero %e))
+  ((%err)
+    (if %bad
+      (then (results %e))
+      (else
+        (%ok (call @s1_utf8 %sl))
+        ((%e2)
+          (if %ok
+            (then (results %zero))
+            (else
+              (%e8 (const i64 8))
+              (results %e8))))
+        (results %e2))))
+  (results %err %p %sl %o %c %l))

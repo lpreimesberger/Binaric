@@ -1,0 +1,204 @@
+; One region-stack step. Frame words: phase, depth, nargs, nres, ncount, rank, kids.
+(program [] ((%blob bytes) (%contracts bytes) (%known i64) (%pos i64) (%st buf) (%sp i64) (%err i64) (%out bytes) (%chunk buf) (%clen i64) (%regions i64) (%nodes i64)) -> (i64 buf i64 i64 bytes buf i64 i64 i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%sp0 (prim eq %sp %zero))
+  (%bad (prim lt %zero %err))
+  (%idle (prim or %sp0 %bad))
+  ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+    (if %idle
+      (then
+        (results %pos %st %sp %err %out %chunk %clen %regions %nodes))
+      (else
+        (%fi (prim sub %sp %one))
+        ((%st1 %phase) (call @s1_fget %st %fi %zero))
+        (%w1 (const i64 1))
+        ((%st2 %depth) (call @s1_fget %st1 %fi %w1))
+        (%w2 (const i64 2))
+        ((%st3 %nargs) (call @s1_fget %st2 %fi %w2))
+        (%w3 (const i64 3))
+        ((%st4 %nres) (call @s1_fget %st3 %fi %w3))
+        (%w4 (const i64 4))
+        ((%st5 %ncount) (call @s1_fget %st4 %fi %w4))
+        (%w5 (const i64 5))
+        ((%st6 %rank) (call @s1_fget %st5 %fi %w5))
+        (%w6 (const i64 6))
+        ((%st7 %kids) (call @s1_fget %st6 %fi %w6))
+        (%is0 (prim eq %phase %zero))
+        ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+          (if %is0
+            (then
+              (%k64 (const i64 64))
+              (%deep (prim lt %k64 %depth))
+              ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                (if %deep
+                  (then
+                    (%e6 (const i64 6))
+                    (results %pos %st7 %sp %e6 %out %chunk %clen %regions %nodes))
+                  (else
+                    (%kreg (const i64 65535))
+                    (%full (prim lt %regions %kreg))
+                    (%nofull (prim not %full))
+                    ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                      (if %nofull
+                        (then
+                          (%e7 (const i64 7))
+                          (results %pos %st7 %sp %e7 %out %chunk %clen %regions %nodes))
+                        (else
+                          (%reg2 (prim add %regions %one))
+                          ((%ae %ap %an %ao %ac %al) (call @s1_types %blob %pos %out %chunk %clen))
+                          (%abad (prim lt %zero %ae))
+                          ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                            (if %abad
+                              (then
+                                (results %ap %st7 %sp %ae %ao %ac %al %reg2 %nodes))
+                              (else
+                                ((%re %rp %rn %ro %rc %rl) (call @s1_types %blob %ap %ao %ac %al))
+                                (%rbad (prim lt %zero %re))
+                                ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                  (if %rbad
+                                    (then
+                                      (results %rp %st7 %sp %re %ro %rc %rl %reg2 %nodes))
+                                    (else
+                                      ((%cok %ncnt %p2) (call @s1_u32 %blob %rp))
+                                      ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                        (if %cok
+                                          (then
+                                            (%kmax (const i64 100000))
+                                            (%big (prim lt %kmax %ncnt))
+                                            (%sum (prim add %nodes %ncnt))
+                                            (%big2 (prim lt %kmax %sum))
+                                            (%over (prim or %big %big2))
+                                            ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                              (if %over
+                                                (then
+                                                  (%e7 (const i64 7))
+                                                  (results %p2 %st7 %sp %e7 %ro %rc %rl %reg2 %nodes))
+                                                (else
+                                                  (%k5 (const i64 5))
+                                                  (%need (prim mul %ncnt %k5))
+                                                  (%blen (prim bytes_len %blob))
+                                                  (%rem (prim sub %blen %p2))
+                                                  (%short (prim lt %rem %need))
+                                                  ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                                    (if %short
+                                                      (then
+                                                        (%e3 (const i64 3))
+                                                        (results %p2 %st7 %sp %e3 %ro %rc %rl %reg2 %nodes))
+                                                      (else
+                                                        ((%o2 %c2 %l2) (call @s1_put32 %ro %rc %rl %ncnt))
+                                                        (%stA (call @s1_fput %st7 %fi %w2 %an))
+                                                        (%stB (call @s1_fput %stA %fi %w3 %rn))
+                                                        (%stC (call @s1_fput %stB %fi %w4 %ncnt))
+                                                        (%stD (call @s1_fput %stC %fi %w5 %zero))
+                                                        (%stE (call @s1_fput %stD %fi %zero %one))
+                                                        (results %p2 %stE %sp %zero %o2 %c2 %l2 %reg2 %nodes))))
+                                                  (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                                            (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))
+                                          (else
+                                            (%e3 (const i64 3))
+                                            (results %rp %st7 %sp %e3 %ro %rc %rl %reg2 %nodes))))
+                                      (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                                (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                          (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                    (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+              (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))
+            (else
+              (%two (const i64 2))
+              (%three (const i64 3))
+              (%is1 (prim eq %phase %one))
+              ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                (if %is1
+                  (then
+                    (%done (prim eq %rank %ncount))
+                    ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                      (if %done
+                        (then
+                          (%stA (call @s1_fput %st7 %fi %zero %three))
+                          (results %pos %stA %sp %zero %out %chunk %clen %regions %nodes))
+                        (else
+                          (%kmax (const i64 100000))
+                          (%fulln (prim lt %nodes %kmax))
+                          (%nofull (prim not %fulln))
+                          ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                            (if %nofull
+                              (then
+                                (%e7 (const i64 7))
+                                (results %pos %st7 %sp %e7 %out %chunk %clen %regions %nodes))
+                              (else
+                                (%nodes2 (prim add %nodes %one))
+                                ((%ne %np1 %nk %no1 %nc1 %nl1) (call @s1_node %blob %pos %contracts %known %out %chunk %clen))
+                                (%nbad (prim lt %zero %ne))
+                                ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                  (if %nbad
+                                    (then
+                                      (results %np1 %st7 %sp %ne %no1 %nc1 %nl1 %regions %nodes2))
+                                    (else
+                                      (%has (prim lt %zero %nk))
+                                      ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                        (if %has
+                                          (then
+                                            (%stA (call @s1_fput %st7 %fi %w6 %nk))
+                                            (%stB (call @s1_fput %stA %fi %zero %two))
+                                            (results %np1 %stB %sp %zero %no1 %nc1 %nl1 %regions %nodes2))
+                                          (else
+                                            ((%ie %ip %io %ic %il) (call @s1_ins %blob %np1 %nargs %rank %no1 %nc1 %nl1))
+                                            (%ibad (prim lt %zero %ie))
+                                            ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                              (if %ibad
+                                                (then
+                                                  (results %ip %st7 %sp %ie %io %ic %il %regions %nodes2))
+                                                (else
+                                                  (%rank2 (prim add %rank %one))
+                                                  (%stA (call @s1_fput %st7 %fi %w5 %rank2))
+                                                  (results %ip %stA %sp %zero %io %ic %il %regions %nodes2))))
+                                            (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                                      (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                                (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                          (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                    (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))
+                  (else
+                    (%is2 (prim eq %phase %two))
+                    ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                      (if %is2
+                        (then
+                          (%morek (prim lt %zero %kids))
+                          ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                            (if %morek
+                              (then
+                                (%kids2 (prim sub %kids %one))
+                                (%stA (call @s1_fput %st7 %fi %w6 %kids2))
+                                (%d2 (prim add %depth %one))
+                                (%stB (call @s1_fput %stA %sp %zero %zero))
+                                (%stC (call @s1_fput %stB %sp %w1 %d2))
+                                (%sp2 (prim add %sp %one))
+                                (results %pos %stC %sp2 %zero %out %chunk %clen %regions %nodes))
+                              (else
+                                ((%ie %ip %io %ic %il) (call @s1_ins %blob %pos %nargs %rank %out %chunk %clen))
+                                (%ibad (prim lt %zero %ie))
+                                ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                                  (if %ibad
+                                    (then
+                                      (results %ip %st7 %sp %ie %io %ic %il %regions %nodes))
+                                    (else
+                                      (%rank2 (prim add %rank %one))
+                                      (%stA (call @s1_fput %st7 %fi %w5 %rank2))
+                                      (%stB (call @s1_fput %stA %fi %zero %one))
+                                      (results %ip %stB %sp %zero %io %ic %il %regions %nodes))))
+                                (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                          (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))
+                        (else
+                          ((%ee %ep %eo %ec %el) (call @s1_res %blob %pos %nargs %nres %ncount %out %chunk %clen))
+                          (%ebad (prim lt %zero %ee))
+                          ((%np %nst %nsp %nerr %no %nc %nl %nr %nn)
+                            (if %ebad
+                              (then
+                                (results %ep %st7 %sp %ee %eo %ec %el %regions %nodes))
+                              (else
+                                (%sp2 (prim sub %sp %one))
+                                (results %ep %st7 %sp2 %zero %eo %ec %el %regions %nodes))))
+                          (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+                    (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+              (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+        (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))))
+  (results %np %nst %nsp %nerr %no %nc %nl %nr %nn))

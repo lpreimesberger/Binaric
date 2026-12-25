@@ -1,0 +1,73 @@
+; One 14-byte edge. %ready is the node-rank bound for src_kind 1.
+; Returns (err, pos, out, chunk, clen).
+(program [] ((%blob bytes) (%pos i64) (%nargs i64) (%ready i64) (%dk i64) (%di i64) (%dp i64) (%out bytes) (%chunk buf) (%clen i64)) -> (i64 i64 bytes buf i64)
+  (%zero (const i64 0))
+  ((%k0 %sk %p1) (call @s1_u8 %blob %pos))
+  ((%k1 %si %p2) (call @s1_u32 %blob %p1))
+  ((%k2 %sp %p3) (call @s1_u16 %blob %p2))
+  ((%k3 %gdk %p4) (call @s1_u8 %blob %p3))
+  ((%k4 %gdi %p5) (call @s1_u32 %blob %p4))
+  ((%k5 %gdp %p6) (call @s1_u16 %blob %p5))
+  (%a (prim and %k0 %k1))
+  (%b (prim and %k2 %k3))
+  (%c (prim and %k4 %k5))
+  (%ab (prim and %a %b))
+  (%all (prim and %ab %c))
+  ((%err %fp %fo %fc %fl)
+    (if %all
+      (then
+        ((%o1 %c1 %l1) (call @s1_put8 %out %chunk %clen %sk))
+        ((%o2 %c2 %l2) (call @s1_put32 %o1 %c1 %l1 %si))
+        ((%o3 %c3 %l3) (call @s1_put16 %o2 %c2 %l2 %sp))
+        ((%o4 %c4 %l4) (call @s1_put8 %o3 %c3 %l3 %gdk))
+        ((%o5 %c5 %l5) (call @s1_put32 %o4 %c4 %l4 %gdi))
+        ((%o6 %c6 %l6) (call @s1_put16 %o5 %c5 %l5 %gdp))
+        (%dkok (prim eq %gdk %dk))
+        (%diok (prim eq %gdi %di))
+        (%dpok (prim eq %gdp %dp))
+        (%d0 (prim and %dkok %diok))
+        (%dok (prim and %d0 %dpok))
+        ((%e)
+          (if %dok
+            (then
+              (%sk0 (prim eq %sk %zero))
+              ((%e2)
+                (if %sk0
+                  (then
+                    (%pz (prim eq %sp %zero))
+                    (%in (prim lt %si %nargs))
+                    (%ok (prim and %pz %in))
+                    ((%e3)
+                      (if %ok
+                        (then (results %zero))
+                        (else
+                          (%e17 (const i64 17))
+                          (results %e17))))
+                    (results %e3))
+                  (else
+                    (%one (const i64 1))
+                    (%sk1 (prim eq %sk %one))
+                    ((%e3)
+                      (if %sk1
+                        (then
+                          (%in (prim lt %si %ready))
+                          ((%e4)
+                            (if %in
+                              (then (results %zero))
+                              (else
+                                (%e17 (const i64 17))
+                                (results %e17))))
+                          (results %e4))
+                        (else
+                          (%e17 (const i64 17))
+                          (results %e17))))
+                    (results %e3))))
+              (results %e2))
+            (else
+              (%e17 (const i64 17))
+              (results %e17))))
+        (results %e %p6 %o6 %c6 %l6))
+      (else
+        (%e3 (const i64 3))
+        (results %e3 %pos %out %chunk %clen))))
+  (results %err %fp %fo %fc %fl))

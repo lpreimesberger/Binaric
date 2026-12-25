@@ -1,0 +1,98 @@
+; Stage 1 entry. (blob, BCT1 contracts) -> (ok, err, declared effects, blake3).
+(program [] ((%blob bytes) (%contracts bytes)) -> (bool i64 i64 bytes)
+  (%zero (const i64 0))
+  (%known0 (call @s1_mask %contracts))
+  (%badmask (prim lt %known0 %zero))
+  (%raw (const i64 512))
+  (%known (prim bitor %known0 %zero))
+  (%blen (prim bytes_len %blob))
+  (%k19 (const i64 19))
+  (%short (prim lt %blen %k19))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%nok %chunk0) (prim buf_new %cap %zero))
+  ((%ok %err %effects %hash)
+    (if %badmask
+      (then
+        (%drop (prim buf_freeze %chunk0))
+        (%f (const bool false))
+        (%e2 (const i64 2))
+        (results %f %e2 %zero %empty))
+      (else
+        ((%ok %err %effects %hash)
+          (if %short
+            (then
+              (%drop (prim buf_freeze %chunk0))
+              (%f (const bool false))
+              (%e1 (const i64 1))
+              (results %f %e1 %zero %empty))
+            (else
+              ((%tok %tag) (prim bytes_slice %blob %zero %k19))
+              (%want (const bytes #x"62696e617269632d72767364672d76302e3133"))
+              (%match (prim bytes_eq %tag %want))
+              ((%ok %err %effects %hash)
+                (if %match
+                  (then
+                    ((%eok %bits %p1) (call @s1_u64 %blob %k19))
+                    ((%ok %err %effects %hash)
+                      (if %eok
+                        (then
+                          (%bok (call @s1_bits_ok %bits %known))
+                          ((%ok %err %effects %hash)
+                            (if %bok
+                              (then
+                                ((%o1 %c1 %l1) (call @s1_append %empty %chunk0 %zero %tag))
+                                ((%o2 %c2 %l2) (call @s1_put64 %o1 %c1 %l1 %bits))
+                                ((%re %rp %ro %rc %rl) (call @s1_region %blob %p1 %contracts %known %o2 %c2 %l2))
+                                (%rbad (prim lt %zero %re))
+                                ((%ok %err %effects %hash)
+                                  (if %rbad
+                                    (then
+                                      (%drop (prim buf_freeze %rc))
+                                      (%f (const bool false))
+                                      (results %f %re %zero %empty))
+                                    (else
+                                      (%same (prim eq %rp %blen))
+                                      ((%ok %err %effects %hash)
+                                        (if %same
+                                          (then
+                                            (%built (call @s1_finish %ro %rc %rl))
+                                            (%eq (prim bytes_eq %built %blob))
+                                            ((%ok %err %effects %hash)
+                                              (if %eq
+                                                (then
+                                                  (%dig (call @blake3_hash %blob))
+                                                  (%t (const bool true))
+                                                  (results %t %zero %bits %dig))
+                                                (else
+                                                  (%f (const bool false))
+                                                  (%e18 (const i64 18))
+                                                  (results %f %e18 %zero %empty))))
+                                            (results %ok %err %effects %hash))
+                                          (else
+                                            (%drop (prim buf_freeze %rc))
+                                            (%f (const bool false))
+                                            (%e4 (const i64 4))
+                                            (results %f %e4 %zero %empty))))
+                                      (results %ok %err %effects %hash))))
+                                (results %ok %err %effects %hash))
+                              (else
+                                (%drop (prim buf_freeze %chunk0))
+                                (%f (const bool false))
+                                (%e2 (const i64 2))
+                                (results %f %e2 %zero %empty))))
+                          (results %ok %err %effects %hash))
+                        (else
+                          (%drop (prim buf_freeze %chunk0))
+                          (%f (const bool false))
+                          (%e3 (const i64 3))
+                          (results %f %e3 %zero %empty))))
+                    (results %ok %err %effects %hash))
+                  (else
+                    (%drop (prim buf_freeze %chunk0))
+                    (%f (const bool false))
+                    (%e1 (const i64 1))
+                    (results %f %e1 %zero %empty))))
+              (results %ok %err %effects %hash))))
+        (results %ok %err %effects %hash))))
+  (results %ok %err %effects %hash))

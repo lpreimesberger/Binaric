@@ -1,0 +1,14 @@
+(program [] ((%out bytes) (%chunk buf) (%clen i64)) -> (bytes)
+  (%zero (const i64 0))
+  (%empty (prim eq %clen %zero))
+  (%done
+    (if %empty
+      (then
+        (%drop (prim buf_freeze %chunk))
+        (results %out))
+      (else
+        ((%chunk2 %rok %tail) (prim buf_read %chunk %zero %clen))
+        (%drop2 (prim buf_freeze %chunk2))
+        (%joined (prim bytes_concat %out %tail))
+        (results %joined))))
+  (results %done))

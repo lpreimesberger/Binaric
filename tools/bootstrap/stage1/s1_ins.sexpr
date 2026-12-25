@@ -1,0 +1,52 @@
+; Node input edges. %rank is both the destination rank and the ready-rank bound.
+(program [] ((%blob bytes) (%pos i64) (%nargs i64) (%rank i64) (%out bytes) (%chunk buf) (%clen i64)) -> (i64 i64 bytes buf i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  ((%cok %n %p1) (call @s1_u32 %blob %pos))
+  ((%err %fp %fo %fc %fl)
+    (if %cok
+      (then
+        (%kmax (const i64 65535))
+        (%big (prim lt %kmax %n))
+        ((%e %p %o %c %l)
+          (if %big
+            (then
+              (%e7 (const i64 7))
+              (results %e7 %p1 %out %chunk %clen))
+            (else
+              (%k14 (const i64 14))
+              (%need (prim mul %n %k14))
+              (%blen (prim bytes_len %blob))
+              (%rem (prim sub %blen %p1))
+              (%short (prim lt %rem %need))
+              ((%e2 %p2 %o2 %c2 %l2)
+                (if %short
+                  (then
+                    (%e3 (const i64 3))
+                    (results %e3 %p1 %out %chunk %clen))
+                  (else
+                    ((%o1 %c1 %l1) (call @s1_put32 %out %chunk %clen %n))
+                    ((%fp2 %fo2 %fc2 %fl2 %fi %fe)
+                      (theta ((%p i64 %p1) (%o bytes %o1) (%c buf %c1) (%l i64 %l1) (%i i64 %zero) (%e i64 %zero))
+                        (%more (prim lt %i %n))
+                        (%clean (prim eq %e %zero))
+                        (%go (prim and %more %clean))
+                        ((%np %no %nc %nl %ni %ne)
+                          (if %go
+                            (then
+                              ((%ee %ep %eo %ec %el) (call @s1_edge %blob %p %nargs %rank %zero %rank %i %o %c %l))
+                              (%i2 (prim add %i %one))
+                              (results %ep %eo %ec %el %i2 %ee))
+                            (else
+                              (results %p %o %c %l %i %e))))
+                        (%more2 (prim lt %ni %n))
+                        (%clean2 (prim eq %ne %zero))
+                        (%cont (prim and %more2 %clean2))
+                        (results %cont %np %no %nc %nl %ni %ne)))
+                    (results %fe %fp2 %fo2 %fc2 %fl2))))
+              (results %e2 %p2 %o2 %c2 %l2))))
+        (results %e %p %o %c %l))
+      (else
+        (%e3 (const i64 3))
+        (results %e3 %pos %out %chunk %clen))))
+  (results %err %fp %fo %fc %fl))

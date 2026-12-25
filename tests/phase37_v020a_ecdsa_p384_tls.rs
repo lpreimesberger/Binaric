@@ -493,7 +493,7 @@ fn contract_table_cap_laws_effects_and_wire_ops() {
         assert_eq!(wire.to_bedrock_id(), *id);
         id.verify_cap_law();
     }
-    assert!(BedrockExtOp::from_u8(197).is_none());
+    assert!(BedrockExtOp::from_u8(199).is_none());
     // Strictly additive: 163..=178 (v0.19b) still map to the same ids, in order.
     for (n, id) in V019B_BEDROCKS.iter().enumerate() {
         assert_eq!(

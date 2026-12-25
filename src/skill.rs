@@ -86,6 +86,7 @@ const EFFECTS: &[(EffectMask, &str)] = &[
     (EffectMask::PROC, "proc"),
     (EffectMask::ENV, "env"),
     (EffectMask::UI, "ui"),
+    (EffectMask::CLIPBOARD, "clipboard"),
 ];
 
 pub fn usage() -> String {
@@ -512,6 +513,12 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         );
     }
 
+    if allowed(EffectMask::CLIPBOARD, filter) {
+        out.push_str(
+            "Clipboard (`(cap clipboard)`, effect `clipboard`, UI_BEDROCK_v0.21.md section 10): a linear capability separate from `(cap window)`, because reading the clipboard can expose secrets. `clipboard_get` returns `(cap clipboard) (bool ok) (str text) (i64 err)`; `clipboard_set` takes the cap and a `str` and returns the cap, `ok` and `err`. Text is UTF-8 plain text of at most 1048576 bytes: a longer `clipboard_set` is `27` before the host is called, and a host that returns more than that fails closed with `27`. An empty or non-text clipboard is `2`. A host with no clipboard answers `38`. `binaric-ui` grants the cap only with `--allow-clipboard`.\n\n",
+        );
+    }
+
     if allowed(EffectMask::HW, filter) {
         out.push_str("## Peripheral\n\n");
         out.push_str("| contract | name | cap | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");
@@ -824,6 +831,7 @@ fn cover_resources(r: ResourceId) {
         | ResourceId::Args
         | ResourceId::KeyStore
         | ResourceId::Window
+        | ResourceId::Clipboard
         | ResourceId::Key(_)
         | ResourceId::Pin(_)
         | ResourceId::Pwm(_)

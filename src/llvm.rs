@@ -716,6 +716,12 @@ fn lower_region(
                         bedrock.name()
                     )));
                 }
+                BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "{} (clipboard) has no native lowering; {UI_HINT}",
+                        bedrock.name()
+                    )));
+                }
                 BedrockId::OtaApply => {
                     return Err(LlvmError::Unsupported(
                         "ota_apply has no native host target; use BIRC/embed".to_string(),
@@ -3932,6 +3938,16 @@ pub fn emit_llvm_module_with_options(
                 "Cap<window> (window UI) has no native lowering; {UI_HINT}"
             )));
         }
+        // v0.21c: there is no native clipboard host.
+        if curr_prog
+            .regions
+            .values()
+            .any(|r| r.args.iter().chain(r.results.iter()).any(takes_clipboard))
+        {
+            return Err(LlvmError::Unsupported(format!(
+                "Cap<clipboard> (clipboard) has no native lowering; {UI_HINT}"
+            )));
+        }
         // v0.11: carrying channels (`TxOf`/`RxOf`) have no native runtime.
         if let Some(res) = curr_prog
             .regions
@@ -4499,6 +4515,8 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::KeyStore => 36,
         // Unreachable in practice: emission rejects the window cap up front.
         ResourceId::Window => 38,
+        // Unreachable in practice: emission rejects the clipboard cap up front.
+        ResourceId::Clipboard => 39,
         ResourceId::Key(KeyAlg::EcdsaP384) => 37,
         // Unreachable in practice: emission rejects hardware caps up front.
         ResourceId::Pin(n)
@@ -4553,6 +4571,14 @@ fn takes_window(ty: &Type) -> bool {
     match ty {
         Type::Cap(r) => *r == ResourceId::Window,
         Type::Sum(vs) => vs.iter().flatten().any(takes_window),
+        _ => false,
+    }
+}
+
+fn takes_clipboard(ty: &Type) -> bool {
+    match ty {
+        Type::Cap(r) => *r == ResourceId::Clipboard,
+        Type::Sum(vs) => vs.iter().flatten().any(takes_clipboard),
         _ => false,
     }
 }

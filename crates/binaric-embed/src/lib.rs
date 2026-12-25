@@ -34,6 +34,8 @@ pub const EFFECT_PROC: u64 = 1 << 11;
 pub const EFFECT_ENV: u64 = 1 << 12;
 /// Window UI (v0.21a). This VM validates the ops; it has no window.
 pub const EFFECT_UI: u64 = 1 << 13;
+/// Clipboard (v0.21c). This VM validates the ops; it has no clipboard.
+pub const EFFECT_CLIPBOARD: u64 = 1 << 14;
 
 /// BIRC opcode for v0.7b hardware contracts: `op u8, param u16, in-regs, out-regs`.
 pub const OP_PERIPH: u8 = 32;
@@ -352,6 +354,12 @@ pub const OP_UI_IMAGE_CREATE: u8 = 193;
 pub const OP_UI_IMAGE_ENCODE_PNG: u8 = 194;
 pub const OP_UI_IMAGE_FREE: u8 = 195;
 pub const OP_UI_IMAGE_RENDER: u8 = 196;
+/// v0.21c clipboard, ops `197..=198`. This VM has no clipboard: it validates them and answers
+/// `ENOSYS` (38). `clipboard_set` checks the 1 MiB limit first and answers `EFBIG` (27).
+pub const OP_CLIPBOARD_GET: u8 = 197;
+pub const OP_CLIPBOARD_SET: u8 = 198;
+/// Longest clipboard text accepted by `clipboard_set`, in bytes.
+pub const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
 pub const CAP_FAMILY_TX_T: u8 = 13;
 /// v0.13 typed channel receiving end `Cap<Rx:T>`; the payload is a full message `Type`.
@@ -419,6 +427,8 @@ pub enum ResourceId {
     KeyStore,
     /// The host's one window (v0.21a; simple wire code 29). This VM has none.
     Window,
+    /// Host clipboard plain text (v0.21c; simple wire code 30). This VM has none.
+    Clipboard,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -483,6 +493,7 @@ impl ResourceId {
             27 => Ok(Self::Args),
             28 => Ok(Self::KeyStore),
             29 => Ok(Self::Window),
+            30 => Ok(Self::Clipboard),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -3734,6 +3745,7 @@ fn hash_resource_into(h: &mut Sha256, res: ResourceId) -> Result<(), EmbedError>
         ResourceId::Args => h.update(&[27]),
         ResourceId::KeyStore => h.update(&[28]),
         ResourceId::Window => h.update(&[29]),
+        ResourceId::Clipboard => h.update(&[30]),
         ResourceId::Key(alg) => h.update(&[40, key_alg_tag(alg)]),
         ResourceId::Pin(n) => h.update(&[41, n]),
         ResourceId::Pwm(n) => h.update(&[42, n]),
@@ -6201,6 +6213,19 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
                 sum: ExtSumSpec::None,
             }
         }
+        // v0.21c clipboard: `(Cap<Clipboard>, args..) -> (Cap<Clipboard>, results..)`.
+        OP_CLIPBOARD_GET => BedrockExtSpec {
+            in_len: 1,
+            out_len: 4,
+            effect: EFFECT_CLIPBOARD,
+            sum: ExtSumSpec::None,
+        },
+        OP_CLIPBOARD_SET => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_CLIPBOARD,
+            sum: ExtSumSpec::None,
+        },
         other => return Err(EmbedError::BadOpcode(other)),
     };
     Ok(spec)
@@ -9780,6 +9805,58 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             };
             for (&reg, &val) in out_regs[1..].iter().zip(rest) {
                 write_slot(scratch, reg_base, nregs, reg, val)?;
+            }
+        }
+        OP_CLIPBOARD_GET | OP_CLIPBOARD_SET => {
+            let tok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Clipboard,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Clipboard, tok)?;
+            let mut set_err = ERRNO_ENOSYS;
+            if op_byte == OP_CLIPBOARD_SET {
+                let text = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                let len = match text {
+                    SlotVal::ConstStr(idx) => image.str_at(idx)?.len(),
+                    SlotVal::ArenaStr { len, .. } => len as usize,
+                    _ => return Err(EmbedError::TypeMismatch { pc: pc_u32 }),
+                };
+                if len > MAX_CLIPBOARD_BYTES {
+                    set_err = ERRNO_EFBIG;
+                }
+            }
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Clipboard,
+                    token_id: tok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+            if op_byte == OP_CLIPBOARD_GET {
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[2],
+                    SlotVal::ArenaStr { off: 0, len: 0 },
+                )?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[3],
+                    SlotVal::I64(ERRNO_ENOSYS),
+                )?;
+            } else {
+                write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(set_err))?;
             }
         }
         OP_ARGS_COUNT => {

@@ -4,7 +4,7 @@ A Binaric program draws and reads input through one linear capability, `(cap win
 contracts. It describes each frame as data (a BUI1 display list); the host validates the data and
 draws it. Sections 1 to 7 are the language, engines and host interface; section 8 is the window
 shell, `crates/binaric-ui`. Section 9 is `v0.21b`: retained window images, BUI1 `DrawImage`, and
-the opt-in `--fs-root` grant.
+the opt-in `--fs-root` grant. Section 10 is `v0.21c`: the separate `(cap clipboard)`.
 
 ## 1. Capability guarantees
 
@@ -167,6 +167,7 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
   [--trust <file.bpub.json>]... [--require-signed]
   [--screenshot <out.png>] [--events <events.json>]
   [--fs-root <dir>]
+  [--allow-clipboard] [--clipboard <text>]
 ```
 
 `--width` and `--height` are logical pixels, `1..=8192`. `--fuel` defaults to unlimited for a
@@ -180,10 +181,11 @@ any refusal or error.
   (`Bundle::enforce_trust`). A `.sexpr` is parsed and checked; `--store` (default `./.binaric`
   if present) resolves its calls. `--trust` and `--require-signed` are refused for a `.sexpr`,
   which carries no signature.
-* The shell grants `(cap window)` and nothing else unless `--fs-root <dir>` is passed
-  (section 9). Before anything runs it refuses, by name, any other entry capability and any
-  effect other than `ui` (and `fs` when that grant is present). Without the flag the entry must
-  take exactly `((cap window))`: there are no value arguments.
+* The shell grants `(cap window)` and nothing else unless `--fs-root <dir>` or
+  `--allow-clipboard` is passed (sections 9 and 10). Before anything runs it refuses, by name,
+  any other entry capability and any effect other than `ui` (and `fs` / `clipboard` when that
+  grant is present). The entry may take any subset of the granted caps, in any order, and no
+  value arguments.
 * **Capability banner.** Built from the verified effects and entry capabilities and printed to
   stderr before the window opens:
 
@@ -358,3 +360,38 @@ With the flag the banner names the grant, for example:
 
 and the title bar starts with `[binaric-ui caps=window fs_root]`. Without the flag the banner
 and title are unchanged, and an app that asks for `(cap fs_root)` is refused.
+
+## 10. v0.21c: capability-safe clipboard
+
+Clipboard access is its own linear capability, `(cap clipboard)` (wire 30), and its own effect,
+`clipboard` (bit 14). It is not part of `(cap window)`: reading the clipboard can expose secrets.
+`HASH_FORMAT_VERSION` stays 3. Both contracts are `CapLaw::Preserve`.
+
+| op | name | contract | in | out |
+| --- | --- | --- | --- | --- |
+| 197 | `clipboard_get` | `binaric.ui.clipboard_get/1` | clipboard | clipboard, `bool` ok, `str` text, `i64` err |
+| 198 | `clipboard_set` | `binaric.ui.clipboard_set/1` | clipboard, `str` | clipboard, `bool` ok, `i64` err |
+
+Text is UTF-8 plain text, at most 1 MiB (`MAX_CLIPBOARD_BYTES` = 1048576).
+
+* `clipboard_set` checks the length before calling the host. Text longer than 1 MiB returns
+  `(false, 27)` even when the host has no clipboard.
+* `clipboard_get` fails closed with `(false, "", 27)` if the host returns more than 1 MiB.
+* An empty clipboard, or one that holds something other than text, returns `(false, "", 2)`.
+* A host with no clipboard (`OsHost` without a backend, `binaric-embed`, `binaric-runtime`,
+  `binaric run --fs-root`) returns `ENOSYS` (38): get is `(false, "", 38)` and set is
+  `(false, 38)`, after the set length check.
+
+`RecordingHost.clipboard` is `None` by default (`ENOENT`). `clipboard_set` stores the text.
+`OsHost::with_clipboard` moves the backend with the clipboard cap into a `par` branch,
+independently of `Cap<Window>`. The interpreter and the BIRC VM share `eval_clipboard_bedrock`.
+`binaric-embed` validates ops 197..=198 and answers `ENOSYS`, with `EFBIG` checked first on set.
+Native compilation refuses these ops the same way it refuses window UI. `--profile cnsa-2.0`
+does not apply: clipboard is not cryptography.
+
+`binaric-ui run` stays deny-all beyond `(cap window)` unless `--allow-clipboard` is passed.
+With the flag the banner and the title name `clipboard`, for example
+`[binaric-ui caps=window clipboard]`. The live shell keeps one clipboard handle for the life of
+the process. `--screenshot --allow-clipboard` uses an in-memory clipboard, empty (`ENOENT`)
+unless `--clipboard <text>` seeds it. Backend `ContentNotAvailable` is `ENOENT` (2); other
+backend failures are `EIO` (5).

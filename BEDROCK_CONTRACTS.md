@@ -1097,3 +1097,7 @@ ECDSA P-384 and `tls_accept_with_key` are WebPKI interoperability, not CNSA 2.0 
 ## v0.21b additive bedrocks: retained window images
 
 Ops 191..=196, appended after `V021A_BEDROCKS`, all `CapLaw::Preserve` on `Cap<Window>` with effect `ui`: `binaric.ui.image_stat/1`, `binaric.ui.image_load/1`, `binaric.ui.image_create/1`, `binaric.ui.image_encode_png/1`, `binaric.ui.image_free/1`, `binaric.ui.image_render/1`. BUI1 gains opcode `0x09` `DrawImage`. Caps, format codes and `--fs-root` are in `UI_BEDROCK_v0.21.md`. `HASH_FORMAT_VERSION` stays 3.
+
+## v0.21c additive bedrocks: capability-safe clipboard
+
+`(cap clipboard)` (wire 30), effect `clipboard` (bit 14), ops 197..=198, appended after `V021B_BEDROCKS`, both `CapLaw::Preserve`: `binaric.ui.clipboard_get/1` and `binaric.ui.clipboard_set/1`. The clipboard is a separate capability from `(cap window)`. Text is limited to 1 MiB. Details are in `UI_BEDROCK_v0.21.md` section 10. `HASH_FORMAT_VERSION` stays 3.

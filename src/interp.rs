@@ -812,6 +812,16 @@ pub trait HostEnv {
     fn ui_image_live(&mut self, _img_id: u32) -> bool {
         false
     }
+    // ---- v0.21c clipboard (`Cap<Clipboard>`). Size limits are enforced by
+    // `eval_clipboard_bedrock`. Defaults: this host has no clipboard (`ENOSYS`).
+    /// `clipboard_get`: `(ok, text, errno)`.
+    fn clipboard_get(&mut self) -> (bool, String, i64) {
+        (false, String::new(), 38)
+    }
+    /// `clipboard_set`: `(ok, errno)`.
+    fn clipboard_set(&mut self, _text: &str) -> (bool, i64) {
+        (false, 38)
+    }
     /// v0.19b `key_open_<alg>`: opens the configured slot `slot` as algorithm `alg` into the
     /// new handle `new_tok`; `(ok, public key (asymmetric algs, else empty), errno)`. Errno per
     /// SEALED_KEYS_v0.19.md section 3.2. Default: `ENOSYS`.
@@ -2026,6 +2036,8 @@ pub struct RecordingHost {
     pub typed_sources: Vec<RecordingTypedSource>,
     /// v0.21a: the scripted window behind `Cap<Window>`.
     pub ui: RecordingUi,
+    /// v0.21c: scripted clipboard text. `None` is an empty clipboard (`ENOENT`).
+    pub clipboard: Option<String>,
 }
 
 /// `RecordingHost`'s window: a script of events and a log of what the program did.
@@ -3510,6 +3522,18 @@ impl HostEnv for RecordingHost {
 
     fn ui_image_live(&mut self, img_id: u32) -> bool {
         self.ui.images.contains(img_id)
+    }
+
+    fn clipboard_get(&mut self) -> (bool, String, i64) {
+        match &self.clipboard {
+            Some(text) if !text.is_empty() => (true, text.clone(), 0),
+            _ => (false, String::new(), 2),
+        }
+    }
+
+    fn clipboard_set(&mut self, text: &str) -> (bool, i64) {
+        self.clipboard = Some(text.to_string());
+        (true, 0)
     }
 
     fn ui_poll_event(&mut self, timeout_ms: i64) -> UiEvent {
@@ -7417,6 +7441,72 @@ fn eval_bedrock_call(
         | BedrockId::UiImageEncodePng
         | BedrockId::UiImageFree
         | BedrockId::UiImageRender => eval_ui_bedrock(id, inputs, host, tracker),
+        BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
+            eval_clipboard_bedrock(id, inputs, host, tracker)
+        }
+    }
+}
+
+/// The v0.21c clipboard bedrocks, shared by the interpreter and the BIRC VM. Both preserve
+/// `Cap<Clipboard>`. `clipboard_set` rejects text over [`crate::ui::MAX_CLIPBOARD_BYTES`]
+/// before the host is called; `clipboard_get` fails closed if the host returns more than that.
+pub fn eval_clipboard_bedrock(
+    id: BedrockId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let name = id.name();
+    let want = id.input_types().len();
+    if inputs.len() != want {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected {want} inputs, got {}",
+            inputs.len()
+        )));
+    }
+    let token_id = extract_cap(&inputs[0], ResourceId::Clipboard, name)?;
+    tracker.require_live(ResourceId::Clipboard, token_id)?;
+    let cap = Value::Cap {
+        resource: ResourceId::Clipboard,
+        token_id,
+    };
+    match id {
+        BedrockId::UiClipboardGet => {
+            let (mut ok, mut text, mut err) = host.clipboard_get();
+            if ok && text.len() > crate::ui::MAX_CLIPBOARD_BYTES {
+                ok = false;
+                text.clear();
+                err = crate::ui::EFBIG;
+            } else if ok && text.is_empty() {
+                ok = false;
+                err = crate::ui::ENOENT;
+            }
+            Ok(vec![
+                cap,
+                Value::Bool(ok),
+                Value::Str(text.into()),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::UiClipboardSet => {
+            let text = match &inputs[1] {
+                Value::Str(v) => &**v,
+                other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "{name}: input 1 must be str, got {other:?}"
+                    )))
+                }
+            };
+            let (ok, err) = if text.len() > crate::ui::MAX_CLIPBOARD_BYTES {
+                (false, crate::ui::EFBIG)
+            } else {
+                host.clipboard_set(text)
+            };
+            Ok(vec![cap, Value::Bool(ok), Value::I64(err)])
+        }
+        _ => Err(InterpError::RuntimeError(format!(
+            "{name} is not a clipboard bedrock"
+        ))),
     }
 }
 

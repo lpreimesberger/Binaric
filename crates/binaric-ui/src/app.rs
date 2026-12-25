@@ -1,6 +1,7 @@
 //! Loading, verifying and running a UI app. Verification is the `binaric` library's own:
 //! bundle decoding and trust (`Bundle::enforce_trust`) for `.bnr`, parse and check for
-//! `.sexpr`. This module adds only the shell's grant policy: `(cap window)` and nothing else.
+//! `.sexpr`. This module adds the shell's grant policy: `(cap window)`, plus `(cap fs_root)`
+//! with `--fs-root` and `(cap clipboard)` with `--allow-clipboard`.
 
 use std::path::{Path, PathBuf};
 
@@ -14,10 +15,10 @@ use binaric::ir::{EffectMask, ResourceId, SubgraphHash, Type};
 use binaric::os_host::OsHost;
 use binaric::sexpr::{parse_program_with_debug_info, CallTargetResolver};
 use binaric::store::Store;
-use binaric::ui::UiHost;
+use binaric::ui::{ClipboardHost, UiHost};
 
 /// Effect names by bit, for the banner and refusals.
-const EFFECT_NAMES: [(EffectMask, &str); 14] = [
+const EFFECT_NAMES: [(EffectMask, &str); 15] = [
     (EffectMask::IO, "io"),
     (EffectMask::KV, "kv"),
     (EffectMask::SECRET, "secret"),
@@ -32,6 +33,7 @@ const EFFECT_NAMES: [(EffectMask, &str); 14] = [
     (EffectMask::PROC, "proc"),
     (EffectMask::ENV, "env"),
     (EffectMask::UI, "ui"),
+    (EffectMask::CLIPBOARD, "clipboard"),
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,20 +78,23 @@ pub struct App {
     entry_caps: Vec<String>,
     /// Present only when `--fs-root` granted `(cap fs_root)`.
     fs_root: Option<PathBuf>,
+    /// `--allow-clipboard` granted `(cap clipboard)`.
+    clipboard: bool,
 }
 
 impl App {
     /// Loads and verifies `path` and applies the grant policy. Nothing has run when this
     /// returns, and an app that wants more than a window is refused here.
     pub fn load(path: &Path, opts: &LoadOptions) -> Result<App, String> {
-        Self::load_granted(path, opts, None)
+        Self::load_granted(path, opts, None, false)
     }
 
-    /// As [`App::load`], and grants `(cap fs_root)` rooted at `fs_root` when it is `Some`.
+    /// As [`App::load`], granting `(cap fs_root)` and `(cap clipboard)` when asked.
     pub fn load_granted(
         path: &Path,
         opts: &LoadOptions,
         fs_root: Option<PathBuf>,
+        clipboard: bool,
     ) -> Result<App, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
@@ -99,18 +104,29 @@ impl App {
             load_sexpr(path, &raw, opts)?
         };
         let effects = imports.effects.union(program.program.declared_effects);
-        check_grants(&program, &imports.entry_caps, effects, fs_root.is_some())?;
+        check_grants(
+            &program,
+            &imports.entry_caps,
+            effects,
+            fs_root.is_some(),
+            clipboard,
+        )?;
         Ok(App {
             program,
             resolver,
             effects,
             entry_caps: imports.entry_caps,
             fs_root,
+            clipboard,
         })
     }
 
     pub fn fs_granted(&self) -> bool {
         self.fs_root.is_some()
+    }
+
+    pub fn clipboard_granted(&self) -> bool {
+        self.clipboard
     }
 
     /// What the app was granted, from its verified effects and entry capabilities.
@@ -134,12 +150,21 @@ impl App {
     }
 
     /// Runs the app to completion against `ui` on the calling thread.
-    pub fn run(&self, engine: Engine, fuel: u64, ui: Box<dyn UiHost + Send>) -> Result<(), String> {
+    pub fn run(
+        &self,
+        engine: Engine,
+        fuel: u64,
+        ui: Box<dyn UiHost + Send>,
+        clipboard: Option<Box<dyn ClipboardHost>>,
+    ) -> Result<(), String> {
         let mut host = match &self.fs_root {
             Some(root) => OsHost::with_fs_root(root),
             None => OsHost::new(),
         }
         .with_ui(ui);
+        if let Some(clip) = clipboard {
+            host = host.with_clipboard(clip);
+        }
         let params = &self
             .program
             .program
@@ -153,6 +178,9 @@ impl App {
                 Type::Cap(ResourceId::Window) => args.push(HostArg::Cap(ResourceId::Window)),
                 Type::Cap(ResourceId::FsRoot) if self.fs_root.is_some() => {
                     args.push(HostArg::Cap(ResourceId::FsRoot));
+                }
+                Type::Cap(ResourceId::Clipboard) if self.clipboard => {
+                    args.push(HostArg::Cap(ResourceId::Clipboard));
                 }
                 other => {
                     return Err(format!(
@@ -190,15 +218,22 @@ fn check_grants(
     entry_caps: &[String],
     effects: EffectMask,
     fs_root: bool,
+    clipboard: bool,
 ) -> Result<(), String> {
-    let policy = if fs_root {
-        "binaric-ui grants (cap window) and, with --fs-root, (cap fs_root)"
-    } else {
-        "binaric-ui grants only (cap window); pass --fs-root <dir> to grant (cap fs_root)"
+    let policy = match (fs_root, clipboard) {
+        (false, false) => {
+            "binaric-ui grants only (cap window); pass --fs-root <dir> or --allow-clipboard to grant more"
+        }
+        (true, false) => "binaric-ui grants (cap window) and (cap fs_root)",
+        (false, true) => "binaric-ui grants (cap window) and (cap clipboard)",
+        (true, true) => "binaric-ui grants (cap window), (cap fs_root) and (cap clipboard)",
+    };
+    let allowed = |cap: &str| {
+        cap == "window" || (fs_root && cap == "fs_root") || (clipboard && cap == "clipboard")
     };
     let extra_caps: Vec<String> = entry_caps
         .iter()
-        .filter(|c| c.as_str() != "window" && !(fs_root && c.as_str() == "fs_root"))
+        .filter(|c| !allowed(c))
         .map(|c| format!("(cap {c})"))
         .collect();
     if !extra_caps.is_empty() {
@@ -209,7 +244,9 @@ fn check_grants(
     }
     let extra_effects: Vec<&str> = effect_names(effects)
         .into_iter()
-        .filter(|name| *name != "ui" && !(fs_root && *name == "fs"))
+        .filter(|name| {
+            *name != "ui" && !(fs_root && *name == "fs") && !(clipboard && *name == "clipboard")
+        })
         .collect();
     if !extra_effects.is_empty() {
         return Err(format!(
@@ -223,24 +260,23 @@ fn check_grants(
         .get(&program.program.body)
         .ok_or_else(|| "missing body region".to_string())?
         .args;
-    let windows = args
-        .iter()
-        .filter(|t| **t == Type::Cap(ResourceId::Window))
-        .count();
-    let roots = args
-        .iter()
-        .filter(|t| **t == Type::Cap(ResourceId::FsRoot))
-        .count();
-    let ok_shape =
-        windows == 1 && args.len() == windows + roots && (roots == 0 || (fs_root && roots == 1));
+    let count = |res: ResourceId| {
+        args.iter()
+            .filter(|t| **t == Type::Cap(res.clone()))
+            .count()
+    };
+    let windows = count(ResourceId::Window);
+    let roots = count(ResourceId::FsRoot);
+    let clips = count(ResourceId::Clipboard);
+    let ok_shape = windows <= 1
+        && roots <= 1
+        && clips <= 1
+        && args.len() == windows + roots + clips
+        && (roots == 0 || fs_root)
+        && (clips == 0 || clipboard);
     if !ok_shape {
         return Err(format!(
-            "not a UI app: the entry must take (cap window){}, it takes {} argument(s)",
-            if fs_root {
-                " and optionally (cap fs_root)"
-            } else {
-                " exactly"
-            },
+            "not a UI app: the entry may take (cap window), (cap fs_root) and (cap clipboard), it takes {} argument(s)",
             args.len()
         ));
     }

@@ -1,10 +1,10 @@
 use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig, FastPathKind};
 use crate::hash::CommittedProgram;
 use crate::interp::{
-    eval_carry_bedrock, eval_chan_typed, eval_tls_accept_with_key, eval_total_close,
-    eval_ui_bedrock, eval_v019a_bedrock, eval_v019b_bedrock, host_unit, make_chan_sum,
-    make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv, HostResult,
-    InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
+    eval_carry_bedrock, eval_chan_typed, eval_clipboard_bedrock, eval_tls_accept_with_key,
+    eval_total_close, eval_ui_bedrock, eval_v019a_bedrock, eval_v019b_bedrock, host_unit,
+    make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv,
+    HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
@@ -230,6 +230,9 @@ pub enum BedrockExtOp {
     UiImageEncodePng = 194,
     UiImageFree = 195,
     UiImageRender = 196,
+    /// v0.21c (`197..=198`): the `binaric.ui.clipboard_*` contracts.
+    UiClipboardGet = 197,
+    UiClipboardSet = 198,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -447,6 +450,8 @@ impl BedrockExtOp {
             194 => Some(Self::UiImageEncodePng),
             195 => Some(Self::UiImageFree),
             196 => Some(Self::UiImageRender),
+            197 => Some(Self::UiClipboardGet),
+            198 => Some(Self::UiClipboardSet),
             _ => None,
         }
     }
@@ -584,6 +589,8 @@ impl BedrockExtOp {
             BedrockId::UiImageEncodePng => Some(Self::UiImageEncodePng),
             BedrockId::UiImageFree => Some(Self::UiImageFree),
             BedrockId::UiImageRender => Some(Self::UiImageRender),
+            BedrockId::UiClipboardGet => Some(Self::UiClipboardGet),
+            BedrockId::UiClipboardSet => Some(Self::UiClipboardSet),
             _ => None,
         }
     }
@@ -751,6 +758,8 @@ impl BedrockExtOp {
             Self::UiImageEncodePng => BedrockId::UiImageEncodePng,
             Self::UiImageFree => BedrockId::UiImageFree,
             Self::UiImageRender => BedrockId::UiImageRender,
+            Self::UiClipboardGet => BedrockId::UiClipboardGet,
+            Self::UiClipboardSet => BedrockId::UiClipboardSet,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -5120,6 +5129,17 @@ fn exec_vm_bedrock_ext(
                 .map(|&r| read_reg(regs, r, image, pc))
                 .collect::<Result<Vec<_>, _>>()?;
             let outs = eval_ui_bedrock(bid, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
+        }
+        BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_clipboard_bedrock(bid, &args, host, tracker)
                 .map_err(|e| vm_err_from_interp(image, pc, e))?;
             for (&dst, val) in outputs.iter().zip(outs) {
                 write_reg(regs, dst, val, image, pc)?;

@@ -6,7 +6,7 @@ use crate::ir::{
     Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
     MAX_CONN_TIMEOUT_MS,
 };
-use crate::ui::{UiEvent, UiHost};
+use crate::ui::{ClipboardHost, UiEvent, UiHost};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1003,6 +1003,9 @@ pub struct OsHost {
     /// `ui_*` answers as the `HostEnv` default does. Moves to whichever `par`/`spawn` child
     /// holds the window cap.
     ui: Option<Box<dyn UiHost + Send>>,
+    /// v0.21c: the clipboard backend behind `Cap<Clipboard>` (`with_clipboard`). Independent of
+    /// the window: it moves with the clipboard cap into a `par` branch or spawned task.
+    clipboard: Option<Box<dyn ClipboardHost>>,
     /// Read-only TLS policy, shared with `par` children.
     tls_cfg: Arc<TlsConfig>,
     /// tls tok -> (underlying conn tok, session)
@@ -1077,6 +1080,8 @@ struct ParFamilies {
     periph: bool,
     /// The window backend behind `Cap<Window>`.
     ui: bool,
+    /// The clipboard backend behind `Cap<Clipboard>`.
+    clipboard: bool,
 }
 
 impl ParFamilies {
@@ -1087,6 +1092,7 @@ impl ParFamilies {
                 ResourceId::Kv => f.kv = true,
                 ResourceId::Stdin => f.stdin = true,
                 ResourceId::Window => f.ui = true,
+                ResourceId::Clipboard => f.clipboard = true,
                 ResourceId::Pwm(_)
                 | ResourceId::I2c(_)
                 | ResourceId::Spi(_)
@@ -1106,6 +1112,7 @@ impl ParFamilies {
             || (self.stdin && other.stdin)
             || (self.periph && other.periph)
             || (self.ui && other.ui)
+            || (self.clipboard && other.clipboard)
     }
 }
 
@@ -1154,6 +1161,7 @@ impl OsHost {
             mono_base: std::time::Instant::now(),
             root_net_policy: None,
             ui: None,
+            clipboard: None,
             fs_roots: BTreeMap::new(),
             open_files: BTreeMap::new(),
             listeners: BTreeMap::new(),
@@ -1193,6 +1201,13 @@ impl OsHost {
     /// the caller: the program can draw to it and read its events, never open another.
     pub fn with_ui(mut self, ui: Box<dyn UiHost + Send>) -> Self {
         self.ui = Some(ui);
+        self
+    }
+
+    /// v0.21c: attach the clipboard backend behind `Cap<Clipboard>`. Moves with that cap,
+    /// not with `Cap<Window>`.
+    pub fn with_clipboard(mut self, clipboard: Box<dyn ClipboardHost>) -> Self {
+        self.clipboard = Some(clipboard);
         self
     }
 
@@ -1888,6 +1903,27 @@ impl HostEnv for OsHost {
 
     fn ui_image_live(&mut self, img_id: u32) -> bool {
         self.ui.as_mut().is_some_and(|ui| ui.image_live(img_id))
+    }
+
+    fn clipboard_get(&mut self) -> (bool, String, i64) {
+        match self.clipboard.as_mut() {
+            None => (false, String::new(), 38),
+            Some(clip) => match clip.get_text() {
+                Ok(text) if !text.is_empty() => (true, text, 0),
+                Ok(_) => (false, String::new(), 2),
+                Err(err) => (false, String::new(), err),
+            },
+        }
+    }
+
+    fn clipboard_set(&mut self, text: &str) -> (bool, i64) {
+        match self.clipboard.as_mut() {
+            None => (false, 38),
+            Some(clip) => match clip.set_text(text) {
+                Ok(()) => (true, 0),
+                Err(err) => (false, err),
+            },
+        }
     }
 
     fn gpio_set(&mut self, pin: u16, level: bool) {
@@ -3846,10 +3882,14 @@ impl HostEnv for OsHost {
         if fams.ui {
             c.ui = self.ui.take();
         }
+        if fams.clipboard {
+            c.clipboard = self.clipboard.take();
+        }
         self.par_lent.kv |= fams.kv;
         self.par_lent.stdin |= fams.stdin;
         self.par_lent.periph |= fams.periph;
         self.par_lent.ui |= fams.ui;
+        self.par_lent.clipboard |= fams.clipboard;
         c.par_owned = fams;
         Some(Box::new(c))
     }
@@ -3892,6 +3932,10 @@ impl HostEnv for OsHost {
         if c.par_owned.ui {
             self.ui = c.ui.take();
             self.par_lent.ui = false;
+        }
+        if c.par_owned.clipboard {
+            self.clipboard = c.clipboard.take();
+            self.par_lent.clipboard = false;
         }
         self.gpio_levels.append(&mut c.gpio_levels);
         self.fs_roots.append(&mut c.fs_roots);

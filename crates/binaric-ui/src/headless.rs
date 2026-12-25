@@ -128,6 +128,7 @@ pub fn screenshot(
     (width, height): (u32, u32),
     events: Vec<UiEvent>,
     fonts: FontMode,
+    clipboard: Option<String>,
 ) -> Result<Pixmap, String> {
     let shown = Arc::new(Mutex::new(Shown {
         frame: None,
@@ -141,7 +142,11 @@ pub fn screenshot(
         shown: Arc::clone(&shown),
         images: Arc::clone(&store),
     };
-    app.run(engine, fuel, Box::new(host))?;
+    let clip = app.clipboard_granted().then(|| {
+        Box::new(crate::clipboard::MemoryClipboard::seeded(clipboard))
+            as Box<dyn binaric::ui::ClipboardHost>
+    });
+    app.run(engine, fuel, Box::new(host), clip)?;
     let shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
     let frame = shown
         .frame

@@ -146,4 +146,8 @@ fn winit_translations() {
         (15, -40)
     );
     assert_eq!(window_title("a\nb"), "[binaric-ui caps=window] ab");
+    assert_eq!(
+        binaric_ui::live::window_title_for("ab", false, true),
+        "[binaric-ui caps=window clipboard] ab"
+    );
 }

@@ -369,6 +369,9 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::UI) {
         flags.push("ui");
     }
+    if effects.contains(EffectMask::CLIPBOARD) {
+        flags.push("clipboard");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -1811,6 +1814,9 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Atom(ref flag) if flag == "ui" => {
                     mask = mask.union(EffectMask::UI);
+                }
+                TokenKind::Atom(ref flag) if flag == "clipboard" => {
+                    mask = mask.union(EffectMask::CLIPBOARD);
                 }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(

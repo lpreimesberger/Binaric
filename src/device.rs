@@ -230,6 +230,7 @@ fn parse_effect(name: &str) -> Option<EffectMask> {
         "proc" => EffectMask::PROC,
         "env" => EffectMask::ENV,
         "ui" => EffectMask::UI,
+        "clipboard" => EffectMask::CLIPBOARD,
         _ => return None,
     })
 }

@@ -391,10 +391,10 @@ fn v11_contract_names_codes_laws_and_effects() {
 
     // 79 earlier contracts, the timer, the 36 carrying ones, the 7 rx_dup ones, the 27
     // v0.15 total destructors (`/2`), the 4 v0.16 additive bedrocks, the v0.17
-    // `conn_set_timeouts` bedrock, and the 2 v0.18 `args_*` bedrocks, the 19 v0.19a, 16 v0.19b, 7 v0.20a, 5 v0.21a and 6 v0.21b ones; every one checks its law.
+    // `conn_set_timeouts` bedrock, and the 2 v0.18 `args_*` bedrocks, the 19 v0.19a, 16 v0.19b, 7 v0.20a, 5 v0.21a, 6 v0.21b and 2 v0.21c ones; every one checks its law.
     assert_eq!(
         BedrockId::ALL.len(),
-        79 + 1 + 36 + 7 + 27 + 4 + 1 + 2 + 19 + 16 + 7 + 5 + 6
+        79 + 1 + 36 + 7 + 27 + 4 + 1 + 2 + 19 + 16 + 7 + 5 + 6 + 2
     );
     for &id in BedrockId::ALL {
         id.verify_cap_law();

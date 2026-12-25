@@ -212,6 +212,7 @@ fn grant_hint(cap: &str) -> &'static str {
         "proc" => "--allow-exec <abs-path>",
         "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
         "window" => "no flag: UI apps run as .bnr bundles inside binaric-ui",
+        "clipboard" => "no flag: pass --allow-clipboard to binaric-ui",
         _ => "(no grant flag supported in this runtime)",
     }
 }
@@ -296,9 +297,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "proc" => mask = mask.union(EffectMask::PROC),
             "env" => mask = mask.union(EffectMask::ENV),
             "ui" => mask = mask.union(EffectMask::UI),
+            "clipboard" => mask = mask.union(EffectMask::CLIPBOARD),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui, clipboard)"
                 ))
             }
         }

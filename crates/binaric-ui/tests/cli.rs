@@ -313,6 +313,74 @@ fn fs_root_is_opt_in_and_named_in_the_banner() {
 }
 
 #[test]
+fn clipboard_is_opt_in_and_roundtrips_headless() {
+    let dir = Dir::new("clip");
+    dir.write(
+        "app.sexpr",
+        r#"(program [ui clipboard] ((%c (cap clipboard)) (%w (cap window))) -> ((cap clipboard) (cap window))
+  ((%c1 %ok %text %err) (bedrock clipboard_get %c))
+  (%want (const str "hello"))
+  (%hit (prim str_eq %text %want))
+  ((%w2)
+    (if %hit
+      (then
+        ((%w1 %pok %perr) (bedrock ui_present %w #x"4255493101ff0000ff"))
+        (results %w1))
+      (else
+        ((%w1 %pok %perr) (bedrock ui_present %w #x"4255493101ff000000"))
+        (results %w1))))
+  (results %c1 %w2))"#,
+    );
+    refused(
+        &run(&dir, &["run", "app.sexpr", "--screenshot", "no.png"]),
+        "requires (cap clipboard)",
+    );
+    let o = run(
+        &dir,
+        &[
+            "run",
+            "app.sexpr",
+            "--allow-clipboard",
+            "--clipboard",
+            "hello",
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--screenshot",
+            "out.png",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("caps=[clipboard window]"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).contains("clipboard"), "{}", stderr(&o));
+    let (_, _, px) = read_png(&dir.0.join("out.png"));
+    assert_eq!(px[0], 0xff0000);
+
+    let empty = run(
+        &dir,
+        &[
+            "run",
+            "app.sexpr",
+            "--allow-clipboard",
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--screenshot",
+            "empty.png",
+        ],
+    );
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    let (_, _, px) = read_png(&dir.0.join("empty.png"));
+    assert_eq!(px[0], 0x000000);
+}
+
+#[test]
 fn a_live_run_without_a_display_fails_cleanly() {
     // Only where the display is named by the environment.
     if !cfg!(target_os = "linux") {

@@ -220,17 +220,23 @@ pub fn window_title(title: &str) -> String {
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
-    window_title_for(&title, false)
+    window_title_for(&title, false, false)
 }
 
 /// As [`window_title`], naming `fs_root` when that grant is present.
-pub fn window_title_for(title: &str, fs_root: bool) -> String {
+pub fn window_title_for(title: &str, fs_root: bool, clipboard: bool) -> String {
     let title: String = title
         .chars()
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
-    let caps = if fs_root { "window fs_root" } else { "window" };
+    let mut caps = String::from("window");
+    if fs_root {
+        caps.push_str(" fs_root");
+    }
+    if clipboard {
+        caps.push_str(" clipboard");
+    }
     format!("[binaric-ui caps={caps}] {title}")
 }
 
@@ -349,6 +355,7 @@ struct Pending {
 struct Shell {
     title: String,
     fs_root: bool,
+    clipboard: bool,
     initial_size: (u32, u32),
     pending: Option<Pending>,
     shared: Arc<Shared>,
@@ -377,7 +384,15 @@ impl Shell {
                     renderer: p.renderer,
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    p.app.run(p.engine, p.fuel, Box::new(host))
+                    let clip = if p.app.clipboard_granted() {
+                        match crate::clipboard::DesktopClipboard::open() {
+                            Ok(clip) => Some(Box::new(clip) as Box<dyn binaric::ui::ClipboardHost>),
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    p.app.run(p.engine, p.fuel, Box::new(host), clip)
                 }))
                 .unwrap_or_else(|_| Err("the VM thread panicked".to_string()));
                 // The loop may already be gone; then nobody is waiting.
@@ -428,7 +443,7 @@ impl ApplicationHandler<Wake> for Shell {
         if self.surface.is_some() || self.close_deadline.is_some() {
             return;
         }
-        let title = window_title_for(&self.title, self.fs_root);
+        let title = window_title_for(&self.title, self.fs_root, self.clipboard);
         match Surface::open(event_loop, &title, self.initial_size) {
             Ok(surface) => {
                 let (w, h, scale) = surface.size();
@@ -449,7 +464,8 @@ impl ApplicationHandler<Wake> for Shell {
             Wake::Mail => {
                 let mail = std::mem::take(&mut *lock(&self.shared.mailbox));
                 if let (Some(title), Some(s)) = (mail.title, &self.surface) {
-                    s.window.set_title(&window_title_for(&title, self.fs_root));
+                    s.window
+                        .set_title(&window_title_for(&title, self.fs_root, self.clipboard));
                 }
                 if let Some(frame) = mail.frame {
                     self.frame = frame;
@@ -594,9 +610,11 @@ pub fn run(
         images: Mutex::new(ImageStore::default()),
     });
     let fs_root = app.fs_granted();
+    let clipboard = app.clipboard_granted();
     let mut shell = Shell {
         title,
         fs_root,
+        clipboard,
         initial_size: size,
         pending: Some(Pending {
             app,

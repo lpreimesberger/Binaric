@@ -1454,6 +1454,7 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "proc" => "--allow-exec <abs-path>",
         "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
         "window" => "no flag: UI apps run as .bnr bundles inside binaric-ui",
+        "clipboard" => "no flag: pass --allow-clipboard to binaric-ui",
         c if c.starts_with("pin:") => "--allow-pin <n>",
         c if c.starts_with("pwm:")
             || c.starts_with("i2c:")
@@ -2170,9 +2171,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "proc" => mask = mask.union(EffectMask::PROC),
             "env" => mask = mask.union(EffectMask::ENV),
             "ui" => mask = mask.union(EffectMask::UI),
+            "clipboard" => mask = mask.union(EffectMask::CLIPBOARD),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui, clipboard)"
                 ))
             }
         }
@@ -2346,6 +2348,9 @@ fn format_effects_compact(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::UI) {
         flags.push("ui");
+    }
+    if effects.contains(EffectMask::CLIPBOARD) {
+        flags.push("clipboard");
     }
     format!("[{}]", flags.join(" "))
 }

@@ -319,6 +319,9 @@ pub enum ResourceId {
     /// `Cap<Window>`: the one window the UI host shell opened for this program (v0.21a). A root
     /// cap, minted at entry; linear, and it cannot be destroyed or used to open another.
     Window,
+    /// `Cap<Clipboard>`: host clipboard plain text (v0.21c). A root cap, separate from
+    /// `Cap<Window>` because reading the clipboard can expose secrets. Linear; nothing destroys it.
+    Clipboard,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -382,6 +385,7 @@ impl ResourceId {
         ResourceId::Args,
         ResourceId::KeyStore,
         ResourceId::Window,
+        ResourceId::Clipboard,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -437,6 +441,7 @@ impl ResourceId {
             ResourceId::Args => CapWire::Simple(27),
             ResourceId::KeyStore => CapWire::Simple(28),
             ResourceId::Window => CapWire::Simple(29),
+            ResourceId::Clipboard => CapWire::Simple(30),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -537,6 +542,7 @@ impl ResourceId {
             27 => Some(ResourceId::Args),
             28 => Some(ResourceId::KeyStore),
             29 => Some(ResourceId::Window),
+            30 => Some(ResourceId::Clipboard),
             _ => None,
         }
     }
@@ -657,6 +663,7 @@ impl ResourceId {
             ResourceId::Args => "args",
             ResourceId::KeyStore => "keystore",
             ResourceId::Window => "window",
+            ResourceId::Clipboard => "clipboard",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -715,6 +722,7 @@ impl ResourceId {
             "args" => Some(ResourceId::Args),
             "keystore" | "key_store" => Some(ResourceId::KeyStore),
             "window" => Some(ResourceId::Window),
+            "clipboard" => Some(ResourceId::Clipboard),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -817,6 +825,8 @@ impl EffectMask {
     pub const ENV: Self = Self(1 << 12);
     /// Window UI (v0.21a): `Cap<Window>`; draw to and read events from the host's one window.
     pub const UI: Self = Self(1 << 13);
+    /// Clipboard (v0.21c): `Cap<Clipboard>`; read and replace host clipboard text.
+    pub const CLIPBOARD: Self = Self(1 << 14);
     pub const ALL_KNOWN_BITS: u64 = Self::IO.0
         | Self::KV.0
         | Self::SECRET.0
@@ -830,7 +840,8 @@ impl EffectMask {
         | Self::SCHED.0
         | Self::PROC.0
         | Self::ENV.0
-        | Self::UI.0;
+        | Self::UI.0
+        | Self::CLIPBOARD.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -1916,6 +1927,10 @@ pub enum BedrockId {
     UiImageFree,
     /// v0.21b (wire op 196): draw a BUI1 frame onto a retained image.
     UiImageRender,
+    /// v0.21c (wire op 197): `(Cap<Clipboard>) -> (Cap<Clipboard>, Bool, Str, I64 err)`.
+    UiClipboardGet,
+    /// v0.21c (wire op 198): `(Cap<Clipboard>, Str) -> (Cap<Clipboard>, Bool, I64 err)`.
+    UiClipboardSet,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2012,6 +2027,10 @@ pub const V021B_BEDROCKS: [BedrockId; 6] = [
     BedrockId::UiImageFree,
     BedrockId::UiImageRender,
 ];
+
+/// The v0.21c (capability-safe clipboard) additive bedrocks, wire ops `197..=198`,
+/// appended after [`V021B_BEDROCKS`] in [`BedrockId::ALL`].
+pub const V021C_BEDROCKS: [BedrockId; 2] = [BedrockId::UiClipboardGet, BedrockId::UiClipboardSet];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
 pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
@@ -2113,7 +2132,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V019B_BEDROCKS.len()
     + V020A_BEDROCKS.len()
     + V021A_BEDROCKS.len()
-    + V021B_BEDROCKS.len();
+    + V021B_BEDROCKS.len()
+    + V021C_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2191,6 +2211,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V021B_BEDROCKS[v21b];
         i += 1;
         v21b += 1;
+    }
+    let mut v21c = 0;
+    while v21c < V021C_BEDROCKS.len() {
+        out[i] = V021C_BEDROCKS[v21c];
+        i += 1;
+        v21c += 1;
     }
     out
 }
@@ -2346,6 +2372,8 @@ impl BedrockId {
             BedrockId::UiImageEncodePng => "ui_image_encode_png",
             BedrockId::UiImageFree => "ui_image_free",
             BedrockId::UiImageRender => "ui_image_render",
+            BedrockId::UiClipboardGet => "clipboard_get",
+            BedrockId::UiClipboardSet => "clipboard_set",
         }
     }
 
@@ -2512,6 +2540,8 @@ impl BedrockId {
             BedrockId::UiImageEncodePng => "binaric.ui.image_encode_png/1",
             BedrockId::UiImageFree => "binaric.ui.image_free/1",
             BedrockId::UiImageRender => "binaric.ui.image_render/1",
+            BedrockId::UiClipboardGet => "binaric.ui.clipboard_get/1",
+            BedrockId::UiClipboardSet => "binaric.ui.clipboard_set/1",
         }
     }
 
@@ -2806,7 +2836,9 @@ impl BedrockId {
             | BedrockId::UiImageCreate
             | BedrockId::UiImageEncodePng
             | BedrockId::UiImageFree
-            | BedrockId::UiImageRender => CapLaw::Preserve,
+            | BedrockId::UiImageRender
+            | BedrockId::UiClipboardGet
+            | BedrockId::UiClipboardSet => CapLaw::Preserve,
         }
     }
 
@@ -3038,6 +3070,8 @@ impl BedrockId {
             BedrockId::UiImageRender => {
                 vec![Type::Cap(ResourceId::Window), Type::I64, Type::Bytes]
             }
+            BedrockId::UiClipboardGet => vec![Type::Cap(ResourceId::Clipboard)],
+            BedrockId::UiClipboardSet => vec![Type::Cap(ResourceId::Clipboard), Type::Str],
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3444,6 +3478,15 @@ impl BedrockId {
             BedrockId::UiImageFree | BedrockId::UiImageRender => {
                 vec![Type::Cap(ResourceId::Window), Type::Bool, Type::I64]
             }
+            BedrockId::UiClipboardGet => vec![
+                Type::Cap(ResourceId::Clipboard),
+                Type::Bool,
+                Type::Str,
+                Type::I64,
+            ],
+            BedrockId::UiClipboardSet => {
+                vec![Type::Cap(ResourceId::Clipboard), Type::Bool, Type::I64]
+            }
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3568,6 +3611,7 @@ impl BedrockId {
             | BedrockId::UiImageEncodePng
             | BedrockId::UiImageFree
             | BedrockId::UiImageRender => EffectMask::UI,
+            BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => EffectMask::CLIPBOARD,
             BedrockId::ProcSpawn
             | BedrockId::ChildWrite
             | BedrockId::ChildCloseStdin

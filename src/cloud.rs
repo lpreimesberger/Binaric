@@ -184,6 +184,9 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::UI) {
         out.push("ui".to_string());
     }
+    if mask.contains(EffectMask::CLIPBOARD) {
+        out.push("clipboard".to_string());
+    }
     out
 }
 

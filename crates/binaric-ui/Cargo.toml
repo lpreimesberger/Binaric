@@ -29,3 +29,10 @@ png = "0.18"
 # Pure-Rust decoders. No C libraries.
 zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
 image-webp = "0.2"
+
+# Clipboard. No C libraries: X11 is pure-Rust x11rb; Wayland is dlopened.
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3", default-features = false }

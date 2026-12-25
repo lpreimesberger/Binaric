@@ -12,6 +12,18 @@ use crate::bui::{Cmd, Font, MAX_FONT_SIZE_PX};
 pub const MAX_POLL_TIMEOUT_MS: i64 = 60_000;
 /// Longest text `ui_measure_text` measures (the BUI1 `DrawText` length limit).
 pub const MAX_MEASURE_BYTES: usize = u16::MAX as usize;
+/// Longest clipboard plain text, in UTF-8 bytes (`clipboard_get` / `clipboard_set`).
+pub const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
+
+/// Host clipboard behind `Cap<Clipboard>`. Separate from [`UiHost`]: reading the clipboard
+/// can expose secrets, so it is its own capability.
+pub trait ClipboardHost: Send {
+    /// Current plain text. `Err` is an errno: `2` when the clipboard is empty or not text,
+    /// `5` on a backend failure.
+    fn get_text(&mut self) -> Result<String, i64>;
+    /// Replace the clipboard plain text. `Err` is an errno.
+    fn set_text(&mut self, text: &str) -> Result<(), i64>;
+}
 
 pub const EVENT_NONE: i64 = 0;
 pub const EVENT_CLOSE_REQUESTED: i64 = 1;

@@ -5,6 +5,7 @@
 //! against scripted [`events`] without a display, and [`live`] runs it in a winit window.
 
 pub mod app;
+pub mod clipboard;
 pub mod events;
 pub mod headless;
 pub mod images;

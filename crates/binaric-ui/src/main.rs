@@ -23,8 +23,10 @@ options:
   --screenshot <out.png>   Run without a display and write the last presented frame
   --events <events.json>   Scripted window events (with --screenshot)
   --fs-root <dir>          Grant (cap fs_root) rooted at this directory
+  --allow-clipboard        Grant (cap clipboard)
+  --clipboard <text>       Initial headless clipboard text (with --screenshot and --allow-clipboard)
 
-The app is granted (cap window). --fs-root also grants (cap fs_root).";
+The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard).";
 
 struct RunArgs {
     app: PathBuf,
@@ -36,6 +38,8 @@ struct RunArgs {
     screenshot: Option<PathBuf>,
     events: Option<PathBuf>,
     fs_root: Option<PathBuf>,
+    allow_clipboard: bool,
+    clipboard: Option<String>,
 }
 
 fn main() {
@@ -78,6 +82,8 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         screenshot: None,
         events: None,
         fs_root: None,
+        allow_clipboard: false,
+        clipboard: None,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -90,6 +96,10 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         }
         if flag == "--require-signed" {
             out.load.require_signed = true;
+            continue;
+        }
+        if flag == "--allow-clipboard" {
+            out.allow_clipboard = true;
             continue;
         }
         if !matches!(
@@ -105,6 +115,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 | "--screenshot"
                 | "--events"
                 | "--fs-root"
+                | "--clipboard"
         ) {
             return Err(format!("unknown option '{flag}'\n\n{USAGE}"));
         }
@@ -133,6 +144,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             "--screenshot" => out.screenshot = Some(PathBuf::from(value)),
             "--events" => out.events = Some(PathBuf::from(value)),
             "--fs-root" => out.fs_root = Some(PathBuf::from(value)),
+            "--clipboard" => out.clipboard = Some(text()?.to_string()),
             "--engine" => {
                 out.engine = match text()? {
                     "birc" => Engine::Birc,
@@ -146,6 +158,9 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
     out.app = app.ok_or_else(|| format!("missing app file\n\n{USAGE}"))?;
     if out.events.is_some() && out.screenshot.is_none() {
         return Err("--events applies only with --screenshot".to_string());
+    }
+    if out.clipboard.is_some() && (!out.allow_clipboard || out.screenshot.is_none()) {
+        return Err("--clipboard applies only with --screenshot and --allow-clipboard".to_string());
     }
     Ok(out)
 }
@@ -178,7 +193,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             return Err(format!("--fs-root '{}' is not a directory", root.display()));
         }
     }
-    let app = App::load_granted(&args.app, &args.load, args.fs_root.clone())?;
+    let app = App::load_granted(
+        &args.app,
+        &args.load,
+        args.fs_root.clone(),
+        args.allow_clipboard,
+    )?;
     eprintln!("{}", app.banner());
     match args.screenshot {
         Some(out) => {
@@ -189,6 +209,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
                 args.size,
                 script,
                 FontMode::System,
+                args.clipboard.clone(),
             )?;
             std::fs::write(&out, to_png(&pixmap)?)
                 .map_err(|e| format!("failed to write '{}': {e}", out.display()))

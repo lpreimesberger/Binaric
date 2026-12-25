@@ -2,7 +2,7 @@
 
 The window shell for Binaric display-list UI apps. An app gets one linear capability,
 `(cap window)`: it can draw into its window, keep retained images, and read that window's
-events. Clipboard access is a separate capability, granted only with `--allow-clipboard`.
+events. Clipboard access is a separate capability, granted only with `--allow-clipboard`. Keyless crypto needs no flag. The read-only trust keyring is granted with `--allow-trust` or `--trust-dir`.
 No filesystem, network, environment or process access is granted unless
 `binaric-ui run --fs-root <dir>` is passed, and an app that asks for any other cap is refused.
 

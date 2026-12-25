@@ -187,6 +187,9 @@ pub fn format_effect_names(mask: EffectMask) -> Vec<String> {
     if mask.contains(EffectMask::CLIPBOARD) {
         out.push("clipboard".to_string());
     }
+    if mask.contains(EffectMask::TRUST) {
+        out.push("trust".to_string());
+    }
     out
 }
 

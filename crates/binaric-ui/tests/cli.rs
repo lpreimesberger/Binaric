@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use binaric::bui::{BuiWriter, Cmd};
-use binaric::bundle::{write_keypair_files, Bundle, SIG_ALG_ED25519};
+use binaric::bundle::{write_keypair_files, Bundle, SIG_ALG_ED25519, SIG_ALG_ML_DSA_87};
 use binaric::hash::canonicalize_and_hash;
 use binaric::sexpr::{format_type, parse_program};
 use binaric::store::Store;
+use binaric::trust::{entry_for_add, write_trust_entry};
 
 const BANNER: &str = "[binaric-ui] effects=[ui] caps=[window] (no fs, no net, no env, no proc)";
 
@@ -486,4 +487,165 @@ fn ui_demo_sample_renders_a_multicolor_screenshot() {
         distinct.len()
     );
     fs::remove_file(&shot).unwrap();
+}
+
+#[test]
+fn keyless_crypto_runs_and_crypto_caps_stay_refused() {
+    let dir = Dir::new("crypto");
+    dir.write(
+        "app.sexpr",
+        r#"(program [ui crypto] ((%w (cap window))) -> ((cap window))
+  (%msg (const bytes #x"00"))
+  (%digest (bedrock sha256 %msg))
+  (%ok (bedrock verify_mldsa87_ctx %msg %msg %msg %msg))
+  ((%w1 %pok %perr) (bedrock ui_present %w #x"4255493101ff0000ff"))
+  (results %w1))"#,
+    );
+    let o = run(
+        &dir,
+        &[
+            "run",
+            "app.sexpr",
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--screenshot",
+            "out.png",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("effects=[ui crypto]") || stderr(&o).contains("effects=[crypto ui]"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).contains("crypto"), "{}", stderr(&o));
+
+    dir.write(
+        "rng.sexpr",
+        "(program [ui crypto] ((%w (cap window)) (%k (cap key_rng))) -> ((cap window) (cap key_rng)) (results %w %k))",
+    );
+    refused(
+        &run(&dir, &["run", "rng.sexpr", "--screenshot", "no.png"]),
+        "requires (cap key_rng)",
+    );
+    dir.write(
+        "store.sexpr",
+        "(program [ui crypto] ((%w (cap window)) (%k (cap keystore))) -> ((cap window) (cap keystore)) (results %w %k))",
+    );
+    refused(
+        &run(&dir, &["run", "store.sexpr", "--screenshot", "no.png"]),
+        "requires (cap keystore)",
+    );
+}
+
+#[test]
+fn trust_is_opt_in_and_checks_a_signed_bundle_fingerprint() {
+    let dir = Dir::new("trust");
+    let store = Store::open(dir.0.join("store")).unwrap();
+    let program = parse_program(&static_app()).unwrap();
+    let hash = store
+        .put(&canonicalize_and_hash(&program).unwrap())
+        .unwrap();
+    store.bind_name("app", hash).unwrap();
+    let (raw, _) = Bundle::export_from_store(&store, &["app".to_string()], false, None).unwrap();
+    let (key, _) = write_keypair_files(&dir.0.join("signer"), SIG_ALG_ML_DSA_87).unwrap();
+    let (alg, public, secret) = key.decoded_keys().unwrap();
+    let (_, bundle) = Bundle::sign_bundle_bytes(&raw, alg, &public, &secret).unwrap();
+    let sig = &bundle.signatures[0];
+    let trust = dir.0.join("trust");
+    let entry = entry_for_add(&dir.0.join("signer.bpub.json"), "Signer", vec![]).unwrap();
+    write_trust_entry(&trust, &entry).unwrap();
+
+    let src = format!(
+        r#"(program [ui crypto trust] ((%t (cap trust)) (%w (cap window))) -> ((cap trust) (cap window))
+  (%pk (const bytes #x"{pk}"))
+  (%msg (const bytes #x"{msg}"))
+  (%ctx (const bytes #x"{ctx}"))
+  (%sig (const bytes #x"{sig}"))
+  (%ok (bedrock verify_mldsa87_ctx %pk %msg %ctx %sig))
+  (%fp (bedrock sha256 %pk))
+  ((%t1 %found %alg %out %label %roles %err) (bedrock trust_lookup %t %fp))
+  (%hit (prim and %ok %found))
+  ((%w2)
+    (if %hit
+      (then
+        ((%w1 %pok %perr) (bedrock ui_present %w #x"4255493101ff0000ff"))
+        (results %w1))
+      (else
+        ((%w1 %pok %perr) (bedrock ui_present %w #x"4255493101ffff0000"))
+        (results %w1))))
+  (results %t1 %w2))"#,
+        pk = hex(&public),
+        msg = hex(&bundle.bundle_id),
+        ctx = hex(b"binaric-bundle-v1"),
+        sig = hex(&sig.sig),
+    );
+    dir.write("app.sexpr", src);
+    refused(
+        &run(&dir, &["run", "app.sexpr", "--screenshot", "no.png"]),
+        "requires (cap trust)",
+    );
+    refused(
+        &run(
+            &dir,
+            &[
+                "run",
+                "app.sexpr",
+                "--trust-dir",
+                dir.0.join("missing").to_str().unwrap(),
+                "--screenshot",
+                "no.png",
+            ],
+        ),
+        "trust dir",
+    );
+    let o = run(
+        &dir,
+        &[
+            "run",
+            "app.sexpr",
+            "--trust-dir",
+            trust.to_str().unwrap(),
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--screenshot",
+            "out.png",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("trust"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("caps="), "{}", stderr(&o));
+    let (_, _, px) = read_png(&dir.0.join("out.png"));
+    assert_eq!(px[0], 0xff0000);
+
+    let missing_default = Command::new(env!("CARGO_BIN_EXE_binaric-ui"))
+        .current_dir(&dir.0)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("BINARIC_TRUST_DIR", dir.0.join("no-such-trust"))
+        .args([
+            "run",
+            "app.sexpr",
+            "--allow-trust",
+            "--width",
+            "4",
+            "--height",
+            "4",
+            "--screenshot",
+            "empty.png",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        missing_default.status.success(),
+        "{}",
+        stderr(&missing_default)
+    );
+    let (_, _, px) = read_png(&dir.0.join("empty.png"));
+    assert_eq!(px[0], 0x0000ff);
 }

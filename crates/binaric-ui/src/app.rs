@@ -1,7 +1,8 @@
 //! Loading, verifying and running a UI app. Verification is the `binaric` library's own:
 //! bundle decoding and trust (`Bundle::enforce_trust`) for `.bnr`, parse and check for
 //! `.sexpr`. This module adds the shell's grant policy: `(cap window)`, plus `(cap fs_root)`
-//! with `--fs-root` and `(cap clipboard)` with `--allow-clipboard`.
+//! with `--fs-root`, `(cap clipboard)` with `--allow-clipboard`, and `(cap trust)` with
+//! `--allow-trust`. Keyless `crypto` (hashes and public-key verify) is allowed; crypto caps are not.
 
 use std::path::{Path, PathBuf};
 
@@ -15,10 +16,11 @@ use binaric::ir::{EffectMask, ResourceId, SubgraphHash, Type};
 use binaric::os_host::OsHost;
 use binaric::sexpr::{parse_program_with_debug_info, CallTargetResolver};
 use binaric::store::Store;
+use binaric::trust::TrustRing;
 use binaric::ui::{ClipboardHost, UiHost};
 
 /// Effect names by bit, for the banner and refusals.
-const EFFECT_NAMES: [(EffectMask, &str); 15] = [
+const EFFECT_NAMES: [(EffectMask, &str); 16] = [
     (EffectMask::IO, "io"),
     (EffectMask::KV, "kv"),
     (EffectMask::SECRET, "secret"),
@@ -34,6 +36,7 @@ const EFFECT_NAMES: [(EffectMask, &str); 15] = [
     (EffectMask::ENV, "env"),
     (EffectMask::UI, "ui"),
     (EffectMask::CLIPBOARD, "clipboard"),
+    (EffectMask::TRUST, "trust"),
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -80,21 +83,24 @@ pub struct App {
     fs_root: Option<PathBuf>,
     /// `--allow-clipboard` granted `(cap clipboard)`.
     clipboard: bool,
+    /// `--allow-trust` / `--trust-dir` granted `(cap trust)`.
+    trust: Option<TrustRing>,
 }
 
 impl App {
     /// Loads and verifies `path` and applies the grant policy. Nothing has run when this
     /// returns, and an app that wants more than a window is refused here.
     pub fn load(path: &Path, opts: &LoadOptions) -> Result<App, String> {
-        Self::load_granted(path, opts, None, false)
+        Self::load_granted(path, opts, None, false, None)
     }
 
-    /// As [`App::load`], granting `(cap fs_root)` and `(cap clipboard)` when asked.
+    /// As [`App::load`], granting `(cap fs_root)`, `(cap clipboard)`, and `(cap trust)` when asked.
     pub fn load_granted(
         path: &Path,
         opts: &LoadOptions,
         fs_root: Option<PathBuf>,
         clipboard: bool,
+        trust: Option<TrustRing>,
     ) -> Result<App, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
@@ -110,6 +116,7 @@ impl App {
             effects,
             fs_root.is_some(),
             clipboard,
+            trust.is_some(),
         )?;
         Ok(App {
             program,
@@ -118,6 +125,7 @@ impl App {
             entry_caps: imports.entry_caps,
             fs_root,
             clipboard,
+            trust,
         })
     }
 
@@ -127,6 +135,10 @@ impl App {
 
     pub fn clipboard_granted(&self) -> bool {
         self.clipboard
+    }
+
+    pub fn trust_granted(&self) -> bool {
+        self.trust.is_some()
     }
 
     /// What the app was granted, from its verified effects and entry capabilities.
@@ -165,6 +177,9 @@ impl App {
         if let Some(clip) = clipboard {
             host = host.with_clipboard(clip);
         }
+        if let Some(ring) = &self.trust {
+            host = host.with_trust(ring.clone());
+        }
         let params = &self
             .program
             .program
@@ -181,6 +196,9 @@ impl App {
                 }
                 Type::Cap(ResourceId::Clipboard) if self.clipboard => {
                     args.push(HostArg::Cap(ResourceId::Clipboard));
+                }
+                Type::Cap(ResourceId::Trust) if self.trust.is_some() => {
+                    args.push(HostArg::Cap(ResourceId::Trust));
                 }
                 other => {
                     return Err(format!(
@@ -219,18 +237,16 @@ fn check_grants(
     effects: EffectMask,
     fs_root: bool,
     clipboard: bool,
+    trust: bool,
 ) -> Result<(), String> {
-    let policy = match (fs_root, clipboard) {
-        (false, false) => {
-            "binaric-ui grants only (cap window); pass --fs-root <dir> or --allow-clipboard to grant more"
-        }
-        (true, false) => "binaric-ui grants (cap window) and (cap fs_root)",
-        (false, true) => "binaric-ui grants (cap window) and (cap clipboard)",
-        (true, true) => "binaric-ui grants (cap window), (cap fs_root) and (cap clipboard)",
-    };
+    let policy = "binaric-ui grants (cap window), plus (cap fs_root), (cap clipboard) and (cap trust) when those flags are passed";
     let allowed = |cap: &str| {
-        cap == "window" || (fs_root && cap == "fs_root") || (clipboard && cap == "clipboard")
+        cap == "window"
+            || (fs_root && cap == "fs_root")
+            || (clipboard && cap == "clipboard")
+            || (trust && cap == "trust")
     };
+    let crypto_cap = |cap: &str| cap == "key_rng" || cap == "keystore" || cap.starts_with("key:");
     let extra_caps: Vec<String> = entry_caps
         .iter()
         .filter(|c| !allowed(c))
@@ -242,10 +258,15 @@ fn check_grants(
             extra_caps.join(", ")
         ));
     }
+    let has_crypto_cap = entry_caps.iter().any(|c| crypto_cap(c));
     let extra_effects: Vec<&str> = effect_names(effects)
         .into_iter()
         .filter(|name| {
-            *name != "ui" && !(fs_root && *name == "fs") && !(clipboard && *name == "clipboard")
+            *name != "ui"
+                && !(fs_root && *name == "fs")
+                && !(clipboard && *name == "clipboard")
+                && !(trust && *name == "trust")
+                && !(*name == "crypto" && !has_crypto_cap)
         })
         .collect();
     if !extra_effects.is_empty() {
@@ -268,15 +289,18 @@ fn check_grants(
     let windows = count(ResourceId::Window);
     let roots = count(ResourceId::FsRoot);
     let clips = count(ResourceId::Clipboard);
+    let trusts = count(ResourceId::Trust);
     let ok_shape = windows <= 1
         && roots <= 1
         && clips <= 1
-        && args.len() == windows + roots + clips
+        && trusts <= 1
+        && args.len() == windows + roots + clips + trusts
         && (roots == 0 || fs_root)
-        && (clips == 0 || clipboard);
+        && (clips == 0 || clipboard)
+        && (trusts == 0 || trust);
     if !ok_shape {
         return Err(format!(
-            "not a UI app: the entry may take (cap window), (cap fs_root) and (cap clipboard), it takes {} argument(s)",
+            "not a UI app: the entry may take (cap window), (cap fs_root), (cap clipboard) and (cap trust), it takes {} argument(s)",
             args.len()
         ));
     }

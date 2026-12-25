@@ -129,6 +129,7 @@ fn to_embed_res(r: ResourceId) -> EmbedResourceId {
         ResourceId::KeyStore => EmbedResourceId::KeyStore,
         ResourceId::Window => EmbedResourceId::Window,
         ResourceId::Clipboard => EmbedResourceId::Clipboard,
+        ResourceId::Trust => EmbedResourceId::Trust,
         ResourceId::TxOf(c) => EmbedResourceId::TxOf(binaric_embed::Carry::ALL[c.index()]),
         ResourceId::RxOf(c) => EmbedResourceId::RxOf(binaric_embed::Carry::ALL[c.index()]),
         ResourceId::Key(alg) => EmbedResourceId::Key(match alg {

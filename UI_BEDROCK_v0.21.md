@@ -168,6 +168,7 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
   [--screenshot <out.png>] [--events <events.json>]
   [--fs-root <dir>]
   [--allow-clipboard] [--clipboard <text>]
+  [--allow-trust] [--trust-dir <dir>]
 ```
 
 `--width` and `--height` are logical pixels, `1..=8192`. `--fuel` defaults to unlimited for a
@@ -181,10 +182,13 @@ any refusal or error.
   (`Bundle::enforce_trust`). A `.sexpr` is parsed and checked; `--store` (default `./.binaric`
   if present) resolves its calls. `--trust` and `--require-signed` are refused for a `.sexpr`,
   which carries no signature.
-* The shell grants `(cap window)` and nothing else unless `--fs-root <dir>` or
-  `--allow-clipboard` is passed (sections 9 and 10). Before anything runs it refuses, by name,
-  any other entry capability and any effect other than `ui` (and `fs` / `clipboard` when that
-  grant is present). The entry may take any subset of the granted caps, in any order, and no
+* The shell grants `(cap window)` and nothing else unless `--fs-root <dir>`,
+  `--allow-clipboard`, or `--allow-trust` / `--trust-dir` is passed. Before anything runs it
+  refuses, by name, any other entry capability. Effect `crypto` is allowed when the entry
+  declares no crypto capability (`key_rng`, `keystore`, or `key:*`): the reachable ops are
+  keyless hashes and public-key verifiers. Crypto capabilities stay refused. Effects other
+  than `ui`, keyless `crypto`, and `fs` / `clipboard` / `trust` when that grant is present
+  are refused. The entry may take any subset of the granted caps, in any order, and no
   value arguments.
 * **Capability banner.** Built from the verified effects and entry capabilities and printed to
   stderr before the window opens:
@@ -395,3 +399,17 @@ With the flag the banner and the title name `clipboard`, for example
 the process. `--screenshot --allow-clipboard` uses an in-memory clipboard, empty (`ENOENT`)
 unless `--clipboard <text>` seeds it. Backend `ContentNotAvailable` is `ENOENT` (2); other
 backend failures are `EIO` (5).
+
+## 11. Keyless crypto and the read-only trust keyring (v0.22)
+
+A UI app may declare effect `crypto` and call `sha256`, `sha384`, `sha512`, `verify_mldsa87`,
+`verify_mldsa87_ctx`, `verify_ed25519`, or `verify_ecdsa_p384` with no extra flag. The banner
+lists `crypto`, for example `[binaric-ui] effects=[ui crypto] caps=[window] ...`. An app that
+asks for `(cap key_rng)` or `(cap keystore)` is still refused.
+
+`--allow-trust` grants `(cap trust)` loaded from the default user trust directory. A missing
+default directory is an empty ring, not an error. `--trust-dir <dir>` implies `--allow-trust`
+and fails if `<dir>` does not exist. `--trust <file.bpub.json>` keys are merged into that ring
+when trust is granted. The banner and the title name `trust`, for example
+`[binaric-ui caps=window trust]`. `--screenshot` accepts the same flags. The ring is read-only:
+the app can count, look up, and walk keys, and cannot add or remove one.

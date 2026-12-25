@@ -25,8 +25,10 @@ options:
   --fs-root <dir>          Grant (cap fs_root) rooted at this directory
   --allow-clipboard        Grant (cap clipboard)
   --clipboard <text>       Initial headless clipboard text (with --screenshot and --allow-clipboard)
+  --allow-trust            Grant (cap trust) loaded from the default user trust directory
+  --trust-dir <dir>        Grant (cap trust) loaded from this directory (implies --allow-trust)
 
-The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard).";
+The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard). --allow-trust or --trust-dir grants (cap trust). Keyless crypto (hashes and signature verify) needs no extra flag.";
 
 struct RunArgs {
     app: PathBuf,
@@ -40,6 +42,8 @@ struct RunArgs {
     fs_root: Option<PathBuf>,
     allow_clipboard: bool,
     clipboard: Option<String>,
+    allow_trust: bool,
+    trust_dir: Option<PathBuf>,
 }
 
 fn main() {
@@ -84,6 +88,8 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         fs_root: None,
         allow_clipboard: false,
         clipboard: None,
+        allow_trust: false,
+        trust_dir: None,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -102,6 +108,10 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             out.allow_clipboard = true;
             continue;
         }
+        if flag == "--allow-trust" {
+            out.allow_trust = true;
+            continue;
+        }
         if !matches!(
             flag,
             "--root"
@@ -116,6 +126,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 | "--events"
                 | "--fs-root"
                 | "--clipboard"
+                | "--trust-dir"
         ) {
             return Err(format!("unknown option '{flag}'\n\n{USAGE}"));
         }
@@ -145,6 +156,10 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             "--events" => out.events = Some(PathBuf::from(value)),
             "--fs-root" => out.fs_root = Some(PathBuf::from(value)),
             "--clipboard" => out.clipboard = Some(text()?.to_string()),
+            "--trust-dir" => {
+                out.trust_dir = Some(PathBuf::from(value));
+                out.allow_trust = true;
+            }
             "--engine" => {
                 out.engine = match text()? {
                     "birc" => Engine::Birc,
@@ -193,11 +208,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             return Err(format!("--fs-root '{}' is not a directory", root.display()));
         }
     }
+    let trust = load_trust_ring(&args)?;
     let app = App::load_granted(
         &args.app,
         &args.load,
         args.fs_root.clone(),
         args.allow_clipboard,
+        trust,
     )?;
     eprintln!("{}", app.banner());
     match args.screenshot {
@@ -231,4 +248,18 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             )
         }
     }
+}
+
+fn load_trust_ring(args: &RunArgs) -> Result<Option<binaric::trust::TrustRing>, String> {
+    if !args.allow_trust {
+        return Ok(None);
+    }
+    let ring = if let Some(dir) = &args.trust_dir {
+        binaric::trust::load_trust_dir(dir)?
+    } else {
+        let dir = binaric::trust::default_trust_dir()?;
+        binaric::trust::load_trust_dir_or_empty(&dir)?
+    };
+    let ring = binaric::trust::merge_bpub_files(ring, &args.load.trust)?;
+    Ok(Some(ring))
 }

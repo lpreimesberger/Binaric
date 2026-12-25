@@ -231,6 +231,7 @@ fn parse_effect(name: &str) -> Option<EffectMask> {
         "env" => EffectMask::ENV,
         "ui" => EffectMask::UI,
         "clipboard" => EffectMask::CLIPBOARD,
+        "trust" => EffectMask::TRUST,
         _ => return None,
     })
 }

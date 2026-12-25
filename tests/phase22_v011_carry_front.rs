@@ -394,7 +394,7 @@ fn v11_contract_names_codes_laws_and_effects() {
     // `conn_set_timeouts` bedrock, and the 2 v0.18 `args_*` bedrocks, the 19 v0.19a, 16 v0.19b, 7 v0.20a, 5 v0.21a, 6 v0.21b and 2 v0.21c ones; every one checks its law.
     assert_eq!(
         BedrockId::ALL.len(),
-        79 + 1 + 36 + 7 + 27 + 4 + 1 + 2 + 19 + 16 + 7 + 5 + 6 + 2
+        79 + 1 + 36 + 7 + 27 + 4 + 1 + 2 + 19 + 16 + 7 + 5 + 6 + 2 + 4
     );
     for &id in BedrockId::ALL {
         id.verify_cap_law();

@@ -1411,6 +1411,32 @@ pub unsafe extern "C" fn binaric_rt_verify_mldsa87(
     i64::from(mldsa87_verify(pk, msg, sig, RUNTIME_CRYPTO_CTX))
 }
 
+/// ML-DSA-87 verify with a caller-supplied FIPS 204 context.
+/// Returns `0` when `ctx` is longer than 255 bytes or the key/signature is invalid.
+///
+/// # Safety
+/// Each pointer must be valid for its length when that length is non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_verify_mldsa87_ctx(
+    pk_ptr: *const u8,
+    pk_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    ctx_ptr: *const u8,
+    ctx_len: usize,
+    sig_ptr: *const u8,
+    sig_len: usize,
+) -> u8 {
+    let ctx = unsafe { bytes_from_raw(ctx_ptr, ctx_len) };
+    if ctx.len() > 255 {
+        return 0;
+    }
+    let pk = unsafe { bytes_from_raw(pk_ptr, pk_len) };
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let sig = unsafe { bytes_from_raw(sig_ptr, sig_len) };
+    u8::from(mldsa87_verify(pk, msg, sig, ctx))
+}
+
 /// # Safety
 /// `pk_out_ptr` and `pk_out_len` must be valid, writable non-null pointers.
 #[no_mangle]

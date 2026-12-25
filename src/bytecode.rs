@@ -2,9 +2,10 @@ use crate::fastpath::{eval_fastpath_bytes, lookup_fastpath, matches_fastpath_sig
 use crate::hash::CommittedProgram;
 use crate::interp::{
     eval_carry_bedrock, eval_chan_typed, eval_clipboard_bedrock, eval_tls_accept_with_key,
-    eval_total_close, eval_ui_bedrock, eval_v019a_bedrock, eval_v019b_bedrock, host_unit,
-    make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn, HostArg, HostEnv,
-    HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker, TraceRecord, Value,
+    eval_total_close, eval_trust_bedrock, eval_ui_bedrock, eval_v019a_bedrock, eval_v019b_bedrock,
+    host_unit, make_chan_sum, make_child_wait_sum, resolve_task_target, run_par, run_spawn,
+    HostArg, HostEnv, HostResult, InterpError, RunCx, SubgraphResolver, TaskState, TokenTracker,
+    TraceRecord, Value,
 };
 use crate::ir::{
     chan_typed_input_types, chan_typed_output_types, BedrockId, CapWire, Carry, ChanCarryOp,
@@ -233,6 +234,12 @@ pub enum BedrockExtOp {
     /// v0.21c (`197..=198`): the `binaric.ui.clipboard_*` contracts.
     UiClipboardGet = 197,
     UiClipboardSet = 198,
+    /// v0.22 (`199`): ML-DSA-87 verify with a caller context.
+    VerifyMlDsa87Ctx = 199,
+    /// v0.22 (`200..=202`): the read-only `binaric.trust.*` contracts.
+    TrustCount = 200,
+    TrustLookup = 201,
+    TrustAt = 202,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -452,6 +459,10 @@ impl BedrockExtOp {
             196 => Some(Self::UiImageRender),
             197 => Some(Self::UiClipboardGet),
             198 => Some(Self::UiClipboardSet),
+            199 => Some(Self::VerifyMlDsa87Ctx),
+            200 => Some(Self::TrustCount),
+            201 => Some(Self::TrustLookup),
+            202 => Some(Self::TrustAt),
             _ => None,
         }
     }
@@ -591,6 +602,10 @@ impl BedrockExtOp {
             BedrockId::UiImageRender => Some(Self::UiImageRender),
             BedrockId::UiClipboardGet => Some(Self::UiClipboardGet),
             BedrockId::UiClipboardSet => Some(Self::UiClipboardSet),
+            BedrockId::VerifyMlDsa87Ctx => Some(Self::VerifyMlDsa87Ctx),
+            BedrockId::TrustCount => Some(Self::TrustCount),
+            BedrockId::TrustLookup => Some(Self::TrustLookup),
+            BedrockId::TrustAt => Some(Self::TrustAt),
             _ => None,
         }
     }
@@ -760,6 +775,10 @@ impl BedrockExtOp {
             Self::UiImageRender => BedrockId::UiImageRender,
             Self::UiClipboardGet => BedrockId::UiClipboardGet,
             Self::UiClipboardSet => BedrockId::UiClipboardSet,
+            Self::VerifyMlDsa87Ctx => BedrockId::VerifyMlDsa87Ctx,
+            Self::TrustCount => BedrockId::TrustCount,
+            Self::TrustLookup => BedrockId::TrustLookup,
+            Self::TrustAt => BedrockId::TrustAt,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -5145,6 +5164,17 @@ fn exec_vm_bedrock_ext(
                 write_reg(regs, dst, val, image, pc)?;
             }
         }
+        BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
+            let args = inputs
+                .iter()
+                .map(|&r| read_reg(regs, r, image, pc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outs = eval_trust_bedrock(bid, &args, host, tracker)
+                .map_err(|e| vm_err_from_interp(image, pc, e))?;
+            for (&dst, val) in outputs.iter().zip(outs) {
+                write_reg(regs, dst, val, image, pc)?;
+            }
+        }
         BedrockId::TlsAcceptWithKey => {
             let args = inputs
                 .iter()
@@ -5616,6 +5646,14 @@ fn exec_vm_bedrock_ext(
             let msg = read_bytes(regs, inputs[1], image, pc, "VerifyMlDsa87 msg")?;
             let sig = read_bytes(regs, inputs[2], image, pc, "VerifyMlDsa87 sig")?;
             let valid = host.crypto_verify_mldsa87(&pk, &msg, &sig);
+            write_reg(regs, outputs[0], Value::Bool(valid), image, pc)?;
+        }
+        BedrockId::VerifyMlDsa87Ctx => {
+            let pk = read_bytes(regs, inputs[0], image, pc, "VerifyMlDsa87Ctx pk")?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "VerifyMlDsa87Ctx msg")?;
+            let ctx = read_bytes(regs, inputs[2], image, pc, "VerifyMlDsa87Ctx ctx")?;
+            let sig = read_bytes(regs, inputs[3], image, pc, "VerifyMlDsa87Ctx sig")?;
+            let valid = host.crypto_verify_mldsa87_ctx(&pk, &msg, &ctx, &sig);
             write_reg(regs, outputs[0], Value::Bool(valid), image, pc)?;
         }
         BedrockId::KeygenEd25519 => {

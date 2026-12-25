@@ -26,6 +26,7 @@ pub mod project;
 pub mod sexpr;
 pub mod skill;
 pub mod store;
+pub mod trust;
 pub mod ui;
 
 use edit::{EditOp, EditOutcome, EditTrace, Editor};

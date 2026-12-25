@@ -398,8 +398,8 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     assert_eq!(HASH_FORMAT_VERSION, 3, "HASH_FORMAT_VERSION must not move");
     assert_eq!(V019A_BEDROCKS.len(), 19);
     // Appended after v0.18 in `BedrockId::ALL`, in table order.
-    // The v0.19b (16), v0.20a (7), v0.21a (5), v0.21b (6) and v0.21c (2) blocks follow.
-    let v19a_end = BedrockId::ALL.len() - 36;
+    // The v0.19b (16), v0.20a (7), v0.21a (5), v0.21b (6), v0.21c (2) and v0.22 (4) blocks follow.
+    let v19a_end = BedrockId::ALL.len() - 40;
     let tail = &BedrockId::ALL[v19a_end - 19..v19a_end];
     assert_eq!(tail, &V019A_BEDROCKS[..]);
     assert_eq!(

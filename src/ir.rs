@@ -322,6 +322,9 @@ pub enum ResourceId {
     /// `Cap<Clipboard>`: host clipboard plain text (v0.21c). A root cap, separate from
     /// `Cap<Window>` because reading the clipboard can expose secrets. Linear; nothing destroys it.
     Clipboard,
+    /// `Cap<Trust>`: read-only view of the user's trusted public keys (v0.22). A root cap;
+    /// linear; no bedrock mints or destroys it. The host CLI is the only writer.
+    Trust,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -386,6 +389,7 @@ impl ResourceId {
         ResourceId::KeyStore,
         ResourceId::Window,
         ResourceId::Clipboard,
+        ResourceId::Trust,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -442,6 +446,7 @@ impl ResourceId {
             ResourceId::KeyStore => CapWire::Simple(28),
             ResourceId::Window => CapWire::Simple(29),
             ResourceId::Clipboard => CapWire::Simple(30),
+            ResourceId::Trust => CapWire::Simple(31),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -543,6 +548,7 @@ impl ResourceId {
             28 => Some(ResourceId::KeyStore),
             29 => Some(ResourceId::Window),
             30 => Some(ResourceId::Clipboard),
+            31 => Some(ResourceId::Trust),
             _ => None,
         }
     }
@@ -664,6 +670,7 @@ impl ResourceId {
             ResourceId::KeyStore => "keystore",
             ResourceId::Window => "window",
             ResourceId::Clipboard => "clipboard",
+            ResourceId::Trust => "trust",
             ResourceId::Key(KeyAlg::MlDsa87) => "key:ml_dsa_87",
             ResourceId::Key(KeyAlg::Ed25519) => "key:ed25519",
             ResourceId::Key(KeyAlg::Aes256Gcm) => "key:aes_256_gcm",
@@ -723,6 +730,7 @@ impl ResourceId {
             "keystore" | "key_store" => Some(ResourceId::KeyStore),
             "window" => Some(ResourceId::Window),
             "clipboard" => Some(ResourceId::Clipboard),
+            "trust" => Some(ResourceId::Trust),
             "key:ml_dsa_87" | "key:ml-dsa-87" | "key:mldsa87" => {
                 Some(ResourceId::Key(KeyAlg::MlDsa87))
             }
@@ -827,6 +835,8 @@ impl EffectMask {
     pub const UI: Self = Self(1 << 13);
     /// Clipboard (v0.21c): `Cap<Clipboard>`; read and replace host clipboard text.
     pub const CLIPBOARD: Self = Self(1 << 14);
+    /// Trust keyring (v0.22): `Cap<Trust>`; read the user's trusted public keys.
+    pub const TRUST: Self = Self(1 << 15);
     pub const ALL_KNOWN_BITS: u64 = Self::IO.0
         | Self::KV.0
         | Self::SECRET.0
@@ -841,7 +851,8 @@ impl EffectMask {
         | Self::PROC.0
         | Self::ENV.0
         | Self::UI.0
-        | Self::CLIPBOARD.0;
+        | Self::CLIPBOARD.0
+        | Self::TRUST.0;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -1931,6 +1942,16 @@ pub enum BedrockId {
     UiClipboardGet,
     /// v0.21c (wire op 198): `(Cap<Clipboard>, Str) -> (Cap<Clipboard>, Bool, I64 err)`.
     UiClipboardSet,
+    /// v0.22 (wire op 199): `(Bytes pk, Bytes msg, Bytes ctx, Bytes sig) -> Bool`.
+    /// ML-DSA-87 verify with a caller-supplied FIPS 204 context. Signing stays pinned to
+    /// `binaric-crypto-v1`.
+    VerifyMlDsa87Ctx,
+    /// v0.22 (wire op 200): `(Cap<Trust>) -> (Cap<Trust>, I64 count)`.
+    TrustCount,
+    /// v0.22 (wire op 201): lookup by raw SHA-256 of the public key.
+    TrustLookup,
+    /// v0.22 (wire op 202): entry at a fingerprint-sorted index.
+    TrustAt,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2031,6 +2052,14 @@ pub const V021B_BEDROCKS: [BedrockId; 6] = [
 /// The v0.21c (capability-safe clipboard) additive bedrocks, wire ops `197..=198`,
 /// appended after [`V021B_BEDROCKS`] in [`BedrockId::ALL`].
 pub const V021C_BEDROCKS: [BedrockId; 2] = [BedrockId::UiClipboardGet, BedrockId::UiClipboardSet];
+
+/// The v0.22 additive bedrocks, wire ops `199..=202`, appended after [`V021C_BEDROCKS`].
+pub const V022_BEDROCKS: [BedrockId; 4] = [
+    BedrockId::VerifyMlDsa87Ctx,
+    BedrockId::TrustCount,
+    BedrockId::TrustLookup,
+    BedrockId::TrustAt,
+];
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
 pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
@@ -2133,7 +2162,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V020A_BEDROCKS.len()
     + V021A_BEDROCKS.len()
     + V021B_BEDROCKS.len()
-    + V021C_BEDROCKS.len();
+    + V021C_BEDROCKS.len()
+    + V022_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2217,6 +2247,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V021C_BEDROCKS[v21c];
         i += 1;
         v21c += 1;
+    }
+    let mut v22 = 0;
+    while v22 < V022_BEDROCKS.len() {
+        out[i] = V022_BEDROCKS[v22];
+        i += 1;
+        v22 += 1;
     }
     out
 }
@@ -2374,6 +2410,10 @@ impl BedrockId {
             BedrockId::UiImageRender => "ui_image_render",
             BedrockId::UiClipboardGet => "clipboard_get",
             BedrockId::UiClipboardSet => "clipboard_set",
+            BedrockId::VerifyMlDsa87Ctx => "verify_mldsa87_ctx",
+            BedrockId::TrustCount => "trust_count",
+            BedrockId::TrustLookup => "trust_lookup",
+            BedrockId::TrustAt => "trust_at",
         }
     }
 
@@ -2542,6 +2582,10 @@ impl BedrockId {
             BedrockId::UiImageRender => "binaric.ui.image_render/1",
             BedrockId::UiClipboardGet => "binaric.ui.clipboard_get/1",
             BedrockId::UiClipboardSet => "binaric.ui.clipboard_set/1",
+            BedrockId::VerifyMlDsa87Ctx => "binaric.crypto.verify_mldsa87_ctx/1",
+            BedrockId::TrustCount => "binaric.trust.count/1",
+            BedrockId::TrustLookup => "binaric.trust.lookup/1",
+            BedrockId::TrustAt => "binaric.trust.at/1",
         }
     }
 
@@ -2838,7 +2882,11 @@ impl BedrockId {
             | BedrockId::UiImageFree
             | BedrockId::UiImageRender
             | BedrockId::UiClipboardGet
-            | BedrockId::UiClipboardSet => CapLaw::Preserve,
+            | BedrockId::UiClipboardSet
+            | BedrockId::VerifyMlDsa87Ctx
+            | BedrockId::TrustCount
+            | BedrockId::TrustLookup
+            | BedrockId::TrustAt => CapLaw::Preserve,
         }
     }
 
@@ -2913,6 +2961,9 @@ impl BedrockId {
             }
             BedrockId::VerifyMlDsa87 | BedrockId::VerifyEd25519 => {
                 vec![Type::Bytes, Type::Bytes, Type::Bytes]
+            }
+            BedrockId::VerifyMlDsa87Ctx => {
+                vec![Type::Bytes, Type::Bytes, Type::Bytes, Type::Bytes]
             }
             BedrockId::KeyDestroyMlDsa87 => vec![Type::Cap(ResourceId::Key(KeyAlg::MlDsa87))],
             BedrockId::SignEd25519 => {
@@ -3072,6 +3123,9 @@ impl BedrockId {
             }
             BedrockId::UiClipboardGet => vec![Type::Cap(ResourceId::Clipboard)],
             BedrockId::UiClipboardSet => vec![Type::Cap(ResourceId::Clipboard), Type::Str],
+            BedrockId::TrustCount => vec![Type::Cap(ResourceId::Trust)],
+            BedrockId::TrustLookup => vec![Type::Cap(ResourceId::Trust), Type::Bytes],
+            BedrockId::TrustAt => vec![Type::Cap(ResourceId::Trust), Type::I64],
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3208,7 +3262,9 @@ impl BedrockId {
                 Type::Bytes,
                 Type::I64,
             ],
-            BedrockId::VerifyMlDsa87 | BedrockId::VerifyEd25519 => vec![Type::Bool],
+            BedrockId::VerifyMlDsa87 | BedrockId::VerifyEd25519 | BedrockId::VerifyMlDsa87Ctx => {
+                vec![Type::Bool]
+            }
             BedrockId::KeyDestroyMlDsa87 => vec![close_sum(ResourceId::Key(KeyAlg::MlDsa87))],
             BedrockId::KeygenEd25519 => vec![
                 Type::Cap(ResourceId::KeyRng),
@@ -3487,6 +3543,26 @@ impl BedrockId {
             BedrockId::UiClipboardSet => {
                 vec![Type::Cap(ResourceId::Clipboard), Type::Bool, Type::I64]
             }
+            BedrockId::TrustCount => vec![Type::Cap(ResourceId::Trust), Type::I64],
+            BedrockId::TrustLookup => vec![
+                Type::Cap(ResourceId::Trust),
+                Type::Bool,
+                Type::I64,
+                Type::Bytes,
+                Type::Str,
+                Type::Str,
+                Type::I64,
+            ],
+            BedrockId::TrustAt => vec![
+                Type::Cap(ResourceId::Trust),
+                Type::Bool,
+                Type::I64,
+                Type::Bytes,
+                Type::Bytes,
+                Type::Str,
+                Type::Str,
+                Type::I64,
+            ],
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3544,6 +3620,7 @@ impl BedrockId {
             | BedrockId::KeygenMlDsa87
             | BedrockId::SignMlDsa87
             | BedrockId::VerifyMlDsa87
+            | BedrockId::VerifyMlDsa87Ctx
             | BedrockId::KeyDestroyMlDsa87
             | BedrockId::KeygenEd25519
             | BedrockId::SignEd25519
@@ -3612,6 +3689,9 @@ impl BedrockId {
             | BedrockId::UiImageFree
             | BedrockId::UiImageRender => EffectMask::UI,
             BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => EffectMask::CLIPBOARD,
+            BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
+                EffectMask::TRUST
+            }
             BedrockId::ProcSpawn
             | BedrockId::ChildWrite
             | BedrockId::ChildCloseStdin

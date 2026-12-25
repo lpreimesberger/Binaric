@@ -372,6 +372,9 @@ fn format_effects(effects: EffectMask) -> String {
     if effects.contains(EffectMask::CLIPBOARD) {
         flags.push("clipboard");
     }
+    if effects.contains(EffectMask::TRUST) {
+        flags.push("trust");
+    }
     format!("[{}]", flags.join(" "))
 }
 
@@ -1817,6 +1820,9 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Atom(ref flag) if flag == "clipboard" => {
                     mask = mask.union(EffectMask::CLIPBOARD);
+                }
+                TokenKind::Atom(ref flag) if flag == "trust" => {
+                    mask = mask.union(EffectMask::TRUST);
                 }
                 TokenKind::Atom(other) => {
                     return Err(ParseError::at(

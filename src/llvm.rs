@@ -722,6 +722,12 @@ fn lower_region(
                         bedrock.name()
                     )));
                 }
+                BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "{} (trust) has no native lowering; {UI_HINT}",
+                        bedrock.name()
+                    )));
+                }
                 BedrockId::OtaApply => {
                     return Err(LlvmError::Unsupported(
                         "ota_apply has no native host target; use BIRC/embed".to_string(),
@@ -1729,6 +1735,24 @@ fn lower_region(
                         out,
                         "  {raw_reg} = call i64 @binaric_crypto_verify_mldsa87(ptr {}, ptr {}, ptr {})",
                         inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {bool_reg} = icmp ne i64 {raw_reg}, 0");
+                    vec![bool_reg]
+                }
+                BedrockId::VerifyMlDsa87Ctx => {
+                    if inputs.len() != 4 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "VerifyMlDsa87Ctx expected 4 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let raw_reg = format!("%bx{id}_vraw");
+                    let bool_reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {raw_reg} = call i64 @binaric_crypto_verify_mldsa87_ctx(ptr {}, ptr {}, ptr {}, ptr {})",
+                        inputs[0], inputs[1], inputs[2], inputs[3]
                     );
                     let _ = writeln!(out, "  {bool_reg} = icmp ne i64 {raw_reg}, 0");
                     vec![bool_reg]
@@ -3343,6 +3367,7 @@ fn is_crypto_bedrock(b: BedrockId) -> bool {
             | BedrockId::KeygenMlDsa87
             | BedrockId::SignMlDsa87
             | BedrockId::VerifyMlDsa87
+            | BedrockId::VerifyMlDsa87Ctx
             | BedrockId::KeyDestroyMlDsa87
             | BedrockId::KeygenEd25519
             | BedrockId::SignEd25519
@@ -3948,6 +3973,16 @@ pub fn emit_llvm_module_with_options(
                 "Cap<clipboard> (clipboard) has no native lowering; {UI_HINT}"
             )));
         }
+        // v0.22: there is no native trust host.
+        if curr_prog
+            .regions
+            .values()
+            .any(|r| r.args.iter().chain(r.results.iter()).any(takes_trust))
+        {
+            return Err(LlvmError::Unsupported(format!(
+                "Cap<trust> (trust) has no native lowering; {UI_HINT}"
+            )));
+        }
         // v0.11: carrying channels (`TxOf`/`RxOf`) have no native runtime.
         if let Some(res) = curr_prog
             .regions
@@ -4323,6 +4358,10 @@ pub fn emit_llvm_module_with_options(
         );
         let _ = writeln!(
             ir_text,
+            "declare i64 @binaric_crypto_verify_mldsa87_ctx(ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
             "declare i64 @binaric_crypto_keygen_ed25519(i64, ptr)"
         );
         let _ = writeln!(
@@ -4517,6 +4556,8 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Window => 38,
         // Unreachable in practice: emission rejects the clipboard cap up front.
         ResourceId::Clipboard => 39,
+        // Unreachable in practice: emission rejects the trust cap up front.
+        ResourceId::Trust => 40,
         ResourceId::Key(KeyAlg::EcdsaP384) => 37,
         // Unreachable in practice: emission rejects hardware caps up front.
         ResourceId::Pin(n)
@@ -4579,6 +4620,14 @@ fn takes_clipboard(ty: &Type) -> bool {
     match ty {
         Type::Cap(r) => *r == ResourceId::Clipboard,
         Type::Sum(vs) => vs.iter().flatten().any(takes_clipboard),
+        _ => false,
+    }
+}
+
+fn takes_trust(ty: &Type) -> bool {
+    match ty {
+        Type::Cap(r) => *r == ResourceId::Trust,
+        Type::Sum(vs) => vs.iter().flatten().any(takes_trust),
         _ => false,
     }
 }

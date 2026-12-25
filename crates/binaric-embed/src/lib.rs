@@ -36,6 +36,8 @@ pub const EFFECT_ENV: u64 = 1 << 12;
 pub const EFFECT_UI: u64 = 1 << 13;
 /// Clipboard (v0.21c). This VM validates the ops; it has no clipboard.
 pub const EFFECT_CLIPBOARD: u64 = 1 << 14;
+/// Trust keyring (v0.22). This VM validates the ops; it has no trust ring.
+pub const EFFECT_TRUST: u64 = 1 << 15;
 
 /// BIRC opcode for v0.7b hardware contracts: `op u8, param u16, in-regs, out-regs`.
 pub const OP_PERIPH: u8 = 32;
@@ -358,6 +360,13 @@ pub const OP_UI_IMAGE_RENDER: u8 = 196;
 /// `ENOSYS` (38). `clipboard_set` checks the 1 MiB limit first and answers `EFBIG` (27).
 pub const OP_CLIPBOARD_GET: u8 = 197;
 pub const OP_CLIPBOARD_SET: u8 = 198;
+/// v0.22 ML-DSA-87 verify with a caller context. Without `ota-mldsa87` this answers `false`.
+pub const OP_VERIFY_MLDSA87_CTX: u8 = 199;
+/// v0.22 read-only trust keyring. This VM has no ring: count is 0 and lookups answer `ENOSYS`,
+/// except `trust_lookup` checks the 32-byte digest first and answers `EINVAL`.
+pub const OP_TRUST_COUNT: u8 = 200;
+pub const OP_TRUST_LOOKUP: u8 = 201;
+pub const OP_TRUST_AT: u8 = 202;
 /// Longest clipboard text accepted by `clipboard_set`, in bytes.
 pub const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
 /// v0.13 typed channel sending end `Cap<Tx:T>`; the payload is a full message `Type`.
@@ -429,6 +438,8 @@ pub enum ResourceId {
     Window,
     /// Host clipboard plain text (v0.21c; simple wire code 30). This VM has none.
     Clipboard,
+    /// Read-only trust keyring (v0.22; simple wire code 31). This VM has none.
+    Trust,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -494,6 +505,7 @@ impl ResourceId {
             28 => Ok(Self::KeyStore),
             29 => Ok(Self::Window),
             30 => Ok(Self::Clipboard),
+            31 => Ok(Self::Trust),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -3746,6 +3758,7 @@ fn hash_resource_into(h: &mut Sha256, res: ResourceId) -> Result<(), EmbedError>
         ResourceId::KeyStore => h.update(&[28]),
         ResourceId::Window => h.update(&[29]),
         ResourceId::Clipboard => h.update(&[30]),
+        ResourceId::Trust => h.update(&[31]),
         ResourceId::Key(alg) => h.update(&[40, key_alg_tag(alg)]),
         ResourceId::Pin(n) => h.update(&[41, n]),
         ResourceId::Pwm(n) => h.update(&[42, n]),
@@ -6224,6 +6237,30 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             in_len: 2,
             out_len: 3,
             effect: EFFECT_CLIPBOARD,
+            sum: ExtSumSpec::None,
+        },
+        OP_VERIFY_MLDSA87_CTX => BedrockExtSpec {
+            in_len: 4,
+            out_len: 1,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        OP_TRUST_COUNT => BedrockExtSpec {
+            in_len: 1,
+            out_len: 2,
+            effect: EFFECT_TRUST,
+            sum: ExtSumSpec::None,
+        },
+        OP_TRUST_LOOKUP => BedrockExtSpec {
+            in_len: 2,
+            out_len: 7,
+            effect: EFFECT_TRUST,
+            sum: ExtSumSpec::None,
+        },
+        OP_TRUST_AT => BedrockExtSpec {
+            in_len: 2,
+            out_len: 8,
+            effect: EFFECT_TRUST,
             sum: ExtSumSpec::None,
         },
         other => return Err(EmbedError::BadOpcode(other)),
@@ -9859,6 +9896,73 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(set_err))?;
             }
         }
+        OP_VERIFY_MLDSA87_CTX => {
+            let pk_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let ctx_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let sig_slot = read_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let pk = resolve_bytes_ref(pk_slot, image, scratch, pc_u32)?;
+            let msg = resolve_bytes_ref(msg_slot, image, scratch, pc_u32)?;
+            let ctx = resolve_bytes_ref(ctx_slot, image, scratch, pc_u32)?;
+            let sig = resolve_bytes_ref(sig_slot, image, scratch, pc_u32)?;
+            let valid = embed_verify_mldsa87_ctx(pk, msg, ctx, sig);
+            write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(valid))?;
+        }
+        OP_TRUST_COUNT | OP_TRUST_LOOKUP | OP_TRUST_AT => {
+            let tok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Trust,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Trust, tok)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Trust,
+                    token_id: tok,
+                },
+            )?;
+            let empty = SlotVal::ArenaBytes { off: 0, len: 0 };
+            let empty_str = SlotVal::ArenaStr { off: 0, len: 0 };
+            if op_byte == OP_TRUST_COUNT {
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::I64(0))?;
+            } else if op_byte == OP_TRUST_LOOKUP {
+                let digest = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                let bytes = resolve_bytes_ref(digest, image, scratch, pc_u32)?;
+                let err = if bytes.len() != 32 {
+                    ERRNO_EINVAL
+                } else {
+                    ERRNO_ENOSYS
+                };
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(0))?;
+                write_slot(scratch, reg_base, nregs, out_regs[3], empty)?;
+                write_slot(scratch, reg_base, nregs, out_regs[4], empty_str)?;
+                write_slot(scratch, reg_base, nregs, out_regs[5], empty_str)?;
+                write_slot(scratch, reg_base, nregs, out_regs[6], SlotVal::I64(err))?;
+            } else {
+                let _ = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(0))?;
+                write_slot(scratch, reg_base, nregs, out_regs[3], empty)?;
+                write_slot(scratch, reg_base, nregs, out_regs[4], empty)?;
+                write_slot(scratch, reg_base, nregs, out_regs[5], empty_str)?;
+                write_slot(scratch, reg_base, nregs, out_regs[6], empty_str)?;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[7],
+                    SlotVal::I64(ERRNO_ENOSYS),
+                )?;
+            }
+        }
         OP_ARGS_COUNT => {
             let atok = read_cap_slot(
                 scratch,
@@ -11999,6 +12103,33 @@ pub fn parse_bota(bytes: &[u8]) -> Result<Bota<'_>, EmbedError> {
         signed: &bytes[..signed_len],
         signature: &bytes[signed_len..],
     })
+}
+
+/// Guest `verify_mldsa87_ctx`. `false` when `ctx` is longer than 255 bytes, the key or
+/// signature is malformed, or this build has no ML-DSA-87 verifier.
+fn embed_verify_mldsa87_ctx(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+    if ctx.len() > 255 {
+        return false;
+    }
+    #[cfg(feature = "ota-mldsa87")]
+    {
+        use fips204::traits::{SerDes, Verifier};
+        let Ok(pk) = <[u8; MLDSA87_PK_LEN]>::try_from(pk) else {
+            return false;
+        };
+        let Ok(sig) = <&[u8; MLDSA87_SIG_LEN]>::try_from(sig) else {
+            return false;
+        };
+        let Ok(key) = fips204::ml_dsa_87::PublicKey::try_from_bytes(pk) else {
+            return false;
+        };
+        key.verify(msg, sig, ctx)
+    }
+    #[cfg(not(feature = "ota-mldsa87"))]
+    {
+        let _ = (pk, msg, sig);
+        false
+    }
 }
 
 /// Verifies a `BOTA` signature over `signed` with `public_key`.

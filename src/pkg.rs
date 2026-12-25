@@ -176,6 +176,7 @@ fn effect_name_bit(name: &str) -> Option<u64> {
         "env" => EffectMask::ENV.0,
         "ui" => EffectMask::UI.0,
         "clipboard" => EffectMask::CLIPBOARD.0,
+        "trust" => EffectMask::TRUST.0,
         _ => return None,
     })
 }

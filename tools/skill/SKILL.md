@@ -154,12 +154,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 77f86c7083346aa9a0c437dd292cfed033198efe73810503461350d9bfc70242
+inventory_stamp: 80b3c83de3ec03c7a450fc86593d64aa9ae6a1cf22d4d5585739cf56b6c0b337
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-44 primops, 212 bedrock contracts, 13 peripheral ops, 13 typed-channel ops.
+44 primops, 216 bedrock contracts, 13 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -196,6 +196,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | 12 | env |
 | 13 | ui |
 | 14 | clipboard |
+| 15 | trust |
 
 ## Resources
 
@@ -232,6 +233,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `(cap keystore)` |
 | `(cap window)` |
 | `(cap clipboard)` |
+| `(cap trust)` |
 | `(cap key:ml_dsa_87)` |
 | `(cap key:ed25519)` |
 | `(cap key:aes_256_gcm)` |
@@ -530,6 +532,10 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.ui.image_render/1` | `ui_image_render` | `(cap window) i64 bytes` | `(cap window) bool i64` | `ui` | `preserve` |
 | `binaric.ui.clipboard_get/1` | `clipboard_get` | `(cap clipboard)` | `(cap clipboard) bool str i64` | `clipboard` | `preserve` |
 | `binaric.ui.clipboard_set/1` | `clipboard_set` | `(cap clipboard) str` | `(cap clipboard) bool i64` | `clipboard` | `preserve` |
+| `binaric.crypto.verify_mldsa87_ctx/1` | `verify_mldsa87_ctx` | `bytes bytes bytes bytes` | `bool` | `crypto` | `preserve` |
+| `binaric.trust.count/1` | `trust_count` | `(cap trust)` | `(cap trust) i64` | `trust` | `preserve` |
+| `binaric.trust.lookup/1` | `trust_lookup` | `(cap trust) bytes` | `(cap trust) bool i64 bytes str str i64` | `trust` | `preserve` |
+| `binaric.trust.at/1` | `trust_at` | `(cap trust) i64` | `(cap trust) bool i64 bytes bytes str str i64` | `trust` | `preserve` |
 
 Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
 
@@ -558,6 +564,8 @@ Key store (`(cap keystore)`, `key_open_<alg>`, `key_release_<alg>/2`; `<alg>` is
 Window UI (`(cap window)`, effect `ui`, UI_BEDROCK_v0.21.md): the host shell opens one window and passes the cap to the entry; every op hands it back and nothing destroys it. `ui_size` gives logical `(w, h, scale_x1000)`. `ui_measure_text(cap window, font, size_px, max_w_px, text str)` gives `(w, h)`; `font` is `0` sans, `1` mono, `2` bold, `size_px` `1..=512`, `max_w_px <= 0` does not wrap, a bad font or size gives `(0, 0)`. `ui_present(cap window, frame bytes)` draws one BUI1 display list or nothing: magic `BUI1`, then little-endian commands, at most 4096 commands and 256 KiB (errno `22` malformed, `27` oversize). Commands (`i32` coordinates, `u32` colors `0xRRGGBBAA`): `01` clear rgba; `02` fill x y w h, radius u16, rgba; `03` stroke x y w h, radius u16, width u16, rgba; `04` line x0 y0 x1 y1, width u16, rgba; `05` text x y max_w, font u16, size u16, rgba, len u16, utf8; `06` clip push x y w h; `07` clip pop; `08` blit x y, w u16, h u16, len u32 (`w*h*4`), rgba pixels; `09` draw image x y w h, image_id u32 (21 bytes; `w`/`h` >= 0, id != 0). Retained images live on the window: `ui_image_stat` probes a PNG/JPEG/WebP header, `ui_image_load` decodes and may downscale, `ui_image_create` fills an RGBA8 image, `ui_image_render` draws a BUI1 list onto an image, `ui_image_encode_png` reads it back, `ui_image_free` releases it. At most 128 images and 64 MiB. `ui_poll_event(cap window, timeout_ms)` (`<0` block, `0` poll, capped at 60000) gives `(kind, a, b, c, text)`: `0` none, `1` close requested, `2` resized (w, h, scale), `3` pointer move (x, y, button mask), `4`/`5` pointer down/up (x, y, button `1` left `2` right `3` middle), `6` scroll (dx_x10, dy_x10, mods), `7` key down (code, mods, repeat), `8` key up (code, mods), `9` text input (0, mods, 0, text), `10` redraw (w, h). Mods: `1` shift, `2` ctrl, `4` alt, `8` super. Key `code` is the Unicode scalar of the character (`text` is the character) or `8` `Backspace`, `9` `Tab`, `13` `Enter`, `27` `Escape`, `1114112..=1114115` `ArrowUp`/`Down`/`Left`/`Right` (`text` is that name). Always exit the loop on kind `1`. UI programs do not compile natively.
 
 Clipboard (`(cap clipboard)`, effect `clipboard`, UI_BEDROCK_v0.21.md section 10): a linear capability separate from `(cap window)`, because reading the clipboard can expose secrets. `clipboard_get` returns `(cap clipboard) (bool ok) (str text) (i64 err)`; `clipboard_set` takes the cap and a `str` and returns the cap, `ok` and `err`. Text is UTF-8 plain text of at most 1048576 bytes: a longer `clipboard_set` is `27` before the host is called, and a host that returns more than that fails closed with `27`. An empty or non-text clipboard is `2`. A host with no clipboard answers `38`. `binaric-ui` grants the cap only with `--allow-clipboard`.
+
+Trust (`(cap trust)`, effect `trust`): a read-only linear capability over the user's trusted public keys. `trust_count` returns the cap and an `i64` count (`0` when the ring is empty or the host has none). `trust_lookup(cap trust, pubkey_sha256 bytes)` returns `(cap trust) (bool found) (i64 alg) (bytes pubkey) (str label) (str roles) (i64 err)`; the digest must be 32 bytes (`22` otherwise), a missing key is `2`, and a host with no ring is `38`. `trust_at(cap trust, index)` walks entries sorted by `pubkey_sha256` and also returns the 32-byte digest; a bad index is `2`. `alg` is `1` (Ed25519) or `2` (ML-DSA-87). `roles` is a comma-separated sorted list. Nothing in the language adds or removes a key. `verify_mldsa87_ctx(pk, msg, ctx, sig)` verifies ML-DSA-87 under a caller context and returns `false` when `ctx` is longer than 255 bytes; `sign_mldsa87` stays pinned to `binaric-crypto-v1`.
 
 ## Peripheral
 

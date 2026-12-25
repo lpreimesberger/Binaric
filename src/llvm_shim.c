@@ -281,6 +281,7 @@ extern int32_t binaric_rt_gzip_decompress(const uint8_t *in_ptr, size_t in_len, 
 extern int32_t binaric_rt_keygen_mldsa87(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
 extern int32_t binaric_rt_sign_mldsa87(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
 extern int64_t binaric_rt_verify_mldsa87(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *sig_ptr, size_t sig_len);
+extern uint8_t binaric_rt_verify_mldsa87_ctx(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *ctx_ptr, size_t ctx_len, const uint8_t *sig_ptr, size_t sig_len);
 extern int32_t binaric_rt_keygen_ed25519(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
 extern int32_t binaric_rt_sign_ed25519(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
 extern int64_t binaric_rt_verify_ed25519(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *sig_ptr, size_t sig_len);
@@ -3196,6 +3197,16 @@ int64_t binaric_crypto_verify_mldsa87(const BinaricBytes *pk, const BinaricBytes
     const uint8_t *msg_ptr = binaric_crypto_bytes_ptr(msg, &msg_len);
     const uint8_t *sig_ptr = binaric_crypto_bytes_ptr(sig, &sig_len);
     return binaric_rt_verify_mldsa87(pk_ptr, pk_len, msg_ptr, msg_len, sig_ptr, sig_len);
+}
+
+int64_t binaric_crypto_verify_mldsa87_ctx(const BinaricBytes *pk, const BinaricBytes *msg, const BinaricBytes *ctx, const BinaricBytes *sig) {
+    if ((pk && pk->len < 0) || (msg && msg->len < 0) || (ctx && ctx->len < 0) || (sig && sig->len < 0)) { return 0; }
+    size_t pk_len = 0u, msg_len = 0u, ctx_len = 0u, sig_len = 0u;
+    const uint8_t *pk_ptr = binaric_crypto_bytes_ptr(pk, &pk_len);
+    const uint8_t *msg_ptr = binaric_crypto_bytes_ptr(msg, &msg_len);
+    const uint8_t *ctx_ptr = binaric_crypto_bytes_ptr(ctx, &ctx_len);
+    const uint8_t *sig_ptr = binaric_crypto_bytes_ptr(sig, &sig_len);
+    return (int64_t)binaric_rt_verify_mldsa87_ctx(pk_ptr, pk_len, msg_ptr, msg_len, ctx_ptr, ctx_len, sig_ptr, sig_len);
 }
 
 int64_t binaric_crypto_keygen_ed25519(int64_t rtok, const BinaricSum **out_sum) {

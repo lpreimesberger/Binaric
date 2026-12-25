@@ -6,6 +6,7 @@ use crate::ir::{
     Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
     MAX_CONN_TIMEOUT_MS,
 };
+use crate::trust::TrustRing;
 use crate::ui::{ClipboardHost, UiEvent, UiHost};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
@@ -1006,6 +1007,9 @@ pub struct OsHost {
     /// v0.21c: the clipboard backend behind `Cap<Clipboard>` (`with_clipboard`). Independent of
     /// the window: it moves with the clipboard cap into a `par` branch or spawned task.
     clipboard: Option<Box<dyn ClipboardHost>>,
+    /// v0.22: immutable trust ring behind `Cap<Trust>`. Cloned into a `par`/`spawn` child
+    /// that receives the trust cap. `None`: no ring, trust ops answer `ENOSYS`.
+    trust: Option<TrustRing>,
     /// Read-only TLS policy, shared with `par` children.
     tls_cfg: Arc<TlsConfig>,
     /// tls tok -> (underlying conn tok, session)
@@ -1082,6 +1086,8 @@ struct ParFamilies {
     ui: bool,
     /// The clipboard backend behind `Cap<Clipboard>`.
     clipboard: bool,
+    /// The trust ring behind `Cap<Trust>`.
+    trust: bool,
 }
 
 impl ParFamilies {
@@ -1093,6 +1099,7 @@ impl ParFamilies {
                 ResourceId::Stdin => f.stdin = true,
                 ResourceId::Window => f.ui = true,
                 ResourceId::Clipboard => f.clipboard = true,
+                ResourceId::Trust => f.trust = true,
                 ResourceId::Pwm(_)
                 | ResourceId::I2c(_)
                 | ResourceId::Spi(_)
@@ -1113,6 +1120,7 @@ impl ParFamilies {
             || (self.periph && other.periph)
             || (self.ui && other.ui)
             || (self.clipboard && other.clipboard)
+            || (self.trust && other.trust)
     }
 }
 
@@ -1162,6 +1170,7 @@ impl OsHost {
             root_net_policy: None,
             ui: None,
             clipboard: None,
+            trust: None,
             fs_roots: BTreeMap::new(),
             open_files: BTreeMap::new(),
             listeners: BTreeMap::new(),
@@ -1208,6 +1217,12 @@ impl OsHost {
     /// not with `Cap<Window>`.
     pub fn with_clipboard(mut self, clipboard: Box<dyn ClipboardHost>) -> Self {
         self.clipboard = Some(clipboard);
+        self
+    }
+
+    /// v0.22: attach the read-only trust ring behind `Cap<Trust>`.
+    pub fn with_trust(mut self, trust: TrustRing) -> Self {
+        self.trust = Some(trust);
         self
     }
 
@@ -1923,6 +1938,64 @@ impl HostEnv for OsHost {
                 Ok(()) => (true, 0),
                 Err(err) => (false, err),
             },
+        }
+    }
+
+    fn trust_count(&mut self) -> i64 {
+        self.trust.as_ref().map(|r| r.len() as i64).unwrap_or(0)
+    }
+
+    fn trust_lookup(
+        &mut self,
+        pubkey_sha256: &[u8; 32],
+    ) -> (bool, i64, Vec<u8>, String, String, i64) {
+        let Some(ring) = &self.trust else {
+            return (false, 0, Vec::new(), String::new(), String::new(), 38);
+        };
+        match ring.lookup(pubkey_sha256) {
+            Some(e) => (
+                true,
+                i64::from(e.alg),
+                e.pubkey.clone(),
+                e.label.clone(),
+                e.roles_csv(),
+                0,
+            ),
+            None => (false, 0, Vec::new(), String::new(), String::new(), 2),
+        }
+    }
+
+    fn trust_at(&mut self, index: i64) -> (bool, i64, Vec<u8>, [u8; 32], String, String, i64) {
+        let Some(ring) = &self.trust else {
+            return (
+                false,
+                0,
+                Vec::new(),
+                [0u8; 32],
+                String::new(),
+                String::new(),
+                38,
+            );
+        };
+        match ring.at(index) {
+            Some(e) => (
+                true,
+                i64::from(e.alg),
+                e.pubkey.clone(),
+                e.pubkey_sha256,
+                e.label.clone(),
+                e.roles_csv(),
+                0,
+            ),
+            None => (
+                false,
+                0,
+                Vec::new(),
+                [0u8; 32],
+                String::new(),
+                String::new(),
+                2,
+            ),
         }
     }
 
@@ -3885,11 +3958,15 @@ impl HostEnv for OsHost {
         if fams.clipboard {
             c.clipboard = self.clipboard.take();
         }
+        if fams.trust {
+            c.trust = self.trust.clone();
+        }
         self.par_lent.kv |= fams.kv;
         self.par_lent.stdin |= fams.stdin;
         self.par_lent.periph |= fams.periph;
         self.par_lent.ui |= fams.ui;
         self.par_lent.clipboard |= fams.clipboard;
+        self.par_lent.trust |= fams.trust;
         c.par_owned = fams;
         Some(Box::new(c))
     }
@@ -3936,6 +4013,9 @@ impl HostEnv for OsHost {
         if c.par_owned.clipboard {
             self.clipboard = c.clipboard.take();
             self.par_lent.clipboard = false;
+        }
+        if c.par_owned.trust {
+            self.par_lent.trust = false;
         }
         self.gpio_levels.append(&mut c.gpio_levels);
         self.fs_roots.append(&mut c.fs_roots);

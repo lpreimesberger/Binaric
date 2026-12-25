@@ -212,6 +212,7 @@ fn run_cli() -> Result<(), String> {
         Some("fastpaths") => cmd_fastpaths(&args[2..]),
         Some("skill") => binaric::skill::run_cli(&args[2..]),
         Some("key") => cmd_key(&args[2..]),
+        Some("trust") => cmd_trust(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -262,7 +263,8 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("project", "sbom") => Some("usage: binaric project sbom [--path <binaric.json>] [-o <out.json>]"),
         ("bundle", "keygen") => Some("usage: binaric bundle keygen [--alg ml-dsa-87|ed25519] -o <prefix>"),
         ("bundle", "sign") => Some("usage: binaric bundle sign <in.bnr> --key <k.bkey.json|env:VAR|-> [-o <out.bnr>]"),
-        ("bundle", "verify") => Some("usage: binaric bundle verify <file.bnr> [--trust <file.bpub>]... [--require-signed] [--strict] [--profile <default|cnsa-2.0>]"),
+        ("bundle", "verify") => Some("usage: binaric bundle verify <file.bnr> [--trust <file.bpub>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]"),
+        ("trust", _) => Some("usage: binaric trust <add|rm|list|show> ...\n  add <key.bpub.json> --label <name> [--role author|catalog|auditor]... [--trust-dir <dir>]\n  rm <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>]\n  list [--trust-dir <dir>] [--json]\n  show <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>] [--json]"),
         ("bundle", "inspect") => Some("usage: binaric bundle inspect <file.bnr> [--graph-json] [--sexpr] [--trust <file.bpub>]..."),
         ("pkg", "search") => Some("usage: binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <cat.bpub>]... [--pure] [--effect <e>]... [--args <csv>] [--results <csv>] [--cap <c>]... [--name <pkg>] [--license <spdx>] [--author <fp>] [--limit <n>] [--tls-ca <pem>] [--json | --dep-json]"),
         ("pkg", "pin") => Some("usage: binaric pkg pin <package_or_cell> [--namespace <ns>] [--directory <url>] [--manifest <binaric.json>] [--keys-dir <dir>] [--allow-license <id>]... [--deny-license <id>]... [--tls-ca <pem>] [--config <path>] [--sync] [--store <dir>] [--json]"),
@@ -464,10 +466,10 @@ fn usage() -> String {
         "  binaric version",
         "  binaric demo",
         "  binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...",
-        "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [args...]",
+        "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--trust-dir <dir>] [--use-trust-store] [--fuel <n|unlimited>] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [args...]",
         "  binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
-        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--require-signed] [--strict] [--no-fastpath] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [grants...] [args...]",
+        "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--no-fastpath] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
         "  binaric session <new|from-demo|show|apply|apply-batch|inspect|run|help> ...",
@@ -476,6 +478,7 @@ fn usage() -> String {
         "  binaric git <init|textconv|help> ...",
         "  binaric project <check|test|build|import-dir|export-sexpr|help> ...",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
+        "  binaric trust <add|rm|list|show|help> ...",
         "  binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -1230,6 +1233,8 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
 
     let mut store_dir: Option<PathBuf> = None;
     let mut fs_root: Option<PathBuf> = None;
+    let mut trust_dir: Option<PathBuf> = None;
+    let mut use_trust_store = false;
     let mut fuel: u64 = DEFAULT_FUEL;
     let mut pos_args: Vec<std::ffi::OsString> = Vec::new();
     let mut key_flags = KeyFlags::default();
@@ -1253,6 +1258,17 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
                     .ok_or_else(|| "--fs-root requires a directory path".to_string())?;
                 fs_root = Some(PathBuf::from(dir));
                 i += 2;
+            }
+            Some("--trust-dir") => {
+                let dir = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "--trust-dir requires a directory path".to_string())?;
+                trust_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            Some("--use-trust-store") => {
+                use_trust_store = true;
+                i += 1;
             }
             Some("--fuel") => {
                 let raw = rest.get(i + 1).ok_or_else(|| {
@@ -1413,8 +1429,12 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
         );
     }
 
+    let trust_ring = load_optional_trust_ring(trust_dir.as_deref(), use_trust_store, &[])?;
     let (lines, results) = if let Some(dir) = fs_root {
         let mut host = OsHost::with_fs_root(dir).with_args(prog_args);
+        if let Some(ring) = trust_ring {
+            host = host.with_trust(ring);
+        }
         key_flags.apply(&mut host.crypto_vault)?;
         let results = match &store_opt {
             Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
@@ -1424,6 +1444,7 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
         (std::mem::take(&mut host.lines), results)
     } else {
         let mut host = RecordingHost::default().with_args(prog_args);
+        host.trust = trust_ring;
         key_flags.apply(&mut host.crypto_vault.0)?;
         let results = match &store_opt {
             Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
@@ -1455,6 +1476,7 @@ fn bundle_grant_hint(cap: &str) -> &'static str {
         "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
         "window" => "no flag: UI apps run as .bnr bundles inside binaric-ui",
         "clipboard" => "no flag: pass --allow-clipboard to binaric-ui",
+        "trust" => "--trust-dir <dir> or --use-trust-store",
         c if c.starts_with("pin:") => "--allow-pin <n>",
         c if c.starts_with("pwm:")
             || c.starts_with("i2c:")
@@ -1481,15 +1503,54 @@ fn load_trusted_keys(trust_paths: &[PathBuf]) -> Result<Vec<TrustedPubKey>, Stri
     Ok(trusted)
 }
 
+/// `--trust-dir` must exist. `--use-trust-store` treats a missing default directory as empty.
+fn load_optional_trust_ring(
+    trust_dir: Option<&Path>,
+    use_store: bool,
+    merge: &[PathBuf],
+) -> Result<Option<binaric::trust::TrustRing>, String> {
+    if trust_dir.is_none() && !use_store {
+        return Ok(None);
+    }
+    let ring = if let Some(dir) = trust_dir {
+        binaric::trust::load_trust_dir(dir)?
+    } else {
+        let dir = binaric::trust::default_trust_dir()?;
+        binaric::trust::load_trust_dir_or_empty(&dir)?
+    };
+    Ok(Some(binaric::trust::merge_bpub_files(ring, merge)?))
+}
+
+fn trusted_from_ring(ring: &binaric::trust::TrustRing) -> Vec<TrustedPubKey> {
+    ring.entries()
+        .iter()
+        .map(|e| TrustedPubKey {
+            alg: e.alg,
+            pubkey: e.pubkey.clone(),
+        })
+        .collect()
+}
+
 fn verify_bundle_trust(
     bundle: &Bundle,
     trust_paths: &[PathBuf],
     require_signed: bool,
     strict: bool,
 ) -> Result<Vec<VerifiedSignature>, String> {
+    verify_bundle_trust_extra(bundle, trust_paths, &[], require_signed, strict)
+}
+
+fn verify_bundle_trust_extra(
+    bundle: &Bundle,
+    trust_paths: &[PathBuf],
+    extra: &[TrustedPubKey],
+    require_signed: bool,
+    strict: bool,
+) -> Result<Vec<VerifiedSignature>, String> {
     // Invalid signatures are reported before a bad `--trust` file.
     reject_invalid_bundle_signatures(bundle)?;
-    let trusted = load_trusted_keys(trust_paths)?;
+    let mut trusted = load_trusted_keys(trust_paths)?;
+    trusted.extend_from_slice(extra);
     bundle.enforce_trust(&trusted, require_signed, strict)
 }
 
@@ -1530,6 +1591,8 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut trust_dir: Option<PathBuf> = None;
+    let mut use_trust_store = false;
     let mut require_signed = false;
     let mut strict = false;
     let mut fixed_clock_ms: Option<i64> = None;
@@ -1724,6 +1787,17 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
                 trust_paths.push(PathBuf::from(p));
                 i += 2;
             }
+            Some("--trust-dir") => {
+                let dir = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--trust-dir requires a directory path".to_string())?;
+                trust_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            Some("--use-trust-store") => {
+                use_trust_store = true;
+                i += 1;
+            }
             Some("--require-signed") => {
                 require_signed = true;
                 i += 1;
@@ -1785,7 +1859,12 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
     }
 
     let bundle = Bundle::from_bytes(raw).map_err(|e| e.to_string())?;
-    verify_bundle_trust(&bundle, &trust_paths, require_signed, strict)?;
+    let trust_ring = load_optional_trust_ring(trust_dir.as_deref(), use_trust_store, &trust_paths)?;
+    let extra = trust_ring
+        .as_ref()
+        .map(trusted_from_ring)
+        .unwrap_or_default();
+    verify_bundle_trust_extra(&bundle, &trust_paths, &extra, require_signed, strict)?;
     let policy = match &policy_path {
         Some(p) => {
             let policy = DevicePolicy::load(p).map_err(|e| e.to_string())?;
@@ -1858,6 +1937,9 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
     if key_flags.grants_keystore() {
         granted.insert("keystore".to_string());
     }
+    if trust_ring.is_some() {
+        granted.insert("trust".to_string());
+    }
 
     let mut missing: Vec<String> = Vec::new();
     let mut seen_missing = BTreeSet::new();
@@ -1922,6 +2004,9 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
     }
 
     let mut host = OsHost::new().with_args(prog_args);
+    if let Some(ring) = trust_ring {
+        host = host.with_trust(ring);
+    }
     key_flags.apply(&mut host.crypto_vault)?;
     host.fs_root_path = fs_root;
     host.root_net_policy = root_net_policy;
@@ -2172,9 +2257,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "env" => mask = mask.union(EffectMask::ENV),
             "ui" => mask = mask.union(EffectMask::UI),
             "clipboard" => mask = mask.union(EffectMask::CLIPBOARD),
+            "trust" => mask = mask.union(EffectMask::TRUST),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui, clipboard)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui, clipboard, trust)"
                 ))
             }
         }
@@ -2351,6 +2437,9 @@ fn format_effects_compact(effects: EffectMask) -> String {
     }
     if effects.contains(EffectMask::CLIPBOARD) {
         flags.push("clipboard");
+    }
+    if effects.contains(EffectMask::TRUST) {
+        flags.push("trust");
     }
     format!("[{}]", flags.join(" "))
 }
@@ -4020,7 +4109,7 @@ fn bundle_help() -> String {
         "      Generate a bundle signing keypair (<prefix>.bkey.json & <prefix>.bpub.json; defaults to ml-dsa-87)",
         "  sign <file.bnr> --key <file.bkey.json|env:VAR|-> [-o <out.bnr>]",
         "      Sign a .bnr bundle in place or to -o <out.bnr>",
-        "  verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed] [--strict] [--profile <default|cnsa-2.0>]",
+        "  verify <file.bnr> [--trust <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]",
         "      Verify header, hygiene, object hashes, canonical fixed points, closure, IMPORTS, SIGNATURES, and PROVENANCE",
         "  inspect <file.bnr> [--graph-json | --sexpr <name_or_hash>] [--trust <file.bpub.json>]... [--require-signed] [--strict]",
         "      Print roots/IMPORTS/metadata, canonical graph JSON schema v1, or S-expr for one subgraph",
@@ -4265,6 +4354,8 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
         Some("verify") => {
             let mut path: Option<String> = None;
             let mut trust_paths: Vec<PathBuf> = Vec::new();
+            let mut trust_dir: Option<PathBuf> = None;
+            let mut use_trust_store = false;
             let mut require_signed = false;
             let mut strict = false;
             let mut profile = CryptoProfile::Default;
@@ -4277,6 +4368,17 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                         })?;
                         trust_paths.push(PathBuf::from(p));
                         i += 2;
+                    }
+                    "--trust-dir" => {
+                        let dir = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--trust-dir requires a directory path".to_string())?;
+                        trust_dir = Some(PathBuf::from(dir));
+                        i += 2;
+                    }
+                    "--use-trust-store" => {
+                        use_trust_store = true;
+                        i += 1;
                     }
                     "--require-signed" => {
                         require_signed = true;
@@ -4308,7 +4410,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 }
             }
             let path = path.ok_or_else(|| {
-                "usage: binaric bundle verify <file.bnr> [--trust <file.bpub.json>]... [--require-signed] [--strict] [--profile <default|cnsa-2.0>]".to_string()
+                "usage: binaric bundle verify <file.bnr> [--trust <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]".to_string()
             })?;
             let p = Path::new(&path);
             if p.is_dir() {
@@ -4316,7 +4418,10 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             }
             let raw = fs::read(p).map_err(|e| format!("failed to read '{path}': {e}"))?;
             let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
-            let signers = verify_bundle_trust(&bundle, &trust_paths, require_signed, strict)?;
+            let ring = load_optional_trust_ring(trust_dir.as_deref(), use_trust_store, &[])?;
+            let extra = ring.as_ref().map(trusted_from_ring).unwrap_or_default();
+            let signers =
+                verify_bundle_trust_extra(&bundle, &trust_paths, &extra, require_signed, strict)?;
             if profile != CryptoProfile::Default {
                 let mut violations = Vec::new();
                 for root in &bundle.roots {
@@ -6148,4 +6253,260 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+fn trust_help() -> String {
+    [
+        "usage: binaric trust <subcommand> [options]",
+        "  add <key.bpub.json> --label <name> [--role author|catalog|auditor]... [--trust-dir <dir>]",
+        "      Add a public key to the read-only trust keyring (default role: author)",
+        "  rm <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>]",
+        "      Remove one trusted key; an ambiguous prefix is refused",
+        "  list [--trust-dir <dir>] [--json]",
+        "  show <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>] [--json]",
+        "",
+        "The default directory is $BINARIC_TRUST_DIR, else $XDG_CONFIG_HOME/binaric/trust, else ~/.config/binaric/trust.",
+        "Guest programs only read the ring through (cap trust); this command is the only writer.",
+    ]
+    .join("\n")
+}
+
+fn cmd_trust(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str);
+    if matches!(sub, None | Some("help" | "--help" | "-h")) {
+        println!("{}", trust_help());
+        return Ok(());
+    }
+    match sub {
+        Some("add") => trust_add(&args[1..]),
+        Some("rm") => trust_rm(&args[1..]),
+        Some("list") => trust_list(&args[1..]),
+        Some("show") => trust_show(&args[1..]),
+        Some(other) => Err(format!(
+            "unknown trust subcommand '{other}'\n\n{}",
+            trust_help()
+        )),
+        None => Ok(()),
+    }
+}
+
+fn trust_dir_flag(
+    args: &[String],
+    i: &mut usize,
+    dir: &mut Option<PathBuf>,
+) -> Result<bool, String> {
+    if args[*i] == "--trust-dir" {
+        let p = args
+            .get(*i + 1)
+            .ok_or_else(|| "--trust-dir requires a directory path".to_string())?;
+        *dir = Some(PathBuf::from(p));
+        *i += 2;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn resolve_trust_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    match explicit {
+        Some(dir) => Ok(dir),
+        None => binaric::trust::default_trust_dir(),
+    }
+}
+
+fn trust_add(args: &[String]) -> Result<(), String> {
+    let mut path: Option<&String> = None;
+    let mut label: Option<String> = None;
+    let mut roles: Vec<String> = Vec::new();
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if trust_dir_flag(args, &mut i, &mut dir)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--label" => {
+                label = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--label requires a name".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--role" => {
+                roles.push(
+                    args.get(i + 1)
+                        .ok_or_else(|| "--role requires author, catalog, or auditor".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for trust add"));
+            }
+            _ if path.is_none() => {
+                path = Some(&args[i]);
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for trust add")),
+        }
+    }
+    let path = path.ok_or_else(|| {
+        "usage: binaric trust add <key.bpub.json> --label <name> [--role author|catalog|auditor]... [--trust-dir <dir>]".to_string()
+    })?;
+    let label = label.ok_or_else(|| "trust add requires --label <name>".to_string())?;
+    let entry = binaric::trust::entry_for_add(Path::new(path), &label, roles)?;
+    let dir = resolve_trust_dir(dir)?;
+    let ring = binaric::trust::load_trust_dir_or_empty(&dir)?;
+    if ring.lookup(&entry.pubkey_sha256).is_some() {
+        return Err(format!(
+            "trusted key {} is already in {}",
+            entry.fingerprint_hex(),
+            dir.display()
+        ));
+    }
+    let written = binaric::trust::write_trust_entry(&dir, &entry)?;
+    println!("{}", written.display());
+    Ok(())
+}
+
+fn trust_rm(args: &[String]) -> Result<(), String> {
+    let mut prefix: Option<&String> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if trust_dir_flag(args, &mut i, &mut dir)? {
+            continue;
+        }
+        if args[i].starts_with('-') {
+            return Err(format!("unknown option '{}' for trust rm", args[i]));
+        }
+        if prefix.is_some() {
+            return Err(format!("unexpected argument '{}' for trust rm", args[i]));
+        }
+        prefix = Some(&args[i]);
+        i += 1;
+    }
+    let prefix = prefix.ok_or_else(|| {
+        "usage: binaric trust rm <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>]".to_string()
+    })?;
+    let dir = resolve_trust_dir(dir)?;
+    let ring = binaric::trust::load_trust_dir(&dir)?;
+    let entry = binaric::trust::find_unique_prefix(&ring, prefix)?.clone();
+    binaric::trust::remove_trust_entry(&dir, &entry)?;
+    println!("{}", entry.fingerprint_hex());
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct TrustJson {
+    alg: String,
+    alg_id: u16,
+    pubkey_hex: String,
+    pubkey_sha256: String,
+    label: String,
+    roles: Vec<String>,
+}
+
+fn trust_json(entry: &binaric::trust::TrustEntry) -> TrustJson {
+    TrustJson {
+        alg: binaric_crypto_rt::alg_name(entry.alg)
+            .unwrap_or("unknown")
+            .to_string(),
+        alg_id: entry.alg,
+        pubkey_hex: binaric::bundle::encode_hex_bytes(&entry.pubkey),
+        pubkey_sha256: entry.fingerprint_hex(),
+        label: entry.label.clone(),
+        roles: entry.roles.clone(),
+    }
+}
+
+fn trust_list(args: &[String]) -> Result<(), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        if trust_dir_flag(args, &mut i, &mut dir)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for trust list")),
+        }
+    }
+    let dir = resolve_trust_dir(dir)?;
+    let ring = binaric::trust::load_trust_dir_or_empty(&dir)?;
+    if json {
+        let rows: Vec<TrustJson> = ring.entries().iter().map(trust_json).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+        );
+    } else {
+        for entry in ring.entries() {
+            println!(
+                "{}  {}  {}  {}",
+                entry.fingerprint_hex(),
+                binaric_crypto_rt::alg_name(entry.alg).unwrap_or("unknown"),
+                entry.label,
+                entry.roles_csv()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn trust_show(args: &[String]) -> Result<(), String> {
+    let mut prefix: Option<&String> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        if trust_dir_flag(args, &mut i, &mut dir)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for trust show"));
+            }
+            _ if prefix.is_none() => {
+                prefix = Some(&args[i]);
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}' for trust show")),
+        }
+    }
+    let prefix = prefix.ok_or_else(|| {
+        "usage: binaric trust show <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>] [--json]"
+            .to_string()
+    })?;
+    let dir = resolve_trust_dir(dir)?;
+    let ring = binaric::trust::load_trust_dir(&dir)?;
+    let entry = binaric::trust::find_unique_prefix(&ring, prefix)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&trust_json(entry)).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("pubkey_sha256: {}", entry.fingerprint_hex());
+        println!(
+            "alg: {}",
+            binaric_crypto_rt::alg_name(entry.alg).unwrap_or("unknown")
+        );
+        println!("label: {}", entry.label);
+        println!("roles: {}", entry.roles_csv());
+        println!(
+            "pubkey_hex: {}",
+            binaric::bundle::encode_hex_bytes(&entry.pubkey)
+        );
+    }
+    Ok(())
 }

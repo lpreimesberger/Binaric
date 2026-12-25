@@ -114,6 +114,7 @@ fn to_embed_res(r: &ResourceId) -> EmbedRes {
         ResourceId::KeyStore => EmbedRes::KeyStore,
         ResourceId::Window => EmbedRes::Window,
         ResourceId::Clipboard => EmbedRes::Clipboard,
+        ResourceId::Trust => EmbedRes::Trust,
         ResourceId::KeyRng => EmbedRes::KeyRng,
         ResourceId::Key(alg) => EmbedRes::Key(match alg {
             KeyAlg::MlDsa87 => EmbedKeyAlg::MlDsa87,
@@ -441,8 +442,8 @@ const ALGS: [(&str, KeyAlg); 8] = [
 fn registry_names_ids_laws_effects_and_wire_ops() {
     assert_eq!(HASH_FORMAT_VERSION, 3, "HASH_FORMAT_VERSION must not move");
     assert_eq!(V019B_BEDROCKS.len(), 16);
-    // v0.20a (7), v0.21a (5), v0.21b (6) and v0.21c (2) follow the v0.19b block.
-    let v19b_end = BedrockId::ALL.len() - 20;
+    // v0.20a (7), v0.21a (5), v0.21b (6), v0.21c (2) and v0.22 (4) follow the v0.19b block.
+    let v19b_end = BedrockId::ALL.len() - 24;
     let tail = &BedrockId::ALL[v19b_end - 16..v19b_end];
     assert_eq!(tail, &V019B_BEDROCKS[..]);
     assert_eq!(
@@ -490,7 +491,7 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     }
     assert_eq!(BedrockExtOp::from_u8(178).map(|o| o as u8), Some(178));
     // 179..=185 are v0.20a (phase37).
-    assert!(BedrockExtOp::from_u8(199).is_none());
+    assert!(BedrockExtOp::from_u8(203).is_none());
     // The cap: wire 28, S-expr `(cap keystore)`, linear, never defaulted.
     assert_eq!(ResourceId::KeyStore.name(), "keystore");
     assert_eq!(ResourceId::KeyStore.wire_repr(), CapWire::Simple(28));

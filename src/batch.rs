@@ -822,6 +822,7 @@ fn parse_effect_list(tokens: &[Tok], pos: &mut usize) -> Result<EffectMask, Stri
                     "env" => mask = mask.union(EffectMask::ENV),
                     "ui" => mask = mask.union(EffectMask::UI),
                     "clipboard" => mask = mask.union(EffectMask::CLIPBOARD),
+                    "trust" => mask = mask.union(EffectMask::TRUST),
                     other => return Err(format!("unknown effect '{other}'")),
                 }
             }

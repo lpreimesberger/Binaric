@@ -87,6 +87,7 @@ const EFFECTS: &[(EffectMask, &str)] = &[
     (EffectMask::ENV, "env"),
     (EffectMask::UI, "ui"),
     (EffectMask::CLIPBOARD, "clipboard"),
+    (EffectMask::TRUST, "trust"),
 ];
 
 pub fn usage() -> String {
@@ -519,6 +520,12 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         );
     }
 
+    if allowed(EffectMask::TRUST, filter) {
+        out.push_str(
+            "Trust (`(cap trust)`, effect `trust`): a read-only linear capability over the user's trusted public keys. `trust_count` returns the cap and an `i64` count (`0` when the ring is empty or the host has none). `trust_lookup(cap trust, pubkey_sha256 bytes)` returns `(cap trust) (bool found) (i64 alg) (bytes pubkey) (str label) (str roles) (i64 err)`; the digest must be 32 bytes (`22` otherwise), a missing key is `2`, and a host with no ring is `38`. `trust_at(cap trust, index)` walks entries sorted by `pubkey_sha256` and also returns the 32-byte digest; a bad index is `2`. `alg` is `1` (Ed25519) or `2` (ML-DSA-87). `roles` is a comma-separated sorted list. Nothing in the language adds or removes a key. `verify_mldsa87_ctx(pk, msg, ctx, sig)` verifies ML-DSA-87 under a caller context and returns `false` when `ctx` is longer than 255 bytes; `sign_mldsa87` stays pinned to `binaric-crypto-v1`.\n\n",
+        );
+    }
+
     if allowed(EffectMask::HW, filter) {
         out.push_str("## Peripheral\n\n");
         out.push_str("| contract | name | cap | in | out | effects | cap law |\n| --- | --- | --- | --- | --- | --- | --- |\n");
@@ -832,6 +839,7 @@ fn cover_resources(r: ResourceId) {
         | ResourceId::KeyStore
         | ResourceId::Window
         | ResourceId::Clipboard
+        | ResourceId::Trust
         | ResourceId::Key(_)
         | ResourceId::Pin(_)
         | ResourceId::Pwm(_)

@@ -107,10 +107,10 @@ u16     ::=
 
 # ---- Effects, types, resources ----
 
-effects ::= "[" (effect (" " effect){0,14})? "]"
+effects ::= "[" (effect (" " effect){0,15})? "]"
 effect ::=
   "io" | "kv" | "secret" | "clock" | "http" | "fs" | "net" | "crypto" | "hw" | "raw" | "sched" |
-  "proc" | "env" | "ui" | "clipboard"
+  "proc" | "env" | "ui" | "clipboard" | "trust"
 
 types   ::= "(" (type (gap type)*)? close
 type    ::= "i64" | "bool" | "str" | "bytes" | "buf" | "(cap " resource ")" | sum
@@ -123,7 +123,7 @@ resource-unit ::=
   "stdout" | "kv" | "secret" | "clock" | "http" | "mono" | "stdin" | "stderr" | "log" | "fs_root" |
   "file" | "dns" | "net" | "net_scoped" | "conn" | "listener" | "public_rng" | "key_rng" |
   "nonce_counter" | "ota" | "tls" | "sched" | "tx" | "rx" | "env" | "proc" | "child" | "args" |
-  "keystore" | "window" | "clipboard" | "key:ml_dsa_87" | "key:ed25519" | "key:aes_256_gcm" | "key:hmac_sha256" |
+  "keystore" | "window" | "clipboard" | "trust" | "key:ml_dsa_87" | "key:ed25519" | "key:aes_256_gcm" | "key:hmac_sha256" |
   "key:hmac_sha384" | "key:hmac_sha512" | "key:ml_kem_1024" | "key:kdf_secret" | "key:ecdsa_p384" |
   "tx:conn" | "tx:listener" | "tx:file" | "tx:child" | "tx:tx" | "tx:rx" | "rx:conn" |
   "rx:listener" | "rx:file" | "rx:child" | "rx:tx" | "rx:rx"
@@ -237,7 +237,8 @@ bedrock-1 ::=
   "key_destroy_kdf_secret/2" | "key_release_ml_dsa_87/2" | "key_release_ed25519/2" |
   "key_release_aes_256_gcm/2" | "key_release_hmac_sha256/2" | "key_release_hmac_sha384/2" |
   "key_release_hmac_sha512/2" | "key_release_ml_kem_1024/2" | "key_release_kdf_secret/2" |
-  "keygen_ecdsa_p384" | "key_destroy_ecdsa_p384/2" | "key_release_ecdsa_p384/2" | "clipboard_get"
+  "keygen_ecdsa_p384" | "key_destroy_ecdsa_p384/2" | "key_release_ecdsa_p384/2" | "clipboard_get" |
+  "trust_count"
 
 bedrock-2 ::=
   "stdout_write" | "kv_get" | "secret_get" | "kv_lookup" | "sleep_ms" | "stream_write" |
@@ -250,7 +251,8 @@ bedrock-2 ::=
   "key_open_ml_dsa_87" | "key_open_ed25519" | "key_open_aes_256_gcm" | "key_open_hmac_sha256" |
   "key_open_hmac_sha384" | "key_open_hmac_sha512" | "key_open_ml_kem_1024" | "key_open_kdf_secret" |
   "sign_ecdsa_p384" | "key_open_ecdsa_p384" | "ui_set_title" | "ui_present" | "ui_poll_event" |
-  "ui_image_stat" | "ui_image_encode_png" | "ui_image_free" | "clipboard_set"
+  "ui_image_stat" | "ui_image_encode_png" | "ui_image_free" | "clipboard_set" |
+  "trust_lookup" | "trust_at"
 
 bedrock-3 ::=
   "kv_put" | "http_respond" | "secret_eq" | "trace_emit" | "fs_open" | "fs_rename" | "net_connect" |
@@ -264,7 +266,7 @@ bedrock-3 ::=
 
 bedrock-4 ::=
   "udp_send" | "aead_seal_aes256gcm" | "proc_spawn" | "chan_send_after" | "ui_image_load" |
-  "ui_image_create"
+  "ui_image_create" | "verify_mldsa87_ctx"
 
 bedrock-5 ::=
   "udp_recv" | "ui_measure_text"

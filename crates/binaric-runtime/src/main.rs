@@ -19,7 +19,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use binaric::bundle::{is_bundle_bytes, load_pubkey_file, Bundle, VerifiedSignature};
+use binaric::bundle::{
+    is_bundle_bytes, load_pubkey_file, Bundle, TrustedPubKey, VerifiedSignature,
+};
 use binaric::bytecode::{compile_to_bytecode, vm_exec_with_fastpath};
 use binaric::cloud::{enforce_crypto_profile, serve_http, CloudEngine, CryptoProfile, ServeConfig};
 use binaric::device::DevicePolicy;
@@ -137,6 +139,8 @@ fn help() -> String {
         "        --policy <device.json>    Enforce a device policy",
         "        --ota-stage <out.bnr>     Stage an accepted OTA update",
         "        --trust <key.bpub.json>   Trust a bundle signing public key (repeatable)",
+        "        --trust-dir <dir>         Grant (cap trust) from this keyring directory",
+        "        --use-trust-store         Grant (cap trust) from the default user trust directory",
         "        --require-signed          Reject unsigned or unverified bundles",
         "        --strict                  Require valid outer signature AND verified (trusted if --trust given) package provenance",
         "        --clock-ms <ms>           Pin the monotonic/clock time",
@@ -213,13 +217,41 @@ fn grant_hint(cap: &str) -> &'static str {
         "keystore" => "--key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore",
         "window" => "no flag: UI apps run as .bnr bundles inside binaric-ui",
         "clipboard" => "no flag: pass --allow-clipboard to binaric-ui",
+        "trust" => "--trust-dir <dir> or --use-trust-store",
         _ => "(no grant flag supported in this runtime)",
     }
+}
+
+fn load_runtime_trust_ring(
+    trust_dir: Option<&Path>,
+    use_store: bool,
+    merge: &[PathBuf],
+) -> Result<Option<binaric::trust::TrustRing>, String> {
+    if trust_dir.is_none() && !use_store {
+        return Ok(None);
+    }
+    let ring = if let Some(dir) = trust_dir {
+        binaric::trust::load_trust_dir(dir)?
+    } else {
+        let dir = binaric::trust::default_trust_dir()?;
+        binaric::trust::load_trust_dir_or_empty(&dir)?
+    };
+    Ok(Some(binaric::trust::merge_bpub_files(ring, merge)?))
 }
 
 fn verify_bundle_trust(
     bundle: &Bundle,
     trust_paths: &[PathBuf],
+    require_signed: bool,
+    strict: bool,
+) -> Result<Vec<VerifiedSignature>, String> {
+    verify_bundle_trust_extra(bundle, trust_paths, &[], require_signed, strict)
+}
+
+fn verify_bundle_trust_extra(
+    bundle: &Bundle,
+    trust_paths: &[PathBuf],
+    extra: &[TrustedPubKey],
     require_signed: bool,
     strict: bool,
 ) -> Result<Vec<VerifiedSignature>, String> {
@@ -235,12 +267,13 @@ fn verify_bundle_trust(
                 .to_string(),
         );
     }
-    if !trust_paths.is_empty() || require_signed || strict {
-        let mut trusted = Vec::with_capacity(trust_paths.len());
+    if !trust_paths.is_empty() || !extra.is_empty() || require_signed || strict {
+        let mut trusted = Vec::with_capacity(trust_paths.len() + extra.len());
         for p in trust_paths {
             let pk = load_pubkey_file(p).map_err(|e| e.to_string())?;
             trusted.push(pk.to_trusted().map_err(|e| e.to_string())?);
         }
+        trusted.extend_from_slice(extra);
         let matched = bundle
             .verify_against_trusted(&trusted)
             .map_err(|e| e.to_string())?;
@@ -298,9 +331,10 @@ fn parse_effect_flag(raw: &str) -> Result<EffectMask, String> {
             "env" => mask = mask.union(EffectMask::ENV),
             "ui" => mask = mask.union(EffectMask::UI),
             "clipboard" => mask = mask.union(EffectMask::CLIPBOARD),
+            "trust" => mask = mask.union(EffectMask::TRUST),
             other => {
                 return Err(format!(
-                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui, clipboard)"
+                    "unknown effect flag '{other}' (expected pure, io, kv, secret, clock, http, fs, net, crypto, hw, raw, sched, proc, env, ui, clipboard, trust)"
                 ))
             }
         }
@@ -422,6 +456,8 @@ fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut policy_path: Option<PathBuf> = None;
     let mut ota_stage: Option<PathBuf> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut trust_dir: Option<PathBuf> = None;
+    let mut use_trust_store = false;
     let mut require_signed = false;
     let mut strict = false;
     let mut fixed_clock_ms: Option<i64> = None;
@@ -530,6 +566,13 @@ fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
             Some("--trust") => {
                 trust_paths.push(PathBuf::from(take_value_os(args, &mut i, "--trust")?))
             }
+            Some("--trust-dir") => {
+                trust_dir = Some(PathBuf::from(take_value_os(args, &mut i, "--trust-dir")?))
+            }
+            Some("--use-trust-store") => {
+                use_trust_store = true;
+                i += 1;
+            }
             Some("--require-signed") => {
                 require_signed = true;
                 i += 1;
@@ -577,7 +620,20 @@ fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     }
 
     let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
-    let _ = verify_bundle_trust(&bundle, &trust_paths, require_signed, strict)?;
+    let trust_ring = load_runtime_trust_ring(trust_dir.as_deref(), use_trust_store, &trust_paths)?;
+    let extra = trust_ring
+        .as_ref()
+        .map(|ring| {
+            ring.entries()
+                .iter()
+                .map(|e| TrustedPubKey {
+                    alg: e.alg,
+                    pubkey: e.pubkey.clone(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let _ = verify_bundle_trust_extra(&bundle, &trust_paths, &extra, require_signed, strict)?;
 
     let policy = match &policy_path {
         Some(p) => {
@@ -648,6 +704,9 @@ fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     if key_flags.grants_keystore() {
         granted.insert("keystore".to_string());
     }
+    if trust_ring.is_some() {
+        granted.insert("trust".to_string());
+    }
 
     let mut missing: Vec<String> = Vec::new();
     let mut seen_missing = BTreeSet::new();
@@ -712,6 +771,9 @@ fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     }
 
     let mut host = OsHost::new().with_args(prog_args);
+    if let Some(ring) = trust_ring {
+        host = host.with_trust(ring);
+    }
     key_flags.apply(&mut host.crypto_vault)?;
     host.fs_root_path = fs_root;
     host.root_net_policy = root_net_policy;

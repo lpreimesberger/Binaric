@@ -654,6 +654,13 @@ pub trait HostEnv {
     fn crypto_verify_mldsa87(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         mldsa87_verify(pk, msg, sig, RUNTIME_CRYPTO_CTX)
     }
+    /// v0.22: ML-DSA-87 verify with a caller context. `ctx.len() > 255` is `false`.
+    fn crypto_verify_mldsa87_ctx(&mut self, pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+        if ctx.len() > 255 {
+            return false;
+        }
+        mldsa87_verify(pk, msg, sig, ctx)
+    }
     fn crypto_keygen_ed25519(&mut self, _rng_tok: u64, _new_tok: u64) -> (bool, Vec<u8>, i64) {
         (false, Vec::new(), 38)
     }
@@ -821,6 +828,30 @@ pub trait HostEnv {
     /// `clipboard_set`: `(ok, errno)`.
     fn clipboard_set(&mut self, _text: &str) -> (bool, i64) {
         (false, 38)
+    }
+    // ---- v0.22 trust (`Cap<Trust>`). Defaults: this host has no trust ring.
+    /// Number of loaded trust entries. `0` when the host has no ring.
+    fn trust_count(&mut self) -> i64 {
+        0
+    }
+    /// `(found, alg, pubkey, label, roles, errno)`. Default `ENOSYS`.
+    fn trust_lookup(
+        &mut self,
+        _pubkey_sha256: &[u8; 32],
+    ) -> (bool, i64, Vec<u8>, String, String, i64) {
+        (false, 0, Vec::new(), String::new(), String::new(), 38)
+    }
+    /// `(found, alg, pubkey, pubkey_sha256, label, roles, errno)`. Default `ENOSYS`.
+    fn trust_at(&mut self, _index: i64) -> (bool, i64, Vec<u8>, [u8; 32], String, String, i64) {
+        (
+            false,
+            0,
+            Vec::new(),
+            [0u8; 32],
+            String::new(),
+            String::new(),
+            38,
+        )
     }
     /// v0.19b `key_open_<alg>`: opens the configured slot `slot` as algorithm `alg` into the
     /// new handle `new_tok`; `(ok, public key (asymmetric algs, else empty), errno)`. Errno per
@@ -2038,6 +2069,8 @@ pub struct RecordingHost {
     pub ui: RecordingUi,
     /// v0.21c: scripted clipboard text. `None` is an empty clipboard (`ENOENT`).
     pub clipboard: Option<String>,
+    /// v0.22: scripted trust ring. `None` means this host has no trust ring (`ENOSYS`).
+    pub trust: Option<crate::trust::TrustRing>,
 }
 
 /// `RecordingHost`'s window: a script of events and a log of what the program did.
@@ -3534,6 +3567,64 @@ impl HostEnv for RecordingHost {
     fn clipboard_set(&mut self, text: &str) -> (bool, i64) {
         self.clipboard = Some(text.to_string());
         (true, 0)
+    }
+
+    fn trust_count(&mut self) -> i64 {
+        self.trust.as_ref().map(|r| r.len() as i64).unwrap_or(0)
+    }
+
+    fn trust_lookup(
+        &mut self,
+        pubkey_sha256: &[u8; 32],
+    ) -> (bool, i64, Vec<u8>, String, String, i64) {
+        let Some(ring) = &self.trust else {
+            return (false, 0, Vec::new(), String::new(), String::new(), 38);
+        };
+        match ring.lookup(pubkey_sha256) {
+            Some(e) => (
+                true,
+                i64::from(e.alg),
+                e.pubkey.clone(),
+                e.label.clone(),
+                e.roles_csv(),
+                0,
+            ),
+            None => (false, 0, Vec::new(), String::new(), String::new(), 2),
+        }
+    }
+
+    fn trust_at(&mut self, index: i64) -> (bool, i64, Vec<u8>, [u8; 32], String, String, i64) {
+        let Some(ring) = &self.trust else {
+            return (
+                false,
+                0,
+                Vec::new(),
+                [0u8; 32],
+                String::new(),
+                String::new(),
+                38,
+            );
+        };
+        match ring.at(index) {
+            Some(e) => (
+                true,
+                i64::from(e.alg),
+                e.pubkey.clone(),
+                e.pubkey_sha256,
+                e.label.clone(),
+                e.roles_csv(),
+                0,
+            ),
+            None => (
+                false,
+                0,
+                Vec::new(),
+                [0u8; 32],
+                String::new(),
+                String::new(),
+                2,
+            ),
+        }
     }
 
     fn ui_poll_event(&mut self, timeout_ms: i64) -> UiEvent {
@@ -7187,6 +7278,20 @@ fn eval_bedrock_call(
             let sig = extract_bytes(&inputs[2], "VerifyMlDsa87", 2)?;
             Ok(vec![Value::Bool(host.crypto_verify_mldsa87(pk, msg, sig))])
         }
+        BedrockId::VerifyMlDsa87Ctx => {
+            if inputs.len() != 4 {
+                return Err(InterpError::RuntimeError(
+                    "VerifyMlDsa87Ctx expected 4 inputs".into(),
+                ));
+            }
+            let pk = extract_bytes(&inputs[0], "VerifyMlDsa87Ctx", 0)?;
+            let msg = extract_bytes(&inputs[1], "VerifyMlDsa87Ctx", 1)?;
+            let ctx = extract_bytes(&inputs[2], "VerifyMlDsa87Ctx", 2)?;
+            let sig = extract_bytes(&inputs[3], "VerifyMlDsa87Ctx", 3)?;
+            Ok(vec![Value::Bool(
+                host.crypto_verify_mldsa87_ctx(pk, msg, ctx, sig),
+            )])
+        }
         BedrockId::KeyDestroyMlDsa87 => eval_destroy_bedrock(
             ResourceId::Key(KeyAlg::MlDsa87),
             "KeyDestroyMlDsa87",
@@ -7444,6 +7549,86 @@ fn eval_bedrock_call(
         BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
             eval_clipboard_bedrock(id, inputs, host, tracker)
         }
+        BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
+            eval_trust_bedrock(id, inputs, host, tracker)
+        }
+    }
+}
+
+/// v0.22 trust bedrocks, shared by the interpreter and the BIRC VM.
+/// `trust_lookup` rejects a digest that is not 32 bytes with `EINVAL` before the host is called.
+pub fn eval_trust_bedrock(
+    id: BedrockId,
+    inputs: &[Value],
+    host: &mut dyn HostEnv,
+    tracker: &mut TokenTracker,
+) -> Result<Vec<Value>, InterpError> {
+    let name = id.name();
+    let want = id.input_types().len();
+    if inputs.len() != want {
+        return Err(InterpError::RuntimeError(format!(
+            "{name} expected {want} inputs, got {}",
+            inputs.len()
+        )));
+    }
+    let token_id = extract_cap(&inputs[0], ResourceId::Trust, name)?;
+    tracker.require_live(ResourceId::Trust, token_id)?;
+    let cap = Value::Cap {
+        resource: ResourceId::Trust,
+        token_id,
+    };
+    match id {
+        BedrockId::TrustCount => Ok(vec![cap, Value::I64(host.trust_count())]),
+        BedrockId::TrustLookup => {
+            let digest = extract_bytes(&inputs[1], name, 1)?;
+            if digest.len() != 32 {
+                return Ok(vec![
+                    cap,
+                    Value::Bool(false),
+                    Value::I64(0),
+                    Value::Bytes(Vec::<u8>::new().into()),
+                    Value::Str(String::new().into()),
+                    Value::Str(String::new().into()),
+                    Value::I64(22),
+                ]);
+            }
+            let mut fp = [0u8; 32];
+            fp.copy_from_slice(digest);
+            let (found, alg, pk, label, roles, err) = host.trust_lookup(&fp);
+            Ok(vec![
+                cap,
+                Value::Bool(found),
+                Value::I64(alg),
+                Value::Bytes(pk.into()),
+                Value::Str(label.into()),
+                Value::Str(roles.into()),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::TrustAt => {
+            let index = match &inputs[1] {
+                Value::I64(v) => *v,
+                other => {
+                    return Err(InterpError::RuntimeError(format!(
+                        "{name}: input 1 must be i64, got {other:?}"
+                    )))
+                }
+            };
+            let (found, alg, pk, fp, label, roles, err) = host.trust_at(index);
+            Ok(vec![
+                cap,
+                Value::Bool(found),
+                Value::I64(alg),
+                Value::Bytes(pk.into()),
+                Value::Bytes(fp.to_vec().into()),
+                Value::Str(label.into()),
+                Value::Str(roles.into()),
+                Value::I64(err),
+            ])
+        }
+        _ => Err(InterpError::RuntimeError(format!(
+            "{name} is not a trust bedrock"
+        ))),
     }
 }
 

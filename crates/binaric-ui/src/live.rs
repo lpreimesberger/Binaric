@@ -220,11 +220,11 @@ pub fn window_title(title: &str) -> String {
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
-    window_title_for(&title, false, false)
+    window_title_for(&title, false, false, false)
 }
 
-/// As [`window_title`], naming `fs_root` when that grant is present.
-pub fn window_title_for(title: &str, fs_root: bool, clipboard: bool) -> String {
+/// As [`window_title`], naming `fs_root`, `clipboard` and `trust` when those grants are present.
+pub fn window_title_for(title: &str, fs_root: bool, clipboard: bool, trust: bool) -> String {
     let title: String = title
         .chars()
         .filter(|c| !c.is_control())
@@ -236,6 +236,9 @@ pub fn window_title_for(title: &str, fs_root: bool, clipboard: bool) -> String {
     }
     if clipboard {
         caps.push_str(" clipboard");
+    }
+    if trust {
+        caps.push_str(" trust");
     }
     format!("[binaric-ui caps={caps}] {title}")
 }
@@ -356,6 +359,7 @@ struct Shell {
     title: String,
     fs_root: bool,
     clipboard: bool,
+    trust: bool,
     initial_size: (u32, u32),
     pending: Option<Pending>,
     shared: Arc<Shared>,
@@ -443,7 +447,7 @@ impl ApplicationHandler<Wake> for Shell {
         if self.surface.is_some() || self.close_deadline.is_some() {
             return;
         }
-        let title = window_title_for(&self.title, self.fs_root, self.clipboard);
+        let title = window_title_for(&self.title, self.fs_root, self.clipboard, self.trust);
         match Surface::open(event_loop, &title, self.initial_size) {
             Ok(surface) => {
                 let (w, h, scale) = surface.size();
@@ -464,8 +468,12 @@ impl ApplicationHandler<Wake> for Shell {
             Wake::Mail => {
                 let mail = std::mem::take(&mut *lock(&self.shared.mailbox));
                 if let (Some(title), Some(s)) = (mail.title, &self.surface) {
-                    s.window
-                        .set_title(&window_title_for(&title, self.fs_root, self.clipboard));
+                    s.window.set_title(&window_title_for(
+                        &title,
+                        self.fs_root,
+                        self.clipboard,
+                        self.trust,
+                    ));
                 }
                 if let Some(frame) = mail.frame {
                     self.frame = frame;
@@ -611,10 +619,12 @@ pub fn run(
     });
     let fs_root = app.fs_granted();
     let clipboard = app.clipboard_granted();
+    let trust = app.trust_granted();
     let mut shell = Shell {
         title,
         fs_root,
         clipboard,
+        trust,
         initial_size: size,
         pending: Some(Pending {
             app,

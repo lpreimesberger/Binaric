@@ -1101,3 +1101,15 @@ Ops 191..=196, appended after `V021A_BEDROCKS`, all `CapLaw::Preserve` on `Cap<W
 ## v0.21c additive bedrocks: capability-safe clipboard
 
 `(cap clipboard)` (wire 30), effect `clipboard` (bit 14), ops 197..=198, appended after `V021B_BEDROCKS`, both `CapLaw::Preserve`: `binaric.ui.clipboard_get/1` and `binaric.ui.clipboard_set/1`. The clipboard is a separate capability from `(cap window)`. Text is limited to 1 MiB. Details are in `UI_BEDROCK_v0.21.md` section 10. `HASH_FORMAT_VERSION` stays 3.
+
+## v0.22 additive bedrocks: domain-separated ML-DSA-87 verify and a read-only trust keyring
+
+`verify_mldsa87_ctx` is wire op 199, contract `binaric.crypto.verify_mldsa87_ctx/1`, appended in `V022_BEDROCKS` after `V021C_BEDROCKS`. Inputs are `bytes pk`, `bytes msg`, `bytes ctx`, `bytes sig`; the output is `bool`. The law is `CapLaw::Preserve` and the effect is `crypto`. The op is allowed under `--profile cnsa-2.0`. A context longer than 255 bytes, or an invalid public key or signature, returns `false`. Otherwise the host calls `mldsa87_verify` with the caller context. `sign_mldsa87` stays pinned to `binaric-crypto-v1`, so a guest cannot mint a bundle or package signature.
+
+`(cap trust)` is wire 31, effect `trust` (bit 15). It is linear and is never minted or destroyed by a bedrock. Ops 200..=202 are `CapLaw::Preserve` and are unaffected by `--profile cnsa-2.0`:
+
+* `trust_count` / `binaric.trust.count/1`: `(cap trust)` -> `(cap trust)`, `i64` count. The count is 0 when the ring is empty or the host has none.
+* `trust_lookup` / `binaric.trust.lookup/1`: `(cap trust)`, `bytes pubkey_sha256` -> `(cap trust)`, `bool found`, `i64 alg`, `bytes pubkey`, `str label`, `str roles`, `i64 err`. A digest that is not 32 bytes returns `EINVAL` (22) even when the host has no ring. No ring is `ENOSYS` (38). A miss is `ENOENT` (2). A hit returns alg `1` (Ed25519) or `2` (ML-DSA-87) and a comma-separated sorted role list.
+* `trust_at` / `binaric.trust.at/1`: `(cap trust)`, `i64 index` -> the same fields plus the 32-byte `pubkey_sha256`. Entries are sorted by that digest. No ring is `ENOSYS`. A negative or out-of-range index is `ENOENT`.
+
+Nothing in the language adds or removes a key. `binaric trust` is the only writer. `HASH_FORMAT_VERSION` stays 3.

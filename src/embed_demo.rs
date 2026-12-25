@@ -306,6 +306,7 @@ fn embed_res_to_std_shallow(r: binaric_embed::ResourceId) -> ResourceId {
         binaric_embed::ResourceId::KeyStore => ResourceId::KeyStore,
         binaric_embed::ResourceId::Window => ResourceId::Window,
         binaric_embed::ResourceId::Clipboard => ResourceId::Clipboard,
+        binaric_embed::ResourceId::Trust => ResourceId::Trust,
         binaric_embed::ResourceId::Key(alg) => ResourceId::Key(match alg {
             binaric_embed::KeyAlg::MlDsa87 => crate::ir::KeyAlg::MlDsa87,
             binaric_embed::KeyAlg::Ed25519 => crate::ir::KeyAlg::Ed25519,

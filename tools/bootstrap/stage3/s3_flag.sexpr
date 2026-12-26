@@ -1,0 +1,16 @@
+; Read or write one flag byte. %mode 0 reads, 1 writes %v.
+(program [] ((%st buf) (%i i64) (%mode i64) (%v i64)) -> (buf i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%write (prim eq %mode %one))
+  ((%st2 %out)
+    (if %write
+      (then
+        (%raw (prim bytes_of_u8 %v))
+        ((%stw %wrote) (prim buf_write %st %i %raw))
+        (results %stw %v))
+      (else
+        ((%str %rok %raw) (prim buf_read %st %i %one))
+        ((%aok %byte) (prim bytes_at %raw %zero))
+        (results %str %byte))))
+  (results %st2 %out))

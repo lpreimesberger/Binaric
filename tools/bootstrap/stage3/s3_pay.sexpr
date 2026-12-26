@@ -1,0 +1,11 @@
+; Syntax payload of node %ni, without the kind byte.
+(program [] ((%blob bytes) (%nodes bytes) (%ni i64)) -> (bytes)
+  (%one (const i64 1))
+  (%three (const i64 3))
+  (%zero (const i64 0))
+  (%pos (call @s3_nget %nodes %ni %zero))
+  (%pend (call @s3_nget %nodes %ni %three))
+  (%start (prim add %pos %one))
+  (%n (prim sub %pend %start))
+  (%payload (call @s3_slice %blob %start %n))
+  (results %payload))

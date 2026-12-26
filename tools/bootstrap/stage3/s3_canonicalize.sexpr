@@ -1,0 +1,36 @@
+; Stage 3 entry. Check-encoding in, canonical bytes and BLAKE3 out.
+(program [] ((%blob bytes) (%contracts bytes)) -> (bool i64 bytes bytes)
+  (%zero (const i64 0))
+  (%nineteen (const i64 19))
+  (%empty (const bytes #x""))
+  (%tag (const bytes #x"62696e617269632d72767364672d76302e3133"))
+  ((%cok %cerr %ceff) (call @s2_check %blob %contracts))
+  ((%ok %err %canon %hash)
+    (if %cok
+      (then
+        (%known (call @s2_mask %contracts))
+        ((%regs %nodes %kids %ins %ress %nreg %nnode) (call @s3_load %blob %contracts %known))
+        ((%neff %nflag) (call @s3_meta %blob %contracts %nodes %nnode))
+        (%effs (call @s3_eff %regs %nodes %kids %neff %nreg))
+        ((%nlive %rlive) (call @s3_dce %regs %nodes %kids %ins %ress %nreg %nnode %effs %nflag))
+        ((%ins2 %ress2 %nlive2) (call @s3_cse %blob %nflag %regs %nodes %ins %ress %nlive %rlive %nreg %nnode))
+        ((%aok %root) (call @s3_all %blob %regs %nodes %kids %ins2 %ress2 %nlive2 %rlive %nreg %nnode))
+        ((%ok2 %err2 %canon2 %hash2)
+          (if %aok
+            (then
+              ((%eok %effects %en) (call @s1_u64 %blob %nineteen))
+              (%effb (call @s3_le64 %effects))
+              (%head (prim bytes_concat %tag %effb))
+              (%canon3 (prim bytes_concat %head %root))
+              (%hash3 (call @blake3_hash %canon3))
+              (%yes (const bool true))
+              (results %yes %zero %canon3 %hash3))
+            (else
+              (%no (const bool false))
+              (%tie (const i64 28))
+              (results %no %tie %empty %empty))))
+        (results %ok2 %err2 %canon2 %hash2))
+      (else
+        (%no (const bool false))
+        (results %no %cerr %empty %empty))))
+  (results %ok %err %canon %hash))

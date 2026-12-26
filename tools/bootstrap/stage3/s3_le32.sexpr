@@ -1,0 +1,9 @@
+; Four little-endian bytes of %v.
+(program [] ((%v i64)) -> (bytes)
+  (%empty (const bytes #x""))
+  (%zero (const i64 0))
+  (%cap (const i64 8))
+  ((%ok %chunk) (prim buf_new %cap %zero))
+  ((%out %chunk2 %clen) (call @s1_put32 %empty %chunk %zero %v))
+  (%bytes (call @s1_finish %out %chunk2 %clen))
+  (results %bytes))

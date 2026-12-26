@@ -1,0 +1,57 @@
+; Compare ready-node keys. Returns -1, 0, or 1.
+(program [] ((%blob bytes) (%nodes bytes) (%kids bytes) (%ins bytes) (%ranks bytes) (%rhash bytes) (%fwd bytes) (%a i64) (%b i64)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%c32 (const i64 32))
+  (%ka (call @s3_nget %nodes %a %one))
+  (%kb (call @s3_nget %nodes %b %one))
+  (%clt (prim lt %ka %kb))
+  (%cgt (prim lt %kb %ka))
+  ((%out)
+    (if %clt
+      (then
+        (%neg (const i64 -1))
+        (results %neg))
+      (else
+        ((%out2)
+          (if %cgt
+            (then (results %one))
+            (else
+              (%pa (call @s3_pay %blob %nodes %a))
+              (%pb (call @s3_pay %blob %nodes %b))
+              (%pc (call @s3_cmp %pa %pb))
+              (%pne (prim eq %pc %zero))
+              (%pdiff (prim not %pne))
+              ((%out3)
+                (if %pdiff
+                  (then (results %pc))
+                  (else
+                    (%ia (call @s3_ikey %nodes %ins %ranks %a))
+                    (%ib (call @s3_ikey %nodes %ins %ranks %b))
+                    (%ic (call @s3_cmp %ia %ib))
+                    (%ine (prim eq %ic %zero))
+                    (%idiff (prim not %ine))
+                    ((%out4)
+                      (if %idiff
+                        (then (results %ic))
+                        (else
+                          (%ha (call @s3_chash %nodes %kids %rhash %a))
+                          (%hb (call @s3_chash %nodes %kids %rhash %b))
+                          (%hc (call @s3_cmp %ha %hb))
+                          (%hne (prim eq %hc %zero))
+                          (%hdiff (prim not %hne))
+                          ((%out5)
+                            (if %hdiff
+                              (then (results %hc))
+                              (else
+                                (%oa (prim mul %a %c32))
+                                (%ob (prim mul %b %c32))
+                                (%fa (call @s3_slice %fwd %oa %c32))
+                                (%fb (call @s3_slice %fwd %ob %c32))
+                                (%fc (call @s3_cmp %fa %fb))
+                                (results %fc))))
+                          (results %out5))))
+                    (results %out4))))
+              (results %out3))))
+        (results %out2))))
+  (results %out))

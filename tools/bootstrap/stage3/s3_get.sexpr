@@ -1,0 +1,6 @@
+; Little-endian u32 at element index %i.
+(program [] ((%b bytes) (%i i64)) -> (i64)
+  (%four (const i64 4))
+  (%off (prim mul %i %four))
+  (%v (call @s2_at %b %off))
+  (results %v))

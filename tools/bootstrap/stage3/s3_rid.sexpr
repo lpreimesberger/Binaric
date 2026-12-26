@@ -1,0 +1,37 @@
+(program [] ((%starts bytes) (%pos i64)) -> (i64)
+  (%p1 (prim bytes_len %starts))
+  (%k2 (const i64 4))
+  ((%p3 %p4) (prim div_u %p1 %k2))
+  (%k5 (const i64 0))
+  (%k6 (const i64 -1))
+  ((%t7 %t8)
+    (theta ((%i i64 %k5) (%at i64 %k6))
+      (%p9 (prim lt %i %p4))
+      (%k10 (const i64 0))
+      (%p11 (prim lt %at %k10))
+      (%p12 (prim and %p9 %p11))
+      ((%r13 %r14)
+        (if %p12
+          (then
+            (%k15 (const i64 4))
+            (%p16 (prim mul %i %k15))
+            ((%c17) (call @s2_at %starts %p16))
+            (%p18 (prim eq %c17 %pos))
+            ((%r19)
+              (if %p18
+                (then
+                  (results %i))
+                (else
+                  (results %at))))
+            (%k20 (const i64 1))
+            (%p21 (prim add %i %k20))
+            (results %p21 %r19))
+          (else
+            (results %i %at))))
+      (%p22 (prim lt %r13 %p4))
+      (%k23 (const i64 0))
+      (%p24 (prim lt %r14 %k23))
+      (%p25 (prim and %p22 %p24))
+      (results %p25 %r13 %r14)))
+  (results %t8)
+)

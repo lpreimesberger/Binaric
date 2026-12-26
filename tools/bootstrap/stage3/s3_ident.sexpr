@@ -1,0 +1,56 @@
+; Identity u32 table of length %n.
+(program [] ((%n i64)) -> (bytes)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%four (const i64 4))
+  (%max (const i64 65535))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  (%len (prim mul %n %four))
+  (%fits (prim lt %len %max))
+  (%eqmax (prim eq %len %max))
+  (%small (prim or %fits %eqmax))
+  (%pos (prim lt %zero %n))
+  (%use (prim and %small %pos))
+  ((%bytes)
+    (if %use
+      (then
+        ((%ok %buf0) (prim buf_new %len %zero))
+        ((%fi %fbuf)
+          (theta ((%i i64 %zero) (%buf buf %buf0))
+            (%more (prim lt %i %n))
+            ((%i2 %buf2)
+              (if %more
+                (then
+                  (%piece (call @s3_le32 %i))
+                  (%off (prim mul %i %four))
+                  ((%buf3 %wok) (prim buf_write %buf %off %piece))
+                  (%i3 (prim add %i %one))
+                  (results %i3 %buf3))
+                (else (results %i %buf))))
+            (%cont (prim lt %i2 %n))
+            (results %cont %i2 %buf2)))
+        (%frozen (prim buf_freeze %fbuf))
+        (results %frozen))
+      (else
+        ((%bytes2)
+          (if %pos
+            (then
+              ((%ok2 %chunk) (prim buf_new %cap %zero))
+              ((%fj %fout %fclen %fchunk)
+                (theta ((%j i64 %zero) (%out bytes %empty) (%clen i64 %zero) (%chunk buf %chunk))
+                  (%morej (prim lt %j %n))
+                  ((%j2 %out2 %clen2 %chunk2)
+                    (if %morej
+                      (then
+                        ((%out3 %clen3 %chunk3) (call @s3_wr %out %chunk %clen %j))
+                        (%j3 (prim add %j %one))
+                        (results %j3 %out3 %clen3 %chunk3))
+                      (else (results %j %out %clen %chunk))))
+                  (%contj (prim lt %j2 %n))
+                  (results %contj %j2 %out2 %clen2 %chunk2)))
+              (%built (call @s1_finish %fout %fchunk %fclen))
+              (results %built))
+            (else (results %empty))))
+        (results %bytes2))))
+  (results %bytes))

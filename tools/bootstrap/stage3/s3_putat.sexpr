@@ -1,0 +1,6 @@
+; Overwrite %piece into %table at byte offset %off.
+(program [] ((%table bytes) (%off i64) (%piece bytes)) -> (bytes)
+  (%buf (prim buf_of_bytes %table))
+  ((%buf2 %wok) (prim buf_write %buf %off %piece))
+  (%out (prim buf_freeze %buf2))
+  (results %out))

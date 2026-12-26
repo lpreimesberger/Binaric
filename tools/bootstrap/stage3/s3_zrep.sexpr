@@ -1,0 +1,41 @@
+; %n zero bytes. A single Buf covers every table that fits in BUF_MAX_LEN.
+(program [] ((%n i64)) -> (bytes)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%cap (const i64 32768))
+  (%max (const i64 65535))
+  (%empty (const bytes #x""))
+  (%zb (const bytes #x"00"))
+  (%fits (prim lt %n %max))
+  (%pos (prim lt %zero %n))
+  (%small (prim and %fits %pos))
+  (%eqmax (prim eq %n %max))
+  (%use (prim or %small %eqmax))
+  ((%bytes)
+    (if %use
+      (then
+        ((%ok %buf) (prim buf_new %n %zero))
+        (%frozen (prim buf_freeze %buf))
+        (results %frozen))
+      (else
+        ((%bytes2)
+          (if %pos
+            (then
+              ((%ok2 %chunk) (prim buf_new %cap %zero))
+              ((%fi %fout %fclen %fchunk)
+                (theta ((%i i64 %zero) (%out bytes %empty) (%clen i64 %zero) (%chunk buf %chunk))
+                  (%more (prim lt %i %n))
+                  ((%i2 %out2 %clen2 %chunk2)
+                    (if %more
+                      (then
+                        ((%out3 %chunk3 %clen3) (call @s1_append %out %chunk %clen %zb))
+                        (%i3 (prim add %i %one))
+                        (results %i3 %out3 %clen3 %chunk3))
+                      (else (results %i %out %clen %chunk))))
+                  (%cont (prim lt %i2 %n))
+                  (results %cont %i2 %out2 %clen2 %chunk2)))
+              (%built (call @s1_finish %fout %fchunk %fclen))
+              (results %built))
+            (else (results %empty))))
+        (results %bytes2))))
+  (results %bytes))

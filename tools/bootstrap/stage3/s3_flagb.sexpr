@@ -1,0 +1,4 @@
+; Read one flag byte from a flag table.
+(program [] ((%b bytes) (%i i64)) -> (i64)
+  ((%ok %v) (prim bytes_at %b %i))
+  (results %v))

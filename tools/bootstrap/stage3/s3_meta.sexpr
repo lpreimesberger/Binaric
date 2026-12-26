@@ -1,0 +1,68 @@
+; Per-node signature cache. Returns (effects, flags).
+; effects: one u32 leaf effect per node.
+; flags: one byte per node.
+;   bit 0: any input or output type is linear
+;   bit 1: inject sum or seq type list is linear
+;   bit 2: call effect is nonzero
+(program [] ((%blob bytes) (%contracts bytes) (%nodes bytes) (%nnode i64)) -> (bytes bytes)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%four (const i64 4))
+  (%six (const i64 6))
+  (%seven (const i64 7))
+  (%ten (const i64 10))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%oke %ech) (prim buf_new %cap %zero))
+  ((%okf %fch) (prim buf_new %cap %zero))
+  ((%fi %feff %fel %fech %fflag %ffl %ffch)
+    (theta ((%i i64 %zero) (%effs bytes %empty) (%el i64 %zero) (%ech buf %ech) (%flags bytes %empty) (%fl i64 %zero) (%fch buf %fch))
+      (%more (prim lt %i %nnode))
+      ((%i2 %effs2 %el2 %ech2 %flags2 %fl2 %fch2)
+        (if %more
+          (then
+            (%kind (call @s3_nget %nodes %i %one))
+            (%pos (call @s3_nget %nodes %i %zero))
+            ((%err %ins %outs %eff %con) (call @s2_sig %blob %contracts %pos))
+            (%lin0 (call @s3_tylin %ins %zero))
+            (%lin1 (call @s3_tylin %outs %zero))
+            (%io (prim or %lin0 %lin1))
+            (%is7 (prim eq %kind %seven))
+            (%is10 (prim eq %kind %ten))
+            ((%sum)
+              (if %is7
+                (then
+                  (%tp (prim add %pos %one))
+                  ((%slin %tend) (call @s2_lin %blob %tp))
+                  (results %slin))
+                (else
+                  ((%qlin)
+                    (if %is10
+                      (then
+                        (%tp2 (prim add %pos %one))
+                        (%q (call @s3_tylin %blob %tp2))
+                        (results %q))
+                      (else
+                        (%no (const bool false))
+                        (results %no))))
+                  (results %qlin))))
+            (%is6 (prim eq %kind %six))
+            (%impure0 (prim eq %eff %zero))
+            (%impure1 (prim not %impure0))
+            (%impure (prim and %is6 %impure1))
+            (%b0 (if %io (then (results %one)) (else (results %zero))))
+            (%b1 (if %sum (then (results %two)) (else (results %zero))))
+            (%b2 (if %impure (then (results %four)) (else (results %zero))))
+            (%f01 (prim bitor %b0 %b1))
+            (%flag (prim bitor %f01 %b2))
+            ((%effs3 %el3 %ech3) (call @s3_wr %effs %ech %el %eff))
+            ((%fa %fb %fc) (call @s1_put8 %flags %fch %fl %flag))
+            (%i3 (prim add %i %one))
+            (results %i3 %effs3 %el3 %ech3 %fa %fc %fb))
+          (else (results %i %effs %el %ech %flags %fl %fch))))
+      (%cont (prim lt %i2 %nnode))
+      (results %cont %i2 %effs2 %el2 %ech2 %flags2 %fl2 %fch2)))
+  (%effF (call @s1_finish %feff %fech %fel))
+  (%flagF (call @s1_finish %fflag %ffch %ffl))
+  (results %effF %flagF))

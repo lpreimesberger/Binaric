@@ -1,0 +1,7 @@
+; Replace the u32 at byte offset %off.
+(program [] ((%b bytes) (%off i64) (%v i64)) -> (bytes)
+  (%buf (prim buf_of_bytes %b))
+  (%mid (call @s3_le32 %v))
+  ((%buf2 %wok) (prim buf_write %buf %off %mid))
+  (%out (prim buf_freeze %buf2))
+  (results %out))

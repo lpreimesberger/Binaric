@@ -1,0 +1,27 @@
+; %n zero u32 values.
+(program [] ((%n i64)) -> (bytes)
+  (%zero (const i64 0))
+  (%four (const i64 4))
+  (%max (const i64 65535))
+  (%empty (const bytes #x""))
+  (%len (prim mul %n %four))
+  (%fits (prim lt %len %max))
+  (%eqmax (prim eq %len %max))
+  (%pos (prim lt %zero %len))
+  (%small (prim and %fits %pos))
+  (%use (prim or %small %eqmax))
+  ((%bytes)
+    (if %use
+      (then
+        ((%ok %buf) (prim buf_new %len %zero))
+        (%frozen (prim buf_freeze %buf))
+        (results %frozen))
+      (else
+        ((%bytes2)
+          (if %pos
+            (then
+              (%built (call @s3_zrep %len))
+              (results %built))
+            (else (results %empty))))
+        (results %bytes2))))
+  (results %bytes))

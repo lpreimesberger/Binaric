@@ -1,0 +1,21 @@
+(program [] ((%blob bytes) (%p i64) (%base i64)) -> (i64 i64 i64 i64)
+  ((%c1 %c2 %c3) (call @s1_u8 %blob %p))
+  (%k4 (const i64 1))
+  (%p5 (prim add %p %k4))
+  ((%c6 %c7 %c8) (call @s1_u32 %blob %p5))
+  (%k9 (const i64 5))
+  (%p10 (prim add %p %k9))
+  ((%c11 %c12 %c13) (call @s1_u16 %blob %p10))
+  (%k14 (const i64 1))
+  (%p15 (prim eq %c2 %k14))
+  ((%r16)
+    (if %p15
+      (then
+        (%p17 (prim add %base %c7))
+        (results %p17))
+      (else
+        (results %c7))))
+  (%k18 (const i64 14))
+  (%p19 (prim add %p %k18))
+  (results %c2 %r16 %c12 %p19)
+)

@@ -1,0 +1,7 @@
+(program [] ((%nodes bytes) (%ni i64) (%field i64)) -> (i64)
+  (%k1 (const i64 8))
+  (%p2 (prim mul %ni %k1))
+  (%p3 (prim add %p2 %field))
+  ((%c4) (call @s3_get %nodes %p3))
+  (results %c4)
+)

@@ -1,0 +1,8 @@
+; Two big-endian bytes.
+(program [] ((%v i64)) -> (bytes)
+  (%sh (const i64 8))
+  (%hi (prim shr_u %v %sh))
+  (%hb (prim bytes_of_u8 %hi))
+  (%lb (prim bytes_of_u8 %v))
+  (%out (prim bytes_concat %hb %lb))
+  (results %out))

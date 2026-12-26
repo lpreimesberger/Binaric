@@ -1,0 +1,48 @@
+; True when a node is eligible for intra-region CSE, from cached flags.
+(program [] ((%nodes bytes) (%nflag bytes) (%ni i64)) -> (bool)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%four (const i64 4))
+  (%six (const i64 6))
+  (%seven (const i64 7))
+  (%yes (const bool true))
+  (%no (const bool false))
+  (%kind (call @s3_nget %nodes %ni %one))
+  (%flag (call @s3_flagb %nflag %ni))
+  (%is0 (prim eq %kind %zero))
+  ((%ok)
+    (if %is0
+      (then (results %yes))
+      (else
+        (%bit0 (prim bitand %flag %one))
+        (%io (prim eq %bit0 %one))
+        (%clean (prim not %io))
+        (%is1 (prim eq %kind %one))
+        ((%ok1)
+          (if %is1
+            (then (results %clean))
+            (else
+              (%is7 (prim eq %kind %seven))
+              ((%ok7)
+                (if %is7
+                  (then
+                    (%bit1 (prim bitand %flag %two))
+                    (%lin (prim eq %bit1 %two))
+                    (%pure (prim not %lin))
+                    (results %pure))
+                  (else
+                    (%is6 (prim eq %kind %six))
+                    ((%ok6)
+                      (if %is6
+                        (then
+                          (%bit2 (prim bitand %flag %four))
+                          (%imp (prim eq %bit2 %four))
+                          (%pure (prim not %imp))
+                          (%okc (prim and %pure %clean))
+                          (results %okc))
+                        (else (results %no))))
+                    (results %ok6))))
+              (results %ok7))))
+        (results %ok1))))
+  (results %ok))

@@ -1,0 +1,7 @@
+; Replace one byte.
+(program [] ((%b bytes) (%i i64) (%v i64)) -> (bytes)
+  (%buf (prim buf_of_bytes %b))
+  (%mid (prim bytes_of_u8 %v))
+  ((%buf2 %wok) (prim buf_write %buf %i %mid))
+  (%out (prim buf_freeze %buf2))
+  (results %out))

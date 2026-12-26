@@ -1,0 +1,133 @@
+; Unique reverse edges for live nodes in one region.
+; Returns (head, next, cons). head[nid] is the first edge, or 0xffffffff.
+(program [] ((%nodes bytes) (%ins bytes) (%nlive bytes) (%nnode i64)) -> (bytes bytes bytes)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%three (const i64 3))
+  (%four (const i64 4))
+  (%five (const i64 5))
+  (%none (const i64 4294967295))
+  (%nohit (const bool false))
+  (%yes (const bool true))
+  (%empty (const bytes #x""))
+  (%hspan (prim mul %nnode %four))
+  (%max (const i64 65535))
+  (%ff (const i64 255))
+  (%fits (prim lt %hspan %max))
+  (%eqmax (prim eq %hspan %max))
+  (%small (prim or %fits %eqmax))
+  (%posh (prim lt %zero %hspan))
+  (%fast (prim and %small %posh))
+  ((%fhead)
+    (if %fast
+      (then
+        ((%hok %hbuf) (prim buf_new %hspan %ff))
+        (%hfroz (prim buf_freeze %hbuf))
+        (results %hfroz))
+      (else
+        ((%headE)
+          (if %posh
+            (then
+              (%head0 (call @s3_zrep %hspan))
+              ((%fiH %fheadS)
+                (theta ((%i i64 %zero) (%head bytes %head0))
+                  (%more (prim lt %i %nnode))
+                  ((%i2 %head2)
+                    (if %more
+                      (then
+                        (%off (prim mul %i %four))
+                        (%headN (call @s3_set32 %head %off %none))
+                        (%i3 (prim add %i %one))
+                        (results %i3 %headN))
+                      (else (results %i %head))))
+                  (%cont (prim lt %i2 %nnode))
+                  (results %cont %i2 %head2)))
+              (results %fheadS))
+            (else (results %empty))))
+        (results %headE))))
+  ((%fj %fhead2 %fnext %fcons %fedge)
+    (theta ((%j i64 %zero) (%head bytes %fhead) (%next bytes %empty) (%cons bytes %empty) (%edge i64 %zero))
+      (%more (prim lt %j %nnode))
+      ((%j2 %head2 %next2 %cons2 %edge2)
+        (if %more
+          (then
+            (%ni (prim add %j %zero))
+            (%bit (call @s3_flagb %nlive %ni))
+            (%on (prim eq %bit %one))
+            ((%head3 %next3 %cons3 %edge3)
+              (if %on
+                (then
+                  (%ic (call @s3_nget %nodes %ni %four))
+                  (%ib (call @s3_nget %nodes %ni %five))
+                  ((%fm %fheadM %fnextM %fconsM %fedgeM)
+                    (theta ((%m i64 %zero) (%headM bytes %head) (%nextM bytes %next) (%consM bytes %cons) (%edgeM i64 %edge))
+                      (%morem (prim lt %m %ic))
+                      ((%m2 %headM2 %nextM2 %consM2 %edgeM2)
+                        (if %morem
+                          (then
+                            (%rec (prim add %ib %m))
+                            (%slot (prim mul %rec %three))
+                            (%kind (call @s3_get %ins %slot))
+                            (%isn (prim eq %kind %one))
+                            ((%headM3 %nextM3 %consM3 %edgeM3)
+                              (if %isn
+                                (then
+                                  (%s1 (prim add %slot %one))
+                                  (%prod (call @s3_get %ins %s1))
+                                  (%pbit (call @s3_flagb %nlive %prod))
+                                  (%pon (prim eq %pbit %one))
+                                  ((%headM4 %nextM4 %consM4 %edgeM4)
+                                    (if %pon
+                                      (then
+                                        (%cur (call @s3_get %headM %prod))
+                                        ((%fk %fhit %fsteps)
+                                          (theta ((%e i64 %cur) (%hit bool %nohit) (%steps i64 %zero))
+                                            (%open (prim not %hit))
+                                            (%livee (prim not (prim eq %e %none)))
+                                            (%bounded (prim lt %steps %edgeM))
+                                            (%go (prim and %open (prim and %livee %bounded)))
+                                            ((%e2 %hit2 %steps2)
+                                              (if %go
+                                                (then
+                                                  (%seen (call @s3_get %consM %e))
+                                                  (%same (prim eq %seen %ni))
+                                                  ((%e3 %hit3)
+                                                    (if %same
+                                                      (then (results %e %yes))
+                                                      (else
+                                                        (%nx (call @s3_get %nextM %e))
+                                                        (results %nx %hit))))
+                                                  (%steps3 (prim add %steps %one))
+                                                  (results %e3 %hit3 %steps3))
+                                                (else (results %e %hit %steps))))
+                                            (%contk (prim and (prim not %hit2) (prim and (prim not (prim eq %e2 %none)) (prim lt %steps2 %edgeM))))
+                                            (results %contk %e2 %hit2 %steps2)))
+                                        ((%headM5 %nextM5 %consM5 %edgeM5)
+                                          (if %fhit
+                                            (then (results %headM %nextM %consM %edgeM))
+                                            (else
+                                              (%cp (call @s3_le32 %ni))
+                                              (%np (call @s3_le32 %cur))
+                                              (%consN (prim bytes_concat %consM %cp))
+                                              (%nextN (prim bytes_concat %nextM %np))
+                                              (%hoff (prim mul %prod %four))
+                                              (%headN (call @s3_set32 %headM %hoff %edgeM))
+                                              (%edgeN (prim add %edgeM %one))
+                                              (results %headN %nextN %consN %edgeN))))
+                                        (results %headM5 %nextM5 %consM5 %edgeM5))
+                                      (else (results %headM %nextM %consM %edgeM))))
+                                  (results %headM4 %nextM4 %consM4 %edgeM4))
+                                (else (results %headM %nextM %consM %edgeM))))
+                            (%m3 (prim add %m %one))
+                            (results %m3 %headM3 %nextM3 %consM3 %edgeM3))
+                          (else (results %m %headM %nextM %consM %edgeM))))
+                      (%contm (prim lt %m2 %ic))
+                      (results %contm %m2 %headM2 %nextM2 %consM2 %edgeM2)))
+                  (results %fheadM %fnextM %fconsM %fedgeM))
+                (else (results %head %next %cons %edge))))
+            (%j3 (prim add %j %one))
+            (results %j3 %head3 %next3 %cons3 %edge3))
+          (else (results %j %head %next %cons %edge))))
+      (%cont (prim lt %j2 %nnode))
+      (results %cont %j2 %head2 %next2 %cons2 %edge2)))
+  (results %fhead2 %fnext %fcons))

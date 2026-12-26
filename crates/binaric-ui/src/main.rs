@@ -4,11 +4,14 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process;
 
-use binaric_ui::app::{App, Engine, Fullscreen, LoadOptions};
-use binaric_ui::render::{to_png, FontMode, MAX_CANVAS};
-use binaric_ui::{events, headless, live};
+use binaric_ui::app::{
+    load_trust_ring, parse_fuel, parse_side, read_script, App, Engine, Fullscreen, Launch,
+    LoadOptions,
+};
+use binaric_ui::pack;
 
 const USAGE: &str = "usage: binaric-ui run <app.bnr|app.sexpr> [options]
+       binaric-ui pack <app.bnr> -o <output> [options]   (see binaric-ui pack --help)
 
 options:
   --root <name>            Root name when the bundle has multiple roots
@@ -51,7 +54,13 @@ struct RunArgs {
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if let Err(msg) = run_cli(&args) {
+    // A packed app never reaches the normal command line, whatever its arguments.
+    let result = match pack::open_self() {
+        Ok(Some(packed)) => packed.run(&args),
+        Ok(None) => run_cli(&args),
+        Err(e) => Err(e),
+    };
+    if let Err(msg) = result {
         eprintln!("error: {msg}");
         // Also ends a VM thread that outlived its window.
         process::exit(1);
@@ -73,6 +82,7 @@ fn run_cli(args: &[OsString]) -> Result<(), String> {
             Ok(())
         }
         Some("run") => cmd_run(parse_run_args(&args[1..])?),
+        Some("pack") => pack::cmd_pack(&args[1..]),
         Some(other) => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     }
 }
@@ -152,13 +162,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 .to_str()
                 .ok_or_else(|| format!("value for {flag} is not valid UTF-8"))
         };
-        let side = || {
-            text()?
-                .parse::<u32>()
-                .ok()
-                .filter(|v| (1..=MAX_CANVAS).contains(v))
-                .ok_or_else(|| format!("invalid {flag} (expected 1..={MAX_CANVAS})"))
-        };
+        let side = || parse_side(flag, text()?);
         match flag {
             "--root" => out.load.root = Some(text()?.to_string()),
             "--store" => out.load.store = Some(PathBuf::from(value)),
@@ -200,27 +204,8 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
     Ok(out)
 }
 
-fn parse_fuel(raw: &str) -> Result<u64, String> {
-    if matches!(raw, "unlimited" | "none" | "inf") {
-        return Ok(u64::MAX);
-    }
-    match raw.parse::<u64>() {
-        Ok(0) | Err(_) => Err(format!(
-            "invalid --fuel '{raw}' (expected positive integer or 'unlimited')"
-        )),
-        Ok(n) => Ok(n),
-    }
-}
-
 fn cmd_run(args: RunArgs) -> Result<(), String> {
-    let script = match &args.events {
-        Some(path) => {
-            let json = std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-            events::parse_events(&json)?
-        }
-        None => headless::default_events(),
-    };
+    let script = read_script(args.events.as_deref())?;
     if let Some(root) = &args.fs_root {
         let meta =
             std::fs::metadata(root).map_err(|e| format!("--fs-root '{}': {e}", root.display()))?;
@@ -228,7 +213,12 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
             return Err(format!("--fs-root '{}' is not a directory", root.display()));
         }
     }
-    let trust = load_trust_ring(&args)?;
+    let trust = if args.allow_trust {
+        let ring = load_trust_ring(args.trust_dir.as_deref())?;
+        Some(binaric::trust::merge_bpub_files(ring, &args.load.trust)?)
+    } else {
+        None
+    };
     let app = App::load_granted(
         &args.app,
         &args.load,
@@ -237,50 +227,20 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         trust,
     )?
     .with_fullscreen(args.fullscreen);
-    eprintln!("{}", app.banner());
-    match args.screenshot {
-        Some(out) => {
-            let pixmap = headless::screenshot(
-                &app,
-                args.engine,
-                args.fuel.unwrap_or(headless::DEFAULT_FUEL),
-                args.size,
-                script,
-                FontMode::System,
-                args.clipboard.clone(),
-            )?;
-            std::fs::write(&out, to_png(&pixmap)?)
-                .map_err(|e| format!("failed to write '{}': {e}", out.display()))
-        }
-        None => {
-            let title = args.title.unwrap_or_else(|| {
-                args.app
-                    .file_name()
-                    .unwrap_or(args.app.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            });
-            live::run(
-                app,
-                args.engine,
-                args.fuel.unwrap_or(u64::MAX),
-                title,
-                args.size,
-            )
-        }
-    }
-}
-
-fn load_trust_ring(args: &RunArgs) -> Result<Option<binaric::trust::TrustRing>, String> {
-    if !args.allow_trust {
-        return Ok(None);
-    }
-    let ring = if let Some(dir) = &args.trust_dir {
-        binaric::trust::load_trust_dir(dir)?
-    } else {
-        let dir = binaric::trust::default_trust_dir()?;
-        binaric::trust::load_trust_dir_or_empty(&dir)?
-    };
-    let ring = binaric::trust::merge_bpub_files(ring, &args.load.trust)?;
-    Ok(Some(ring))
+    let title = args.title.unwrap_or_else(|| {
+        args.app
+            .file_name()
+            .unwrap_or(args.app.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    });
+    app.launch(Launch {
+        engine: args.engine,
+        fuel: args.fuel,
+        title,
+        size: args.size,
+        screenshot: args.screenshot,
+        script,
+        clipboard: args.clipboard,
+    })
 }

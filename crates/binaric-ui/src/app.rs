@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use binaric::bundle::{
-    derive_root_imports, is_bundle_bytes, load_pubkey_file, Bundle, RootImports,
+    derive_root_imports, is_bundle_bytes, load_pubkey_file, Bundle, RootImports, TrustedPubKey,
 };
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::hash::{canonicalize_and_hash, CommittedProgram, HashError};
@@ -17,7 +17,10 @@ use binaric::os_host::OsHost;
 use binaric::sexpr::{parse_program_with_debug_info, CallTargetResolver};
 use binaric::store::Store;
 use binaric::trust::TrustRing;
-use binaric::ui::{ClipboardHost, UiHost};
+use binaric::ui::{ClipboardHost, UiEvent, UiHost};
+
+use crate::render::{to_png, FontMode, MAX_CANVAS};
+use crate::{events, headless, live};
 
 /// Effect names by bit, for the banner and refusals.
 const EFFECT_NAMES: [(EffectMask, &str); 16] = [
@@ -129,11 +132,35 @@ impl App {
     ) -> Result<App, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-        let (program, resolver, imports) = if is_bundle_bytes(&raw) {
+        let loaded = if is_bundle_bytes(&raw) {
             load_bundle(&raw, opts)?
         } else {
             load_sexpr(path, &raw, opts)?
         };
+        Self::grant(loaded, fs_root, clipboard, trust)
+    }
+
+    /// As [`App::load_granted`] for a `.bnr` already in memory, with its trusted keys decoded:
+    /// the same trust gate and grant policy, for bytes that are not a file (`pack`).
+    pub fn load_bundle_bytes(
+        raw: &[u8],
+        root: Option<&str>,
+        require_signed: bool,
+        trusted: &[TrustedPubKey],
+        fs_root: Option<PathBuf>,
+        clipboard: bool,
+        trust: Option<TrustRing>,
+    ) -> Result<App, String> {
+        let loaded = verify_bundle(raw, root, trusted, require_signed)?;
+        Self::grant(loaded, fs_root, clipboard, trust)
+    }
+
+    fn grant(
+        (program, resolver, imports): Loaded,
+        fs_root: Option<PathBuf>,
+        clipboard: bool,
+        trust: Option<TrustRing>,
+    ) -> Result<App, String> {
         let effects = imports.effects.union(program.program.declared_effects);
         check_grants(
             &program,
@@ -204,6 +231,33 @@ impl App {
         )
     }
 
+    /// Prints the banner, then runs the app headless into a screenshot or in a window.
+    pub fn launch(self, launch: Launch) -> Result<(), String> {
+        eprintln!("{}", self.banner());
+        match launch.screenshot {
+            Some(out) => {
+                let pixmap = headless::screenshot(
+                    &self,
+                    launch.engine,
+                    launch.fuel.unwrap_or(headless::DEFAULT_FUEL),
+                    launch.size,
+                    launch.script,
+                    FontMode::System,
+                    launch.clipboard,
+                )?;
+                std::fs::write(&out, to_png(&pixmap)?)
+                    .map_err(|e| format!("failed to write '{}': {e}", out.display()))
+            }
+            None => live::run(
+                self,
+                launch.engine,
+                launch.fuel.unwrap_or(u64::MAX),
+                launch.title,
+                launch.size,
+            ),
+        }
+    }
+
     /// Runs the app to completion against `ui` on the calling thread.
     pub fn run(
         &self,
@@ -263,6 +317,65 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+/// How [`App::launch`] runs a loaded app.
+pub struct Launch {
+    pub engine: Engine,
+    /// `None`: unlimited in a window, [`headless::DEFAULT_FUEL`] for a screenshot.
+    pub fuel: Option<u64>,
+    /// Window title; unused for a screenshot.
+    pub title: String,
+    pub size: (u32, u32),
+    pub screenshot: Option<PathBuf>,
+    /// Scripted events of a screenshot run, from [`read_script`].
+    pub script: Vec<UiEvent>,
+    /// Initial clipboard text of a screenshot run.
+    pub clipboard: Option<String>,
+}
+
+/// The `--events` file, or the default script without one.
+pub fn read_script(path: Option<&Path>) -> Result<Vec<UiEvent>, String> {
+    match path {
+        Some(path) => {
+            let json = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+            events::parse_events(&json)
+        }
+        None => Ok(headless::default_events()),
+    }
+}
+
+/// The `(cap trust)` keyring: `--trust-dir`, or the default user directory if it exists.
+pub fn load_trust_ring(trust_dir: Option<&Path>) -> Result<TrustRing, String> {
+    match trust_dir {
+        Some(dir) => binaric::trust::load_trust_dir(dir),
+        None => {
+            let dir = binaric::trust::default_trust_dir()?;
+            binaric::trust::load_trust_dir_or_empty(&dir)
+        }
+    }
+}
+
+/// A `--width` or `--height` value.
+pub fn parse_side(flag: &str, raw: &str) -> Result<u32, String> {
+    raw.parse::<u32>()
+        .ok()
+        .filter(|v| (1..=MAX_CANVAS).contains(v))
+        .ok_or_else(|| format!("invalid {flag} (expected 1..={MAX_CANVAS})"))
+}
+
+/// A `--fuel` value.
+pub fn parse_fuel(raw: &str) -> Result<u64, String> {
+    if matches!(raw, "unlimited" | "none" | "inf") {
+        return Ok(u64::MAX);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) | Err(_) => Err(format!(
+            "invalid --fuel '{raw}' (expected positive integer or 'unlimited')"
+        )),
+        Ok(n) => Ok(n),
     }
 }
 
@@ -350,35 +463,37 @@ fn check_grants(
     Ok(())
 }
 
-fn load_bundle(
-    raw: &[u8],
-    opts: &LoadOptions,
-) -> Result<(CommittedProgram, Resolver, RootImports), String> {
+type Loaded = (CommittedProgram, Resolver, RootImports);
+
+fn load_bundle(raw: &[u8], opts: &LoadOptions) -> Result<Loaded, String> {
     if opts.store.is_some() {
         return Err(
             "--store cannot be combined with a .bnr bundle (bundles are self-contained)"
                 .to_string(),
         );
     }
-    let bundle = Bundle::from_bytes(raw).map_err(|e| e.to_string())?;
     let mut trusted = Vec::with_capacity(opts.trust.len());
     for path in &opts.trust {
         let key = load_pubkey_file(path).map_err(|e| e.to_string())?;
         trusted.push(key.to_trusted().map_err(|e| e.to_string())?);
     }
-    bundle.enforce_trust(&trusted, opts.require_signed, false)?;
-    let (_, program, imports) = bundle
-        .select_root(opts.root.as_deref())
-        .map_err(|e| e.to_string())?;
+    verify_bundle(raw, opts.root.as_deref(), &trusted, opts.require_signed)
+}
+
+fn verify_bundle(
+    raw: &[u8],
+    root: Option<&str>,
+    trusted: &[TrustedPubKey],
+    require_signed: bool,
+) -> Result<Loaded, String> {
+    let bundle = Bundle::from_bytes(raw).map_err(|e| e.to_string())?;
+    bundle.enforce_trust(trusted, require_signed, false)?;
+    let (_, program, imports) = bundle.select_root(root).map_err(|e| e.to_string())?;
     let (program, imports) = (program.clone(), imports.clone());
     Ok((program, Resolver::Bundle(Box::new(bundle)), imports))
 }
 
-fn load_sexpr(
-    path: &Path,
-    raw: &[u8],
-    opts: &LoadOptions,
-) -> Result<(CommittedProgram, Resolver, RootImports), String> {
+fn load_sexpr(path: &Path, raw: &[u8], opts: &LoadOptions) -> Result<Loaded, String> {
     if opts.root.is_some() {
         return Err("--root applies only to .bnr bundles, not .sexpr files".to_string());
     }

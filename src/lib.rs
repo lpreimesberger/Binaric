@@ -19,6 +19,7 @@ pub mod interp;
 pub mod ir;
 pub mod license;
 pub mod llvm;
+pub mod msg;
 pub mod os_host;
 pub mod pkg;
 pub mod pkg_http;

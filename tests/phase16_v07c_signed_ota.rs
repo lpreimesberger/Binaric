@@ -40,6 +40,7 @@ fn key(alg: u8, seed: u8) -> (BundleKeyFile, Vec<u8>) {
         pubkey_hex: hex(&pk),
         pubkey_sha256: String::new(),
         seckey_hex: hex(&sk),
+        disclosure_kem_seckey_hex: None,
     };
     (file, pk)
 }

@@ -4976,6 +4976,9 @@ mod tests {
             alg_id: author.alg_id,
             pubkey_hex: encode_hex_bytes(&author.pubkey),
             pubkey_sha256: author.pubkey_sha256(),
+            disclosure_kem_alg: None,
+            disclosure_kem_pubkey_hex: None,
+            disclosure_kem_sha256: None,
         };
         std::fs::write(path, serde_json::to_string_pretty(&pk).unwrap()).unwrap();
         path.to_path_buf()
@@ -8217,6 +8220,9 @@ mod tests {
             alg_id: author.alg_id,
             pubkey_hex: encode_hex_bytes(&author.pubkey),
             pubkey_sha256: author_fp.clone(),
+            disclosure_kem_alg: None,
+            disclosure_kem_pubkey_hex: None,
+            disclosure_kem_sha256: None,
         };
         let cat_pub = BundlePubKeyFile {
             format: "binaric-pubkey-v1".into(),
@@ -8224,6 +8230,9 @@ mod tests {
             alg_id: cat.alg_id,
             pubkey_hex: encode_hex_bytes(&cat.pubkey),
             pubkey_sha256: cat_fp.clone(),
+            disclosure_kem_alg: None,
+            disclosure_kem_pubkey_hex: None,
+            disclosure_kem_sha256: None,
         };
         std::fs::write(
             dir_root.join(format!("{keys_rel}/author.bpub.json")),
@@ -8430,6 +8439,9 @@ mod tests {
             alg_id: other.alg_id,
             pubkey_hex: encode_hex_bytes(&other.pubkey),
             pubkey_sha256: other.pubkey_sha256(),
+            disclosure_kem_alg: None,
+            disclosure_kem_pubkey_hex: None,
+            disclosure_kem_sha256: None,
         };
         let conflict_path = keys_dir.join(format!("{fp12}.author.bpub.json"));
         std::fs::write(&conflict_path, serde_json::to_vec(&other_pub).unwrap()).unwrap();

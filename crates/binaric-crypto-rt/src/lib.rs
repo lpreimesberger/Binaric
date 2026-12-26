@@ -161,6 +161,100 @@ pub fn ed25519_verify(pk_bytes: &[u8], msg: &[u8], sig_bytes: &[u8]) -> bool {
     pk.verify_strict(msg, &sig).is_ok()
 }
 
+// ---- v0.25 host-side KEM / AEAD helpers (`binaric msg`) -------------------------------------
+// These operate on caller-held key bytes, unlike the handle-based `KeyVault` API that guest
+// programs use. Secret outputs are returned in `Zeroizing` buffers.
+
+/// ML-KEM-1024 decapsulation key length in bytes (FIPS 203 `dk`).
+pub const ML_KEM_1024_DK_LEN: usize = ml_kem_1024::DK_LEN;
+
+/// Fills `buf` from the OS RNG.
+pub fn os_random(buf: &mut [u8]) -> Result<(), String> {
+    OsRng
+        .try_fill_bytes(buf)
+        .map_err(|e| format!("OS random generator failed: {e}"))
+}
+
+/// Fresh ML-KEM-1024 key pair `(ek, dk)`.
+pub fn mlkem1024_keygen() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), String> {
+    let (ek, dk) = ml_kem_1024::KG::try_keygen().map_err(|e| e.to_string())?;
+    let dk = Zeroizing::new(dk.into_bytes().to_vec());
+    Ok((ek.into_bytes().to_vec(), dk))
+}
+
+/// The encapsulation key embedded in a decapsulation key (`dk = dk_pke || ek || H(ek) || z`,
+/// FIPS 203 algorithm 16). `None` when `dk` has the wrong length.
+pub fn mlkem1024_ek_from_dk(dk: &[u8]) -> Option<&[u8]> {
+    const DK_PKE_LEN: usize = 384 * 4;
+    if dk.len() != ML_KEM_1024_DK_LEN {
+        return None;
+    }
+    dk.get(DK_PKE_LEN..DK_PKE_LEN + ML_KEM_1024_EK_LEN)
+}
+
+/// Encapsulates to `ek`: `(ciphertext, 32-byte shared secret)`.
+pub fn mlkem1024_encap_raw(ek: &[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), String> {
+    let ek = <[u8; ml_kem_1024::EK_LEN]>::try_from(ek)
+        .map_err(|_| "invalid ML-KEM-1024 encapsulation key length".to_string())?;
+    let ek = ml_kem_1024::EncapsKey::try_from_bytes(ek).map_err(|e| e.to_string())?;
+    let (ssk, ct) = ek.try_encaps().map_err(|e| e.to_string())?;
+    let secret = Zeroizing::new(ssk.into_bytes().to_vec());
+    Ok((ct.into_bytes().to_vec(), secret))
+}
+
+/// Decapsulates `ct` with `dk`. A forged ciphertext of the right length yields FIPS 203
+/// implicit rejection (a pseudorandom secret, no error): authenticate with an AEAD.
+pub fn mlkem1024_decap_raw(dk: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    if dk.len() != ml_kem_1024::DK_LEN {
+        return Err("invalid ML-KEM-1024 decapsulation key length".to_string());
+    }
+    let ct = <[u8; ml_kem_1024::CT_LEN]>::try_from(ct)
+        .map_err(|_| "invalid ML-KEM-1024 ciphertext length".to_string())?;
+    let mut dk_arr = Zeroizing::new([0u8; ml_kem_1024::DK_LEN]);
+    dk_arr.copy_from_slice(dk);
+    let dk = ml_kem_1024::DecapsKey::try_from_bytes(*dk_arr).map_err(|e| e.to_string())?;
+    let ct = ml_kem_1024::CipherText::try_from_bytes(ct).map_err(|e| e.to_string())?;
+    let ssk = dk.try_decaps(&ct).map_err(|e| e.to_string())?;
+    Ok(Zeroizing::new(ssk.into_bytes().to_vec()))
+}
+
+/// AES-256-GCM with a caller-chosen 96-bit nonce; returns `ciphertext || 16-byte tag`.
+/// The caller MUST NOT reuse a `(key, nonce)` pair.
+pub fn aes256_gcm_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    Aes256Gcm::new(key.into())
+        .encrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| "AES-256-GCM seal failed".to_string())
+}
+
+/// Inverse of [`aes256_gcm_seal`]; fails on any tag mismatch.
+pub fn aes256_gcm_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    Aes256Gcm::new(key.into())
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| "AES-256-GCM open failed".to_string())
+}
+
 // ---- v0.20a ECDSA P-384 (ES384) ----------------------------------------------------------
 
 pub const ECDSA_P384_SCALAR_LEN: usize = 48;
@@ -2818,5 +2912,66 @@ mod inflate_tests {
         let bomb = deflate(&vec![0; 8 << 20], 9);
         assert!(bomb.len() < 16384);
         assert_eq!(inflate_raw(&bomb, 4096), (false, Vec::new(), 27));
+    }
+}
+
+#[cfg(test)]
+mod v025_host_helper_tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// McGrew & Viega GCM specification, AES-256 test cases 14 and 16.
+    #[test]
+    fn aes256_gcm_known_answers() {
+        let out = aes256_gcm_seal(&[0u8; 32], &[0u8; 12], b"", &[0u8; 16]).unwrap();
+        assert_eq!(
+            out,
+            unhex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")
+        );
+
+        let key: [u8; 32] =
+            unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+                .try_into()
+                .unwrap();
+        let nonce: [u8; 12] = unhex("cafebabefacedbaddecaf888").try_into().unwrap();
+        let aad = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let pt = unhex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        );
+        let want = unhex(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b",
+        );
+        let out = aes256_gcm_seal(&key, &nonce, &aad, &pt).unwrap();
+        assert_eq!(out, want);
+        assert_eq!(aes256_gcm_open(&key, &nonce, &aad, &out).unwrap(), pt);
+        assert!(aes256_gcm_open(&key, &nonce, b"other", &out).is_err());
+    }
+
+    /// RFC 5869 Appendix A.1.
+    #[test]
+    fn hkdf_sha256_rfc5869_case_1() {
+        let salt = unhex("000102030405060708090a0b0c");
+        let info = unhex("f0f1f2f3f4f5f6f7f8f9");
+        let okm = hkdf_derive(256, &[0x0b; 22], &salt, &info, 42).unwrap();
+        assert_eq!(
+            okm.as_slice(),
+            unhex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+        );
+    }
+
+    #[test]
+    fn mlkem1024_raw_round_trip() {
+        let (ek, dk) = mlkem1024_keygen().unwrap();
+        assert_eq!(mlkem1024_ek_from_dk(&dk).unwrap(), ek.as_slice());
+        let (ct, ss) = mlkem1024_encap_raw(&ek).unwrap();
+        assert_eq!(*mlkem1024_decap_raw(&dk, &ct).unwrap(), *ss);
+        assert!(mlkem1024_encap_raw(&ek[1..]).is_err());
+        assert!(mlkem1024_decap_raw(&dk, &ct[1..]).is_err());
     }
 }

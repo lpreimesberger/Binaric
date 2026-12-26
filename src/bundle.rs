@@ -8,7 +8,8 @@ use crate::ir::{EffectMask, NodeKind, SubgraphHash, Type};
 use crate::sexpr::DebugVarNames;
 use crate::store::{Store, StoreError};
 use binaric_crypto_rt::{
-    alg_name, ed25519_keygen, mldsa87_keygen, sha256_digest, sign_bundle_id, verify_bundle_id,
+    alg_name, ed25519_keygen, mldsa87_keygen, mlkem1024_keygen, sha256_digest, sign_bundle_id,
+    verify_bundle_id, ML_KEM_1024_DK_LEN, ML_KEM_1024_EK_LEN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -35,6 +36,8 @@ pub const PROVENANCE_SECTION_FORMAT_V2: &str = "binaric-bundle-provenance/2";
 
 pub const SIG_ALG_ED25519: u16 = 1;
 pub const SIG_ALG_ML_DSA_87: u16 = 2;
+/// The only `disclosure_kem_alg` of key files.
+pub const DISCLOSURE_KEM_ALG: &str = "ml-kem-1024";
 
 const MAX_SECTIONS: usize = 64;
 const MAX_BUNDLE_STRING_LEN: usize = 64 * 1024;
@@ -368,11 +371,15 @@ pub struct BundleKeyFile {
     pub pubkey_hex: String,
     pub pubkey_sha256: String,
     pub seckey_hex: String,
+    /// v0.25: optional ML-KEM-1024 decapsulation key for private disclosure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure_kem_seckey_hex: Option<String>,
 }
 
 impl Drop for BundleKeyFile {
     fn drop(&mut self) {
         self.seckey_hex.zeroize();
+        self.disclosure_kem_seckey_hex.zeroize();
     }
 }
 
@@ -383,9 +390,45 @@ pub struct BundlePubKeyFile {
     pub alg_id: u16,
     pub pubkey_hex: String,
     pub pubkey_sha256: String,
+    /// v0.25: optional ML-KEM-1024 encapsulation key for private disclosure. The three
+    /// `disclosure_kem_*` fields are either all present or all absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure_kem_alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure_kem_pubkey_hex: Option<String>,
+    /// Lowercase hex SHA-256 of the encapsulation key bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure_kem_sha256: Option<String>,
 }
 
 impl BundlePubKeyFile {
+    /// The validated disclosure encapsulation key, or `None` when the file has none.
+    pub fn disclosure_kem_pubkey(&self) -> Result<Option<Vec<u8>>, BundleError> {
+        let invalid = |m: &str| BundleError::InvalidArgument(format!("disclosure KEM key: {m}"));
+        let (alg, hex, digest) = match (
+            &self.disclosure_kem_alg,
+            &self.disclosure_kem_pubkey_hex,
+            &self.disclosure_kem_sha256,
+        ) {
+            (None, None, None) => return Ok(None),
+            (Some(a), Some(h), Some(d)) => (a, h, d),
+            _ => return Err(invalid("incomplete disclosure_kem_* fields")),
+        };
+        if alg != DISCLOSURE_KEM_ALG {
+            return Err(invalid("unsupported disclosure_kem_alg"));
+        }
+        let ek = decode_hex_bytes(hex).map_err(BundleError::InvalidArgument)?;
+        if ek.len() != ML_KEM_1024_EK_LEN {
+            return Err(invalid("wrong public key length"));
+        }
+        if *digest != encode_hex_bytes(&sha256_digest(&ek)) {
+            return Err(invalid(
+                "disclosure_kem_sha256 does not match sha256(pubkey)",
+            ));
+        }
+        Ok(Some(ek))
+    }
+
     pub fn to_trusted(&self) -> Result<TrustedPubKey, BundleError> {
         if self.format != "binaric-pubkey-v1" {
             return Err(BundleError::InvalidArgument(format!(
@@ -402,6 +445,23 @@ impl BundlePubKeyFile {
 }
 
 impl BundleKeyFile {
+    /// The length-checked disclosure decapsulation key, or `None` when the file has none.
+    pub fn disclosure_kem_seckey(&self) -> Result<Option<Zeroizing<Vec<u8>>>, BundleError> {
+        let Some(hex) = &self.disclosure_kem_seckey_hex else {
+            return Ok(None);
+        };
+        // The decode error is dropped: it would quote bytes of the secret.
+        let dk = Zeroizing::new(decode_hex_bytes(hex).map_err(|_| {
+            BundleError::InvalidArgument("disclosure KEM secret key: invalid hex".to_string())
+        })?);
+        if dk.len() != ML_KEM_1024_DK_LEN {
+            return Err(BundleError::InvalidArgument(
+                "disclosure KEM secret key: wrong length".to_string(),
+            ));
+        }
+        Ok(Some(dk))
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn decoded_keys(&self) -> Result<(u16, Vec<u8>, Zeroizing<Vec<u8>>), BundleError> {
         if self.format != "binaric-key-v1" {
@@ -816,6 +876,15 @@ pub fn write_keypair_files(
     prefix: &Path,
     alg: u16,
 ) -> Result<(BundleKeyFile, BundlePubKeyFile), BundleError> {
+    write_keypair_files_with(prefix, alg, false)
+}
+
+/// [`write_keypair_files`], optionally adding an ML-KEM-1024 disclosure pair to the same files.
+pub fn write_keypair_files_with(
+    prefix: &Path,
+    alg: u16,
+    with_disclosure_kem: bool,
+) -> Result<(BundleKeyFile, BundlePubKeyFile), BundleError> {
     let alg_str = alg_name(alg).ok_or_else(|| {
         BundleError::InvalidArgument(format!("unsupported keygen alg id 0x{alg:04x}"))
     })?;
@@ -828,21 +897,32 @@ pub fn write_keypair_files(
     let pubkey_sha256 = encode_hex_bytes(&sha256_digest(&pubkey));
     let seckey_hex = Zeroizing::new(encode_hex_bytes(&seckey));
 
-    let sk_file = BundleKeyFile {
+    let mut sk_file = BundleKeyFile {
         format: "binaric-key-v1".to_string(),
         alg: alg_str.to_string(),
         alg_id: alg,
         pubkey_hex: pubkey_hex.clone(),
         pubkey_sha256: pubkey_sha256.clone(),
         seckey_hex: (*seckey_hex).clone(),
+        disclosure_kem_seckey_hex: None,
     };
-    let pk_file = BundlePubKeyFile {
+    let mut pk_file = BundlePubKeyFile {
         format: "binaric-pubkey-v1".to_string(),
         alg: alg_str.to_string(),
         alg_id: alg,
         pubkey_hex,
         pubkey_sha256,
+        disclosure_kem_alg: None,
+        disclosure_kem_pubkey_hex: None,
+        disclosure_kem_sha256: None,
     };
+    if with_disclosure_kem {
+        let (ek, dk) = mlkem1024_keygen().map_err(BundleError::InvalidArgument)?;
+        sk_file.disclosure_kem_seckey_hex = Some(encode_hex_bytes(&dk));
+        pk_file.disclosure_kem_alg = Some(DISCLOSURE_KEM_ALG.to_string());
+        pk_file.disclosure_kem_pubkey_hex = Some(encode_hex_bytes(&ek));
+        pk_file.disclosure_kem_sha256 = Some(encode_hex_bytes(&sha256_digest(&ek)));
+    }
 
     let base_str = prefix.display().to_string();
     let sk_path = Path::new(&format!("{base_str}.bkey.json")).to_path_buf();
@@ -962,9 +1042,15 @@ fn parse_key_payload(raw: &str, label: &str) -> Result<BundleKeyFile, BundleErro
             "invalid key '{label}': empty key payload"
         )));
     }
+    let checked = |file: BundleKeyFile| {
+        file.disclosure_kem_seckey()
+            .map_err(|e| BundleError::InvalidArgument(format!("invalid key '{label}': {e}")))?;
+        Ok(file)
+    };
     if trimmed.starts_with('{') {
         return serde_json::from_str(trimmed)
-            .map_err(|e| BundleError::InvalidArgument(format!("invalid key file '{label}': {e}")));
+            .map_err(|e| BundleError::InvalidArgument(format!("invalid key file '{label}': {e}")))
+            .and_then(checked);
     }
     let decoded = decode_base64_secret(trimmed).map_err(|e| {
         BundleError::InvalidArgument(format!(
@@ -978,6 +1064,7 @@ fn parse_key_payload(raw: &str, label: &str) -> Result<BundleKeyFile, BundleErro
     })?;
     serde_json::from_str(json_str)
         .map_err(|e| BundleError::InvalidArgument(format!("invalid key '{label}': {e}")))
+        .and_then(checked)
 }
 
 pub fn load_key_file(path: &Path) -> Result<BundleKeyFile, BundleError> {
@@ -1013,9 +1100,13 @@ pub fn load_key_file(path: &Path) -> Result<BundleKeyFile, BundleError> {
 
 pub fn load_pubkey_file(path: &Path) -> Result<BundlePubKeyFile, BundleError> {
     let raw = std::fs::read_to_string(path)?;
-    serde_json::from_str(&raw).map_err(|e| {
+    let invalid = |e: String| {
         BundleError::InvalidArgument(format!("invalid public key file '{}': {e}", path.display()))
-    })
+    };
+    let file: BundlePubKeyFile = serde_json::from_str(&raw).map_err(|e| invalid(e.to_string()))?;
+    file.disclosure_kem_pubkey()
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(file)
 }
 
 pub fn encode_signatures_section(sigs: &[BundleSignature]) -> Vec<u8> {
@@ -2649,6 +2740,7 @@ mod tests {
             pubkey_hex: encode_hex_bytes(&pk),
             pubkey_sha256: encode_hex_bytes(&sha256_digest(&pk)),
             seckey_hex: encode_hex_bytes(&sk),
+            disclosure_kem_seckey_hex: None,
         };
         let json = serde_json::to_string_pretty(&kf).unwrap();
         let b64 = test_encode_base64(json.as_bytes());

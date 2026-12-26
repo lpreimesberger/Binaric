@@ -3,7 +3,7 @@
 use binaric::batch::{apply_batch_script, BatchError};
 use binaric::blake3_ref::install_blake3_ref_into_store;
 use binaric::bundle::{
-    is_bundle_bytes, load_key_file, load_pubkey_file, parse_sig_alg_name, write_keypair_files,
+    is_bundle_bytes, load_key_file, load_pubkey_file, parse_sig_alg_name, write_keypair_files_with,
     Bundle, TrustedPubKey, VerifiedSignature, SIG_ALG_ML_DSA_87,
 };
 use binaric::bytecode::{compile_to_bytecode, vm_exec, vm_exec_with_fastpath};
@@ -214,6 +214,7 @@ fn run_cli() -> Result<(), String> {
         Some("skill") => binaric::skill::run_cli(&args[2..]),
         Some("key") => cmd_key(&args[2..]),
         Some("trust") => cmd_trust(&args[2..]),
+        Some("msg") => cmd_msg(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -223,6 +224,7 @@ const SESSION_SUBS: &str = "new, from-demo, show, apply, apply-batch, inspect, r
 const PROJECT_SUBS: &str = "check, test, build, import-dir, export-sexpr, sbom";
 const BUNDLE_SUBS: &str = "keygen, sign, verify, inspect";
 const CLOUD_SUBS: &str = "demo, init-demo, audit, invoke, serve, host";
+const MSG_SUBS: &str = "sign, verify, seal, open";
 
 /// One-line error for a missing or unknown subcommand of a dispatcher command.
 fn sub_error(cmd: &str, got: Option<&str>, subs: &str) -> String {
@@ -263,7 +265,11 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("project", "import-dir") => Some("usage: binaric project import-dir <dir> [--store <dir>]"),
         ("project", "export-sexpr") => Some("usage: binaric project export-sexpr <out_dir> [--store <dir>]"),
         ("project", "sbom") => Some("usage: binaric project sbom [--path <binaric.json>] [-o <out.json>]"),
-        ("bundle", "keygen") => Some("usage: binaric bundle keygen [--alg ml-dsa-87|ed25519] -o <prefix>"),
+        ("bundle", "keygen") => Some("usage: binaric bundle keygen [--alg ml-dsa-87|ed25519] [--with-disclosure-kem] -o <prefix>"),
+        ("msg", "sign") => Some("usage: binaric msg sign <payload-file> --kind <k> --key <k.bkey.json|env:VAR|-> [--seq <n>] -o <out.bmsg.json>"),
+        ("msg", "verify") => Some("usage: binaric msg verify <in.bmsg.json> [--trust <k.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--role author|catalog|auditor] [--payload-out <file>] [--json]"),
+        ("msg", "seal") => Some("usage: binaric msg seal <in> --to <pub.bpub.json> -o <out.bsealed.json>"),
+        ("msg", "open") => Some("usage: binaric msg open <in.bsealed.json> --key <k.bkey.json|env:VAR|-> -o <out>"),
         ("bundle", "sign") => Some("usage: binaric bundle sign <in.bnr> --key <k.bkey.json|env:VAR|-> [-o <out.bnr>]"),
         ("bundle", "verify") => Some("usage: binaric bundle verify <file.bnr> [--trust <file.bpub>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]"),
         ("trust", _) => Some("usage: binaric trust <add|rm|list|show> ...\n  add <key.bpub.json> --label <name> [--role author|catalog|auditor]... [--trust-dir <dir>]\n  rm <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>]\n  list [--trust-dir <dir>] [--json]\n  show <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>] [--json]"),
@@ -326,6 +332,7 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
             | "device"
             | "embed"
             | "pkg"
+            | "msg"
     ) {
         if !rest[..end]
             .iter()
@@ -372,6 +379,7 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
             "session" => session_help(),
             "git" => git_help(),
             "ota" => ota_help(),
+            "msg" => msg_help(),
             "device" => "usage: binaric device <check|...> (run 'binaric device help' for details)".to_string(),
             "embed" => "usage: binaric embed <demo|export|help> ...".to_string(),
             "pkg" => "usage: binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|help> ...".to_string(),
@@ -471,6 +479,7 @@ fn usage() -> String {
         "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--trust-dir <dir>] [--use-trust-store] [--fuel <n|unlimited>] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [args...]",
         "  binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>",
         "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
+        "  binaric msg <sign|verify|seal|open|help> ...",
         "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--no-fastpath] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
@@ -4107,8 +4116,9 @@ fn cmd_device(args: &[String]) -> Result<(), String> {
 fn bundle_help() -> String {
     [
         "usage: binaric bundle <subcommand> [options]",
-        "  keygen -o <prefix> [--alg ml-dsa-87|ed25519]",
+        "  keygen -o <prefix> [--alg ml-dsa-87|ed25519] [--with-disclosure-kem]",
         "      Generate a bundle signing keypair (<prefix>.bkey.json & <prefix>.bpub.json; defaults to ml-dsa-87)",
+        "      --with-disclosure-kem adds an ML-KEM-1024 pair for 'binaric msg seal' / 'msg open'",
         "  sign <file.bnr> --key <file.bkey.json|env:VAR|-> [-o <out.bnr>]",
         "      Sign a .bnr bundle in place or to -o <out.bnr>",
         "  verify <file.bnr> [--trust <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]",
@@ -4210,6 +4220,179 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn msg_help() -> String {
+    [
+        "binaric msg: signed (binaric-msg-v1) and sealed (binaric-msg-sealed-v1) messages",
+        "  binaric msg sign <payload-file> --kind <k> --key <k.bkey.json|env:VAR|-> [--seq <n>] -o <out.bmsg.json>",
+        "      Sign a payload; <k> is [a-z0-9_]{1,32}, --seq defaults to 0",
+        "  binaric msg verify <in.bmsg.json> [--trust <k.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--role author|catalog|auditor] [--payload-out <file>] [--json]",
+        "      Exit 0 only when the signature is valid AND the signer is trusted (--trust keys have role author)",
+        "  binaric msg seal <in> --to <pub.bpub.json> -o <out.bsealed.json>",
+        "      Encrypt to a disclosure KEM key (see 'binaric bundle keygen --with-disclosure-kem')",
+        "  binaric msg open <in.bsealed.json> --key <k.bkey.json|env:VAR|-> -o <out>",
+        "      Decrypt; does not authenticate the sender, so verify the signed message inside",
+    ]
+    .join("\n")
+}
+
+fn cmd_msg(args: &[String]) -> Result<(), String> {
+    use binaric::msg;
+
+    let sub = args.first().map(String::as_str);
+    let allowed: &[&str] = match sub {
+        None | Some("help" | "--help" | "-h") => {
+            println!("{}", msg_help());
+            return Ok(());
+        }
+        Some("sign") => &["--kind", "--key", "--seq", "-o"],
+        Some("verify") => &[
+            "--trust",
+            "--trust-dir",
+            "--use-trust-store",
+            "--role",
+            "--payload-out",
+            "--json",
+        ],
+        Some("seal") => &["--to", "-o"],
+        Some("open") => &["--key", "-o"],
+        other => return Err(sub_error("msg", other, MSG_SUBS)),
+    };
+
+    let mut input: Option<&String> = None;
+    let (mut kind, mut key, mut seq, mut out, mut to) = (None, None, 0u64, None, None);
+    let (mut trust_dir, mut role, mut payload_out) = (None, None, None);
+    let mut trust: Vec<PathBuf> = Vec::new();
+    let (mut use_trust_store, mut json) = (false, false);
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        let flag = if arg == "--out" { "-o" } else { arg.as_str() };
+        if !flag.starts_with('-') || flag == "-" {
+            if input.replace(arg).is_some() {
+                return Err(format!("unexpected argument '{arg}'"));
+            }
+            continue;
+        }
+        if !allowed.contains(&flag) {
+            return Err(format!("unknown option '{arg}' for msg\n{}", msg_help()));
+        }
+        match flag {
+            "--use-trust-store" => use_trust_store = true,
+            "--json" => json = true,
+            _ => {
+                let value = rest.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                match flag {
+                    "--kind" => kind = Some(value),
+                    "--key" => key = Some(value),
+                    "--seq" => seq = value.parse().map_err(|e| format!("--seq: {e}"))?,
+                    "-o" => out = Some(PathBuf::from(value)),
+                    "--to" => to = Some(PathBuf::from(value)),
+                    "--trust" => trust.push(PathBuf::from(value)),
+                    "--trust-dir" => trust_dir = Some(PathBuf::from(value)),
+                    "--role" => role = Some(value.as_str()),
+                    "--payload-out" => payload_out = Some(PathBuf::from(value)),
+                    _ => unreachable!("flag list and match disagree"),
+                }
+            }
+        }
+    }
+    let input = Path::new(input.ok_or_else(msg_help)?);
+    let err = |e: msg::MsgError| e.to_string();
+    let load_key = |k: &String| load_key_file(Path::new(k)).map_err(|e| e.to_string());
+    let write = |path: &Path, data: &[u8]| {
+        fs::write(path, data).map_err(|e| format!("'{}': {e}", path.display()))
+    };
+
+    match sub {
+        Some("sign") => {
+            let (Some(kind), Some(key), Some(out)) = (kind, key, out) else {
+                return Err(format!(
+                    "msg sign needs --kind, --key and -o\n{}",
+                    msg_help()
+                ));
+            };
+            let key = msg::SigningKey::from_key_file(&load_key(key)?).map_err(err)?;
+            let payload = msg::read_bounded(input, msg::MAX_PAYLOAD_LEN).map_err(err)?;
+            let envelope = msg::sign_envelope(kind, &payload, &key, seq).map_err(err)?;
+            write(&out, envelope.to_json().map_err(err)?.as_bytes())
+        }
+        Some("verify") => {
+            if let Some(role) = role {
+                msg::check_role(role).map_err(err)?;
+            }
+            let verified = msg::Envelope::load(input)
+                .and_then(|e| e.verify())
+                .map_err(err)?;
+            let ring =
+                match load_optional_trust_ring(trust_dir.as_deref(), use_trust_store, &trust)? {
+                    Some(ring) => ring,
+                    None => binaric::trust::merge_bpub_files(
+                        binaric::trust::TrustRing::empty(),
+                        &trust,
+                    )?,
+                };
+            let trust_result = msg::check_trust(&verified, &ring, role);
+            let trusted = trust_result.is_ok();
+            let alg = binaric_crypto_rt::alg_name(verified.alg).unwrap_or("unknown");
+            if json {
+                let report = serde_json::json!({
+                    "signature": "valid",
+                    "trusted": trusted,
+                    "kind": verified.kind,
+                    "seq": verified.seq,
+                    "signer_alg": alg,
+                    "signer_fingerprint_sha256": verified.fingerprint_hex(),
+                    "message_id": verified.message_id_hex(),
+                    "payload_size": verified.payload.len(),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("signature: valid");
+                println!("signer: {}", if trusted { "trusted" } else { "UNTRUSTED" });
+                println!("kind: {}", verified.kind);
+                println!("seq: {}", verified.seq);
+                println!("alg: {alg}");
+                println!("fingerprint: {}", verified.fingerprint_hex());
+                println!("message id: {}", verified.message_id_hex());
+                println!("payload size: {}", verified.payload.len());
+            }
+            if let Err(e) = trust_result {
+                return Err(format!(
+                    "signature is self-consistent but the signer is UNTRUSTED: {e}"
+                ));
+            }
+            // Only a trusted payload is ever written out.
+            match payload_out {
+                Some(path) => write(&path, &verified.payload),
+                None => Ok(()),
+            }
+        }
+        Some("seal") => {
+            let (Some(to), Some(out)) = (to, out) else {
+                return Err(format!("msg seal needs --to and -o\n{}", msg_help()));
+            };
+            let pubkey = load_pubkey_file(&to).map_err(|e| e.to_string())?;
+            let recipient = msg::RecipientKemPub::from_pubkey_file(&pubkey).map_err(err)?;
+            let plaintext = msg::read_bounded(input, msg::MAX_SEALED_PLAINTEXT_LEN).map_err(err)?;
+            let sealed = msg::seal(&plaintext, &recipient).map_err(err)?;
+            write(&out, sealed.to_json().map_err(err)?.as_bytes())
+        }
+        Some("open") => {
+            let (Some(key), Some(out)) = (key, out) else {
+                return Err(format!("msg open needs --key and -o\n{}", msg_help()));
+            };
+            let secret = msg::RecipientKemSecret::from_key_file(&load_key(key)?).map_err(err)?;
+            let plaintext = msg::Sealed::load(input)
+                .and_then(|sealed| msg::open(&sealed, &secret))
+                .map_err(err)?;
+            msg::write_private(&out, &plaintext).map_err(err)
+        }
+        _ => unreachable!("subcommand checked above"),
+    }
+}
+
 fn cmd_bundle(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         None | Some("help") | Some("--help") | Some("-h") => {
@@ -4219,9 +4402,14 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
         Some("keygen") => {
             let mut prefix: Option<String> = None;
             let mut alg = SIG_ALG_ML_DSA_87;
+            let mut with_disclosure_kem = false;
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--with-disclosure-kem" => {
+                        with_disclosure_kem = true;
+                        i += 1;
+                    }
                     "-o" | "--out" => {
                         let p = args
                             .get(i + 1)
@@ -4251,10 +4439,11 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 }
             }
             let prefix = prefix.ok_or_else(|| {
-                "usage: binaric bundle keygen -o <prefix> [--alg ml-dsa-87|ed25519]".to_string()
+                "usage: binaric bundle keygen -o <prefix> [--alg ml-dsa-87|ed25519] [--with-disclosure-kem]".to_string()
             })?;
             let (sk_file, pk_file) =
-                write_keypair_files(Path::new(&prefix), alg).map_err(|e| e.to_string())?;
+                write_keypair_files_with(Path::new(&prefix), alg, with_disclosure_kem)
+                    .map_err(|e| e.to_string())?;
 
             #[derive(Serialize)]
             struct KeygenOut {
@@ -4263,6 +4452,8 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 secret_key_path: String,
                 public_key_path: String,
                 pubkey_sha256: String,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                disclosure_kem_sha256: Option<String>,
             }
             let out = KeygenOut {
                 alg: sk_file.alg.clone(),
@@ -4270,6 +4461,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 secret_key_path: format!("{prefix}.bkey.json"),
                 public_key_path: format!("{prefix}.bpub.json"),
                 pubkey_sha256: pk_file.pubkey_sha256,
+                disclosure_kem_sha256: pk_file.disclosure_kem_sha256,
             };
             println!(
                 "{}",

@@ -6,6 +6,7 @@
 //! same strict table used by `cloud`/`device`, and builds reuse `Bundle`, `compile_to_bytecode`
 //! and `compile_to_native`. Builds never mutate `.binaric/` and never sign.
 
+use crate::advisory::{Enforcement, EntryRoot, Report};
 use crate::bundle::{derive_root_imports, Bundle};
 use crate::bytecode::{compile_to_bytecode, vm_exec};
 use crate::cloud::{
@@ -161,6 +162,8 @@ pub fn load_manifest(path: &Path) -> Result<ProjectManifest, String> {
         crate::license::validate_policy_ids(&dep.allow_licenses, "--allow-license")?;
         crate::license::validate_policy_ids(&dep.deny_licenses, "--deny-license")?;
     }
+    crate::advisory::SecurityConfig::from_manifest_json(&text)
+        .map_err(|e| format!("'{}': {e}", path.display()))?;
     Ok(manifest)
 }
 
@@ -289,6 +292,8 @@ struct ProjectCheckReport {
     root_errors: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     strict_findings: Vec<StrictFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advisories: Option<Report>,
 }
 
 #[derive(Serialize)]
@@ -316,6 +321,18 @@ pub fn project_check_with_profile(
     base_dir: &Path,
     strict: bool,
     profile: CryptoProfile,
+) -> Result<(), String> {
+    project_check_enforced(manifest, base_dir, strict, profile, None)
+}
+
+/// [`project_check_with_profile`] plus advisory enforcement over the closure of every
+/// manifest root and test root.
+pub fn project_check_enforced(
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    strict: bool,
+    profile: CryptoProfile,
+    enforcement: Option<&Enforcement>,
 ) -> Result<(), String> {
     let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
     let known_names: BTreeMap<SubgraphHash, String> = store
@@ -385,12 +402,38 @@ pub fn project_check_with_profile(
         }
     }
 
+    let advisories = match enforcement {
+        Some(enforcement) => {
+            let roots = entry_roots(manifest, &store);
+            match enforcement.evaluate_store(&roots, &store) {
+                Ok(report) => {
+                    failed += report.blocking_count();
+                    Some(report)
+                }
+                Err(e) => {
+                    failed += 1;
+                    root_errors.push(e);
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    if let Some(report) = &advisories {
+        let text = report.render();
+        if !text.is_empty() {
+            eprintln!("{text}");
+        }
+    }
+
     let report = ProjectCheckReport {
         name: manifest.name.clone(),
         store: manifest.store.clone(),
         targets,
         root_errors,
         strict_findings,
+        advisories,
     };
     println!(
         "{}",
@@ -401,6 +444,29 @@ pub fn project_check_with_profile(
         return Err(format!("project check failed: {failed} violation(s)"));
     }
     Ok(())
+}
+
+/// The manifest's roots and test roots that resolve in `store`, one per cell.
+pub fn entry_roots(manifest: &ProjectManifest, store: &Store) -> Vec<EntryRoot> {
+    let tests = manifest
+        .tests
+        .iter()
+        .map(|t| manifest.roots.get(&t.root).unwrap_or(&t.root));
+    let mut roots: BTreeMap<SubgraphHash, EntryRoot> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for name in manifest.roots.values().chain(tests) {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Ok(committed) = store.resolve_name(name).and_then(|h| store.get(h)) else {
+            continue;
+        };
+        roots
+            .entry(SubgraphHash(committed.hash))
+            .and_modify(|r| r.name = format!("{}, {name}", r.name))
+            .or_insert_with(|| EntryRoot::new(name.as_str(), &committed));
+    }
+    roots.into_values().collect()
 }
 
 fn validate_root_link(store: &Store, store_name: &str) -> Result<(), String> {

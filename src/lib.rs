@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Creative Artistic Technology Camp
 
+pub mod advisory;
 pub mod batch;
 pub mod blake3_ref;
 pub mod bota;

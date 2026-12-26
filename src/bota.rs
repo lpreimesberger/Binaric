@@ -63,6 +63,13 @@ fn embed_err(e: EmbedError) -> String {
     format!("{e:?}")
 }
 
+/// The BIRC image a `BOTA` carries. Checks nothing about the signature.
+pub fn bota_image(bytes: &[u8]) -> Result<crate::bytecode::BytecodeImage, String> {
+    let env = parse_bota(bytes).map_err(embed_err)?;
+    crate::bytecode::BytecodeImage::from_bytes(env.birc)
+        .map_err(|e| format!("BOTA carries a bad BIRC image: {e}"))
+}
+
 /// Checks a `BOTA` file: envelope, optional target, and the signature against `trusted` keys.
 /// A file signed by a key that is not trusted is reported as `untrusted`, never accepted.
 pub fn verify_bota(

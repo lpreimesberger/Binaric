@@ -1,5 +1,8 @@
 // Copyright (c) 2026 Creative Artistic Technology Camp
 
+use binaric::advisory::{
+    self, format_host_result, parse_host_arg, Enforcement, EntryRoot, Provenance, TrustOpts,
+};
 use binaric::batch::{apply_batch_script, BatchError};
 use binaric::blake3_ref::install_blake3_ref_into_store;
 use binaric::bundle::{
@@ -147,9 +150,26 @@ fn run_cli() -> Result<(), String> {
             let mut graph_json_flag = false;
             let mut trust_paths: Vec<PathBuf> = Vec::new();
             let mut pos: Vec<&String> = Vec::new();
+            let mut advisories: Option<PathBuf> = None;
+            let mut manifest: Option<PathBuf> = None;
+            let mut trust = TrustOpts::default();
             let mut i = 0usize;
             while i < rest.len() {
+                if rest[i] != "--trust" && trust.take_flag(&rest, &mut i)? {
+                    continue;
+                }
                 match rest[i].as_str() {
+                    flag @ ("--advisories" | "--manifest") => {
+                        let p = rest
+                            .get(i + 1)
+                            .ok_or_else(|| format!("{flag} requires a path"))?;
+                        if flag == "--advisories" {
+                            advisories = Some(PathBuf::from(p));
+                        } else {
+                            manifest = Some(PathBuf::from(p));
+                        }
+                        i += 2;
+                    }
                     "--graph-json" => {
                         graph_json_flag = true;
                         i += 1;
@@ -171,14 +191,23 @@ fn run_cli() -> Result<(), String> {
                 }
             }
             let path = pos.first().copied().ok_or_else(|| {
-                "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...".to_string()
+                "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]".to_string()
             })?;
             if pos.len() > 1 {
                 return Err(
-                    "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...".to_string(),
+                    "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]".to_string(),
                 );
             }
-            cmd_check(path, store_dir.as_deref(), graph_json_flag, &trust_paths)
+            trust.trust = trust_paths.clone();
+            let enforcement =
+                Enforcement::load(advisories.as_deref(), manifest.as_deref(), &trust)?;
+            cmd_check(
+                path,
+                store_dir.as_deref(),
+                graph_json_flag,
+                &trust_paths,
+                enforcement.as_ref(),
+            )
         }
         Some("run") => unreachable!("handled above with args_os"),
         Some("replay") => {
@@ -215,6 +244,7 @@ fn run_cli() -> Result<(), String> {
         Some("key") => cmd_key(&args[2..]),
         Some("trust") => cmd_trust(&args[2..]),
         Some("msg") => cmd_msg(&args[2..]),
+        Some("advisory") => cmd_advisory(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -259,13 +289,19 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("cloud", "invoke") => Some("usage: binaric cloud invoke <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--path <p>] [--query k=v] [--api-key <k>] [--secret K=V]... [--clock-ms <ms>]"),
         ("cloud", "serve") => Some("usage: binaric cloud serve <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--host <ip>] [--port <p>] [--max-requests <n>] [--secret K=V]... [--clock-ms <ms>]"),
         ("cloud", "host") => Some("usage: binaric cloud host --manifest <tenants.json> [--listen 127.0.0.1:8080] [--workers N] [--max-queue M] [--trust-dir <dir>] [--trust <file.bpub.json>]... [--allow-unsigned] [--profile default|cnsa-2.0] [--admin-listen 127.0.0.1:9090 --admin-token <tok>]"),
-        ("project", "check") => Some("usage: binaric project check [--path <binaric.json>] [--profile <default|cnsa-2.0>]"),
+        ("project", "check") => Some("usage: binaric project check [--path <binaric.json>] [--strict] [--profile <default|cnsa-2.0>] [--advisories <dir>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]"),
         ("project", "test") => Some("usage: binaric project test [--path <binaric.json>]"),
         ("project", "build") => Some("usage: binaric project build [--target <name> | --all] [--path <binaric.json>]"),
         ("project", "import-dir") => Some("usage: binaric project import-dir <dir> [--store <dir>]"),
         ("project", "export-sexpr") => Some("usage: binaric project export-sexpr <out_dir> [--store <dir>]"),
         ("project", "sbom") => Some("usage: binaric project sbom [--path <binaric.json>] [-o <out.json>]"),
         ("bundle", "keygen") => Some("usage: binaric bundle keygen [--alg ml-dsa-87|ed25519] [--with-disclosure-kem] -o <prefix>"),
+        ("advisory", "create") => Some("usage: binaric advisory create --target <core_hash> --severity bug|security|critical --title <text> --description <text> [--witness <witness.json>] [--embed-bundle <file.bnr>] --key <auditor.bkey.json|env:VAR|-> --seq <n> -o <out.bmsg.json>"),
+        ("advisory", "respond") => Some("usage: binaric advisory respond <advisory.bmsg.json> --status acknowledged|disputed --rationale <text> [--superseded-by <hash>] --key <author.bkey.json|env:VAR|-> --seq <n> -o <out.bmsg.json>"),
+        ("advisory", "verify") => Some("usage: binaric advisory verify <file.bmsg.json> [--store <dir>] [--bundle <file.bnr>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--manifest <binaric.json>] [--json]"),
+        ("advisory", "seal") => Some("usage: binaric advisory seal <advisory.bmsg.json> --to <author.bpub.json> -o <advisory.bsealed.json>"),
+        ("advisory", "open") => Some("usage: binaric advisory open <advisory.bsealed.json> --key <author.bkey.json|env:VAR|-> -o <advisory.bmsg.json>"),
+        ("pkg", "retract") => Some("usage: binaric pkg retract <core_hash> --severity bug|security|critical --reason <text> [--superseded-by <hash>] --key <k.bkey.json|env:VAR|-> --seq <n> -o <out.bmsg.json>"),
         ("msg", "sign") => Some("usage: binaric msg sign <payload-file> --kind <k> --key <k.bkey.json|env:VAR|-> [--seq <n>] -o <out.bmsg.json>"),
         ("msg", "verify") => Some("usage: binaric msg verify <in.bmsg.json> [--trust <k.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--role author|catalog|auditor] [--payload-out <file>] [--json]"),
         ("msg", "seal") => Some("usage: binaric msg seal <in> --to <pub.bpub.json> -o <out.bsealed.json>"),
@@ -289,7 +325,7 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("git", "init") => Some("usage: binaric git init [--store <dir>]"),
         ("git", "textconv") => Some("usage: binaric git textconv <file.bnr|file.bin>"),
         ("ota", "sign") => Some("usage: binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>"),
-        ("ota", "verify") => Some("usage: binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]"),
+        ("ota", "verify") => Some("usage: binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>] [--advisories <dir>] [--store <dir>] [--bundle <file.bnr>] [--manifest <binaric.json>] [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]"),
         _ => None,
     }
 }
@@ -333,6 +369,7 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
             | "embed"
             | "pkg"
             | "msg"
+            | "advisory"
     ) {
         if !rest[..end]
             .iter()
@@ -380,16 +417,17 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
             "git" => git_help(),
             "ota" => ota_help(),
             "msg" => msg_help(),
+            "advisory" => advisory_help(),
             "device" => "usage: binaric device <check|...> (run 'binaric device help' for details)".to_string(),
             "embed" => "usage: binaric embed <demo|export|help> ...".to_string(),
-            "pkg" => "usage: binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|help> ...".to_string(),
+            "pkg" => "usage: binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|retract|help> ...".to_string(),
             _ => unreachable!(),
         };
         return Some(fallback);
     }
     let text: &[&str] = match cmd {
         "check" => &[
-            "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...",
+            "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]",
             "  Parse and type-check a program; prints its hash and effect set. Exit 0 = accepted.",
         ],
         "run" => &[
@@ -475,11 +513,12 @@ fn usage() -> String {
         "usage:",
         "  binaric version",
         "  binaric demo",
-        "  binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]...",
+        "  binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]",
         "  binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--trust-dir <dir>] [--use-trust-store] [--fuel <n|unlimited>] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [args...]",
         "  binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>",
-        "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
+        "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>] [--advisories <dir>] [--store <dir>] [--bundle <file.bnr>]",
         "  binaric msg <sign|verify|seal|open|help> ...",
+        "  binaric advisory <create|respond|verify|seal|open|help> ...",
         "  binaric run <file.bnr> [--root <name>] [--engine birc|interp] [--fuel <n|unlimited>] [--allow-crypto] [--allow-sched] [--tls-ca <pem>]... [--tls-cert <pem> --tls-key <pem>] [--allow-pin <n>]... [--allow-hw <pwm:n|i2c:n|spi:n|audio:n|led:n|touch:n|display:n|dir:n|ota>]... [--allow-env <NAME>]... [--allow-exec <abs-path>]... [--exec-cwd <dir>] [--policy <device.json>] [--ota-stage <out.bnr>] [--trust <file.bpub>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--no-fastpath] [--key-slot <name>=<uri>]... [--key-policy <keys.json>] [--min-key-tier <software|hw-sealed|hw-native>] [--allow-keystore] [--profile <default|cnsa-2.0>] [grants...] [args...]",
         "  binaric replay <trace.json> [n]",
         "  binaric step",
@@ -490,7 +529,7 @@ fn usage() -> String {
         "  binaric project <check|test|build|import-dir|export-sexpr|help> ...",
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
         "  binaric trust <add|rm|list|show|help> ...",
-        "  binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|help> ...",
+        "  binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|retract|help> ...",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
         "  binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
@@ -1135,6 +1174,7 @@ fn cmd_check(
     store_dir: Option<&Path>,
     graph_json_mode: bool,
     trust_paths: &[PathBuf],
+    enforcement: Option<&Enforcement>,
 ) -> Result<(), String> {
     let trusted = load_trusted_keys(trust_paths)?;
     let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
@@ -1184,6 +1224,18 @@ fn cmd_check(
     } else {
         println!("BLAKE3: {}", committed.hash_hex());
         println!("{}", print_program(&committed.program));
+    }
+    if let Some(enforcement) = enforcement {
+        let roots = [EntryRoot::new(path, &committed)];
+        let report = match &store_opt {
+            Some(store) => enforcement.evaluate_store(&roots, store)?,
+            None => enforcement.evaluate(
+                &roots,
+                &|_| Err("no store (pass --store <dir>)".to_string()),
+                &Provenance::default(),
+            )?,
+        };
+        advisory::enforce(&report)?;
     }
     Ok(())
 }
@@ -2308,21 +2360,6 @@ fn parse_type_csv(raw: &str) -> Result<Vec<Type>, String> {
     trimmed.split(',').map(parse_type_token).collect()
 }
 
-fn decode_hex_str(hex: &str) -> Result<Vec<u8>, String> {
-    let bytes = hex.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return Err(format!("hex byte literal must have even length: '{hex}'"));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
-        let b =
-            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{hex}'"))?;
-        out.push(b);
-    }
-    Ok(out)
-}
-
 fn format_hex_bytes(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -2330,72 +2367,6 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
-}
-
-fn parse_host_arg(raw: &str, expected: &Type, idx: usize) -> Result<HostArg, String> {
-    match expected {
-        Type::I64 => raw
-            .parse::<i64>()
-            .map(HostArg::I64)
-            .map_err(|e| format!("arg {idx} expected i64, got '{raw}': {e}")),
-        Type::Bool => match raw.trim().to_ascii_lowercase().as_str() {
-            "true" => Ok(HostArg::Bool(true)),
-            "false" => Ok(HostArg::Bool(false)),
-            _ => Err(format!("arg {idx} expected bool (true/false), got '{raw}'")),
-        },
-        Type::Str => Ok(HostArg::Str(raw.to_string())),
-        Type::Buf => Err(format!(
-            "arg {idx}: Buf cannot be a program argument (pass bytes, then buf_of_bytes)"
-        )),
-        Type::Bytes => {
-            if let Some(rest) = raw.strip_prefix("#x\"") {
-                let Some(hex) = rest.strip_suffix('"') else {
-                    return Err(format!("arg {idx} unterminated #x\"...\" bytes literal"));
-                };
-                decode_hex_str(hex).map(HostArg::Bytes)
-            } else if let Some(hex) = raw.strip_prefix("0x") {
-                decode_hex_str(hex).map(HostArg::Bytes)
-            } else {
-                Ok(HostArg::Bytes(raw.as_bytes().to_vec()))
-            }
-        }
-        Type::Cap(res) => {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            let inner = trimmed
-                .strip_prefix("cap:")
-                .or_else(|| {
-                    trimmed
-                        .strip_prefix("cap(")
-                        .and_then(|s| s.strip_suffix(')'))
-                })
-                .unwrap_or(trimmed.as_str());
-            if ResourceId::from_name(inner) == Some(res.clone()) {
-                Ok(HostArg::Cap(res.clone()))
-            } else {
-                Err(format!(
-                    "arg {idx} expected cap:{}, got '{raw}'",
-                    res.name()
-                ))
-            }
-        }
-        Type::Sum(_) => Err(format!(
-            "arg {idx}: sum type CLI arguments are not supported directly (got '{raw}')"
-        )),
-    }
-}
-
-fn format_host_result(r: &HostResult) -> String {
-    match r {
-        HostResult::I64(v) => format!("I64({v})"),
-        HostResult::Bool(b) => format!("Bool({b})"),
-        HostResult::Str(s) => format!("Str({s:?})"),
-        HostResult::Bytes(b) => format!("Bytes(#x\"{}\")", format_hex_bytes(b)),
-        HostResult::Cap(res) => format!("Cap({res:?})"),
-        HostResult::Sum { tag, fields, .. } => {
-            let inner: Vec<String> = fields.iter().map(format_host_result).collect();
-            format!("Sum({tag}, [{}])", inner.join(", "))
-        }
-    }
 }
 
 fn format_host_results(results: &[HostResult]) -> Vec<String> {
@@ -2948,7 +2919,7 @@ fn cmd_session(args: &[String]) -> Result<(), String> {
 fn project_help() -> String {
     [
         "binaric project commands:",
-        "  binaric project check [path] [--strict] [--profile <default|cnsa-2.0>]",
+        "  binaric project check [path] [--strict] [--profile <default|cnsa-2.0>] [--advisories <dir>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]",
         "  binaric project test [path]",
         "  binaric project build [target] [--all] [--path <manifest>]",
         "  binaric project import-dir <dir> [--store <dir>]",
@@ -2963,6 +2934,8 @@ fn project_help() -> String {
         "  fails on unpropagated (superseded) call targets and annotation mismatches.",
         "  --profile cnsa-2.0 rejects any root whose call closure uses sha256, hmac_sha256,",
         "  ed25519, ecdsa_p384 or tls_accept_with_key contracts.",
+        "  --advisories <dir> (or binaric.json \"advisories\") fails on a trusted security or",
+        "  critical retraction/advisory of any reachable cell unless binaric.json waives it.",
         "",
         "binaric project test:",
         "  Runs each test under a pure, default-deny RecordingHost: interp and BIRC must",
@@ -3001,9 +2974,28 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
             let mut path = PathBuf::from("binaric.json");
             let mut strict = false;
             let mut profile = CryptoProfile::Default;
+            let mut advisories: Option<PathBuf> = None;
+            let mut trust = TrustOpts::default();
             let mut i = 1;
             while i < args.len() {
+                if trust.take_flag(args, &mut i)? {
+                    continue;
+                }
                 match args[i].as_str() {
+                    "--advisories" => {
+                        let dir = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--advisories requires a directory".to_string())?;
+                        advisories = Some(PathBuf::from(dir));
+                        i += 2;
+                    }
+                    "--path" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--path requires a manifest path".to_string())?;
+                        path = PathBuf::from(p);
+                        i += 2;
+                    }
                     "--strict" => {
                         strict = true;
                         i += 1;
@@ -3026,7 +3018,14 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
             }
             let manifest = binaric::project::load_manifest(&path)?;
             let base_dir = binaric::project::project_base_dir(&path);
-            binaric::project::project_check_with_profile(&manifest, &base_dir, strict, profile)
+            let enforcement = Enforcement::load(advisories.as_deref(), Some(&path), &trust)?;
+            binaric::project::project_check_enforced(
+                &manifest,
+                &base_dir,
+                strict,
+                profile,
+                enforcement.as_ref(),
+            )
         }
         Some("test") => {
             let mut path = PathBuf::from("binaric.json");
@@ -4134,8 +4133,9 @@ fn ota_help() -> String {
         "binaric ota: signed device images (BOTA)",
         "  binaric ota sign <app.birc> --key <k.bkey.json|env:VAR|-> --target <board> --seq <n> -o <app.bota>",
         "      Wrap a BIRC image for one board with a sequence number, signed with a bundle key",
-        "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>]",
-        "      Check the envelope and the signature against trusted keys (exit 1 unless trusted)",
+        "  binaric ota verify <app.bota> --trust <k.bpub.json>... [--target <board>] [--advisories <dir>] [--store <dir>] [--bundle <file.bnr>] [--manifest <binaric.json>] [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]",
+        "      Check the envelope and the signature against trusted keys (exit 1 unless trusted);",
+        "      --advisories also fails on a retracted cell (--store/--bundle resolve deeper callees)",
     ]
     .join("\n")
 }
@@ -4152,8 +4152,13 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
     let mut input: Option<&String> = None;
     let (mut key, mut target, mut seq, mut out) = (None, None, None, None);
     let mut trust: Vec<&String> = Vec::new();
+    let (mut advisories, mut store_dir, mut bundle_path, mut manifest) = (None, None, None, None);
+    let mut trust_opts = TrustOpts::default();
     let mut i = 1usize;
     while i < args.len() {
+        if sub == Some("verify") && args[i] != "--trust" && trust_opts.take_flag(args, &mut i)? {
+            continue;
+        }
         let val = || {
             args.get(i + 1)
                 .ok_or_else(|| format!("{} needs a value", args[i]))
@@ -4164,6 +4169,10 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
             "--seq" => seq = Some(val()?.parse::<u32>().map_err(|e| format!("--seq: {e}"))?),
             "-o" | "--out" => out = Some(val()?),
             "--trust" => trust.push(val()?),
+            "--advisories" if sub == Some("verify") => advisories = Some(PathBuf::from(val()?)),
+            "--store" if sub == Some("verify") => store_dir = Some(PathBuf::from(val()?)),
+            "--bundle" if sub == Some("verify") => bundle_path = Some(PathBuf::from(val()?)),
+            "--manifest" if sub == Some("verify") => manifest = Some(PathBuf::from(val()?)),
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}' for ota\n{}", ota_help()))
             }
@@ -4199,25 +4208,426 @@ fn cmd_ota(args: &[String]) -> Result<(), String> {
         }
         Some("verify") => {
             let mut keys = Vec::new();
+            trust_opts.trust = trust.iter().map(PathBuf::from).collect();
             for t in trust {
                 let pk =
                     binaric::bundle::load_pubkey_file(Path::new(t)).map_err(|e| e.to_string())?;
                 keys.push(pk.to_trusted().map_err(|e| e.to_string())?);
             }
             let report = binaric::bota::verify_bota(&bytes, &keys, target.map(String::as_str))?;
+            let enforcement =
+                Enforcement::load(advisories.as_deref(), manifest.as_deref(), &trust_opts)?;
+            let advisory_report = enforcement
+                .map(|e| ota_advisories(&e, &bytes, store_dir.as_deref(), bundle_path.as_deref()));
+            let mut json = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if let Some(Ok(r)) = &advisory_report {
+                json["advisories"] = serde_json::to_value(r).map_err(|e| e.to_string())?;
+            }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?
             );
-            if report.verdict == "trusted" {
-                Ok(())
-            } else {
-                Err(format!("not trusted: {}", report.verdict))
+            if report.verdict != "trusted" {
+                return Err(format!("not trusted: {}", report.verdict));
+            }
+            match advisory_report {
+                Some(r) => advisory::enforce(&r?),
+                None => Ok(()),
             }
         }
         Some(other) => Err(sub_error("ota", Some(other), "sign, verify")),
         None => unreachable!(),
     }
+}
+
+/// Advisory enforcement over an image: its own hash and call targets, with deeper callees
+/// from `--bundle` and `--store`.
+fn ota_advisories(
+    enforcement: &Enforcement,
+    bota: &[u8],
+    store_dir: Option<&Path>,
+    bundle_path: Option<&Path>,
+) -> Result<advisory::Report, String> {
+    let image = binaric::bota::bota_image(bota)?;
+    let store = match store_dir {
+        Some(dir) if dir.is_dir() => Some(Store::open(dir).map_err(|e| e.to_string())?),
+        Some(dir) => return Err(format!("store '{}' is not a directory", dir.display())),
+        None => None,
+    };
+    let bundle = bundle_path
+        .map(|p| {
+            let raw = fs::read(p).map_err(|e| format!("'{}': {e}", p.display()))?;
+            Bundle::from_bytes(&raw).map_err(|e| format!("'{}': {e}", p.display()))
+        })
+        .transpose()?;
+    let mut provenance = Provenance::default();
+    if let Some(store) = &store {
+        provenance.add_store(store)?;
+    }
+    if let Some(bundle) = &bundle {
+        provenance.add_bundle(bundle);
+    }
+    let lookup = |hash: SubgraphHash| -> Result<advisory::CellInfo, String> {
+        if let Some(prog) = bundle.as_ref().and_then(|b| b.objects.get(&hash)) {
+            return Ok(advisory::CellInfo::of(prog));
+        }
+        match &store {
+            Some(store) => store
+                .get(hash)
+                .map(|p| advisory::CellInfo::of(&p))
+                .map_err(|e| e.to_string()),
+            None => Err("pass --store <dir> or --bundle <file.bnr>".to_string()),
+        }
+    };
+    let mut callees: BTreeSet<SubgraphHash> = image.call_targets.iter().map(|c| c.target).collect();
+    if let Ok(info) = lookup(image.core_hash) {
+        callees.extend(info.callees);
+    }
+    let root = EntryRoot {
+        name: "image".to_string(),
+        hash: image.core_hash,
+        info: advisory::CellInfo {
+            effects: image.declared_effects,
+            entry_caps: image
+                .arg_types
+                .iter()
+                .filter_map(advisory::cap_name)
+                .collect(),
+            callees,
+        },
+    };
+    enforcement.evaluate(&[root], &lookup, &provenance)
+}
+
+const ADVISORY_SUBS: &str = "create, respond, verify, seal, open";
+
+fn advisory_help() -> String {
+    [
+        "binaric advisory: security advisories (see CANON_SECURITY.md)",
+        "  binaric advisory create --target <core_hash> --severity bug|security|critical --title <text> --description <text> [--witness <witness.json>] [--embed-bundle <file.bnr>] --key <auditor.bkey.json> --seq <n> -o <out.bmsg.json>",
+        "  binaric advisory respond <advisory.bmsg.json> --status acknowledged|disputed --rationale <text> [--superseded-by <hash>] --key <author.bkey.json> --seq <n> -o <out.bmsg.json>",
+        "  binaric advisory verify <file.bmsg.json> [--store <dir>] [--bundle <file.bnr>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--manifest <binaric.json>] [--json]",
+        "      Exit 0 only when the signature is valid, the signer holds the needed role and any witness is VERIFIED",
+        "  binaric advisory seal <advisory.bmsg.json> --to <author.bpub.json> -o <advisory.bsealed.json>",
+        "  binaric advisory open <advisory.bsealed.json> --key <author.bkey.json> -o <advisory.bmsg.json>",
+    ]
+    .join("\n")
+}
+
+fn cmd_advisory(args: &[String]) -> Result<(), String> {
+    use binaric::msg;
+
+    let sub = args.first().map(String::as_str);
+    let allowed: &[&str] = match sub {
+        None | Some("help" | "--help" | "-h") => {
+            println!("{}", advisory_help());
+            return Ok(());
+        }
+        Some("create") => &[
+            "--target",
+            "--severity",
+            "--title",
+            "--description",
+            "--witness",
+            "--embed-bundle",
+            "--key",
+            "--seq",
+            "-o",
+        ],
+        Some("respond") => &[
+            "--status",
+            "--rationale",
+            "--superseded-by",
+            "--key",
+            "--seq",
+            "-o",
+        ],
+        Some("verify") => &["--store", "--bundle", "--manifest", "--json"],
+        Some("seal") => &["--to", "-o"],
+        Some("open") => &["--key", "-o"],
+        other => return Err(sub_error("advisory", other, ADVISORY_SUBS)),
+    };
+
+    let mut input: Option<&String> = None;
+    let mut flags: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut trust = TrustOpts::default();
+    let mut json = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        if sub == Some("verify") && trust.take_flag(args, &mut i)? {
+            continue;
+        }
+        let arg = &args[i];
+        let flag = if arg == "--out" { "-o" } else { arg.as_str() };
+        i += 1;
+        if !flag.starts_with('-') || flag == "-" {
+            if input.replace(arg).is_some() {
+                return Err(format!("unexpected argument '{arg}'"));
+            }
+            continue;
+        }
+        if !allowed.contains(&flag) {
+            return Err(format!(
+                "unknown option '{arg}' for advisory\n{}",
+                advisory_help()
+            ));
+        }
+        if flag == "--json" {
+            json = true;
+            continue;
+        }
+        let value = args.get(i).ok_or_else(|| format!("{arg} needs a value"))?;
+        flags.insert(flag, value);
+        i += 1;
+    }
+
+    let need = |flag: &str| {
+        flags
+            .get(flag)
+            .copied()
+            .ok_or_else(|| format!("advisory needs {flag}\n{}", advisory_help()))
+    };
+    let input = || input.map(Path::new).ok_or_else(advisory_help);
+    let err = |e: msg::MsgError| e.to_string();
+    let signing_key = || -> Result<msg::SigningKey, String> {
+        let file = load_key_file(Path::new(need("--key")?)).map_err(|e| e.to_string())?;
+        msg::SigningKey::from_key_file(&file).map_err(err)
+    };
+    let seq =
+        || -> Result<u64, String> { need("--seq")?.parse().map_err(|e| format!("--seq: {e}")) };
+    let write = |data: &[u8]| -> Result<(), String> {
+        let out = need("-o")?;
+        fs::write(out, data).map_err(|e| format!("'{out}': {e}"))
+    };
+    // A self-consistent envelope of one of the advisory kinds.
+    let envelope = |bytes: &[u8]| -> Result<msg::Verified, String> {
+        msg::Envelope::from_json(bytes)
+            .and_then(|e| e.verify())
+            .map_err(err)
+    };
+
+    match sub {
+        Some("create") => {
+            if input().is_ok() {
+                return Err(advisory_help());
+            }
+            let target_hash = need("--target")?.to_string();
+            let mut witness = flags
+                .get("--witness")
+                .map(|p| {
+                    let raw = msg::read_bounded(Path::new(p), advisory::MAX_ADVISORY_FILE_LEN)
+                        .map_err(err)?;
+                    serde_json::from_slice::<advisory::Witness>(&raw)
+                        .map_err(|e| format!("witness '{p}': {e}"))
+                })
+                .transpose()?;
+            if let Some(path) = flags.get("--embed-bundle") {
+                let witness = witness
+                    .as_mut()
+                    .ok_or_else(|| "--embed-bundle needs --witness".to_string())?;
+                let raw = msg::read_bounded(Path::new(path), advisory::MAX_ADVISORY_FILE_LEN / 4)
+                    .map_err(err)?;
+                witness.store_bundle_hex = Some(binaric::bundle::encode_hex_bytes(&raw));
+            }
+            if let Some(witness) = &witness {
+                if let Some(bundle) = advisory::embedded_bundle(witness)? {
+                    let hash = SubgraphHash::from_hex(&target_hash)?;
+                    if !bundle.objects.contains_key(&hash) {
+                        return Err("the embedded bundle does not hold the target".to_string());
+                    }
+                }
+            }
+            let payload = advisory::Advisory {
+                target_hash,
+                severity: advisory::Severity::parse(need("--severity")?)?,
+                title: need("--title")?.to_string(),
+                description: need("--description")?.to_string(),
+                seq: seq()?,
+                witness,
+            };
+            let signed = advisory::sign_payload(&payload, &signing_key()?)?;
+            write(signed.to_json().map_err(err)?.as_bytes())
+        }
+        Some("respond") => {
+            let raw = msg::read_bounded(input()?, advisory::MAX_ADVISORY_FILE_LEN).map_err(err)?;
+            let verified = envelope(&raw)?;
+            advisory::parse_payload::<advisory::Advisory>(&verified)?;
+            let payload = advisory::AdvisoryResponse {
+                advisory_hash: verified.message_id_hex(),
+                status: advisory::ResponseStatus::parse(need("--status")?)?,
+                superseded_by: flags.get("--superseded-by").map(|s| s.to_string()),
+                rationale: need("--rationale")?.to_string(),
+                seq: seq()?,
+            };
+            let signed = advisory::sign_payload(&payload, &signing_key()?)?;
+            write(signed.to_json().map_err(err)?.as_bytes())
+        }
+        Some("verify") => advisory_verify(
+            input()?,
+            flags.get("--store").map(Path::new),
+            flags.get("--bundle").map(Path::new),
+            flags.get("--manifest").map(Path::new),
+            &trust,
+            json,
+        ),
+        Some("seal") => {
+            let pubkey = load_pubkey_file(Path::new(need("--to")?)).map_err(|e| e.to_string())?;
+            let recipient = msg::RecipientKemPub::from_pubkey_file(&pubkey).map_err(err)?;
+            let raw = msg::read_bounded(input()?, msg::MAX_SEALED_PLAINTEXT_LEN).map_err(err)?;
+            envelope(&raw)?;
+            let sealed = msg::seal(&raw, &recipient).map_err(err)?;
+            write(sealed.to_json().map_err(err)?.as_bytes())
+        }
+        Some("open") => {
+            let file = load_key_file(Path::new(need("--key")?)).map_err(|e| e.to_string())?;
+            let secret = msg::RecipientKemSecret::from_key_file(&file).map_err(err)?;
+            let plaintext = msg::Sealed::load(input()?)
+                .and_then(|sealed| msg::open(&sealed, &secret))
+                .map_err(err)?;
+            envelope(&plaintext)
+                .map_err(|e| format!("opened data is not a signed message: {e}"))?;
+            msg::write_private(Path::new(need("-o")?), &plaintext).map_err(err)
+        }
+        _ => unreachable!("subcommand checked above"),
+    }
+}
+
+fn advisory_verify(
+    input: &Path,
+    store_dir: Option<&Path>,
+    bundle_path: Option<&Path>,
+    manifest: Option<&Path>,
+    trust: &TrustOpts,
+    json: bool,
+) -> Result<(), String> {
+    use binaric::msg;
+
+    let verified = msg::Envelope::load(input)
+        .and_then(|e| e.verify())
+        .map_err(|e| e.to_string())?;
+    let config = match manifest {
+        Some(p) => {
+            let text = fs::read_to_string(p).map_err(|e| format!("'{}': {e}", p.display()))?;
+            advisory::SecurityConfig::from_manifest_json(&text)
+                .map_err(|e| format!("'{}': {e}", p.display()))?
+        }
+        None => advisory::SecurityConfig::default(),
+    };
+    let ring = trust.ring(&[])?;
+
+    let mut out = serde_json::json!({
+        "signature": "valid",
+        "kind": verified.kind,
+        "seq": verified.seq,
+        "signer_fingerprint_sha256": verified.fingerprint_hex(),
+        "message_id": verified.message_id_hex(),
+    });
+    let trust_result;
+    let mut witness_failure = None;
+    if verified.kind == advisory::KIND_RESPONSE {
+        let p: advisory::AdvisoryResponse = advisory::parse_payload(&verified)?;
+        trust_result = msg::check_trust(&verified, &ring, Some("author"))
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        out["response"] = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+    } else {
+        let p: advisory::Advisory = advisory::parse_payload(&verified)?;
+        trust_result = advisory::check_auditor(&verified, &ring, &config.trusted_auditors);
+        out["target_hash"] = p.target_hash.clone().into();
+        out["severity"] = p.severity.as_str().into();
+        out["title"] = p.title.clone().into();
+        out["description"] = p.description.clone().into();
+        let target = SubgraphHash::from_hex(&p.target_hash)?;
+        match advisory_target(&p, target, store_dir, bundle_path) {
+            Ok(Some((program, resolver))) => {
+                out["target_effects"] =
+                    binaric::cloud::format_effect_names(program.program.declared_effects).into();
+                out["entry_caps"] = advisory::CellInfo::of(&program).entry_caps.into();
+                if let Some(witness) = &p.witness {
+                    match advisory::replay_witness(witness, &program, resolver.as_ref()) {
+                        Ok(replay) => {
+                            if replay.status != advisory::WitnessStatus::Verified {
+                                witness_failure = Some("witness NOT_REPRODUCED".to_string());
+                            }
+                            out["witness"] =
+                                serde_json::to_value(&replay).map_err(|e| e.to_string())?;
+                        }
+                        Err(e) => witness_failure = Some(format!("witness NOT_REPRODUCED: {e}")),
+                    }
+                }
+            }
+            Ok(None) if p.witness.is_some() => {
+                witness_failure = Some(
+                    "witness NOT_REPRODUCED: target not found (pass --store or --bundle)"
+                        .to_string(),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => witness_failure = Some(format!("witness NOT_REPRODUCED: {e}")),
+        }
+        if witness_failure.is_some() && out.get("witness").is_none() {
+            out["witness"] = serde_json::json!({ "status": "NOT_REPRODUCED" });
+        }
+    }
+    out["trusted"] = trust_result.is_ok().into();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        // Signed strings print JSON-escaped.
+        for (key, value) in out.as_object().into_iter().flatten() {
+            println!("{key}: {value}");
+        }
+    }
+    if let Err(e) = trust_result {
+        return Err(format!(
+            "signature is self-consistent but the signer is UNTRUSTED: {e}"
+        ));
+    }
+    witness_failure.map_or(Ok(()), Err)
+}
+
+type AdvisoryTarget = (binaric::hash::CommittedProgram, Box<dyn SubgraphResolver>);
+
+/// The advisory's target and a resolver for its callees: from the witness's embedded bundle,
+/// else `--bundle`, else `--store`.
+fn advisory_target(
+    p: &advisory::Advisory,
+    target: SubgraphHash,
+    store_dir: Option<&Path>,
+    bundle_path: Option<&Path>,
+) -> Result<Option<AdvisoryTarget>, String> {
+    let mut bundle = match &p.witness {
+        Some(w) => advisory::embedded_bundle(w)?,
+        None => None,
+    };
+    if bundle.is_none() {
+        if let Some(path) = bundle_path {
+            let raw = fs::read(path).map_err(|e| format!("'{}': {e}", path.display()))?;
+            bundle =
+                Some(Bundle::from_bytes(&raw).map_err(|e| format!("'{}': {e}", path.display()))?);
+        }
+    }
+    if let Some(bundle) = bundle {
+        let program = bundle
+            .objects
+            .get(&target)
+            .cloned()
+            .ok_or_else(|| "the bundle does not hold the target".to_string())?;
+        return Ok(Some((program, Box::new(bundle))));
+    }
+    let Some(dir) = store_dir else {
+        return Ok(None);
+    };
+    if !dir.is_dir() {
+        return Err(format!("store '{}' is not a directory", dir.display()));
+    }
+    let store = Store::open(dir).map_err(|e| e.to_string())?;
+    let program = store.get(target).map_err(|e| e.to_string())?;
+    Ok(Some((program, Box::new(store))))
 }
 
 fn msg_help() -> String {

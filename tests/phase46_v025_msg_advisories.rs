@@ -595,3 +595,764 @@ fn cli_round_trip() {
         assert!(ok(d, args).contains("msg verify"));
     }
 }
+
+// ---- retractions, advisories and disclosure -------------------------------------------------
+
+const INC: &str = "(program [] ((%x i64)) -> (i64)
+  (%k (const i64 1))
+  (%r (prim add %x %k))
+  (results %r))";
+const SIBLING: &str = "(program [] ((%x i64)) -> (i64)
+  (%k (const i64 2))
+  (%r (prim add %x %k))
+  (results %r))";
+const SPIN: &str = "(program [] ((%x i64)) -> (i64)
+  (%res
+    (theta ((%t i64 %x))
+      (%always (const bool true))
+      (results %always %t)))
+  (results %res))";
+const BLOWUP: &str = "(program [] ((%x bytes)) -> (bytes)
+  (%res
+    (theta ((%b bytes %x))
+      (%always (const bool true))
+      (%d (prim bytes_concat %b %b))
+      (results %always %d)))
+  (results %res))";
+
+/// Stores `src` under `name` and returns its core hash.
+fn put(d: &Path, store: &str, name: &str, src: &str) -> String {
+    std::fs::write(d.join("cell.sexpr"), src).unwrap();
+    let out = ok(
+        d,
+        &[
+            "store",
+            "put",
+            "cell.sexpr",
+            "--name",
+            name,
+            "--store",
+            store,
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    v["hash"].as_str().unwrap().to_string()
+}
+
+fn caller(callee: &str) -> String {
+    format!("(program [] ((%x i64)) -> (i64)\n  (%r (call @{callee} %x))\n  (results %r))")
+}
+
+fn keygen(d: &Path, name: &str) {
+    ok(d, &["bundle", "keygen", "-o", name, "--alg", "ed25519"]);
+}
+
+fn retract(d: &Path, target: &str, severity: &str, key: &str, seq: u64, out: &str) {
+    std::fs::create_dir_all(d.join(out).parent().unwrap()).unwrap();
+    ok(
+        d,
+        &[
+            "pkg",
+            "retract",
+            target,
+            "--severity",
+            severity,
+            "--reason",
+            "off by one",
+            "--key",
+            &format!("{key}.bkey.json"),
+            "--seq",
+            &seq.to_string(),
+            "-o",
+            out,
+        ],
+    );
+}
+
+/// `binaric.json` with one root `main`, and optional extra top-level members.
+fn manifest(d: &Path, extra: &str) {
+    std::fs::write(
+        d.join("binaric.json"),
+        format!(r#"{{"schema_version":1,"name":"app","roots":{{"main":"main"}}{extra}}}"#),
+    )
+    .unwrap();
+}
+
+/// `project check` with `adv/` and `author` trusted: (success, report, stderr).
+fn project_check(d: &Path, extra: &[&str]) -> (bool, serde_json::Value, String) {
+    let mut args = vec![
+        "project",
+        "check",
+        "--advisories",
+        "adv",
+        "--trust",
+        "author.bpub.json",
+    ];
+    args.extend_from_slice(extra);
+    let out = bin(d, &args);
+    let report = serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+    (
+        out.status.success(),
+        report,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn findings(report: &serde_json::Value) -> Vec<serde_json::Value> {
+    report["advisories"]["findings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A store holding `leaf`, its unused `sibling` and `main -> leaf`; returns (leaf, sibling).
+fn app(d: &Path) -> (String, String) {
+    let leaf = put(d, ".binaric", "leaf", INC);
+    let sibling = put(d, ".binaric", "sibling", SIBLING);
+    put(d, ".binaric", "main", &caller("leaf"));
+    manifest(d, "");
+    keygen(d, "author");
+    std::fs::create_dir_all(d.join("adv")).unwrap();
+    (leaf, sibling)
+}
+
+#[test]
+fn retraction_severity_policy_waivers_and_exact_hash_targeting() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    let (leaf, sibling) = app(d);
+
+    retract(
+        d,
+        &sibling,
+        "critical",
+        "author",
+        1,
+        "adv/sibling.bmsg.json",
+    );
+    let (passed, report, _) = project_check(d, &[]);
+    assert!(passed);
+    assert!(findings(&report).is_empty(), "unused cell: {report}");
+
+    for (severity, blocks) in [("bug", false), ("security", true), ("critical", true)] {
+        retract(d, &leaf, severity, "author", 2, "adv/leaf.bmsg.json");
+        let (passed, report, err) = project_check(d, &[]);
+        assert_eq!(passed, !blocks, "{severity}: {err}");
+        let found = findings(&report);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["severity"], severity);
+        assert_eq!(found[0]["blocking"], blocks);
+        assert!(err.contains(if blocks { "BLOCKED" } else { "WARNING" }));
+    }
+
+    // The manifest's `advisories` key works without the flag.
+    manifest(d, r#","advisories":"adv""#);
+    fails(
+        d,
+        &["project", "check", "--trust", "author.bpub.json"],
+        "project check failed",
+    );
+
+    manifest(
+        d,
+        &format!(r#","waivers":[{{"hash":"{leaf}","reason":"input is bounded"}}]"#),
+    );
+    let (passed, report, err) = project_check(d, &[]);
+    assert!(passed, "{err}");
+    assert_eq!(findings(&report)[0]["waived"], "input is bounded");
+
+    // A waiver for another hash does not help.
+    manifest(
+        d,
+        &format!(r#","waivers":[{{"hash":"{sibling}","reason":"x"}}]"#),
+    );
+    assert!(!project_check(d, &[]).0);
+
+    for bad in [
+        format!(r#"{{"hash":"{leaf}","reason":"  "}}"#),
+        format!(r#"{{"hash":"{leaf}","reason":""}}"#),
+        r#"{"hash":"ab","reason":"x"}"#.to_string(),
+    ] {
+        manifest(d, &format!(r#","waivers":[{bad}]"#));
+        fails(d, &["project", "check"], "waiver");
+    }
+}
+
+#[test]
+fn retraction_trust_seq_and_junk_files() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    let (leaf, _) = app(d);
+    keygen(d, "stranger");
+
+    retract(d, &leaf, "critical", "stranger", 9, "adv/s.bmsg.json");
+    std::fs::write(d.join("adv/junk.bmsg.json"), b"not json").unwrap();
+    let (passed, report, err) = project_check(d, &[]);
+    assert!(passed, "{err}");
+    assert!(findings(&report).is_empty());
+    assert!(err.contains("not in the trust ring"), "{err}");
+    assert!(err.contains("junk.bmsg.json"), "{err}");
+
+    // An auditor key cannot retract.
+    let (passed, _, err) = project_check(d, &["--trust-auditor", "stranger.bpub.json"]);
+    assert!(passed);
+    assert!(err.contains("lacks the 'author' role"), "{err}");
+
+    // The highest seq of one signer is authoritative, in both directions.
+    retract(d, &leaf, "critical", "author", 1, "adv/a1.bmsg.json");
+    retract(d, &leaf, "bug", "author", 2, "adv/a2.bmsg.json");
+    let (passed, report, _) = project_check(d, &[]);
+    assert!(passed);
+    assert_eq!(findings(&report).len(), 1);
+    assert_eq!(findings(&report)[0]["seq"], 2);
+    retract(d, &leaf, "security", "author", 3, "adv/a0.bmsg.json");
+    assert!(!project_check(d, &[]).0);
+
+    // A named directory that does not exist is an error, not an empty set.
+    fails(
+        d,
+        &["project", "check", "--advisories", "nowhere"],
+        "advisory directory",
+    );
+    fails(
+        d,
+        &[
+            "pkg",
+            "retract",
+            &leaf,
+            "--severity",
+            "bug",
+            "--reason",
+            "r",
+            "--key",
+            "author.bkey.json",
+            "-o",
+            "x",
+        ],
+        "--seq",
+    );
+}
+
+#[test]
+fn blast_radius_names_effects_caps_and_entry_roots() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    let (leaf, _) = app(d);
+    let printer = "(program [io] ((%x i64) (%out (cap stdout))) -> (i64 (cap stdout))
+  (%r (call @leaf %x))
+  (%s (const str \"hi\"))
+  (%o (bedrock stdout_write %out %s))
+  (results %r %o))";
+    put(d, ".binaric", "main", printer);
+    put(d, ".binaric", "other", &caller("leaf"));
+    std::fs::write(
+        d.join("binaric.json"),
+        r#"{"schema_version":1,"name":"app","roots":{"main":"main","other":"other"}}"#,
+    )
+    .unwrap();
+    retract(d, &leaf, "security", "author", 1, "adv/leaf.bmsg.json");
+
+    let (passed, report, err) = project_check(d, &[]);
+    assert!(!passed);
+    let found = &findings(&report)[0];
+    assert_eq!(found["target_hash"], leaf.as_str());
+    assert_eq!(found["reason"], "off by one");
+    assert_eq!(found["target_effects"], serde_json::json!([]));
+    let roots = found["entry_roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 2);
+    let main = roots.iter().find(|r| r["name"] == "main").unwrap();
+    assert_eq!(main["effects"], serde_json::json!(["io"]));
+    assert_eq!(main["entry_caps"], serde_json::json!(["stdout"]));
+    assert!(err.contains("caps stdout"), "{err}");
+}
+
+#[test]
+fn check_command_and_vendored_copy() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    let (leaf, _) = app(d);
+    retract(d, &leaf, "security", "author", 1, "adv/leaf.bmsg.json");
+
+    // The same graph under another name, in another store, two calls deep.
+    assert_eq!(put(d, "vendor", "thirdparty/helper", INC), leaf);
+    put(d, "vendor", "mid", &caller("thirdparty/helper"));
+    std::fs::write(d.join("top.sexpr"), caller("mid")).unwrap();
+    let args = [
+        "check",
+        "top.sexpr",
+        "--store",
+        "vendor",
+        "--advisories",
+        "adv",
+        "--trust",
+        "author.bpub.json",
+    ];
+    fails(d, &args, "BLOCKED");
+
+    std::fs::write(d.join("clean.sexpr"), SIBLING).unwrap();
+    let mut clean = args;
+    clean[1] = "clean.sexpr";
+    ok(d, &clean);
+}
+
+#[test]
+fn pkg_sync_enforces_and_provenance_restricts_authorship() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    keygen(d, "author");
+    keygen(d, "other");
+    keygen(d, "cat");
+    let leaf = put(d, "prod", "inc", INC);
+    ok(
+        d,
+        &["store", "export", "inc", "-o", "inc.bnr", "--store", "prod"],
+    );
+    ok(
+        d,
+        &["bundle", "sign", "inc.bnr", "--key", "author.bkey.json"],
+    );
+    ok(
+        d,
+        &[
+            "pkg",
+            "record",
+            "inc.bnr",
+            "--key",
+            "author.bkey.json",
+            "--name",
+            "lib",
+            "--seq",
+            "1",
+            "--license",
+            "MIT",
+            "--copyright",
+            "test",
+            "-o",
+            "r.pkg.json",
+        ],
+    );
+    ok(
+        d,
+        &[
+            "pkg",
+            "catalog-add",
+            "catdir",
+            "--record",
+            "r.pkg.json",
+            "--bundle",
+            "inc.bnr",
+            "--catalog-key",
+            "cat.bkey.json",
+            "--author-trust",
+            "author.bpub.json",
+        ],
+    );
+    ok(d, &["pkg", "catalog-export", "catdir", "-o", "static"]);
+    let fp = load_pubkey_file(&d.join("author.bpub.json"))
+        .unwrap()
+        .pubkey_sha256;
+    std::fs::create_dir_all(d.join("adv")).unwrap();
+    std::fs::write(
+        d.join("binaric.json"),
+        format!(
+            r#"{{"schema_version":1,"name":"app","roots":{{}},"advisories":"adv",
+              "pkg-deps":[{{"package":"{fp}/lib@1","indexes":["static"],"mirrors":["static"],
+              "author_trust":["author.bpub.json"],"catalog_trust":["cat.bpub.json"]}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    // A trusted author who did not publish the cell cannot retract it.
+    retract(d, &leaf, "critical", "other", 1, "adv/other.bmsg.json");
+    let out = bin(d, &["pkg", "sync", "--trust", "other.bpub.json"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("not the recorded author"), "{err}");
+
+    // The publisher's retraction is trusted through the manifest's `author_trust`.
+    retract(d, &leaf, "security", "author", 1, "adv/author.bmsg.json");
+    fails(d, &["pkg", "sync"], "BLOCKED");
+}
+
+#[test]
+fn ota_verify_advisory_precheck() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    let (leaf, _) = app(d);
+    put(d, ".binaric", "mid", &caller("leaf"));
+    std::fs::write(d.join("top.sexpr"), caller("mid")).unwrap();
+    ok(
+        d,
+        &[
+            "bytecode",
+            "top.sexpr",
+            "--store",
+            ".binaric",
+            "--emit",
+            "a.birc",
+        ],
+    );
+    ok(
+        d,
+        &[
+            "ota",
+            "sign",
+            "a.birc",
+            "--key",
+            "author.bkey.json",
+            "--target",
+            "brd",
+            "--seq",
+            "1",
+            "-o",
+            "a.bota",
+        ],
+    );
+    let base = [
+        "ota",
+        "verify",
+        "a.bota",
+        "--trust",
+        "author.bpub.json",
+        "--advisories",
+        "adv",
+    ];
+    let run = |extra: &[&str]| bin(d, &[&base[..], extra].concat());
+
+    retract(d, &leaf, "bug", "author", 1, "adv/leaf.bmsg.json");
+    let out = run(&["--store", ".binaric"]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["verdict"], "trusted");
+    assert_eq!(v["advisories"]["findings"][0]["severity"], "bug");
+
+    retract(d, &leaf, "critical", "author", 2, "adv/leaf.bmsg.json");
+    let out = run(&["--store", ".binaric"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BLOCKED"));
+
+    // `mid`'s callee is not in the image: without a resolver the check fails closed.
+    let out = run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unresolved"));
+
+    ok(
+        d,
+        &[
+            "store", "export", "mid", "-o", "mid.bnr", "--store", ".binaric",
+        ],
+    );
+    let out = run(&["--bundle", "mid.bnr"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BLOCKED"));
+
+    manifest(
+        d,
+        &format!(r#","waivers":[{{"hash":"{leaf}","reason":"not exposed"}}]"#),
+    );
+    assert!(run(&["--store", ".binaric", "--manifest", "binaric.json"])
+        .status
+        .success());
+}
+
+fn advisory_create(d: &Path, target: &str, witness: Option<&str>, key: &str, out: &str) {
+    let key = format!("{key}.bkey.json");
+    let mut args = vec![
+        "advisory",
+        "create",
+        "--target",
+        target,
+        "--severity",
+        "security",
+        "--title",
+        "bad cell",
+        "--description",
+        "details",
+        "--key",
+        &key,
+        "--seq",
+        "1",
+        "-o",
+        out,
+    ];
+    if let Some(w) = witness {
+        std::fs::write(d.join("witness.json"), w).unwrap();
+        args.extend(["--witness", "witness.json"]);
+    }
+    ok(d, &args);
+}
+
+fn witness(target: &str, args: &str, kind: &str, detail: &str) -> String {
+    format!(
+        r#"{{"target_hash":"{target}","args":{args},"fuel":1000,"expected":{{"kind":"{kind}","detail":"{detail}"}}}}"#
+    )
+}
+
+fn advisory_verify(d: &Path, file: &str, extra: &[&str]) -> (bool, serde_json::Value, String) {
+    let mut args = vec![
+        "advisory",
+        "verify",
+        file,
+        "--trust-auditor",
+        "aud.bpub.json",
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let out = bin(d, &args);
+    let v = serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+    (
+        out.status.success(),
+        v,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn advisory_witnesses_replay_and_reject() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    keygen(d, "aud");
+    let inc = put(d, ".binaric", "inc", INC);
+    let spin = put(d, ".binaric", "spin", SPIN);
+    let blowup = put(d, ".binaric", "blowup", BLOWUP);
+
+    let cases = [
+        (
+            &blowup,
+            r#"["a"]"#,
+            "trap",
+            "memory limit exceeded",
+            "VERIFIED",
+        ),
+        (&spin, r#"["0"]"#, "out_of_fuel", "", "VERIFIED"),
+        (
+            &inc,
+            r#"["1"]"#,
+            "wrong_output",
+            "results=[I64(2)]",
+            "VERIFIED",
+        ),
+        (&inc, r#"["1"]"#, "trap", "memory", "NOT_REPRODUCED"),
+        // A tiny budget does not make a terminating cell run away.
+        (&inc, r#"["1"]"#, "out_of_fuel", "", "NOT_REPRODUCED"),
+        (
+            &inc,
+            r#"["1"]"#,
+            "wrong_output",
+            "results=[I64(3)]",
+            "NOT_REPRODUCED",
+        ),
+        (&inc, r#"[]"#, "wrong_output", "x", "NOT_REPRODUCED"),
+    ];
+    for (target, args, kind, detail, want) in cases {
+        let w = witness(target, args, kind, detail);
+        advisory_create(d, target, Some(&w), "aud", "a.bmsg.json");
+        let (passed, v, err) = advisory_verify(d, "a.bmsg.json", &["--store", ".binaric"]);
+        assert_eq!(passed, want == "VERIFIED", "{kind} {args}: {v} {err}");
+        assert_eq!(v["witness"]["status"], want, "{v}");
+        assert_eq!(v["trusted"], true);
+        assert_eq!(v["target_effects"], serde_json::json!([]));
+    }
+
+    // A witness needs the cell from somewhere: nothing, a bundle, or an embedded bundle.
+    let w = witness(&inc, r#"["1"]"#, "wrong_output", "results=[I64(2)]");
+    advisory_create(d, &inc, Some(&w), "aud", "a.bmsg.json");
+    assert!(!advisory_verify(d, "a.bmsg.json", &[]).0);
+    ok(
+        d,
+        &[
+            "store", "export", "inc", "-o", "inc.bnr", "--store", ".binaric",
+        ],
+    );
+    assert!(advisory_verify(d, "a.bmsg.json", &["--bundle", "inc.bnr"]).0);
+    ok(
+        d,
+        &[
+            "advisory",
+            "create",
+            "--target",
+            &inc,
+            "--severity",
+            "bug",
+            "--title",
+            "t",
+            "--description",
+            "d",
+            "--witness",
+            "witness.json",
+            "--embed-bundle",
+            "inc.bnr",
+            "--key",
+            "aud.bkey.json",
+            "--seq",
+            "2",
+            "-o",
+            "e.bmsg.json",
+        ],
+    );
+    let (passed, v, err) = advisory_verify(d, "e.bmsg.json", &[]);
+    assert!(passed, "{v} {err}");
+
+    fails(
+        d,
+        &[
+            "advisory",
+            "create",
+            "--target",
+            &spin,
+            "--severity",
+            "bug",
+            "--title",
+            "t",
+            "--description",
+            "d",
+            "--witness",
+            "witness.json",
+            "--key",
+            "aud.bkey.json",
+            "--seq",
+            "2",
+            "-o",
+            "no",
+        ],
+        "witness.target_hash",
+    );
+}
+
+#[test]
+fn advisories_need_an_auditor_and_carry_author_responses() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    let (leaf, _) = app(d);
+    keygen(d, "aud");
+    advisory_create(d, &leaf, None, "aud", "adv/a.bmsg.json");
+
+    // An author-only key is not an auditor.
+    let (passed, _, err) = project_check(d, &["--trust", "aud.bpub.json"]);
+    assert!(passed, "{err}");
+    assert!(err.contains("lacks the 'auditor' role"), "{err}");
+    fails(
+        d,
+        &[
+            "advisory",
+            "verify",
+            "adv/a.bmsg.json",
+            "--trust",
+            "aud.bpub.json",
+        ],
+        "UNTRUSTED",
+    );
+    assert!(advisory_verify(d, "adv/a.bmsg.json", &[]).0);
+
+    let auditor = ["--trust-auditor", "aud.bpub.json"];
+    let (passed, report, _) = project_check(d, &auditor);
+    assert!(!passed);
+    assert_eq!(findings(&report)[0]["source"], "advisory");
+
+    // `trusted_auditors` grants the role to a key already in the ring, and only there.
+    let fp = load_pubkey_file(&d.join("aud.bpub.json"))
+        .unwrap()
+        .pubkey_sha256;
+    manifest(d, &format!(r#","trusted_auditors":["{fp}"]"#));
+    assert!(project_check(d, &[]).0);
+    assert!(!project_check(d, &["--trust", "aud.bpub.json"]).0);
+    manifest(d, "");
+
+    for (seq, status) in [("1", "acknowledged"), ("2", "disputed")] {
+        ok(
+            d,
+            &[
+                "advisory",
+                "respond",
+                "adv/a.bmsg.json",
+                "--status",
+                status,
+                "--rationale",
+                "looked at it",
+                "--key",
+                "author.bkey.json",
+                "--seq",
+                seq,
+                "-o",
+                "adv/r.bmsg.json",
+            ],
+        );
+        ok(
+            d,
+            &[
+                "advisory",
+                "verify",
+                "adv/r.bmsg.json",
+                "--trust",
+                "author.bpub.json",
+            ],
+        );
+        let (passed, report, err) = project_check(d, &auditor);
+        // A dispute never waives.
+        assert!(!passed);
+        assert_eq!(findings(&report)[0]["responses"][0]["status"], status);
+        assert!(err.contains(&format!("author response: {status}")), "{err}");
+    }
+}
+
+#[test]
+fn embargoed_disclosure_round_trip() {
+    let dir = TempDir::new();
+    let d = dir.0.as_path();
+    ok(
+        d,
+        &["bundle", "keygen", "--with-disclosure-kem", "-o", "author"],
+    );
+    keygen(d, "aud");
+    let inc = put(d, ".binaric", "inc", INC);
+    let w = witness(&inc, r#"["1"]"#, "wrong_output", "results=[I64(2)]");
+    advisory_create(d, &inc, Some(&w), "aud", "a.bmsg.json");
+    ok(
+        d,
+        &[
+            "advisory",
+            "seal",
+            "a.bmsg.json",
+            "--to",
+            "author.bpub.json",
+            "-o",
+            "a.bsealed.json",
+        ],
+    );
+    let sealed = std::fs::read_to_string(d.join("a.bsealed.json")).unwrap();
+    assert!(!sealed.contains(&inc) && !sealed.contains("bad cell"));
+    ok(
+        d,
+        &[
+            "advisory",
+            "open",
+            "a.bsealed.json",
+            "--key",
+            "author.bkey.json",
+            "-o",
+            "opened.bmsg.json",
+        ],
+    );
+    assert_eq!(
+        std::fs::read(d.join("opened.bmsg.json")).unwrap(),
+        std::fs::read(d.join("a.bmsg.json")).unwrap()
+    );
+    let (passed, v, err) = advisory_verify(d, "opened.bmsg.json", &["--store", ".binaric"]);
+    assert!(passed, "{v} {err}");
+
+    std::fs::write(d.join("junk"), b"hello").unwrap();
+    fails(
+        d,
+        &[
+            "advisory",
+            "seal",
+            "junk",
+            "--to",
+            "author.bpub.json",
+            "-o",
+            "no",
+        ],
+        "malformed",
+    );
+    assert!(ok(d, &["advisory", "--help"]).contains("advisory seal"));
+    assert!(ok(d, &["pkg", "retract", "--help"]).contains("--severity"));
+}

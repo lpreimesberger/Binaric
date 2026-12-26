@@ -6,13 +6,14 @@
 //! local client state under `.binaric/`, and the `binaric pkg ...` CLI. It does NOT touch
 //! the IR, `HASH_FORMAT_VERSION`, the `.bnr` container, the BIRC VM, or the effect lattice.
 
+use crate::advisory::{Enforcement, EntryRoot, Retraction, Severity, TrustOpts};
 use crate::bundle::{
     decode_hex_bytes, encode_hex_bytes, load_key_file, load_pubkey_file, Bundle, BundlePubKeyFile,
     RootImports, TrustedPubKey,
 };
 use crate::cloud::format_effect_names;
 use crate::hash::HASH_FORMAT_VERSION;
-use crate::ir::EffectMask;
+use crate::ir::{EffectMask, SubgraphHash};
 use crate::sexpr::format_type;
 use crate::store::{decode_history_name, encode_history_name, Store};
 use binaric_crypto_rt::tls::TlsConfig;
@@ -3473,10 +3474,22 @@ fn resolve_origin(base: &Path, origin: &str) -> String {
 fn cmd_pkg_sync(args: &[String]) -> Result<(), String> {
     let mut manifest_path = PathBuf::from("binaric.json");
     let mut store_override: Option<PathBuf> = None;
+    let mut advisories: Option<PathBuf> = None;
+    let mut trust = TrustOpts::default();
 
     let mut i = 0usize;
     while i < args.len() {
+        if trust.take_flag(args, &mut i)? {
+            continue;
+        }
         match args[i].as_str() {
+            "--advisories" => {
+                advisories =
+                    Some(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        "--advisories requires a directory".to_string()
+                    })?));
+                i += 2;
+            }
             "--manifest" => {
                 manifest_path = PathBuf::from(
                     args.get(i + 1)
@@ -3557,7 +3570,93 @@ fn cmd_pkg_sync(args: &[String]) -> Result<(), String> {
         }
         cmd_get(&get_args)?;
     }
-    Ok(())
+    let Some(enforcement) = Enforcement::load(advisories.as_deref(), Some(&manifest_path), &trust)?
+    else {
+        return Ok(());
+    };
+    sync_enforce(&manifest, &store, &enforcement)
+}
+
+/// Checks what `pkg sync` pulled in. The entry roots are the manifest's; while any of those is
+/// missing from the store, the roots of the synced packages are checked as well.
+fn sync_enforce(
+    manifest: &crate::project::ProjectManifest,
+    store_dir: &Path,
+    enforcement: &Enforcement,
+) -> Result<(), String> {
+    let store = Store::open(store_dir).map_err(|e| e.to_string())?;
+    let mut roots = crate::project::entry_roots(manifest, &store);
+    let complete = !manifest.roots.is_empty()
+        && manifest
+            .roots
+            .values()
+            .all(|name| store.resolve_name(name).is_ok());
+    if !complete {
+        let synced: BTreeSet<(String, String)> = manifest
+            .pkg_deps
+            .iter()
+            .filter_map(|dep| parse_selector(&dep.package).ok())
+            .map(|(fp, name, _)| (fp, name))
+            .collect();
+        for entry in load_all_provenance(&store).map_err(|e| e.to_string())? {
+            if !synced.contains(&(entry.author_fingerprint, entry.package_name)) {
+                continue;
+            }
+            let committed = SubgraphHash::from_hex(&entry.target_hash)
+                .and_then(|h| store.get(h).map_err(|e| e.to_string()))?;
+            roots.push(EntryRoot::new(entry.local_name, &committed));
+        }
+    }
+    crate::advisory::enforce(&enforcement.evaluate_store(&roots, &store)?)
+}
+
+// ---------------------------------------------------------------------------
+// Producer: `pkg retract`.
+// ---------------------------------------------------------------------------
+
+const RETRACT_USAGE: &str = "usage: binaric pkg retract <core_hash> --severity bug|security|critical --reason <text> [--superseded-by <hash>] --key <k.bkey.json|env:VAR|-> --seq <n> -o <out.bmsg.json>";
+
+fn cmd_retract(args: &[String]) -> Result<(), String> {
+    let (mut target, mut severity, mut reason, mut superseded_by) = (None, None, None, None);
+    let (mut key, mut seq, mut out) = (None, None, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if !arg.starts_with('-') {
+            if target.replace(arg.clone()).is_some() {
+                return Err(format!("unexpected argument '{arg}'\n{RETRACT_USAGE}"));
+            }
+            continue;
+        }
+        let value = rest.next().ok_or_else(|| format!("{arg} needs a value"))?;
+        match arg.as_str() {
+            "--severity" => severity = Some(Severity::parse(value)?),
+            "--reason" => reason = Some(value.clone()),
+            "--superseded-by" => superseded_by = Some(value.clone()),
+            "--key" => key = Some(value),
+            "--seq" => seq = Some(value.parse::<u64>().map_err(|e| format!("--seq: {e}"))?),
+            "-o" | "--out" => out = Some(value),
+            other => return Err(format!("unknown option '{other}'\n{RETRACT_USAGE}")),
+        }
+    }
+    let (Some(target_hash), Some(severity), Some(reason), Some(key), Some(seq), Some(out)) =
+        (target, severity, reason, key, seq, out)
+    else {
+        return Err(RETRACT_USAGE.to_string());
+    };
+    let key = load_key_file(Path::new(key)).map_err(|e| e.to_string())?;
+    let key = crate::msg::SigningKey::from_key_file(&key).map_err(|e| e.to_string())?;
+    let envelope = crate::advisory::sign_payload(
+        &Retraction {
+            target_hash,
+            superseded_by,
+            severity,
+            reason,
+            seq,
+        },
+        &key,
+    )?;
+    let json = envelope.to_json().map_err(|e| e.to_string())?;
+    std::fs::write(out, json).map_err(|e| format!("'{out}': {e}"))
 }
 
 fn parse_selector(sel: &str) -> Result<(String, String, Option<u64>), String> {
@@ -4622,8 +4721,9 @@ pub fn cmd_pkg(args: &[String]) -> Result<(), String> {
         Some("sync") => cmd_pkg_sync(&args[1..]),
         Some("status") => cmd_status(&args[1..]),
         Some("check-update") => cmd_check_update(&args[1..]),
+        Some("retract") => cmd_retract(&args[1..]),
         Some(other) => Err(format!(
-            "unknown pkg subcommand '{other}' \u{2014} try one of: record, catalog-add, catalog-export, import-local, search, pin, get, sync, status, check-update; run 'binaric pkg help' for details"
+            "unknown pkg subcommand '{other}' \u{2014} try one of: record, catalog-add, catalog-export, import-local, search, pin, get, sync, status, check-update, retract; run 'binaric pkg help' for details"
         )),
     }
 }
@@ -4640,7 +4740,8 @@ fn pkg_help() -> String {
         "  binaric pkg get (<author_fp>/<name>[@<seq>] | --id <bundle_id>) [--index <url>]... [--mirror <url>]... [--trust <key.bpub.json>]... [--catalog-trust <cat.bpub.json>]... [--policy <device.json>] [--allow-license <id>]... [--deny-license <id>]... [--tls-ca <ca.pem>] [--store <dir>] [--namespace <ns>] [--allow-unsigned]",
         "  binaric pkg status [--store <dir>] [--refresh] [--config <path>] [--json]",
         "  binaric pkg check-update <author_fp>/<name>[@<seq>] [--store <dir>] [--config <path>] [--policy <device.json>] [--json]",
-        "  binaric pkg sync [--manifest <binaric.json>] [--store <dir>]  (pulls every `pkg-deps` entry)",
+        "  binaric pkg sync [--manifest <binaric.json>] [--store <dir>]  [--advisories <dir>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]  (pulls every `pkg-deps` entry, then enforces advisories)",
+        "  binaric pkg retract <core_hash> --severity bug|security|critical --reason <text> [--superseded-by <hash>] --key <k.bkey.json> --seq <n> -o <out.bmsg.json>",
         "  (--key and --catalog-key accept a file path, env:<VAR> [raw JSON or base64], or - for stdin)",
     ]
     .join("\n")

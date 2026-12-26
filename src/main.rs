@@ -6175,200 +6175,6 @@ fn cmd_cloud_demo() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    fn pure_committed() -> CommittedProgram {
-        let src = r#"(program [] () -> (i64)
-  (%one (const i64 1))
-  (%two (const i64 2))
-  (%sum (prim add %one %two))
-  (results %sum))"#;
-        let prog = parse_program(src).expect("parse pure program");
-        canonicalize_and_hash(&prog).expect("commit pure program")
-    }
-
-    fn tempdir(label: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("binaric_git_test_{}_{}", label, std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    #[test]
-    fn textconv_decodes_bin_bnr_and_ref_from_temp_bytes() {
-        let committed = pure_committed();
-        let hash = SubgraphHash(committed.hash);
-
-        // .bin -> canonical object header + print_program
-        let dir = tempdir("bin");
-        let bin_path = dir.join("blob.bin");
-        fs::write(&bin_path, &committed.canonical_bytes).unwrap();
-        let out = textconv_bytes(&fs::read(&bin_path).unwrap()).unwrap();
-        assert!(
-            out.starts_with(&format!("; hash: {}\n", hash.to_hex())),
-            "bin header: {out}"
-        );
-        assert!(out.contains("; effects: []"), "bin effects: {out}");
-        assert!(out.contains("(prim add"), "bin program: {out}");
-
-        // .bnr -> bundle inspect summary
-        let mut objects = BTreeMap::new();
-        objects.insert(hash, committed.clone());
-        let roots = vec![("add".to_string(), hash)];
-        let bundle_bytes =
-            Bundle::build_with_ancillary_for_test(&roots, &objects, None, None, &[]).unwrap();
-        let bnr_path = dir.join("blob.bnr");
-        fs::write(&bnr_path, &bundle_bytes).unwrap();
-        let out = textconv_bytes(&fs::read(&bnr_path).unwrap()).unwrap();
-        assert!(out.contains("; bundle:"), "bnr summary: {out}");
-        assert!(out.contains("root add "), "bnr root: {out}");
-        assert!(
-            out.contains("; signature: unsigned"),
-            "bnr signature: {out}"
-        );
-
-        // .ref -> raw 64-hex hash line
-        let ref_path = dir.join("blob.ref");
-        fs::write(&ref_path, format!("{}\n", hash.to_hex())).unwrap();
-        let out = textconv_bytes(&fs::read(&ref_path).unwrap()).unwrap();
-        assert_eq!(out.trim(), hash.to_hex(), "ref line: {out}");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn gitignore_and_gitattributes_are_idempotent() {
-        let dir = tempdir("idempotent");
-        let gi = dir.join(".gitignore");
-        let ga = dir.join(".gitattributes");
-
-        let gi_lines = [
-            ".binaric/objects/*.sexpr",
-            ".binaric/history/",
-            "target/binaric/",
-        ];
-        let gi_lines_ref: Vec<&str> = gi_lines.to_vec();
-        let first = ensure_gitignore_lines(&gi, &gi_lines_ref).unwrap();
-        assert_eq!(first, 3);
-        let second = ensure_gitignore_lines(&gi, &gi_lines_ref).unwrap();
-        assert_eq!(second, 0, "gitignore must be idempotent");
-        assert_eq!(fs::read_to_string(&gi).unwrap().lines().count(), 3);
-
-        let ga_entries = [
-            (
-                ".binaric/objects/*.bin".to_string(),
-                "-text diff=binaric".to_string(),
-            ),
-            ("*.bnr".to_string(), "-text diff=binaric".to_string()),
-            (
-                ".binaric/names/*.ref".to_string(),
-                "text eol=lf".to_string(),
-            ),
-        ];
-        let first = ensure_gitattributes_entries(&ga, &ga_entries).unwrap();
-        assert_eq!(first, 3);
-        let second = ensure_gitattributes_entries(&ga, &ga_entries).unwrap();
-        assert_eq!(second, 0, "gitattributes must be idempotent");
-        assert_eq!(fs::read_to_string(&ga).unwrap().lines().count(), 3);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn git_init_is_idempotent_in_temp_repo() {
-        let dir = tempdir("init");
-        let _ = Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(&dir)
-            .status();
-        let _ = Command::new("git")
-            .args(["config", "user.email", "t@t"])
-            .current_dir(&dir)
-            .status();
-        let _ = Command::new("git")
-            .args(["config", "user.name", "t"])
-            .current_dir(&dir)
-            .status();
-
-        let store_arg = vec!["init".to_string()];
-        let cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-        cmd_git(&store_arg).unwrap();
-        cmd_git(&store_arg).unwrap();
-        std::env::set_current_dir(&cwd).unwrap();
-
-        let gi = fs::read_to_string(dir.join(".gitignore")).unwrap();
-        assert_eq!(gi.lines().count(), 8, ".gitignore: {gi}");
-        assert!(gi.contains(".binaric/objects/*.sexpr"));
-        assert!(gi.contains(".binaric/history/"));
-        assert!(gi.contains("target/binaric/"));
-        assert!(gi.contains("dist/"));
-        assert!(gi.contains("*.bkey.json"));
-        assert!(gi.contains(".binaric/provenance/"));
-        assert!(gi.contains(".binaric/mirrors.json"));
-        assert!(gi.contains(".binaric/pkg-heads.json"));
-
-        let ga = fs::read_to_string(dir.join(".gitattributes")).unwrap();
-        assert_eq!(ga.lines().count(), 3, ".gitattributes: {ga}");
-        assert!(ga.contains(".binaric/objects/*.bin -text diff=binaric"));
-        assert!(ga.contains("*.bnr -text diff=binaric"));
-        assert!(ga.contains(".binaric/names/*.ref text eol=lf"));
-
-        assert!(dir.join(".binaric/format.json").exists());
-        let cfg = Command::new("git")
-            .args(["config", "--local", "diff.binaric.textconv"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&cfg.stdout).trim(),
-            "binaric git textconv"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cmd_run_sexpr_handles_pure_and_mismatched_args() {
-        let dir = tempdir("run_sexpr");
-        let double = dir.join("double.sexpr");
-        fs::write(
-            &double,
-            r#"(program [] ((%x i64)) -> (i64)
-  (%two (const i64 2))
-  (%d (prim mul %x %two))
-  (results %d))"#,
-        )
-        .unwrap();
-        cmd_run_os(&double, &[std::ffi::OsString::from("21")]).unwrap();
-
-        let err = cmd_run_os(
-            &double,
-            &[std::ffi::OsString::from("1"), std::ffi::OsString::from("2")],
-        )
-        .unwrap_err();
-        assert!(err.contains("argument count mismatch"), "{err}");
-        assert!(err.contains("usage: binaric run"), "{err}");
-
-        let write_hi = dir.join("write_hi.sexpr");
-        fs::write(
-            &write_hi,
-            r#"(program [io] ((%out (cap stdout))) -> ((cap stdout))
-  (%msg (const str "hi"))
-  (%out2 (bedrock stdout_write %out %msg))
-  (results %out2))"#,
-        )
-        .unwrap();
-        cmd_run_os(&write_hi, &[]).unwrap();
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
-
 fn trust_help() -> String {
     [
         "usage: binaric trust <subcommand> [options]",
@@ -6623,4 +6429,198 @@ fn trust_show(args: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn pure_committed() -> CommittedProgram {
+        let src = r#"(program [] () -> (i64)
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%sum (prim add %one %two))
+  (results %sum))"#;
+        let prog = parse_program(src).expect("parse pure program");
+        canonicalize_and_hash(&prog).expect("commit pure program")
+    }
+
+    fn tempdir(label: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("binaric_git_test_{}_{}", label, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn textconv_decodes_bin_bnr_and_ref_from_temp_bytes() {
+        let committed = pure_committed();
+        let hash = SubgraphHash(committed.hash);
+
+        // .bin -> canonical object header + print_program
+        let dir = tempdir("bin");
+        let bin_path = dir.join("blob.bin");
+        fs::write(&bin_path, &committed.canonical_bytes).unwrap();
+        let out = textconv_bytes(&fs::read(&bin_path).unwrap()).unwrap();
+        assert!(
+            out.starts_with(&format!("; hash: {}\n", hash.to_hex())),
+            "bin header: {out}"
+        );
+        assert!(out.contains("; effects: []"), "bin effects: {out}");
+        assert!(out.contains("(prim add"), "bin program: {out}");
+
+        // .bnr -> bundle inspect summary
+        let mut objects = BTreeMap::new();
+        objects.insert(hash, committed.clone());
+        let roots = vec![("add".to_string(), hash)];
+        let bundle_bytes =
+            Bundle::build_with_ancillary_for_test(&roots, &objects, None, None, &[]).unwrap();
+        let bnr_path = dir.join("blob.bnr");
+        fs::write(&bnr_path, &bundle_bytes).unwrap();
+        let out = textconv_bytes(&fs::read(&bnr_path).unwrap()).unwrap();
+        assert!(out.contains("; bundle:"), "bnr summary: {out}");
+        assert!(out.contains("root add "), "bnr root: {out}");
+        assert!(
+            out.contains("; signature: unsigned"),
+            "bnr signature: {out}"
+        );
+
+        // .ref -> raw 64-hex hash line
+        let ref_path = dir.join("blob.ref");
+        fs::write(&ref_path, format!("{}\n", hash.to_hex())).unwrap();
+        let out = textconv_bytes(&fs::read(&ref_path).unwrap()).unwrap();
+        assert_eq!(out.trim(), hash.to_hex(), "ref line: {out}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gitignore_and_gitattributes_are_idempotent() {
+        let dir = tempdir("idempotent");
+        let gi = dir.join(".gitignore");
+        let ga = dir.join(".gitattributes");
+
+        let gi_lines = [
+            ".binaric/objects/*.sexpr",
+            ".binaric/history/",
+            "target/binaric/",
+        ];
+        let gi_lines_ref: Vec<&str> = gi_lines.to_vec();
+        let first = ensure_gitignore_lines(&gi, &gi_lines_ref).unwrap();
+        assert_eq!(first, 3);
+        let second = ensure_gitignore_lines(&gi, &gi_lines_ref).unwrap();
+        assert_eq!(second, 0, "gitignore must be idempotent");
+        assert_eq!(fs::read_to_string(&gi).unwrap().lines().count(), 3);
+
+        let ga_entries = [
+            (
+                ".binaric/objects/*.bin".to_string(),
+                "-text diff=binaric".to_string(),
+            ),
+            ("*.bnr".to_string(), "-text diff=binaric".to_string()),
+            (
+                ".binaric/names/*.ref".to_string(),
+                "text eol=lf".to_string(),
+            ),
+        ];
+        let first = ensure_gitattributes_entries(&ga, &ga_entries).unwrap();
+        assert_eq!(first, 3);
+        let second = ensure_gitattributes_entries(&ga, &ga_entries).unwrap();
+        assert_eq!(second, 0, "gitattributes must be idempotent");
+        assert_eq!(fs::read_to_string(&ga).unwrap().lines().count(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_init_is_idempotent_in_temp_repo() {
+        let dir = tempdir("init");
+        let _ = Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .status();
+        let _ = Command::new("git")
+            .args(["config", "user.email", "t@t"])
+            .current_dir(&dir)
+            .status();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(&dir)
+            .status();
+
+        let store_arg = vec!["init".to_string()];
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        cmd_git(&store_arg).unwrap();
+        cmd_git(&store_arg).unwrap();
+        std::env::set_current_dir(&cwd).unwrap();
+
+        let gi = fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert_eq!(gi.lines().count(), 8, ".gitignore: {gi}");
+        assert!(gi.contains(".binaric/objects/*.sexpr"));
+        assert!(gi.contains(".binaric/history/"));
+        assert!(gi.contains("target/binaric/"));
+        assert!(gi.contains("dist/"));
+        assert!(gi.contains("*.bkey.json"));
+        assert!(gi.contains(".binaric/provenance/"));
+        assert!(gi.contains(".binaric/mirrors.json"));
+        assert!(gi.contains(".binaric/pkg-heads.json"));
+
+        let ga = fs::read_to_string(dir.join(".gitattributes")).unwrap();
+        assert_eq!(ga.lines().count(), 3, ".gitattributes: {ga}");
+        assert!(ga.contains(".binaric/objects/*.bin -text diff=binaric"));
+        assert!(ga.contains("*.bnr -text diff=binaric"));
+        assert!(ga.contains(".binaric/names/*.ref text eol=lf"));
+
+        assert!(dir.join(".binaric/format.json").exists());
+        let cfg = Command::new("git")
+            .args(["config", "--local", "diff.binaric.textconv"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&cfg.stdout).trim(),
+            "binaric git textconv"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_run_sexpr_handles_pure_and_mismatched_args() {
+        let dir = tempdir("run_sexpr");
+        let double = dir.join("double.sexpr");
+        fs::write(
+            &double,
+            r#"(program [] ((%x i64)) -> (i64)
+  (%two (const i64 2))
+  (%d (prim mul %x %two))
+  (results %d))"#,
+        )
+        .unwrap();
+        cmd_run_os(&double, &[std::ffi::OsString::from("21")]).unwrap();
+
+        let err = cmd_run_os(
+            &double,
+            &[std::ffi::OsString::from("1"), std::ffi::OsString::from("2")],
+        )
+        .unwrap_err();
+        assert!(err.contains("argument count mismatch"), "{err}");
+        assert!(err.contains("usage: binaric run"), "{err}");
+
+        let write_hi = dir.join("write_hi.sexpr");
+        fs::write(
+            &write_hi,
+            r#"(program [io] ((%out (cap stdout))) -> ((cap stdout))
+  (%msg (const str "hi"))
+  (%out2 (bedrock stdout_write %out %msg))
+  (results %out2))"#,
+        )
+        .unwrap();
+        cmd_run_os(&write_hi, &[]).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

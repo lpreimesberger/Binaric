@@ -1,0 +1,4 @@
+; zip_entry error code for a caller-chosen offset
+(program [] ((%a bytes) (%off i64)) -> (i64)
+  ((%ok %name %method %crc %csize %usize %local %flags %next %err) (call @zip_entry %a %off))
+  (results %err))

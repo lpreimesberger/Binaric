@@ -1,0 +1,65 @@
+stored-count	small	t_open	@stored	1
+stored-names	small	t_names	@stored	sha256:0b182d7b071d66361a52df8c1484ad183947fa112cc999f36f270ddf8dae56c4
+stored-extract-hello.txt	small	t_data	@stored 0x68656c6c6f2e747874 1048576	sha256:3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc
+stored-ok-hello.txt	small	t_err	@stored 0x68656c6c6f2e747874 1048576	0
+deflated-count	small	t_open	@deflated	1
+deflated-names	small	t_names	@deflated	sha256:f22e9ca60b2a523f6de744d7bf0d1e2c7447632693fe137870ae1fb886cc72f3
+deflated-extract-repeat.txt	small	t_data	@deflated 0x7265706561742e747874 1048576	sha256:e7a59c6d0322ad16dbc24353444043d11ee08de4fd7e73686fa24d13dc629991
+deflated-ok-repeat.txt	small	t_err	@deflated 0x7265706561742e747874 1048576	0
+multi-count	small	t_open	@multi	4
+multi-names	small	t_names	@multi	sha256:4cf2c683d4367089f9f74616b69ff3881274a501925254aba85e7f337db36d60
+multi-extract-a.txt	small	t_data	@multi 0x612e747874 1048576	sha256:3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc
+multi-ok-a.txt	small	t_err	@multi 0x612e747874 1048576	0
+multi-extract-dir/b.txt	small	t_data	@multi 0x6469722f622e747874 1048576	sha256:e7a59c6d0322ad16dbc24353444043d11ee08de4fd7e73686fa24d13dc629991
+multi-ok-dir/b.txt	small	t_err	@multi 0x6469722f622e747874 1048576	0
+multi-extract-empty.bin	small	t_data	@multi 0x656d7074792e62696e 1048576	sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+multi-ok-empty.bin	small	t_err	@multi 0x656d7074792e62696e 1048576	0
+multi-extract-big.txt	large	t_data	@multi 0x6269672e747874 1048576	sha256:f228e8957dc646648bca85bb3c007ebcd8c8e6841a67aa1293eb16dfa631eca9
+multi-ok-big.txt	large	t_err	@multi 0x6269672e747874 1048576	0
+comment-count	small	t_open	@comment	1
+comment-names	small	t_names	@comment	sha256:0b182d7b071d66361a52df8c1484ad183947fa112cc999f36f270ddf8dae56c4
+comment-extract-hello.txt	small	t_data	@comment 0x68656c6c6f2e747874 1048576	sha256:3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc
+comment-ok-hello.txt	small	t_err	@comment 0x68656c6c6f2e747874 1048576	0
+descriptor-count	small	t_open	@descriptor	2
+descriptor-names	small	t_names	@descriptor	sha256:74c731ecccbadab45485b2313d362bceb202acab2019ff15f08e35a7708374d2
+descriptor-extract-s.txt	small	t_data	@descriptor 0x732e747874 1048576	sha256:3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc
+descriptor-ok-s.txt	small	t_err	@descriptor 0x732e747874 1048576	0
+descriptor-extract-d.txt	small	t_data	@descriptor 0x642e747874 1048576	sha256:e7a59c6d0322ad16dbc24353444043d11ee08de4fd7e73686fa24d13dc629991
+descriptor-ok-d.txt	small	t_err	@descriptor 0x642e747874 1048576	0
+empty-count	small	t_open	@empty	0
+empty-names	small	t_names	@empty	sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+comment-max-65535-extract	large	t_pad_data	%comment_max 99 65535 0x68656c6c6f2e747874 1048576	sha256:3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc
+comment-decoy-count	small	t_open	@comment_decoy	1
+comment-decoy-extract	small	t_data	@comment_decoy 0x68656c6c6f2e747874 1048576	sha256:3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc
+encrypted-rejected	small	t_err	@encrypted 0x68656c6c6f2e747874 1048576	95
+patched-data-flag-rejected	small	t_err	@patched_data 0x68656c6c6f2e747874 1048576	95
+unsupported-method-rejected	small	t_err	@bad_method 0x68656c6c6f2e747874 1048576	95
+truncated-cd-rejected	small	t_err	@trunc_cd 0x68656c6c6f2e747874 1048576	22
+truncated-cd-open	small	t_open	@trunc_cd	-22
+short-count-open	small	t_open	@short_count	-22
+oob-local-offset-rejected	small	t_err	@oob_local 0x68656c6c6f2e747874 1048576	22
+oob-entry-offset-rejected	small	t_entry_err	@stored 999999	22
+negative-entry-offset-rejected	small	t_entry_err	@stored -1	22
+huge-entry-offset-rejected	small	t_entry_err	@stored 9223372036854775807	22
+entry-offset-before-cd-rejected	small	t_entry_err	@stored 0	22
+local-name-length-mismatch-rejected	small	t_err	@name_len_mismatch 0x68656c6c6f2e747874 1048576	22
+local-name-bytes-mismatch-rejected	small	t_err	@name_mismatch 0x68656c6c6f2e747874 1048576	22
+payload-past-eof-rejected	small	t_err	@payload_eof 0x68656c6c6f2e747874 1048576	22
+crc-mismatch-rejected	small	t_err	@crc_mismatch 0x68656c6c6f2e747874 1048576	74
+size-mismatch-rejected	small	t_err	@size_mismatch 0x7265706561742e747874 1048576	74
+corrupt-deflate-rejected	small	t_err	@corrupt_deflate 0x7265706561742e747874 1048576	22
+max-out-stored-rejected	small	t_err	@stored 0x68656c6c6f2e747874 18	27
+max-out-exact-accepted	small	t_err	@stored 0x68656c6c6f2e747874 19	0
+max-out-negative-rejected	small	t_err	@stored 0x68656c6c6f2e747874 -1	22
+max-out-over-64MiB-rejected	small	t_err	@stored 0x68656c6c6f2e747874 67108865	22
+zip-bomb-rejected	large	t_err	@bomb 0x7a65726f732e62696e 1048576	27
+zip-bomb-lying-size-rejected	large	t_err	@bomb_lying 0x7a65726f732e62696e 1048576	27
+missing-name	small	t_err	@stored 0x6e6f70652e747874 1048576	2
+duplicate-name-rejected	small	t_err	@duplicate 0x612e747874 1048576	22
+multidisk-rejected	small	t_open	@multidisk	-95
+zip64-rejected	small	t_open	@zip64_marker	-95
+trailing-junk-rejected	small	t_open	@trailing_junk	-22
+not-a-zip-rejected	small	t_open	@not_zip	-22
+empty-input-rejected	small	t_open	0x	-22
+crc32-check-value	small	t_crc	0x313233343536373839	3421780262
+crc32-empty	small	t_crc	0x	0

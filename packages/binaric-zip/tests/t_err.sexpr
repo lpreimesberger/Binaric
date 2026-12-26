@@ -1,0 +1,15 @@
+; 0 when open, find and extract succeed, else the first error code. -1 = data leaked on failure.
+(program [] ((%a bytes) (%name bytes) (%max i64)) -> (i64)
+  ((%ook %cd %count %oerr) (call @zip_open %a))
+  ((%fok %off %ferr) (call @zip_find %a %name))
+  (%r
+    (if (prim and %ook %fok)
+      (then
+        ((%xok %data %xerr) (call @zip_extract %a %off %max))
+        (%leak (prim and (prim not %xok) (prim ne (prim bytes_len %data) 0)))
+        (%v (select %leak -1 %xerr))
+        (results %v))
+      (else
+        (%e (select %ook %ferr %oerr))
+        (results %e))))
+  (results %r))

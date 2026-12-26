@@ -1,0 +1,3 @@
+(program [] ((%d bytes)) -> (i64)
+  (%c (call @zip_crc32 %d))
+  (results %c))

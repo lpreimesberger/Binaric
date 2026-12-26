@@ -1,0 +1,13 @@
+; Rebuild an archive too long for one argv string (%head followed by %n copies of byte %fill),
+; then extract %name. Used for the maximum-comment fixture.
+(program [] ((%head bytes) (%fill i64) (%n i64) (%name bytes) (%max i64)) -> (bytes)
+  (%seed (prim bytes_of_u8 %fill))
+  (%pad
+    (theta ((%p bytes %seed))
+      (%d (prim bytes_concat %p %p))
+      (%cont (prim lt (prim bytes_len %d) %n))
+      (results %cont %d)))
+  ((%sok %tail) (prim bytes_slice %pad 0 %n))
+  (%a (prim bytes_concat %head %tail))
+  (%r (call @t_data %a %name %max))
+  (results %r))

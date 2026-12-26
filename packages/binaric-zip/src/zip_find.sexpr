@@ -1,0 +1,28 @@
+; Find the entry with exactly this name. -> (ok, entry_off, err)
+; Walks the whole directory: 2 = not found, 22 = malformed directory or duplicate name.
+(program [] ((%a bytes) (%want bytes)) -> (bool i64 i64)
+  ((%eok %cd_off %count %cd_end %eerr) (call @zip_eocd %a))
+  ((%end_off %end_left %found %walk_err)
+    (theta ((%off i64 %cd_off) (%left i64 %count) (%at i64 -1) (%werr i64 %eerr))
+      (%more (prim and (prim gt %left 0) (prim eq %werr 0)))
+      ((%noff %nleft %nat %nerr)
+        (if %more
+          (then
+            ((%rok %name %method %crc %csize %usize %local %flags %next %rerr) (call @zip_record %a %off %cd_end))
+            (%same (prim and %rok (prim bytes_eq %name %want)))
+            (%dup (prim and %same (prim ge %at 0)))
+            (%hit (select %same %off %at))
+            (%e (select %dup 22 %rerr))
+            (%l (prim sub %left 1))
+            (results %next %l %hit %e))
+          (else
+            (results %off %left %at %werr))))
+      (%cont (prim and (prim gt %nleft 0) (prim eq %nerr 0)))
+      (results %cont %noff %nleft %nat %nerr)))
+  (%short (prim and (prim eq %walk_err 0) (prim ne %end_off %cd_end)))
+  (%e1 (select (prim lt %found 0) 2 0))
+  (%e2 (select %short 22 %e1))
+  (%err (select (prim eq %walk_err 0) %e2 %walk_err))
+  (%ok (prim eq %err 0))
+  (%r_off (select %ok %found 0))
+  (results %ok %r_off %err))

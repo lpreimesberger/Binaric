@@ -1,0 +1,95 @@
+{
+  "stored": [
+    {
+      "name": "hello.txt",
+      "method": 0,
+      "size": 19,
+      "compressed": 19,
+      "crc32": 3649156245,
+      "sha256": "3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc"
+    }
+  ],
+  "deflated": [
+    {
+      "name": "repeat.txt",
+      "method": 8,
+      "size": 200,
+      "compressed": 12,
+      "crc32": 3011103704,
+      "sha256": "e7a59c6d0322ad16dbc24353444043d11ee08de4fd7e73686fa24d13dc629991"
+    }
+  ],
+  "multi": [
+    {
+      "name": "a.txt",
+      "method": 0,
+      "size": 19,
+      "compressed": 19,
+      "crc32": 3649156245,
+      "sha256": "3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc"
+    },
+    {
+      "name": "dir/b.txt",
+      "method": 8,
+      "size": 200,
+      "compressed": 12,
+      "crc32": 3011103704,
+      "sha256": "e7a59c6d0322ad16dbc24353444043d11ee08de4fd7e73686fa24d13dc629991"
+    },
+    {
+      "name": "empty.bin",
+      "method": 0,
+      "size": 0,
+      "compressed": 0,
+      "crc32": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "big.txt",
+      "method": 8,
+      "size": 300000,
+      "compressed": 16197,
+      "crc32": 4282707007,
+      "sha256": "f228e8957dc646648bca85bb3c007ebcd8c8e6841a67aa1293eb16dfa631eca9"
+    }
+  ],
+  "comment": [
+    {
+      "name": "hello.txt",
+      "method": 0,
+      "size": 19,
+      "compressed": 19,
+      "crc32": 3649156245,
+      "sha256": "3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc"
+    }
+  ],
+  "comment_max": [
+    {
+      "name": "hello.txt",
+      "method": 0,
+      "size": 19,
+      "compressed": 19,
+      "crc32": 3649156245,
+      "sha256": "3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc"
+    }
+  ],
+  "descriptor": [
+    {
+      "name": "s.txt",
+      "method": 0,
+      "size": 19,
+      "compressed": 19,
+      "crc32": 3649156245,
+      "sha256": "3af1483283b801e7bec6507f2070ccd7fa974eeac22a0b45257c32d98cda6cdc"
+    },
+    {
+      "name": "d.txt",
+      "method": 8,
+      "size": 200,
+      "compressed": 12,
+      "crc32": 3011103704,
+      "sha256": "e7a59c6d0322ad16dbc24353444043d11ee08de4fd7e73686fa24d13dc629991"
+    }
+  ],
+  "empty": []
+}

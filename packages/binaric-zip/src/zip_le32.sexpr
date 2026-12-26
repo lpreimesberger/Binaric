@@ -1,0 +1,9 @@
+; Bounded little-endian u32 at %off (as a non-negative i64). Out of range: (false, 0).
+(program [] ((%b bytes) (%off i64)) -> (bool i64)
+  (%n (prim bytes_len %b))
+  (%ok (prim and (prim ge %off 0) (prim le %off (prim sub %n 4))))
+  ((%oklo %lo) (call @zip_le16 %b %off))
+  ((%okhi %hi) (call @zip_le16 %b (prim add %off 2)))
+  (%v (prim bitor %lo (prim shl %hi 16)))
+  (%r (select %ok %v 0))
+  (results %ok %r))

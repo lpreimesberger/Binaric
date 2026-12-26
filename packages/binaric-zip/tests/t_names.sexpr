@@ -1,0 +1,19 @@
+; every member name followed by a newline, walked with zip_entry / next_off
+(program [] ((%a bytes)) -> (bytes)
+  ((%ook %cd %count %oerr) (call @zip_open %a))
+  (%nl (const bytes #x"0a"))
+  (%empty (const bytes #x""))
+  ((%end_off %end_left %names)
+    (theta ((%off i64 %cd) (%left i64 %count) (%acc bytes %empty))
+      ((%noff %nleft %nacc)
+        (if (prim gt %left 0)
+          (then
+            ((%ok %name %method %crc %csize %usize %local %flags %next %err) (call @zip_entry %a %off))
+            (%joined (prim bytes_concat %acc %name %nl))
+            (%l (prim sub %left 1))
+            (results %next %l %joined))
+          (else
+            (results %off %left %acc))))
+      (%cont (prim gt %nleft 0))
+      (results %cont %noff %nleft %nacc)))
+  (results %names))

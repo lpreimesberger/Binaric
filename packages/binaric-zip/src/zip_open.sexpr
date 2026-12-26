@@ -1,0 +1,23 @@
+; Open an archive: validate the EOCD and walk the whole central directory.
+; -> (ok, cd_offset, entry_count, err)
+(program [] ((%a bytes)) -> (bool i64 i64 i64)
+  ((%eok %cd_off %count %cd_end %eerr) (call @zip_eocd %a))
+  ((%end_off %end_left %walk_err)
+    (theta ((%off i64 %cd_off) (%left i64 %count) (%werr i64 %eerr))
+      (%more (prim and (prim gt %left 0) (prim eq %werr 0)))
+      ((%noff %nleft %nerr)
+        (if %more
+          (then
+            ((%rok %name %method %crc %csize %usize %local %flags %next %rerr) (call @zip_record %a %off %cd_end))
+            (%l (prim sub %left 1))
+            (results %next %l %rerr))
+          (else
+            (results %off %left %werr))))
+      (%cont (prim and (prim gt %nleft 0) (prim eq %nerr 0)))
+      (results %cont %noff %nleft %nerr)))
+  (%short (prim and (prim eq %walk_err 0) (prim ne %end_off %cd_end)))
+  (%err (select %short 22 %walk_err))
+  (%ok (prim eq %err 0))
+  (%r_off (select %ok %cd_off 0))
+  (%r_count (select %ok %count 0))
+  (results %ok %r_off %r_count %err))

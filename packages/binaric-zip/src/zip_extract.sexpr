@@ -1,0 +1,64 @@
+; Extract one member. -> (ok, data, err). data is empty unless ok.
+; Methods 0 (stored) and 8 (deflate). Central directory sizes and CRC are authoritative
+; (local data-descriptor fields are ignored). The CRC-32 and size are always checked.
+(program [] ((%a bytes) (%entry_off i64) (%max_out i64)) -> (bool bytes i64)
+  ((%eok %cd_off %count %cd_end %eerr) (call @zip_eocd %a))
+  ((%rok %name %method %crc %csize %usize %local %flags %next %rerr) (call @zip_record %a %entry_off %cd_end))
+  (%empty (const bytes #x""))
+  (%nlen (prim bytes_len %name))
+  ((%ok0 %lsig) (call @zip_le32 %a %local))
+  ((%ok1 %lflags) (call @zip_le16 %a (prim add %local 6)))
+  ((%ok2 %lmethod) (call @zip_le16 %a (prim add %local 8)))
+  ((%ok3 %lnlen) (call @zip_le16 %a (prim add %local 26)))
+  ((%ok4 %lelen) (call @zip_le16 %a (prim add %local 28)))
+  ((%okn %lname) (prim bytes_slice %a (prim add %local 30) %lnlen))
+  (%start (prim add (prim add (prim add %local 30) %lnlen) %lelen))
+  ; flag bits 0, 6, 13 (encryption) and 5 (patched data) = 0x2061
+  (%encrypted (prim ne (prim bitand (prim bitor %flags %lflags) 8289) 0))
+  (%bad_method (prim and (prim ne %method 0) (prim ne %method 8)))
+  (%bad_max (prim or (prim lt %max_out 0) (prim gt %max_out 67108864)))
+  (%too_big (prim gt %usize %max_out))
+  (%bad_stored (prim and (prim eq %method 0) (prim ne %csize %usize)))
+  (%bad_local_a (prim or (prim gt (prim add %local 30) %cd_off) (prim ne %lsig 67324752)))
+  (%bad_local_b (prim or (prim ne %lmethod %method) (prim ne %lnlen %nlen)))
+  (%bad_local_c (prim or (prim not (prim bytes_eq %lname %name)) (prim gt (prim add %start %csize) %cd_off)))
+  (%bad_local (prim or %bad_local_a (prim or %bad_local_b %bad_local_c)))
+  ; lowest priority first
+  (%e1 (select %bad_stored 74 0))
+  (%e2 (select %too_big 27 %e1))
+  (%e3 (select %bad_local 22 %e2))
+  (%e4 (select %bad_max 22 %e3))
+  (%e5 (select %bad_method 95 %e4))
+  (%e6 (select %encrypted 95 %e5))
+  (%e7 (select %rok %e6 %rerr))
+  (%e8 (select (prim lt %entry_off %cd_off) 22 %e7))
+  (%pre (select %eok %e8 %eerr))
+  ((%ok %data %err)
+    (if (prim eq %pre 0)
+      (then
+        ((%sok %payload) (prim bytes_slice %a %start %csize))
+        ((%dok %out %derr)
+          (if (prim eq %method 8)
+            (then
+              ((%iok %iout %ierr) (bedrock inflate_raw %payload %max_out))
+              (results %iok %iout %ierr))
+            (else
+              (%t (const bool true))
+              (%z (const i64 0))
+              (results %t %payload %z))))
+        ((%vok %vout %verr)
+          (if %dok
+            (then
+              (%actual (call @zip_crc32 %out))
+              (%match (prim and (prim eq (prim bytes_len %out) %usize) (prim eq %actual %crc)))
+              (%kept (select %match %out %empty))
+              (%code (select %match 0 74))
+              (results %match %kept %code))
+            (else
+              (%f (const bool false))
+              (results %f %empty %derr))))
+        (results %vok %vout %verr))
+      (else
+        (%f (const bool false))
+        (results %f %empty %pre))))
+  (results %ok %data %err))

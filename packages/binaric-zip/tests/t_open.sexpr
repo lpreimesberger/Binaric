@@ -1,0 +1,5 @@
+; entry count, or minus the error code
+(program [] ((%a bytes)) -> (i64)
+  ((%ok %off %count %err) (call @zip_open %a))
+  (%r (select %ok %count (prim sub 0 %err)))
+  (results %r))

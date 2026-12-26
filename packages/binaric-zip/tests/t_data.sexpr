@@ -1,0 +1,7 @@
+; the extracted bytes (empty on any failure)
+(program [] ((%a bytes) (%name bytes) (%max i64)) -> (bytes)
+  ((%fok %off %ferr) (call @zip_find %a %name))
+  ((%xok %data %xerr) (call @zip_extract %a %off %max))
+  (%empty (const bytes #x""))
+  (%r (select %fok %data %empty))
+  (results %r))

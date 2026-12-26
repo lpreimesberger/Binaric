@@ -1,6 +1,6 @@
 # Binaric Bootstrap — Plan
 
-**Status:** Stage 0 done (`0e74b3d`); stages 1–5 backlog (Rust compiler/runtime remains primary until needed). Owner: Grok.
+**Status:** Stages 0–5 complete. Owner: Grok.
 
 **Stage 0:** done. Corpus and oracle landed (`tests/bootstrap_oracle.rs`, `tools/bootstrap/`): 15 accepted rows, 12 reject rows, the 10 `blake3_ref` graphs, a 191-entry contract table, and 3 BIRC v1 decode fixtures, all frozen under hash format 3 (`binaric-rvsdg-v0.13`) and BIRC v1.
 **Comment style:** same fenced blocks as the other docs (`gemma`, `claude`, `deep`).

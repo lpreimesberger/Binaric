@@ -1,0 +1,21 @@
+; Stage 5 entry. Check-encoding in, canonical bytes, BLAKE3, and BIRC v1 out.
+(program [] ((%check_blob bytes) (%contracts bytes)) -> (bool i64 bytes bytes bytes)
+  ((%ok %err %canon %hash) (call @s3_canonicalize %check_blob %contracts))
+  (%empty (const bytes #x""))
+  ((%ok2 %err2 %canon2 %hash2 %birc)
+    (if %ok
+      (then
+        ((%eok %eerr %img) (call @s4_emit %canon %contracts))
+        ((%ok3 %err3 %canon3 %hash3 %birc3)
+          (if %eok
+            (then
+              (%z (const i64 0))
+              (results %eok %z %canon %hash %img))
+            (else
+              (%f (const bool false))
+              (results %f %eerr %empty %empty %empty))))
+        (results %ok3 %err3 %canon3 %hash3 %birc3))
+      (else
+        (%f (const bool false))
+        (results %f %err %empty %empty %empty))))
+  (results %ok2 %err2 %canon2 %hash2 %birc))

@@ -1,0 +1,18 @@
+(program [] ((%nodes bytes) (%nnode i64)) -> (i64)
+  (%zero (const i64 0))
+  ((%fs %fi)
+    (theta ((%s i64 %zero) (%i i64 %zero))
+      (%more (prim lt %i %nnode))
+      ((%s2 %i2)
+        (if %more
+          (then
+            (%nine (const i64 9))
+            (%oc (call @s4_nget %nodes %i %nine))
+            (%s3 (prim add %s %oc))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %s3 %i3))
+          (else (results %s %i))))
+      (%cont (prim lt %i2 %nnode))
+      (results %cont %s2 %i2)))
+  (results %fs))

@@ -1,0 +1,46 @@
+; Append relocated branch frames and rewrite Par entries.
+(program [] ((%root bytes) (%frames bytes) (%nregs bytes) (%qn i64) (%mx i64)) -> (bytes i64)
+  (%zero (const i64 0))
+  ; count root instructions
+  (%rlen (prim bytes_len %root))
+  ((%rpc %ri)
+    (theta ((%p i64 %zero) (%i i64 %zero))
+      (%more (prim lt %p %rlen))
+      ((%p2 %i2)
+        (if %more
+          (then
+            (%p3 (call @s4_iskip %root %p))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %p3 %i3))
+          (else
+            (results %p %i))))
+      (%cont (prim lt %p2 %rlen))
+      (results %cont %p2 %i2)))
+  ; starts and relocated frames
+  (%empty (const bytes #x""))
+  ((%fcode %fstarts %fp %fi %fpc)
+    (theta ((%out bytes %root) (%starts bytes %empty) (%p i64 %zero) (%i i64 %zero) (%pc i64 %ri))
+      (%more (prim lt %i %qn))
+      ((%out2 %st2 %p2 %i2 %pc2)
+        (if %more
+          (then
+            (%clen (call @s4_rd32 %frames %p))
+            (%four (const i64 4))
+            (%p1 (prim add %p %four))
+            (%raw (call @s4_slice %frames %p1 %clen))
+            ((%rel %ic) (call @s4_reloc %raw %pc))
+            (%stb (call @s4_le32 %pc))
+            (%st3 (prim bytes_concat %starts %stb))
+            (%out3 (prim bytes_concat %out %rel))
+            (%pc3 (prim add %pc %ic))
+            (%next (prim add %p1 %clen))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %out3 %st3 %next %i3 %pc3))
+          (else
+            (results %out %starts %p %i %pc))))
+      (%cont (prim lt %i2 %qn))
+      (results %cont %out2 %st2 %p2 %i2 %pc2)))
+  (%patched (call @s4_ppar %fcode %fstarts %nregs))
+  (results %patched %mx))

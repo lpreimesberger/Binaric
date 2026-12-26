@@ -1,0 +1,6 @@
+(program [] ((%hold bytes) (%regs bytes)) -> (bytes)
+  (%n (prim bytes_len %regs))
+  (%lb (call @s4_le32 %n))
+  (%a (prim bytes_concat %hold %lb))
+  (%b (prim bytes_concat %a %regs))
+  (results %b))

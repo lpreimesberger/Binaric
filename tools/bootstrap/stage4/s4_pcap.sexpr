@@ -1,0 +1,36 @@
+; True when a BIRC type encoding contains tag 6 or tag 8.
+(program [] ((%b bytes)) -> (bool)
+  (%blen (prim bytes_len %b))
+  (%zero (const i64 0))
+  ((%fhit %fp)
+    (theta ((%hit bool false) (%p i64 %zero))
+      (%more (prim lt %p %blen))
+      (%miss (prim not %hit))
+      (%go (prim and %more %miss))
+      ((%hit2 %p2)
+        (if %go
+          (then
+            (%tag (call @s4_rd8 %b %p))
+            (%six (const i64 6))
+            (%eight (const i64 8))
+            (%a (prim eq %tag %six))
+            (%c (prim eq %tag %eight))
+            (%here (prim or %a %c))
+            (%one (const i64 1))
+            (%two (const i64 2))
+            ((%p3)
+              (if %c
+                (then
+                  (%pn (prim add %p %two))
+                  (results %pn))
+                (else
+                  (%pn (prim add %p %one))
+                  (results %pn))))
+            (results %here %p3))
+          (else
+            (results %hit %p))))
+      (%more2 (prim lt %p2 %blen))
+      (%miss2 (prim not %hit2))
+      (%cont (prim and %more2 %miss2))
+      (results %cont %hit2 %p2)))
+  (results %fhit))

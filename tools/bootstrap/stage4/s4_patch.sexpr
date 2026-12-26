@@ -1,0 +1,13 @@
+; Replace the little-endian u32 at byte offset %off.
+(program [] ((%b bytes) (%off i64) (%v i64)) -> (bytes)
+  (%zero (const i64 0))
+  (%pre (call @s4_slice %b %zero %off))
+  (%four (const i64 4))
+  (%mid (call @s4_le32 %v))
+  (%tail0 (prim add %off %four))
+  (%blen (prim bytes_len %b))
+  (%tn (prim sub %blen %tail0))
+  (%tail (call @s4_slice %b %tail0 %tn))
+  (%a (prim bytes_concat %pre %mid))
+  (%out (prim bytes_concat %a %tail))
+  (results %out))

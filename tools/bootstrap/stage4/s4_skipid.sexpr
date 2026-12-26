@@ -1,0 +1,6 @@
+; Position after kind byte and contract id string.
+(program [] ((%tab bytes) (%ep i64)) -> (i64)
+  (%one (const i64 1))
+  (%body (prim add %ep %one))
+  ((%ok %p1) (call @s1_bstr %tab %body))
+  (results %p1))

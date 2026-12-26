@@ -1,0 +1,116 @@
+(program [] ((%c bytes) (%p i64) (%op i64)) -> (i64)
+  (%one (const i64 1))
+  (%k8 (const i64 8))
+  (%k20 (const i64 20))
+  (%k28 (const i64 28))
+  (%k29 (const i64 29))
+  (%k30 (const i64 30))
+  (%k31 (const i64 31))
+  (%k32 (const i64 32))
+  (%k33 (const i64 33))
+  (%k34 (const i64 34))
+  (%k35 (const i64 35))
+  (%is8 (prim eq %op %k8))
+  ((%end)
+    (if %is8
+      (then
+        (%p1 (prim add %p %one))
+        (%two (const i64 2))
+        (%p2 (prim add %p1 %two))
+        (%p3 (call @s4_lskip %c %p2))
+        (%e (call @s4_lskip %c %p3))
+        (results %e))
+      (else
+        (%is20 (prim eq %op %k20))
+        ((%e2)
+          (if %is20
+            (then
+              (%two (const i64 2))
+              (%p2 (prim add %p %two))
+              (%p3 (call @s4_lskip %c %p2))
+              (%e (call @s4_lskip %c %p3))
+              (results %e))
+            (else
+              (%is28 (prim eq %op %k28))
+              ((%e3)
+                (if %is28
+                  (then
+                    (%seven (const i64 7))
+                    (%p7 (prim add %p %seven))
+                    (%e (call @s4_lskip %c %p7))
+                    (results %e))
+                  (else
+                    (%is29 (prim eq %op %k29))
+                    ((%e4)
+                      (if %is29
+                        (then
+                          (%three (const i64 3))
+                          (%np (prim add %p %three))
+                          (%n (call @s4_rd16 %c %np))
+                          (%five (const i64 5))
+                          (%tp (prim add %p %five))
+                          (%four (const i64 4))
+                          (%nb (prim mul %n %four))
+                          (%e (prim add %tp %nb))
+                          (results %e))
+                        (else
+                          (%is30 (prim eq %op %k30))
+                          ((%e5)
+                            (if %is30
+                              (then
+                                (%five (const i64 5))
+                                (%p5 (prim add %p %five))
+                                (%e (call @s4_lskip %c %p5))
+                                (results %e))
+                              (else
+                                (%is31 (prim eq %op %k31))
+                                ((%e6)
+                                  (if %is31
+                                    (then
+                                      (%two (const i64 2))
+                                      (%p2 (prim add %p %two))
+                                      (%p3 (call @s4_lskip %c %p2))
+                                      (%p4 (call @s4_lskip %c %p3))
+                                      (%eight (const i64 8))
+                                      (%e (prim add %p4 %eight))
+                                      (results %e))
+                                    (else
+                                      (%is32 (prim eq %op %k32))
+                                      ((%e7)
+                                        (if %is32
+                                          (then
+                                            (%four (const i64 4))
+                                            (%p4 (prim add %p %four))
+                                            (%p5 (call @s4_lskip %c %p4))
+                                            (%e (call @s4_lskip %c %p5))
+                                            (results %e))
+                                          (else
+                                            (%is34 (prim eq %op %k34))
+                                            ((%e8)
+                                              (if %is34
+                                                (then
+                                                  (%five (const i64 5))
+                                                  (%p5 (prim add %p %five))
+                                                  (%p6 (call @s4_lskip %c %p5))
+                                                  (%four (const i64 4))
+                                                  (%e (prim add %p6 %four))
+                                                  (results %e))
+                                                (else
+                                                  (%is35 (prim eq %op %k35))
+                                                  ((%e9)
+                                                    (if %is35
+                                                      (then
+                                                        (%e (call @s4_cskip %c %p))
+                                                        (results %e))
+                                                      (else
+                                                        (%e (call @s4_pskip %c %p))
+                                                        (results %e))))
+                                                  (results %e9))))
+                                            (results %e8))))
+                                      (results %e7))))
+                                (results %e6))))
+                          (results %e5))))
+                    (results %e4))))
+              (results %e3))))
+        (results %e2))))
+  (results %end))

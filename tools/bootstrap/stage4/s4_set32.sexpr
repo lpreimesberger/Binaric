@@ -1,0 +1,5 @@
+(program [] ((%b bytes) (%i i64) (%v i64)) -> (bytes)
+  (%four (const i64 4))
+  (%off (prim mul %i %four))
+  (%out (call @s4_patch %b %off %v))
+  (results %out))

@@ -1,0 +1,7 @@
+(program [] ((%v i64)) -> (bytes)
+  (%b0 (prim bytes_of_u8 %v))
+  (%sh (const i64 8))
+  (%hi (prim shr_u %v %sh))
+  (%b1 (prim bytes_of_u8 %hi))
+  (%out (prim bytes_concat %b0 %b1))
+  (results %out))

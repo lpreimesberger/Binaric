@@ -1,0 +1,26 @@
+; Skip a Par instruction.
+(program [] ((%c bytes) (%p i64)) -> (i64)
+  (%one (const i64 1))
+  (%p1 (prim add %p %one))
+  (%n (call @s4_rd16 %c %p1))
+  (%two (const i64 2))
+  (%p2 (prim add %p1 %two))
+  (%zero (const i64 0))
+  ((%fp %fi)
+    (theta ((%p3 i64 %p2) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      ((%p4 %i2)
+        (if %more
+          (then
+            (%six (const i64 6))
+            (%p5 (prim add %p3 %six))
+            (%p6 (call @s4_lskip %c %p5))
+            (%p7 (call @s4_lskip %c %p6))
+            (%one2 (const i64 1))
+            (%i3 (prim add %i %one2))
+            (results %p7 %i3))
+          (else
+            (results %p3 %i))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %p4 %i2)))
+  (results %fp))

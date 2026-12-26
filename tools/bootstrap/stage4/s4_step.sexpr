@@ -1,0 +1,43 @@
+; One lowering step. Returns the updated lowering state.
+(program [] ((%blob bytes) (%nodes bytes) (%regs bytes) (%kids bytes) (%rnodes bytes) (%contracts bytes)
+             (%sums bytes) (%sc i64) (%strs bytes) (%strc i64) (%byts bytes) (%bc i64) (%calls bytes) (%cc i64)
+             (%ports bytes) (%args bytes) (%code bytes) (%pc i64) (%nreg i64)
+             (%stk bytes) (%depth i64) (%hold bytes) (%res bytes) (%queue bytes) (%qn i64))
+  -> (bytes bytes bytes i64 i64 bytes i64 bytes bytes bytes i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%top (prim sub %depth %one))
+  (%kind (call @s4_fget %stk %top %zero))
+  (%isrun (prim eq %kind %one))
+  ((%ports2 %args2 %code2 %pc2 %nreg2 %stk2 %depth2 %hold2 %res2 %queue2 %qn2)
+    (if %isrun
+      (then
+        ((%p %a %c %pcA %nr %st %d %h %r %q %qnA)
+          (call @s4_run %blob %nodes %regs %kids %rnodes %contracts %sums %sc %strs %strc %byts %bc %calls %cc
+            %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn))
+        (results %p %a %c %pcA %nr %st %d %h %r %q %qnA))
+      (else
+        (%two (const i64 2))
+        (%isg (prim eq %kind %two))
+        ((%p %a %c %pcA %nr %st %d %h %r %q %qnA)
+          (if %isg
+            (then
+              ((%pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB)
+                (call @s4_gback %nodes %regs %kids %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn))
+              (results %pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB))
+            (else
+              (%three (const i64 3))
+              (%ist (prim eq %kind %three))
+              ((%pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB)
+                (if %ist
+                  (then
+                    ((%pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC)
+                      (call @s4_tback %nodes %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn))
+                    (results %pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC))
+                  (else
+                    ((%pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC)
+                      (call @s4_mback %blob %nodes %regs %kids %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn))
+                    (results %pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC))))
+              (results %pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB))))
+        (results %p %a %c %pcA %nr %st %d %h %r %q %qnA))))
+  (results %ports2 %args2 %code2 %pc2 %nreg2 %stk2 %depth2 %hold2 %res2 %queue2 %qn2))

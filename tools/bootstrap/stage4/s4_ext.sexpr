@@ -1,0 +1,45 @@
+; Closed-form BCT1 bedrock index to BedrockExt op.
+(program [] ((%idx i64)) -> (i64)
+  (%k13 (const i64 13))
+  (%k71 (const i64 71))
+  (%k72 (const i64 72))
+  (%k73 (const i64 73))
+  (%k116 (const i64 116))
+  (%ge13 (prim lt %k71 %idx))
+  (%le71 (prim lt %idx %k13))
+  ; idx in 13..=71 when !(idx < 13) and !(71 < idx)
+  (%lt13 (prim lt %idx %k13))
+  (%gt71 (prim lt %k71 %idx))
+  (%inA0 (prim not %lt13))
+  (%inA1 (prim not %gt71))
+  (%inA (prim and %inA0 %inA1))
+  ((%op)
+    (if %inA
+      (then
+        (%v (prim sub %idx %k13))
+        (results %v))
+      (else
+        (%is72 (prim eq %idx %k72))
+        ((%op2)
+          (if %is72
+            (then
+              (%v (const i64 103))
+              (results %v))
+            (else
+              (%lt73 (prim lt %idx %k73))
+              (%gt116 (prim lt %k116 %idx))
+              (%ge73 (prim not %lt73))
+              (%le116 (prim not %gt116))
+              (%inB (prim and %ge73 %le116))
+              ((%op3)
+                (if %inB
+                  (then
+                    (%fourteen (const i64 14))
+                    (%v (prim sub %idx %fourteen))
+                    (results %v))
+                  (else
+                    (%v (prim sub %idx %k13))
+                    (results %v))))
+              (results %op3))))
+        (results %op2))))
+  (results %op))

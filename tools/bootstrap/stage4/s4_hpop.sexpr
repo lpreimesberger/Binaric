@@ -1,0 +1,26 @@
+; Pop the last length-prefixed blob. Returns (hold, blob).
+(program [] ((%hold bytes)) -> (bytes bytes)
+  (%hlen (prim bytes_len %hold))
+  (%zero (const i64 0))
+  ; scan to find last record start
+  ((%fp %fs)
+    (theta ((%p i64 %zero) (%start i64 %zero))
+      (%more (prim lt %p %hlen))
+      ((%p2 %s2)
+        (if %more
+          (then
+            (%n (call @s4_rd32 %hold %p))
+            (%four (const i64 4))
+            (%p1 (prim add %p %four))
+            (%next (prim add %p1 %n))
+            (results %next %p))
+          (else
+            (results %p %start))))
+      (%cont (prim lt %p2 %hlen))
+      (results %cont %p2 %s2)))
+  (%n (call @s4_rd32 %hold %fs))
+  (%four (const i64 4))
+  (%bp (prim add %fs %four))
+  (%blob (call @s4_slice %hold %bp %n))
+  (%pre (call @s4_slice %hold %zero %fs))
+  (results %pre %blob))

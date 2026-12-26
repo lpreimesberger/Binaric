@@ -1,0 +1,84 @@
+(program [] ((%blob bytes) (%nodes bytes) (%regs bytes) (%kids bytes)
+             (%ports bytes) (%args bytes) (%code bytes) (%pc i64) (%nreg i64)
+             (%stk bytes) (%depth i64) (%hold bytes) (%res bytes) (%queue bytes) (%qn i64))
+  -> (bytes bytes bytes i64 i64 bytes i64 bytes bytes bytes i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%top (prim sub %depth %one))
+  (%nid (call @s4_fget %stk %top %one))
+  (%arm (call @s4_fget %stk %top %two))
+  (%five (const i64 5))
+  (%vc (call @s4_fget %stk %top %five))
+  ((%holdA %tblob) (call @s4_hpop %hold))
+  ; outs are under targets; peek by popping outs then pushing back after move
+  ((%holdB %outs) (call @s4_hpop %holdA))
+  ((%codeA %pcA) (call @s4_movesb %code %pc %outs %res))
+  (%next (prim add %arm %one))
+  (%more (prim lt %next %vc))
+  ((%ports2 %args2 %code2 %pc2 %nreg2 %stk2 %depth2 %hold2)
+    (if %more
+      (then
+        (%op (const i64 11))
+        (%ob (prim bytes_of_u8 %op))
+        (%c1 (prim bytes_concat %codeA %ob))
+        (%joff (prim bytes_len %c1))
+        (%zb (const bytes #x"00000000"))
+        (%codeB (prim bytes_concat %c1 %zb))
+        (%pcB (prim add %pcA %one))
+        (%jb0 (call @s4_le32 %joff))
+        (%magic (const bytes #x"4a4d5031"))
+        (%jb (prim bytes_concat %jb0 %magic))
+        (%holdC (call @s4_hpush %holdB %jb))
+        (%holdD (call @s4_hpush %holdC %outs))
+        (%holdE (call @s4_hpush %holdD %tblob))
+        (%stkA (call @s4_fset %stk %top %two %next))
+        (%four (const i64 4))
+        (%scrut (call @s4_fget %stkA %top %four))
+        ; fwd is under outs, jumps sit between fwd and outs. Recover fwd by scanning? 
+        ; After popping targets and outs, holdB top is last jump or fwd.
+        ; Store fwd in a second hold pop/push: jumps were pushed after outs originally, then targets.
+        ; Current hold after arm start: fwd, outs, targets. After first arm, jumps inserted before targets.
+        ; Recover fwd: it is the first of the match triple. Use frame? Simpler recompute fwd from node inputs is hard without ports.
+        ; Push fwd onto frame? Store fwd bytes in hold bottom. 
+        ; I'll re-read fwd from the hold by popping jumps until a blob whose length is not 4, then outs already popped.
+        ; After pop targets and outs, remaining top is either a 4-byte jump or fwd.
+        (%fwd (call @s4_mfwd %holdB))
+        ((%p %a %c %pcC %nr %st %d %h)
+          (call @s4_arm %blob %nodes %regs %kids %ports %args %codeB %pcB %nreg %stkA %depth %holdE %nid %next %scrut %fwd))
+        (results %p %a %c %pcC %nr %st %d %h))
+      (else
+        (%three (const i64 3))
+        (%toff (call @s4_fget %stk %top %three))
+        ; write each target u32
+        (%tlen (prim bytes_len %tblob))
+        ((%codeB %ti)
+          (theta ((%c bytes %codeA) (%i i64 %zero))
+            (%more2 (prim lt %i %tlen))
+            ((%c2 %i2)
+              (if %more2
+                (then
+                  (%tv (call @s4_rd32 %tblob %i))
+                  (%off (prim add %toff %i))
+                  (%c3 (call @s4_patch %c %off %tv))
+                  (%four (const i64 4))
+                  (%i3 (prim add %i %four))
+                  (results %c3 %i3))
+                (else
+                  (results %c %i))))
+            (%cont (prim lt %i2 %tlen))
+            (results %cont %c2 %i2)))
+        ; patch jump offsets still on holdB until fwd/outs boundary: jumps are 4-byte blobs
+        ((%holdC %codeC) (call @s4_mpatch %holdB %codeB %pcA))
+        ((%holdD %mark) (call @s4_hpop %holdC))
+        ((%holdE %fwd) (call @s4_hpop %holdD))
+        (%ten (const i64 10))
+        (%obase (call @s4_nget %nodes %nid %ten))
+        (%portsA (call @s4_pset %ports %obase %outs))
+        (%depthA (prim sub %depth %one))
+        (%pt (prim sub %depthA %one))
+        (%ni (call @s4_fget %stk %pt %two))
+        (%ni2 (prim add %ni %one))
+        (%stkA (call @s4_fset %stk %pt %two %ni2))
+        (results %portsA %args %codeC %pcA %nreg %stkA %depthA %holdE))))
+  (results %ports2 %args2 %code2 %pc2 %nreg2 %stk2 %depth2 %hold2 %res %queue %qn))

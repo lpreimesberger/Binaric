@@ -1,0 +1,7 @@
+; Region field. Stride 11.
+(program [] ((%regs bytes) (%i i64) (%f i64)) -> (i64)
+  (%st (const i64 11))
+  (%base (prim mul %i %st))
+  (%idx (prim add %base %f))
+  (%v (call @s4_get %regs %idx))
+  (results %v))

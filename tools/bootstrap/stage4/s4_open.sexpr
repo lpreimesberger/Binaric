@@ -1,0 +1,39 @@
+(program [] ((%blob bytes) (%nodes bytes) (%regs bytes) (%kids bytes) (%rnodes bytes)
+             (%sums bytes) (%sc i64)
+             (%ports bytes) (%args bytes) (%code bytes) (%pc i64) (%nreg i64)
+             (%stk bytes) (%depth i64) (%hold bytes) (%res bytes) (%queue bytes) (%qn i64)
+             (%rid i64) (%nid i64) (%nkind i64))
+  -> (bytes bytes bytes i64 i64 bytes i64 bytes bytes bytes i64)
+  (%three (const i64 3))
+  (%isg (prim eq %nkind %three))
+  ((%ports2 %args2 %code2 %pc2 %nreg2 %stk2 %depth2 %hold2 %res2 %queue2 %qn2)
+    (if %isg
+      (then
+        ((%p %a %c %pcA %nr %st %d %h %r %q %qnA)
+          (call @s4_gopen %blob %nodes %regs %kids %rnodes %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn %rid %nid))
+        (results %p %a %c %pcA %nr %st %d %h %r %q %qnA))
+      (else
+        (%four (const i64 4))
+        (%ist (prim eq %nkind %four))
+        ((%p %a %c %pcA %nr %st %d %h %r %q %qnA)
+          (if %ist
+            (then
+              ((%pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB)
+                (call @s4_topen %blob %nodes %regs %kids %rnodes %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn %rid %nid))
+              (results %pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB))
+            (else
+              (%eight (const i64 8))
+              (%ism (prim eq %nkind %eight))
+              ((%pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB)
+                (if %ism
+                  (then
+                    ((%pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC)
+                      (call @s4_mopen %blob %nodes %regs %kids %rnodes %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn %rid %nid))
+                    (results %pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC))
+                  (else
+                    ((%pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC)
+                      (call @s4_popen %blob %nodes %regs %kids %rnodes %ports %args %code %pc %nreg %stk %depth %hold %res %queue %qn %rid %nid))
+                    (results %pC %aC %cC %pcC %nrC %stC %dC %hC %rC %qC %qnC))))
+              (results %pB %aB %cB %pcB %nrB %stB %dB %hB %rB %qB %qnB))))
+        (results %p %a %c %pcA %nr %st %d %h %r %q %qnA))))
+  (results %ports2 %args2 %code2 %pc2 %nreg2 %stk2 %depth2 %hold2 %res2 %queue2 %qn2))

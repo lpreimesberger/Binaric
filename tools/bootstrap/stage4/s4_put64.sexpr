@@ -1,0 +1,3 @@
+(program [] ((%o bytes) (%c buf) (%l i64) (%v i64)) -> (bytes buf i64)
+  ((%o2 %c2 %l2) (call @s1_put64 %o %c %l %v))
+  (results %o2 %c2 %l2))

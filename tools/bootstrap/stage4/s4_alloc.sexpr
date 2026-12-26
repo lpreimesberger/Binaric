@@ -1,0 +1,23 @@
+; Allocate %n registers starting at %nreg. Returns (dst bytes, next nreg).
+(program [] ((%nreg i64) (%n i64)) -> (bytes i64)
+  (%zero (const i64 0))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%nok %chunk) (prim buf_new %cap %zero))
+  ((%fo %fc %fl %fi %fr)
+    (theta ((%o bytes %empty) (%c buf %chunk) (%l i64 %zero) (%i i64 %zero) (%r i64 %nreg))
+      (%more (prim lt %i %n))
+      ((%o2 %c2 %l2 %i2 %r2)
+        (if %more
+          (then
+            ((%o3 %c3 %l3) (call @s4_put16 %o %c %l %r))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (%r3 (prim add %r %one))
+            (results %o3 %c3 %l3 %i3 %r3))
+          (else
+            (results %o %c %l %i %r))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %o2 %c2 %l2 %i2 %r2)))
+  (%out (call @s4_fin %fo %fc %fl))
+  (results %out %fr))

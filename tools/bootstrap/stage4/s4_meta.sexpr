@@ -1,0 +1,33 @@
+; BedrockExt meta_a: sum index of the last sum output, else 0.
+(program [] ((%outs bytes) (%sums bytes) (%count i64)) -> (i64)
+  (%zero (const i64 0))
+  (%n (call @s4_rd32 %outs %zero))
+  (%four (const i64 4))
+  (%p0 (const i64 4))
+  ((%fp %fi %fm)
+    (theta ((%p i64 %p0) (%i i64 %zero) (%m i64 %zero))
+      (%more (prim lt %i %n))
+      ((%p2 %i2 %m2)
+        (if %more
+          (then
+            (%tag (call @s4_rd8 %outs %p))
+            (%five (const i64 5))
+            (%iss (prim eq %tag %five))
+            (%end (call @s2_tend %outs %p))
+            ((%m3)
+              (if %iss
+                (then
+                  (%len (prim sub %end %p))
+                  (%key (call @s4_slice %outs %p %len))
+                  (%idx (call @s4_sfind %sums %count %key))
+                  (results %idx))
+                (else
+                  (results %m))))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %end %i3 %m3))
+          (else
+            (results %p %i %m))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %p2 %i2 %m2)))
+  (results %fm))

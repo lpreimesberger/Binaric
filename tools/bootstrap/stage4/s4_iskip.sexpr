@@ -1,0 +1,108 @@
+; End offset of the instruction at %p.
+(program [] ((%c bytes) (%p i64)) -> (i64)
+  (%op (call @s4_rd8 %c %p))
+  (%one (const i64 1))
+  (%p1 (prim add %p %one))
+  (%zero (const i64 0))
+  ; fixed-size groups
+  (%k0 (const i64 0))
+  (%k1 (const i64 1))
+  (%k2 (const i64 2))
+  (%k3 (const i64 3))
+  (%k4 (const i64 4))
+  (%k5 (const i64 5))
+  (%k6 (const i64 6))
+  (%k7 (const i64 7))
+  (%k9 (const i64 9))
+  (%k10 (const i64 10))
+  (%k11 (const i64 11))
+  (%k12 (const i64 12))
+  (%k13 (const i64 13))
+  (%k14 (const i64 14))
+  (%k15 (const i64 15))
+  (%k16 (const i64 16))
+  (%k17 (const i64 17))
+  (%k18 (const i64 18))
+  (%k19 (const i64 19))
+  (%k21 (const i64 21))
+  (%k22 (const i64 22))
+  (%k23 (const i64 23))
+  (%k24 (const i64 24))
+  (%k25 (const i64 25))
+  (%k26 (const i64 26))
+  (%k27 (const i64 27))
+  (%is0 (prim eq %op %k0))
+  ((%end)
+    (if %is0
+      (then
+        (%n (const i64 11))
+        (%e (prim add %p %n))
+        (results %e))
+      (else
+        (%is1 (prim eq %op %k1))
+        ((%e1)
+          (if %is1
+            (then
+              (%n (const i64 4))
+              (%e (prim add %p %n))
+              (results %e))
+            (else
+              (%is2 (prim eq %op %k2))
+              (%is18 (prim eq %op %k18))
+              (%is218 (prim or %is2 %is18))
+              ((%e2)
+                (if %is218
+                  (then
+                    (%n (const i64 5))
+                    (%e (prim add %p %n))
+                    (results %e))
+                  (else
+                    (%is3 (prim eq %op %k3))
+                    (%is13 (prim eq %op %k13))
+                    (%is17 (prim eq %op %k17))
+                    (%gA (prim or %is3 %is13))
+                    (%gB (prim or %gA %is17))
+                    ((%e3)
+                      (if %gB
+                        (then
+                          (%n (const i64 5))
+                          (%e (prim add %p %n))
+                          (results %e))
+                        (else
+                          (%is4 (prim eq %op %k4))
+                          ((%e4)
+                            (if %is4
+                              (then
+                                (%n (const i64 8))
+                                (%e (prim add %p %n))
+                                (results %e))
+                              (else
+                                (%is5 (prim eq %op %k5))
+                                (%is24 (prim eq %op %k24))
+                                (%gC (prim or %is5 %is24))
+                                (%is15 (prim eq %op %k15))
+                                (%is23 (prim eq %op %k23))
+                                (%gD (prim or %is15 %is23))
+                                ((%e5)
+                                  (if %gC
+                                    (then
+                                      (%n (const i64 7))
+                                      (%e (prim add %p %n))
+                                      (results %e))
+                                    (else
+                                      ((%e6)
+                                        (if %gD
+                                          (then
+                                            (%n (const i64 7))
+                                            (%e (prim add %p %n))
+                                            (results %e))
+                                          (else
+                                            ((%e7) (call @s4_iskip2 %c %p %op))
+                                            (results %e7))))
+                                      (results %e6))))
+                                (results %e5))))
+                          (results %e4))))
+                    (results %e3))))
+              (results %e2))))
+        (results %e1))))
+  (results %end))

@@ -1,0 +1,65 @@
+; Skip one BIRC type.
+(program [] ((%c bytes) (%p i64)) -> (i64)
+  ((%fp %fgo)
+    (theta ((%p2 i64 %p) (%go bool true))
+      (%tag (call @s4_rd8 %c %p2))
+      (%eight (const i64 8))
+      (%ist (prim eq %tag %eight))
+      (%step (prim and %go %ist))
+      ((%p3 %go2)
+        (if %step
+          (then
+            (%two (const i64 2))
+            (%p4 (prim add %p2 %two))
+            (%t (const bool true))
+            (results %p4 %t))
+          (else
+            (%f (const bool false))
+            (results %p2 %f))))
+      (results %go2 %p3 %go2)))
+  (%tag (call @s4_rd8 %c %fp))
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%k1 (const i64 1))
+  (%k2 (const i64 2))
+  (%k4 (const i64 4))
+  (%k7 (const i64 7))
+  (%a (prim eq %tag %zero))
+  (%b (prim eq %tag %k1))
+  (%c0 (prim eq %tag %k2))
+  (%d (prim eq %tag %k4))
+  (%e (prim eq %tag %k7))
+  (%l0 (prim or %a %b))
+  (%l1 (prim or %l0 %c0))
+  (%l2 (prim or %l1 %d))
+  (%leaf (prim or %l2 %e))
+  ((%end)
+    (if %leaf
+      (then
+        (%e0 (prim add %fp %one))
+        (results %e0))
+      (else
+        (%three (const i64 3))
+        (%is3 (prim eq %tag %three))
+        ((%e1)
+          (if %is3
+            (then
+              (%two (const i64 2))
+              (%e2 (prim add %fp %two))
+              (results %e2))
+            (else
+              (%six (const i64 6))
+              (%is6 (prim eq %tag %six))
+              ((%e3)
+                (if %is6
+                  (then
+                    (%four (const i64 4))
+                    (%e4 (prim add %fp %four))
+                    (results %e4))
+                  (else
+                    (%fiveb (const i64 3))
+                    (%e5 (prim add %fp %fiveb))
+                    (results %e5))))
+              (results %e3))))
+        (results %e1))))
+  (results %end))

@@ -1,0 +1,3 @@
+(program [] ((%o bytes) (%c buf) (%l i64)) -> (bytes)
+  (%b (call @s1_finish %o %c %l))
+  (results %b))

@@ -1,0 +1,107 @@
+(program [] ((%c bytes) (%p i64) (%op i64)) -> (i64)
+  (%k6 (const i64 6))
+  (%k7 (const i64 7))
+  (%k9 (const i64 9))
+  (%k10 (const i64 10))
+  (%k11 (const i64 11))
+  (%k12 (const i64 12))
+  (%k14 (const i64 14))
+  (%k16 (const i64 16))
+  (%k19 (const i64 19))
+  (%k8 (const i64 8))
+  (%k20 (const i64 20))
+  (%k21 (const i64 21))
+  (%k22 (const i64 22))
+  (%k25 (const i64 25))
+  (%k26 (const i64 26))
+  (%k27 (const i64 27))
+  (%k28 (const i64 28))
+  (%k29 (const i64 29))
+  (%k30 (const i64 30))
+  (%is6 (prim eq %op %k6))
+  (%is14 (prim eq %op %k14))
+  (%g (prim or %is6 %is14))
+  ((%end)
+    (if %g
+      (then
+        (%n (const i64 9))
+        (%e (prim add %p %n))
+        (results %e))
+      (else
+        (%is7 (prim eq %op %k7))
+        (%is16 (prim eq %op %k16))
+        (%g2 (prim or %is7 %is16))
+        ((%e2)
+          (if %g2
+            (then
+              (%n (const i64 9))
+              (%e (prim add %p %n))
+              (results %e))
+            (else
+              (%is9 (prim eq %op %k9))
+              (%is10 (prim eq %op %k10))
+              (%g3 (prim or %is9 %is10))
+              ((%e3)
+                (if %g3
+                  (then
+                    (%n (const i64 7))
+                    (%e (prim add %p %n))
+                    (results %e))
+                  (else
+                    (%is11 (prim eq %op %k11))
+                    ((%e4)
+                      (if %is11
+                        (then
+                          (%n (const i64 5))
+                          (%e (prim add %p %n))
+                          (results %e))
+                        (else
+                          (%is12 (prim eq %op %k12))
+                          ((%e5)
+                            (if %is12
+                              (then
+                                (%one (const i64 1))
+                                (%p1 (prim add %p %one))
+                                (%e (call @s4_lskip %c %p1))
+                                (results %e))
+                              (else
+                                (%is19 (prim eq %op %k19))
+                                ((%e6)
+                                  (if %is19
+                                    (then
+                                      (%n (const i64 6))
+                                      (%e (prim add %p %n))
+                                      (results %e))
+                                    (else
+                                      (%is21 (prim eq %op %k21))
+                                      (%is22 (prim eq %op %k22))
+                                      (%is25 (prim eq %op %k25))
+                                      (%is26 (prim eq %op %k26))
+                                      (%a (prim or %is21 %is22))
+                                      (%b (prim or %is25 %is26))
+                                      (%g4 (prim or %a %b))
+                                      ((%e7)
+                                        (if %g4
+                                          (then
+                                            (%n (const i64 11))
+                                            (%e (prim add %p %n))
+                                            (results %e))
+                                          (else
+                                            (%is27 (prim eq %op %k27))
+                                            ((%e8)
+                                              (if %is27
+                                                (then
+                                                  (%n (const i64 13))
+                                                  (%e (prim add %p %n))
+                                                  (results %e))
+                                                (else
+                                                  ((%e9) (call @s4_iskip3 %c %p %op))
+                                                  (results %e9))))
+                                            (results %e8))))
+                                      (results %e7))))
+                                (results %e6))))
+                          (results %e5))))
+                    (results %e4))))
+              (results %e3))))
+        (results %e2))))
+  (results %end))

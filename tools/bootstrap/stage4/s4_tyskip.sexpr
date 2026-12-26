@@ -1,0 +1,18 @@
+; Skip %n canonical types starting at %pos. Returns end.
+(program [] ((%b bytes) (%pos i64) (%n i64)) -> (i64)
+  (%zero (const i64 0))
+  ((%fp %fi)
+    (theta ((%p i64 %pos) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      ((%p2 %i2)
+        (if %more
+          (then
+            (%e (call @s2_tend %b %p))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %e %i3))
+          (else
+            (results %p %i))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %p2 %i2)))
+  (results %fp))

@@ -1,0 +1,8 @@
+; Emit a u16 list with a u16 length prefix.
+(program [] ((%o bytes) (%c buf) (%l i64) (%regs bytes)) -> (bytes buf i64)
+  (%blen (prim bytes_len %regs))
+  (%two (const i64 2))
+  ((%dok %n) (prim div_u %blen %two))
+  ((%o2 %c2 %l2) (call @s4_put16 %o %c %l %n))
+  ((%o3 %c3 %l3) (call @s4_app %o2 %c2 %l2 %regs))
+  (results %o3 %c3 %l3))

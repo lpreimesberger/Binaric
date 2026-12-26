@@ -1,0 +1,32 @@
+; Byte offset of the ChanTyped message type.
+(program [] ((%c bytes) (%p i64)) -> (i64)
+  (%one (const i64 1))
+  (%p1 (prim add %p %one))
+  (%op (call @s4_rd8 %c %p1))
+  (%p2 (prim add %p1 %one))
+  (%seven (const i64 7))
+  (%eight (const i64 8))
+  (%nine (const i64 9))
+  (%ten (const i64 10))
+  (%a (prim eq %op %seven))
+  (%b (prim eq %op %ten))
+  (%w1 (prim or %a %b))
+  (%c0 (prim eq %op %eight))
+  (%d (prim eq %op %nine))
+  (%w2 (prim or %c0 %d))
+  (%two (const i64 2))
+  (%four (const i64 4))
+  ((%pt)
+    (if %w1
+      (then
+        (%p3 (prim add %p2 %two))
+        (results %p3))
+      (else
+        ((%p3)
+          (if %w2
+            (then
+              (%p4 (prim add %p2 %four))
+              (results %p4))
+            (else (results %p2))))
+        (results %p3))))
+  (results %pt))

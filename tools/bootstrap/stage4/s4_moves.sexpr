@@ -1,0 +1,27 @@
+; Emit Move from each src reg to the corresponding dst reg.
+(program [] ((%o bytes) (%c buf) (%l i64) (%pc i64) (%dsts bytes) (%srcs bytes)) -> (bytes buf i64 i64)
+  (%blen (prim bytes_len %dsts))
+  (%two (const i64 2))
+  ((%dok %n) (prim div_u %blen %two))
+  (%zero (const i64 0))
+  ((%fo %fc %fl %fpc %fi)
+    (theta ((%o2 bytes %o) (%c2 buf %c) (%l2 i64 %l) (%pc2 i64 %pc) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      ((%o3 %c3 %l3 %pc3 %i3)
+        (if %more
+          (then
+            (%d (call @s4_p16 %dsts %i))
+            (%s (call @s4_p16 %srcs %i))
+            (%op (const i64 3))
+            ((%o4 %c4 %l4) (call @s4_put8 %o2 %c2 %l2 %op))
+            ((%o5 %c5 %l5) (call @s4_put16 %o4 %c4 %l4 %d))
+            ((%o6 %c6 %l6) (call @s4_put16 %o5 %c5 %l5 %s))
+            (%one (const i64 1))
+            (%pc4 (prim add %pc2 %one))
+            (%i4 (prim add %i %one))
+            (results %o6 %c6 %l6 %pc4 %i4))
+          (else
+            (results %o2 %c2 %l2 %pc2 %i))))
+      (%cont (prim lt %i3 %n))
+      (results %cont %o3 %c3 %l3 %pc3 %i3)))
+  (results %fo %fc %fl %fpc))

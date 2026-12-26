@@ -1,0 +1,24 @@
+; Field count of variant %tag in the canonical sum at %pos.
+(program [] ((%b bytes) (%pos i64) (%tag i64)) -> (i64)
+  (%one (const i64 1))
+  (%four (const i64 4))
+  (%p1 (prim add %pos %one))
+  (%p2 (prim add %p1 %four))
+  (%zero (const i64 0))
+  ((%fp %fi)
+    (theta ((%p i64 %p2) (%i i64 %zero))
+      (%more (prim lt %i %tag))
+      ((%p2b %i2)
+        (if %more
+          (then
+            (%n (call @s4_rd32 %b %p))
+            (%p3 (prim add %p %four))
+            (%p4 (call @s4_tyskip %b %p3 %n))
+            (%i3 (prim add %i %one))
+            (results %p4 %i3))
+          (else
+            (results %p %i))))
+      (%cont (prim lt %i2 %tag))
+      (results %cont %p2b %i2)))
+  (%fc (call @s4_rd32 %b %fp))
+  (results %fc))

@@ -1,0 +1,22 @@
+; %n zero bytes.
+(program [] ((%n i64)) -> (bytes)
+  (%zero (const i64 0))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%nok %chunk) (prim buf_new %cap %zero))
+  ((%fo %fc %fl %fi)
+    (theta ((%o bytes %empty) (%c buf %chunk) (%l i64 %zero) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      ((%o2 %c2 %l2 %i2)
+        (if %more
+          (then
+            ((%o3 %c3 %l3) (call @s4_put8 %o %c %l %zero))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %o3 %c3 %l3 %i3))
+          (else
+            (results %o %c %l %i))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %o2 %c2 %l2 %i2)))
+  (%out (call @s4_fin %fo %fc %fl))
+  (results %out))

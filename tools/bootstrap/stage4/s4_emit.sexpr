@@ -1,0 +1,22 @@
+; Stage 4 entry. Canonical blob + BCT1 -> (ok, err, BIRC bytes).
+(program [] ((%blob bytes) (%contracts bytes)) -> (bool i64 bytes)
+  ((%ok %err %effects %hash) (call @s1_verify %blob %contracts))
+  (%empty (const bytes #x""))
+  ((%ok2 %err2 %out)
+    (if %ok
+      (then
+        ((%nodes %regs %kids %rnodes %nregn %nnode %argslots)
+          (call @s4_load %blob %contracts))
+        ((%sums %sc %strs %strc %byts %bc %calls %cc)
+          (call @s4_pools %blob %nodes %regs %nnode %contracts))
+        ((%sums2 %sc2) (call @s4_rintern %blob %regs %nregn %sums %sc))
+        (%outslots (call @s4_outn %nodes %nnode))
+        ((%code %nreg) (call @s4_lower %blob %nodes %regs %kids %rnodes %contracts
+          %sums2 %sc2 %strs %strc %byts %bc %calls %cc %argslots %outslots))
+        (%img (call @s4_image %blob %regs %sums2 %sc2 %strs %strc %byts %bc %calls %cc %hash %effects %code %nreg))
+        (%z (const i64 0))
+        (results %ok %z %img))
+      (else
+        (%f (const bool false))
+        (results %f %err %empty))))
+  (results %ok2 %err2 %out))

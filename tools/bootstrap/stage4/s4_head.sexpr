@@ -1,0 +1,6 @@
+(program [] ((%regs bytes) (%n i64)) -> (bytes)
+  (%two (const i64 2))
+  (%nb (prim mul %n %two))
+  (%zero (const i64 0))
+  (%out (call @s4_slice %regs %zero %nb))
+  (results %out))

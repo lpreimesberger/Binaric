@@ -1,0 +1,23 @@
+; Emit a legacy bedrock opcode. Operand order matches the Rust encoder.
+(program [] ((%idx i64) (%ins bytes) (%dsts bytes) (%o bytes) (%c buf) (%l i64)) -> (bytes buf i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%three (const i64 3))
+  (%i0 (call @s4_p16 %ins %zero))
+  (%i1 (call @s4_p16 %ins %one))
+  (%d0 (call @s4_p16 %dsts %zero))
+  (%is0 (prim eq %idx %zero))
+  ((%o2 %c2 %l2)
+    (if %is0
+      (then
+        (%op (const i64 5))
+        ((%a %b %c0) (call @s4_put8 %o %c %l %op))
+        ((%d %e %f) (call @s4_put16 %a %b %c0 %d0))
+        ((%g %h %i) (call @s4_put16 %d %e %f %i0))
+        ((%j %k %m) (call @s4_put16 %g %h %i %i1))
+        (results %j %k %m))
+      (else
+        ((%oa %ca %la) (call @s4_leg2 %idx %ins %dsts %o %c %l))
+        (results %oa %ca %la))))
+  (results %o2 %c2 %l2))

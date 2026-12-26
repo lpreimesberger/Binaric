@@ -1,0 +1,7 @@
+; Control-stack field. Stride 8 u32. %d is depth index from 0.
+(program [] ((%stk bytes) (%d i64) (%f i64)) -> (i64)
+  (%st (const i64 8))
+  (%base (prim mul %d %st))
+  (%idx (prim add %base %f))
+  (%v (call @s4_get %stk %idx))
+  (results %v))

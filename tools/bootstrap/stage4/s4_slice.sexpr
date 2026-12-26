@@ -1,0 +1,3 @@
+(program [] ((%b bytes) (%pos i64) (%n i64)) -> (bytes)
+  ((%ok %sl) (prim bytes_slice %b %pos %n))
+  (results %sl))

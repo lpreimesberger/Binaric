@@ -1,0 +1,23 @@
+; Write %nregs u16 registers into the arg table at %abase.
+(program [] ((%args bytes) (%abase i64) (%regs bytes)) -> (bytes)
+  (%blen (prim bytes_len %regs))
+  (%two (const i64 2))
+  ((%dok %n) (prim div_u %blen %two))
+  (%zero (const i64 0))
+  ((%fa %fi)
+    (theta ((%a bytes %args) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      ((%a2 %i2)
+        (if %more
+          (then
+            (%r (call @s4_p16 %regs %i))
+            (%slot (prim add %abase %i))
+            (%a3 (call @s4_set16 %a %slot %r))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %a3 %i3))
+          (else
+            (results %a %i))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %a2 %i2)))
+  (results %fa))

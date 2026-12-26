@@ -1,0 +1,5 @@
+; Finish a builder and append it to %code.
+(program [] ((%code bytes) (%o bytes) (%c buf) (%l i64)) -> (bytes)
+  (%piece (call @s4_fin %o %c %l))
+  (%out (prim bytes_concat %code %piece))
+  (results %out))

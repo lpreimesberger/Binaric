@@ -1,0 +1,32 @@
+; Find a canonical sum encoding in the intern table. Returns index or -1.
+(program [] ((%sums bytes) (%count i64) (%key bytes)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%miss (const i64 -1))
+  ((%fi %fp %fk)
+    (theta ((%i i64 %zero) (%p i64 %zero) (%hit i64 %miss))
+      (%more (prim lt %i %count))
+      (%none (prim eq %hit %miss))
+      (%go (prim and %more %none))
+      ((%i2 %p2 %hit2)
+        (if %go
+          (then
+            (%n (call @s4_rd32 %sums %p))
+            (%four (const i64 4))
+            (%p1 (prim add %p %four))
+            (%sl (call @s4_slice %sums %p1 %n))
+            (%eq (prim bytes_eq %sl %key))
+            ((%hit3)
+              (if %eq
+                (then (results %i))
+                (else (results %hit))))
+            (%p3 (prim add %p1 %n))
+            (%i3 (prim add %i %one))
+            (results %i3 %p3 %hit3))
+          (else
+            (results %i %p %hit))))
+      (%more2 (prim lt %i2 %count))
+      (%none2 (prim eq %hit2 %miss))
+      (%cont (prim and %more2 %none2))
+      (results %cont %i2 %p2 %hit2)))
+  (results %fk))

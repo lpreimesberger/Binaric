@@ -1,0 +1,7 @@
+; Node field. Stride 12.
+(program [] ((%nodes bytes) (%i i64) (%f i64)) -> (i64)
+  (%st (const i64 12))
+  (%base (prim mul %i %st))
+  (%idx (prim add %base %f))
+  (%v (call @s4_get %nodes %idx))
+  (results %v))

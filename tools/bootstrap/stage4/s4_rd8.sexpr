@@ -1,0 +1,4 @@
+; Byte at %pos. Blob is already verified.
+(program [] ((%b bytes) (%pos i64)) -> (i64)
+  ((%ok %v) (prim bytes_at %b %pos))
+  (results %v))

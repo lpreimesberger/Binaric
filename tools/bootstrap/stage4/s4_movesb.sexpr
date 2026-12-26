@@ -1,0 +1,8 @@
+(program [] ((%code bytes) (%pc i64) (%dsts bytes) (%srcs bytes)) -> (bytes i64)
+  (%zero (const i64 0))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%nok %chunk) (prim buf_new %cap %zero))
+  ((%o %c %l %pc2) (call @s4_moves %empty %chunk %zero %pc %dsts %srcs))
+  (%code2 (call @s4_fin3 %code %o %c %l))
+  (results %code2 %pc2))

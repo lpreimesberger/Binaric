@@ -1,0 +1,9 @@
+; Canonical type-list bytes including the u32 count, and the end offset.
+(program [] ((%b bytes) (%pos i64)) -> (bytes i64)
+  (%n (call @s4_rd32 %b %pos))
+  (%four (const i64 4))
+  (%p1 (prim add %pos %four))
+  (%end (call @s4_tyskip %b %p1 %n))
+  (%len (prim sub %end %pos))
+  (%sl (call @s4_slice %b %pos %len))
+  (results %sl %end))

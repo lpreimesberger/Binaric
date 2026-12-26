@@ -1,0 +1,87 @@
+; Intern every sum inside the canonical type at %pos, bottom-up.
+; Returns (sums, count, end). Iterative over an explicit type stack.
+(program [] ((%b bytes) (%pos i64) (%sums bytes) (%count i64)) -> (bytes i64 i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ; stack records: pos u32, state u32. state 0 = enter type, 1 = after nested sums finish a sum.
+  ((%nok %chunk) (prim buf_new %cap %zero))
+  ((%o1 %c1 %l1) (call @s4_put32 %empty %chunk %zero %pos))
+  ((%o2 %c2 %l2) (call @s4_put32 %o1 %c1 %l1 %zero))
+  (%stk0 (call @s4_fin %o2 %c2 %l2))
+  ((%fs %fc %fend %fstk %fsp)
+    (theta ((%sums2 bytes %sums) (%count2 i64 %count) (%end i64 %pos)
+            (%stk bytes %stk0) (%sp i64 %one))
+      (%live (prim lt %zero %sp))
+      ((%sums3 %count3 %end2 %stk2 %sp2)
+        (if %live
+          (then
+            (%top (prim sub %sp %one))
+            (%eight (const i64 8))
+            (%base (prim mul %top %eight))
+            (%p (call @s4_rd32 %stk %base))
+            (%four (const i64 4))
+            (%spos (prim add %base %four))
+            (%two (const i64 2))
+            (%slot (prim mul %top %two))
+            (%sslot (prim add %slot %one))
+            (%state (call @s4_rd32 %stk %spos))
+            (%is0 (prim eq %state %zero))
+            ((%sumsA %countA %endA %stkA %spA)
+              (if %is0
+                (then
+                  (%tag (call @s4_rd8 %b %p))
+                  (%five (const i64 5))
+                  (%iss (prim eq %tag %five))
+                  ((%sumsB %countB %endB %stkB %spB)
+                    (if %iss
+                      (then
+                        ; mark this frame as waiting, then push nested types later via a child walk cell
+                        (%stkC (call @s4_set32 %stk %sslot %one))
+                        ((%sumsC %countC %stkD %spC %pend)
+                          (call @s4_iwalk %b %p %sums2 %count2 %stkC %sp))
+                        (results %sumsC %countC %pend %stkD %spC))
+                      (else
+                        (%ist (prim eq %tag %eight))
+                        ((%sumsC %countC %endC %stkC %spC)
+                          (if %ist
+                            (then
+                              (%two (const i64 2))
+                              (%inner (prim add %p %two))
+                              (%stkC2 (call @s4_set32 %stk %slot %inner))
+                              (results %sums2 %count2 %end %stkC2 %sp))
+                            (else
+                              (%endC2 (call @s2_tend %b %p))
+                              (%spC2 (prim sub %sp %one))
+                              (results %sums2 %count2 %endC2 %stk %spC2))))
+                        (results %sumsC %countC %endC %stkC %spC))))
+                    (results %sumsB %countB %endB %stkB %spB))
+                  (else
+                    ; state 1: nested work for this sum is done; intern the sum and pop
+                    (%endS (call @s2_tend %b %p))
+                    (%len (prim sub %endS %p))
+                    (%key (call @s4_slice %b %p %len))
+                    (%hit (call @s4_sfind %sums2 %count2 %key))
+                    (%miss (const i64 -1))
+                    (%fresh (prim eq %hit %miss))
+                    ((%sumsB %countB)
+                      (if %fresh
+                        (then
+                          ((%nok2 %chunk2) (prim buf_new %cap %zero))
+                          ((%a1 %b1 %d1) (call @s4_put32 %empty %chunk2 %zero %len))
+                          ((%a2 %b2 %d2) (call @s4_app %a1 %b1 %d1 %key))
+                          (%piece (call @s4_fin %a2 %b2 %d2))
+                          (%sumsC (prim bytes_concat %sums2 %piece))
+                          (%countC (prim add %count2 %one))
+                          (results %sumsC %countC))
+                        (else
+                          (results %sums2 %count2))))
+                    (%spB (prim sub %sp %one))
+                    (results %sumsB %countB %endS %stk %spB))))
+            (results %sumsA %countA %endA %stkA %spA))
+          (else
+            (results %sums2 %count2 %end %stk %sp))))
+      (%cont (prim lt %zero %sp2))
+      (results %cont %sums3 %count3 %end2 %stk2 %sp2)))
+  (results %fs %fc %fend))

@@ -1,0 +1,7 @@
+(program [] ((%v i64)) -> (bytes)
+  (%lo (call @s4_le16 %v))
+  (%sh (const i64 16))
+  (%hi (prim shr_u %v %sh))
+  (%hi2 (call @s4_le16 %hi))
+  (%out (prim bytes_concat %lo %hi2))
+  (results %out))

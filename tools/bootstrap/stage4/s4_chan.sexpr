@@ -1,0 +1,59 @@
+(program [] ((%blob bytes) (%sums bytes) (%sc i64) (%pay i64) (%ins bytes) (%ocount i64)
+             (%o bytes) (%c buf) (%l i64) (%nreg i64)) -> (bytes buf i64 i64 bytes)
+  (%opb (call @s4_rd8 %blob %pay))
+  (%one (const i64 1))
+  (%p1 (prim add %pay %one))
+  (%seven (const i64 7))
+  (%eight (const i64 8))
+  (%nine (const i64 9))
+  (%ten (const i64 10))
+  (%isa (prim eq %opb %seven))
+  (%isb (prim eq %opb %ten))
+  (%w1 (prim or %isa %isb))
+  (%isc (prim eq %opb %eight))
+  (%isd (prim eq %opb %nine))
+  (%w2 (prim or %isc %isd))
+  (%zero (const i64 0))
+  (%two (const i64 2))
+  ((%w0 %wA %pt %nw)
+    (if %w1
+      (then
+        (%a (call @s4_rd16 %blob %p1))
+        (%p2 (prim add %p1 %two))
+        (results %a %zero %p2 %one))
+      (else
+        ((%a %c0 %p2 %n0)
+          (if %w2
+            (then
+              (%aa (call @s4_rd16 %blob %p1))
+              (%p3 (prim add %p1 %two))
+              (%bb (call @s4_rd16 %blob %p3))
+              (%p4 (prim add %p3 %two))
+              (results %aa %bb %p4 %two))
+            (else
+              (results %zero %zero %p1 %zero))))
+        (results %a %c0 %p2 %n0))))
+  ((%tb %tend) (call @s4_btype %blob %pt %sums %sc))
+  ((%dsts %nr) (call @s4_alloc %nreg %ocount))
+  (%opc (const i64 35))
+  ((%o1 %c1 %l1) (call @s4_put8 %o %c %l %opc))
+  ((%o2 %c2 %l2) (call @s4_put8 %o1 %c1 %l1 %opb))
+  ((%o3 %c3 %l3)
+    (if %w1
+      (then
+        ((%oa %ca %la) (call @s4_put16 %o2 %c2 %l2 %w0))
+        (results %oa %ca %la))
+      (else
+        ((%oa %ca %la)
+          (if %w2
+            (then
+              ((%ob %cb %lb) (call @s4_put16 %o2 %c2 %l2 %w0))
+              ((%oc %cc %lc) (call @s4_put16 %ob %cb %lb %wA))
+              (results %oc %cc %lc))
+            (else
+              (results %o2 %c2 %l2))))
+        (results %oa %ca %la))))
+  ((%o4 %c4 %l4) (call @s4_app %o3 %c3 %l3 %tb))
+  ((%o5 %c5 %l5) (call @s4_ulist %o4 %c4 %l4 %ins))
+  ((%o6 %c6 %l6) (call @s4_ulist %o5 %c5 %l5 %dsts))
+  (results %o6 %c6 %l6 %nr %dsts))

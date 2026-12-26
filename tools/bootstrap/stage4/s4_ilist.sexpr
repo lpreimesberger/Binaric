@@ -1,0 +1,21 @@
+; Intern every sum in a canonical type list. Returns (sums, count, end).
+(program [] ((%b bytes) (%pos i64) (%sums bytes) (%count i64)) -> (bytes i64 i64)
+  (%n (call @s4_rd32 %b %pos))
+  (%four (const i64 4))
+  (%p1 (prim add %pos %four))
+  (%zero (const i64 0))
+  ((%fs %fc %fp %fi)
+    (theta ((%s bytes %sums) (%c i64 %count) (%p i64 %p1) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      ((%s2 %c2 %p2 %i2)
+        (if %more
+          (then
+            ((%s3 %c3 %p3) (call @s4_intern %b %p %s %c))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %s3 %c3 %p3 %i3))
+          (else
+            (results %s %c %p %i))))
+      (%cont (prim lt %i2 %n))
+      (results %cont %s2 %c2 %p2 %i2)))
+  (results %fs %fc %fp))

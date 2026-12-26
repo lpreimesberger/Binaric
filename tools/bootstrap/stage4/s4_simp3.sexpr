@@ -1,0 +1,36 @@
+; Lower bedrock, periph, call, spawn, inject, seq, and chan.
+(program [] ((%blob bytes) (%nodes bytes) (%contracts bytes)
+             (%sums bytes) (%sc i64) (%calls bytes) (%cc i64)
+             (%ports bytes) (%nid i64) (%kind i64) (%ins bytes)
+             (%obase i64) (%ocount i64)
+             (%o bytes) (%c buf) (%l i64) (%pc i64) (%nreg i64))
+  -> (bytes buf i64 i64 i64 bytes)
+  (%three (const i64 3))
+  (%pay (call @s4_nget %nodes %nid %three))
+  (%one (const i64 1))
+  (%zero (const i64 0))
+  (%k2 (const i64 2))
+  (%is2 (prim eq %kind %k2))
+  ((%o2 %c2 %l2 %pc2 %nreg2 %ports2)
+    (if %is2
+      (then
+        ((%oA %cA %lA %nregA %dsts) (call @s4_bedop %blob %contracts %sums %sc %pay %ins %o %c %l %nreg))
+        (%pcA (prim add %pc %one))
+        (%portsA (call @s4_pset %ports %obase %dsts))
+        (results %oA %cA %lA %pcA %nregA %portsA))
+      (else
+        (%k10 (const i64 10))
+        (%isseq (prim eq %kind %k10))
+        ((%oB %cB %lB %pcB %nregB %portsB)
+          (if %isseq
+            (then
+              (%portsA (call @s4_pset %ports %obase %ins))
+              (results %o %c %l %pc %nreg %portsA))
+            (else
+              ((%oC %cC %lC %nregC %dsts)
+                (call @s4_simp4 %blob %contracts %sums %sc %calls %cc %pay %kind %ins %ocount %o %c %l %nreg))
+              (%pcC (prim add %pc %one))
+              (%portsC (call @s4_pset %ports %obase %dsts))
+              (results %oC %cC %lC %pcC %nregC %portsC))))
+        (results %oB %cB %lB %pcB %nregB %portsB))))
+  (results %o2 %c2 %l2 %pc2 %nreg2 %ports2))

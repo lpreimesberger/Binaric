@@ -1,0 +1,8 @@
+; Contract id bytes from a length-prefixed payload at %pos.
+(program [] ((%b bytes) (%pos i64)) -> (bytes i64)
+  (%n (call @s4_rd32 %b %pos))
+  (%four (const i64 4))
+  (%p1 (prim add %pos %four))
+  (%id (call @s4_slice %b %p1 %n))
+  (%end (prim add %p1 %n))
+  (results %id %end))

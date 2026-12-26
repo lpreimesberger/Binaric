@@ -1,0 +1,7 @@
+; Drop the first u16 of a register list.
+(program [] ((%regs bytes)) -> (bytes)
+  (%blen (prim bytes_len %regs))
+  (%two (const i64 2))
+  (%n (prim sub %blen %two))
+  (%out (call @s4_slice %regs %two %n))
+  (results %out))

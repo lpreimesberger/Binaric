@@ -1,0 +1,6 @@
+; u16 register at element index.
+(program [] ((%b bytes) (%i i64)) -> (i64)
+  (%two (const i64 2))
+  (%off (prim mul %i %two))
+  (%v (call @s4_rd16 %b %off))
+  (results %v))

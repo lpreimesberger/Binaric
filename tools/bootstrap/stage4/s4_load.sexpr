@@ -1,0 +1,345 @@
+; Decode a verified canonical blob into tables.
+; nodes stride 12, regs stride 11, kids and rnodes are u32 lists.
+; Returns (nodes, regs, kids, rnodes, nregn, nnode, argslots).
+(program [] ((%blob bytes) (%contracts bytes)) -> (bytes bytes bytes bytes i64 i64 i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%four (const i64 4))
+  (%five (const i64 5))
+  (%six (const i64 6))
+  (%seven (const i64 7))
+  (%eight (const i64 8))
+  (%nine (const i64 9))
+  (%ten (const i64 10))
+  (%eleven (const i64 11))
+  (%twelve (const i64 12))
+  (%empty (const bytes #x""))
+  (%cap (const i64 32768))
+  ((%nok0 %nc0) (prim buf_new %cap %zero))
+  ((%rok0 %rc0) (prim buf_new %cap %zero))
+  ((%kok0 %kc0) (prim buf_new %cap %zero))
+  ((%rnok0 %rnc0) (prim buf_new %cap %zero))
+  ((%st0 %d0) (call @s4_push %empty %zero))
+  (%k27 (const i64 27))
+  (%st1 (call @s4_fset %st0 %zero %zero %zero))
+  (%st2 (call @s4_fset %st1 %zero %one %zero))
+  (%two (const i64 2))
+  (%st3 (call @s4_fset %st2 %zero %two %zero))
+  (%three (const i64 3))
+  (%st4 (call @s4_fset %st3 %zero %three %k27))
+  ((%fnodes %fregs %fkids %frn %fst %fd %fnr %fnn %fas %fnl %frl %fkl %frnl
+    %fnc %frc %fkc %frnc)
+    (theta ((%nodes bytes %empty) (%regs bytes %empty) (%kids bytes %empty) (%rnodes bytes %empty)
+            (%stk bytes %st4) (%depth i64 %d0)
+            (%nregn i64 %zero) (%nnode i64 %zero) (%argslots i64 %zero)
+            (%nl i64 %zero) (%rl i64 %zero) (%kl i64 %zero) (%rnl i64 %zero)
+            (%nc buf %nc0) (%rc buf %rc0) (%kc buf %kc0) (%rnc buf %rnc0))
+      (%live (prim lt %zero %depth))
+      ((%nodes2 %regs2 %kids2 %rnodes2 %stk2 %depth2 %nregn2 %nnode2 %argslots2
+        %nl2 %rl2 %kl2 %rnl2 %nc2 %rc2 %kc2 %rnc2)
+        (if %live
+          (then
+            (%top (prim sub %depth %one))
+            (%phase (call @s4_fget %stk %top %one))
+            (%is0 (prim eq %phase %zero))
+            ((%nodesA %regsA %kidsA %rnodesA %stkA %depthA %nregnA %nnodeA %argslotsA
+              %nlA %rlA %klA %rnlA %ncA %rcA %kcA %rncA)
+              (if %is0
+                (then
+                  (%rid (call @s4_fget %stk %top %zero))
+                  (%pos (call @s4_fget %stk %top %three))
+                  (%argc (call @s4_rd32 %blob %pos))
+                  (%p1 (prim add %pos %four))
+                  (%argpos (prim add %p1 %zero))
+                  (%p2 (call @s4_tyskip %blob %p1 %argc))
+                  (%resc (call @s4_rd32 %blob %p2))
+                  (%p3 (prim add %p2 %four))
+                  (%p4 (call @s4_tyskip %blob %p3 %resc))
+                  (%ncount (call @s4_rd32 %blob %p4))
+                  (%p5 (prim add %p4 %four))
+                  ; append 11 zero fields then fill
+                  (%zst (const i64 11))
+                  ((%regsB %rcB %rlB %ri)
+                    (theta ((%rb bytes %regs) (%rbc buf %rc) (%rbl i64 %rl) (%ri i64 %zero))
+                      (%more (prim lt %ri %zst))
+                      ((%rb2 %rbc2 %rbl2 %ri2)
+                        (if %more
+                          (then
+                            ((%rb3 %rbc3 %rbl3) (call @s4_put32 %rb %rbc %rbl %zero))
+                            (%ri3 (prim add %ri %one))
+                            (results %rb3 %rbc3 %rbl3 %ri3))
+                          (else
+                            (results %rb %rbc %rbl %ri))))
+                      (%cont (prim lt %ri2 %zst))
+                      (results %cont %rb2 %rbc2 %rbl2 %ri2)))
+                  (%regsC (call @s4_fin %regsB %rcB %rlB))
+                  (%base (prim mul %rid %zst))
+                  (%regsD (call @s4_set32 %regsC %base %ncount))
+                  (%b1 (prim add %base %one))
+                  ((%dok %rnbase) (prim div_u %rnl %four))
+                  (%regsE (call @s4_set32 %regsD %b1 %rnbase))
+                  (%b4 (prim add %base %four))
+                  (%regsF (call @s4_set32 %regsE %b4 %argc))
+                  (%b5 (prim add %base %five))
+                  (%regsG (call @s4_set32 %regsF %b5 %resc))
+                  (%b6 (prim add %base %six))
+                  (%regsH (call @s4_set32 %regsG %b6 %argpos))
+                  (%b7 (prim add %base %seven))
+                  (%regsI (call @s4_set32 %regsH %b7 %p3))
+                  (%b8 (prim add %base %eight))
+                  (%regsJ (call @s4_set32 %regsI %b8 %argslots))
+                  (%b9 (prim add %base %nine))
+                  (%regsK (call @s4_set32 %regsJ %b9 %pos))
+                  (%argslotsB (prim add %argslots %argc))
+                  (%nregnB (prim add %nregn %one))
+                  (%stkB (call @s4_fset %stk %top %one %one))
+                  (%stkC (call @s4_fset %stkB %top %two %zero))
+                  (%stkD (call @s4_fset %stkC %top %three %p5))
+                  (%fivef (const i64 5))
+                  (%stkE (call @s4_fset %stkD %top %fivef %ncount))
+                  ; reopen builders after finish
+                  ((%rok %rcN) (prim buf_new %cap %zero))
+                  (results %nodes %regsK %kids %rnodes %stkE %depth %nregnB %nnode %argslotsB
+                    %nl %zero %kl %rnl %nc %rcN %kc %rnc))
+                (else
+                  (%is1 (prim eq %phase %one))
+                  ((%nodesB %regsB %kidsB %rnodesB %stkB %depthB %nregnB %nnodeB %argslotsB
+                    %nlB %rlB %klB %rnlB %ncB %rcB %kcB %rncB)
+                    (if %is1
+                      (then
+                        (%nodei (call @s4_fget %stk %top %two))
+                        (%ncount (call @s4_fget %stk %top %five))
+                        (%more (prim lt %nodei %ncount))
+                        ((%nodesC %regsC %kidsC %rnodesC %stkC %depthC %nregnC %nnodeC %argslotsC
+                          %nlC %rlC %klC %rnlC %ncC %rcC %kcC %rncC)
+                          (if %more
+                            (then
+                              (%pos (call @s4_fget %stk %top %three))
+                              (%rid (call @s4_fget %stk %top %zero))
+                              (%kind (call @s4_rd8 %blob %pos))
+                              (%pay (prim add %pos %one))
+                              (%pend (call @s4_payend %blob %pay %kind))
+                              (%nchild (call @s4_kidsn %blob %pay %kind))
+                              (%ocount (call @s4_nout %blob %contracts %pay %kind))
+                              ((%kok %kbase) (prim div_u %kl %four))
+                              ; obase = current total outputs, recomputed from earlier nodes.
+                              ((%ob %ni)
+                                (theta ((%ob i64 %zero) (%ni i64 %zero))
+                                  (%more2 (prim lt %ni %nnode))
+                                  ((%ob2 %ni2)
+                                    (if %more2
+                                      (then
+                                        (%oc (call @s4_nget %nodes %ni %nine))
+                                        (%ob3 (prim add %ob %oc))
+                                        (%ni3 (prim add %ni %one))
+                                        (results %ob3 %ni3))
+                                      (else
+                                        (results %ob %ni))))
+                                  (%cont2 (prim lt %ni2 %nnode))
+                                  (results %cont2 %ob2 %ni2)))
+                              ((%nodesD %ncD %nlD %fi)
+                                (theta ((%nb bytes %nodes) (%nbc buf %nc) (%nbl i64 %nl) (%fi i64 %zero))
+                                  (%mw (prim lt %fi %twelve))
+                                  ((%nb2 %nbc2 %nbl2 %fi2)
+                                    (if %mw
+                                      (then
+                                        ((%val)
+                                          (if %mw
+                                            (then
+                                              (%isF0 (prim eq %fi %zero))
+                                              ((%v)
+                                                (if %isF0 (then (results %pos))
+                                                  (else
+                                                    (%isF1 (prim eq %fi %one))
+                                                    ((%v1)
+                                                      (if %isF1 (then (results %kind))
+                                                        (else
+                                                          (%isF2 (prim eq %fi %two))
+                                                          ((%v2)
+                                                            (if %isF2 (then (results %rid))
+                                                              (else
+                                                                (%isF3 (prim eq %fi %three))
+                                                                ((%v3)
+                                                                  (if %isF3 (then (results %pay))
+                                                                    (else
+                                                                      (%isF4 (prim eq %fi %four))
+                                                                      ((%v4)
+                                                                        (if %isF4 (then (results %pend))
+                                                                          (else
+                                                                            (%isF5 (prim eq %fi %five))
+                                                                            ((%v5)
+                                                                              (if %isF5 (then (results %nchild))
+                                                                                (else
+                                                                                  (%isF6 (prim eq %fi %six))
+                                                                                  ((%v6)
+                                                                                    (if %isF6 (then (results %kbase))
+                                                                                      (else
+                                                                                        (%isF9 (prim eq %fi %nine))
+                                                                                        ((%v9)
+                                                                                          (if %isF9 (then (results %ocount))
+                                                                                            (else
+                                                                                              (%isF10 (prim eq %fi %ten))
+                                                                                              ((%v10)
+                                                                                                (if %isF10 (then (results %ob))
+                                                                                                  (else
+                                                                                                    (%isF11 (prim eq %fi %eleven))
+                                                                                                    ((%v11)
+                                                                                                      (if %isF11 (then (results %nodei))
+                                                                                                        (else (results %zero))))
+                                                                                                    (results %v11))))
+                                                                                              (results %v10))))
+                                                                                        (results %v9))))
+                                                                                  (results %v6))))
+                                                                            (results %v5))))
+                                                                      (results %v4))))
+                                                                (results %v3))))
+                                                          (results %v2))))
+                                                    (results %v1))))
+                                              (results %v))
+                                            (else (results %zero))))
+                                        ((%nb3 %nbc3 %nbl3) (call @s4_put32 %nb %nbc %nbl %val))
+                                        (%fi3 (prim add %fi %one))
+                                        (results %nb3 %nbc3 %nbl3 %fi3))
+                                      (else
+                                        (results %nb %nbc %nbl %fi))))
+                                  (%cont3 (prim lt %fi2 %twelve))
+                                  (results %cont3 %nb2 %nbc2 %nbl2 %fi2)))
+                              ((%rnodesD %rncD %rnlD) (call @s4_put32 %rnodes %rnc %rnl %nnode))
+                              (%nnodeD (prim add %nnode %one))
+                              (%hasch (prim lt %zero %nchild))
+                              ((%stkD %ph)
+                                (if %hasch
+                                  (then
+                                    (%two2 (const i64 2))
+                                    (results %stk %two2))
+                                  (else
+                                    (%three2 (const i64 3))
+                                    (results %stk %three2))))
+                              (%stkE (call @s4_fset %stkD %top %one %ph))
+                              (%stkE2 (call @s4_fset %stkE %top %six %nnode))
+                              (%stkF (call @s4_fset %stkE2 %top %four %zero))
+                              (%stkG (call @s4_fset %stkF %top %three %pend))
+                              (%nodesE (call @s4_fin %nodesD %ncD %nlD))
+                              ((%nokE %ncE) (prim buf_new %cap %zero))
+                              (results %nodesE %regs %kids %rnodesD %stkG %depth %nregn %nnodeD %argslots
+                                %zero %rl %kl %rnlD %ncE %rc %kc %rncD))
+                            (else
+                              (%fourp (const i64 4))
+                              (%stkC2 (call @s4_fset %stk %top %one %fourp))
+                              (results %nodes %regs %kids %rnodes %stkC2 %depth %nregn %nnode %argslots
+                                %nl %rl %kl %rnl %nc %rc %kc %rnc))))
+                        (results %nodesC %regsC %kidsC %rnodesC %stkC %depthC %nregnC %nnodeC %argslotsC
+                          %nlC %rlC %klC %rnlC %ncC %rcC %kcC %rncC))
+                      (else
+                        (%two2 (const i64 2))
+                        (%is2 (prim eq %phase %two2))
+                        ((%nodesC %regsC %kidsC %rnodesC %stkC %depthC %nregnC %nnodeC %argslotsC
+                          %nlC %rlC %klC %rnlC %ncC %rcC %kcC %rncC)
+                          (if %is2
+                            (then
+                              (%childi (call @s4_fget %stk %top %four))
+                              (%nid (call @s4_fget %stk %top %six))
+                              (%nchild (call @s4_nget %nodes %nid %five))
+                              (%morec (prim lt %childi %nchild))
+                              ((%nodesD %regsD %kidsD %rnodesD %stkD %depthD %nregnD %nnodeD %argslotsD
+                                %nlD %rlD %klD %rnlD %ncD %rcD %kcD %rncD)
+                                (if %morec
+                                  (then
+                                    (%pos (call @s4_fget %stk %top %three))
+                                    ((%kidsD2 %kcD %klD) (call @s4_put32 %kids %kc %kl %nregn))
+                                    ((%stkP %depthP) (call @s4_push %stk %depth))
+                                    (%stkQ (call @s4_fset %stkP %depth %zero %nregn))
+                                    (%stkR (call @s4_fset %stkQ %depth %one %zero))
+                                    (%stkS (call @s4_fset %stkR %depth %three %pos))
+                                    (%child2 (prim add %childi %one))
+                                    (%stkT (call @s4_fset %stkS %top %four %child2))
+                                    (results %nodes %regs %kidsD2 %rnodes %stkT %depthP %nregn %nnode %argslots
+                                      %nl %rl %klD %rnl %nc %rc %kcD %rnc))
+                                  (else
+                                    (%three2 (const i64 3))
+                                    (%stkD2 (call @s4_fset %stk %top %one %three2))
+                                    (results %nodes %regs %kids %rnodes %stkD2 %depth %nregn %nnode %argslots
+                                      %nl %rl %kl %rnl %nc %rc %kc %rnc))))
+                              (results %nodesD %regsD %kidsD %rnodesD %stkD %depthD %nregnD %nnodeD %argslotsD
+                                %nlD %rlD %klD %rnlD %ncD %rcD %kcD %rncD))
+                            (else
+                              (%three2 (const i64 3))
+                              (%is3 (prim eq %phase %three2))
+                              ((%nodesD %regsD %kidsD %rnodesD %stkD %depthD %nregnD %nnodeD %argslotsD
+                                %nlD %rlD %klD %rnlD %ncD %rcD %kcD %rncD)
+                                (if %is3
+                                  (then
+                                    (%pos (call @s4_fget %stk %top %three))
+                                    (%nid (call @s4_fget %stk %top %six))
+                                    (%icount (call @s4_rd32 %blob %pos))
+                                    (%ibase (prim add %pos %four))
+                                    (%fourteen (const i64 14))
+                                    (%span (prim mul %icount %fourteen))
+                                    (%pos2 (prim add %ibase %span))
+                                    ; node table is already finished; patch input fields
+                                    (%nodesF (call @s4_fin %nodes %nc %nl))
+                                    (%nbase (prim mul %nid %twelve))
+                                    (%f7 (prim add %nbase %seven))
+                                    (%nodesG (call @s4_set32 %nodesF %f7 %icount))
+                                    (%f8 (prim add %nbase %eight))
+                                    (%nodesH (call @s4_set32 %nodesG %f8 %ibase))
+                                    ((%nok %ncN) (prim buf_new %cap %zero))
+                                    (%nodei (call @s4_fget %stk %top %two))
+                                    (%node2 (prim add %nodei %one))
+                                    (%stkE (call @s4_fset %stk %top %two %node2))
+                                    (%stkF (call @s4_fset %stkE %top %one %one))
+                                    (%stkG (call @s4_fset %stkF %top %three %pos2))
+                                    (results %nodesH %regs %kids %rnodes %stkG %depth %nregn %nnode %argslots
+                                      %zero %rl %kl %rnl %ncN %rc %kc %rnc))
+                                  (else
+                                    ; phase 4: results
+                                    (%pos (call @s4_fget %stk %top %three))
+                                    (%rid (call @s4_fget %stk %top %zero))
+                                    (%rcount (call @s4_rd32 %blob %pos))
+                                    (%rbase (prim add %pos %four))
+                                    (%fourteen (const i64 14))
+                                    (%span (prim mul %rcount %fourteen))
+                                    (%end (prim add %rbase %span))
+                                    (%regsF (call @s4_fin %regs %rc %rl))
+                                    (%zst (const i64 11))
+                                    (%base (prim mul %rid %zst))
+                                    (%b2 (prim add %base %two))
+                                    (%regsG (call @s4_set32 %regsF %b2 %rcount))
+                                    (%b3 (prim add %base %three))
+                                    (%regsH (call @s4_set32 %regsG %b3 %rbase))
+                                    (%b10 (prim add %base %ten))
+                                    (%regsI (call @s4_set32 %regsH %b10 %end))
+                                    ((%rok %rcN) (prim buf_new %cap %zero))
+                                    (%depthE (prim sub %depth %one))
+                                    ; parent resumes at child end pos
+                                    (%hasp (prim lt %zero %depthE))
+                                    ((%stkE)
+                                      (if %hasp
+                                        (then
+                                          (%pt (prim sub %depthE %one))
+                                          (%stkP (call @s4_fset %stk %pt %three %end))
+                                          (results %stkP))
+                                        (else
+                                          (results %stk))))
+                                    (results %nodes %regsI %kids %rnodes %stkE %depthE %nregn %nnode %argslots
+                                      %nl %zero %kl %rnl %nc %rcN %kc %rnc))))
+                              (results %nodesD %regsD %kidsD %rnodesD %stkD %depthD %nregnD %nnodeD %argslotsD
+                                %nlD %rlD %klD %rnlD %ncD %rcD %kcD %rncD))))
+                        (results %nodesC %regsC %kidsC %rnodesC %stkC %depthC %nregnC %nnodeC %argslotsC
+                          %nlC %rlC %klC %rnlC %ncC %rcC %kcC %rncC))))
+                  (results %nodesB %regsB %kidsB %rnodesB %stkB %depthB %nregnB %nnodeB %argslotsB
+                    %nlB %rlB %klB %rnlB %ncB %rcB %kcB %rncB))))
+            (results %nodesA %regsA %kidsA %rnodesA %stkA %depthA %nregnA %nnodeA %argslotsA
+              %nlA %rlA %klA %rnlA %ncA %rcA %kcA %rncA))
+          (else
+            (results %nodes %regs %kids %rnodes %stk %depth %nregn %nnode %argslots
+              %nl %rl %kl %rnl %nc %rc %kc %rnc))))
+      (%cont (prim lt %zero %depth2))
+      (results %cont %nodes2 %regs2 %kids2 %rnodes2 %stk2 %depth2 %nregn2 %nnode2 %argslots2
+        %nl2 %rl2 %kl2 %rnl2 %nc2 %rc2 %kc2 %rnc2)))
+  (%nodesF (call @s4_fin %fnodes %fnc %fnl))
+  (%regsF (call @s4_fin %fregs %frc %frl))
+  (%kidsF (call @s4_fin %fkids %fkc %fkl))
+  (%rnF (call @s4_fin %frn %frnc %frnl))
+  ((%nodesG %regsG %kidsG %rnG) (call @s4_regroup %nodesF %regsF %fnr %fnn))
+  (results %nodesG %regsG %kidsG %rnG %fnr %fnn %fas))

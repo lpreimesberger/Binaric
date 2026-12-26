@@ -1,0 +1,7 @@
+; Read the forwarded-reg blob that sits just above the match marker.
+(program [] ((%hold bytes)) -> (bytes)
+  (%zero (const i64 0))
+  ((%h2 %c2) (call @s4_mpatch %hold %hold %zero))
+  ((%h3 %mark) (call @s4_hpop %h2))
+  ((%h4 %fwd) (call @s4_hpop %h3))
+  (results %fwd))

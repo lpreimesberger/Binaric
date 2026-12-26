@@ -1,0 +1,97 @@
+; Add %base to every jump target in a branch frame. Also returns instruction count.
+(program [] ((%code bytes) (%base i64)) -> (bytes i64)
+  (%blen (prim bytes_len %code))
+  (%zero (const i64 0))
+  ((%fc %fp %fi)
+    (theta ((%c bytes %code) (%p i64 %zero) (%i i64 %zero))
+      (%more (prim lt %p %blen))
+      ((%c2 %p2 %i2)
+        (if %more
+          (then
+            (%op (call @s4_rd8 %c %p))
+            (%nine (const i64 9))
+            (%ten (const i64 10))
+            (%eleven (const i64 11))
+            (%isj0 (prim eq %op %nine))
+            (%isj1 (prim eq %op %ten))
+            (%isj (prim or %isj0 %isj1))
+            (%isjmp (prim eq %op %eleven))
+            ((%c3)
+              (if %isj
+                (then
+                  (%three (const i64 3))
+                  (%off (prim add %p %three))
+                  (%tv (call @s4_rd32 %c %off))
+                  (%tv2 (prim add %tv %base))
+                  (%c4 (call @s4_patch %c %off %tv2))
+                  (results %c4))
+                (else
+                  ((%c4)
+                    (if %isjmp
+                      (then
+                        (%one (const i64 1))
+                        (%off (prim add %p %one))
+                        (%tv (call @s4_rd32 %c %off))
+                        (%tv2 (prim add %tv %base))
+                        (%c5 (call @s4_patch %c %off %tv2))
+                        (results %c5))
+                      (else
+                        (results %c))))
+                  (results %c4))))
+            (%p3 (call @s4_iskip %c3 %p))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %c3 %p3 %i3))
+          (else
+            (results %c %p %i))))
+      (%cont (prim lt %p2 %blen))
+      (results %cont %c2 %p2 %i2)))
+  ; second pass for SwitchTag, after jumps, using updated code
+  ((%fc2 %fp2 %fi2)
+    (theta ((%c bytes %fc) (%p i64 %zero) (%i i64 %zero))
+      (%more (prim lt %p %blen))
+      ((%c2 %p2 %i2)
+        (if %more
+          (then
+            (%op (call @s4_rd8 %c %p))
+            (%k29 (const i64 29))
+            (%iss (prim eq %op %k29))
+            ((%c3)
+              (if %iss
+                (then
+                  (%three (const i64 3))
+                  (%np (prim add %p %three))
+                  (%n (call @s4_rd16 %c %np))
+                  (%five (const i64 5))
+                  (%tp (prim add %p %five))
+                  ((%c4 %ti)
+                    (theta ((%c5 bytes %c) (%ti i64 %zero))
+                      (%moret (prim lt %ti %n))
+                      ((%c6 %ti2)
+                        (if %moret
+                          (then
+                            (%four (const i64 4))
+                            (%mul (prim mul %ti %four))
+                            (%off (prim add %tp %mul))
+                            (%tv (call @s4_rd32 %c5 %off))
+                            (%tv2 (prim add %tv %base))
+                            (%c7 (call @s4_patch %c5 %off %tv2))
+                            (%one (const i64 1))
+                            (%ti3 (prim add %ti %one))
+                            (results %c7 %ti3))
+                          (else
+                            (results %c5 %ti))))
+                      (%cont2 (prim lt %ti2 %n))
+                      (results %cont2 %c6 %ti2)))
+                  (results %c4))
+                (else
+                  (results %c))))
+            (%p3 (call @s4_iskip %c3 %p))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %c3 %p3 %i3))
+          (else
+            (results %c %p %i))))
+      (%cont (prim lt %p2 %blen))
+      (results %cont %c2 %p2 %i2)))
+  (results %fc2 %fi2))

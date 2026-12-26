@@ -1,0 +1,42 @@
+; Child-region count of a node.
+(program [] ((%b bytes) (%pay i64) (%kind i64)) -> (i64)
+  (%zero (const i64 0))
+  (%k3 (const i64 3))
+  (%k4 (const i64 4))
+  (%k8 (const i64 8))
+  (%k11 (const i64 11))
+  (%is3 (prim eq %kind %k3))
+  ((%n)
+    (if %is3
+      (then
+        (%two (const i64 2))
+        (results %two))
+      (else
+        (%is4 (prim eq %kind %k4))
+        ((%n2)
+          (if %is4
+            (then
+              (%one (const i64 1))
+              (results %one))
+            (else
+              (%is8 (prim eq %kind %k8))
+              ((%n3)
+                (if %is8
+                  (then
+                    (%one (const i64 1))
+                    (%p1 (prim add %pay %one))
+                    (%vc (call @s4_rd32 %b %p1))
+                    (results %vc))
+                  (else
+                    (%is11 (prim eq %kind %k11))
+                    ((%n4)
+                      (if %is11
+                        (then
+                          (%bc (call @s4_rd32 %b %pay))
+                          (results %bc))
+                        (else
+                          (results %zero))))
+                    (results %n4))))
+              (results %n3))))
+        (results %n2))))
+  (results %n))

@@ -1,0 +1,6 @@
+(program [] ((%stk bytes) (%d i64) (%f i64) (%v i64)) -> (bytes)
+  (%st (const i64 8))
+  (%base (prim mul %d %st))
+  (%idx (prim add %base %f))
+  (%out (call @s4_set32 %stk %idx %v))
+  (results %out))

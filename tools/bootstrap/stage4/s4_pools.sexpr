@@ -1,0 +1,33 @@
+; Collect sum, string, bytes, and call pools.
+; Returns (sums, scount, strs, strcount, byts, bytcount, calls, callcount).
+(program [] ((%blob bytes) (%nodes bytes) (%regs bytes) (%nnode i64) (%contracts bytes)) -> (bytes i64 bytes i64 bytes i64 bytes i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%three (const i64 3))
+  (%four (const i64 4))
+  (%five (const i64 5))
+  (%six (const i64 6))
+  (%seven (const i64 7))
+  (%empty (const bytes #x""))
+  (%argpos (call @s4_rget %regs %zero %six))
+  (%argbase (prim sub %argpos %four))
+  ((%s1 %c1 %e1) (call @s4_ilist %blob %argbase %empty %zero))
+  (%respos (call @s4_rget %regs %zero %seven))
+  (%resbase (prim sub %respos %four))
+  ((%s2 %c2 %e2) (call @s4_ilist %blob %resbase %s1 %c1))
+  ((%fs %fc %fstr %fsc %fbyt %fbc %fcall %fcc %fi)
+    (theta ((%sums bytes %s2) (%sc i64 %c2) (%strs bytes %empty) (%strc i64 %zero)
+            (%byts bytes %empty) (%bc i64 %zero) (%calls bytes %empty) (%cc i64 %zero) (%i i64 %zero))
+      (%more (prim lt %i %nnode))
+      ((%sums2 %sc2 %strs2 %strc2 %byts2 %bc2 %calls2 %cc2 %i2)
+        (if %more
+          (then
+            ((%sums3 %sc3 %strs3 %strc3 %byts3 %bc3 %calls3 %cc3)
+              (call @s4_pool1 %blob %nodes %contracts %i %sums %sc %strs %strc %byts %bc %calls %cc))
+            (%i3 (prim add %i %one))
+            (results %sums3 %sc3 %strs3 %strc3 %byts3 %bc3 %calls3 %cc3 %i3))
+          (else
+            (results %sums %sc %strs %strc %byts %bc %calls %cc %i))))
+      (%cont (prim lt %i2 %nnode))
+      (results %cont %sums2 %sc2 %strs2 %strc2 %byts2 %bc2 %calls2 %cc2 %i2)))
+  (results %fs %fc %fstr %fsc %fbyt %fbc %fcall %fcc))

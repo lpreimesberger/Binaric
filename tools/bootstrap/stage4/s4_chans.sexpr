@@ -1,0 +1,42 @@
+; Intern sums in a ChanTyped message type and its output types.
+(program [] ((%blob bytes) (%pay i64) (%sums bytes) (%count i64)) -> (bytes i64)
+  (%op (call @s4_rd8 %blob %pay))
+  (%one (const i64 1))
+  (%p1 (prim add %pay %one))
+  (%seven (const i64 7))
+  (%eight (const i64 8))
+  (%nine (const i64 9))
+  (%ten (const i64 10))
+  (%isa (prim eq %op %seven))
+  (%isb (prim eq %op %ten))
+  (%w1 (prim or %isa %isb))
+  (%isc (prim eq %op %eight))
+  (%isd (prim eq %op %nine))
+  (%w2 (prim or %isc %isd))
+  (%zero (const i64 0))
+  (%two (const i64 2))
+  ((%w0 %wA %pt)
+    (if %w1
+      (then
+        (%a (call @s4_rd16 %blob %p1))
+        (%p2 (prim add %p1 %two))
+        (results %a %zero %p2))
+      (else
+        ((%a %c %p2)
+          (if %w2
+            (then
+              (%aa (call @s4_rd16 %blob %p1))
+              (%p3 (prim add %p1 %two))
+              (%bb (call @s4_rd16 %blob %p3))
+              (%p4 (prim add %p3 %two))
+              (results %aa %bb %p4))
+            (else
+              (results %zero %zero %p1))))
+        (results %a %c %p2))))
+  ((%s1 %c1 %e1) (call @s4_intern %blob %pt %sums %count))
+  (%mlen (prim sub %e1 %pt))
+  (%msg (call @s4_slice %blob %pt %mlen))
+  ((%ins %outs) (call @s2_chan %op %w0 %wA %msg))
+  (%z (const i64 0))
+  ((%s2 %c2 %e2) (call @s4_ilist %outs %z %s1 %c1))
+  (results %s2 %c2))

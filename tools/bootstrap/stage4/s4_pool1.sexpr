@@ -1,0 +1,115 @@
+; Update pools for one node.
+(program [] ((%blob bytes) (%nodes bytes) (%contracts bytes) (%i i64)
+             (%sums bytes) (%sc i64) (%strs bytes) (%strc i64)
+             (%byts bytes) (%bc i64) (%calls bytes) (%cc i64))
+  -> (bytes i64 bytes i64 bytes i64 bytes i64)
+  (%one (const i64 1))
+  (%three (const i64 3))
+  (%kind (call @s4_nget %nodes %i %one))
+  (%pay (call @s4_nget %nodes %i %three))
+  (%zero (const i64 0))
+  (%is0 (prim eq %kind %zero))
+  ((%sums2 %sc2 %strs2 %strc2 %byts2 %bc2 %calls2 %cc2)
+    (if %is0
+      (then
+        (%tag (call @s4_rd8 %blob %pay))
+        (%two (const i64 2))
+        (%isstr (prim eq %tag %two))
+        ((%strsA %strcA %bytsA %bcA)
+          (if %isstr
+            (then
+              (%p1 (prim add %pay %one))
+              (%n (call @s4_rd32 %blob %p1))
+              (%four (const i64 4))
+              (%p2 (prim add %p1 %four))
+              (%raw (call @s4_slice %blob %p2 %n))
+              ((%strsB %strcB) (call @s4_internb %strs %strc %raw))
+              (results %strsB %strcB %byts %bc))
+            (else
+              (%isbyt (prim eq %tag %three))
+              ((%sa %sb %ba %bb)
+                (if %isbyt
+                  (then
+                    (%p1 (prim add %pay %one))
+                    (%n (call @s4_rd32 %blob %p1))
+                    (%four (const i64 4))
+                    (%p2 (prim add %p1 %four))
+                    (%raw (call @s4_slice %blob %p2 %n))
+                    ((%bytsB %bcB) (call @s4_internb %byts %bc %raw))
+                    (results %strs %strc %bytsB %bcB))
+                  (else
+                    (results %strs %strc %byts %bc))))
+              (results %sa %sb %ba %bb))))
+        (results %sums %sc %strsA %strcA %bytsA %bcA %calls %cc))
+      (else
+        (%k2 (const i64 2))
+        (%isbed (prim eq %kind %k2))
+        ((%sa %sb %ca %cb)
+          (if %isbed
+            (then
+              ((%id %end) (call @s4_cid %blob %pay))
+              ((%idx %nout %outs) (call @s4_bed %contracts %id))
+              ((%sB %cB %eB) (call @s4_ilist %outs %zero %sums %sc))
+              (results %sB %cB %calls %cc))
+            (else
+              (%k6 (const i64 6))
+              (%iscall (prim eq %kind %k6))
+              ((%sb2 %scb %cb2 %ccb)
+                (if %iscall
+                  (then
+                    (%k32 (const i64 32))
+                    (%pA (prim add %pay %k32))
+                    ((%sC %cC %pC) (call @s4_ilist %blob %pA %sums %sc))
+                    ((%sD %cD %pD) (call @s4_ilist %blob %pC %sC %cC))
+                    (%eight (const i64 8))
+                    (%pend (prim add %pD %eight))
+                    (%span (prim sub %pend %pay))
+                    (%raw (call @s4_slice %blob %pay %span))
+                    ((%callsD %ccD) (call @s4_internb %calls %cc %raw))
+                    (results %sD %cD %callsD %ccD))
+                  (else
+                    (%k12 (const i64 12))
+                    (%isspawn (prim eq %kind %k12))
+                    ((%sc2 %scc %cc2 %ccc)
+                      (if %isspawn
+                        (then
+                          (%k32 (const i64 32))
+                          (%pA (prim add %pay %k32))
+                          ((%sG %cG %pG) (call @s4_ilist %blob %pA %sums %sc))
+                          (%eight (const i64 8))
+                          (%hlen (prim sub %pG %pay))
+                          (%head (call @s4_slice %blob %pay %hlen))
+                          (%emptyt (const bytes #x"00000000"))
+                          (%eff (call @s4_slice %blob %pG %eight))
+                          (%m1 (prim bytes_concat %head %emptyt))
+                          (%meta (prim bytes_concat %m1 %eff))
+                          ((%callsG %ccG) (call @s4_internb %calls %cc %meta))
+                          ((%sH %cH) (call @s4_spawns %blob %pA %sG %cG))
+                          (results %sH %cH %callsG %ccG))
+                        (else
+                          (%k7 (const i64 7))
+                          (%k8 (const i64 8))
+                          (%isinj (prim eq %kind %k7))
+                          (%ismatch (prim eq %kind %k8))
+                          (%issum (prim or %isinj %ismatch))
+                          ((%ss %scc2)
+                            (if %issum
+                              (then
+                                ((%sE %cE %eE) (call @s4_intern %blob %pay %sums %sc))
+                                (results %sE %cE))
+                              (else
+                                (%k13 (const i64 13))
+                                (%ischan (prim eq %kind %k13))
+                                ((%sF %cF)
+                                  (if %ischan
+                                    (then
+                                      ((%sI %cI) (call @s4_chans %blob %pay %sums %sc))
+                                      (results %sI %cI))
+                                    (else
+                                      (results %sums %sc))))
+                                (results %sF %cF))))
+                          (results %ss %scc2 %calls %cc))))
+                    (results %sc2 %scc %cc2 %ccc))))
+              (results %sb2 %scb %cb2 %ccb))))
+        (results %sa %sb %strs %strc %byts %bc %ca %cb))))
+  (results %sums2 %sc2 %strs2 %strc2 %byts2 %bc2 %calls2 %cc2))

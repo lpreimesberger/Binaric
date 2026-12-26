@@ -1,0 +1,196 @@
+; End offset of a node payload that starts at %pos (kind already consumed).
+(program [] ((%b bytes) (%pos i64) (%kind i64)) -> (i64)
+  (%zero (const i64 0))
+  (%one (const i64 1))
+  (%two (const i64 2))
+  (%four (const i64 4))
+  (%eight (const i64 8))
+  (%k32 (const i64 32))
+  (%is0 (prim eq %kind %zero))
+  ((%end)
+    (if %is0
+      (then
+        (%tag (call @s4_rd8 %b %pos))
+        (%isb (prim eq %tag %one))
+        ((%e)
+          (if %isb
+            (then
+              (%e1 (prim add %pos %two))
+              (results %e1))
+            (else
+              (%isi (prim eq %tag %zero))
+              ((%e2)
+                (if %isi
+                  (then
+                    (%nine (const i64 9))
+                    (%e3 (prim add %pos %nine))
+                    (results %e3))
+                  (else
+                    (%p1 (prim add %pos %one))
+                    (%n (call @s4_rd32 %b %p1))
+                    (%p2 (prim add %p1 %four))
+                    (%e3 (prim add %p2 %n))
+                    (results %e3))))
+              (results %e2))))
+        (results %e))
+      (else
+        (%k1 (const i64 1))
+        (%is1 (prim eq %kind %k1))
+        ((%e)
+          (if %is1
+            (then
+              (%e1 (prim add %pos %one))
+              (results %e1))
+            (else
+              (%k2 (const i64 2))
+              (%is2 (prim eq %kind %k2))
+              ((%e2)
+                (if %is2
+                  (then
+                    (%n (call @s4_rd32 %b %pos))
+                    (%p1 (prim add %pos %four))
+                    (%e3 (prim add %p1 %n))
+                    (results %e3))
+                  (else
+                    (%k3 (const i64 3))
+                    (%is3 (prim eq %kind %k3))
+                    ((%e3)
+                      (if %is3
+                        (then
+                          ((%s1 %p1) (call @s4_tyslice %b %pos))
+                          ((%s2 %p2) (call @s4_tyslice %b %p1))
+                          (results %p2))
+                        (else
+                          (%k4 (const i64 4))
+                          (%is4 (prim eq %kind %k4))
+                          ((%e4)
+                            (if %is4
+                              (then
+                                ((%s1 %p1) (call @s4_tyslice %b %pos))
+                                (results %p1))
+                              (else
+                                (%k6 (const i64 6))
+                                (%is6 (prim eq %kind %k6))
+                                ((%e6)
+                                  (if %is6
+                                    (then
+                                      (%p1 (prim add %pos %k32))
+                                      ((%s1 %p2) (call @s4_tyslice %b %p1))
+                                      ((%s2 %p3) (call @s4_tyslice %b %p2))
+                                      (%e7 (prim add %p3 %eight))
+                                      (results %e7))
+                                    (else
+                                      (%k7 (const i64 7))
+                                      (%is7 (prim eq %kind %k7))
+                                      ((%e7)
+                                        (if %is7
+                                          (then
+                                            (%p1 (call @s2_tend %b %pos))
+                                            (%e8 (prim add %p1 %two))
+                                            (results %e8))
+                                          (else
+                                            (%k8 (const i64 8))
+                                            (%is8 (prim eq %kind %k8))
+                                            ((%e8)
+                                              (if %is8
+                                                (then
+                                                  (%p1 (call @s2_tend %b %pos))
+                                                  ((%s1 %p2) (call @s4_tyslice %b %p1))
+                                                  ((%s2 %p3) (call @s4_tyslice %b %p2))
+                                                  (results %p3))
+                                                (else
+                                                  (%k9 (const i64 9))
+                                                  (%is9 (prim eq %kind %k9))
+                                                  ((%e9)
+                                                    (if %is9
+                                                      (then
+                                                        (%n (call @s4_rd32 %b %pos))
+                                                        (%p1 (prim add %pos %four))
+                                                        (%p2 (prim add %p1 %n))
+                                                        (%e10 (prim add %p2 %two))
+                                                        (results %e10))
+                                                      (else
+                                                        (%k10 (const i64 10))
+                                                        (%is10 (prim eq %kind %k10))
+                                                        ((%e10)
+                                                          (if %is10
+                                                            (then
+                                                              ((%s1 %p1) (call @s4_tyslice %b %pos))
+                                                              (results %p1))
+                                                            (else
+                                                              (%k11 (const i64 11))
+                                                              (%is11 (prim eq %kind %k11))
+                                                              ((%e11)
+                                                                (if %is11
+                                                                  (then
+                                                                    (%n (call @s4_rd32 %b %pos))
+                                                                    (%p1 (prim add %pos %four))
+                                                                    ((%pe %pi)
+                                                                      (theta ((%p i64 %p1) (%i i64 %zero))
+                                                                        (%more (prim lt %i %n))
+                                                                        ((%p2 %i2)
+                                                                          (if %more
+                                                                            (then
+                                                                              ((%a %p3) (call @s4_tyslice %b %p))
+                                                                              ((%c %p4) (call @s4_tyslice %b %p3))
+                                                                              (%one2 (const i64 1))
+                                                                              (%i3 (prim add %i %one2))
+                                                                              (results %p4 %i3))
+                                                                            (else
+                                                                              (results %p %i))))
+                                                                        (%cont (prim lt %i2 %n))
+                                                                        (results %cont %p2 %i2)))
+                                                                    (results %pe))
+                                                                  (else
+                                                                    (%k12 (const i64 12))
+                                                                    (%is12 (prim eq %kind %k12))
+                                                                    ((%e12)
+                                                                      (if %is12
+                                                                        (then
+                                                                          (%p1 (prim add %pos %k32))
+                                                                          ((%s1 %p2) (call @s4_tyslice %b %p1))
+                                                                          (%e13 (prim add %p2 %eight))
+                                                                          (results %e13))
+                                                                        (else
+                                                                          ; ChanTyped
+                                                                          (%op (call @s4_rd8 %b %pos))
+                                                                          (%p1 (prim add %pos %one))
+                                                                          (%k7b (const i64 7))
+                                                                          (%k8b (const i64 8))
+                                                                          (%k9b (const i64 9))
+                                                                          (%k10b (const i64 10))
+                                                                          (%is7b (prim eq %op %k7b))
+                                                                          (%is10b (prim eq %op %k10b))
+                                                                          (%w1 (prim or %is7b %is10b))
+                                                                          (%is8b (prim eq %op %k8b))
+                                                                          (%is9b (prim eq %op %k9b))
+                                                                          (%w2a (prim or %is8b %is9b))
+                                                                          ((%pw)
+                                                                            (if %w1
+                                                                              (then
+                                                                                (%p2 (prim add %p1 %two))
+                                                                                (results %p2))
+                                                                              (else
+                                                                                ((%p2)
+                                                                                  (if %w2a
+                                                                                    (then
+                                                                                      (%four2 (const i64 4))
+                                                                                      (%p3 (prim add %p1 %four2))
+                                                                                      (results %p3))
+                                                                                    (else
+                                                                                      (results %p1))))
+                                                                                (results %p2))))
+                                                                          (%e13 (call @s2_tend %b %pw))
+                                                                          (results %e13))))
+                                                                    (results %e12))))
+                                                              (results %e11))))
+                                                        (results %e10))))
+                                                  (results %e9))))
+                                            (results %e8))))
+                                      (results %e7))))
+                                (results %e6))))
+                          (results %e4))))
+                    (results %e3))))
+              (results %e2))))
+        (results %e))))
+  (results %end))

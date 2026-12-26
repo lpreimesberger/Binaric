@@ -1,0 +1,28 @@
+; Canonical type list at %pos to a BIRC type list. Returns (bytes, end).
+(program [] ((%b bytes) (%pos i64) (%sums bytes) (%count i64)) -> (bytes i64)
+  (%n (call @s4_rd32 %b %pos))
+  (%four (const i64 4))
+  (%p1 (prim add %pos %four))
+  (%zero (const i64 0))
+  (%cap (const i64 32768))
+  (%empty (const bytes #x""))
+  ((%nok %chunk) (prim buf_new %cap %zero))
+  ((%o1 %c1 %l1) (call @s4_put16 %empty %chunk %zero %n))
+  ((%fo %fc %fl %fp %fi)
+    (theta ((%o bytes %o1) (%c buf %c1) (%l i64 %l1) (%p i64 %p1) (%i i64 %zero))
+      (%more (prim lt %i %n))
+      ((%o2 %c2 %l2 %p2 %i2)
+        (if %more
+          (then
+            ((%tb %p3) (call @s4_btype %b %p %sums %count))
+            ((%o3 %c3 %l3) (call @s4_app %o %c %l %tb))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %o3 %c3 %l3 %p3 %i3))
+          (else
+            (results %o %c %l %p %i))))
+      (%more2 (prim lt %i2 %n))
+      (%cont (prim and %more %more2))
+      (results %cont %o2 %c2 %l2 %p2 %i2)))
+  (%out (call @s4_fin %fo %fc %fl))
+  (results %out %fp))

@@ -1,0 +1,26 @@
+; Intern sums in every region signature.
+(program [] ((%blob bytes) (%regs bytes) (%nregn i64) (%sums bytes) (%sc i64)) -> (bytes i64)
+  (%zero (const i64 0))
+  (%four (const i64 4))
+  ((%fs %fc %fi)
+    (theta ((%s bytes %sums) (%c i64 %sc) (%i i64 %zero))
+      (%more (prim lt %i %nregn))
+      ((%s2 %c2 %i2)
+        (if %more
+          (then
+            (%six (const i64 6))
+            (%seven (const i64 7))
+            (%apos (call @s4_rget %regs %i %six))
+            (%abase (prim sub %apos %four))
+            ((%s3 %c3 %e3) (call @s4_ilist %blob %abase %s %c))
+            (%rpos (call @s4_rget %regs %i %seven))
+            (%rbase (prim sub %rpos %four))
+            ((%s4 %c4 %e4) (call @s4_ilist %blob %rbase %s3 %c3))
+            (%one (const i64 1))
+            (%i3 (prim add %i %one))
+            (results %s4 %c4 %i3))
+          (else
+            (results %s %c %i))))
+      (%cont (prim lt %i2 %nregn))
+      (results %cont %s2 %c2 %i2)))
+  (results %fs %fc))

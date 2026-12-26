@@ -1,0 +1,9 @@
+; Append one 8-u32 frame. Returns (stk, depth+1) with fields zeroed. Caller sets fields.
+(program [] ((%stk bytes) (%depth i64)) -> (bytes i64)
+  (%zero (const i64 0))
+  (%n (const i64 32))
+  (%z (call @s4_zeros %n))
+  (%stk2 (prim bytes_concat %stk %z))
+  (%one (const i64 1))
+  (%d2 (prim add %depth %one))
+  (results %stk2 %d2))

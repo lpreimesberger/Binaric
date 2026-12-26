@@ -1,0 +1,8 @@
+; Skip a u16-prefixed register list. Returns end.
+(program [] ((%c bytes) (%p i64)) -> (i64)
+  (%n (call @s4_rd16 %c %p))
+  (%two (const i64 2))
+  (%p1 (prim add %p %two))
+  (%nb (prim mul %n %two))
+  (%end (prim add %p1 %nb))
+  (results %end))

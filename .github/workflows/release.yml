@@ -145,7 +145,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # Release binaries.
   #
-  # Ships native + cross-compiled binaries for Linux, macOS and Windows on both
+  # Ships native + cross-compiled binaries for Linux and Windows (macOS currently disabled, see matrix) on both
   # x86_64 and AArch64. `src/os_host.rs` is fully portable (std::fs/std::path
   # backends; no raw Linux syscalls or std::os::fd), so darwin/msvc targets are
   # enabled. `taiki-e/upload-rust-binary-action` handles the cross toolchains
@@ -181,10 +181,12 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
             crypto_rt: target/aarch64-unknown-linux-gnu/release/libbinaric_crypto_rt.a
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
+          # macOS disabled: GitHub macOS runners almost never pick up the job,
+          # so the release sat queued. Uncomment to ship darwin binaries again.
+          # - target: x86_64-apple-darwin
+          #   os: macos-latest
+          # - target: aarch64-apple-darwin
+          #   os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: aarch64-pc-windows-msvc

@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+  width="1920" height="1080" viewBox="0 0 1920 1080">
+<defs>
+  <radialGradient id="bg" cx="30%" cy="0%" r="120%">
+    <stop offset="0" stop-color="#1d2b4d"/><stop offset="1" stop-color="#0a1020"/>
+  </radialGradient>
+  <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+    <stop offset="0" stop-color="#f5b83d" stop-opacity="0.38"/>
+    <stop offset="1" stop-color="#f5b83d" stop-opacity="0"/>
+  </radialGradient>
+  <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+    <feGaussianBlur stdDeviation="20"/>
+  </filter>
+</defs>
+<rect width="1920" height="1080" fill="url(#bg)"/>
+<g transform="translate(80 52) scale(0.42)">
+  <circle cx="128" cy="66" r="62" fill="url(#glow)"/>
+  <g stroke="#55678e" stroke-width="7" stroke-linecap="round" fill="none">
+    <path d="M110 86 L78 128 M146 86 L178 128"/>
+    <path d="M66 146 L44 188 M78 146 L100 188 M178 146 L156 188 M190 146 L212 188"/>
+  </g>
+  <rect x="100" y="38" width="56" height="56" rx="15" fill="#121a2c" stroke="#f5b83d" stroke-width="8"/>
+  <rect x="52" y="116" width="42" height="42" rx="10" fill="#6d8dff"/>
+  <rect x="162" y="116" width="42" height="42" rx="10" fill="#6d8dff"/>
+  <g fill="#4fd6dc">
+    <rect x="30" y="182" width="28" height="28" rx="7"/><rect x="86" y="182" width="28" height="28" rx="7"/>
+    <rect x="142" y="182" width="28" height="28" rx="7"/><rect x="198" y="182" width="28" height="28" rx="7"/>
+  </g>
+</g>
+<text x="210" y="104" font-family="DejaVu Sans" font-weight="bold" font-size="46" fill="#e6e9f0">Mistakes are caught before anything runs</text>
+<text x="210" y="148" font-family="DejaVu Sans" font-size="26" fill="#8a93a8">Capabilities are linear: a handle used twice is a compile error, with a fix hint.</text>
+<rect x="120" y="248" width="640" height="228" rx="14" fill="#000" opacity="0.5" filter="url(#shadow)"/>
+<rect x="120" y="230" width="640" height="228" rx="14" fill="#0b0f19" stroke="#34406a" stroke-width="1.5"/>
+<rect x="120" y="230" width="640" height="44" rx="14" fill="#1a2135"/>
+<rect x="120" y="260" width="640" height="14" fill="#1a2135"/>
+<text x="144" y="259" font-family="DejaVu Sans" font-size="17" fill="#8a93a8">leak.sexpr</text>
+<g stroke="#8a93a8" stroke-width="2" fill="none">
+  <path d="M630 252 h14"/>
+  <rect x="672" y="245" width="14" height="14"/>
+  <path d="M716 245 l14 14 M730 245 l-14 14"/>
+</g>
+<text x="148" y="314" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#8a93a8">; leak.sexpr</tspan></text>
+<text x="148" y="341" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">(</tspan><tspan fill="#f5b83d">program</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">[io]</tspan><tspan fill="#e6e9f0"> ((</tspan><tspan fill="#4fd6dc">%out</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="148" y="368" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#4fd6dc">%a</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">bedrock</tspan><tspan fill="#e6e9f0"> stdout_write </tspan><tspan fill="#4fd6dc">%out</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#7ee787">"hello"</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="148" y="395" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#4fd6dc">%b</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">bedrock</tspan><tspan fill="#e6e9f0"> stdout_write </tspan><tspan fill="#4fd6dc">%out</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#7ee787">"again"</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="148" y="422" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#f5b83d">results</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%b</tspan><tspan fill="#e6e9f0">))</tspan></text><rect x="800" y="248" width="1000" height="552" rx="14" fill="#000" opacity="0.5" filter="url(#shadow)"/>
+<rect x="800" y="230" width="1000" height="552" rx="14" fill="#0b0f19" stroke="#34406a" stroke-width="1.5"/>
+<rect x="800" y="230" width="1000" height="44" rx="14" fill="#1a2135"/>
+<rect x="800" y="260" width="1000" height="14" fill="#1a2135"/>
+<text x="824" y="259" font-family="DejaVu Sans" font-size="17" fill="#8a93a8">PowerShell</text>
+<g stroke="#8a93a8" stroke-width="2" fill="none">
+  <path d="M1670 252 h14"/>
+  <rect x="1712" y="245" width="14" height="14"/>
+  <path d="M1756 245 l14 14 M1770 245 l-14 14"/>
+</g>
+<text x="828" y="314" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#6d8dff">PS C:\Users\you&gt; </tspan><tspan fill="#e6e9f0">binaric check leak.sexpr</tspan></text>
+<text x="828" y="341" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#ff7b72">error: line 1:17: linear value `%out` (arg 0 (`(cap stdout)`) of program</tspan></text>
+<text x="828" y="368" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#ff7b72">  body (r0); RegionArg(RegionId(0), 0)) used 2 times (affine violation) —</tspan></text>
+<text x="828" y="395" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#ff7b72">  hint: linear values (caps and buf) can only be used once — thread the</tspan></text>
+<text x="828" y="422" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#ff7b72">  updated output (including out of if/gamma or theta) instead of reusing</tspan></text>
+<text x="828" y="449" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#ff7b72">  the original binding</tspan></text>
+<text x="828" y="476" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"></text>
+<text x="828" y="503" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#8a93a8">; fixed: thread the updated capability</tspan></text>
+<text x="828" y="530" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">(</tspan><tspan fill="#f5b83d">program</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">[io]</tspan><tspan fill="#e6e9f0"> ((</tspan><tspan fill="#4fd6dc">%out</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="828" y="557" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#4fd6dc">%a</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">bedrock</tspan><tspan fill="#e6e9f0"> stdout_write </tspan><tspan fill="#4fd6dc">%out</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#7ee787">"hello"</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="828" y="584" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#4fd6dc">%b</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">bedrock</tspan><tspan fill="#e6e9f0"> stdout_write </tspan><tspan fill="#4fd6dc">%a</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#7ee787">"again"</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="828" y="611" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#f5b83d">results</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%b</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="828" y="638" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"></text>
+<text x="828" y="665" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#6d8dff">PS C:\Users\you&gt; </tspan><tspan fill="#e6e9f0">binaric run fixed.sexpr</tspan></text>
+<text x="828" y="692" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#7ee787">hello</tspan></text>
+<text x="828" y="719" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#7ee787">again</tspan></text>
+<text x="828" y="746" font-family="DejaVu Sans Mono" font-size="19" xml:space="preserve"><tspan fill="#7ee787">results=[Cap(Stdout)]</tspan></text>
+</svg>

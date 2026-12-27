@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+  width="1920" height="1080" viewBox="0 0 1920 1080">
+<defs>
+  <radialGradient id="bg" cx="30%" cy="0%" r="120%">
+    <stop offset="0" stop-color="#1d2b4d"/><stop offset="1" stop-color="#0a1020"/>
+  </radialGradient>
+  <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+    <stop offset="0" stop-color="#f5b83d" stop-opacity="0.38"/>
+    <stop offset="1" stop-color="#f5b83d" stop-opacity="0"/>
+  </radialGradient>
+  <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+    <feGaussianBlur stdDeviation="20"/>
+  </filter>
+</defs>
+<rect width="1920" height="1080" fill="url(#bg)"/>
+<g transform="translate(80 52) scale(0.42)">
+  <circle cx="128" cy="66" r="62" fill="url(#glow)"/>
+  <g stroke="#55678e" stroke-width="7" stroke-linecap="round" fill="none">
+    <path d="M110 86 L78 128 M146 86 L178 128"/>
+    <path d="M66 146 L44 188 M78 146 L100 188 M178 146 L156 188 M190 146 L212 188"/>
+  </g>
+  <rect x="100" y="38" width="56" height="56" rx="15" fill="#121a2c" stroke="#f5b83d" stroke-width="8"/>
+  <rect x="52" y="116" width="42" height="42" rx="10" fill="#6d8dff"/>
+  <rect x="162" y="116" width="42" height="42" rx="10" fill="#6d8dff"/>
+  <g fill="#4fd6dc">
+    <rect x="30" y="182" width="28" height="28" rx="7"/><rect x="86" y="182" width="28" height="28" rx="7"/>
+    <rect x="142" y="182" width="28" height="28" rx="7"/><rect x="198" y="182" width="28" height="28" rx="7"/>
+  </g>
+</g>
+<text x="210" y="104" font-family="DejaVu Sans" font-weight="bold" font-size="46" fill="#e6e9f0">Programs are graphs, checked as you build them</text>
+<text x="210" y="148" font-family="DejaVu Sans" font-size="26" fill="#8a93a8">Every program has a canonical form and a content hash. Same meaning, same hash.</text>
+<rect x="160" y="218" width="1600" height="830" rx="14" fill="#000" opacity="0.5" filter="url(#shadow)"/>
+<rect x="160" y="200" width="1600" height="830" rx="14" fill="#0b0f19" stroke="#34406a" stroke-width="1.5"/>
+<rect x="160" y="200" width="1600" height="44" rx="14" fill="#1a2135"/>
+<rect x="160" y="230" width="1600" height="14" fill="#1a2135"/>
+<text x="184" y="229" font-family="DejaVu Sans" font-size="17" fill="#8a93a8">PowerShell</text>
+<g stroke="#8a93a8" stroke-width="2" fill="none">
+  <path d="M1630 222 h14"/>
+  <rect x="1672" y="215" width="14" height="14"/>
+  <path d="M1716 215 l14 14 M1730 215 l-14 14"/>
+</g>
+<text x="188" y="284" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#6d8dff">PS C:\Users\you&gt; </tspan><tspan fill="#e6e9f0">binaric demo</tspan></text>
+<text x="188" y="313" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#8a93a8">BLAKE3: a78475f00a4f3c3c60001a0310b92c5079c813d8bba8d4ec29a908d203d4671e</tspan></text>
+<text x="188" y="342" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"></text>
+<text x="188" y="371" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">(</tspan><tspan fill="#f5b83d">program</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">[io]</tspan><tspan fill="#e6e9f0"> ((</tspan><tspan fill="#4fd6dc">%r0_a0</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0">) (</tspan><tspan fill="#4fd6dc">%r0_a1</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">)) </tspan><tspan fill="#8a93a8">; r0</tspan></text>
+<text x="188" y="400" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#4fd6dc">%n7</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">const</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0"> 0))</tspan></text>
+<text x="188" y="429" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#4fd6dc">%n8</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">prim</tspan><tspan fill="#e6e9f0"> lt </tspan><tspan fill="#4fd6dc">%n7</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%r0_a0</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="458" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">  (</tspan><tspan fill="#4fd6dc">%n1</tspan></text>
+<text x="188" y="487" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">    (</tspan><tspan fill="#f5b83d">gamma</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n8</tspan><tspan fill="#e6e9f0"> ((</tspan><tspan fill="#4fd6dc">%g1_a0</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%r0_a0</tspan><tspan fill="#e6e9f0">) (</tspan><tspan fill="#4fd6dc">%g1_a1</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">) </tspan><tspan fill="#4fd6dc">%r0_a1</tspan><tspan fill="#e6e9f0">)) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="516" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">      (</tspan><tspan fill="#f5b83d">branch</tspan><tspan fill="#e6e9f0"> false ((</tspan><tspan fill="#4fd6dc">%r1_a0</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0">) (</tspan><tspan fill="#4fd6dc">%r1_a1</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">)) </tspan><tspan fill="#8a93a8">; r1</tspan></text>
+<text x="188" y="545" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">        (</tspan><tspan fill="#f5b83d">results</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%r1_a1</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="574" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">      (</tspan><tspan fill="#f5b83d">branch</tspan><tspan fill="#e6e9f0"> true ((</tspan><tspan fill="#4fd6dc">%r2_a0</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0">) (</tspan><tspan fill="#4fd6dc">%r2_a1</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">)) </tspan><tspan fill="#8a93a8">; r2</tspan></text>
+<text x="188" y="603" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">        (</tspan><tspan fill="#4fd6dc">%n11</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">const</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0"> 0))</tspan></text>
+<text x="188" y="632" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">        ((</tspan><tspan fill="#4fd6dc">%n12_0</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n12_1</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n12_2</tspan><tspan fill="#e6e9f0">)</tspan></text>
+<text x="188" y="661" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">          (</tspan><tspan fill="#f5b83d">theta</tspan><tspan fill="#e6e9f0"> ((</tspan><tspan fill="#4fd6dc">%r3_a0</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%r2_a0</tspan><tspan fill="#e6e9f0">) (</tspan><tspan fill="#4fd6dc">%r3_a1</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n11</tspan><tspan fill="#e6e9f0">) (</tspan><tspan fill="#4fd6dc">%r3_a2</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">) </tspan><tspan fill="#4fd6dc">%r2_a1</tspan><tspan fill="#e6e9f0">)) </tspan><tspan fill="#8a93a8">; r3</tspan></text>
+<text x="188" y="690" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">            (</tspan><tspan fill="#4fd6dc">%n21</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">const</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0"> 0))</tspan></text>
+<text x="188" y="719" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">            (</tspan><tspan fill="#4fd6dc">%n20</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">const</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">i64</tspan><tspan fill="#e6e9f0"> 1))</tspan></text>
+<text x="188" y="748" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">            (</tspan><tspan fill="#4fd6dc">%n41</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">prim</tspan><tspan fill="#e6e9f0"> add </tspan><tspan fill="#4fd6dc">%r3_a1</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n20</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="777" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">            (</tspan><tspan fill="#4fd6dc">%n22</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">prim</tspan><tspan fill="#e6e9f0"> bitand </tspan><tspan fill="#4fd6dc">%r3_a1</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n20</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="806" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">            (</tspan><tspan fill="#4fd6dc">%n25</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">prim</tspan><tspan fill="#e6e9f0"> eq </tspan><tspan fill="#4fd6dc">%n22</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n21</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="835" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">            (</tspan><tspan fill="#4fd6dc">%n44</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#f5b83d">prim</tspan><tspan fill="#e6e9f0"> lt </tspan><tspan fill="#4fd6dc">%n41</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%r3_a0</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="864" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">            (</tspan><tspan fill="#4fd6dc">%n28</tspan></text>
+<text x="188" y="893" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">              (</tspan><tspan fill="#f5b83d">gamma</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#4fd6dc">%n25</tspan><tspan fill="#e6e9f0"> ((</tspan><tspan fill="#4fd6dc">%g28_a0</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">) </tspan><tspan fill="#4fd6dc">%r3_a2</tspan><tspan fill="#e6e9f0">)) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))</tspan></text>
+<text x="188" y="922" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#e6e9f0">                (</tspan><tspan fill="#f5b83d">branch</tspan><tspan fill="#e6e9f0"> false ((</tspan><tspan fill="#4fd6dc">%r4_a0</tspan><tspan fill="#e6e9f0"> (</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">))) -&gt; ((</tspan><tspan fill="#6d8dff">cap</tspan><tspan fill="#e6e9f0"> </tspan><tspan fill="#6d8dff">stdout</tspan><tspan fill="#e6e9f0">)) </tspan><tspan fill="#8a93a8">; r4</tspan></text>
+<text x="188" y="951" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#8a93a8">        ...</tspan></text>
+<text x="188" y="980" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"></text>
+<text x="188" y="1009" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#8a93a8">run(n=0) -&gt;</tspan><tspan fill="#7ee787"> stdout=[], results=[Cap(Stdout)]</tspan></text>
+<text x="188" y="1038" font-family="DejaVu Sans Mono" font-size="21" xml:space="preserve"><tspan fill="#8a93a8">run(n=3) -&gt;</tspan><tspan fill="#7ee787"> stdout=["hello", "world", "hello"], results=[Cap(Stdout)]</tspan></text>
+</svg>

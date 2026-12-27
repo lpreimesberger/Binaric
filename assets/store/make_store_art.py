@@ -293,7 +293,7 @@ def main():
     card = run(os.path.join(BIN, "binaric"), "skill", "--compact", "--effects", "io").split("\n")
 
     render("screenshot-1-graphs", shot_demo(), 1920)
-    render("screenshot-2-ui", shot_ui(ui_png), 1920)
+    render("screenshot-2-ui", shot_ui(os.path.basename(ui_png)), 1920)  # relative to the SVG
     render("screenshot-3-check", shot_check(leak, error, fixed, fixed_run), 1920)
     render("screenshot-4-agents", shot_agents(install, card), 1920)
     render("poster-720x1080", poster(), 720)

@@ -39,5 +39,5 @@
   <rect x="1512" y="211" width="14" height="14"/>
   <path d="M1556 211 l14 14 M1570 211 l-14 14"/>
 </g>
-<image x="320" y="240" width="1280" height="800" xlink:href="/home/lpreimesberger/orca/workspaces/binaric/porgy/assets/store/ui_demo_frame.png"/>
+<image x="320" y="240" width="1280" height="800" xlink:href="ui_demo_frame.png"/>
 </svg>

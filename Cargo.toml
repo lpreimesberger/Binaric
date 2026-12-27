@@ -21,3 +21,6 @@ zeroize = "1"
 [dev-dependencies]
 binaric-crypto-rt = { path = "crates/binaric-crypto-rt", features = ["test-hooks"] }
 rcgen = "0.14"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

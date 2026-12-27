@@ -33,9 +33,10 @@ jobs:
       MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
       HAVE_STORE: ${{ secrets.MSSTORE_CLIENT_SECRET != '' && vars.MSSTORE_PRODUCT_ID != '' }}
     steps:
+      # Packaging files come from this workflow's commit (for release.yml that
+      # is the release commit), so a manual rebuild of an older tag picks up
+      # packaging fixes; the binaries come from the tag's release assets.
       - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ inputs.tag }}
 
       - name: Download Windows release zips and stage packages
         shell: bash

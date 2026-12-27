@@ -4,7 +4,8 @@
   render.py, which fills in the at-sign placeholders are substituted there. The Store re-signs the
   package with Microsoft's certificate, so the bundle we build is unsigned.
   All three tools are console programs exposed on PATH via app execution
-  aliases; none gets a Start-menu tile (AppListEntry="none").
+  aliases. Only binaric gets a Start-menu entry (the Store rejects headless
+  packages); launched from Start it shows a welcome screen.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"

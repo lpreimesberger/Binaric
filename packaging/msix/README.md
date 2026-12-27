@@ -7,7 +7,15 @@ code-signing certificate is needed. The unsigned bundle cannot be sideloaded;
 it is the Store upload artifact.
 
 The package installs `binaric`, `binaric-runtime` and `binaric-ui` as terminal
-commands (app execution aliases); none gets a Start-menu tile.
+commands (app execution aliases). Only `binaric` gets a Start-menu entry, because
+the Store rejects packages without one ("headless app"); launched from Start it
+shows a welcome screen and waits for Enter instead of flashing its usage text.
+
+The `runFullTrust` capability triggers a "restricted capability" warning. In
+the submission's capability justification, answer: *Binaric is a desktop
+command-line toolchain (compiler, runtime, UI shell) packaged as MSIX; it runs
+as a full-trust console process launched from a terminal via app execution
+aliases.*
 
 ## One-time setup
 
@@ -15,8 +23,15 @@ commands (app execution aliases); none gets a Start-menu tile.
    fill in the listing, age rating and privacy policy.
 2. From **Product identity**, set repository variables:
    `MSIX_IDENTITY_NAME` (Package/Identity/Name), `MSIX_PUBLISHER`
-   (Package/Identity/Publisher, `CN=...`), `MSIX_PUBLISHER_DISPLAY_NAME`,
-   and `MSSTORE_PRODUCT_ID` (the Store ID, `9N...`).
+   (Package/Identity/Publisher, `CN=...`), `MSIX_PUBLISHER_DISPLAY_NAME`
+   (defaults to "Creative Artistic Technology Camp"), and `MSSTORE_PRODUCT_ID`
+   (the Store ID, `9N...`). For example:
+
+       gh variable set MSIX_IDENTITY_NAME --body '12345CATCamp.Binaric'
+       gh variable set MSIX_PUBLISHER --body 'CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX'
+       gh variable set MSSTORE_PRODUCT_ID --body '9NXXXXXXXXXX'
+
+   then rebuild the bundle: `gh workflow run msix.yml -f tag=<latest tag>`.
 3. Make the first submission by hand: download the `.msixbundle` from a
    release that ran after step 2 (so the identity matches) and upload it.
 4. In Microsoft Entra, register an app, add it to Partner Center

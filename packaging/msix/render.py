@@ -9,7 +9,7 @@ assigns it when the app name is reserved in Partner Center:
 
   MSIX_IDENTITY_NAME        Package/Identity/Name     (default Binaric.Binaric)
   MSIX_PUBLISHER            Package/Identity/Publisher (default CN=Binaric)
-  MSIX_PUBLISHER_DISPLAY_NAME                          (default Binaric)
+  MSIX_PUBLISHER_DISPLAY_NAME     (default Creative Artistic Technology Camp)
 
 Standard library only, so it runs on any CI runner and is tested on Linux.
 """
@@ -37,9 +37,9 @@ TOOLS = [
 
 APP_TEMPLATE = """\
     <Application Id="{app_id}" Executable="{exe}" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
-      <uap:VisualElements DisplayName="{stem}" Description="{desc}" BackgroundColor="transparent"
+      <uap:VisualElements DisplayName="{display}" Description="{desc}" BackgroundColor="transparent"
         Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png"
-        AppListEntry="none" />
+        AppListEntry="{list_entry}" />
       <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="{exe}" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias desktop4:Subsystem="console">
@@ -68,12 +68,24 @@ def render_manifest(arch: str, version: str, env=os.environ) -> str:
     if arch not in ("x64", "arm64"):
         raise ValueError(f"arch must be x64 or arm64, got {arch!r}")
     apps = "\n".join(
-        APP_TEMPLATE.format(app_id=a, exe=f"{s}.exe", stem=s, desc=attr(d)) for a, s, d in TOOLS
+        APP_TEMPLATE.format(
+            app_id=a,
+            exe=f"{s}.exe",
+            # The Store rejects packages with no Start-menu entry ("headless"),
+            # so `binaric` gets one; launched from Start it shows a welcome
+            # screen instead of flashing its usage text.
+            display="Binaric" if s == "binaric" else s,
+            list_entry="default" if s == "binaric" else "none",
+            desc=attr(d),
+        )
+        for a, s, d in TOOLS
     )
     subs = {
         "IDENTITY_NAME": attr(env.get("MSIX_IDENTITY_NAME") or "Binaric.Binaric"),
         "PUBLISHER": attr(env.get("MSIX_PUBLISHER") or "CN=Binaric"),
-        "PUBLISHER_DISPLAY_NAME": escape(env.get("MSIX_PUBLISHER_DISPLAY_NAME") or "Binaric"),
+        "PUBLISHER_DISPLAY_NAME": escape(
+            env.get("MSIX_PUBLISHER_DISPLAY_NAME") or "Creative Artistic Technology Camp"
+        ),
         "VERSION": msix_version(version),
         "ARCH": arch,
         "DESCRIPTION": escape(DESCRIPTION),

@@ -70,10 +70,59 @@ fn parse_fuel_arg(raw: &str) -> Result<u64, String> {
 }
 
 fn main() {
+    if std::env::args_os().len() == 1 && launched_into_own_console() {
+        welcome_and_wait();
+        return;
+    }
     if let Err(msg) = run_cli() {
         eprintln!("error: {msg}");
         process::exit(1);
     }
+}
+
+/// True when this process is the only one attached to its console, i.e. it was
+/// started from the Start menu or Explorer rather than typed into a terminal.
+/// The window would otherwise flash the usage text and vanish.
+#[cfg(windows)]
+fn launched_into_own_console() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer holds `pids.len()` u32s; the call writes at most that many.
+    let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    attached == 1
+}
+
+#[cfg(not(windows))]
+fn launched_into_own_console() -> bool {
+    false
+}
+
+/// Start-menu landing screen (the Store requires a visible entry for the CLI).
+fn welcome_and_wait() {
+    let version = option_env!("BINARIC_VERSION").unwrap_or("0.1+DEV");
+    println!(
+        "Binaric {version}\n\
+         \n\
+         Binaric is a command-line toolchain. Open a terminal (Windows Terminal,\n\
+         PowerShell or cmd) and run:\n\
+         \n\
+         \x20 binaric demo                 build and run the built-in demo\n\
+         \x20 binaric run <file.sexpr>     run a program\n\
+         \x20 binaric skill install        install the agent skill for Claude Code\n\
+         \x20 binaric help                 every command\n\
+         \n\
+         Also installed: binaric-runtime (run .bnr bundles) and binaric-ui\n\
+         (display-list UI apps).\n\
+         \n\
+         Docs: https://github.com/lpreimesberger/Binaric\n\
+         \n\
+         Press Enter to close."
+    );
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
 }
 
 fn os_to_str<'a>(s: &'a std::ffi::OsStr, what: &str) -> Result<&'a str, String> {

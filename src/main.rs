@@ -472,6 +472,8 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
         "skill" => &[
             "usage: binaric skill [--guide] [--compact] [--op <name>[,...]] [--topic <name>[,...]] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]",
             "  Print the authoring skill guide. --op/--topic accept repeated or comma-separated names.",
+            "usage: binaric skill install [--user | --project | --dir <skill_dir>] [--print-path]",
+            "  Install the guide as an agent skill folder (default ~/.claude/skills/binaric).",
         ],
         _ => return None,
     };
@@ -480,7 +482,10 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
         "run" | "step" | "demo" | "bench-backends" | "fastpaths" => {
             flag_before_sep(true) || help_word()
         }
-        "skill" => flag_before_sep(false),
+        // `skill install --help` prints the install-specific text itself.
+        "skill" => {
+            rest.first().and_then(|a| a.to_str()) != Some("install") && flag_before_sep(false)
+        }
         _ => flag_before_sep(false) || help_word(),
     };
     wants.then(|| text.join("\n"))

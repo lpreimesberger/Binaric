@@ -437,7 +437,7 @@ jobs:
   # `binaric run hello_world.bnr 3` without building or signing anything.
   # ---------------------------------------------------------------------------
   release-bnr:
-    name: release unsigned .bnr
+    name: release unsigned .bnr + agent skill
     runs-on: ubuntu-latest
     needs: create-release
     steps:
@@ -464,6 +464,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${{ needs.create-release.outputs.tag }}" hello_world.bnr
+
+      # The agent skill (SKILL.md + COMPACT.md card) rendered by this release's
+      # compiler, so its op inventory matches the binaries. Unzip into
+      # ~/.claude/skills/ (or run `binaric skill install`).
+      - name: Package and attach the agent skill
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          S="$(mktemp -d)"
+          ./target/release/binaric skill install --dir "$S/binaric"
+          (cd "$S" && zip -r -X "$GITHUB_WORKSPACE/binaric-skill.zip" binaric)
+          unzip -l binaric-skill.zip
+          gh release upload "${{ needs.create-release.outputs.tag }}" binaric-skill.zip
 
   # ---------------------------------------------------------------------------
   # Linux .deb and .rpm packages -> GitHub Release + Cloudsmith (caprica-llc/binaric).

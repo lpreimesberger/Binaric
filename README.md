@@ -43,6 +43,11 @@ binaric pkg search http
 # Print the compact compiler-generated reference card for LLM agents:
 binaric skill --compact
 
+# Install the agent skill (SKILL.md + card) into ~/.claude/skills/binaric
+# (--project for ./.claude/skills, --dir for any other agent). Each release
+# also ships it as binaric-skill.zip:
+binaric skill install
+
 # Compile hello_loop to a standalone native ELF binary (requires clang):
 binaric compile demo -o /tmp/hello_loop && /tmp/hello_loop 3
 ```
@@ -135,7 +140,7 @@ ollama create binaric-14b -f Modelfile.14b-q4 && ollama run binaric-14b
 | `binaric pkg <record\|catalog-add\|catalog-export\|import-local\|search\|pin\|get\|sync\|status\|check-update\|help>` | Signed package & Canon catalog lifecycle (`PACKAGE_FORMAT_v0.1.md`): `search` defaults to the Canon directory index, `pin`/`get`/`sync` manage multi-package consumption without overwriting names, plus equivocation/fork detection and `served_by` provenance. |
 | `binaric key <create\|info\|attest\|help>` | Pure-Rust TPM 2.0 sealed-key management (no `libtss2`): generate or `--import` `.btpm` blobs bound to PCRs and/or `--auth` passphrases, inspect offline, and attest hardware status (`ok`, `pcr-mismatch`, `srk-mismatch`, `auth-fail`, `da-lockout`). |
 | `binaric ota <sign\|verify>` | Sign and verify `BOTA` firmware update envelopes (`ML-DSA-87` / `Ed25519`) for `#![no_std]` `OtaSlotManager` targets. |
-| `binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check]` | Emits the compiler-verified LLM agent guide (`tools/skill/SKILL.md`), tiered `--compact` / `--op` / `--topic` reference cards, and machine-readable op inventory; `--write` refreshes marked regions and `--check` fails on drift. |
+| `binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check]`, `binaric skill install [--user\|--project\|--dir <d>]` | `install` writes the guide as an agent skill folder. Emits the compiler-verified LLM agent guide (`tools/skill/SKILL.md`), tiered `--compact` / `--op` / `--topic` reference cards, and machine-readable op inventory; `--write` refreshes marked regions and `--check` fails on drift. |
 | `binaric bundle <keygen\|sign\|verify\|inspect\|help>` | Key generation (`ml-dsa-87` default, `ed25519` optional), signing, fail-closed verification of untrusted `.bnr` bundles, and inspection (`--graph-json`, `--sexpr`, roots, imports, sidecars). |
 | `binaric bytecode <file.sexpr\|file.bnr\|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]` | Compiles a committed graph (`.sexpr`, `.bnr`, store target, or `demo`) into `BIRC` v1 bytecode and optionally executes it on the bytecode VM. |
 | `binaric emit-ll <file.sexpr\|file.bnr\|demo> [--root <name>] [--store <dir>] [--no-fastpath]` | Lowers a committed graph and its transitive callees (with hash-pinned fast-paths unless `--no-fastpath`) to LLVM 18 opaque-pointer IR. |

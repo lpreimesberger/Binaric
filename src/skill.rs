@@ -92,6 +92,7 @@ const EFFECTS: &[(EffectMask, &str)] = &[
 
 pub fn usage() -> String {
     "usage: binaric skill [--guide] [--compact] [--op <name>] [--topic <name>] [--inventory] [--stamp] [--effects <names>] [--write] [--check] [--file <path>]\n\
+            binaric skill install [--user | --project | --dir <skill_dir>]   (see `binaric skill install --help`)\n\
      \n\
      --guide       stable page, inventory, and fixtures (the default)\n\
      --compact     terse authoring card: syntax, laws, one-line op signatures, two fixtures\n\
@@ -110,7 +111,93 @@ pub fn usage() -> String {
         .to_string()
 }
 
+pub fn install_usage() -> String {
+    "usage: binaric skill install [--user | --project | --dir <skill_dir>] [--print-path]\n\
+     \n\
+     Write this compiler's skill (SKILL.md plus the COMPACT.md card) as an agent skill folder,\n\
+     replacing an older copy. The guide matches this binary's op inventory.\n\
+     \n\
+     --user        ~/.claude/skills/binaric (the default; %USERPROFILE% on Windows)\n\
+     --project     ./.claude/skills/binaric\n\
+     --dir         any skill folder, e.g. for another agent\n\
+     --print-path  print the target folder and write nothing"
+        .to_string()
+}
+
+/// `binaric skill install`: render the guide and card into an agent skill folder.
+pub fn install_cli(args: &[String]) -> Result<(), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut print_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--user" => dir = Some(user_skill_dir()?),
+            "--project" => dir = Some(Path::new(".claude").join("skills").join("binaric")),
+            "--dir" => {
+                i += 1;
+                let path = args.get(i).ok_or("--dir needs a path")?;
+                dir = Some(PathBuf::from(path));
+            }
+            "--print-path" => print_only = true,
+            "--help" | "-h" => {
+                println!("{}", install_usage());
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unknown skill install argument '{other}'\n{}",
+                    install_usage()
+                ))
+            }
+        }
+        i += 1;
+    }
+    let dir = match dir {
+        Some(dir) => dir,
+        None => user_skill_dir()?,
+    };
+    if print_only {
+        println!("{}", dir.display());
+        return Ok(());
+    }
+    let files = install_files()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, body) in &files {
+        let path = dir.join(name);
+        fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    println!(
+        "installed binaric skill ({} files, inventory {}) to {}",
+        files.len(),
+        &inventory_stamp()[..12],
+        dir.display()
+    );
+    Ok(())
+}
+
+/// File name and contents of every file `skill install` writes.
+pub fn install_files() -> Result<Vec<(&'static str, String)>, String> {
+    Ok(vec![
+        ("SKILL.md", guide_markdown(None)?),
+        ("COMPACT.md", compact_markdown(None)),
+    ])
+}
+
+fn user_skill_dir() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .ok_or("cannot find the home directory (HOME/USERPROFILE unset); use --dir")?;
+    Ok(PathBuf::from(home)
+        .join(".claude")
+        .join("skills")
+        .join("binaric"))
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("install") {
+        return install_cli(&args[1..]);
+    }
     let mut effects: Option<String> = None;
     let mut file: Option<String> = None;
     let mut guide = false;

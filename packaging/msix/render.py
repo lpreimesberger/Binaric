@@ -10,6 +10,8 @@ assigns it when the app name is reserved in Partner Center:
   MSIX_IDENTITY_NAME        Package/Identity/Name     (default Binaric.Binaric)
   MSIX_PUBLISHER            Package/Identity/Publisher (default CN=Binaric)
   MSIX_PUBLISHER_DISPLAY_NAME     (default Creative Artistic Technology Camp)
+  MSIX_DISPLAY_NAME               app name exactly as reserved in Partner Center
+                                  (default Binaric); also the main Start-menu name
 
 Standard library only, so it runs on any CI runner and is tested on Linux.
 """
@@ -72,8 +74,16 @@ def attr(s: str) -> str:
 def render_manifest(arch: str, version: str, env=os.environ) -> str:
     if arch not in ("x64", "arm64"):
         raise ValueError(f"arch must be x64 or arm64, got {arch!r}")
+    display_name = env.get("MSIX_DISPLAY_NAME") or "Binaric"
     apps = "\n".join(
-        APP_TEMPLATE.format(app_id=a, exe=f"{t}.exe", display=attr(n), desc=attr(d))
+        APP_TEMPLATE.format(
+            app_id=a,
+            exe=f"{t}.exe",
+            # The main entry uses the reserved name too, in case the Store
+            # checks VisualElements/DisplayName against reservations as well.
+            display=attr(display_name if t == "binaric" else n),
+            desc=attr(d),
+        )
         for a, t, n, d in TOOLS
     )
     subs = {
@@ -82,6 +92,7 @@ def render_manifest(arch: str, version: str, env=os.environ) -> str:
         "PUBLISHER_DISPLAY_NAME": escape(
             env.get("MSIX_PUBLISHER_DISPLAY_NAME") or "Creative Artistic Technology Camp"
         ),
+        "DISPLAY_NAME": escape(display_name),
         "VERSION": msix_version(version),
         "ARCH": arch,
         "DESCRIPTION": escape(DESCRIPTION),

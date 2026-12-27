@@ -23,11 +23,13 @@ aliases.*
 1. Partner Center: register a developer account, reserve the app name, and
    fill in the listing, age rating and privacy policy.
 2. From **Product identity**, set repository variables:
-   `MSIX_IDENTITY_NAME` (Package/Identity/Name), `MSIX_PUBLISHER`
+   `MSIX_DISPLAY_NAME` (the reserved app name, character for character;
+   Package/Properties/DisplayName), `MSIX_IDENTITY_NAME` (Package/Identity/Name), `MSIX_PUBLISHER`
    (Package/Identity/Publisher, `CN=...`), `MSIX_PUBLISHER_DISPLAY_NAME`
    (defaults to "Creative Artistic Technology Camp"), and `MSSTORE_PRODUCT_ID`
    (the Store ID, `9N...`). For example:
 
+       gh variable set MSIX_DISPLAY_NAME --body '<the exact reserved app name>'
        gh variable set MSIX_IDENTITY_NAME --body '12345CATCamp.Binaric'
        gh variable set MSIX_PUBLISHER --body 'CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX'
        gh variable set MSSTORE_PRODUCT_ID --body '9NXXXXXXXXXX'

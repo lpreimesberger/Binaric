@@ -24,4 +24,3 @@ fn embed_windows_icon(ico: &str) {
 
 #[cfg(not(windows))]
 fn embed_windows_icon(_ico: &str) {}
-

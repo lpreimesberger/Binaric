@@ -248,7 +248,8 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
-  # Microsoft Store MSIX.
+  # Microsoft Store MSIX (reusable workflow msix.yml; also runnable by hand
+  # for an existing release tag: gh workflow run msix.yml -f tag=0.1+N).
   #
   # Repackages the Windows release zips (x64 + arm64) into one unsigned
   # `.msixbundle` holding binaric, binaric-runtime and binaric-ui, exposed on
@@ -268,96 +269,16 @@ jobs:
   # ---------------------------------------------------------------------------
   release-msix:
     name: release MSIX (Microsoft Store)
-    runs-on: windows-latest
     needs: [create-release, release-binaries]
     if: ${{ !cancelled() && needs.create-release.result == 'success' }}
-    env:
-      MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
-      MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
-      MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
-      HAVE_STORE: ${{ secrets.MSSTORE_CLIENT_SECRET != '' && vars.MSSTORE_PRODUCT_ID != '' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ needs.create-release.outputs.tag }}
-
-      - name: Download Windows release zips and stage packages
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.create-release.outputs.tag }}
-          PKG_VERSION: ${{ needs.create-release.outputs.pkg_version }}
-        run: |
-          set -euo pipefail
-          mkdir -p zips
-          for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
-            case "$target" in x86_64-*) arch=x64 ;; *) arch=arm64 ;; esac
-            stage="stage/$arch"
-            mkdir -p "$stage"
-            for pkg in binaric binaric-runtime binaric-ui; do
-              gh release download "$TAG" -p "${pkg}-${target}.zip" -D zips
-              unzip -o -q "zips/${pkg}-${target}.zip" -d "$stage"
-              test -f "$stage/${pkg}.exe"
-            done
-            python packaging/msix/render.py --arch "$arch" --version "$PKG_VERSION" --stage "$stage"
-          done
-          find stage -type f | sort
-
-      - name: Pack .msix files and .msixbundle
-        shell: pwsh
-        env:
-          PKG_VERSION: ${{ needs.create-release.outputs.pkg_version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
-            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
-          if (-not $makeappx) { throw 'makeappx.exe not found in the Windows SDK' }
-          Write-Host "Using $($makeappx.FullName)"
-          $ver = "$env:PKG_VERSION.0"
-          New-Item -ItemType Directory -Force msix | Out-Null
-          foreach ($arch in 'x64', 'arm64') {
-            & $makeappx.FullName pack /o /d "stage\$arch" /p "msix\binaric-$arch.msix"
-            if ($LASTEXITCODE) { throw "makeappx pack $arch failed" }
-          }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          & $makeappx.FullName bundle /o /d msix /bv $ver /p "dist\binaric-$env:PKG_VERSION.msixbundle"
-          if ($LASTEXITCODE) { throw 'makeappx bundle failed' }
-          Get-ChildItem dist
-
-      - name: Attach .msixbundle to GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.create-release.outputs.tag }}
-        run: gh release upload "$TAG" dist/*.msixbundle --clobber
-
-      - name: Install Microsoft Store Developer CLI
-        if: env.HAVE_STORE == 'true'
-        uses: microsoft/microsoft-store-apppublisher@v1.1
-
-      - name: Submit to Microsoft Store
-        if: env.HAVE_STORE == 'true'
-        shell: pwsh
-        env:
-          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
-          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
-          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
-          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
-          MSSTORE_PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          msstore reconfigure --tenantId $env:MSSTORE_TENANT_ID --sellerId $env:MSSTORE_SELLER_ID `
-            --clientId $env:MSSTORE_CLIENT_ID --clientSecret $env:MSSTORE_CLIENT_SECRET
-          if ($LASTEXITCODE) { throw 'msstore reconfigure failed' }
-          # `--inputFile` takes .msix or .msixupload; a .msixupload is a zip
-          # holding the .msixbundle, which is what Partner Center expects.
-          $bundle = Get-ChildItem dist\*.msixbundle | Select-Object -First 1
-          New-Item -ItemType Directory -Force upload | Out-Null
-          Compress-Archive -Path $bundle.FullName -DestinationPath upload\binaric.zip -Force
-          Move-Item -Force upload\binaric.zip upload\binaric.msixupload
-          msstore publish (Resolve-Path upload).Path --inputFile (Resolve-Path upload\binaric.msixupload).Path `
-            --appId $env:MSSTORE_PRODUCT_ID
-          if ($LASTEXITCODE) { throw 'msstore publish failed' }
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/msix.yml
+    with:
+      tag: ${{ needs.create-release.outputs.tag }}
+    secrets: inherit
 
   # ---------------------------------------------------------------------------
   # Cloud-serve container image.

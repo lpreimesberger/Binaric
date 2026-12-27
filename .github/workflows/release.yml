@@ -39,7 +39,7 @@ jobs:
   # Gate. A manual dispatch always releases. Push-to-main and scheduled runs
   # release only if the head commit differs from the newest release's commit
   # and CI passed on it. On push, CI starts in parallel, so the gate polls CI
-  # (up to ~20 minutes) before deciding.
+  # (up to ~45 minutes; CI itself takes 13-20+) before deciding.
   # ---------------------------------------------------------------------------
   gate:
     name: gate
@@ -66,8 +66,8 @@ jobs:
             fi
           fi
           # On push, CI and this workflow start together, so poll for CI to
-          # finish (up to ~20 minutes) before deciding whether to release.
-          for i in $(seq 1 40); do
+          # finish (up to ~45 minutes) before deciding whether to release.
+          for i in $(seq 1 90); do
             ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push&per_page=20" \
                   --jq '[.workflow_runs[] | select(.name == "CI")][0].conclusion // "none"')"
             case "$ci" in

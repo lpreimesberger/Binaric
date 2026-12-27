@@ -29,25 +29,30 @@ DESCRIPTION = (
 )
 
 # (Application Id, executable stem, short description)
-TOOLS = [
-    ("Binaric", "binaric", "Binaric compiler and tools"),
-    ("BinaricRuntime", "binaric-runtime", "Binaric portable runtime"),
-    ("BinaricUi", "binaric-ui", "Binaric display-list UI window shell"),
-]
+# Executables exposed as terminal commands (app execution aliases).
+TOOLS = ["binaric", "binaric-runtime", "binaric-ui"]
 
+# One visible Application (the Start-menu entry runs binaric.exe, which shows
+# a welcome screen when launched outside a terminal). The Store treats every
+# Application with AppListEntry="none" as a "headless app" needing a waiver,
+# so the other tools are not separate Applications: each is an extra alias
+# extension on this one, with its own Executable.
 APP_TEMPLATE = """\
-    <Application Id="{app_id}" Executable="{exe}" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
-      <uap:VisualElements DisplayName="{display}" Description="{desc}" BackgroundColor="transparent"
-        Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png"
-        AppListEntry="{list_entry}" />
+    <Application Id="Binaric" Executable="binaric.exe" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
+      <uap:VisualElements DisplayName="Binaric" Description="{desc}" BackgroundColor="transparent"
+        Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png" />
       <Extensions>
+{aliases}
+      </Extensions>
+    </Application>"""
+
+ALIAS_TEMPLATE = """\
         <uap5:Extension Category="windows.appExecutionAlias" Executable="{exe}" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias desktop4:Subsystem="console">
             <uap5:ExecutionAlias Alias="{exe}" />
           </uap5:AppExecutionAlias>
-        </uap5:Extension>
-      </Extensions>
-    </Application>"""
+        </uap5:Extension>"""
+
 
 def msix_version(v: str) -> str:
     """0.1.123 -> 0.1.123.0. The Store requires the 4th field to be 0."""
@@ -67,18 +72,9 @@ def attr(s: str) -> str:
 def render_manifest(arch: str, version: str, env=os.environ) -> str:
     if arch not in ("x64", "arm64"):
         raise ValueError(f"arch must be x64 or arm64, got {arch!r}")
-    apps = "\n".join(
-        APP_TEMPLATE.format(
-            app_id=a,
-            exe=f"{s}.exe",
-            # The Store rejects packages with no Start-menu entry ("headless"),
-            # so `binaric` gets one; launched from Start it shows a welcome
-            # screen instead of flashing its usage text.
-            display="Binaric" if s == "binaric" else s,
-            list_entry="default" if s == "binaric" else "none",
-            desc=attr(d),
-        )
-        for a, s, d in TOOLS
+    apps = APP_TEMPLATE.format(
+        desc=attr("Binaric compiler, runtime and UI shell"),
+        aliases="\n".join(ALIAS_TEMPLATE.format(exe=f"{t}.exe") for t in TOOLS),
     )
     subs = {
         "IDENTITY_NAME": attr(env.get("MSIX_IDENTITY_NAME") or "Binaric.Binaric"),

@@ -36,7 +36,7 @@ TOOLS = [
 ]
 
 APP_TEMPLATE = """\
-    <Application Id="{app_id}" Executable="{exe}" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console">
+    <Application Id="{app_id}" Executable="{exe}" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
       <uap:VisualElements DisplayName="{stem}" Description="{desc}" BackgroundColor="transparent"
         Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png"
         AppListEntry="none" />

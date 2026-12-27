@@ -9,6 +9,7 @@ pub mod bundle;
 pub mod bytecode;
 pub mod check;
 pub mod cloud;
+pub mod console;
 pub mod device;
 pub mod diff;
 pub mod edit;

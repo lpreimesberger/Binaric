@@ -69,7 +69,12 @@ fn main() {
 
 fn run_cli(args: &[OsString]) -> Result<(), String> {
     match args.first().and_then(|a| a.to_str()) {
-        None | Some("help" | "--help" | "-h") => {
+        None => {
+            println!("{USAGE}");
+            binaric::console::pause_if_launched_alone();
+            Ok(())
+        }
+        Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
         }

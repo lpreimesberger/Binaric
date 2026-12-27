@@ -3,8 +3,8 @@
   MSIX manifest template for the Microsoft Store package. Rendered by
   render.py, which fills in the at-sign placeholders. The Store re-signs the
   package with Microsoft's certificate, so the bundle we build is unsigned.
-  One Application (binaric, the Start-menu entry) carries app execution
-  aliases for all three console tools; see render.py for why.
+  Each console tool is a visible Application with one app execution alias;
+  see render.py for why.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"

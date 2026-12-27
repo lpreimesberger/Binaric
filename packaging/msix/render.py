@@ -29,29 +29,29 @@ DESCRIPTION = (
 )
 
 # (Application Id, executable stem, short description)
-# Executables exposed as terminal commands (app execution aliases).
-TOOLS = ["binaric", "binaric-runtime", "binaric-ui"]
+# (Application Id, executable stem, Start-menu name, description). Every tool
+# is its own visible Application: makeappx allows one appExecutionAlias
+# extension per Application, and Partner Center rejects Applications with
+# AppListEntry="none" as "headless" (HeadlessAppBypass waiver). Launched from
+# Start, each tool prints its help and waits for Enter (binaric::console).
+TOOLS = [
+    ("Binaric", "binaric", "Binaric", "Binaric compiler and tools"),
+    ("BinaricRuntime", "binaric-runtime", "Binaric Runtime", "Binaric portable runtime"),
+    ("BinaricUi", "binaric-ui", "Binaric UI", "Binaric display-list UI window shell"),
+]
 
-# One visible Application (the Start-menu entry runs binaric.exe, which shows
-# a welcome screen when launched outside a terminal). The Store treats every
-# Application with AppListEntry="none" as a "headless app" needing a waiver,
-# so the other tools are not separate Applications: each is an extra alias
-# extension on this one, with its own Executable.
 APP_TEMPLATE = """\
-    <Application Id="Binaric" Executable="binaric.exe" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
-      <uap:VisualElements DisplayName="Binaric" Description="{desc}" BackgroundColor="transparent"
+    <Application Id="{app_id}" Executable="{exe}" EntryPoint="Windows.FullTrustApplication" desktop4:Subsystem="console" desktop4:SupportsMultipleInstances="true">
+      <uap:VisualElements DisplayName="{display}" Description="{desc}" BackgroundColor="transparent"
         Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png" />
       <Extensions>
-{aliases}
-      </Extensions>
-    </Application>"""
-
-ALIAS_TEMPLATE = """\
         <uap5:Extension Category="windows.appExecutionAlias" Executable="{exe}" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias desktop4:Subsystem="console">
             <uap5:ExecutionAlias Alias="{exe}" />
           </uap5:AppExecutionAlias>
-        </uap5:Extension>"""
+        </uap5:Extension>
+      </Extensions>
+    </Application>"""
 
 
 def msix_version(v: str) -> str:
@@ -72,9 +72,9 @@ def attr(s: str) -> str:
 def render_manifest(arch: str, version: str, env=os.environ) -> str:
     if arch not in ("x64", "arm64"):
         raise ValueError(f"arch must be x64 or arm64, got {arch!r}")
-    apps = APP_TEMPLATE.format(
-        desc=attr("Binaric compiler, runtime and UI shell"),
-        aliases="\n".join(ALIAS_TEMPLATE.format(exe=f"{t}.exe") for t in TOOLS),
+    apps = "\n".join(
+        APP_TEMPLATE.format(app_id=a, exe=f"{t}.exe", display=attr(n), desc=attr(d))
+        for a, t, n, d in TOOLS
     )
     subs = {
         "IDENTITY_NAME": attr(env.get("MSIX_IDENTITY_NAME") or "Binaric.Binaric"),

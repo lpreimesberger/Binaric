@@ -79,7 +79,12 @@ fn os_args_to_strings(args: &[std::ffi::OsString]) -> Result<Vec<String>, String
 fn run_cli() -> Result<(), String> {
     let os_args: Vec<std::ffi::OsString> = env::args_os().collect();
     match os_args.get(1).and_then(|s| s.to_str()) {
-        None | Some("help") | Some("--help") | Some("-h") => {
+        None => {
+            println!("{}", help());
+            binaric::console::pause_if_launched_alone();
+            Ok(())
+        }
+        Some("help") | Some("--help") | Some("-h") => {
             println!("{}", help());
             Ok(())
         }

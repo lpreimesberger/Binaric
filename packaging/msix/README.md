@@ -7,9 +7,10 @@ code-signing certificate is needed. The unsigned bundle cannot be sideloaded;
 it is the Store upload artifact.
 
 The package installs `binaric`, `binaric-runtime` and `binaric-ui` as terminal
-commands (app execution aliases). Only `binaric` gets a Start-menu entry, because
-the Store rejects packages without one ("headless app"); launched from Start it
-shows a welcome screen and waits for Enter instead of flashing its usage text.
+commands (app execution aliases). Each also gets a Start-menu entry (Binaric,
+Binaric Runtime, Binaric UI): makeappx allows one alias per Application, and
+the Store rejects hidden Applications as "headless apps". Launched from Start,
+a tool shows its help and waits for Enter instead of flashing and closing.
 
 The `runFullTrust` capability triggers a "restricted capability" warning. In
 the submission's capability justification, answer: *Binaric is a desktop

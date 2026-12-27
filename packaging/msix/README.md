@@ -21,7 +21,8 @@ aliases.*
 ## One-time setup
 
 1. Partner Center: register a developer account, reserve the app name, and
-   fill in the listing, age rating and privacy policy.
+   fill in the listing and age rating. Privacy policy URL:
+   https://github.com/lpreimesberger/Binaric/blob/main/PRIVACY.md
 2. From **Product identity**, set repository variables:
    `MSIX_DISPLAY_NAME` (the reserved app name, character for character;
    Package/Properties/DisplayName), `MSIX_IDENTITY_NAME` (Package/Identity/Name), `MSIX_PUBLISHER`

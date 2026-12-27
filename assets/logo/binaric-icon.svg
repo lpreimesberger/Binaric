@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Binaric mark: an RVSDG-style region tree. Gold root region, blue
+       sub-regions, cyan leaf nodes. Matches the ESP32 boot splash. -->
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="22%" r="85%">
+      <stop offset="0" stop-color="#1d2b4d"/>
+      <stop offset="1" stop-color="#0a1020"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#f5b83d" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#f5b83d" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="256" height="256" rx="52" fill="url(#bg)"/>
+  <circle cx="128" cy="66" r="62" fill="url(#glow)"/>
+  <g stroke="#55678e" stroke-width="7" stroke-linecap="round" fill="none">
+    <path d="M110 86 L78 128 M146 86 L178 128"/>
+    <path d="M66 146 L44 188 M78 146 L100 188 M178 146 L156 188 M190 146 L212 188"/>
+  </g>
+  <rect x="100" y="38" width="56" height="56" rx="15" fill="#121a2c" stroke="#f5b83d" stroke-width="8"/>
+  <rect x="52" y="116" width="42" height="42" rx="10" fill="#6d8dff"/>
+  <rect x="162" y="116" width="42" height="42" rx="10" fill="#6d8dff"/>
+  <g fill="#4fd6dc">
+    <rect x="30" y="182" width="28" height="28" rx="7"/>
+    <rect x="86" y="182" width="28" height="28" rx="7"/>
+    <rect x="142" y="182" width="28" height="28" rx="7"/>
+    <rect x="198" y="182" width="28" height="28" rx="7"/>
+  </g>
+</svg>

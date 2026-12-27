@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo/binaric-logo.svg" alt="Binaric logo" width="160"></p>
+
 # Project Binaric - an AI-first Programming Language
 
 > **You meatbags had your chance.**  

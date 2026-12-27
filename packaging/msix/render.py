@@ -16,9 +16,8 @@ Standard library only, so it runs on any CI runner and is tested on Linux.
 import argparse
 import os
 import re
-import struct
+import shutil
 import sys
-import zlib
 from xml.sax.saxutils import escape
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,12 +49,6 @@ APP_TEMPLATE = """\
       </Extensions>
     </Application>"""
 
-# 5x7 bitmap of the letter "B" for the generated logos.
-GLYPH_B = ["11110", "10001", "10001", "11110", "10001", "10001", "11110"]
-BG = (0x1E, 0x29, 0x3B)
-FG = (0xF5, 0xF7, 0xFA)
-
-
 def msix_version(v: str) -> str:
     """0.1.123 -> 0.1.123.0. The Store requires the 4th field to be 0."""
     parts = v.split(".")
@@ -65,29 +58,6 @@ def msix_version(v: str) -> str:
     if any(int(p) > 65535 for p in parts):
         raise ValueError(f"version field over 65535 in {v!r}")
     return ".".join(str(int(p)) for p in parts) + ".0"
-
-
-def png(size: int) -> bytes:
-    """Square logo: dark background with a centred white "B"."""
-    cell = max(1, size // 11)
-    gw, gh = 5 * cell, 7 * cell
-    x0, y0 = (size - gw) // 2, (size - gh) // 2
-    rows = []
-    for y in range(size):
-        row = bytearray(b"\x00")  # filter: none
-        for x in range(size):
-            gx, gy = (x - x0) // cell, (y - y0) // cell
-            on = 0 <= x - x0 < gw and 0 <= y - y0 < gh and GLYPH_B[gy][gx] == "1"
-            row += bytes(FG if on else BG)
-        rows.append(bytes(row))
-
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return (struct.pack(">I", len(data)) + kind + data
-                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
-
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
 
 
 def attr(s: str) -> str:
@@ -125,12 +95,10 @@ def main() -> int:
     ap.add_argument("--version", required=True)
     ap.add_argument("--stage", required=True)
     a = ap.parse_args()
-    os.makedirs(os.path.join(a.stage, "Assets"), exist_ok=True)
     with open(os.path.join(a.stage, "AppxManifest.xml"), "w", encoding="utf-8", newline="\r\n") as f:
         f.write(render_manifest(a.arch, a.version))
-    for name, size in (("StoreLogo", 50), ("Square44x44Logo", 44), ("Square150x150Logo", 150)):
-        with open(os.path.join(a.stage, "Assets", f"{name}.png"), "wb") as f:
-            f.write(png(size))
+    # Logos are rendered from assets/logo/binaric-icon.svg (see README).
+    shutil.copytree(os.path.join(HERE, "Assets"), os.path.join(a.stage, "Assets"), dirs_exist_ok=True)
     print(f"staged {a.arch} {msix_version(a.version)} in {a.stage}")
     return 0
 

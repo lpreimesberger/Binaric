@@ -30,4 +30,14 @@ Store certification (hours to a couple of days).
 ## Local check
 
 `python3 packaging/msix/render.py --arch x64 --version 0.1.32 --stage /tmp/s`
-renders the manifest and logos (standard library only).
+renders the manifest and copies the logos (standard library only).
+
+## Logos
+
+`Assets/*.png` are rendered from the master `assets/logo/binaric-icon.svg`:
+
+    for p in StoreLogo:50 Square44x44Logo:44 Square150x150Logo:150; do
+      inkscape assets/logo/binaric-icon.svg -w ${p#*:} -h ${p#*:} -o packaging/msix/Assets/${p%:*}.png
+    done
+
+For the Store listing's 1:1 app tile, upload `assets/logo/binaric-icon-300.png`.

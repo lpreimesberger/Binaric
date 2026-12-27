@@ -371,6 +371,11 @@ jobs:
     name: docker image (cloud serve)
     runs-on: ubuntu-latest
     needs: create-release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write       # Sigstore keyless signing (provenance attestation)
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -402,6 +407,7 @@ jobs:
             type=raw,value=latest
 
       - name: Build and push
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -412,6 +418,16 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Signed build provenance on the public Sigstore instance, pushed to
+      # GHCR next to the image. Verify:
+      #   gh attestation verify oci://ghcr.io/lpreimesberger/binaric:<tag> -R lpreimesberger/Binaric
+      - name: Attest image provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   # ---------------------------------------------------------------------------
   # Unsigned demo bundle.
@@ -554,3 +570,45 @@ jobs:
             echo "Pushing $f ..."
             /tmp/cs-venv/bin/cloudsmith push rpm --republish caprica-llc/binaric/any-distro/any-version "$f"
           done
+
+  # ---------------------------------------------------------------------------
+  # Sigstore provenance for every release asset.
+  #
+  # Runs after all asset-producing jobs, downloads whatever the release ended
+  # up with (tarballs, zips, deb/rpm, .msixbundle, .bnr), writes SHA256SUMS,
+  # and signs SLSA build provenance for all of it with GitHub artifact
+  # attestations: keyless, via this workflow's OIDC identity, recorded in the
+  # public Sigstore transparency log (Rekor). Nothing to manage, no keys.
+  # Verify a download:
+  #   gh attestation verify <file> -R lpreimesberger/Binaric
+  # (The Store copy of the MSIX is re-signed by Microsoft, so it differs from
+  # the attested release bundle.)
+  # ---------------------------------------------------------------------------
+  attest-release-assets:
+    name: attest release assets (Sigstore)
+    runs-on: ubuntu-latest
+    needs: [create-release, release-binaries, release-msix, release-packages, release-bnr]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
+    permissions:
+      contents: write       # download assets, upload SHA256SUMS
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release assets and write SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets
+          rm -f assets/SHA256SUMS
+          (cd assets && sha256sum -- * > ../SHA256SUMS)
+          mv SHA256SUMS assets/
+          cat assets/SHA256SUMS
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" assets/SHA256SUMS --clobber
+
+      - name: Attest build provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: assets/*

@@ -1,0 +1,33 @@
+# Microsoft Store (MSIX) packaging
+
+`release.yml` job `release-msix` turns the Windows release zips (x64 + arm64)
+into one unsigned `binaric-<version>.msixbundle` and attaches it to the GitHub
+Release. The Store re-signs packages with Microsoft's certificate, so no
+code-signing certificate is needed. The unsigned bundle cannot be sideloaded;
+it is the Store upload artifact.
+
+The package installs `binaric`, `binaric-runtime` and `binaric-ui` as terminal
+commands (app execution aliases); none gets a Start-menu tile.
+
+## One-time setup
+
+1. Partner Center: register a developer account, reserve the app name, and
+   fill in the listing, age rating and privacy policy.
+2. From **Product identity**, set repository variables:
+   `MSIX_IDENTITY_NAME` (Package/Identity/Name), `MSIX_PUBLISHER`
+   (Package/Identity/Publisher, `CN=...`), `MSIX_PUBLISHER_DISPLAY_NAME`,
+   and `MSSTORE_PRODUCT_ID` (the Store ID, `9N...`).
+3. Make the first submission by hand: download the `.msixbundle` from a
+   release that ran after step 2 (so the identity matches) and upload it.
+4. In Microsoft Entra, register an app, add it to Partner Center
+   (Account settings > User management > Microsoft Entra applications, role
+   Manager), and set repository secrets `MSSTORE_TENANT_ID`,
+   `MSSTORE_CLIENT_ID`, `MSSTORE_CLIENT_SECRET`, `MSSTORE_SELLER_ID`.
+
+After that, every release is submitted as a Store update and goes through
+Store certification (hours to a couple of days).
+
+## Local check
+
+`python3 packaging/msix/render.py --arch x64 --version 0.1.32 --stage /tmp/s`
+renders the manifest and logos (standard library only).

@@ -57,11 +57,13 @@ APP_TEMPLATE = """\
 
 
 def msix_version(v: str) -> str:
-    """0.1.123 -> 0.1.123.0. The Store requires the 4th field to be 0."""
+    """0.1.123 -> 1.1.123.0. The Store requires the 4th field to be 0 and the 1st not to be,
+    so the major version is always one higher than the release's."""
     parts = v.split(".")
     if not 1 <= len(parts) <= 3 or not all(re.fullmatch(r"\d+", p) for p in parts):
         raise ValueError(f"version must be 1-3 numeric fields, got {v!r}")
     parts += ["0"] * (3 - len(parts))
+    parts[0] = str(int(parts[0]) + 1)
     if any(int(p) > 65535 for p in parts):
         raise ValueError(f"version field over 65535 in {v!r}")
     return ".".join(str(int(p)) for p in parts) + ".0"

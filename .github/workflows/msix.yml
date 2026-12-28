@@ -70,7 +70,8 @@ jobs:
             Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
           if (-not $makeappx) { throw 'makeappx.exe not found in the Windows SDK' }
           Write-Host "Using $($makeappx.FullName)"
-          $ver = "$env:PKG_VERSION.0"
+          $ver = (python -c "import sys; sys.path.insert(0, 'packaging/msix'); import render; print(render.msix_version(sys.argv[1]))" $env:PKG_VERSION).Trim()
+          if ($LASTEXITCODE) { throw 'msix_version failed' }
           New-Item -ItemType Directory -Force msix | Out-Null
           foreach ($arch in 'x64', 'arm64') {
             & $makeappx.FullName pack /o /d "stage\$arch" /p "msix\binaric-$arch.msix"

@@ -139,6 +139,10 @@ jobs:
       - name: Check workspace (all crates)
         run: cargo check --workspace
 
+      - name: Test Windows host behaviour (sandbox, errno, ACLs)
+        if: runner.os == 'Windows'
+        run: cargo test -p binaric --test windows_host
+
   # ---------------------------------------------------------------------------
   # ESP32-S3 firmware: build for the Xtensa target. Build only — this never
   # flashes a board, opens a serial port, or runs espflash. The firmware pins

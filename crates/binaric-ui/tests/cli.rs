@@ -851,17 +851,27 @@ fn fullscreen_is_opt_in_and_needs_a_display_to_start() {
         "{err}"
     );
 
-    // Entering delivers a resize and then a redraw, ahead of the script.
+    // Entering delivers fullscreen_changed, a resize and then a redraw, ahead of the script.
     let polls = |code: &str| {
         let op = r#"((%w1 %did %e) (bedrock ui_set_fullscreen %w true))
   ((%w2 %first %a1 %b1 %c1 %t1) (bedrock ui_poll_event %w1 0))
-  ((%w9 %second %a2 %b2 %c2 %t2) (bedrock ui_poll_event %w2 0))"#;
+  ((%w3 %second %a2 %b2 %c2 %t2) (bedrock ui_poll_event %w2 0))
+  ((%w9 %third %a3 %b3 %c3 %t3) (bedrock ui_poll_event %w3 0))"#;
         probe(&dir, &probe_app(op, code), &["--allow-fullscreen"]).0 as i64
     };
     let (w, h) = (256, 1);
     let kind = |event: binaric::ui::UiEvent| event.to_abi().0;
     assert_eq!(
         polls("%first"),
+        kind(binaric::ui::UiEvent::FullscreenChanged { fullscreen: true })
+    );
+    assert_eq!(
+        polls("%a1"),
+        1,
+        "fullscreen_changed carries 1 when entering"
+    );
+    assert_eq!(
+        polls("%second"),
         kind(binaric::ui::UiEvent::Resized {
             w,
             h,
@@ -869,7 +879,7 @@ fn fullscreen_is_opt_in_and_needs_a_display_to_start() {
         })
     );
     assert_eq!(
-        polls("%second"),
+        polls("%third"),
         kind(binaric::ui::UiEvent::RedrawRequested { w, h })
     );
 }

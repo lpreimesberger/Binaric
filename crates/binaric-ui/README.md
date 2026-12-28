@@ -34,8 +34,8 @@ binaric-ui pack viewer.bnr -o viewer --fs-policy arg-file --require-signed --tru
 license and a manifest. The result runs without Binaric installed (on the host platform it was
 packed on, with that platform's usual system libraries). Only `.bnr` bundles can be packed.
 
-Grants are fixed by the pack flags: `--allow-clipboard`, `--allow-trust`, `--fullscreen` or
-`--allow-fullscreen`, and `--fs-policy`. `pack` loads the app under exactly those grants, so an
+Grants are fixed by the pack flags: `--allow-clipboard`, `--allow-trust`, `--allow-mono`,
+`--allow-args`, `--fullscreen` or `--allow-fullscreen`, and `--fs-policy`. `pack` loads the app under exactly those grants, so an
 app that needs more is refused then. The other pack flags are `--root`, `--title`, `--width`,
 `--height`, `--engine`, `--fuel`, `--trust` and `--require-signed`.
 
@@ -51,8 +51,17 @@ fails. A process killed by a signal (Ctrl+C in the terminal included) leaves it 
 
 A packed app accepts `--info`, `--license`, `--help`, `--width`, `--height`, `--screenshot
 <png>` with `--events <json>`, `--clipboard <text>` (if the clipboard was declared) and
-`--trust-dir <dir>` (if trust was declared). Everything else is refused. With `--screenshot`, an
+`--trust-dir <dir>` (if trust was declared), and `--trace <json>` / `--frames <dir>` with
+`--screenshot`. Packed with `--allow-args`, everything after `--` is the app's `(cap args)`;
+without it, arguments after `--` are refused. Everything else is refused. With `--screenshot`, an
 app packed with `--fullscreen` starts windowed and may switch.
+
+**Startup errors.** If a packed app cannot start (a missing or unreadable `arg-file` / `arg-dir`
+path, no path at all, a failed signature check) and nobody is reading stderr (it is not a
+terminal, or the console exists only for this process, as when Windows starts it from
+Explorer), the error is also shown in a small window. The message on stderr and exit status 1
+are unchanged. Terminal use and `--screenshot` behave as before; set
+`BINARIC_UI_NO_ERROR_WINDOW` to keep errors on stderr only.
 
 ### Trailer
 

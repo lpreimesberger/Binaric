@@ -2298,6 +2298,10 @@ impl HostEnv for OsHost {
     }
 
     fn mono_now_ns(&mut self) -> i64 {
+        // A scripted window (binaric-ui --screenshot) supplies a repeatable clock.
+        if let Some(ns) = self.ui.as_mut().and_then(|ui| ui.mono_now_ns()) {
+            return ns;
+        }
         i64::try_from(self.mono_base.elapsed().as_nanos()).unwrap_or(i64::MAX)
     }
 

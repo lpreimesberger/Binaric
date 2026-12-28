@@ -92,3 +92,152 @@ fn draw_image_paints_the_retained_pixels() {
     let px = pixmap.pixel(2, 2).unwrap();
     assert_eq!((px.red(), px.green(), px.blue()), (255, 0, 0));
 }
+
+/// Loads a `w` x `h` image that is white where `white` says so and black elsewhere.
+fn pattern(store: &mut ImageStore, w: u32, h: u32, white: impl Fn(u32, u32) -> bool) -> u32 {
+    let mut rgba = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let v = if white(x, y) { 255 } else { 0 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let (id, _, _, err) = store.load(&png_rgba(w, h, &rgba), 0, 0);
+    assert_eq!(err, 0);
+    id as u32
+}
+
+/// The grey levels of image `id` drawn at `w` x `h` on a canvas of that size.
+fn drawn(renderer: &mut Renderer, store: &ImageStore, id: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut frame = BuiWriter::new();
+    frame.draw_image(0, 0, w as _, h as _, id);
+    let cmds = binaric::bui::decode(&frame.finish()).unwrap();
+    let pixmap = renderer.render_with(&cmds, w, h, 1.0, store).unwrap();
+    pixmap.data().iter().step_by(4).copied().collect()
+}
+
+#[test]
+fn fine_patterns_drawn_small_average_to_grey() {
+    let mut store = ImageStore::default();
+    let mut renderer = Renderer::with_database(font_database(FontMode::BuiltinOnly));
+    let checker = pattern(&mut store, 64, 64, |x, y| (x + y) % 2 == 0);
+    let columns = pattern(&mut store, 64, 64, |x, _| x % 2 == 0);
+    let rows = pattern(&mut store, 64, 64, |_, y| y % 2 == 0);
+    let odd = pattern(&mut store, 101, 101, |x, y| (x + y) % 2 == 0);
+    for (id, w, h) in [
+        (checker, 16, 16),
+        (checker, 7, 7),
+        (columns, 16, 64),
+        (rows, 64, 16),
+        (odd, 25, 25),
+    ] {
+        let grey = drawn(&mut renderer, &store, id, w, h);
+        assert!(
+            grey.iter().all(|v| (124..=131).contains(v)),
+            "image {id} at {w}x{h}: {grey:?}"
+        );
+    }
+}
+
+#[test]
+fn drawing_at_full_size_is_exact() {
+    let mut store = ImageStore::default();
+    let mut renderer = Renderer::with_database(font_database(FontMode::BuiltinOnly));
+    let white = |x: u32, y: u32| (x * 7 + y * 3) % 5 < 2;
+    let id = pattern(&mut store, 16, 16, white);
+    let before = store.retained_bytes();
+    let expected: Vec<u8> = (0..16 * 16)
+        .map(|i| if white(i % 16, i / 16) { 255 } else { 0 })
+        .collect();
+    assert_eq!(drawn(&mut renderer, &store, id, 16, 16), expected);
+    assert_eq!(store.retained_bytes(), before, "no reduced copy");
+}
+
+#[test]
+fn reduced_copies_share_the_image_budget() {
+    let mut store = ImageStore::default();
+    let mut renderer = Renderer::with_database(font_database(FontMode::BuiltinOnly));
+    let id = pattern(&mut store, 64, 64, |x, _| x % 2 == 0);
+    let full = 64 * 64 * 4;
+    drawn(&mut renderer, &store, id, 16, 16);
+    drawn(&mut renderer, &store, id, 16, 16);
+    assert_eq!(store.retained_bytes(), full + 32 * 32 * 4, "cached once");
+
+    // Drawing onto the image drops its stale copy.
+    let mut frame = BuiWriter::new();
+    frame.push(&Cmd::FillRect {
+        x: 0,
+        y: 0,
+        w: 64,
+        h: 64,
+        radius: 0,
+        rgba: 0xffff_ffff,
+    });
+    let cmds = binaric::bui::decode(&frame.finish()).unwrap();
+    store.render_into(id.into(), &cmds, &mut renderer).unwrap();
+    assert_eq!(store.retained_bytes(), full);
+    let grey = drawn(&mut renderer, &store, id, 16, 16);
+    assert!(grey.iter().all(|&v| v == 255));
+
+    assert!(store.free(id.into()).0);
+    assert_eq!(store.retained_bytes(), 0);
+
+    // A cached copy never makes an image that fits fail to load.
+    let (big, err) = store.create(4096, 2048, 0); // 32 MiB
+    assert_eq!(err, 0);
+    drawn(&mut renderer, &store, big as u32, 1024, 512); // caches 8 MiB
+    assert_eq!(store.retained_bytes(), 40 << 20);
+    let (_, err) = store.create(4096, 1792, 0); // 28 MiB
+    assert_eq!(err, 0);
+    assert_eq!(store.retained_bytes(), 60 << 20);
+}
+
+/// Decodes `ui_image_encode_png` output to straight RGBA.
+fn decode_png(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    (info.width, info.height, buf)
+}
+
+#[test]
+fn image_load_shrinking_far_averages_fine_detail() {
+    // 2 px stripes loaded at 15/64 of their size. A 4-tap filter lands on two whites or two
+    // blacks depending on the phase (moire); averaging every source pixel stays grey.
+    let (w, h) = (64u32, 64u32);
+    let mut rgba = Vec::new();
+    for _y in 0..h {
+        for x in 0..w {
+            let v = if (x / 2) % 2 == 0 { 255 } else { 0 };
+            rgba.extend([v, v, v, 255]);
+        }
+    }
+    let mut store = ImageStore::default();
+    let (id, lw, lh, err) = store.load(&png_rgba(w, h, &rgba), 15, 15);
+    assert_eq!((lw, lh, err), (15, 15, 0));
+    let (ok, png, _) = store.encode_png(id);
+    assert!(ok);
+    let (_, _, px) = decode_png(&png);
+    for p in px.as_chunks::<4>().0 {
+        assert!((104..=151).contains(&p[0]), "not an even grey: {p:?}");
+        assert_eq!((p[0], p[0], 255), (p[1], p[2], p[3]));
+    }
+}
+
+#[test]
+fn image_load_shrinking_ignores_the_color_of_transparent_pixels() {
+    // Opaque white beside fully transparent red, 4x1 down to 1x1.
+    let rgba = [
+        255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0,
+    ];
+    let mut store = ImageStore::default();
+    let (id, lw, lh, err) = store.load(&png_rgba(4, 1, &rgba), 1, 1);
+    assert_eq!((lw, lh, err), (1, 1, 0));
+    let (_, png, _) = store.encode_png(id);
+    let (_, _, px) = decode_png(&png);
+    assert_eq!(&px[..3], &[255, 255, 255], "transparent red bled in");
+    assert!((127..=128).contains(&px[3]), "{px:?}");
+}

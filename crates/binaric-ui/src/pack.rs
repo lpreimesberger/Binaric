@@ -26,7 +26,7 @@ use binaric::trust::TrustRing;
 use serde_json::{json, Map, Value};
 
 use crate::app::{
-    load_trust_ring, parse_fuel, parse_side, read_script, App, Engine, Fullscreen, Launch,
+    load_trust_ring, parse_fuel, parse_side, read_script, App, Engine, Fullscreen, Launch, Offer,
 };
 
 const MAGIC: [u8; 8] = *b"BNRUIPK1";
@@ -48,6 +48,8 @@ options (all fixed in the packed app):
   --require-signed         Reject unsigned or unverified bundles
   --allow-clipboard        Grant (cap clipboard)
   --allow-trust            Grant (cap trust)
+  --allow-mono             Grant (cap mono), the monotonic clock
+  --allow-args             Grant (cap args): the arguments after -- on the packed app's command line
   --fullscreen             Start fullscreen and let the app switch
   --allow-fullscreen       Start windowed and let the app switch to fullscreen
   --fs-policy <policy>     none (default): no filesystem
@@ -126,6 +128,8 @@ struct Config {
     require_signed: bool,
     allow_clipboard: bool,
     allow_trust: bool,
+    allow_mono: bool,
+    allow_args: bool,
     fullscreen: Fullscreen,
     fs_policy: FsPolicy,
 }
@@ -306,6 +310,11 @@ fn decode_payload(payload: &[u8]) -> Result<Packed, String> {
             .and_then(Value::as_bool)
             .ok_or_else(|| bad(key))
     };
+    // Added after version 1 shipped: absent in older packed apps, which did not grant them.
+    let optional_flag = |key: &str| match map.get(key) {
+        None => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| bad(key)),
+    };
     let side = |key: &str| {
         let value = map
             .get(key)
@@ -361,6 +370,8 @@ fn decode_payload(payload: &[u8]) -> Result<Packed, String> {
             require_signed: flag("require_signed")?,
             allow_clipboard: flag("allow_clipboard")?,
             allow_trust: flag("allow_trust")?,
+            allow_mono: optional_flag("allow_mono")?,
+            allow_args: optional_flag("allow_args")?,
             fullscreen: parse_fullscreen(text("fullscreen")?)?,
             fs_policy: FsPolicy::parse(text("fs_policy")?)?,
         },
@@ -406,6 +417,8 @@ fn encode_payload(config: &Config, bundle: &[u8], keys: &[TrustKey]) -> Vec<u8> 
             "require_signed": config.require_signed,
             "allow_clipboard": config.allow_clipboard,
             "allow_trust": config.allow_trust,
+            "allow_mono": config.allow_mono,
+            "allow_args": config.allow_args,
             "fullscreen": fullscreen_name(config.fullscreen),
             "fs_policy": config.fs_policy.name(),
             "bundle": bundle,
@@ -461,6 +474,8 @@ fn parse_pack_args(args: &[OsString]) -> Result<PackArgs, String> {
         require_signed: false,
         allow_clipboard: false,
         allow_trust: false,
+        allow_mono: false,
+        allow_args: false,
         fullscreen: Fullscreen::Denied,
         fs_policy: FsPolicy::None,
     };
@@ -477,6 +492,8 @@ fn parse_pack_args(args: &[OsString]) -> Result<PackArgs, String> {
             "--require-signed" => config.require_signed = true,
             "--allow-clipboard" => config.allow_clipboard = true,
             "--allow-trust" => config.allow_trust = true,
+            "--allow-mono" => config.allow_mono = true,
+            "--allow-args" => config.allow_args = true,
             "--fullscreen" => config.fullscreen = Fullscreen::Start,
             "--allow-fullscreen" => {
                 if config.fullscreen == Fullscreen::Denied {
@@ -574,9 +591,13 @@ pub fn cmd_pack(args: &[OsString]) -> Result<(), String> {
         root.as_deref(),
         config.require_signed,
         &trusted,
-        (config.fs_policy != FsPolicy::None).then(|| PathBuf::from(".")),
-        config.allow_clipboard,
-        ring,
+        Offer {
+            fs_root: (config.fs_policy != FsPolicy::None).then(|| PathBuf::from(".")),
+            clipboard: config.allow_clipboard,
+            trust: ring,
+            mono: config.allow_mono,
+            args: config.allow_args.then(Vec::new),
+        },
     )?;
     let bundle = Bundle::from_bytes(&raw).map_err(|e| e.to_string())?;
     let (chosen, _, _) = bundle
@@ -782,8 +803,12 @@ struct RuntimeArgs {
     height: Option<u32>,
     clipboard: Option<String>,
     trust_dir: Option<PathBuf>,
+    trace: Option<PathBuf>,
+    frames: Option<PathBuf>,
     /// The `arg-dir` directory or the `arg-file` file.
     path: Option<PathBuf>,
+    /// The arguments after `--`, for `(cap args)`.
+    app_args: Vec<Vec<u8>>,
 }
 
 impl Packed {
@@ -794,8 +819,9 @@ impl Packed {
             FsPolicy::ArgDir => " <dir>",
             FsPolicy::ArgFile => " <file>",
         };
+        let rest = if c.allow_args { " [-- <args>...]" } else { "" };
         let mut out = format!(
-            "usage: <app>{path} [--width <px>] [--height <px>] [--screenshot <out.png> [--events <events.json>]]\n       <app> --info | --license"
+            "usage: <app>{path} [--width <px>] [--height <px>] [--screenshot <out.png> [--events <events.json>] [--trace <out.json>] [--frames <dir>]]{rest}\n       <app> --info | --license"
         );
         if c.fs_policy == FsPolicy::ArgDir {
             out.push_str("\n       --fs-root <dir> is the same as <dir>");
@@ -840,9 +866,19 @@ impl Packed {
                 continue;
             }
             match flag {
+                "--" => {
+                    out.app_args = it.by_ref().map(|a| a.as_encoded_bytes().to_vec()).collect();
+                    if !c.allow_args && !out.app_args.is_empty() {
+                        return Err(
+                            "arguments after -- are refused: this app was packed without (cap args)"
+                                .to_string(),
+                        );
+                    }
+                }
                 "--info" => out.info = true,
                 "--license" => out.license = true,
-                "--allow-clipboard" | "--allow-trust" | "--fullscreen" | "--allow-fullscreen" => {
+                "--allow-clipboard" | "--allow-trust" | "--allow-mono" | "--allow-args"
+                | "--fullscreen" | "--allow-fullscreen" => {
                     return Err(format!(
                         "{flag} is refused: a packed app's grants are fixed when it is packed"
                     ));
@@ -872,7 +908,7 @@ impl Packed {
                     );
                 }
                 "--screenshot" | "--events" | "--width" | "--height" | "--clipboard"
-                | "--trust-dir" | "--fs-root" => {
+                | "--trust-dir" | "--fs-root" | "--trace" | "--frames" => {
                     let value = it
                         .next()
                         .ok_or_else(|| format!("{flag} requires a value"))?;
@@ -888,6 +924,8 @@ impl Packed {
                         "--height" => out.height = Some(parse_side(flag, text()?)?),
                         "--clipboard" => out.clipboard = Some(text()?.to_string()),
                         "--trust-dir" => out.trust_dir = Some(PathBuf::from(value)),
+                        "--trace" => out.trace = Some(PathBuf::from(value)),
+                        "--frames" => out.frames = Some(PathBuf::from(value)),
                         _ => set_path(&mut out.path, value)?,
                     }
                 }
@@ -903,6 +941,9 @@ impl Packed {
         if out.clipboard.is_some() && out.screenshot.is_none() {
             return Err("--clipboard applies only with --screenshot".to_string());
         }
+        if (out.trace.is_some() || out.frames.is_some()) && out.screenshot.is_none() {
+            return Err("--trace and --frames apply only with --screenshot".to_string());
+        }
         Ok(out)
     }
 
@@ -911,15 +952,21 @@ impl Packed {
         &self,
         fs_root: Option<PathBuf>,
         trust: Option<TrustRing>,
+        app_args: Vec<Vec<u8>>,
     ) -> Result<(App, Bundle), String> {
+        let c = &self.config;
         let app = App::load_bundle_bytes(
             &self.bundle,
-            Some(&self.config.root),
-            self.config.require_signed,
+            Some(&c.root),
+            c.require_signed,
             &trusted_keys(&self.keys)?,
-            fs_root,
-            self.config.allow_clipboard,
-            trust,
+            Offer {
+                fs_root,
+                clipboard: c.allow_clipboard,
+                trust,
+                mono: c.allow_mono,
+                args: c.allow_args.then_some(app_args),
+            },
         )?;
         let bundle = Bundle::from_bytes(&self.bundle).map_err(|e| e.to_string())?;
         Ok((app, bundle))
@@ -936,6 +983,12 @@ impl Packed {
         }
         if c.allow_trust {
             out.push_str(" trust");
+        }
+        if c.allow_mono {
+            out.push_str(" mono");
+        }
+        if c.allow_args {
+            out.push_str(" args");
         }
         if c.fullscreen != Fullscreen::Denied {
             out.push_str(&format!(" fullscreen({})", fullscreen_name(c.fullscreen)));
@@ -954,7 +1007,11 @@ impl Packed {
     fn info(&self) -> Result<String, String> {
         let c = &self.config;
         let placeholder = (c.fs_policy != FsPolicy::None).then(|| PathBuf::from("."));
-        let (_, bundle) = self.load(placeholder, c.allow_trust.then(TrustRing::empty))?;
+        let (_, bundle) = self.load(
+            placeholder,
+            c.allow_trust.then(TrustRing::empty),
+            Vec::new(),
+        )?;
         let (root, _, _) = bundle
             .select_root(Some(&c.root))
             .map_err(|e| e.to_string())?;
@@ -1013,11 +1070,48 @@ impl Packed {
     }
 
     /// Runs the packed app with its runtime arguments (without the program name).
+    ///
+    /// A failure before the app starts (a bad or missing path, a failed signature check) is
+    /// also shown in a small window when nobody would see stderr (#35); see
+    /// [`startup_error_window_wanted`].
     pub fn run(&self, args: &[OsString]) -> Result<(), String> {
         if args.iter().any(|a| a == "--help" || a == "-h") {
             println!("{}", self.usage());
             return Ok(());
         }
+        // Held until the app is done; dropping it removes the copy on every way out.
+        let mut private = None;
+        let started = match self.start(args, &mut private) {
+            Ok(Some(started)) => started,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                let screenshot = args.iter().any(|a| a == "--screenshot");
+                if startup_error_window_wanted(
+                    std::io::IsTerminal::is_terminal(&io::stderr()),
+                    binaric::console::launched_into_own_console(),
+                    screenshot,
+                    std::env::var_os(NO_ERROR_WINDOW_ENV).is_some(),
+                ) {
+                    eprintln!("error: {e}");
+                    // No display, or no window system: stderr already has it.
+                    let _ = crate::live::show_error_window(&self.config.title, &e);
+                    drop(private);
+                    std::process::exit(1);
+                }
+                return Err(e);
+            }
+        };
+        let (app, launch) = started;
+        app.launch(launch)
+    }
+
+    /// Everything up to the app's first instruction: arguments, the path the fs policy names,
+    /// the trust ring and the bundle's verification. `None` for `--info` and `--license`.
+    fn start(
+        &self,
+        args: &[OsString],
+        private: &mut Option<PrivateDir>,
+    ) -> Result<Option<(App, Launch)>, String> {
         let args = self.parse_args(args)?;
         let print = |bytes: &[u8]| {
             io::stdout()
@@ -1025,10 +1119,12 @@ impl Packed {
                 .map_err(|e| format!("cannot write to stdout: {e}"))
         };
         if args.license {
-            return print(&self.license);
+            print(&self.license)?;
+            return Ok(None);
         }
         if args.info {
-            return print(self.info()?.as_bytes());
+            print(self.info()?.as_bytes())?;
+            return Ok(None);
         }
         let c = &self.config;
         let script = read_script(args.events.as_deref())?;
@@ -1036,8 +1132,6 @@ impl Packed {
             .allow_trust
             .then(|| self.trust_ring(args.trust_dir.as_deref()))
             .transpose()?;
-        // Held until the app is done; dropping it removes the copy on every way out.
-        let mut private = None;
         let missing = || format!("missing path\n\n{}", self.usage());
         let fs_root = match c.fs_policy {
             FsPolicy::None => None,
@@ -1060,7 +1154,7 @@ impl Packed {
                 Some(dir.0.clone())
             }
         };
-        let (app, bundle) = self.load(fs_root, trust)?;
+        let (app, bundle) = self.load(fs_root, trust, args.app_args)?;
         // A screenshot has no screen to fill, so starting fullscreen is only the permission.
         let fullscreen = match c.fullscreen {
             Fullscreen::Start if args.screenshot.is_some() => Fullscreen::Allowed,
@@ -1076,7 +1170,7 @@ impl Packed {
         if args.screenshot.is_none() {
             binaric::console::close_own_console();
         }
-        app.with_fullscreen(fullscreen).launch(Launch {
+        let launch = Launch {
             engine: c.engine,
             fuel: c.fuel,
             title: c.title.clone(),
@@ -1087,6 +1181,25 @@ impl Packed {
             screenshot: args.screenshot,
             script,
             clipboard: args.clipboard,
-        })
+            trace: args.trace,
+            frames: args.frames,
+        };
+        Ok(Some((app.with_fullscreen(fullscreen), launch)))
     }
+}
+
+/// Set (to anything) to keep startup errors on stderr only, for scripts and tests.
+pub const NO_ERROR_WINDOW_ENV: &str = "BINARIC_UI_NO_ERROR_WINDOW";
+
+/// Whether a packed app that failed to start should also show the error in a window: when
+/// nobody is reading stderr (not a terminal, or a console that exists only for this process,
+/// as when Windows starts it from Explorer), unless it is a `--screenshot` run or
+/// [`NO_ERROR_WINDOW_ENV`] is set. Stderr and the exit status are the same either way.
+pub fn startup_error_window_wanted(
+    stderr_is_terminal: bool,
+    own_console: bool,
+    screenshot: bool,
+    disabled: bool,
+) -> bool {
+    !screenshot && !disabled && (!stderr_is_terminal || own_console)
 }

@@ -86,6 +86,12 @@ impl Drop for Dir {
 
 fn exec(program: &Path, dir: &Dir, args: &[&str], envs: &[(&str, &Path)]) -> Output {
     let mut command = Command::new(program);
+    // Stderr is a pipe here: without this a failed start would also open a window (#35).
+    command.env(binaric_ui::pack::NO_ERROR_WINDOW_ENV, "1");
+    exec_with(command, dir, args, envs)
+}
+
+fn exec_with(mut command: Command, dir: &Dir, args: &[&str], envs: &[(&str, &Path)]) -> Output {
     command
         .current_dir(&dir.0)
         .env_remove("DISPLAY")
@@ -545,4 +551,126 @@ fn a_code_signature_after_the_trailer_is_skipped() {
     image[at] ^= 1;
     write_exe(&signed, &image);
     fails(&exec(&signed, &dir, &["--info"], &[]), "damaged packed app");
+}
+
+/// Draws a red square at `args_count` plus the first byte of the first argument.
+const ARGS_APP: &str = r#"(program [ui io] ((%w (cap window)) (%g (cap args))) -> ((cap window) (cap args))
+  ((%g1 %n) (bedrock args_count %g))
+  ((%g2 %ok0 %first) (bedrock args_get %g1 0))
+  ((%okb %b0) (prim bytes_at %first 0))
+  (%x (prim add %n (select %okb %b0 0)))
+  (%frame (prim bytes_concat #x"42554931" #x"02" (prim bytes_of_u8 %x)
+    #x"000000" #x"000000000100000001000000" #x"0000" #x"ff0000ff"))
+  ((%w3 %ok %err) (bedrock ui_present %w %frame))
+  (results %w3 %g2))"#;
+
+/// Reads `(cap mono)` once and presents a frame.
+const MONO_APP: &str = r#"(program [ui clock] ((%w (cap window)) (%m (cap mono))) -> ((cap window) (cap mono))
+  ((%m1 %ns) (bedrock mono_now_ns %m))
+  ((%w1 %ok %err) (bedrock ui_present %w #x"42554931"))
+  (results %w1 %m1))"#;
+
+#[test]
+fn packed_apps_get_mono_and_their_own_arguments_when_declared() {
+    let dir = Dir::new("monoargs");
+    dir.bundle("args.bnr", ARGS_APP);
+    dir.bundle("mono.bnr", MONO_APP);
+    fails(
+        &tool(&dir, &["pack", "args.bnr", "-o", "no"]),
+        "requires (cap args)",
+    );
+    fails(
+        &tool(&dir, &["pack", "mono.bnr", "-o", "no"]),
+        "requires (cap mono)",
+    );
+
+    let app = pack(&dir, "args.bnr", "argv", &["--allow-args"]);
+    let shot = ["--width", "256", "--height", "1", "--screenshot", "out.png"];
+    let mut args = shot.to_vec();
+    args.extend(["--", "\u{2}", "two"]);
+    let o = ok(exec(&app, &dir, &args, &[]));
+    assert!(
+        stderr(&o).contains("grants=[window args]"),
+        "{}",
+        stderr(&o)
+    );
+    let (_, px) = read_png(&dir.path("out.png"));
+    assert_eq!(px.iter().position(|p| *p == 0xff0000), Some(2 + 2));
+    // `--` ends the options: what follows is the app's, even if it looks like one.
+    let mut args = shot.to_vec();
+    args.extend(["--", "--allow-trust"]);
+    ok(exec(&app, &dir, &args, &[]));
+    let (_, px) = read_png(&dir.path("out.png"));
+    assert_eq!(
+        px.iter().position(|p| *p == 0xff0000),
+        Some(1 + usize::from(b'-'))
+    );
+    let info = ok(exec(&app, &dir, &["--info"], &[]));
+    assert!(String::from_utf8_lossy(&info.stdout).contains("grants: window args"));
+
+    let plain = pack(&dir, "mono.bnr", "clock", &["--allow-mono"]);
+    let o = ok(exec(&plain, &dir, &["--screenshot", "m.png"], &[]));
+    assert!(
+        stderr(&o).contains("grants=[window mono]"),
+        "{}",
+        stderr(&o)
+    );
+    fails(
+        &exec(&plain, &dir, &["--screenshot", "m.png", "--", "x"], &[]),
+        "packed without (cap args)",
+    );
+    fails(
+        &exec(
+            &plain,
+            &dir,
+            &["--allow-args", "--screenshot", "m.png"],
+            &[],
+        ),
+        "grants are fixed when it is packed",
+    );
+}
+
+#[test]
+fn startup_error_window_only_when_nobody_reads_stderr() {
+    use binaric_ui::pack::startup_error_window_wanted as wanted;
+    // (stderr is a terminal, own console, --screenshot, disabled)
+    assert!(
+        !wanted(true, false, false, false),
+        "terminal: stderr is enough"
+    );
+    assert!(wanted(false, false, false, false), "no terminal: show it");
+    assert!(
+        wanted(true, true, false, false),
+        "a console of its own closes with it"
+    );
+    assert!(
+        !wanted(false, false, true, false),
+        "--screenshot behaves as today"
+    );
+    assert!(
+        !wanted(false, true, false, true),
+        "disabled by the environment"
+    );
+}
+
+#[test]
+fn a_failed_start_keeps_its_stderr_message_and_status() {
+    let dir = Dir::new("startfail");
+    dir.bundle("fs.bnr", FS_APP);
+    let app = pack(&dir, "fs.bnr", "viewer", &["--fs-policy", "arg-file"]);
+    let o = exec(&app, &dir, &["nope.odp"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = stderr(&o);
+    assert!(err.contains("error: 'nope.odp'"), "{err}");
+    assert_eq!(err.matches("error:").count(), 1, "{err}");
+
+    // With the window allowed but no display to open it on, nothing else changes.
+    #[cfg(target_os = "linux")]
+    {
+        let o = exec_with(Command::new(&app), &dir, &["nope.odp"], &[]);
+        assert_eq!(o.status.code(), Some(1));
+        let err = stderr(&o);
+        assert!(err.contains("error: 'nope.odp'"), "{err}");
+        assert_eq!(err.matches("error:").count(), 1, "{err}");
+    }
 }

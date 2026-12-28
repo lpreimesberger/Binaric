@@ -53,6 +53,7 @@ All five are `CapLaw::Preserve` on `Cap<Window>` with effect `ui`. `HASH_FORMAT_
 | 8 | key up | key_code | modifiers | 0 | key name or character |
 | 9 | text input | 0 | modifiers | 0 | the typed text |
 | 10 | redraw requested | w | h | 0 | |
+| 11 | fullscreen changed | 1 fullscreen, 0 windowed | 0 | 0 | |
 
 Modifier bits: `1` Shift, `2` Ctrl, `4` Alt, `8` Super. Scroll deltas are tenths of a logical
 pixel; positive `dy` scrolls down, positive `dx` right. A program should exit its loop on kind 1;
@@ -177,10 +178,13 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
   [--engine birc|interp] [--fuel <n|unlimited>]
   [--trust <file.bpub.json>]... [--require-signed]
   [--screenshot <out.png>] [--events <events.json>]
+  [--trace <out.json>] [--frames <dir>]
   [--fs-root <dir>]
   [--allow-clipboard] [--clipboard <text>]
   [--allow-trust] [--trust-dir <dir>]
+  [--allow-mono] [--allow-args]
   [--fullscreen | --allow-fullscreen]
+  [-- <app args>...]
 ```
 
 `--width` and `--height` are logical pixels, `1..=8192`. `--fuel` defaults to unlimited for a
@@ -195,12 +199,14 @@ any refusal or error.
   if present) resolves its calls. `--trust` and `--require-signed` are refused for a `.sexpr`,
   which carries no signature.
 * The shell grants `(cap window)` and nothing else unless `--fs-root <dir>`,
-  `--allow-clipboard`, or `--allow-trust` / `--trust-dir` is passed. Before anything runs it
+  `--allow-clipboard`, `--allow-trust` / `--trust-dir`, `--allow-mono` (`(cap mono)`, the
+  monotonic clock) or `--allow-args` (`(cap args)`: the arguments after `--`; without the flag
+  arguments after `--` are refused) is passed. Before anything runs it
   refuses, by name, any other entry capability. Effect `crypto` is allowed when the entry
   declares no crypto capability (`key_rng`, `keystore`, or `key:*`): the reachable ops are
   keyless hashes and public-key verifiers. Crypto capabilities stay refused. Effects other
-  than `ui`, keyless `crypto`, and `fs` / `clipboard` / `trust` when that grant is present
-  are refused. The entry may take any subset of the granted caps, in any order, and no
+  than `ui`, keyless `crypto`, and `fs` / `clipboard` / `trust` / `clock` (with
+  `--allow-mono`) / `io` (with `--allow-args`) when that grant is present are refused. The entry may take any subset of the granted caps, in any order, and no
   value arguments.
 * **Capability banner.** Built from the verified effects and entry capabilities and printed to
   stderr before the window opens:
@@ -244,6 +250,18 @@ scale factor, so measurements match the drawing at every scale. A line of text i
 `StrokeRect` strokes inside its rect. `Line` has butt caps, and with an odd `stroke_px` its
 coordinates name pixel centers. `Clear` fills the current clip.
 
+Kerning reaches across word edges: each line is shaped as whole runs as well as word by word,
+and the glyphs at the edges of words and spaces take their advances from the whole-run
+shaping, so `AV AT` measures as HarfBuzz shapes the whole string. Not applied across word
+edges: substitutions such as ligatures, kerning across a change of direction or a tab, and,
+after a line wraps, the two edge glyphs keep the kerning of their old neighbours.
+
+`DrawImage` scales with bilinear filtering. Below half size on either axis the image is first
+reduced by 2x2 area averaging, per axis, until the remaining scale is at least one half, so
+fine detail averages instead of aliasing; at half size and above drawing is unchanged. The
+reduced copy is cached per image and size, counts toward the 64 MiB image limit, is dropped
+when the image changes or is freed, and is never kept at the cost of a load.
+
 **Fonts.** `sans`, `mono` and `bold` are always the embedded DejaVu subsets (see the crate
 README), so Latin, Greek and Cyrillic text renders the same everywhere, including in containers
 with no fonts. Installed fonts only supply characters those lack.
@@ -257,6 +275,12 @@ An app that fails, runs out of fuel or presents nothing is an error and writes n
 `--events <file.json>` is an array of events, delivered one per poll, whatever the timeout.
 Every poll after the last reports close requested. Without `--events` the script is
 `redraw_requested`, then `close_requested`.
+
+**Time is scripted.** `(cap mono)` (`--allow-mono`) reads a clock that starts at `0` and moves
+only when an event is delivered: by the event's optional `delay_ms`, or, for a `none` event
+without one, by the poll's timeout (a wait that timed out; nothing for `-1`). Runs are
+therefore repeatable. Effects on different caps are not ordered, so read the clock in a way
+that depends on the event (in the next loop iteration, or inside a `gamma` on its kind).
 
 ```json
 [
@@ -276,7 +300,27 @@ Every poll after the last reports close requested. Without `--events` the script
 | `key_up` | `key`, `modifiers` = 0 |
 | `text_input` | `text`, `modifiers` = 0 |
 | `redraw_requested` | `w`, `h` (default: the window size) |
+| `fullscreen_changed` | `fullscreen` = false; as if the window system or exit chord switched |
 
+Any event may also have `delay_ms` (a non-negative integer; see above).
+
+**Trace and frames.** With `--screenshot`, `--trace <out.json>` writes a JSON array of what
+happened, in order, one object per step, keyed by `op`:
+
+| `op` | fields |
+| --- | --- |
+| `poll` | `timeout_ms`, `t_ms` (the scripted clock) |
+| `event` | the delivered event in script form (`kind` and its fields), `t_ms` |
+| `present` | `frame` (1, 2, ...), `w`, `h`, `blake3` of the rendered RGBA pixels; or `errno` |
+| `title` | `title` |
+| `fullscreen_request` | `enabled`, `errno` if refused |
+| `fullscreen_changed` | `fullscreen` |
+| `mono` | `t_ms` read |
+| `image_load`, `image_create`, `image_free`, `font_load`, `font_free` | sizes, ids, results |
+
+The trace contains no wall-clock time or paths, so the same app, script and flags give the same
+bytes. `--frames <dir>` writes every presented frame as `frame_0001.png`, `frame_0002.png`, ...
+(the last equals the screenshot). Both are errors without `--screenshot`.
 `key` is `Enter`, `Escape`, `Backspace`, `Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`,
 `ArrowRight`, `PageUp`, `PageDown`, `Home`, `End`, `Insert`, `Delete`, `F1` to `F12`, or a single printable character (`" "` is space). `modifiers` is the bit mask of
 section 3. Unknown kinds and fields are errors.
@@ -326,7 +370,9 @@ or the product of the sides exceeds 64_000_000. A corrupt image is `EINVAL` (22)
 
 If `max_w > 0` or `max_h > 0`, the image is downscaled proportionally to fit every positive
 bound. It is never upscaled. A bound that is not positive is ignored. The stored size is also
-fitted inside 4096×4096. The retained pixmap is premultiplied RGBA8 on the window shell.
+fitted inside 4096×4096. Below half size on either axis the shell averages every source pixel
+(colors weighted by alpha, so transparent pixels add none); at half size and above it uses a
+triangle (bilinear-like) filter. The retained pixmap is premultiplied RGBA8 on the window shell.
 
 `ui_image_create` allocates `w`×`h` with `1 <= w <= 4096` and `1 <= h <= 4096`, filled with
 `rgba` (`0xRRGGBBAA`, the low 32 bits). Out-of-range sizes return `(0, 22)`.
@@ -499,7 +545,11 @@ An app cannot take over the screen unless the user started it with one of:
   succeeds, the size stays, and the app sees the events below.
 
 Without a grant `ui_set_fullscreen(true)` is `13` `EACCES`. `ui_set_fullscreen(false)` always
-succeeds. Entering and leaving send the usual `Resized` and `RedrawRequested`.
+succeeds. Every change of state, whoever caused it (the app, the exit chord below, or the window
+system), sends event `11` fullscreen changed (`a` = 1 fullscreen, 0 windowed), followed by the
+usual `Resized` and `RedrawRequested`; `--fullscreen` sends it before the first frame. Headless,
+`ui_set_fullscreen` sends the same three events and a scripted `fullscreen_changed` stands for
+a change the app did not ask for.
 
 With a grant the banner's and the title's caps list `fullscreen`, and because fullscreen hides the
 title bar, the banner gets a second line:

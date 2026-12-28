@@ -9,21 +9,26 @@
 //! rasterized at the device size, so a measurement matches the drawing at every scale. Baselines
 //! are whole logical pixels, which is what lets `font_metrics` state them exactly.
 //!
+//! cosmic-text shapes one word at a time, which loses the kerning between a word and the space
+//! (or hyphen) beside it. Each line is therefore also shaped as whole runs, and the glyphs at
+//! word edges take their advances and offsets from that (see `kern_across_words`).
+//!
 //! Every loaded font has a font system of its own holding that face and the ordinary fonts, so
 //! it can neither replace nor lend glyphs to another font.
 //!
 //! Where BUI1 leaves a choice open: `StrokeRect` strokes inside its rect; `Line` coordinates
 //! name pixel centers for odd stroke widths (a 1 px line is crisp) and caps are butt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use binaric::bui::{Cmd, FONT_BOLD, FONT_MONO, FONT_SANS, MAX_FONT_SIZE_PX};
 use binaric::ui::{text_line_height, FontMetrics, FIRST_LOADED_FONT_ID};
 use cosmic_text::{
-    fontdb, Attrs, Buffer, CacheKey, Command, Fallback, Family, FontSystem, LayoutRun, Metrics,
-    PlatformFallback, Shaping, SwashCache, SwashContent, SwashImage, Weight, Wrap,
+    fontdb, Attrs, AttrsList, Buffer, CacheKey, Command, Fallback, Family, FontSystem, Hinting,
+    LayoutLine, LayoutRun, Metrics, PlatformFallback, ShapeGlyph, ShapeLine, ShapeWord, Shaping,
+    SwashCache, SwashContent, SwashImage, Weight, Wrap,
 };
 pub use tiny_skia::Pixmap;
 use tiny_skia::{
@@ -78,6 +83,150 @@ pub fn font_database(mode: FontMode) -> fontdb::Database {
     db.set_sans_serif_family(SANS);
     db.set_monospace_family(MONO);
     db
+}
+
+/// Tab stops are this many spaces apart (cosmic-text's `Buffer` default).
+const TAB_WIDTH: u16 = 8;
+
+/// One visual line of laid-out text.
+struct Line {
+    /// The paragraph it belongs to.
+    paragraph: usize,
+    text: Arc<str>,
+    rtl: bool,
+    layout: LayoutLine,
+    top: f32,
+    height: f32,
+}
+
+/// Laid-out text, in logical pixels.
+struct Layout(Vec<Line>);
+
+impl Layout {
+    /// The visual lines, as cosmic-text's `Buffer::layout_runs` would present them.
+    fn runs(&self) -> impl Iterator<Item = LayoutRun<'_>> {
+        self.0.iter().map(|line| {
+            let layout = &line.layout;
+            let spare = line.height - (layout.max_ascent + layout.max_descent);
+            LayoutRun {
+                line_i: line.paragraph,
+                text: &line.text,
+                rtl: line.rtl,
+                glyphs: &layout.glyphs,
+                decorations: &layout.decorations,
+                line_y: line.top + spare / 2.0 + layout.max_ascent,
+                line_top: line.top,
+                line_height: line.height,
+                line_w: layout.w,
+            }
+        })
+    }
+}
+
+/// Restores the kerning cosmic-text loses at word edges.
+///
+/// cosmic-text splits a line at break opportunities and shapes each word, and each space, on its
+/// own, so a pair such as space + "A" is never kerned. Here each run of one direction is shaped
+/// again as a whole, and the first and last cluster of every word (spaces included) takes its
+/// advance and offset from that shaping, wherever it picked the same glyph. The words stay as
+/// they are, so wrapping is unchanged.
+///
+/// What is still not as in whole-string shaping: substitutions that would cross a word edge
+/// are not applied, nothing is kerned across a change of text direction or a tab, and a line
+/// broken by wrapping keeps the kerning its two edge glyphs had with their old neighbors.
+fn kern_across_words(fonts: &mut FontSystem, line: &str, attrs: &AttrsList, shape: &mut ShapeLine) {
+    let is_tab = |glyph: &ShapeGlyph| line.get(glyph.start..glyph.end) == Some("\t");
+    // The advance of a space as the font gives it, before tab stops stretched it.
+    let mut tab_advances = Vec::new();
+    if line.contains('\t') {
+        for span in &shape.spans {
+            for glyph in span.words.iter().flat_map(|word| &word.glyphs) {
+                if is_tab(glyph) {
+                    let range = glyph.start..glyph.end;
+                    let alone = ShapeWord::new(
+                        fonts,
+                        line,
+                        attrs,
+                        range,
+                        span.level,
+                        true,
+                        Shaping::Advanced,
+                    );
+                    tab_advances.push(alone.glyphs.first().map_or(0.0, |g| g.x_advance));
+                }
+            }
+        }
+    }
+
+    for span in &mut shape.spans {
+        if span.words.len() < 2 {
+            continue;
+        }
+        let glyphs = || span.words.iter().flat_map(|word| &word.glyphs);
+        let (Some(start), Some(end)) = (
+            glyphs().map(|g| g.start).min(),
+            glyphs().map(|g| g.end).max(),
+        ) else {
+            continue;
+        };
+        let whole = ShapeWord::new(
+            fonts,
+            line,
+            attrs,
+            start..end,
+            span.level,
+            false,
+            Shaping::Advanced,
+        );
+        let mut by_cluster: BTreeMap<(usize, u16), VecDeque<&ShapeGlyph>> = BTreeMap::new();
+        for glyph in &whole.glyphs {
+            let key = (glyph.start, glyph.glyph_id);
+            by_cluster.entry(key).or_default().push_back(glyph);
+        }
+        for word in &mut span.words {
+            let first = word.glyphs.iter().map(|g| g.start).min();
+            let last = word.glyphs.iter().map(|g| g.end).max();
+            for glyph in &mut word.glyphs {
+                if Some(glyph.start) != first && Some(glyph.end) != last {
+                    continue;
+                }
+                // A tab is shaped as a space but must not be kerned as one.
+                if is_tab(glyph)
+                    || line[..glyph.start].ends_with('\t')
+                    || line[glyph.end..].starts_with('\t')
+                {
+                    continue;
+                }
+                let same = by_cluster
+                    .get_mut(&(glyph.start, glyph.glyph_id))
+                    .and_then(VecDeque::pop_front)
+                    .filter(|same| same.font_id == glyph.font_id);
+                if let Some(same) = same {
+                    glyph.x_advance = same.x_advance;
+                    glyph.y_advance = same.y_advance;
+                    glyph.x_offset = same.x_offset;
+                    glyph.y_offset = same.y_offset;
+                }
+            }
+        }
+    }
+
+    // Text before a tab may have changed width, so place the tab stops again.
+    if !tab_advances.is_empty() {
+        let mut advances = tab_advances.into_iter();
+        let mut x = 0.0f32;
+        for span in &mut shape.spans {
+            for glyph in span.words.iter_mut().flat_map(|word| &mut word.glyphs) {
+                if is_tab(glyph) {
+                    let stop = f32::from(TAB_WIDTH) * advances.next().unwrap_or(0.0);
+                    if stop > 0.0 {
+                        glyph.x_advance = ((x / stop).floor() + 1.0) * stop - x;
+                    }
+                }
+                x += glyph.x_advance;
+            }
+        }
+    }
 }
 
 /// A half-open rectangle of device pixels.
@@ -193,15 +342,42 @@ impl Face {
         size_px: u16,
         max_w: Option<u32>,
         text: &str,
-    ) -> Buffer {
+    ) -> Layout {
         let size_px = size_px.clamp(1, MAX_FONT_SIZE_PX);
         let metrics = Metrics::new(f32::from(size_px), text_line_height(size_px) as f32);
         let mut buffer = Buffer::new_empty(metrics);
-        buffer.set_wrap(Wrap::WordOrGlyph);
-        buffer.set_size(max_w.map(|w| w as f32), None);
+        // The buffer only splits the text into paragraphs; each is shaped and laid out here.
         buffer.set_text(text, attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.fonts, false);
-        buffer
+        let mut lines = Vec::new();
+        let mut top = 0.0;
+        for (paragraph, source) in buffer.lines.iter().enumerate() {
+            let text: Arc<str> = source.text().into();
+            let attrs = source.attrs_list();
+            let mut shape =
+                ShapeLine::new(&mut self.fonts, &text, attrs, Shaping::Advanced, TAB_WIDTH);
+            kern_across_words(&mut self.fonts, &text, attrs, &mut shape);
+            let visual = shape.layout(
+                metrics.font_size,
+                max_w.map(|w| w as f32),
+                Wrap::WordOrGlyph,
+                None,
+                None,
+                Hinting::Disabled,
+            );
+            for layout in visual {
+                let height = layout.line_height_opt.unwrap_or(metrics.line_height);
+                lines.push(Line {
+                    paragraph,
+                    text: text.clone(),
+                    rtl: shape.rtl,
+                    layout,
+                    top,
+                    height,
+                });
+                top += height;
+            }
+        }
+        Layout(lines)
     }
 
     /// Rasterizes one glyph. For a loaded font's own glyph the outline is measured first, so
@@ -309,7 +485,7 @@ impl Renderer {
         size_px: u16,
         max_w: Option<u32>,
         text: &str,
-    ) -> Option<(Buffer, u16)> {
+    ) -> Option<(Layout, u16)> {
         let named = |family| Attrs::new().family(Family::Name(family));
         let attrs = match font_id {
             FONT_SANS => named(SANS),
@@ -321,8 +497,8 @@ impl Renderer {
                 let laid_out = catch_unwind(AssertUnwindSafe(|| {
                     face.layout(&named(fonts::FAMILY), size_px, max_w, text)
                 }));
-                if let Ok(buffer) = laid_out {
-                    return Some((buffer, id));
+                if let Ok(layout) = laid_out {
+                    return Some((layout, id));
                 }
                 // The shaper gave up on this font and text. Every renderer does the same with
                 // the same input, so measuring and drawing still agree.
@@ -332,8 +508,8 @@ impl Renderer {
                 named(SANS)
             }
         };
-        let buffer = self.builtin.layout(&attrs, size_px, max_w, text);
-        Some((buffer, FONT_SANS))
+        let layout = self.builtin.layout(&attrs, size_px, max_w, text);
+        Some((layout, FONT_SANS))
     }
 
     /// The `(width, height)` in logical pixels of `text` as `DrawText` would lay it out;
@@ -345,11 +521,11 @@ impl Renderer {
         max_w_px: Option<u32>,
         text: &str,
     ) -> (i64, i64) {
-        let Some((buffer, _)) = self.layout(font_id, size_px, max_w_px, text) else {
+        let Some((layout, _)) = self.layout(font_id, size_px, max_w_px, text) else {
             return (0, 0);
         };
         let (mut width, mut height) = (0f32, 0f32);
-        for run in buffer.layout_runs() {
+        for run in layout.runs() {
             width = width.max(run.line_w);
             height += run.line_height;
         }
@@ -363,9 +539,9 @@ impl Renderer {
             None if font_id < FIRST_LOADED_FONT_ID => 'x',
             None => return None,
         };
-        let (buffer, used) =
+        let (layout, used) =
             self.layout(font_id, size_px, None, sample.encode_utf8(&mut [0; 4]))?;
-        let run = buffer.layout_runs().next()?;
+        let run = layout.runs().next()?;
         let milli = |px: f64| (px * 1000.0).round() as i64;
         let ascent = milli(baseline(&run));
         let line_height = milli(run.line_height.into());
@@ -706,15 +882,18 @@ impl Renderer {
                     if *w == 0 || *h == 0 {
                         continue;
                     }
-                    let Some(source) = images.and_then(|store| store.get(*image_id)) else {
+                    let (device_w, device_h) = (*w as f32 * scale, *h as f32 * scale);
+                    let Some(source) =
+                        images.and_then(|store| store.source(*image_id, device_w, device_h))
+                    else {
                         continue;
                     };
                     let paint = PixmapPaint {
                         quality: FilterQuality::Bilinear,
                         ..PixmapPaint::default()
                     };
-                    let sx = (*w as f32 * scale) / source.width() as f32;
-                    let sy = (*h as f32 * scale) / source.height() as f32;
+                    let sx = device_w / source.width() as f32;
+                    let sy = device_h / source.height() as f32;
                     let (tx, ty) = (*x as f32 * scale, *y as f32 * scale);
                     pixmap.draw_pixmap(
                         0,
@@ -749,7 +928,7 @@ impl Renderer {
         if origin.0 < FAR || origin.1 < FAR {
             return;
         }
-        let Some((buffer, used)) = self.layout(font_id, size_px, max_w, text) else {
+        let Some((layout, used)) = self.layout(font_id, size_px, max_w, text) else {
             return;
         };
         let width = i64::from(pixmap.width());
@@ -763,7 +942,7 @@ impl Renderer {
             x1: clip.x1 + reach,
             y1: clip.y1 + reach,
         };
-        for run in buffer.layout_runs() {
+        for run in layout.runs() {
             // Summed in logical pixels: equal baselines give equal device rows at every scale.
             let line = ((f64::from(y) + baseline(&run)) * f64::from(scale)).round();
             let offset = (origin.0, line as f32);

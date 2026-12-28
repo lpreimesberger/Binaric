@@ -1040,6 +1040,9 @@ enum SchedRole {
     Task,
 }
 
+/// Largest single real-stdin read behind one `stream_read` call.
+const STDIN_READ_CAP: usize = 1 << 20;
+
 pub struct OsHost {
     /// Simulated GPIO levels. A desktop has no pins: `gpio_set` logs to stderr instead.
     pub gpio_levels: BTreeMap<u16, bool>,
@@ -1060,6 +1063,12 @@ pub struct OsHost {
     /// default) is this process's real stdin; an embedder or test can supply any reader.
     /// The watcher takes it, so it is read by one thread only.
     pub stdin_reader: Option<Box<dyn Read + Send>>,
+    /// `stream_read` falls through to this process's real stdin once `stdin_buf` is drained
+    /// (#42). Off by default so tests and embedders never block on the runner's stdin;
+    /// `binaric run` turns it on with [`OsHost::with_inherited_stdin`].
+    inherit_stdin: bool,
+    /// The real stdin (or `stdin_reader`) has reported end of input.
+    stdin_eof: bool,
     /// A `stdin_watch_t` owns stdin (v0.14): `stream_read` on `Cap<Stdin>` is `EBUSY`, so the
     /// watcher and a reader never split the input between them.
     stdin_watched: bool,
@@ -1236,6 +1245,8 @@ impl OsHost {
             stdin_buf: Vec::new(),
             stdin_pos: 0,
             stdin_reader: None,
+            inherit_stdin: false,
+            stdin_eof: false,
             stdin_watched: false,
             traces: Vec::new(),
             fail_close_resources: BTreeSet::new(),
@@ -1283,6 +1294,13 @@ impl OsHost {
 
     /// v0.21a: attach the window backend behind `Cap<Window>`. The window itself belongs to
     /// the caller: the program can draw to it and read its events, never open another.
+    /// Let `stream_read` read this process's stdin (or `stdin_reader`, when set) after
+    /// `stdin_buf` is used up, as natively compiled programs do.
+    pub fn with_inherited_stdin(mut self, on: bool) -> Self {
+        self.inherit_stdin = on;
+        self
+    }
+
     pub fn with_ui(mut self, ui: Box<dyn UiHost + Send>) -> Self {
         self.ui = Some(ui);
         self
@@ -2350,10 +2368,33 @@ impl HostEnv for OsHost {
             return (false, Vec::new(), EBUSY);
         }
         let avail = self.stdin_buf.len().saturating_sub(self.stdin_pos);
-        let n = avail.min(max_len as usize);
-        let chunk = self.stdin_buf[self.stdin_pos..self.stdin_pos + n].to_vec();
-        self.stdin_pos += n;
-        (true, chunk, 0)
+        if avail > 0 || max_len == 0 || !self.inherit_stdin || self.stdin_eof {
+            let n = avail.min(max_len as usize);
+            let chunk = self.stdin_buf[self.stdin_pos..self.stdin_pos + n].to_vec();
+            self.stdin_pos += n;
+            return (true, chunk, 0);
+        }
+        // One read(2)-style call: up to `max_len` (capped) bytes, possibly fewer; an empty
+        // successful read is end of input, as with the native `fread` path.
+        let mut buf = vec![0u8; (max_len as usize).min(STDIN_READ_CAP)];
+        loop {
+            let got = match self.stdin_reader.as_mut() {
+                Some(r) => r.read(&mut buf),
+                None => std::io::stdin().lock().read(&mut buf),
+            };
+            match got {
+                Ok(0) => {
+                    self.stdin_eof = true;
+                    return (true, Vec::new(), 0);
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    return (true, buf, 0);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return (false, Vec::new(), errno_of(&e)),
+            }
+        }
     }
 
     fn on_root_cap_minted(&mut self, resource: ResourceId, token_id: u64) {
@@ -4061,6 +4102,8 @@ impl HostEnv for OsHost {
             c.stdin_buf = std::mem::take(&mut self.stdin_buf);
             c.stdin_pos = std::mem::take(&mut self.stdin_pos);
             c.stdin_reader = self.stdin_reader.take();
+            c.inherit_stdin = self.inherit_stdin;
+            c.stdin_eof = self.stdin_eof;
             c.stdin_watched = self.stdin_watched;
         }
         if fams.periph {
@@ -4113,6 +4156,7 @@ impl HostEnv for OsHost {
             self.stdin_buf = std::mem::take(&mut c.stdin_buf);
             self.stdin_pos = c.stdin_pos;
             self.stdin_reader = c.stdin_reader.take();
+            self.stdin_eof = c.stdin_eof;
             self.stdin_watched = c.stdin_watched;
             self.par_lent.stdin = false;
         }
@@ -4156,5 +4200,31 @@ impl HostEnv for OsHost {
 impl ParHost for OsHost {
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self
+    }
+}
+
+#[cfg(test)]
+mod stdin_tests {
+    use super::*;
+
+    #[test]
+    fn stream_read_without_inherit_never_touches_stdin() {
+        let mut host = OsHost::new();
+        host.stdin_reader = Some(Box::new(std::io::Cursor::new(b"unused".to_vec())));
+        assert_eq!(host.stream_read(10), (true, Vec::new(), 0));
+    }
+
+    #[test]
+    fn stream_read_drains_buffer_then_reader_then_eof() {
+        let mut host = OsHost::new().with_inherited_stdin(true);
+        host.stdin_buf = b"ab".to_vec();
+        host.stdin_reader = Some(Box::new(std::io::Cursor::new(b"cdefg".to_vec())));
+        assert_eq!(host.stream_read(10), (true, b"ab".to_vec(), 0));
+        assert_eq!(host.stream_read(3), (true, b"cde".to_vec(), 0));
+        assert_eq!(host.stream_read(0), (true, Vec::new(), 0));
+        assert_eq!(host.stream_read(10), (true, b"fg".to_vec(), 0));
+        assert_eq!(host.stream_read(10), (true, Vec::new(), 0));
+        assert_eq!(host.stream_read(10), (true, Vec::new(), 0));
+        assert_eq!(host.stream_read(-1), (false, Vec::new(), 22));
     }
 }

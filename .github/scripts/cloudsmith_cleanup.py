@@ -22,6 +22,7 @@ API = "https://api.cloudsmith.io/v1"
 
 
 def request(method, url, key):
+    """Returns (decoded JSON body or None, response headers)."""
     req = urllib.request.Request(url, method=method, headers={
         "X-Api-Key": key,
         "Accept": "application/json",
@@ -29,15 +30,16 @@ def request(method, url, key):
     })
     with urllib.request.urlopen(req, timeout=60) as resp:
         body = resp.read()
-        return json.loads(body) if body else None
+        return (json.loads(body) if body else None), resp.headers
 
 
 def list_packages(repo, key):
+    """Every package file, following Cloudsmith's X-Pagination-* headers."""
     packages, page = [], 1
     while True:
         url = f"{API}/packages/{repo}/?page={page}&page_size=100"
         try:
-            batch = request("GET", url, key)
+            batch, headers = request("GET", url, key)
         except urllib.error.HTTPError as e:
             if e.code == 404 and page > 1:  # past the last page
                 break
@@ -45,7 +47,11 @@ def list_packages(repo, key):
         if not batch:
             break
         packages.extend(batch)
-        if len(batch) < 100:
+        total_pages = headers.get("X-Pagination-PageTotal")
+        if total_pages is not None:
+            if page >= int(total_pages):
+                break
+        elif len(batch) < 100:
             break
         page += 1
     return packages
@@ -77,7 +83,9 @@ def plan(packages, keep):
 
 def describe(p):
     arch = ",".join(a.get("name", "?") for a in p.get("architectures") or []) or "-"
-    return f"{p.get('format')} {p.get('name')} {p.get('version')} [{arch}] {p.get('filename')}"
+    size = p.get("size")
+    mib = f"{size / 1048576:.1f} MiB" if isinstance(size, (int, float)) else "? MiB"
+    return f"{p.get('format')} {p.get('name')} {p.get('version')} [{arch}] {p.get('filename')} {mib}"
 
 
 def main():
@@ -98,6 +106,9 @@ def main():
     print(f"{args.repo}: {len(packages)} files, keeping {len(kept)}, "
           f"{'would delete' if args.dry_run else 'deleting'} {len(doomed)} "
           f"(newest {args.keep} versions per package)")
+    if args.dry_run:
+        for p in kept:
+            print("  keep " + describe(p))
     failures = 0
     for p in doomed:
         print(("  would delete " if args.dry_run else "  delete ") + describe(p))

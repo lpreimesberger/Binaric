@@ -290,3 +290,41 @@ fn output_conversions() {
     assert_eq!((info.width, info.height), (3, 2));
     assert_eq!(&out[..4], [0x11, 0x22, 0x33, 0xff]);
 }
+
+/// cosmic-text breaks after a hyphen and shapes the two sides apart. The expected widths are
+/// HarfBuzz's for the whole string (2538.8 and 4467.3); shaped word by word they are 2674 and
+/// 4552. None of the embedded fonts kerns against a space, so the hyphen stands in for it.
+#[test]
+fn kerning_is_kept_across_word_edges() {
+    let mut r = Renderer::new(FontMode::BuiltinOnly);
+    let text = "y-T y-V y-Y";
+    assert_eq!(r.measure_text(Font::Sans.id(), 500, None, text).0, 2539);
+    let other = "AV To-Vo we-y, T-T";
+    assert_eq!(r.measure_text(Font::Sans.id(), 500, None, other).0, 4468);
+
+    // The drawing uses the same positions as the measurement.
+    let frame = decoded(&[Cmd::DrawText {
+        x: 0,
+        y: 0,
+        max_w: 0,
+        font_id: Font::Sans.id(),
+        size_px: 500,
+        rgba: WHITE,
+        text: text.to_string(),
+    }]);
+    let p = r.render(&frame, 2800, 700, 1.0).unwrap();
+    let right = (0..p.width())
+        .rev()
+        .find(|&x| (0..p.height()).any(|y| rgb(&p, x, y) != 0))
+        .unwrap();
+    // The last glyph may antialias one pixel past its advance.
+    assert!((2480..=2540).contains(&right), "ink ends at {right}");
+}
+
+#[test]
+fn tab_stops_survive_kerning() {
+    let mut r = Renderer::new(FontMode::BuiltinOnly);
+    let mut width = |text| r.measure_text(Font::Sans.id(), 20, None, text).0;
+    assert_eq!(width("y-T\t"), width("\t"));
+    assert_eq!(width("y-T y-T\t"), width("\t\t"));
+}

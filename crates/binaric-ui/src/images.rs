@@ -3,7 +3,10 @@
 //! Decoders are pure Rust. Header probes run before any pixel buffer is allocated, so a
 //! decompression bomb is refused at the source limits in `binaric::ui`.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use binaric::bui::{draw_image_ids, Cmd};
 use binaric::ui::{
@@ -20,12 +23,52 @@ pub struct Retained {
     pub pixmap: Pixmap,
 }
 
+/// Reduced copies of retained images, made as they are first drawn small.
+#[derive(Default)]
+struct Reduced {
+    /// Keyed by image id, width and height.
+    copies: BTreeMap<(u32, u32, u32), Arc<Pixmap>>,
+    bytes: usize,
+}
+
+impl Reduced {
+    fn forget(&mut self, id: u32) {
+        let bytes = &mut self.bytes;
+        self.copies.retain(|key, copy| {
+            let keep = key.0 != id;
+            if !keep {
+                *bytes -= copy.data().len();
+            }
+            keep
+        });
+    }
+}
+
+/// The pixels `DrawImage` samples from.
+pub(crate) enum Source<'a> {
+    Full(&'a Pixmap),
+    Reduced(Arc<Pixmap>),
+}
+
+impl std::ops::Deref for Source<'_> {
+    type Target = Pixmap;
+
+    fn deref(&self) -> &Pixmap {
+        match self {
+            Source::Full(pixmap) => pixmap,
+            Source::Reduced(pixmap) => pixmap,
+        }
+    }
+}
+
 /// Live images of one window. Ids start at 1 and are never reused.
 #[derive(Default)]
 pub struct ImageStore {
     next: u32,
     bytes: usize,
-    live: std::collections::BTreeMap<u32, Retained>,
+    live: BTreeMap<u32, Retained>,
+    /// Shares the `MAX_IMAGE_BYTES` budget with `bytes`, and gives way to it.
+    reduced: RefCell<Reduced>,
 }
 
 impl ImageStore {
@@ -35,6 +78,43 @@ impl ImageStore {
 
     pub fn get(&self, id: u32) -> Option<&Pixmap> {
         self.live.get(&id).map(|img| &img.pixmap)
+    }
+
+    /// Bytes held by live images and their reduced copies.
+    pub fn retained_bytes(&self) -> usize {
+        self.bytes + self.reduced.borrow().bytes
+    }
+
+    /// What to draw image `id` from at `w` x `h` device pixels. Bilinear sampling skips source
+    /// pixels below half size, so there the image is first area-averaged by halvings until the
+    /// remaining scale is at least one half on both axes.
+    pub(crate) fn source(&self, id: u32, w: f32, h: f32) -> Option<Source<'_>> {
+        let full = self.get(id)?;
+        let halved = |mut side: u32, target: f32| {
+            while target > 0.0 && side > 1 && target < side as f32 * 0.5 {
+                side = side.div_ceil(2);
+            }
+            side
+        };
+        let (rw, rh) = (halved(full.width(), w), halved(full.height(), h));
+        if (rw, rh) == (full.width(), full.height()) {
+            return Some(Source::Full(full));
+        }
+        let mut reduced = self.reduced.borrow_mut();
+        if let Some(copy) = reduced.copies.get(&(id, rw, rh)) {
+            return Some(Source::Reduced(copy.clone()));
+        }
+        let Some(copy) = area_reduce(full, rw, rh) else {
+            return Some(Source::Full(full));
+        };
+        let copy = Arc::new(copy);
+        let need = copy.data().len();
+        // A copy that does not fit is used once and dropped.
+        if self.bytes + reduced.bytes + need <= MAX_IMAGE_BYTES {
+            reduced.bytes += need;
+            reduced.copies.insert((id, rw, rh), copy.clone());
+        }
+        Some(Source::Reduced(copy))
     }
 
     pub fn stat(&self, data: &[u8]) -> ImageStat {
@@ -97,6 +177,7 @@ impl ImageStore {
         match self.live.remove(&id) {
             Some(img) => {
                 self.bytes -= img.pixmap.data().len();
+                self.reduced.get_mut().forget(id);
                 (true, 0)
             }
             None => (false, ENOENT),
@@ -134,11 +215,11 @@ impl ImageStore {
         }
         let mut target = self.live.remove(&id).expect("checked");
         let (w, h) = (target.pixmap.width(), target.pixmap.height());
-        renderer
-            .draw_onto(&mut target.pixmap, cmds, w, h, 1.0, self)
-            .ok_or(EINVAL)?;
+        let drawn = renderer.draw_onto(&mut target.pixmap, cmds, w, h, 1.0, self);
         self.live.insert(id, target);
-        Ok(())
+        // Its pixels changed, so its reduced copies are stale.
+        self.reduced.get_mut().forget(id);
+        drawn.ok_or(EINVAL)
     }
 
     /// `ENOENT` if any `DrawImage` names an image that is not live.
@@ -165,6 +246,10 @@ impl ImageStore {
         }
         if self.bytes.saturating_add(need) > MAX_IMAGE_BYTES {
             return (0, 0, 0, ENOBUFS);
+        }
+        let reduced = self.reduced.get_mut();
+        if self.bytes + reduced.bytes + need > MAX_IMAGE_BYTES {
+            *reduced = Reduced::default();
         }
         if self.next == 0 {
             self.next = 1;
@@ -299,6 +384,39 @@ fn decode_webp(data: &[u8], expect_w: u32, expect_h: u32) -> Option<Vec<u8>> {
         }
         Some(rgba)
     }
+}
+
+/// Averages the source area under each destination pixel. Channels are premultiplied, so
+/// transparent pixels add no color. Exact halving is a 2x2 box.
+fn area_reduce(src: &Pixmap, dw: u32, dh: u32) -> Option<Pixmap> {
+    let (sw, sh) = (u64::from(src.width()), u64::from(src.height()));
+    let mut out = Pixmap::new(dw, dh)?;
+    let (dw, dh) = (u64::from(dw), u64::from(dh));
+    let data = src.data();
+    // In units of 1/dw of a source pixel, destination pixel x covers [x * sw, (x + 1) * sw)
+    // and source pixel i covers [i * dw, (i + 1) * dw); likewise for y.
+    let covered = |d: u64, s_len: u64, d_len: u64| {
+        let (lo, hi) = (d * s_len, (d + 1) * s_len);
+        (lo / d_len..hi.div_ceil(d_len))
+            .map(move |i| (i, hi.min((i + 1) * d_len) - lo.max(i * d_len)))
+    };
+    let area = sw * sh;
+    for (i, px) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u64 % dw, i as u64 / dw);
+        let mut sum = [0u64; 4];
+        for (sy, wy) in covered(y, sh, dh) {
+            for (sx, wx) in covered(x, sw, dw) {
+                let at = ((sy * sw + sx) * 4) as usize;
+                for (total, &c) in sum.iter_mut().zip(&data[at..at + 4]) {
+                    *total += u64::from(c) * wx * wy;
+                }
+            }
+        }
+        for (out, total) in px.iter_mut().zip(sum) {
+            *out = ((total + area / 2) / area) as u8;
+        }
+    }
+    Some(out)
 }
 
 /// Triangle filter, matching a bilinear downscale closely enough for thumbnails.

@@ -157,6 +157,24 @@ impl FullscreenGate {
     }
 }
 
+/// What the app last heard about fullscreen, so every real change reaches it exactly once as
+/// [`UiEvent::FullscreenChanged`]: the app's own switch, the shell's exit chord, or the window
+/// system (for example, a window manager key).
+#[derive(Debug, Default)]
+pub struct FullscreenTracker {
+    told: bool,
+}
+
+impl FullscreenTracker {
+    /// The window is fullscreen (`now`) or not: the event to deliver if that is news.
+    pub fn observe(&mut self, now: bool) -> Option<UiEvent> {
+        (now != self.told).then(|| {
+            self.told = now;
+            UiEvent::FullscreenChanged { fullscreen: now }
+        })
+    }
+}
+
 /// Whether a key press is the shell's own way out of fullscreen: `Alt+F11` or `Super+Escape`.
 pub fn is_fullscreen_exit(key: &WinitKey, modifiers: ModifiersState) -> bool {
     match key {
@@ -324,6 +342,8 @@ pub fn window_title_for(title: &str, grants: Grants) -> String {
         (grants.fs_root, " fs_root"),
         (grants.clipboard, " clipboard"),
         (grants.trust, " trust"),
+        (grants.mono, " mono"),
+        (grants.args, " args"),
         (grants.fullscreen, " fullscreen"),
     ] {
         if granted {
@@ -493,6 +513,7 @@ struct Shell {
     modifiers: ModifiersState,
     /// The exit chord's key, until it is released: neither it nor its repeats reach the app.
     exit_key: Option<WinitKey>,
+    fullscreen_told: FullscreenTracker,
     close_deadline: Option<Instant>,
     outcome: Option<Result<(), String>>,
 }
@@ -538,7 +559,21 @@ impl Shell {
         }
     }
 
+    /// Tells the app if the window's fullscreen state is not what it last heard.
+    fn note_fullscreen(&mut self, now: bool) {
+        if let Some(event) = self.fullscreen_told.observe(now) {
+            self.shared.events.push(event);
+        }
+    }
+
     fn update_size(&mut self) {
+        if let Some(now) = self
+            .surface
+            .as_ref()
+            .map(|s| s.window.fullscreen().is_some())
+        {
+            self.note_fullscreen(now);
+        }
         let Some(size) = self.surface.as_ref().map(Surface::size) else {
             return;
         };
@@ -579,6 +614,7 @@ impl Shell {
         lock(&self.shared.mailbox).fullscreen.force_exit();
         surface.set_fullscreen(false);
         self.exit_key = Some(key.clone());
+        self.note_fullscreen(false);
         true
     }
 
@@ -601,6 +637,8 @@ impl ApplicationHandler<Wake> for Shell {
             Ok(surface) => {
                 let (w, h, scale) = surface.size();
                 *lock(&self.shared.size) = (w, h, scale);
+                // `--fullscreen`: the app learns it before its first frame.
+                self.note_fullscreen(self.start_fullscreen);
                 self.shared.events.push(UiEvent::RedrawRequested { w, h });
                 self.surface = Some(surface);
                 self.start_vm();
@@ -625,6 +663,9 @@ impl ApplicationHandler<Wake> for Shell {
                 }
                 if let (Some(enabled), Some(s)) = (fullscreen, &self.surface) {
                     s.set_fullscreen(enabled);
+                    // The window system confirms with a resize; tell the app now as well,
+                    // since some platforms report no size change (same monitor size).
+                    self.note_fullscreen(enabled);
                 }
                 if let Some((frame, fonts)) = frame {
                     self.frame = frame;
@@ -802,6 +843,7 @@ pub fn run(
         buttons: 0,
         modifiers: ModifiersState::empty(),
         exit_key: None,
+        fullscreen_told: FullscreenTracker::default(),
         close_deadline: None,
         outcome: None,
     };
@@ -811,4 +853,117 @@ pub fn run(
     shell
         .outcome
         .unwrap_or_else(|| Err("the window system stopped before the app returned".to_string()))
+}
+
+/// The frame of [`show_error_window`]: the app's title in bold, the error wrapped to the window.
+pub fn error_frame(title: &str, message: &str, (w, h): (i64, i64)) -> Vec<Cmd> {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect()
+    };
+    let width = (w - 40).clamp(40, i64::from(i32::MAX)) as i32;
+    vec![
+        Cmd::Clear { rgba: 0x1d2b_4dff },
+        Cmd::DrawText {
+            x: 20,
+            y: 18,
+            max_w: width,
+            font_id: binaric::bui::FONT_BOLD,
+            size_px: 18,
+            rgba: 0xf5b8_3dff,
+            text: format!("{} could not start", clean(title)),
+        },
+        Cmd::DrawText {
+            x: 20,
+            y: 56,
+            max_w: width,
+            font_id: binaric::bui::FONT_SANS,
+            size_px: 15,
+            rgba: 0xffff_ffff,
+            text: clean(message).chars().take(2000).collect(),
+        },
+        Cmd::DrawText {
+            x: 20,
+            y: (h - 32).clamp(80, 10_000) as i32,
+            max_w: width,
+            font_id: binaric::bui::FONT_SANS,
+            size_px: 13,
+            rgba: 0x9fb0_d0ff,
+            text: "Close this window, or press Enter or Escape.".to_string(),
+        },
+    ]
+}
+
+/// A window showing why a packed app could not start (#35). Returns when it is closed;
+/// an error if no window can be opened (no display).
+pub fn show_error_window(title: &str, message: &str) -> Result<(), String> {
+    struct ErrorWindow {
+        title: String,
+        message: String,
+        surface: Option<Surface>,
+        renderer: Renderer,
+        images: ImageStore,
+        failed: Option<String>,
+    }
+    impl ApplicationHandler for ErrorWindow {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.surface.is_some() {
+                return;
+            }
+            let title = format!("{} could not start", self.title);
+            match Surface::open(event_loop, &title, (560, 240), false) {
+                Ok(s) => self.surface = Some(s),
+                Err(e) => {
+                    self.failed = Some(e);
+                    event_loop.exit();
+                }
+            }
+        }
+
+        fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+            match event {
+                WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.state == ElementState::Pressed
+                        && matches!(
+                            event.logical_key,
+                            WinitKey::Named(NamedKey::Enter | NamedKey::Escape)
+                        ) =>
+                {
+                    event_loop.exit();
+                }
+                WindowEvent::Resized(_) => {
+                    if let Some(s) = &self.surface {
+                        s.window.request_redraw();
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let Some(s) = &mut self.surface {
+                        let (w, h, _) = s.size();
+                        let frame = error_frame(&self.title, &self.message, (w, h));
+                        if let Err(e) = s.draw(&mut self.renderer, &frame, &self.images) {
+                            self.failed = Some(e);
+                            event_loop.exit();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let event_loop = EventLoop::new().map_err(|e| format!("cannot open a window: {e}"))?;
+    let mut window = ErrorWindow {
+        title: title.to_string(),
+        message: message.to_string(),
+        surface: None,
+        renderer: Renderer::with_database(font_database(FontMode::System)),
+        images: ImageStore::default(),
+        failed: None,
+    };
+    event_loop
+        .run_app(&mut window)
+        .map_err(|e| format!("window system error: {e}"))?;
+    window.failed.map_or(Ok(()), Err)
 }

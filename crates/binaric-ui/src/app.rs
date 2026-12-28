@@ -1,8 +1,9 @@
 //! Loading, verifying and running a UI app. Verification is the `binaric` library's own:
 //! bundle decoding and trust (`Bundle::enforce_trust`) for `.bnr`, parse and check for
 //! `.sexpr`. This module adds the shell's grant policy: `(cap window)`, plus `(cap fs_root)`
-//! with `--fs-root`, `(cap clipboard)` with `--allow-clipboard`, and `(cap trust)` with
-//! `--allow-trust`. Keyless `crypto` (hashes and public-key verify) is allowed; crypto caps are not.
+//! with `--fs-root`, `(cap clipboard)` with `--allow-clipboard`, `(cap trust)` with
+//! `--allow-trust`, `(cap mono)` with `--allow-mono` and `(cap args)` with `--allow-args`.
+//! Keyless `crypto` (hashes and public-key verify) is allowed; crypto caps are not.
 
 use std::path::{Path, PathBuf};
 
@@ -17,8 +18,9 @@ use binaric::os_host::OsHost;
 use binaric::sexpr::{parse_program_with_debug_info, CallTargetResolver};
 use binaric::store::Store;
 use binaric::trust::TrustRing;
-use binaric::ui::{ClipboardHost, UiEvent, UiHost};
+use binaric::ui::{ClipboardHost, UiHost};
 
+use crate::events::ScriptEvent;
 use crate::render::{to_png, FontMode, MAX_CANVAS};
 use crate::{events, headless, live};
 
@@ -71,6 +73,23 @@ pub struct Grants {
     pub clipboard: bool,
     pub trust: bool,
     pub fullscreen: bool,
+    pub mono: bool,
+    pub args: bool,
+}
+
+/// The capabilities a launch offers beyond `(cap window)`. An app may take any subset.
+#[derive(Debug, Clone, Default)]
+pub struct Offer {
+    /// `--fs-root`: `(cap fs_root)` rooted here.
+    pub fs_root: Option<PathBuf>,
+    /// `--allow-clipboard`: `(cap clipboard)`.
+    pub clipboard: bool,
+    /// `--allow-trust` / `--trust-dir`: `(cap trust)` with this ring.
+    pub trust: Option<TrustRing>,
+    /// `--allow-mono`: `(cap mono)`, the monotonic clock (scripted under `--screenshot`).
+    pub mono: bool,
+    /// `--allow-args`: `(cap args)` with these arguments (those after `--`).
+    pub args: Option<Vec<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -112,6 +131,10 @@ pub struct App {
     clipboard: bool,
     /// `--allow-trust` / `--trust-dir` granted `(cap trust)`.
     trust: Option<TrustRing>,
+    /// `--allow-mono` granted `(cap mono)`.
+    mono: bool,
+    /// `--allow-args` granted `(cap args)` with these arguments.
+    args: Option<Vec<Vec<u8>>>,
     fullscreen: Fullscreen,
 }
 
@@ -119,17 +142,11 @@ impl App {
     /// Loads and verifies `path` and applies the grant policy. Nothing has run when this
     /// returns, and an app that wants more than a window is refused here.
     pub fn load(path: &Path, opts: &LoadOptions) -> Result<App, String> {
-        Self::load_granted(path, opts, None, false, None)
+        Self::load_granted(path, opts, Offer::default())
     }
 
-    /// As [`App::load`], granting `(cap fs_root)`, `(cap clipboard)`, and `(cap trust)` when asked.
-    pub fn load_granted(
-        path: &Path,
-        opts: &LoadOptions,
-        fs_root: Option<PathBuf>,
-        clipboard: bool,
-        trust: Option<TrustRing>,
-    ) -> Result<App, String> {
+    /// As [`App::load`], granting what `offer` offers.
+    pub fn load_granted(path: &Path, opts: &LoadOptions, offer: Offer) -> Result<App, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
         let loaded = if is_bundle_bytes(&raw) {
@@ -137,7 +154,7 @@ impl App {
         } else {
             load_sexpr(path, &raw, opts)?
         };
-        Self::grant(loaded, fs_root, clipboard, trust)
+        Self::grant(loaded, offer)
     }
 
     /// As [`App::load_granted`] for a `.bnr` already in memory, with its trusted keys decoded:
@@ -147,37 +164,33 @@ impl App {
         root: Option<&str>,
         require_signed: bool,
         trusted: &[TrustedPubKey],
-        fs_root: Option<PathBuf>,
-        clipboard: bool,
-        trust: Option<TrustRing>,
+        offer: Offer,
     ) -> Result<App, String> {
         let loaded = verify_bundle(raw, root, trusted, require_signed)?;
-        Self::grant(loaded, fs_root, clipboard, trust)
+        Self::grant(loaded, offer)
     }
 
-    fn grant(
-        (program, resolver, imports): Loaded,
-        fs_root: Option<PathBuf>,
-        clipboard: bool,
-        trust: Option<TrustRing>,
-    ) -> Result<App, String> {
+    fn grant((program, resolver, imports): Loaded, offer: Offer) -> Result<App, String> {
         let effects = imports.effects.union(program.program.declared_effects);
-        check_grants(
-            &program,
-            &imports.entry_caps,
-            effects,
-            fs_root.is_some(),
-            clipboard,
-            trust.is_some(),
-        )?;
+        let granted = Grants {
+            fs_root: offer.fs_root.is_some(),
+            clipboard: offer.clipboard,
+            trust: offer.trust.is_some(),
+            fullscreen: false,
+            mono: offer.mono,
+            args: offer.args.is_some(),
+        };
+        check_grants(&program, &imports.entry_caps, effects, granted)?;
         Ok(App {
             program,
             resolver,
             effects,
             entry_caps: imports.entry_caps,
-            fs_root,
-            clipboard,
-            trust,
+            fs_root: offer.fs_root,
+            clipboard: offer.clipboard,
+            trust: offer.trust,
+            mono: offer.mono,
+            args: offer.args,
             fullscreen: Fullscreen::Denied,
         })
     }
@@ -202,6 +215,8 @@ impl App {
             clipboard: self.clipboard,
             trust: self.trust.is_some(),
             fullscreen: self.fullscreen != Fullscreen::Denied,
+            mono: self.mono,
+            args: self.args.is_some(),
         }
     }
 
@@ -236,7 +251,7 @@ impl App {
         eprintln!("{}", self.banner());
         match launch.screenshot {
             Some(out) => {
-                let pixmap = headless::screenshot(
+                let shot = headless::screenshot(
                     &self,
                     launch.engine,
                     launch.fuel.unwrap_or(headless::DEFAULT_FUEL),
@@ -244,8 +259,19 @@ impl App {
                     launch.script,
                     FontMode::System,
                     launch.clipboard,
+                    headless::Record {
+                        trace: launch.trace.is_some(),
+                        frames: launch.frames,
+                    },
                 )?;
-                std::fs::write(&out, to_png(&pixmap)?)
+                if let (Some(path), Some(trace)) = (&launch.trace, &shot.trace) {
+                    let mut text = serde_json::to_string_pretty(trace)
+                        .map_err(|e| format!("cannot encode the trace: {e}"))?;
+                    text.push('\n');
+                    std::fs::write(path, text)
+                        .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+                }
+                std::fs::write(&out, to_png(&shot.pixmap)?)
                     .map_err(|e| format!("failed to write '{}': {e}", out.display()))
             }
             None => live::run(
@@ -277,6 +303,9 @@ impl App {
         if let Some(ring) = &self.trust {
             host = host.with_trust(ring.clone());
         }
+        if let Some(argv) = &self.args {
+            host = host.with_args(argv.iter().cloned());
+        }
         let params = &self
             .program
             .program
@@ -296,6 +325,12 @@ impl App {
                 }
                 Type::Cap(ResourceId::Trust) if self.trust.is_some() => {
                     args.push(HostArg::Cap(ResourceId::Trust));
+                }
+                Type::Cap(ResourceId::Mono) if self.mono => {
+                    args.push(HostArg::Cap(ResourceId::Mono));
+                }
+                Type::Cap(ResourceId::Args) if self.args.is_some() => {
+                    args.push(HostArg::Cap(ResourceId::Args));
                 }
                 other => {
                     return Err(format!(
@@ -330,18 +365,22 @@ pub struct Launch {
     pub size: (u32, u32),
     pub screenshot: Option<PathBuf>,
     /// Scripted events of a screenshot run, from [`read_script`].
-    pub script: Vec<UiEvent>,
+    pub script: Vec<ScriptEvent>,
     /// Initial clipboard text of a screenshot run.
     pub clipboard: Option<String>,
+    /// `--trace`: write the screenshot run's trace here.
+    pub trace: Option<PathBuf>,
+    /// `--frames`: write every presented frame of a screenshot run into this directory.
+    pub frames: Option<PathBuf>,
 }
 
 /// The `--events` file, or the default script without one.
-pub fn read_script(path: Option<&Path>) -> Result<Vec<UiEvent>, String> {
+pub fn read_script(path: Option<&Path>) -> Result<Vec<ScriptEvent>, String> {
     match path {
         Some(path) => {
             let json = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-            events::parse_events(&json)
+            events::parse_script(&json)
         }
         None => Ok(headless::default_events()),
     }
@@ -391,16 +430,24 @@ fn check_grants(
     program: &CommittedProgram,
     entry_caps: &[String],
     effects: EffectMask,
-    fs_root: bool,
-    clipboard: bool,
-    trust: bool,
+    granted: Grants,
 ) -> Result<(), String> {
-    let policy = "binaric-ui grants (cap window), plus (cap fs_root), (cap clipboard) and (cap trust) when those flags are passed";
+    let Grants {
+        fs_root,
+        clipboard,
+        trust,
+        mono,
+        args: argv,
+        ..
+    } = granted;
+    let policy = "binaric-ui grants (cap window), plus (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args) when those flags are passed";
     let allowed = |cap: &str| {
         cap == "window"
             || (fs_root && cap == "fs_root")
             || (clipboard && cap == "clipboard")
             || (trust && cap == "trust")
+            || (mono && cap == "mono")
+            || (argv && cap == "args")
     };
     let crypto_cap = |cap: &str| cap == "key_rng" || cap == "keystore" || cap.starts_with("key:");
     let extra_caps: Vec<String> = entry_caps
@@ -415,6 +462,8 @@ fn check_grants(
         ));
     }
     let has_crypto_cap = entry_caps.iter().any(|c| crypto_cap(c));
+    // `mono_now_ns` is a `clock` effect and `args_*` an `io` one; neither reaches anything
+    // else without a capability the shell does not grant.
     let extra_effects: Vec<&str> = effect_names(effects)
         .into_iter()
         .filter(|name| {
@@ -422,6 +471,8 @@ fn check_grants(
                 && !(fs_root && *name == "fs")
                 && !(clipboard && *name == "clipboard")
                 && !(trust && *name == "trust")
+                && !(mono && *name == "clock")
+                && !(argv && *name == "io")
                 && !(*name == "crypto" && !has_crypto_cap)
         })
         .collect();
@@ -446,17 +497,20 @@ fn check_grants(
     let roots = count(ResourceId::FsRoot);
     let clips = count(ResourceId::Clipboard);
     let trusts = count(ResourceId::Trust);
-    let ok_shape = windows <= 1
-        && roots <= 1
-        && clips <= 1
-        && trusts <= 1
-        && args.len() == windows + roots + clips + trusts
+    let monos = count(ResourceId::Mono);
+    let argses = count(ResourceId::Args);
+    let ok_shape = [windows, roots, clips, trusts, monos, argses]
+        .iter()
+        .all(|n| *n <= 1)
+        && args.len() == windows + roots + clips + trusts + monos + argses
         && (roots == 0 || fs_root)
         && (clips == 0 || clipboard)
-        && (trusts == 0 || trust);
+        && (trusts == 0 || trust)
+        && (monos == 0 || mono)
+        && (argses == 0 || argv);
     if !ok_shape {
         return Err(format!(
-            "not a UI app: the entry may take (cap window), (cap fs_root), (cap clipboard) and (cap trust), it takes {} argument(s)",
+            "not a UI app: the entry may take (cap window), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args), it takes {} argument(s)",
             args.len()
         ));
     }

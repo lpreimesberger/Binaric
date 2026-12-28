@@ -6,11 +6,11 @@ use std::process;
 
 use binaric_ui::app::{
     load_trust_ring, parse_fuel, parse_side, read_script, App, Engine, Fullscreen, Launch,
-    LoadOptions,
+    LoadOptions, Offer,
 };
 use binaric_ui::pack;
 
-const USAGE: &str = "usage: binaric-ui run <app.bnr|app.sexpr> [options]
+const USAGE: &str = "usage: binaric-ui run <app.bnr|app.sexpr> [options] [-- <app args>...]
        binaric-ui pack <app.bnr> -o <output> [options]   (see binaric-ui pack --help)
 
 options:
@@ -25,15 +25,20 @@ options:
   --require-signed         Reject unsigned or unverified bundles (.bnr only)
   --screenshot <out.png>   Run without a display and write the last presented frame
   --events <events.json>   Scripted window events (with --screenshot)
+  --trace <out.json>       Record polls, events, frames, titles, fullscreen, image and font
+                           loads as JSON (with --screenshot)
+  --frames <dir>           Write every presented frame as frame_0001.png, ... (with --screenshot)
   --fs-root <dir>          Grant (cap fs_root) rooted at this directory
   --allow-clipboard        Grant (cap clipboard)
   --clipboard <text>       Initial headless clipboard text (with --screenshot and --allow-clipboard)
   --allow-trust            Grant (cap trust) loaded from the default user trust directory
   --trust-dir <dir>        Grant (cap trust) loaded from this directory (implies --allow-trust)
+  --allow-mono             Grant (cap mono); with --screenshot the clock is scripted (delay_ms)
+  --allow-args             Grant (cap args): the arguments after --
   --fullscreen             Start fullscreen and let the app switch (not with --screenshot)
   --allow-fullscreen       Start windowed and let the app switch to fullscreen
 
-The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard). --allow-trust or --trust-dir grants (cap trust). Keyless crypto (hashes and signature verify) needs no extra flag. Alt+F11 or Super+Escape always leaves fullscreen.";
+The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard). --allow-trust or --trust-dir grants (cap trust). --allow-mono grants (cap mono). --allow-args grants (cap args). Keyless crypto (hashes and signature verify) needs no extra flag. Alt+F11 or Super+Escape always leaves fullscreen.";
 
 struct RunArgs {
     app: PathBuf,
@@ -50,6 +55,12 @@ struct RunArgs {
     allow_trust: bool,
     trust_dir: Option<PathBuf>,
     fullscreen: Fullscreen,
+    trace: Option<PathBuf>,
+    frames: Option<PathBuf>,
+    allow_mono: bool,
+    allow_args: bool,
+    /// Everything after `--`.
+    app_args: Vec<Vec<u8>>,
 }
 
 fn main() {
@@ -109,10 +120,19 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         allow_trust: false,
         trust_dir: None,
         fullscreen: Fullscreen::Denied,
+        trace: None,
+        frames: None,
+        allow_mono: false,
+        allow_args: false,
+        app_args: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let flag = arg.to_str().unwrap_or_default();
+        if flag == "--" {
+            out.app_args = it.by_ref().map(|a| a.as_encoded_bytes().to_vec()).collect();
+            break;
+        }
         if !flag.starts_with("--") {
             if app.replace(PathBuf::from(arg)).is_some() {
                 return Err(format!("unexpected argument '{}'", arg.to_string_lossy()));
@@ -129,6 +149,14 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         }
         if flag == "--allow-trust" {
             out.allow_trust = true;
+            continue;
+        }
+        if flag == "--allow-mono" {
+            out.allow_mono = true;
+            continue;
+        }
+        if flag == "--allow-args" {
+            out.allow_args = true;
             continue;
         }
         if flag == "--fullscreen" {
@@ -156,6 +184,8 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 | "--fs-root"
                 | "--clipboard"
                 | "--trust-dir"
+                | "--trace"
+                | "--frames"
         ) {
             return Err(format!("unknown option '{flag}'\n\n{USAGE}"));
         }
@@ -179,6 +209,8 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             "--events" => out.events = Some(PathBuf::from(value)),
             "--fs-root" => out.fs_root = Some(PathBuf::from(value)),
             "--clipboard" => out.clipboard = Some(text()?.to_string()),
+            "--trace" => out.trace = Some(PathBuf::from(value)),
+            "--frames" => out.frames = Some(PathBuf::from(value)),
             "--trust-dir" => {
                 out.trust_dir = Some(PathBuf::from(value));
                 out.allow_trust = true;
@@ -202,6 +234,12 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             "--fullscreen needs a display and cannot be combined with --screenshot (use --allow-fullscreen to let the app call ui_set_fullscreen headless)"
                 .to_string(),
         );
+    }
+    if (out.trace.is_some() || out.frames.is_some()) && out.screenshot.is_none() {
+        return Err("--trace and --frames apply only with --screenshot".to_string());
+    }
+    if !out.app_args.is_empty() && !out.allow_args {
+        return Err("arguments after -- need --allow-args (which grants (cap args))".to_string());
     }
     if out.clipboard.is_some() && (!out.allow_clipboard || out.screenshot.is_none()) {
         return Err("--clipboard applies only with --screenshot and --allow-clipboard".to_string());
@@ -227,9 +265,13 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
     let app = App::load_granted(
         &args.app,
         &args.load,
-        args.fs_root.clone(),
-        args.allow_clipboard,
-        trust,
+        Offer {
+            fs_root: args.fs_root.clone(),
+            clipboard: args.allow_clipboard,
+            trust,
+            mono: args.allow_mono,
+            args: args.allow_args.then_some(args.app_args),
+        },
     )?
     .with_fullscreen(args.fullscreen);
     let title = args.title.unwrap_or_else(|| {
@@ -247,5 +289,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         screenshot: args.screenshot,
         script,
         clipboard: args.clipboard,
+        trace: args.trace,
+        frames: args.frames,
     })
 }

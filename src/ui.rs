@@ -37,6 +37,9 @@ pub const EVENT_KEY_DOWN: i64 = 7;
 pub const EVENT_KEY_UP: i64 = 8;
 pub const EVENT_TEXT_INPUT: i64 = 9;
 pub const EVENT_REDRAW_REQUESTED: i64 = 10;
+/// The window entered or left fullscreen, by the app's request, the shell's exit chord or the
+/// window system: `a` is `1` when it is now fullscreen, else `0`.
+pub const EVENT_FULLSCREEN_CHANGED: i64 = 11;
 
 /// Modifier bits of the key, text and scroll events.
 pub const MOD_SHIFT: i64 = 1;
@@ -245,6 +248,10 @@ pub enum UiEvent {
         w: i64,
         h: i64,
     },
+    /// The window is now fullscreen (`true`) or windowed (`false`).
+    FullscreenChanged {
+        fullscreen: bool,
+    },
 }
 
 impl UiEvent {
@@ -279,6 +286,13 @@ impl UiEvent {
             }
             UiEvent::TextInput { text, modifiers } => (EVENT_TEXT_INPUT, 0, modifiers, 0, text),
             UiEvent::RedrawRequested { w, h } => (EVENT_REDRAW_REQUESTED, w, h, 0, none()),
+            UiEvent::FullscreenChanged { fullscreen } => (
+                EVENT_FULLSCREEN_CHANGED,
+                i64::from(fullscreen),
+                0,
+                0,
+                none(),
+            ),
         }
     }
 }
@@ -348,6 +362,16 @@ pub trait UiHost {
     /// `1..=MAX_POLL_TIMEOUT_MS`. A backend whose window is gone returns
     /// [`UiEvent::CloseRequested`] on every call.
     fn poll_event(&mut self, timeout_ms: i64) -> UiEvent;
+    /// A replacement for the host's monotonic clock (`mono_now_ns` on `(cap mono)`), for a
+    /// scripted window whose runs must be repeatable. `None` (the default) keeps the real clock.
+    fn mono_now_ns(&mut self) -> Option<i64> {
+        None
+    }
+}
+
+/// Hex BLAKE3 of `bytes`, e.g. to identify a presented frame's pixels in a trace.
+pub fn blake3_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 /// Any negative timeout blocks (`-1`); positive ones are capped at [`MAX_POLL_TIMEOUT_MS`].

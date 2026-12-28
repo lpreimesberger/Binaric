@@ -88,6 +88,22 @@ def describe(p):
     return f"{p.get('format')} {p.get('name')} {p.get('version')} [{arch}] {p.get('filename')} {mib}"
 
 
+def report_usage(owner, key):
+    """Prints the workspace quota and each repository's size (best effort)."""
+    try:
+        quota, _ = request("GET", f"{API}/quota/{owner}/", key)
+        print(f"quota for {owner}: {json.dumps(quota.get('usage', quota), sort_keys=True)}")
+    except (urllib.error.URLError, ValueError, AttributeError) as e:
+        print(f"quota for {owner}: unavailable ({e})")
+    try:
+        repos, _ = request("GET", f"{API}/repos/{owner}/?page_size=100", key)
+        for r in repos or []:
+            print(f"  repo {r.get('slug')}: {r.get('size_str') or r.get('size')} "
+                  f"in {r.get('package_count')} packages")
+    except (urllib.error.URLError, ValueError) as e:
+        print(f"repos of {owner}: unavailable ({e})")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("repo", help="OWNER/REPO, e.g. caprica-llc/binaric")
@@ -101,6 +117,8 @@ def main():
         print("error: CLOUDSMITH_API_KEY is not set", file=sys.stderr)
         return 1
 
+    if args.dry_run:
+        report_usage(args.repo.split("/")[0], key)
     packages = list_packages(args.repo, key)
     kept, doomed = plan(packages, args.keep)
     print(f"{args.repo}: {len(packages)} files, keeping {len(kept)}, "

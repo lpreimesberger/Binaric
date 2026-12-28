@@ -370,7 +370,9 @@ or the product of the sides exceeds 64_000_000. A corrupt image is `EINVAL` (22)
 
 If `max_w > 0` or `max_h > 0`, the image is downscaled proportionally to fit every positive
 bound. It is never upscaled. A bound that is not positive is ignored. The stored size is also
-fitted inside 4096×4096. The retained pixmap is premultiplied RGBA8 on the window shell.
+fitted inside 4096×4096. Below half size on either axis the shell averages every source pixel
+(colors weighted by alpha, so transparent pixels add none); at half size and above it uses a
+triangle (bilinear-like) filter. The retained pixmap is premultiplied RGBA8 on the window shell.
 
 `ui_image_create` allocates `w`×`h` with `1 <= w <= 4096` and `1 <= h <= 4096`, filled with
 `rgba` (`0xRRGGBBAA`, the low 32 bits). Out-of-range sizes return `(0, 22)`.

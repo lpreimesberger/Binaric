@@ -393,13 +393,6 @@ fn area_reduce(src: &Pixmap, dw: u32, dh: u32) -> Option<Pixmap> {
     let mut out = Pixmap::new(dw, dh)?;
     let (dw, dh) = (u64::from(dw), u64::from(dh));
     let data = src.data();
-    // In units of 1/dw of a source pixel, destination pixel x covers [x * sw, (x + 1) * sw)
-    // and source pixel i covers [i * dw, (i + 1) * dw); likewise for y.
-    let covered = |d: u64, s_len: u64, d_len: u64| {
-        let (lo, hi) = (d * s_len, (d + 1) * s_len);
-        (lo / d_len..hi.div_ceil(d_len))
-            .map(move |i| (i, hi.min((i + 1) * d_len) - lo.max(i * d_len)))
-    };
     let area = sw * sh;
     for (i, px) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i as u64 % dw, i as u64 / dw);
@@ -419,8 +412,55 @@ fn area_reduce(src: &Pixmap, dw: u32, dh: u32) -> Option<Pixmap> {
     Some(out)
 }
 
-/// Triangle filter, matching a bilinear downscale closely enough for thumbnails.
+/// The source pixels under destination pixel `d` along one axis, with their overlap in units
+/// of `1 / d_len` of a source pixel: destination `d` covers `[d * s_len, (d + 1) * s_len)` and
+/// source `i` covers `[i * d_len, (i + 1) * d_len)`.
+fn covered(d: u64, s_len: u64, d_len: u64) -> impl Iterator<Item = (u64, u64)> {
+    let (lo, hi) = (d * s_len, (d + 1) * s_len);
+    (lo / d_len..hi.div_ceil(d_len)).map(move |i| (i, hi.min((i + 1) * d_len) - lo.max(i * d_len)))
+}
+
+/// Shrinks straight-alpha RGBA for `ui_image_load`. Below half size on either axis every
+/// source pixel counts (area averaging, colors weighted by alpha so transparent pixels add
+/// none), so fine detail averages instead of aliasing; at half size and above it is the
+/// triangle filter it always was.
 fn downscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if dw * 2 < sw || dh * 2 < sh {
+        area_downscale(src, sw, sh, dw, dh)
+    } else {
+        triangle_downscale(src, sw, sh, dw, dh)
+    }
+}
+
+fn area_downscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (u64::from(sw), u64::from(sh), u64::from(dw), u64::from(dh));
+    let area = sw * sh;
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u64 % dw, i as u64 / dw);
+        let (mut rgb, mut alpha) = ([0u64; 3], 0u64);
+        for (sy, wy) in covered(y, sh, dh) {
+            for (sx, wx) in covered(x, sw, dw) {
+                let at = ((sy * sw + sx) * 4) as usize;
+                let weight = wx * wy * u64::from(src[at + 3]);
+                for (total, &c) in rgb.iter_mut().zip(&src[at..at + 3]) {
+                    *total += u64::from(c) * weight;
+                }
+                alpha += weight;
+            }
+        }
+        for (out, total) in px.iter_mut().zip(rgb) {
+            // Fully transparent: the color stays 0.
+            *out = (total + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+        }
+        // `alpha` sums alpha * overlap; the overlaps of one destination pixel sum to `area`.
+        px[3] = ((alpha + area / 2) / area) as u8;
+    }
+    out
+}
+
+/// Triangle filter, matching a bilinear downscale closely enough for thumbnails.
+fn triangle_downscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     let mut out = vec![0u8; dw as usize * dh as usize * 4];
     for y in 0..dh {
         let fy = (f64::from(y) + 0.5) * f64::from(sh) / f64::from(dh) - 0.5;

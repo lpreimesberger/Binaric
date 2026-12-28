@@ -191,3 +191,53 @@ fn reduced_copies_share_the_image_budget() {
     assert_eq!(err, 0);
     assert_eq!(store.retained_bytes(), 60 << 20);
 }
+
+/// Decodes `ui_image_encode_png` output to straight RGBA.
+fn decode_png(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    (info.width, info.height, buf)
+}
+
+#[test]
+fn image_load_shrinking_far_averages_fine_detail() {
+    // 2 px stripes loaded at 15/64 of their size. A 4-tap filter lands on two whites or two
+    // blacks depending on the phase (moire); averaging every source pixel stays grey.
+    let (w, h) = (64u32, 64u32);
+    let mut rgba = Vec::new();
+    for _y in 0..h {
+        for x in 0..w {
+            let v = if (x / 2) % 2 == 0 { 255 } else { 0 };
+            rgba.extend([v, v, v, 255]);
+        }
+    }
+    let mut store = ImageStore::default();
+    let (id, lw, lh, err) = store.load(&png_rgba(w, h, &rgba), 15, 15);
+    assert_eq!((lw, lh, err), (15, 15, 0));
+    let (ok, png, _) = store.encode_png(id);
+    assert!(ok);
+    let (_, _, px) = decode_png(&png);
+    for p in px.as_chunks::<4>().0 {
+        assert!((104..=151).contains(&p[0]), "not an even grey: {p:?}");
+        assert_eq!((p[0], p[0], 255), (p[1], p[2], p[3]));
+    }
+}
+
+#[test]
+fn image_load_shrinking_ignores_the_color_of_transparent_pixels() {
+    // Opaque white beside fully transparent red, 4x1 down to 1x1.
+    let rgba = [
+        255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0,
+    ];
+    let mut store = ImageStore::default();
+    let (id, lw, lh, err) = store.load(&png_rgba(4, 1, &rgba), 1, 1);
+    assert_eq!((lw, lh, err), (1, 1, 0));
+    let (_, png, _) = store.encode_png(id);
+    let (_, _, px) = decode_png(&png);
+    assert_eq!(&px[..3], &[255, 255, 255], "transparent red bled in");
+    assert!((127..=128).contains(&px[3]), "{px:?}");
+}

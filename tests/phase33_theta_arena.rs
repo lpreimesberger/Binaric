@@ -200,6 +200,7 @@ fn expected_cli_stdout_lines(stdout_lines: &[String], results: &[HostResult]) ->
 /// Reads `(VmHWM_bytes, is_zombie)` for `pid` from `/proc/<pid>/status`. `VmHWM` (peak
 /// resident set) is only present while the process is *alive*; once it exits and becomes a
 /// zombie the kernel drops the memory accounting fields, so we must sample before reaping.
+#[cfg(not(windows))]
 fn read_proc_status(pid: u32) -> Option<(Option<u64>, bool)> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let mut vmhwm = None;
@@ -214,6 +215,34 @@ fn read_proc_status(pid: u32) -> Option<(Option<u64>, bool)> {
         }
     }
     Some((vmhwm, is_zombie))
+}
+
+/// Peak working set of `child`. Windows keeps it until the process handle is closed.
+#[cfg(windows)]
+fn peak_working_set(child: &std::process::Child) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Counters {
+        cb: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        rest: [usize; 7],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetProcessMemoryInfo(h: *mut std::ffi::c_void, out: *mut Counters, cb: u32) -> i32;
+    }
+    let cb = std::mem::size_of::<Counters>() as u32;
+    let mut c = Counters {
+        cb,
+        page_faults: 0,
+        peak_working_set: 0,
+        rest: [0; 7],
+    };
+    // SAFETY: `child` owns the handle, and `c` is as large as `cb` says.
+    let ok = unsafe { K32GetProcessMemoryInfo(child.as_raw_handle().cast(), &mut c, cb) };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    c.peak_working_set as u64
 }
 
 fn big_bytes(len: usize) -> String {
@@ -236,9 +265,10 @@ fn run_and_peak_rss(bin: &Path, args: &[&str]) -> (u64, Vec<u8>, Vec<u8>) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn native ELF");
-    let pid = child.id();
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut peak: u64 = 0;
-    while let Some((vmhwm, is_zombie)) = read_proc_status(pid) {
+    #[cfg(not(windows))]
+    while let Some((vmhwm, is_zombie)) = read_proc_status(child.id()) {
         if let Some(v) = vmhwm {
             peak = peak.max(v);
         }
@@ -256,6 +286,8 @@ fn run_and_peak_rss(bin: &Path, args: &[&str]) -> (u64, Vec<u8>, Vec<u8>) {
         se.read_to_end(&mut stderr).expect("read native stderr");
     }
     let status = child.wait().expect("reap native ELF");
+    #[cfg(windows)]
+    let peak = peak.max(peak_working_set(&child));
     assert!(
         status.success(),
         "native ELF exited non-zero:\nstderr: {}",

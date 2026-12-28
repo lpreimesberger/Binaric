@@ -47,6 +47,8 @@ pub enum StoreError {
         "store is layout v1 (has manifest.json); run `binaric store upgrade-layout` to convert"
     )]
     AlreadyV1,
+    #[error("the name '{0}' is reserved by Windows and cannot be stored here; use another name")]
+    ReservedName(String),
     #[error("names '{0}' and '{1}' map to the same filename (case-insensitive)")]
     NameCollision(String, String),
     #[error("encoded name for '{0}' is too long ({1} bytes)")]
@@ -626,8 +628,15 @@ impl Store {
 
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<(), StoreError> {
         let layout = self.layout();
-        if layout == Layout::V2 {
+        // Layout v1 names only its history files after names, which still collide where the
+        // filesystem ignores case.
+        if layout == Layout::V2 || cfg!(any(windows, target_os = "macos")) {
             check_names_encodings(manifest.names.keys().map(String::as_str))?;
+        }
+        if cfg!(windows) {
+            if let Some(name) = manifest.names.keys().find(|n| is_windows_device_name(n)) {
+                return Err(StoreError::ReservedName(name.clone()));
+            }
         }
 
         let hist_dir = self.history_dir();
@@ -1239,6 +1248,19 @@ pub(crate) fn encode_history_name(name: &str) -> String {
         }
     }
     out
+}
+
+/// Names Windows opens as devices, with any extension: `con.ref` is the console.
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    match stem.as_str() {
+        "con" | "prn" | "aux" | "nul" => true,
+        s => {
+            s.len() == 4
+                && (s.starts_with("com") || s.starts_with("lpt"))
+                && matches!(s.as_bytes()[3], b'1'..=b'9')
+        }
+    }
 }
 
 /// Validate a set of names before they become `names/<encoded>.ref` / `history/<encoded>.log`

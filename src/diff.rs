@@ -167,6 +167,12 @@ pub fn snapshot_from_git_ref(
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("invalid git ref '{rev}'"));
     }
+    // Paths inside Git's tree always use `/`.
+    let store_prefix = if cfg!(windows) {
+        store_prefix.replace('\\', "/")
+    } else {
+        store_prefix.to_string()
+    };
     let store_prefix = store_prefix.trim_end_matches('/');
     if store_prefix.is_empty() || store_prefix.starts_with('-') {
         return Err(format!("invalid git store path '{store_prefix}'"));

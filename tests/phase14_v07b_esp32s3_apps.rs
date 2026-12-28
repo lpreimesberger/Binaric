@@ -796,7 +796,13 @@ fn esp32s3_piano_policy_and_board() {
     let text = std::fs::read_to_string(root.join("devices/policies/fnk0104-piano.policy.json"))
         .unwrap()
         .replace("\"touch:0\"", "\"touch:1\"")
-        .replace("../boards/", &format!("{}/devices/boards/", root.display()));
+        .replace(
+            "../boards/",
+            &format!(
+                "{}/devices/boards/",
+                root.display().to_string().replace('\\', "/")
+            ),
+        );
     std::fs::write(&bad, text).unwrap();
     let err = DevicePolicy::load(&bad).unwrap_err().to_string();
     assert!(

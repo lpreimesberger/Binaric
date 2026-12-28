@@ -3399,6 +3399,9 @@ pub fn create_file_slot(path: &str, alg: &str) -> Result<(), String> {
     let mut f = opts
         .open(path)
         .map_err(|e| format!("cannot create '{path}': {e}"))?;
+    #[cfg(windows)]
+    crate::os_private::restrict_to_user(std::path::Path::new(path))
+        .map_err(|e| format!("cannot protect '{path}': {e}"))?;
     f.write_all(hex.as_bytes())
         .map_err(|e| format!("cannot write '{path}': {e}"))
 }

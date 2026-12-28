@@ -75,6 +75,7 @@ fn binaric_zip_package() {
 
     let cases = fs::read_to_string(work.join("fixtures/cases.tsv")).expect("cases");
     let mut ran = 0;
+    let mut too_long = 0;
     for line in cases.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
         let [id, _mode, root, args, expected] = fields[..] else {
@@ -107,6 +108,12 @@ fn binaric_zip_package() {
             "2000000",
         ];
         argv.extend(args.iter().map(String::as_str));
+        // CreateProcess takes at most 32767 characters.
+        if cfg!(windows) && argv.iter().map(|a| a.len() + 3).sum::<usize>() > 32_000 {
+            eprintln!("{id}: arguments too long for a Windows command line; skipping");
+            too_long += 1;
+            continue;
+        }
         let stdout = binaric(&work, &argv);
         let got = stdout.trim_end();
         if let Some(digest) = expected.strip_prefix("sha256:") {
@@ -121,6 +128,7 @@ fn binaric_zip_package() {
         }
         ran += 1;
     }
-    assert!(ran >= 60, "only {ran} cases ran");
+    assert!(ran + too_long >= 60, "only {ran} cases ran");
+    assert!(too_long <= 10, "{too_long} cases skipped");
     let _ = fs::remove_dir_all(&work);
 }

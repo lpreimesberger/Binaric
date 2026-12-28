@@ -1,3 +1,18 @@
+# LF everywhere, also on Windows: sources are embedded, hashed and compared byte for byte.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Never touched, whatever their bytes look like.
+*.birc binary
+*.bin binary
+*.bpk binary
+*.zip binary
+*.png binary
+*.ico binary
+*.ttf binary
+*.pub binary
+
 examples/dogfood/.binaric/objects/*.bin -text diff=binaric
 *.bnr -text diff=binaric
 examples/dogfood/.binaric/names/*.ref text eol=lf

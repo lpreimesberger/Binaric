@@ -368,7 +368,7 @@ fn errno_of(e: &io::Error) -> i64 {
             if e.get_ref().is_some_and(|i| i.is::<rustls::Error>()) {
                 EPROTO
             } else {
-                e.raw_os_error().map_or(EIO, i64::from)
+                crate::os_errno::os_errno(e).unwrap_or(EIO)
             }
         }
     }

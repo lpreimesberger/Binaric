@@ -954,7 +954,11 @@ pub fn write_keypair_files_with(
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&sk_path, sk_json.as_bytes())?;
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&sk_path)?;
+        #[cfg(windows)]
+        binaric_crypto_rt::os_private::restrict_to_user(&sk_path)?;
+        f.write_all(sk_json.as_bytes())?;
     }
     std::fs::write(&pk_path, pk_json)?;
     Ok((sk_file, pk_file))

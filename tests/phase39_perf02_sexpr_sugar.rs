@@ -313,12 +313,14 @@ fn nested_effectful_linear_or_multi_output_forms_are_rejected() {
         ),
         (
             "call",
-            "(program [] ((%x i64)) -> (i64)\n  (%r (prim add 1 (call #0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef [] (i64) -> (i64) %x)))\n  (results %r))",
+            // Pure single-output calls may nest (#28); an effectful one still may not.
+            "(program [io] ((%x i64)) -> (i64)\n  (%r (prim add 1 (call #0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef [io] (i64) -> (i64) %x)))\n  (results %r))",
             "`call`",
         ),
         (
             "if",
-            "(program [] ((%c bool)) -> (i64)\n  (%r (prim add 1 (if %c (then (results 1)) (else (results 2)))))\n  (results %r))",
+            // A pure single-output `if` may nest (#28); one with two outputs still may not.
+            "(program [] ((%c bool)) -> (i64)\n  (%r (prim add 1 (if %c (then (results 1 2)) (else (results 3 4)))))\n  (results %r))",
             "`if`",
         ),
         (

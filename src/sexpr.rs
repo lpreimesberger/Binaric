@@ -1206,6 +1206,7 @@ enum RegionCtx {
     Program,
     IfThen,
     IfElse,
+    CondClause(usize),
     GammaBranch(bool),
     ThetaBody { state_count: usize },
     MatchArm(usize),
@@ -1218,6 +1219,7 @@ impl RegionCtx {
             RegionCtx::Program => "program body".to_string(),
             RegionCtx::IfThen => "if then branch".to_string(),
             RegionCtx::IfElse => "if else branch".to_string(),
+            RegionCtx::CondClause(idx) => format!("cond clause {idx}"),
             RegionCtx::GammaBranch(false) => "gamma false branch".to_string(),
             RegionCtx::GammaBranch(true) => "gamma true branch".to_string(),
             RegionCtx::ThetaBody { .. } => "theta body".to_string(),
@@ -1242,6 +1244,8 @@ struct Parser<'a> {
     /// Synthetic nodes (inline literals / nested pure exprs) awaiting insertion into the current
     /// region before the statement that consumes them.
     pending_synth: Vec<NodeId>,
+    /// `(define NAME literal)` constants of the program file, substituted in value positions.
+    defines: BTreeMap<String, Lit>,
 }
 
 impl<'a> Parser<'a> {
@@ -1259,6 +1263,7 @@ impl<'a> Parser<'a> {
             debug_var_names: DebugVarNames::default(),
             source_locs: SourceLocs::new(),
             pending_synth: Vec::new(),
+            defines: BTreeMap::new(),
         }
     }
 
@@ -1652,9 +1657,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a value operand: a `%var`, `?hole`, an inline literal (integer, `true`/`false`,
-    /// `"str"`, `#x"bytes"`), or a nested pure single-output expression (`const`, non-linear
-    /// single-output `prim`, `select`). Literals and nested expressions desugar into synthetic
-    /// nodes appended to `region_id` before the consuming node (canonical CSE merges duplicates).
+    /// `"str"`, `#x"bytes"`), a `define`d constant name, or a nested pure single-output
+    /// expression (`const`, non-linear single-output `prim`, `select`, and pure non-linear
+    /// single-output `call`, `if`, `cond`). Literals and nested expressions desugar into synthetic
+    /// nodes appended to `region_id` before the consuming node, left to right.
     /// Returns `(display name, source, type, line, col)`.
     fn parse_operand(
         &mut self,
@@ -1676,6 +1682,7 @@ impl<'a> Parser<'a> {
                 let lit = match s.as_str() {
                     "true" => Lit::Bool(true),
                     "false" => Lit::Bool(false),
+                    name if self.defines.contains_key(name) => self.defines[name].clone(),
                     _ => match s.parse::<i64>() {
                         Ok(v) => Lit::I64(v),
                         Err(_) => {
@@ -1725,7 +1732,8 @@ impl<'a> Parser<'a> {
                     )
                 };
                 match head.as_str() {
-                    "const" | "select" => {}
+                    // `call`, `if` and `cond` are checked after parsing, from the built node.
+                    "const" | "select" | "call" | "if" | "cond" => {}
                     "prim" => {
                         if let Some(TokenKind::Atom(op_name)) =
                             self.tokens.get(self.pos + 2).map(|t| &t.kind)
@@ -1742,13 +1750,24 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
-                    "bedrock" | "periph" | "typed" | "call" | "if" | "gamma" | "theta"
-                    | "match" | "par" | "spawn" | "seq" | "inject" => {
+                    "bedrock" | "periph" | "typed" | "gamma" | "theta" | "match" | "par"
+                    | "spawn" | "seq" | "inject" => {
                         return Err(rule(&head));
                     }
                     _ => {}
                 }
                 let nid = self.parse_expr_into_node(region_id, scope)?;
+                if matches!(head.as_str(), "call" | "if" | "cond") {
+                    if let Some(why) = self.nesting_violation(nid) {
+                        return Err(ParseError::at(
+                            line,
+                            col,
+                            format!(
+                                "`{head}` cannot be nested in a value position: {why}; it must be bound first with (%v ...) or ((%a %b) ...)"
+                            ),
+                        ));
+                    }
+                }
                 let ty = self.nodes[&nid].output_types().remove(0);
                 self.pending_synth.push(nid);
                 Ok((
@@ -1767,6 +1786,386 @@ impl<'a> Parser<'a> {
                 ),
             )),
         }
+    }
+
+    /// Why the `call` or `if` node `nid` may not appear in a value position, if it may not:
+    /// nesting requires no effects, exactly one output, and no linear values in or out.
+    fn nesting_violation(&mut self, nid: NodeId) -> Option<String> {
+        // Borrow the parser's graph as a `Program` to reuse the canonical effect computation.
+        let prog = Program {
+            declared_effects: EffectMask::PURE,
+            body: RegionId(0),
+            regions: std::mem::take(&mut self.regions),
+            nodes: std::mem::take(&mut self.nodes),
+            next_region_id: self.next_region_id,
+            next_node_id: self.next_node_id,
+        };
+        let effects = prog.direct_node_effect(nid);
+        self.regions = prog.regions;
+        self.nodes = prog.nodes;
+
+        let node = &self.nodes[&nid];
+        let outputs = node.output_types();
+        if !effects.is_pure() {
+            Some(format!(
+                "it is effectful (effects {})",
+                format_effects(effects)
+            ))
+        } else if outputs.len() != 1 {
+            Some(format!(
+                "it has {} outputs (a nested expression must have exactly one)",
+                outputs.len()
+            ))
+        } else if let Some(ty) = node.input_types().iter().find(|t| t.is_linear()) {
+            Some(format!(
+                "it consumes a linear value (type '{}')",
+                format_type(ty)
+            ))
+        } else {
+            outputs
+                .first()
+                .filter(|t| t.is_linear())
+                .map(|ty| format!("it produces a linear value (type '{}')", format_type(ty)))
+        }
+    }
+
+    fn peek_is_clause(&self, keyword: &str) -> bool {
+        matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Atom(s)) if s == keyword
+            )
+    }
+
+    /// Parses the remainder of `(if cond (then BODY) (else BODY))`, or, with `cond_clause` set,
+    /// of `(cond (c1 BODY) (c2 BODY) ... (else BODY))` starting at clause `cond_clause`. A BODY is
+    /// `stmt* (results ...)`, exactly as in `then`/`else`. `cond` is defined as the nested `if`
+    /// chain: every clause after the first lives in the `else` region of the previous one, so
+    /// later conditions are evaluated there.
+    fn parse_conditional(
+        &mut self,
+        region_id: RegionId,
+        scope: &Scope,
+        cond_clause: Option<usize>,
+    ) -> Result<(NodeId, NodeKind, Vec<SrcPort>), ParseError> {
+        // An enclosing `theta` pops its own capture frame even when its body fails, so frames
+        // pushed here must not survive an error.
+        let depth = self.capture_frames.len();
+        let res = self.parse_conditional_inner(region_id, scope, cond_clause);
+        if res.is_err() {
+            self.capture_frames.truncate(depth);
+        }
+        res
+    }
+
+    fn parse_conditional_inner(
+        &mut self,
+        region_id: RegionId,
+        scope: &Scope,
+        cond_clause: Option<usize>,
+    ) -> Result<(NodeId, NodeKind, Vec<SrcPort>), ParseError> {
+        const COND_SHAPE: &str =
+            "cond requires at least one (condition ... (results ...)) clause followed by a final (else ... (results ...)) clause";
+        let form = if cond_clause.is_some() { "cond" } else { "if" };
+        if cond_clause.is_some() {
+            if self.peek_is_clause("else")
+                || !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
+            {
+                let (line, col) = self.peek().map_or((1, 1), |t| (t.line, t.col));
+                return Err(ParseError::at(line, col, COND_SHAPE));
+            }
+            self.expect_lparen()?;
+        }
+        let (_pred_name, pred_src, pred_ty, pline, pcol) = self.parse_operand(region_id, scope)?;
+        if pred_ty != Type::Bool {
+            return Err(ParseError::at(
+                pline,
+                pcol,
+                format!("{form} condition expects Bool, got {pred_ty:?}"),
+            ));
+        }
+
+        let nid = self.alloc_node_id();
+        let then_reg_id = self.alloc_region_id();
+        let else_reg_id = self.alloc_region_id();
+        self.capture_frames.push(CaptureFrame::Auto(IfCaptureFrame {
+            outer_scope: scope.clone(),
+            captured: Vec::new(),
+            captured_idx: HashMap::new(),
+            active_branch: then_reg_id,
+            active_payload_offset: 0,
+        }));
+
+        let then_ctx = match cond_clause {
+            Some(idx) => RegionCtx::CondClause(idx),
+            None => {
+                self.expect_lparen()?;
+                self.expect_keyword("then")?;
+                RegionCtx::IfThen
+            }
+        };
+        let (then_nodes, then_result_srcs, output_types) =
+            self.parse_region_contents(then_reg_id, &[], None, then_ctx)?;
+        self.expect_rparen()?;
+
+        if let Some(CaptureFrame::Auto(frame)) = self.capture_frames.last_mut() {
+            frame.active_branch = else_reg_id;
+        }
+
+        let (else_nodes, else_result_srcs) = match cond_clause {
+            Some(idx) if !self.peek_is_clause("else") => {
+                if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+                    let (line, col) = self.peek().map_or((pline, pcol), |t| (t.line, t.col));
+                    return Err(ParseError::at(line, col, COND_SHAPE));
+                }
+                let (line, col) = self.peek().map_or((pline, pcol), |t| (t.line, t.col));
+                let outer_pending = std::mem::take(&mut self.pending_synth);
+                let (inner, kind, inputs) =
+                    self.parse_conditional(else_reg_id, &HashMap::new(), Some(idx + 1))?;
+                let mut nodes = std::mem::replace(&mut self.pending_synth, outer_pending);
+                nodes.push(inner);
+                self.nodes.insert(
+                    inner,
+                    Node {
+                        id: inner,
+                        region: else_reg_id,
+                        kind,
+                        inputs,
+                    },
+                );
+                let inner_types = self.nodes[&inner].output_types();
+                if inner_types != output_types {
+                    return Err(ParseError::at(
+                        line,
+                        col,
+                        format!(
+                            "cond clause results type mismatch: clause {idx} yields ({}), later clauses yield ({})",
+                            format_type_list(&output_types),
+                            format_type_list(&inner_types)
+                        ),
+                    ));
+                }
+                let srcs = (0..inner_types.len())
+                    .map(|p| SrcPort::NodeOut(inner, p as u16))
+                    .collect();
+                (nodes, srcs)
+            }
+            _ => {
+                self.expect_lparen()?;
+                self.expect_keyword("else")?;
+                let (nodes, srcs, _) = self.parse_region_contents(
+                    else_reg_id,
+                    &[],
+                    Some(&output_types),
+                    RegionCtx::IfElse,
+                )?;
+                self.expect_rparen()?;
+                // Closes the `if` / `cond` form itself.
+                self.expect_rparen()?;
+                (nodes, srcs)
+            }
+        };
+
+        let CaptureFrame::Auto(frame) = self
+            .capture_frames
+            .pop()
+            .expect("if capture frame must exist")
+        else {
+            unreachable!("expected auto capture frame")
+        };
+        let mut forwarded_types = Vec::with_capacity(frame.captured.len());
+        let mut inputs = Vec::with_capacity(1 + frame.captured.len());
+        inputs.push(pred_src);
+        for (idx, (cap_name, src, ty)) in frame.captured.into_iter().enumerate() {
+            self.debug_var_names
+                .insert_region_arg(else_reg_id, idx as u16, &cap_name);
+            self.debug_var_names
+                .insert_region_arg(then_reg_id, idx as u16, &cap_name);
+            if let Some(&loc) = self.source_locs.get(&src) {
+                self.source_locs
+                    .insert(SrcPort::RegionArg(else_reg_id, idx as u16), loc);
+                self.source_locs
+                    .insert(SrcPort::RegionArg(then_reg_id, idx as u16), loc);
+            }
+            forwarded_types.push(ty);
+            inputs.push(src);
+        }
+
+        for (id, nodes, result_srcs) in [
+            (else_reg_id, else_nodes, else_result_srcs),
+            (then_reg_id, then_nodes, then_result_srcs),
+        ] {
+            self.regions.insert(
+                id,
+                Region {
+                    id,
+                    parent: Some(nid),
+                    args: forwarded_types.clone(),
+                    results: output_types.clone(),
+                    nodes,
+                    result_srcs,
+                },
+            );
+        }
+
+        Ok((
+            nid,
+            NodeKind::Gamma {
+                branches: [else_reg_id, then_reg_id],
+                forwarded_types,
+                output_types,
+            },
+            inputs,
+        ))
+    }
+
+    /// Parses `(define NAME literal)` forms between the program signature and the first
+    /// statement. `NAME` then stands for that literal in every value position of the file.
+    fn parse_defines(&mut self) -> Result<(), ParseError> {
+        while self.peek_is_clause("define") {
+            self.expect_lparen()?;
+            self.expect_keyword("define")?;
+            let (name, line, col) = self.expect_atom("constant name")?;
+            if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                return Err(ParseError::at(
+                    line,
+                    col,
+                    format!("invalid constant name '{name}' (must start with a letter or '_')"),
+                ));
+            }
+            if is_reserved_word(&name) {
+                return Err(ParseError::at(
+                    line,
+                    col,
+                    format!("constant name '{name}' clashes with a reserved word or operator name"),
+                ));
+            }
+            let tok = self.next("literal (i64, true/false, \"str\", #x\"hex\")")?;
+            let lit = match tok.kind {
+                TokenKind::Str(s) => Some(Lit::Str(s)),
+                TokenKind::HexBytes(b) => Some(Lit::Bytes(b)),
+                TokenKind::Atom(ref s) if s == "true" => Some(Lit::Bool(true)),
+                TokenKind::Atom(ref s) if s == "false" => Some(Lit::Bool(false)),
+                TokenKind::Atom(ref s) => s.parse::<i64>().ok().map(Lit::I64),
+                _ => None,
+            };
+            let Some(lit) = lit else {
+                return Err(ParseError::at(
+                    tok.line,
+                    tok.col,
+                    format!(
+                        "define '{name}' expects a literal (i64, true/false, \"str\", #x\"hex\")"
+                    ),
+                ));
+            };
+            self.expect_rparen()?;
+            if self.defines.insert(name.clone(), lit).is_some() {
+                return Err(ParseError::at(
+                    line,
+                    col,
+                    format!("duplicate define '{name}'"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses `(next cont (field value)...)`, the named partial form of a theta body's
+    /// `(results ...)`. `field` is a loop state variable name without its `%`; state variables not
+    /// listed carry their current value forward. Values are parsed in state slot order (not the
+    /// written order) so the graph is the one the flat `(results ...)` would build.
+    fn parse_theta_next(
+        &mut self,
+        region_id: RegionId,
+        scope: &Scope,
+        state: &[(String, Type, usize, usize)],
+    ) -> Result<Vec<SrcPort>, ParseError> {
+        let (_name, cont_src, cont_ty, cline, ccol) = self.parse_operand(region_id, scope)?;
+        if cont_ty != Type::Bool {
+            return Err(ParseError::at(
+                cline,
+                ccol,
+                format!("theta `next` continue-loop bool expects Bool, got {cont_ty:?}"),
+            ));
+        }
+
+        let mut updates: Vec<Option<usize>> = vec![None; state.len()];
+        loop {
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
+                break;
+            }
+            self.expect_lparen()?;
+            let (field, line, col) = self.expect_atom("theta state field name")?;
+            let Some(slot) = state
+                .iter()
+                .position(|(var, ..)| var.strip_prefix('%') == Some(field.as_str()))
+            else {
+                let names: Vec<&str> = state
+                    .iter()
+                    .map(|(var, ..)| var.trim_start_matches('%'))
+                    .collect();
+                return Err(ParseError::at(
+                    line,
+                    col,
+                    format!(
+                        "unknown theta state field '{field}' (fields are state variable names without '%': {})",
+                        names.join(", ")
+                    ),
+                ));
+            };
+            if updates[slot].replace(self.pos).is_some() {
+                return Err(ParseError::at(
+                    line,
+                    col,
+                    format!("duplicate theta state field '{field}' in `next`"),
+                ));
+            }
+            // Skip over the value; it is parsed below, in slot order.
+            match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::LParen) => {
+                    self.pos = self
+                        .matching_rparen(self.pos)
+                        .ok_or_else(|| self.eof_err("')'"))?
+                        + 1;
+                }
+                Some(TokenKind::RParen) | None => {
+                    return Err(ParseError::at(
+                        line,
+                        col,
+                        format!("theta state field '{field}' is missing its value"),
+                    ));
+                }
+                Some(_) => self.pos += 1,
+            }
+            self.expect_rparen()?;
+        }
+        let end = self.pos;
+
+        let mut srcs = Vec::with_capacity(1 + state.len());
+        srcs.push(cont_src);
+        for (slot, ((var, ty, ..), update)) in state.iter().zip(updates).enumerate() {
+            let Some(value_pos) = update else {
+                srcs.push(SrcPort::RegionArg(region_id, slot as u16));
+                continue;
+            };
+            self.pos = value_pos;
+            let (_name, src, actual_ty, line, col) = self.parse_operand(region_id, scope)?;
+            self.expect_rparen()?;
+            if actual_ty != *ty {
+                return Err(ParseError::at(
+                    line,
+                    col,
+                    format!(
+                        "theta state field '{}' expects {ty:?}, got {actual_ty:?}",
+                        var.trim_start_matches('%')
+                    ),
+                ));
+            }
+            srcs.push(src);
+        }
+        self.pos = end;
+        self.expect_rparen()?;
+        Ok(srcs)
     }
 
     fn parse_effects(&mut self) -> Result<EffectMask, ParseError> {
@@ -2039,6 +2438,8 @@ impl<'a> Parser<'a> {
         self.expect_arrow()?;
         let result_types = self.parse_type_list()?;
 
+        self.parse_defines()?;
+
         let body_id = self.alloc_region_id();
         let (region_nodes, result_srcs, _) = self.parse_region_contents(
             body_id,
@@ -2225,6 +2626,31 @@ impl<'a> Parser<'a> {
                     result_srcs = srcs;
                     break;
                 }
+                TokenKind::Atom(kw) if kw == "next" => {
+                    let (line, col) = (next_tok.line, next_tok.col);
+                    if !matches!(ctx, RegionCtx::ThetaBody { .. }) {
+                        return Err(ParseError::at(
+                            line,
+                            col,
+                            format!(
+                                "`next` is only valid as the terminator of a theta body, not in {}",
+                                ctx.label()
+                            ),
+                        ));
+                    }
+                    self.pos += 1;
+                    result_srcs = self.parse_theta_next(region_id, &scope, bindings)?;
+                    inferred_types = expected_results.map(<[Type]>::to_vec).unwrap_or_default();
+                    region_nodes.append(&mut self.pending_synth);
+                    break;
+                }
+                TokenKind::Atom(kw) if kw == "define" => {
+                    return Err(ParseError::at(
+                        next_tok.line,
+                        next_tok.col,
+                        "`define` is only allowed between the program signature and the first statement",
+                    ));
+                }
                 TokenKind::LParen => {
                     // Multi-output (including 0-output) stmt: ((var*) expr)
                     self.pos += 1;
@@ -2385,7 +2811,36 @@ impl<'a> Parser<'a> {
         let (kind, inputs) = match head.as_str() {
             "const" => {
                 let (ty_kw, tline, tcol) = self.expect_atom("const type")?;
+                let named = match self.peek() {
+                    Some(Token {
+                        kind: TokenKind::Atom(name),
+                        line,
+                        col,
+                    }) => self
+                        .defines
+                        .get(name)
+                        .map(|lit| (name.clone(), lit.clone(), *line, *col)),
+                    _ => None,
+                };
                 let lit = match ty_kw.as_str() {
+                    "i64" | "bool" | "str" | "bytes" if named.is_some() => {
+                        let (name, lit, line, col) = named.expect("checked by guard");
+                        let actual = match lit {
+                            Lit::I64(_) => "i64",
+                            Lit::Bool(_) => "bool",
+                            Lit::Str(_) => "str",
+                            Lit::Bytes(_) => "bytes",
+                        };
+                        if actual != ty_kw {
+                            return Err(ParseError::at(
+                                line,
+                                col,
+                                format!("constant '{name}' has type {actual}, expected {ty_kw}"),
+                            ));
+                        }
+                        self.pos += 1;
+                        lit
+                    }
                     "i64" => {
                         let (num_str, nline, ncol) = self.expect_atom("i64 literal")?;
                         let v: i64 = num_str.parse().map_err(|_| {
@@ -3082,130 +3537,12 @@ impl<'a> Parser<'a> {
                     inputs,
                 )
             }
-            "if" => {
-                let (_pred_name, pred_src, pred_ty, pline, pcol) =
-                    self.parse_operand(region_id, scope)?;
-                if pred_ty != Type::Bool {
-                    return Err(ParseError::at(
-                        pline,
-                        pcol,
-                        format!("if condition expects Bool, got {pred_ty:?}"),
-                    ));
-                }
-
-                nid = self.alloc_node_id();
-                let then_reg_id = self.alloc_region_id();
-                let else_reg_id = self.alloc_region_id();
-                self.capture_frames.push(CaptureFrame::Auto(IfCaptureFrame {
-                    outer_scope: scope.clone(),
-                    captured: Vec::new(),
-                    captured_idx: HashMap::new(),
-                    active_branch: then_reg_id,
-                    active_payload_offset: 0,
-                }));
-
-                if let Err(err) = self
-                    .expect_lparen()
-                    .and_then(|_| self.expect_keyword("then"))
-                {
-                    self.capture_frames.pop();
-                    return Err(err);
-                }
-                let then_res =
-                    self.parse_region_contents(then_reg_id, &[], None, RegionCtx::IfThen);
-                if let Err(err) = then_res {
-                    self.capture_frames.pop();
-                    return Err(err);
-                }
-                let (then_nodes, then_result_srcs, output_types) = then_res?;
-                if let Err(err) = self.expect_rparen() {
-                    self.capture_frames.pop();
-                    return Err(err);
-                }
-
-                if let Some(CaptureFrame::Auto(frame)) = self.capture_frames.last_mut() {
-                    frame.active_branch = else_reg_id;
-                }
-
-                if let Err(err) = self
-                    .expect_lparen()
-                    .and_then(|_| self.expect_keyword("else"))
-                {
-                    self.capture_frames.pop();
-                    return Err(err);
-                }
-                let else_res = self.parse_region_contents(
-                    else_reg_id,
-                    &[],
-                    Some(&output_types),
-                    RegionCtx::IfElse,
-                );
-                if let Err(err) = else_res {
-                    self.capture_frames.pop();
-                    return Err(err);
-                }
-                let (else_nodes, else_result_srcs, _) = else_res?;
-                if let Err(err) = self.expect_rparen().and_then(|_| self.expect_rparen()) {
-                    self.capture_frames.pop();
-                    return Err(err);
-                }
-
-                let CaptureFrame::Auto(frame) = self
-                    .capture_frames
-                    .pop()
-                    .expect("if capture frame must exist")
-                else {
-                    unreachable!("expected auto capture frame")
-                };
-                let mut forwarded_types = Vec::with_capacity(frame.captured.len());
-                let mut inputs = Vec::with_capacity(1 + frame.captured.len());
-                inputs.push(pred_src);
-                for (idx, (cap_name, src, ty)) in frame.captured.into_iter().enumerate() {
-                    self.debug_var_names
-                        .insert_region_arg(else_reg_id, idx as u16, &cap_name);
-                    self.debug_var_names
-                        .insert_region_arg(then_reg_id, idx as u16, &cap_name);
-                    if let Some(&loc) = self.source_locs.get(&src) {
-                        self.source_locs
-                            .insert(SrcPort::RegionArg(else_reg_id, idx as u16), loc);
-                        self.source_locs
-                            .insert(SrcPort::RegionArg(then_reg_id, idx as u16), loc);
-                    }
-                    forwarded_types.push(ty);
-                    inputs.push(src);
-                }
-
-                self.regions.insert(
-                    else_reg_id,
-                    Region {
-                        id: else_reg_id,
-                        parent: Some(nid),
-                        args: forwarded_types.clone(),
-                        results: output_types.clone(),
-                        nodes: else_nodes,
-                        result_srcs: else_result_srcs,
-                    },
-                );
-                self.regions.insert(
-                    then_reg_id,
-                    Region {
-                        id: then_reg_id,
-                        parent: Some(nid),
-                        args: forwarded_types.clone(),
-                        results: output_types.clone(),
-                        nodes: then_nodes,
-                        result_srcs: then_result_srcs,
-                    },
-                );
-
-                (
-                    NodeKind::Gamma {
-                        branches: [else_reg_id, then_reg_id],
-                        forwarded_types,
-                        output_types,
-                    },
-                    inputs,
-                )
+            "if" | "cond" => {
+                let cond_clause = (head == "cond").then_some(0);
+                let (if_nid, kind, inputs) =
+                    self.parse_conditional(region_id, scope, cond_clause)?;
+                nid = if_nid;
+                (kind, inputs)
             }
             "select" => {
                 let (_cond_name, cond_src, cond_ty, cline, ccol) =
@@ -3978,6 +4315,7 @@ impl<'a> Parser<'a> {
         let lit = match tok.kind {
             TokenKind::Atom(ref s) if s == "true" => Lit::Bool(true),
             TokenKind::Atom(ref s) if s == "false" => Lit::Bool(false),
+            TokenKind::Atom(ref s) if self.defines.contains_key(s) => self.defines[s].clone(),
             TokenKind::Atom(ref s) => match s.parse::<i64>() {
                 Ok(v) => Lit::I64(v),
                 Err(_) => {
@@ -4070,6 +4408,70 @@ fn prim_op_from_name(name: &str) -> Option<PrimOp> {
         "popcnt" => PrimOp::Popcnt,
         _ => return None,
     })
+}
+
+/// Words a `define` may not take: keywords, types, effect flags and operator names.
+fn is_reserved_word(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "program",
+        "define",
+        "results",
+        "next",
+        "if",
+        "then",
+        "else",
+        "cond",
+        "gamma",
+        "branch",
+        "theta",
+        "match",
+        "arm",
+        "par",
+        "spawn",
+        "call",
+        "prim",
+        "const",
+        "bedrock",
+        "periph",
+        "typed",
+        "seq",
+        "inject",
+        "select",
+        "hole",
+        "true",
+        "false",
+        "ok",
+        "err",
+        "i64",
+        "bool",
+        "str",
+        "bytes",
+        "buf",
+        "cap",
+        "sum",
+        "tx_t",
+        "rx_t",
+        "io",
+        "kv",
+        "secret",
+        "clock",
+        "http",
+        "fs",
+        "net",
+        "crypto",
+        "hw",
+        "raw",
+        "sched",
+        "proc",
+        "env",
+        "ui",
+        "clipboard",
+        "trust",
+    ];
+    WORDS.contains(&name)
+        || SUGAR_PRIM_NAMES.contains(&name)
+        || prim_op_from_name(name).is_some()
+        || BedrockId::ALL.iter().any(|id| id.name() == name)
 }
 
 fn is_valid_var(s: &str) -> bool {

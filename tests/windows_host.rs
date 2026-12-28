@@ -142,9 +142,13 @@ fn signing_keys_are_private_to_the_user() {
         .unwrap();
     assert!(open.status.success());
     std::fs::write(tmp.0.join("plain"), "x").unwrap();
-    assert!(binaric(&tmp.0, &["bundle", "keygen", "-o", "k"])
-        .status
-        .success());
+    let keygen = binaric(&tmp.0, &["bundle", "keygen", "-o", "k"]);
+    assert!(
+        keygen.status.success(),
+        "bundle keygen failed ({}): {}",
+        keygen.status,
+        String::from_utf8_lossy(&keygen.stderr)
+    );
     // `/findsid` names the files that mention Everyone.
     let hits = Command::new("icacls")
         .arg(tmp.0.join("*"))

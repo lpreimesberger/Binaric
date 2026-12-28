@@ -5,7 +5,7 @@ For every (package name, format) the newest KEEP versions are kept, with all
 of their files (every architecture); every older version is deleted. Versions
 are ordered by their numeric parts (0.1.39 > 0.1.8), then by upload time.
 
-    CLOUDSMITH_API_KEY=... cloudsmith_cleanup.py caprica-llc/binaric --keep 5 [--dry-run]
+    CLOUDSMITH_API_KEY=... cloudsmith_cleanup.py caprica-llc/binaric --keep 3 [--dry-run]
 
 Standard library only. Exits non-zero if listing fails or any delete fails.
 """
@@ -107,7 +107,7 @@ def report_usage(owner, key):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("repo", help="OWNER/REPO, e.g. caprica-llc/binaric")
-    ap.add_argument("--keep", type=int, default=5, help="versions to keep per package (default 5)")
+    ap.add_argument("--keep", type=int, default=3, help="versions to keep per package (default 3)")
     ap.add_argument("--dry-run", action="store_true", help="only print what would be deleted")
     args = ap.parse_args()
     if args.keep < 1:

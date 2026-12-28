@@ -20,7 +20,6 @@ fn configure_windows_stack() {
         _ => return,
     };
     println!("cargo:rustc-link-arg-bins={arg}");
-    println!("cargo:rustc-link-arg-tests={arg}");
 }
 
 /// Embed the Binaric icon (and version info) in Windows executables. A failure

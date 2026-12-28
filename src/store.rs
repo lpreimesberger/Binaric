@@ -214,6 +214,34 @@ impl Store {
         self.root.join("manifest.json")
     }
 
+    /// Take the store-wide exclusive advisory lock (`<store>/.lock`). Every
+    /// load-modify-save of the name table holds it, so parallel `store put --name`
+    /// processes serialize instead of overwriting each other's names (#41). The
+    /// lock is released when the returned file is dropped. Not re-entrant: take it
+    /// once at the public entry point and call the `_unlocked` helpers inside.
+    fn lock_exclusive(&self) -> Result<std::fs::File, StoreError> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(".lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Load the manifest, apply `f`, and save it, all under the store lock.
+    pub fn update_manifest<T>(
+        &self,
+        f: impl FnOnce(&mut Manifest) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let _lock = self.lock_exclusive()?;
+        let mut manifest = self.load_manifest()?;
+        let out = f(&mut manifest)?;
+        self.save_manifest_unlocked(&manifest)?;
+        Ok(out)
+    }
+
     fn format_path(&self) -> PathBuf {
         self.root.join("format.json")
     }
@@ -441,36 +469,37 @@ impl Store {
 
     pub fn bind_name(&self, name: &str, hash: SubgraphHash) -> Result<(), StoreError> {
         self.get(hash)?;
-        let mut manifest = self.load_manifest()?;
-        if self.layout() == Layout::V2 {
-            let mut names: Vec<&str> = manifest
-                .names
-                .keys()
-                .filter(|n| n.as_str() != name)
-                .map(|n| n.as_str())
-                .collect();
-            names.push(name);
-            check_names_encodings(names)?;
-        }
-        manifest.names.insert(name.to_string(), hash);
-        let hist = manifest.history.entry(name.to_string()).or_default();
-        if hist.last().copied() != Some(hash) {
-            hist.push(hash);
-        }
-        self.save_manifest(&manifest)?;
-        Ok(())
+        let v2 = self.layout() == Layout::V2;
+        self.update_manifest(|manifest| {
+            if v2 {
+                let mut names: Vec<&str> = manifest
+                    .names
+                    .keys()
+                    .filter(|n| n.as_str() != name)
+                    .map(|n| n.as_str())
+                    .collect();
+                names.push(name);
+                check_names_encodings(names)?;
+            }
+            manifest.names.insert(name.to_string(), hash);
+            let hist = manifest.history.entry(name.to_string()).or_default();
+            if hist.last().copied() != Some(hash) {
+                hist.push(hash);
+            }
+            Ok(())
+        })
     }
 
     /// Drop a bound name and its history entry so `gc` can reclaim the objects it was keeping
     /// alive (e.g. probe/scratch names). Errors with `NotFound` if the name is not bound.
     pub fn unbind_name(&self, name: &str) -> Result<(), StoreError> {
-        let mut manifest = self.load_manifest()?;
-        if manifest.names.remove(name).is_none() {
-            return Err(StoreError::NotFound(name.to_string()));
-        }
-        manifest.history.remove(name);
-        self.save_manifest(&manifest)?;
-        Ok(())
+        self.update_manifest(|manifest| {
+            if manifest.names.remove(name).is_none() {
+                return Err(StoreError::NotFound(name.to_string()));
+            }
+            manifest.history.remove(name);
+            Ok(())
+        })
     }
 
     pub fn resolve_name(&self, name_or_hash: &str) -> Result<SubgraphHash, StoreError> {
@@ -626,7 +655,14 @@ impl Store {
         Ok(manifest)
     }
 
+    /// Save a whole manifest under the store lock. Callers doing load-modify-save
+    /// should use [`Store::update_manifest`] so the load is inside the lock too.
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<(), StoreError> {
+        let _lock = self.lock_exclusive()?;
+        self.save_manifest_unlocked(manifest)
+    }
+
+    fn save_manifest_unlocked(&self, manifest: &Manifest) -> Result<(), StoreError> {
         let layout = self.layout();
         // Layout v1 names only its history files after names, which still collide where the
         // filesystem ignores case.
@@ -693,6 +729,11 @@ impl Store {
     /// already v2; errors with `AlreadyV1` if a v1 `manifest.json` exists (use
     /// `upgrade_layout` instead).
     pub fn init_v2(&self) -> Result<(), StoreError> {
+        let _lock = self.lock_exclusive()?;
+        self.init_v2_unlocked()
+    }
+
+    fn init_v2_unlocked(&self) -> Result<(), StoreError> {
         if self.manifest_path().exists() {
             return Err(StoreError::AlreadyV1);
         }
@@ -718,6 +759,7 @@ impl Store {
     /// `.bin`-only disks. `Store::get` never requires a sidecar, so a store that
     /// toggles this off stays fully loadable.
     pub fn set_write_sexpr_cache(&self, enabled: bool) -> Result<(), StoreError> {
+        let _lock = self.lock_exclusive()?;
         let bytes = std::fs::read(self.format_path())?;
         let mut fmt: StoreFormat = serde_json::from_slice(&bytes)?;
         fmt.write_sexpr_cache = enabled;
@@ -731,6 +773,7 @@ impl Store {
     /// Idempotent: re-running after an interrupted upgrade (mixed layout) finishes
     /// by re-writing names + format and removing `manifest.json`.
     pub fn upgrade_layout(&self) -> Result<(), StoreError> {
+        let _lock = self.lock_exclusive()?;
         let has_format = self.format_path().exists();
         let has_manifest = self.manifest_path().exists();
 
@@ -769,12 +812,13 @@ impl Store {
         }
 
         // Empty store: initialize v2 directly.
-        self.init_v2()
+        self.init_v2_unlocked()
     }
 
     /// Collect garbage: remove `.bin`/`.sexpr` objects unreachable from `names/*.ref`
     /// (and, unless `prune_history`, from `history/*.log`) following Call+Spawn edges.
     pub fn gc(&self, dry_run: bool, prune_history: bool) -> Result<GcReport, StoreError> {
+        let _lock = self.lock_exclusive()?;
         let manifest = self.load_manifest_raw()?;
 
         let mut roots: BTreeSet<SubgraphHash> = manifest.names.values().copied().collect();

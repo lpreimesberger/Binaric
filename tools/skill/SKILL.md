@@ -154,7 +154,7 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 16e44a1271bde3d0abf28c01eb8cbc661b49c7d08a25d449d9e63844b94fe36e
+inventory_stamp: 317861c3dfdc04f066c3750666e5bceb42e0976e75c274661f00f01c6b90a819
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
@@ -546,7 +546,7 @@ Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access t
 
 Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--binaric-end` (stop host option parsing without forwarding), `--` (stop host option parsing; on `(cap args)` roots `--` itself is forwarded verbatim to `args_get`), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, `--`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.
 
-Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error.
+Filesystem (`fs_*`): `fs_open` takes an `i64` bitmask (`1`=read, `2`=write, `4`=create mode `0644`, `8`=trunc, `16`=append; requires read or write bit and no bits above `31`, else errno `22`). Paths must be relative and symlink-free (absolute or escaping paths return errno `18`; missing paths return errno `2`). `fs_read` at EOF returns `(true, empty bytes, 0)`. `fs_write` returns `(cap file, true, bytes_written)` on success or `(cap file, false, errno)` on error. `fs_list` returns one `bytes` value holding every entry of the directory, back to back: each entry is a 4-byte little-endian `u32` length followed by that many bytes of the entry's bare name (no path, no terminator; raw OS bytes, UTF-8 in practice). Entries are sorted by plain byte comparison of their names; an empty directory gives empty `bytes`. Files, subdirectories and symlinks are all listed, unmarked (no trailing `/`, no type flag) and without `.`/`..`; probe a name with `fs_open` or `fs_list` to tell them apart. The empty path `""` lists the root itself. Listing a file returns errno `20`, a missing directory errno `2`. There is no entry-count limit; the whole listing comes back in one call. Decode by reading the 4-byte length at offset `o`, taking the next `len` bytes as a name, then continuing at `o + 4 + len` until the end.
 
 Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`), or the pinned value when the run was given `--clock-ms <ms>`. It is the same scale as the `mtime_ms` that `fs_stat/2` returns, so the two can be compared directly.
 

@@ -1541,7 +1541,9 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
 
     let trust_ring = load_optional_trust_ring(trust_dir.as_deref(), use_trust_store, &[])?;
     let (lines, results) = if let Some(dir) = fs_root {
-        let mut host = OsHost::with_fs_root(dir).with_args(prog_args);
+        let mut host = OsHost::with_fs_root(dir)
+            .with_args(prog_args)
+            .with_inherited_stdin(true);
         if let Some(ring) = trust_ring {
             host = host.with_trust(ring);
         }
@@ -1556,6 +1558,16 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
         let mut host = RecordingHost::default().with_args(prog_args);
         host.trust = trust_ring;
         key_flags.apply(&mut host.crypto_vault.0)?;
+        // #42: the scripted host reads stdin from `stdin_buf`, so a program that takes
+        // `(cap stdin)` gets this process's piped input, read to end of input up front.
+        if body_args
+            .iter()
+            .any(|t| matches!(t, Type::Cap(ResourceId::Stdin)))
+        {
+            io::stdin()
+                .read_to_end(&mut host.stdin_buf)
+                .map_err(|e| format!("failed to read stdin: {e}"))?;
+        }
         let results = match &store_opt {
             Some(store) => exec_with_resolver(&committed, host_args, &mut host, store, fuel),
             None => exec(&committed, host_args, &mut host, fuel),
@@ -2113,7 +2125,9 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
         }
     }
 
-    let mut host = OsHost::new().with_args(prog_args);
+    let mut host = OsHost::new()
+        .with_args(prog_args)
+        .with_inherited_stdin(true);
     if let Some(ring) = trust_ring {
         host = host.with_trust(ring);
     }

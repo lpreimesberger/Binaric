@@ -1171,9 +1171,10 @@ fn build_one_target(
 }
 
 /// `binaric project import-dir <dir>`: parses a folder of `.sexpr` files in strict
-/// callee-before-caller order. A cycle or a missing `@name` callee fails the import.
+/// callee-before-caller order. A cycle or a missing `@name` callee fails the import; the
+/// error lists root causes first (see [`format_import_failures`]).
 pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
-    let mut files: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("read dir '{}': {e}", dir.display()))?;
     for entry in entries {
@@ -1198,11 +1199,11 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
             Some(rest) => rest.to_string(),
             None => contents,
         };
-        files.push((name, contents));
+        files.push((name, contents, path));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let incoming_names: BTreeSet<String> = files.iter().map(|(n, _)| n.clone()).collect();
+    let incoming_names: BTreeSet<String> = files.iter().map(|(n, _, _)| n.clone()).collect();
 
     // Seed resolution from names already bound in the store, excluding incoming files so
     // callers wait for the freshly imported versions of any callees in this batch.
@@ -1229,46 +1230,58 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
     }
 
     let mut remaining: BTreeSet<usize> = (0..files.len()).collect();
-    let mut last_errors: BTreeMap<usize, String> = BTreeMap::new();
+    let mut last_errors: BTreeMap<usize, ImportFailure> = BTreeMap::new();
     let mut imported = 0usize;
     while !remaining.is_empty() {
         let mut progress = false;
         let batch: Vec<usize> = remaining.iter().copied().collect();
         for idx in batch {
-            let (name, contents) = &files[idx];
+            let (name, contents, _) = &files[idx];
+            let pending = std::cell::RefCell::new(Vec::new());
             let resolver = ImportResolver {
                 store,
                 resolved: &resolved,
                 incoming_names: &incoming_names,
+                pending: &pending,
             };
             let (prog, raw_debug_names, raw_src_locs) =
                 match parse_program_with_debug_info(contents, Some(&resolver)) {
                     Ok(res) => res,
                     Err(e) => {
-                        last_errors.insert(idx, e.to_string());
-                        continue; // missing @name callee not yet imported, or parse error
+                        // A callee from this batch not imported yet (retried next round),
+                        // or a real error in this file.
+                        let failure = match pending.into_inner().into_iter().next() {
+                            Some(dep) => ImportFailure::Waiting(dep),
+                            None => ImportFailure::Error(e.to_string()),
+                        };
+                        last_errors.insert(idx, failure);
+                        continue;
                     }
                 };
-            let committed = canonicalize_and_hash(&prog).map_err(|e| {
-                let msg = match e {
-                    crate::hash::HashError::Check(ref ce) => {
-                        crate::check::format_check_error_with_debug(
-                            &prog,
-                            ce,
-                            Some(&raw_debug_names),
-                            Some(&raw_src_locs),
-                        )
-                    }
-                    other => other.to_string(),
-                };
-                format!("'{name}.sexpr': {msg}")
-            })?;
-            // `put` re-validates the closure: a missing callee (cycle) or a mismatched link
-            // fails here, so we only import complete, well-linked subgraphs.
+            let committed = match canonicalize_and_hash(&prog) {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = match e {
+                        crate::hash::HashError::Check(ref ce) => {
+                            crate::check::format_check_error_with_debug(
+                                &prog,
+                                ce,
+                                Some(&raw_debug_names),
+                                Some(&raw_src_locs),
+                            )
+                        }
+                        other => other.to_string(),
+                    };
+                    last_errors.insert(idx, ImportFailure::Error(msg));
+                    continue;
+                }
+            };
+            // `put` re-validates the closure: a missing callee or a mismatched link fails
+            // here, so we only import complete, well-linked subgraphs.
             let hash = match store.put(&committed) {
                 Ok(h) => h,
                 Err(e) => {
-                    last_errors.insert(idx, e.to_string());
+                    last_errors.insert(idx, ImportFailure::Error(e.to_string()));
                     continue;
                 }
             };
@@ -1299,21 +1312,7 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
             progress = true;
         }
         if !progress {
-            let details: Vec<String> = remaining
-                .iter()
-                .map(|&i| {
-                    let name = files[i].0.as_str();
-                    match last_errors.get(&i) {
-                        Some(err) => format!("{name}.sexpr ({err})"),
-                        None => format!("{name}.sexpr"),
-                    }
-                })
-                .collect();
-            return Err(format!(
-                "import-dir failed to link {} file(s) (cycle or missing @name callee): {}",
-                details.len(),
-                details.join("; ")
-            ));
+            return Err(format_import_failures(&files, &remaining, &last_errors));
         }
     }
 
@@ -1326,6 +1325,129 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
         .map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// Why a file in `import-dir` did not import (#37).
+enum ImportFailure {
+    /// The file itself is wrong: parse, type or link error, or an unknown `@name`.
+    Error(String),
+    /// It calls this not-yet-imported file from the same batch.
+    Waiting(String),
+}
+
+/// Report an `import-dir` that stopped making progress: root-cause errors first, one per
+/// line as `path:line:col: message`, then the files skipped because they call a failed
+/// file, then any dependency cycle among the files left.
+fn format_import_failures(
+    files: &[(String, String, PathBuf)],
+    remaining: &BTreeSet<usize>,
+    failures: &BTreeMap<usize, ImportFailure>,
+) -> String {
+    let index_of: BTreeMap<&str, usize> = remaining
+        .iter()
+        .map(|&i| (files[i].0.as_str(), i))
+        .collect();
+    let waits_on = |i: usize| match failures.get(&i) {
+        Some(ImportFailure::Waiting(dep)) => index_of.get(dep.as_str()).copied(),
+        _ => None,
+    };
+
+    let mut roots: Vec<String> = Vec::new();
+    for &i in remaining {
+        if waits_on(i).is_none() {
+            let msg = match failures.get(&i) {
+                Some(ImportFailure::Error(e)) => e.as_str(),
+                Some(ImportFailure::Waiting(dep)) => {
+                    roots.push(format!(
+                        "{}: calls '@{dep}', which was not imported",
+                        files[i].2.display()
+                    ));
+                    continue;
+                }
+                None => "not imported",
+            };
+            roots.push(located_error(&files[i].2, msg));
+        }
+    }
+
+    // Follow each waiting file's chain to the failed file it ends at, or to a cycle.
+    let mut blocked_by: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut cycles: Vec<Vec<usize>> = Vec::new();
+    let mut in_cycle: BTreeSet<usize> = BTreeSet::new();
+    for &start in remaining {
+        if waits_on(start).is_none() {
+            continue;
+        }
+        let mut path = vec![start];
+        let mut cur = start;
+        let end = loop {
+            match waits_on(cur) {
+                None => break cur,
+                Some(next) => {
+                    if let Some(pos) = path.iter().position(|&p| p == next) {
+                        let cycle = path[pos..].to_vec();
+                        if !cycle.iter().any(|c| in_cycle.contains(c)) {
+                            in_cycle.extend(cycle.iter().copied());
+                            cycles.push(cycle);
+                        }
+                        break next;
+                    }
+                    path.push(next);
+                    cur = next;
+                }
+            }
+        };
+        if !in_cycle.contains(&start) {
+            blocked_by.entry(end).or_default().push(start);
+        }
+    }
+
+    let mut out = vec![format!(
+        "import-dir: {} file(s) not imported",
+        remaining.len()
+    )];
+    out.extend(roots);
+    for cycle in &cycles {
+        let mut names: Vec<String> = cycle
+            .iter()
+            .map(|&i| format!("{}.sexpr", files[i].0))
+            .collect();
+        names.push(names[0].clone());
+        out.push(format!("dependency cycle: {}", names.join(" -> ")));
+    }
+    for (end, waiting) in &blocked_by {
+        let names: Vec<String> = waiting
+            .iter()
+            .map(|&i| format!("{}.sexpr", files[i].0))
+            .collect();
+        let what = if in_cycle.contains(end) {
+            format!("{} (in a cycle)", files[*end].0)
+        } else {
+            files[*end].0.clone()
+        };
+        out.push(format!(
+            "{} more file(s) were not checked because they call {what}: {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    out.join("\n")
+}
+
+/// `path:line:col: message` for messages carrying a `line L:C:` location (parse and check
+/// errors), else `path: message`.
+fn located_error(path: &Path, msg: &str) -> String {
+    let body = msg.strip_prefix("parse error: ").unwrap_or(msg);
+    if let Some(rest) = body.strip_prefix("line ") {
+        if let Some((loc, text)) = rest.split_once(": ") {
+            if let Some((line, col)) = loc.split_once(':') {
+                if line.parse::<u32>().is_ok() && col.parse::<u32>().is_ok() {
+                    return format!("{}:{line}:{col}: {text}", path.display());
+                }
+            }
+        }
+    }
+    format!("{}: {msg}", path.display())
 }
 
 /// `binaric project export-sexpr <dir>`: writes human-readable `<name>.sexpr` snapshots.
@@ -1585,6 +1707,8 @@ struct ImportResolver<'a> {
     store: &'a Store,
     resolved: &'a BTreeMap<String, ResolvedCallTarget>,
     incoming_names: &'a BTreeSet<String>,
+    /// Incoming names this file asked for that are not imported yet.
+    pending: &'a std::cell::RefCell<Vec<String>>,
 }
 
 impl CallTargetResolver for ImportResolver<'_> {
@@ -1593,6 +1717,7 @@ impl CallTargetResolver for ImportResolver<'_> {
             return Ok(rt.clone());
         }
         if self.incoming_names.contains(spec) {
+            self.pending.borrow_mut().push(spec.to_string());
             return Err(format!("pending import '{spec}'"));
         }
         let hash = self.store.resolve_name(spec).map_err(|e| e.to_string())?;
@@ -1999,7 +2124,9 @@ mod tests {
         let store_dir = tempdir("store");
         let store = Store::open(&store_dir).unwrap();
         let err = project_import_dir(&dir, &store).unwrap_err();
-        assert!(err.contains("cycle or missing"), "got: {err}");
+        assert!(err.contains("caller.sexpr"), "got: {err}");
+        assert!(err.contains("missing"), "got: {err}");
+        assert!(!err.contains("cycle"), "no cycle here: {err}");
     }
 
     #[test]
@@ -2112,6 +2239,75 @@ mod tests {
         assert_eq!(store2.resolve_name("app").unwrap(), h_app);
     }
 
+    const BAD_LEAF: &str =
+        "(program [] () -> (i64)\n  (%t (const bool true))\n  (%r (prim add %t %t))\n  (results %r))";
+
+    fn caller_of(callee: &str) -> String {
+        format!("(program [] () -> (i64)\n  (%r (call @{callee}))\n  (results %r))")
+    }
+
+    #[test]
+    fn import_dir_leads_with_root_cause_and_summarises_callers() {
+        let dir = tempdir("rootcause");
+        std::fs::write(dir.join("leaf.sexpr"), BAD_LEAF).unwrap();
+        for u in ["a_user", "b_user", "user3"] {
+            std::fs::write(dir.join(format!("{u}.sexpr")), caller_of("leaf")).unwrap();
+        }
+        let store = Store::open(tempdir("rootcause_store")).unwrap();
+        let err = project_import_dir(&dir, &store).unwrap_err();
+        let lines: Vec<&str> = err.lines().collect();
+        assert!(lines[0].starts_with("import-dir: 4 file(s)"), "got: {err}");
+        assert!(
+            lines[1].contains("leaf.sexpr:") && lines[1].contains("add"),
+            "root cause must come first: {err}"
+        );
+        assert!(
+            err.contains(
+                "3 more file(s) were not checked because they call leaf: a_user.sexpr, b_user.sexpr, user3.sexpr"
+            ),
+            "got: {err}"
+        );
+        assert!(!err.contains("pending import"), "got: {err}");
+        assert!(!err.contains("cycle"), "got: {err}");
+        assert_eq!(lines.len(), 3, "got: {err}");
+    }
+
+    #[test]
+    fn import_dir_lists_independent_root_causes() {
+        let dir = tempdir("tworoots");
+        std::fs::write(dir.join("first.sexpr"), BAD_LEAF).unwrap();
+        std::fs::write(dir.join("second.sexpr"), "(program not-valid").unwrap();
+        std::fs::write(dir.join("ok.sexpr"), caller_of("nowhere_bound")).unwrap();
+        let store = Store::open(tempdir("tworoots_store")).unwrap();
+        let err = project_import_dir(&dir, &store).unwrap_err();
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 4, "got: {err}");
+        assert!(lines[1].contains("first.sexpr:"), "got: {err}");
+        assert!(lines[2].contains("ok.sexpr:"), "got: {err}");
+        assert!(lines[3].contains("second.sexpr:"), "got: {err}");
+        assert!(!err.contains("not checked"), "got: {err}");
+    }
+
+    #[test]
+    fn import_dir_reports_a_real_cycle() {
+        let dir = tempdir("cycle");
+        std::fs::write(dir.join("ping.sexpr"), caller_of("pong")).unwrap();
+        std::fs::write(dir.join("pong.sexpr"), caller_of("ping")).unwrap();
+        std::fs::write(dir.join("zed.sexpr"), caller_of("ping")).unwrap();
+        let store = Store::open(tempdir("cycle_store")).unwrap();
+        let err = project_import_dir(&dir, &store).unwrap_err();
+        assert!(
+            err.contains("dependency cycle: ping.sexpr -> pong.sexpr -> ping.sexpr"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains(
+                "1 more file(s) were not checked because they call ping (in a cycle): zed.sexpr"
+            ),
+            "got: {err}"
+        );
+    }
+
     #[test]
     fn import_dir_surfaces_syntax_error_detail() {
         let dir = tempdir("syntax_err");
@@ -2119,7 +2315,7 @@ mod tests {
         let store_dir = tempdir("syntax_store");
         let store = Store::open(&store_dir).unwrap();
         let err = project_import_dir(&dir, &store).unwrap_err();
-        assert!(err.contains("broken.sexpr ("), "got: {err}");
+        assert!(err.contains("broken.sexpr:"), "got: {err}");
     }
 
     #[test]

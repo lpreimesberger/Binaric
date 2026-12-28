@@ -231,10 +231,10 @@ impl Store {
     }
 
     /// Load the manifest, apply `f`, and save it, all under the store lock.
-    pub fn update_manifest<T>(
+    pub fn update_manifest<T, E: From<StoreError>>(
         &self,
-        f: impl FnOnce(&mut Manifest) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
+        f: impl FnOnce(&mut Manifest) -> Result<T, E>,
+    ) -> Result<T, E> {
         let _lock = self.lock_exclusive()?;
         let mut manifest = self.load_manifest()?;
         let out = f(&mut manifest)?;

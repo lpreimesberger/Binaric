@@ -6,7 +6,7 @@ use crate::hash::{
 use crate::interp::SubgraphResolver;
 use crate::ir::{EffectMask, NodeKind, SubgraphHash, Type};
 use crate::sexpr::DebugVarNames;
-use crate::store::{Store, StoreError};
+use crate::store::{Manifest, Store, StoreError};
 use binaric_crypto_rt::{
     alg_name, ed25519_keygen, mldsa87_keygen, mlkem1024_keygen, sha256_digest, sign_bundle_id,
     verify_bundle_id, ML_KEM_1024_DK_LEN, ML_KEM_1024_EK_LEN,
@@ -2259,8 +2259,6 @@ impl Bundle {
         store: &Store,
         force_namespace: Option<&str>,
     ) -> Result<ImportReport, BundleError> {
-        let mut manifest = store.load_manifest()?;
-
         // Put objects in topological order (callees before callers) so Store::put link check passes.
         let order = topo_order_objects(&self.objects)?;
         let mut objects_imported = 0usize;
@@ -2277,6 +2275,38 @@ impl Bundle {
             }
         }
 
+        // Map names under the store lock so a concurrent `store put --name` is not lost (#41).
+        let (roots_mapped, names_mapped, skipped_identical, namespaced) =
+            store.update_manifest(|manifest| self.map_names(manifest, force_namespace))?;
+        for (&h, dn) in &self.debug_names {
+            if store.load_debug_names(h).is_none() {
+                let _ = store.save_debug_names(h, dn);
+            }
+        }
+        Ok(ImportReport {
+            objects_imported,
+            roots_mapped,
+            names_mapped,
+            skipped_identical,
+            namespaced,
+        })
+    }
+
+    /// Bind this bundle's roots and names into `manifest`, namespacing on conflict.
+    #[allow(clippy::type_complexity)]
+    fn map_names(
+        &self,
+        manifest: &mut Manifest,
+        force_namespace: Option<&str>,
+    ) -> Result<
+        (
+            BTreeMap<String, SubgraphHash>,
+            BTreeMap<String, SubgraphHash>,
+            Vec<String>,
+            Vec<(String, String)>,
+        ),
+        BundleError,
+    > {
         let default_ns = force_namespace.unwrap_or_else(|| self.roots[0].name.as_str());
         let mut roots_mapped = BTreeMap::new();
         let mut names_mapped = BTreeMap::new();
@@ -2351,19 +2381,7 @@ impl Bundle {
             }
         }
 
-        store.save_manifest(&manifest)?;
-        for (&h, dn) in &self.debug_names {
-            if store.load_debug_names(h).is_none() {
-                let _ = store.save_debug_names(h, dn);
-            }
-        }
-        Ok(ImportReport {
-            objects_imported,
-            roots_mapped,
-            names_mapped,
-            skipped_identical,
-            namespaced,
-        })
+        Ok((roots_mapped, names_mapped, skipped_identical, namespaced))
     }
 
     pub fn known_names_map(&self) -> BTreeMap<SubgraphHash, String> {

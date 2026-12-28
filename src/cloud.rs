@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CLOUD_FUEL: u64 = 50_000;
 
@@ -931,9 +933,20 @@ pub fn parse_query_string(raw_query: &str) -> BTreeMap<String, String> {
 fn parse_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| format!("failed reading HTTP request line: {e}"))?;
+    let n = match reader.read_line(&mut request_line) {
+        Ok(n) => n,
+        // An idle client that never sent a byte: close it quietly (#40).
+        Err(e)
+            if request_line.is_empty()
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+        {
+            0
+        }
+        Err(e) => return Err(format!("failed reading HTTP request line: {e}")),
+    };
     if n == 0 {
         return Ok(None);
     }
@@ -1066,32 +1079,34 @@ pub fn serve_http_on(
     let payload_bytes = runtime.cbom().total_birc_exec_bytes;
     let engine_name = config.engine.as_str();
 
-    let mut handled = 0usize;
-    for incoming in listener.incoming() {
-        let mut stream = match incoming {
-            Ok(s) => s,
-            Err(e) => return Err(format!("accept failed: {e}")),
-        };
+    // #40: connections are read and written on a bounded pool of worker threads with
+    // socket timeouts, so an idle client never holds up anyone else. Requests are executed
+    // one at a time on this thread, which owns the runtime (and its KV state); workers hand
+    // each parsed request over and wait for the formatted response.
+    let (req_tx, req_rx) = mpsc::channel::<(HttpRequest, mpsc::Sender<String>)>();
+    let (conn_tx, conn_rx) = mpsc::sync_channel::<TcpStream>(HTTP_ACCEPT_BACKLOG);
+    let conn_rx = Mutex::new(conn_rx);
+    let stop = AtomicBool::new(false);
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
 
-        let req = match parse_http_request(&mut stream) {
-            Ok(Some(r)) => r,
-            Ok(None) => continue,
-            Err(e) => {
-                let err_body = format!("{{\"error\":{:?}}}", e);
-                let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    err_body.len(),
-                    err_body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-                continue;
-            }
-        };
+    std::thread::scope(|scope| {
+        let accept_err = scope.spawn(|| accept_loop(&listener, conn_tx, &stop));
+        for _ in 0..HTTP_WORKERS {
+            let req_tx = req_tx.clone();
+            let conn_rx = &conn_rx;
+            scope.spawn(move || loop {
+                let next = lock_unpoisoned(conn_rx).recv();
+                let Ok(stream) = next else { break };
+                handle_http_connection(stream, &req_tx);
+            });
+        }
+        drop(req_tx);
 
-        match runtime.invoke(&req) {
-            Ok(out) => {
-                let resp = format!(
+        for (handled, (req, reply)) in (1usize..).zip(&req_rx) {
+            let resp = match runtime.invoke(&req) {
+                Ok(out) => format!(
                     "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Binaric-Hash: {}\r\nX-Binaric-Engine: {}\r\nX-Binaric-Effects: {}\r\nX-Binaric-Exec-Us: {}\r\nX-Binaric-Payload-Bytes: {}\r\n\r\n{}",
                     out.status,
                     status_reason(out.status),
@@ -1103,33 +1118,106 @@ pub fn serve_http_on(
                     out.exec_us,
                     payload_bytes,
                     out.body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-            Err(e) => {
-                let err_body = format!("{{\"error\":{:?}}}", e);
-                let resp = format!(
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Binaric-Hash: {}\r\nX-Binaric-Engine: {}\r\n\r\n{}",
-                    err_body.len(),
-                    hash_hex,
-                    engine_name,
-                    err_body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-        }
-
-        handled += 1;
-        if let Some(max) = config.max_requests {
-            if handled >= max {
+                ),
+                Err(e) => {
+                    let err_body = format!("{{\"error\":{:?}}}", e);
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Binaric-Hash: {}\r\nX-Binaric-Engine: {}\r\n\r\n{}",
+                        err_body.len(),
+                        hash_hex,
+                        engine_name,
+                        err_body
+                    )
+                }
+            };
+            let _ = reply.send(resp);
+            if config.max_requests.is_some_and(|max| handled >= max) {
                 break;
             }
         }
-    }
+        // Stop accepting; workers finish their current connection (bounded by the socket
+        // timeouts) and exit once the connection queue is closed.
+        stop.store(true, Ordering::SeqCst);
+        drop(req_rx);
+        accept_err
+            .join()
+            .unwrap_or_else(|_| Err("accept thread panicked".to_string()))
+    })
+}
 
+/// Worker threads reading and writing HTTP connections for [`serve_http_on`].
+const HTTP_WORKERS: usize = 16;
+/// Accepted connections waiting for a free worker before `accept` pauses.
+const HTTP_ACCEPT_BACKLOG: usize = 64;
+/// Read/write timeout on each accepted connection (same as the multi-tenant host's).
+const HTTP_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the non-blocking accept loop checks for a stop request when idle.
+const HTTP_ACCEPT_POLL: Duration = Duration::from_millis(10);
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Accept connections until `stop` is set, queueing each for a worker. Dropping `conn_tx`
+/// on return lets the workers drain and exit.
+fn accept_loop(
+    listener: &TcpListener,
+    conn_tx: mpsc::SyncSender<TcpStream>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Accepted sockets inherit non-blocking mode on some platforms.
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(HTTP_SOCKET_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(HTTP_SOCKET_TIMEOUT));
+                if conn_tx.send(stream).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(HTTP_ACCEPT_POLL);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst);
+                return Err(format!("accept failed: {e}"));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Read one request from `stream`, hand it to the executing thread, and write the reply.
+/// A client that sends nothing hits the read timeout and is closed without a response.
+fn handle_http_connection(
+    mut stream: TcpStream,
+    req_tx: &mpsc::Sender<(HttpRequest, mpsc::Sender<String>)>,
+) {
+    let resp = match parse_http_request(&mut stream) {
+        Ok(Some(req)) => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if req_tx.send((req, reply_tx)).is_err() {
+                return; // server is shutting down
+            }
+            match reply_rx.recv() {
+                Ok(resp) => resp,
+                Err(_) => return,
+            }
+        }
+        Ok(None) => return,
+        Err(e) => {
+            let err_body = format!("{{\"error\":{:?}}}", e);
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            )
+        }
+    };
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 }
 
 #[path = "cloud_host.rs"]
@@ -1348,6 +1436,76 @@ mod tests {
         );
 
         let _ = api_prog;
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn cloud_http_idle_connection_does_not_block_others() {
+        let dir = TempCloudDir::new("http_idle");
+        let store = Store::open(&dir.path).unwrap();
+        let hashes = init_cloud_demo_store(&store).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store_path = dir.path.clone();
+        let handle = std::thread::spawn(move || {
+            let st = Store::open(&store_path).unwrap();
+            let prog = st.get(hashes.api_handler).unwrap();
+            serve_http_on(
+                listener,
+                prog,
+                Some("api_handler"),
+                &st,
+                None,
+                ServeConfig {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                    engine: CloudEngine::Birc,
+                    secrets: BTreeMap::new(),
+                    fixed_clock_ms: Some(1),
+                    allow: None,
+                    deny: EffectMask::PURE,
+                    max_requests: Some(2),
+                    args: Vec::new(),
+                },
+            )
+        });
+
+        let get_health = || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // A client that connects and never sends a byte.
+        let mut idle = TcpStream::connect(addr).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+
+        let started = Instant::now();
+        let resp = get_health();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "health check waited on the idle client: {:?}",
+            started.elapsed()
+        );
+
+        // The idle connection is closed by the server's read timeout, without a response.
+        let mut buf = Vec::new();
+        let n = idle.read_to_end(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "idle client got: {:?}", String::from_utf8_lossy(&buf));
+        assert!(
+            started.elapsed() < HTTP_SOCKET_TIMEOUT + Duration::from_secs(5),
+            "idle connection was not timed out"
+        );
+
+        // Traffic after the timeout is still served; the second request ends the server.
+        let resp = get_health();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
         handle.join().unwrap().unwrap();
     }
 

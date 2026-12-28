@@ -1,0 +1,38 @@
+name: Cloudsmith cleanup
+
+# Frees space on Cloudsmith (caprica-llc/binaric) by deleting all but the newest
+# versions of each package (the plan holds 500 MB; a release is about 105 MB). The release workflow runs the same script before every
+# upload; this one is for a manual look (dry run by default) and a weekly sweep.
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: 'Versions to keep per package'
+        required: false
+        default: '3'
+      dry_run:
+        description: 'Only list what would be deleted'
+        type: boolean
+        required: false
+        default: true
+  schedule:
+    - cron: '0 7 * * 0'   # Sundays 07:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Delete old Cloudsmith packages
+        env:
+          CLOUDSMITH_API_KEY: ${{ secrets.CLOUDSMITH_API_KEY }}
+          KEEP: ${{ inputs.keep || vars.CLOUDSMITH_KEEP_VERSIONS || '3' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(caprica-llc/binaric --keep "$KEEP")
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 -I .github/scripts/cloudsmith_cleanup.py "${args[@]}"

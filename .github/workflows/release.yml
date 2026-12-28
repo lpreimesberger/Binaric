@@ -486,6 +486,18 @@ jobs:
           TAG: ${{ needs.create-release.outputs.tag }}
         run: gh release upload "$TAG" dist/*.deb dist/*.rpm --clobber
 
+      # Cloudsmith's storage quota fills up with every nightly's 12 files; drop all but the
+      # newest versions first (CLOUDSMITH_KEEP_VERSIONS, default 5, counting this one).
+      # The standalone `Cloudsmith cleanup` workflow runs the same script (dry run by hand).
+      - name: Delete old Cloudsmith packages
+        env:
+          CLOUDSMITH_API_KEY: ${{ secrets.CLOUDSMITH_API_KEY }}
+          KEEP: ${{ vars.CLOUDSMITH_KEEP_VERSIONS || '5' }}
+        run: |
+          set -euo pipefail
+          # Room for the version about to be pushed.
+          python3 -I .github/scripts/cloudsmith_cleanup.py caprica-llc/binaric --keep "$(( KEEP > 1 ? KEEP - 1 : 1 ))"
+
       - name: Publish packages to Cloudsmith
         env:
           CLOUDSMITH_API_KEY: ${{ secrets.CLOUDSMITH_API_KEY }}

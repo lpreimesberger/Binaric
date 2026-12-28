@@ -125,6 +125,16 @@ impl Drop for TempDir {
 
 // ---- moving state, host level ----------------------------------------------------------
 
+/// `pending_timers` once the timer thread is done with a timer that just fired: it closes the `Tx`,
+/// which wakes the receiver, a moment before it stops counting the timer.
+fn settled_timers(h: &OsHost) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while h.pending_timers() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.pending_timers()
+}
+
 #[test]
 fn a_conn_moves_to_a_receiver_on_another_thread() {
     within(20, || {
@@ -530,10 +540,10 @@ fn timer_einval_and_zero_delay() {
     // The Tx stayed.
     h.chan_send(10, b"still").unwrap();
     assert_eq!(h.chan_recv(11).unwrap(), b"still");
-    assert_eq!(h.pending_timers(), 0);
+    assert_eq!(settled_timers(&h), 0);
     // Zero: sent and closed at once.
     h.chan_send_after(MONO, 0, b"now", 10).unwrap();
-    assert_eq!(h.pending_timers(), 0);
+    assert_eq!(settled_timers(&h), 0);
     assert_eq!(h.chan_recv(11).unwrap(), b"now");
     assert_eq!(h.chan_recv(11), Err(EPIPE));
 }
@@ -553,7 +563,7 @@ fn a_single_thread_receive_sleeps_until_the_timer_fires() {
         assert!(took < Duration::from_secs(5), "{took:?}");
         // The fired timer closed its Tx.
         assert_eq!(h.chan_recv(11), Err(EPIPE));
-        assert_eq!(h.pending_timers(), 0);
+        assert_eq!(settled_timers(&h), 0);
         assert_eq!(h.sched_deadlocks(), 0);
     });
 }
@@ -649,7 +659,7 @@ fn timers_pending_at_the_end_of_the_run_are_dropped() {
         assert_eq!(h.pending_timers(), 1);
         // The root's graph code finished and no task is left.
         h.sched_done();
-        assert_eq!(h.pending_timers(), 0);
+        assert_eq!(settled_timers(&h), 0);
         // Its Tx was closed with it: end of stream, at once.
         assert_eq!(h.chan_recv(11), Err(EPIPE));
 
@@ -669,7 +679,7 @@ fn timers_pending_at_the_end_of_the_run_are_dropped() {
         let (task, r) = t.join().unwrap();
         assert_eq!(r, Ok(b"t".to_vec()));
         h.par_join(task);
-        assert_eq!(h.pending_timers(), 0);
+        assert_eq!(settled_timers(&h), 0);
 
         // Dropping a host with timers pending does not wait for them.
         let mut h = OsHost::new();
@@ -1173,7 +1183,7 @@ fn phase22c_timer_program_waits_for_the_real_clock() {
                 &mut h,
                 &Lib::default(),
             );
-            (r, t0.elapsed(), h.pending_timers())
+            (r, t0.elapsed(), settled_timers(&h))
         });
         assert_eq!(
             sum_of(&r[2]),
@@ -1636,7 +1646,7 @@ fn a_fan_in_timeout_wakes_a_root_whose_other_sender_is_a_silent_task() {
                 took,
                 h.task_failures.clone(),
                 h.sched_deadlocks(),
-                h.pending_timers(),
+                settled_timers(&h),
             )
         });
         assert_eq!(
@@ -1699,7 +1709,7 @@ fn a_pending_timer_does_not_hold_up_the_end_of_the_run() {
                 &mut h,
                 &Lib::default(),
             );
-            (r, t0.elapsed(), h.pending_timers())
+            (r, t0.elapsed(), settled_timers(&h))
         });
         assert_eq!(sum_of(&r[2]), (0, vec![]), "{engine:?}: armed");
         assert!(took < Duration::from_secs(5), "{engine:?}: {took:?}");

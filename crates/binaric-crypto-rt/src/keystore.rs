@@ -344,6 +344,10 @@ impl SoftwareKeyProvider {
 /// as the OS resolves them, nothing else is consulted). Larger files, directories and special
 /// files are `EINVAL`; every I/O failure is `EIO`.
 fn read_key_file(path: &str) -> Result<Zeroizing<Vec<u8>>, i64> {
+    // Windows does not even open a directory.
+    if cfg!(windows) && std::path::Path::new(path).is_dir() {
+        return Err(EINVAL);
+    }
     let file = std::fs::File::open(path).map_err(|_| EIO)?;
     let meta = file.metadata().map_err(|_| EIO)?;
     if !meta.is_file() || meta.len() > MAX_KEY_FILE_BYTES as u64 {

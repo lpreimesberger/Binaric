@@ -786,6 +786,11 @@ fn tier0_preserve_bedrocks_and_stdio_pipeline() {
         ])
         .arg(&ll_w)
         .arg(&c_w)
+        .args(if cfg!(windows) {
+            &["-lws2_32"][..]
+        } else {
+            &[]
+        })
         .arg("-o")
         .arg(&bin_w)
         .output()

@@ -129,6 +129,7 @@ fn pack(dir: &Dir, input: &str, output: &str, extra: &[&str]) -> PathBuf {
     args.extend_from_slice(extra);
     ok(tool(dir, &args));
     dir.path(output)
+        .with_extension(std::env::consts::EXE_EXTENSION)
 }
 
 /// `(width, pixels as 0xRRGGBB)`.
@@ -460,7 +461,8 @@ fn arg_file_exposes_only_a_private_copy() {
     fs::write(docs.join("doc.txt"), "d").unwrap();
     fs::write(docs.join("sibling.txt"), "s").unwrap();
     let shot = |app: &Path, path: &str, out: &str| {
-        exec(app, &dir, &[path, "--screenshot", out], &[("TMPDIR", &tmp)])
+        let var = if cfg!(windows) { "TMP" } else { "TMPDIR" };
+        exec(app, &dir, &[path, "--screenshot", out], &[(var, &tmp)])
     };
     let removed = |o: &Output| {
         let err = stderr(o);
@@ -469,8 +471,9 @@ fn arg_file_exposes_only_a_private_copy() {
             .find_map(|l| l.strip_prefix("[binaric-ui] private copy in "))
             .and_then(|l| l.strip_suffix(" (removed on exit)"))
             .unwrap_or_else(|| panic!("no private copy line: {err}"));
-        assert!(Path::new(copy).starts_with(fs::canonicalize(&tmp).unwrap()));
-        assert!(!Path::new(copy).exists());
+        let copy = Path::new(copy);
+        assert!(copy.starts_with(&tmp) || copy.starts_with(fs::canonicalize(&tmp).unwrap()));
+        assert!(!copy.exists());
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     };
 
@@ -512,4 +515,34 @@ fn arg_file_exposes_only_a_private_copy() {
     }
     assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     assert_eq!(fs::read(docs.join("doc.txt")).unwrap(), b"d");
+}
+
+/// Signing pads the file to 8 bytes, appends the certificates and points the PE header at them.
+#[cfg(windows)]
+#[test]
+fn a_code_signature_after_the_trailer_is_skipped() {
+    let dir = Dir::new("signed");
+    dir.bundle("app.bnr", &static_app());
+    let exe = pack(&dir, "app.bnr", "app", &[]);
+    let mut image = fs::read(&exe).unwrap();
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let pe = u32_at(&image, 0x3c) as usize;
+    assert_eq!(image[pe + 24..pe + 26], [0x0b, 0x02], "a 64-bit executable");
+    let entry = pe + 24 + 112 + 4 * 8;
+    while image.len() % 8 != 0 {
+        image.push(0);
+    }
+    let start = image.len() as u32;
+    image.extend_from_slice(&[0x5a; 1024]);
+    image[entry..entry + 4].copy_from_slice(&start.to_le_bytes());
+    image[entry + 4..entry + 8].copy_from_slice(&1024u32.to_le_bytes());
+    let signed = dir.path("signed.exe");
+    write_exe(&signed, &image);
+    ok(exec(&signed, &dir, &["--info"], &[]));
+
+    // Damage in front of the signature is still found.
+    let at = start as usize - 200;
+    image[at] ^= 1;
+    write_exe(&signed, &image);
+    fails(&exec(&signed, &dir, &["--info"], &[]), "damaged packed app");
 }

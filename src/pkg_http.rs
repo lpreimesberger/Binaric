@@ -43,6 +43,14 @@ pub enum FetchError {
 }
 
 fn errno_to_io(e: i64) -> io::Error {
+    if cfg!(windows) {
+        // `e` is a Linux number, which Windows would describe as something else.
+        return match e {
+            110 => io::Error::new(io::ErrorKind::TimedOut, "connection timed out"),
+            104 => io::Error::new(io::ErrorKind::ConnectionReset, "connection reset by peer"),
+            _ => io::Error::other(format!("errno {e}")),
+        };
+    }
     io::Error::from_raw_os_error(e as i32)
 }
 
@@ -193,6 +201,11 @@ fn parse_origin(origin: &str) -> Result<Origin, FetchError> {
                 "empty file path".to_string(),
             ));
         }
+        // `file:///C:/dir` on Windows: the slash is the URL's, not the path's.
+        let rest = match rest.strip_prefix('/') {
+            Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => drive,
+            _ => rest,
+        };
         return Ok(Origin::File(PathBuf::from(rest)));
     }
     if let Some(rest) = origin.strip_prefix("https://") {

@@ -409,7 +409,8 @@ fn gzip_round_trips_and_is_identical_on_every_engine() {
                 .to_vec(),
         ),
         ("binary", sample_binary()),
-        ("zeros", vec![0u8; 20_000]),
+        // In hex this must still fit a Windows command line (32767 characters).
+        ("zeros", vec![0u8; 15_000]),
     ];
     for (label, data) in &samples {
         for level in [0, 1, 6, 9] {

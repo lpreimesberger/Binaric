@@ -131,6 +131,8 @@ pub struct ProjectManifest {
 pub fn load_manifest(path: &Path) -> Result<ProjectManifest, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    // PowerShell and Notepad may put a byte order mark in front.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
     let manifest: ProjectManifest = serde_json::from_str(&text).map_err(|e| {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
         {
@@ -1159,7 +1161,7 @@ fn build_one_target(
             Ok(BuildTargetResult {
                 target: target_name.to_string(),
                 kind: target.kind.as_str().to_string(),
-                output: out_path.display().to_string(),
+                output: report.output_path.display().to_string(),
                 bytes: report.binary_bytes as usize,
                 roots: Some(1),
                 objects: None,
@@ -1192,6 +1194,10 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
         })?;
         let contents = std::fs::read_to_string(&path)
             .map_err(|e| format!("read '{}': {e}", path.display()))?;
+        let contents = match contents.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_string(),
+            None => contents,
+        };
         files.push((name, contents));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));

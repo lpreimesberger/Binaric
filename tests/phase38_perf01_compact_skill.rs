@@ -161,6 +161,15 @@ fn bench_script_exposes_guide_mode() {
         env!("CARGO_MANIFEST_DIR"),
         "/benchmarks/setup_lambda_llm_sandboxes.py"
     );
+    // On Windows `python3` can be a stub that only points at the Store.
+    if !Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("python3 not available; skipping");
+        return;
+    }
     let Ok(out) = Command::new("python3").arg(script).arg("--help").output() else {
         eprintln!("python3 not available; skipping");
         return;

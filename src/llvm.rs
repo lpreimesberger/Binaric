@@ -4874,8 +4874,12 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
     if enable_crypto_rt {
         c.push_str("#define BINARIC_ENABLE_CRYPTO_RT 1\n");
     }
+    if cfg!(windows) {
+        c.push_str(include_str!("llvm_shim_win.h"));
+    }
     c.push_str(include_str!("llvm_shim.c"));
     let _ = writeln!(c, "int main(int argc, char **argv) {{");
+    let _ = writeln!(c, "    binaric_startup(&argc, &argv);");
     if has_sum_arg {
         let _ = writeln!(c, "    (void)argc;");
         let _ = writeln!(c, "    (void)argv;");
@@ -5204,6 +5208,50 @@ fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
     )
 }
 
+/// Libraries and linker settings the generated program needs, `crypto` meaning it also links
+/// `binaric-crypto-rt`.
+fn native_link_args(crypto: bool) -> Vec<&'static str> {
+    if !cfg!(windows) {
+        return if crypto {
+            vec!["-lpthread", "-ldl", "-lm"]
+        } else {
+            vec!["-lpthread"]
+        };
+    }
+    // clang targets MinGW or MSVC, depending on where it came from.
+    let mingw = Command::new("clang")
+        .arg("-dumpmachine")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("windows-gnu"));
+    // The main thread gets the 8 MiB stack it has on Linux.
+    let mut args = vec![
+        if mingw {
+            "-Wl,--stack,8388608"
+        } else {
+            "-Wl,/STACK:8388608"
+        },
+        "-lws2_32",
+    ];
+    if crypto {
+        // What `rustc --print native-static-libs` lists for the crate.
+        args.extend([
+            "-lbcrypt",
+            "-ladvapi32",
+            "-lkernel32",
+            "-lntdll",
+            "-luserenv",
+            "-ldbghelp",
+            "-lsynchronization",
+        ]);
+        if mingw {
+            // Rust's MinGW std unwinds through libgcc, and the C crypto code uses winpthreads.
+            // Static, so the program needs no MinGW DLL.
+            args.extend(["-lgcc_eh", "-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic"]);
+        }
+    }
+    args
+}
+
 pub fn compile_to_native(
     root: &CommittedProgram,
     resolver: &dyn SubgraphResolver,
@@ -5248,23 +5296,38 @@ pub fn compile_to_native_with_options(
         }
     }
 
+    // Windows starts a program by its extension.
+    let out_path = &if cfg!(windows) && out_path.extension().is_none() {
+        out_path.with_extension("exe")
+    } else {
+        out_path.to_path_buf()
+    };
+
     let mut clang = Command::new("clang");
     clang
         .arg("-O2")
         .arg("-Wno-override-module")
         .arg(&ll_path)
-        .arg(&c_path)
-        .arg("-lpthread");
+        .arg(&c_path);
     if let Some(ref lib_path) = crypto_lib {
-        clang.arg(lib_path).arg("-ldl").arg("-lm");
+        clang.arg(lib_path);
     }
+    clang.args(native_link_args(crypto_lib.is_some()));
     clang.arg("-o").arg(out_path);
     let output = clang.output();
 
     let _ = std::fs::remove_file(&ll_path);
     let _ = std::fs::remove_file(&c_path);
 
-    let output = output?;
+    let output = output.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            LlvmError::CompilerFailed(
+                "clang was not found on PATH; native compilation needs clang 18 or newer".into(),
+            )
+        } else {
+            e.into()
+        }
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -6062,6 +6125,7 @@ mod tests {
                 ])
                 .arg(&ll)
                 .arg(&c)
+                .args(native_link_args(false))
                 .arg("-o")
                 .arg(&bin)
                 .output()

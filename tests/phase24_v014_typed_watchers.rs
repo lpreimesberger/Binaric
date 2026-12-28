@@ -85,6 +85,16 @@ fn source_programs() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// `pending_timers` once the timer thread is done with a timer that just fired: it closes the `Tx`,
+/// which wakes the receiver, a moment before it stops counting the timer.
+fn settled_timers(h: &OsHost) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while h.pending_timers() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.pending_timers()
+}
+
 #[test]
 fn v14_sources_parse_print_check_round_trip() {
     for (name, src) in source_programs() {
@@ -761,7 +771,7 @@ fn v14_os_host_chan_send_after_t_times_out_on_the_timer_thread() {
     assert!(took < Duration::from_secs(10), "fired late: {took:?}");
     // The timer closed its `Tx`: end of stream.
     assert_eq!(os_recv(&mut h, &ty, rx), Err(EPIPE));
-    assert_eq!(h.pending_timers(), 0);
+    assert_eq!(settled_timers(&h), 0);
 
     // With another `Tx` still held and nothing pending, a receive is a deadlock.
     let (tx2, rx2) = (101, 201);

@@ -1,3 +1,4 @@
+#ifndef _WIN32 /* llvm_shim_win.h precedes this file on Windows */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -20,6 +21,9 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#define BINARIC_NATIVE_SOCKET(fd) (fd)
+#define binaric_startup(argc, argv) ((void)(argc), (void)(argv))
+#endif
 
 typedef struct {
     int64_t len;
@@ -1482,7 +1486,7 @@ const BinaricSum *binaric_cap_close(int64_t res, int64_t cap) {
         g_caps[idx].tls_dead = 0;
         pthread_mutex_unlock(&g_cap_mu);
 #ifdef BINARIC_ENABLE_CRYPTO_RT
-        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, tls_fd); }
+        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, BINARIC_NATIVE_SOCKET(tls_fd)); }
 #else
         (void)tls_fd;
         (void)dead;
@@ -1583,7 +1587,7 @@ int64_t binaric_cap_close_total(int64_t res, int64_t cap) {
         g_caps[idx].tls_dead = 0;
         pthread_mutex_unlock(&g_cap_mu);
 #ifdef BINARIC_ENABLE_CRYPTO_RT
-        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, tls_fd); }
+        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, BINARIC_NATIVE_SOCKET(tls_fd)); }
 #else
         (void)tls_fd;
         (void)dead;
@@ -1764,6 +1768,13 @@ static char *binaric_cstr_from_bytes(const BinaricBytes *b, size_t *out_len, int
 }
 
 static int binaric_open_beneath_cstr(int dirfd, const char *cpath, uint64_t flags, uint64_t mode, int *out_err) {
+#ifdef _WIN32
+    (void)mode;
+    errno = 0;
+    int fd = bw_open_beneath(dirfd, cpath, flags | (uint64_t)O_CLOEXEC);
+    if (fd < 0) { *out_err = errno ? errno : 5; }
+    return fd;
+#else
     struct binaric_open_how how;
     memset(&how, 0, sizeof(how));
     how.flags = flags | (uint64_t)O_CLOEXEC;
@@ -1776,6 +1787,7 @@ static int binaric_open_beneath_cstr(int dirfd, const char *cpath, uint64_t flag
         return -1;
     }
     return (int)rc;
+#endif
 }
 
 static int binaric_split_rel(const BinaricBytes *b, char **out_parent, char **out_base, int *out_err) {
@@ -3749,7 +3761,7 @@ int64_t binaric_tls_connect(int64_t ctok, const BinaricBytes *server_name, const
     const uint8_t *sni_ptr = binaric_crypto_bytes_ptr(server_name, &sni_len);
     int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
     if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
-    int32_t rc = binaric_rt_tls_connect((uint64_t)ttok, fd, sni_ptr, sni_len);
+    int32_t rc = binaric_rt_tls_connect((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), sni_ptr, sni_len);
     if (rc != 0) {
         binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
@@ -3772,7 +3784,7 @@ int64_t binaric_tls_accept(int64_t ctok, const BinaricSum **out_sum) {
     if (fd < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 9); return ctok; }
     int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
     if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
-    int32_t rc = binaric_rt_tls_accept((uint64_t)ttok, fd);
+    int32_t rc = binaric_rt_tls_accept((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd));
     if (rc != 0) {
         binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
@@ -3802,7 +3814,7 @@ int64_t binaric_tls_accept_with_key(int64_t ctok, int64_t ktok, const BinaricByt
     const uint8_t *pem_ptr = binaric_crypto_bytes_ptr(chain_pem, &pem_len);
     int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
     if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
-    int32_t rc = binaric_rt_tls_accept_with_key((uint64_t)ttok, fd, (uint64_t)ktok, pem_ptr, pem_len);
+    int32_t rc = binaric_rt_tls_accept_with_key((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), (uint64_t)ktok, pem_ptr, pem_len);
     if (rc != 0) {
         binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
@@ -3826,7 +3838,7 @@ int64_t binaric_tls_read(int64_t ttok, int64_t max_len, int64_t *out_ok, const B
     if (fd < 0) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 9; return ttok; }
     uint8_t *raw = NULL;
     size_t raw_len = 0u;
-    int32_t rc = binaric_rt_tls_read((uint64_t)ttok, fd, max_len, &raw, &raw_len);
+    int32_t rc = binaric_rt_tls_read((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), max_len, &raw, &raw_len);
     if (rc != 0) {
         if (raw) { binaric_rt_free(raw, raw_len); }
         *out_ok = 0; *out_data = &g_empty_bytes; *out_err = (int64_t)rc;
@@ -3851,7 +3863,7 @@ int64_t binaric_tls_write(int64_t ttok, const BinaricBytes *data, int64_t *out_o
     size_t len = 0u;
     const uint8_t *ptr = binaric_crypto_bytes_ptr(data, &len);
     int64_t written = 0;
-    int32_t rc = binaric_rt_tls_write((uint64_t)ttok, fd, ptr, len, &written);
+    int32_t rc = binaric_rt_tls_write((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), ptr, len, &written);
     if (rc != 0) {
         *out_ok = 0; *out_val = (int64_t)rc;
         return ttok;
@@ -4244,7 +4256,11 @@ static int binaric_append_ca(char **acc, const char *path) {
     size_t alen = strlen(*acc);
     char *buf = (char *)realloc(*acc, alen + 1u + plen + 1u);
     if (!buf) { return 0; }
+#ifdef _WIN32
+    buf[alen] = ';'; /* a drive letter already has the ':' */
+#else
     buf[alen] = ':';
+#endif
     memcpy(buf + alen + 1u, path, plen + 1u);
     *acc = buf;
     return 1;

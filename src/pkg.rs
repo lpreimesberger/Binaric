@@ -4235,7 +4235,13 @@ fn pin_relative_path(base_dir: &Path, path: &Path) -> String {
     } else {
         path.strip_prefix(base_dir).unwrap_or(path)
     };
-    rel.to_string_lossy().into_owned()
+    let rel = rel.to_string_lossy().into_owned();
+    // It goes into `binaric.json`, which other platforms read too.
+    if cfg!(windows) {
+        rel.replace('\\', "/")
+    } else {
+        rel
+    }
 }
 
 fn cmd_pin(args: &[String]) -> Result<(), String> {
@@ -6037,11 +6043,17 @@ mod tests {
     fn load_config_resolves_relative_paths_against_config_dir() {
         let dir = temp_dir("cfg_rel");
         let cfg = dir.join("sub").join("pkg-config.json");
+        // On Windows a path without a drive is not absolute.
+        let abs = if cfg!(windows) {
+            "C:/abs/a.json"
+        } else {
+            "/abs/a.json"
+        };
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         std::fs::write(
             &cfg,
             format!(
-                r#"{{"format":"{PKG_CONFIG_FORMAT}","catalog_trust":["k/cat.json","/abs/a.json"],"author_trust":["b.json"]}}"#
+                r#"{{"format":"{PKG_CONFIG_FORMAT}","catalog_trust":["k/cat.json","{abs}"],"author_trust":["b.json"]}}"#
             ),
         )
         .unwrap();
@@ -6053,7 +6065,7 @@ mod tests {
                     .join("k/cat.json")
                     .to_string_lossy()
                     .into_owned(),
-                "/abs/a.json".to_string()
+                abs.to_string()
             ]
         );
         assert_eq!(

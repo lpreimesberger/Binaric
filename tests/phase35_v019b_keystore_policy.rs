@@ -836,7 +836,7 @@ fn keystore_is_default_deny_in_the_cli_and_in_native_elfs() {
 #[test]
 fn cli_run_with_key_slot_flags_and_policy_json() {
     let dir = TempDir::new("cli");
-    let key = dir.file("k.key", KEY48.as_bytes());
+    let key = dir.file("k.key", KEY48.as_bytes()).replace('\\', "/");
     let sexpr = dir.file(
         "p.sexpr",
         open_twice_program("k", "hmac_sha384", "hmac_sha384").as_bytes(),

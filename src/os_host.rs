@@ -19,8 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Synthesized sandbox error codes. These are Binaric policy codes (treated as
-// POSIX errno values so Linux/macOS behavior stays identical), NOT the host OS's
-// errno. Real OS failures flow through `errno_of` -> `raw_os_error`.
+// Linux errno values on every platform). Real OS failures flow through `errno_of`, which
+// translates Windows codes to the same numbering.
 const ENOENT: i64 = 2;
 const EXDEV: i64 = 18;
 const ENOTDIR: i64 = 20;
@@ -51,7 +51,7 @@ fn mtime_epoch_ms(m: &std::fs::Metadata) -> i64 {
 }
 
 fn errno_of(err: &std::io::Error) -> i64 {
-    err.raw_os_error().map(i64::from).unwrap_or(EINVAL)
+    binaric_crypto_rt::os_errno::os_errno(err).unwrap_or(EINVAL)
 }
 
 fn path_str(raw: &[u8]) -> Result<&str, i64> {
@@ -78,6 +78,12 @@ fn validate_rel(raw: &[u8]) -> Result<String, i64> {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return Err(EXDEV),
             Component::CurDir | Component::Normal(_) => {}
         }
+    }
+    // Callers split on `/` alone and push each piece. A later piece holding `\` or `:` would
+    // be read by Windows as a separator, drive, or alternate data stream: `./C:\x` replaces
+    // the root and `link\x` hides a junction from the symlink check.
+    if cfg!(windows) && s.contains(['\\', ':']) {
+        return Err(EXDEV);
     }
     for part in s.split('/') {
         if part.is_empty() {
@@ -908,10 +914,79 @@ impl ChildProc {
     /// stdout pipe open, and the host must not block on it.
     fn kill_and_reap(mut self) {
         self.stdin = None;
-        let _ = self.child.kill();
+        let _ = kill_child(&mut self.child);
         let _ = self.child.wait();
         self.drain.abandon();
     }
+}
+
+/// Ends `child` at once. Windows has no signals, so there the exit code is set to what
+/// `child_wait` reports for `SIGKILL`.
+fn kill_child(child: &mut std::process::Child) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn TerminateProcess(process: *mut std::ffi::c_void, code: u32) -> i32;
+        }
+        // SAFETY: `child` owns the process handle for the whole call.
+        if child.try_wait()?.is_some()
+            || unsafe { TerminateProcess(child.as_raw_handle().cast(), 128 + 9) } != 0
+        {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        // It may have exited on its own in between.
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        Err(err)
+    }
+    #[cfg(not(windows))]
+    child.kill()
+}
+
+/// `UdpSocket::bind`, without Windows' habit of failing the next receive because an earlier
+/// datagram went to a closed port.
+fn bind_udp(addr: impl ToSocketAddrs) -> std::io::Result<UdpSocket> {
+    let sock = UdpSocket::bind(addr)?;
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawSocket;
+        const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn WSAIoctl(
+                s: usize,
+                code: u32,
+                input: *const c_void,
+                input_len: u32,
+                output: *mut c_void,
+                output_len: u32,
+                returned: *mut u32,
+                overlapped: *mut c_void,
+                completion: *mut c_void,
+            ) -> i32;
+        }
+        let (off, mut returned) = (0u32, 0u32);
+        // SAFETY: the in and out buffers outlive this synchronous call. Failure is harmless.
+        unsafe {
+            WSAIoctl(
+                sock.as_raw_socket() as usize,
+                SIO_UDP_CONNRESET,
+                (&raw const off).cast(),
+                4,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+    Ok(sock)
 }
 
 /// `status` for `child_wait`: the exit code, or `128 + signal` if a signal ended the child.
@@ -2362,6 +2437,8 @@ impl HostEnv for OsHost {
         }
         let file = match opts.open(&target) {
             Ok(f) => f,
+            // Windows refuses to open a directory at all, with "access denied".
+            Err(_) if cfg!(windows) && target.is_dir() => return (false, EISDIR),
             Err(e) => return (false, errno_of(&e)),
         };
         if file.metadata().map(|m| m.is_dir()).unwrap_or(false) {
@@ -2916,7 +2993,7 @@ impl HostEnv for OsHost {
             } else {
                 "0.0.0.0:0"
             };
-            match UdpSocket::bind(bind_addr) {
+            match bind_udp(bind_addr) {
                 Ok(s) => {
                     e.insert(s);
                 }
@@ -2950,7 +3027,7 @@ impl HostEnv for OsHost {
             if let Some(existing) = self.udp_socks.get(&net_tok) {
                 existing
             } else {
-                match UdpSocket::bind((host_str, 0u16)) {
+                match bind_udp((host_str, 0u16)) {
                     Ok(s) => {
                         self.udp_socks.insert(net_tok, s);
                         &self.udp_socks[&net_tok]
@@ -2959,7 +3036,7 @@ impl HostEnv for OsHost {
                 }
             }
         } else {
-            match UdpSocket::bind((host_str, bind_port as u16)) {
+            match bind_udp((host_str, bind_port as u16)) {
                 Ok(s) => {
                     owned_sock = s;
                     &owned_sock
@@ -2978,10 +3055,11 @@ impl HostEnv for OsHost {
             }
         }
         let cap = (max_len as usize).min(65536);
-        let mut buf = vec![0u8; cap];
+        // Windows fails a receive into a short buffer instead of cutting the datagram.
+        let mut buf = vec![0u8; if cfg!(windows) { 65536 } else { cap }];
         match sock.recv_from(&mut buf) {
             Ok((n, peer)) => {
-                buf.truncate(n);
+                buf.truncate(n.min(cap));
                 (
                     true,
                     buf,
@@ -2989,6 +3067,9 @@ impl HostEnv for OsHost {
                     i64::from(peer.port()),
                     0,
                 )
+            }
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::TimedOut => {
+                (false, Vec::new(), Vec::new(), 0, EAGAIN)
             }
             Err(e) => (false, Vec::new(), Vec::new(), 0, errno_of(&e)),
         }
@@ -3357,6 +3438,17 @@ impl HostEnv for OsHost {
             let eq = e.iter().position(|&b| b == b'=').ok_or(EINVAL)?;
             cmd.env(os_from_bytes(&e[..eq])?, os_from_bytes(&e[eq + 1..])?);
         }
+        // Without it Winsock and the system crypto fail to load in the child. It names a fixed
+        // system folder, so it carries nothing the program could not already know.
+        #[cfg(windows)]
+        if !env
+            .iter()
+            .any(|e| e.len() > 10 && e[..11].eq_ignore_ascii_case(b"SystemRoot="))
+        {
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                cmd.env("SystemRoot", root);
+            }
+        }
         if let Some(dir) = &self.exec_cwd {
             cmd.current_dir(dir);
         }
@@ -3448,7 +3540,7 @@ impl HostEnv for OsHost {
     /// `SIGKILL`; a child that already exited (not yet waited) is `Ok`.
     fn child_kill(&mut self, child_tok: u64) -> Result<(), i64> {
         let c = self.children.get_mut(&child_tok).ok_or(EBADF)?;
-        match c.child.kill() {
+        match kill_child(&mut c.child) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
             Err(e) => Err(errno_of(&e)),

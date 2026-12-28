@@ -1,5 +1,8 @@
 // Copyright (c) 2026 Creative Artistic Technology Camp
 
+pub mod os_errno;
+#[cfg(windows)]
+pub mod os_private;
 pub mod tls;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -1421,7 +1424,10 @@ fn load_tls_client_cfg() -> Result<Arc<rustls::ClientConfig>, i32> {
         .get_or_init(|| {
             let mut cfg = tls::TlsConfig::new();
             if let Ok(raw) = std::env::var("BINARIC_TLS_CA") {
-                for path in raw.split(':').filter(|s| !s.is_empty()) {
+                for path in raw
+                    .split(if cfg!(windows) { ';' } else { ':' })
+                    .filter(|s| !s.is_empty())
+                {
                     if !std::path::Path::new(path).exists() {
                         return Err(2);
                     }
@@ -1454,11 +1460,21 @@ fn load_tls_server_cfg() -> Result<Arc<rustls::ServerConfig>, i32> {
         .clone()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe fn with_borrowed_stream<R>(fd: i32, f: impl FnOnce(&mut std::net::TcpStream) -> R) -> R {
     use std::mem::ManuallyDrop;
-    use std::os::unix::io::FromRawFd;
-    let mut stream = unsafe { ManuallyDrop::new(std::net::TcpStream::from_raw_fd(fd)) };
+    #[cfg(unix)]
+    let stream = {
+        use std::os::unix::io::FromRawFd;
+        unsafe { std::net::TcpStream::from_raw_fd(fd) }
+    };
+    // Handles have 32 significant bits, so the C shim passes the SOCKET itself as `fd`.
+    #[cfg(windows)]
+    let stream = {
+        use std::os::windows::io::FromRawSocket;
+        unsafe { std::net::TcpStream::from_raw_socket(fd as u32 as _) }
+    };
+    let mut stream = ManuallyDrop::new(stream);
     f(&mut stream)
 }
 
@@ -2158,7 +2174,7 @@ pub unsafe extern "C" fn binaric_rt_key_open(
 }
 
 /// # Safety
-/// `fd` must be a valid open stream socket owned by the caller for the duration of the call;
+/// `fd` must be a valid open stream socket (on Windows, the SOCKET value) owned by the caller for the duration of the call;
 /// `sni_ptr` must be valid for `sni_len` bytes when `sni_len > 0`.
 #[no_mangle]
 pub unsafe extern "C" fn binaric_rt_tls_connect(
@@ -2167,12 +2183,12 @@ pub unsafe extern "C" fn binaric_rt_tls_connect(
     sni_ptr: *const u8,
     sni_len: usize,
 ) -> i32 {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (tok, fd, sni_ptr, sni_len);
         return 38;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if fd < 0 {
             return 9;
@@ -2209,15 +2225,15 @@ pub unsafe extern "C" fn binaric_rt_tls_connect(
 }
 
 /// # Safety
-/// `fd` must be a valid open stream socket owned by the caller for the duration of the call.
+/// `fd` must be a valid open stream socket (on Windows, the SOCKET value) owned by the caller for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn binaric_rt_tls_accept(tok: u64, fd: i32) -> i32 {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (tok, fd);
         return 38;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if fd < 0 {
             return 9;
@@ -2258,7 +2274,7 @@ pub unsafe extern "C" fn binaric_rt_tls_accept(tok: u64, fd: i32) -> i32 {
 /// handle is revoked as soon as the handshake ends.
 ///
 /// # Safety
-/// `fd` must be a valid open stream socket owned by the caller for the duration of the call;
+/// `fd` must be a valid open stream socket (on Windows, the SOCKET value) owned by the caller for the duration of the call;
 /// `pem_ptr` must be valid for `pem_len` bytes when `pem_len > 0`.
 #[no_mangle]
 pub unsafe extern "C" fn binaric_rt_tls_accept_with_key(
@@ -2268,12 +2284,12 @@ pub unsafe extern "C" fn binaric_rt_tls_accept_with_key(
     pem_ptr: *const u8,
     pem_len: usize,
 ) -> i32 {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (tok, fd, key_tok, pem_ptr, pem_len);
         return 38;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if fd < 0 {
             return 9;
@@ -2320,7 +2336,7 @@ pub unsafe extern "C" fn binaric_rt_tls_accept_with_key(
 }
 
 /// # Safety
-/// `fd` must be a valid open stream socket owned by the caller for the duration of the call;
+/// `fd` must be a valid open stream socket (on Windows, the SOCKET value) owned by the caller for the duration of the call;
 /// `out_ptr` and `out_len` must be valid, writable non-null pointers.
 #[no_mangle]
 pub unsafe extern "C" fn binaric_rt_tls_read(
@@ -2330,12 +2346,12 @@ pub unsafe extern "C" fn binaric_rt_tls_read(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (tok, fd, max_len, out_ptr, out_len);
         return 38;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if max_len < 0 {
             return 22;
@@ -2364,7 +2380,7 @@ pub unsafe extern "C" fn binaric_rt_tls_read(
 }
 
 /// # Safety
-/// `fd` must be a valid open stream socket owned by the caller for the duration of the call;
+/// `fd` must be a valid open stream socket (on Windows, the SOCKET value) owned by the caller for the duration of the call;
 /// `data_ptr` must be valid for `data_len` bytes when `data_len > 0`; `out_written` may be null.
 #[no_mangle]
 pub unsafe extern "C" fn binaric_rt_tls_write(
@@ -2374,12 +2390,12 @@ pub unsafe extern "C" fn binaric_rt_tls_write(
     data_len: usize,
     out_written: *mut i64,
 ) -> i32 {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (tok, fd, data_ptr, data_len, out_written);
         return 38;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if fd < 0 {
             return 9;
@@ -2416,12 +2432,12 @@ pub unsafe extern "C" fn binaric_rt_tls_write(
 /// the call.
 #[no_mangle]
 pub unsafe extern "C" fn binaric_rt_tls_close(tok: u64, fd: i32) -> i32 {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (tok, fd);
         return 38;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let handle = {
             let Ok(mut map) = global_tls_sessions().lock() else {

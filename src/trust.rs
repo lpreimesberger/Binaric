@@ -368,6 +368,9 @@ pub fn ensure_trust_dir(dir: &Path) -> Result<(), String> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("trust dir '{}': {e}", dir.display()))?;
     }
+    #[cfg(windows)]
+    binaric_crypto_rt::os_private::restrict_to_user(dir)
+        .map_err(|e| format!("trust dir '{}': {e}", dir.display()))?;
     Ok(())
 }
 

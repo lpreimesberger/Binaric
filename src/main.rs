@@ -101,8 +101,12 @@ fn welcome_and_wait() {
          \n\
          Press Enter to close."
     );
-    let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+    use std::io::IsTerminal as _;
+    // Alone on a hidden console there is nobody to press Enter.
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
 }
 
 fn os_to_str<'a>(s: &'a std::ffi::OsStr, what: &str) -> Result<&'a str, String> {
@@ -949,7 +953,15 @@ fn cmd_git_init(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
-    let store_str = store_dir.to_string_lossy().to_string();
+    let mut store_str = store_dir.to_string_lossy().to_string();
+    if cfg!(windows) {
+        // Git's ignore and attribute patterns take `/` only.
+        store_str = store_str.replace('\\', "/");
+    }
+    // Nor do they match anything behind a leading `./`.
+    while let Some(rest) = store_str.strip_prefix("./") {
+        store_str = rest.to_string();
+    }
     let gitignore_entries = [
         format!("{store_str}/objects/*.sexpr"),
         format!("{store_str}/history/"),
@@ -1212,6 +1224,7 @@ fn cmd_check(
 ) -> Result<(), String> {
     let trusted = load_trusted_keys(trust_paths)?;
     let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    let src = src.strip_prefix('\u{feff}').unwrap_or(&src).to_string();
     let effective_store = match store_dir {
         Some(dir) => Some(dir.to_path_buf()),
         None if Path::new(".binaric").exists() => Some(PathBuf::from(".binaric")),

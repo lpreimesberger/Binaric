@@ -28,10 +28,29 @@ pub fn launched_into_own_console() -> bool {
     false
 }
 
+/// Closes a console that exists only for this process; one shared with a terminal stays.
+/// Output after this goes nowhere.
+pub fn close_own_console() {
+    #[cfg(windows)]
+    if launched_into_own_console() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn FreeConsole() -> i32;
+        }
+        // SAFETY: takes no arguments and only detaches this process from its console.
+        unsafe { FreeConsole() };
+    }
+}
+
 /// After printing help: if launched into its own console, say how to use the
 /// tool from a terminal and wait for Enter so the window stays open.
 pub fn pause_if_launched_alone() {
-    if launched_into_own_console() {
+    use std::io::IsTerminal as _;
+    // A program can also be alone on a hidden console, with nobody there to press Enter.
+    if launched_into_own_console()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
         println!(
             "\nThis is a command-line tool: open a terminal (Windows Terminal, PowerShell\n\
              or cmd) and run the commands above. Docs: https://github.com/lpreimesberger/Binaric\n\

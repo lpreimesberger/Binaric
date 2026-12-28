@@ -578,7 +578,7 @@ pub fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, MsgError> {
     Ok(out)
 }
 
-/// Writes decrypted data, readable by the owner only on Unix.
+/// Writes decrypted data, readable by its owner only.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<(), MsgError> {
     let io = |e: std::io::Error| MsgError::Io(format!("'{}': {e}", path.display()));
     let mut options = std::fs::OpenOptions::new();
@@ -597,6 +597,10 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<(), MsgError> {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(io)?;
         }
+    }
+    #[cfg(windows)]
+    if file.metadata().map_err(io)?.is_file() {
+        binaric_crypto_rt::os_private::restrict_to_user(path).map_err(io)?;
     }
     file.write_all(data).map_err(io)
 }

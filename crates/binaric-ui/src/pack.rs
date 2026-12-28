@@ -168,9 +168,55 @@ fn open_exe() -> Result<File, String> {
     File::open(path).map_err(|e| format!("cannot read this executable: {e}"))
 }
 
-/// The last [`FOOTER_LEN`] bytes of `file`, if they end in the magic, and the file length.
+/// Where the Authenticode signature of a signed Windows executable starts. Signing appends it,
+/// so in a signed packed app it follows the footer.
+fn signature_start(file: &mut File, len: u64) -> Option<u64> {
+    let mut at = |pos: u64, buf: &mut [u8]| {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(buf).ok()
+    };
+    let (mut b2, mut b4) = ([0; 2], [0; 4]);
+    at(0, &mut b2)?;
+    if &b2 != b"MZ" {
+        return None;
+    }
+    at(0x3c, &mut b4)?;
+    let pe = u64::from(u32::from_le_bytes(b4));
+    at(pe, &mut b4)?;
+    if &b4 != b"PE\0\0" {
+        return None;
+    }
+    // The optional header follows; entry 4 of its data directories is the certificate table,
+    // the one entry that holds a file offset.
+    at(pe + 24, &mut b2)?;
+    let dirs = match u16::from_le_bytes(b2) {
+        0x10b => 96,
+        0x20b => 112,
+        _ => return None,
+    };
+    at(pe + 24 + dirs + 4 * 8, &mut b4)?;
+    let start = u64::from(u32::from_le_bytes(b4));
+    at(pe + 24 + dirs + 4 * 8 + 4, &mut b4)?;
+    let size = u64::from(u32::from_le_bytes(b4));
+    (start != 0 && size != 0 && start + size == len).then_some(start)
+}
+
+/// The last [`FOOTER_LEN`] bytes of `file`, if they end in the magic, and the offset they end
+/// at: the file length, or the start of a code signature added after packing.
 fn read_footer(file: &mut File) -> io::Result<Option<([u8; FOOTER_LEN], u64)>> {
-    let len = file.seek(SeekFrom::End(0))?;
+    let mut len = file.seek(SeekFrom::End(0))?;
+    if let Some(start) = signature_start(file, len) {
+        // The signature is 8-byte aligned, behind up to 7 zeros.
+        let mut tail = [0; 15];
+        if start >= tail.len() as u64 {
+            file.seek(SeekFrom::Start(start - tail.len() as u64))?;
+            file.read_exact(&mut tail)?;
+            let zeros = tail.iter().rev().take(7).take_while(|b| **b == 0).count();
+            if tail[..tail.len() - zeros].ends_with(&MAGIC) {
+                len = start - zeros as u64;
+            }
+        }
+    }
     if len < MAGIC.len() as u64 {
         return Ok(None);
     }
@@ -541,6 +587,12 @@ pub fn cmd_pack(args: &[OsString]) -> Result<(), String> {
             .into_owned()
     });
 
+    // Windows starts a program by its extension.
+    let mut output = output;
+    if cfg!(windows) && output.extension().is_none() {
+        output.set_extension("exe");
+    }
+
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this executable: {e}"))?;
     for keep in [&exe, &input].into_iter().chain(&trust) {
         if same_file(&output, keep) {
@@ -638,6 +690,7 @@ impl PrivateDir {
     fn new(kind: &str) -> Result<PrivateDir, String> {
         let create = || -> io::Result<PathBuf> {
             let path = std::env::temp_dir().join(format!("binaric-ui-{kind}-{}", random_hex()?));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -645,6 +698,11 @@ impl PrivateDir {
                 builder.mode(0o700);
             }
             builder.create(&path)?;
+            #[cfg(windows)]
+            if let Err(e) = binaric_crypto_rt::os_private::restrict_to_user(&path) {
+                let _ = fs::remove_dir(&path);
+                return Err(e);
+            }
             Ok(path)
         };
         create()
@@ -661,6 +719,7 @@ impl Drop for PrivateDir {
             for entry in entries.flatten() {
                 if let Ok(meta) = entry.metadata() {
                     let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)] // Not Unix.
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(entry.path(), perms);
                 }
@@ -1008,6 +1067,11 @@ impl Packed {
             self.grants(),
             Self::signer(&bundle)
         );
+        // Started from Explorer, a packed app needs only its own window. Closing the console
+        // that came with it would also kill the app before it removes a private copy.
+        if args.screenshot.is_none() {
+            binaric::console::close_own_console();
+        }
         app.with_fullscreen(fullscreen).launch(Launch {
             engine: c.engine,
             fuel: c.fuel,

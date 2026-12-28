@@ -12,6 +12,7 @@ const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER: i32 = 1;
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+const SE_FILE_OBJECT: u32 = 1;
 const SDDL_REVISION_1: u32 = 1;
 
 #[link(name = "kernel32")]
@@ -38,7 +39,21 @@ extern "system" {
         out: *mut *mut c_void,
         size: *mut u32,
     ) -> i32;
-    fn SetFileSecurityW(path: *const u16, info: u32, sd: *mut c_void) -> i32;
+    fn GetSecurityDescriptorDacl(
+        sd: *mut c_void,
+        present: *mut i32,
+        dacl: *mut *mut c_void,
+        defaulted: *mut i32,
+    ) -> i32;
+    fn SetNamedSecurityInfoW(
+        name: *mut u16,
+        object_type: u32,
+        info: u32,
+        owner: *mut c_void,
+        group: *mut c_void,
+        dacl: *mut c_void,
+        sacl: *mut c_void,
+    ) -> u32;
 }
 
 /// The SID of the user this process runs as, e.g. `S-1-5-21-...`.
@@ -76,16 +91,17 @@ fn current_user_sid() -> io::Result<String> {
 /// folder grants. Call it before writing the secret. A filesystem without permissions (FAT,
 /// some network shares) is left as it is, as `chmod` does on Unix.
 pub fn restrict_to_user(path: &Path) -> io::Result<()> {
-    const ERROR_INVALID_FUNCTION: i32 = 1;
-    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_FUNCTION: u32 = 1;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
     let inherit = if path.is_dir() { "OICI" } else { "" };
     let user = current_user_sid()?;
     let sddl: Vec<u16> =
         format!("D:P(A;{inherit};FA;;;{user})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)\0")
             .encode_utf16()
             .collect();
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: both strings are NUL-terminated and the descriptor is freed after its one use.
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: both strings are NUL-terminated and `sd` outlives `dacl`, which is only borrowed for
+    // the synchronous `SetNamedSecurityInfoW` call before `LocalFree(sd)`.
     unsafe {
         let mut sd = null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -97,14 +113,33 @@ pub fn restrict_to_user(path: &Path) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl = null_mut();
+        let ok = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+        if ok == 0 || present == 0 || dacl.is_null() {
+            let err = if ok == 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other("security descriptor missing DACL")
+            };
+            LocalFree(sd);
+            return Err(err);
+        }
         let info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-        let ok = SetFileSecurityW(wide.as_ptr(), info, sd);
-        let err = io::Error::last_os_error();
+        let rc = SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            info,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        );
         LocalFree(sd);
-        match err.raw_os_error() {
-            _ if ok != 0 => Ok(()),
-            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => Ok(()),
-            _ => Err(err),
+        match rc {
+            0 | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED => Ok(()),
+            _ => Err(io::Error::from_raw_os_error(rc as i32)),
         }
     }
 }

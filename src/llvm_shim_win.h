@@ -563,6 +563,8 @@ static BW_UNUSED int bw_fsync(int fd) {
 static BW_UNUSED int bw_unlinkat(int dirfd, const char *name, int flags) {
     wchar_t *p = bw_beneath(dirfd, name);
     if (!p) { return -1; }
+    DWORD attrs = 0;
+    if (bw_probe(p, &attrs) != 0) { free(p); return -1; }
     BOOL ok = (flags & AT_REMOVEDIR) ? RemoveDirectoryW(p) : DeleteFileW(p);
     DWORD code = GetLastError();
     free(p);
@@ -574,6 +576,9 @@ static BW_UNUSED int bw_renameat(int from_dir, const char *from, int to_dir, con
     if (!a) { return -1; }
     wchar_t *b = bw_beneath(to_dir, to);
     if (!b) { free(a); return -1; }
+    DWORD attrs = 0;
+    if (bw_probe(a, &attrs) != 0) { free(a); free(b); return -1; }
+    if (bw_probe(b, &attrs) != 0 && errno != 2) { free(a); free(b); return -1; }
     BOOL ok = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
     DWORD code = GetLastError();
     free(a); free(b);

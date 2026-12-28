@@ -194,6 +194,10 @@ fn signature_start(file: &mut File, len: u64) -> Option<u64> {
         0x20b => 112,
         _ => return None,
     };
+    at(pe + 24 + dirs - 4, &mut b4)?;
+    if u32::from_le_bytes(b4) <= 4 {
+        return None;
+    }
     at(pe + 24 + dirs + 4 * 8, &mut b4)?;
     let start = u64::from(u32::from_le_bytes(b4));
     at(pe + 24 + dirs + 4 * 8 + 4, &mut b4)?;

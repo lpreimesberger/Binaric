@@ -30,7 +30,7 @@ Human programming languages serialize rich multi-dimensional program structure i
 
 ### Option A — Prebuilt Release Binary
 
-Download the latest archive for Linux (`x86_64` / `aarch64`, built on Ubuntu 22.04 / glibc 2.35+ with bundled `libbinaric_crypto_rt.a`), or Windows (macOS builds are paused; build from source with `cargo install --path .`) from [**GitHub Releases**](https://github.com/lpreimesberger/Binaric/releases), put `binaric` on your `PATH`, and run:
+Download the latest archive for Linux (`x86_64` / `aarch64`, built on Ubuntu 22.04 / glibc 2.35+ with bundled `libbinaric_crypto_rt.a`), or Windows (`x86_64` / `aarch64`, with bundled `binaric_crypto_rt.lib`; `binaric compile` there needs LLVM clang and the Visual Studio Build Tools) (macOS builds are paused; build from source with `cargo install --path .`) from [**GitHub Releases**](https://github.com/lpreimesberger/Binaric/releases), put `binaric` on your `PATH`, and run:
 
 ```bash
 # Synthesize hello_loop from a typed Hole via masked Editor ops,

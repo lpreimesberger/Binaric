@@ -5091,8 +5091,31 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
     c
 }
 
+const MSVC_CRYPTO_RT_LIB: &str = "binaric_crypto_rt.lib";
+const MINGW_OR_UNIX_CRYPTO_RT_LIB: &str = "libbinaric_crypto_rt.a";
+
+/// Whether the clang on PATH targets MinGW. On Windows it targets MinGW or MSVC, depending on
+/// where it came from, and the two cannot link each other's libraries.
+fn clang_targets_mingw() -> bool {
+    cfg!(windows)
+        && Command::new("clang")
+            .arg("-dumpmachine")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("windows-gnu"))
+}
+
+/// What rustc calls the `binaric-crypto-rt` staticlib for the target clang links for.
+fn crypto_rt_lib_name(mingw: bool) -> &'static str {
+    if cfg!(windows) && !mingw {
+        MSVC_CRYPTO_RT_LIB
+    } else {
+        MINGW_OR_UNIX_CRYPTO_RT_LIB
+    }
+}
+
 fn resolve_crypto_rt_staticlib(
     env_path: Option<&std::ffi::OsStr>,
+    lib_name: &str,
     exe_dir: Option<&Path>,
     target_dir: &Path,
     manifest_dir: &Path,
@@ -5112,10 +5135,10 @@ fn resolve_crypto_rt_staticlib(
     }
     if let Some(dir) = exe_dir {
         for candidate in [
-            dir.join("libbinaric_crypto_rt.a"),
-            dir.join("../lib/libbinaric_crypto_rt.a"),
-            dir.join("../libbinaric_crypto_rt.a"),
-            dir.join("deps/libbinaric_crypto_rt.a"),
+            dir.join(lib_name),
+            dir.join("../lib").join(lib_name),
+            dir.join("..").join(lib_name),
+            dir.join("deps").join(lib_name),
         ] {
             if candidate.is_file() {
                 return Ok(candidate);
@@ -5123,7 +5146,7 @@ fn resolve_crypto_rt_staticlib(
         }
     }
     for prof in profiles {
-        let candidate = target_dir.join(prof).join("libbinaric_crypto_rt.a");
+        let candidate = target_dir.join(prof).join(lib_name);
         if candidate.is_file() {
             return Ok(candidate);
         }
@@ -5133,18 +5156,27 @@ fn resolve_crypto_rt_staticlib(
         let searched = match exe_dir {
             Some(dir) => format!(
                 "{}, {}, {}, {}",
-                dir.join("libbinaric_crypto_rt.a").display(),
-                dir.join("../lib/libbinaric_crypto_rt.a").display(),
-                dir.join("../libbinaric_crypto_rt.a").display(),
-                dir.join("deps/libbinaric_crypto_rt.a").display(),
+                dir.join(lib_name).display(),
+                dir.join("../lib").join(lib_name).display(),
+                dir.join("..").join(lib_name).display(),
+                dir.join("deps").join(lib_name).display(),
             ),
-            None => "next to the binaric binary and ../lib/libbinaric_crypto_rt.a".to_string(),
+            None => format!("next to the binaric binary and ../lib/{lib_name}"),
         };
+        if lib_name != MSVC_CRYPTO_RT_LIB
+            && exe_dir.is_some_and(|dir| dir.join(MSVC_CRYPTO_RT_LIB).is_file())
+        {
+            return Err(LlvmError::CompilerFailed(format!(
+                "the clang on PATH targets MinGW, but the {MSVC_CRYPTO_RT_LIB} shipped with binaric \
+                 is for MSVC. Put LLVM's own Windows clang (with the Visual Studio Build Tools) \
+                 first on PATH, or set BINARIC_CRYPTO_RT_LIB to a MinGW build of {MINGW_OR_UNIX_CRYPTO_RT_LIB}"
+            )));
+        }
         return Err(LlvmError::CompilerFailed(format!(
-            "could not locate libbinaric_crypto_rt.a (required for native compilation of crypto/TLS/gzip ops). \
+            "could not locate {lib_name} (required for native compilation of crypto/TLS/gzip ops). \
              Checked BINARIC_CRYPTO_RT_LIB and [{searched}]. \
-             Keep libbinaric_crypto_rt.a from the release archive alongside binaric, install it into \
-             <prefix>/lib/libbinaric_crypto_rt.a, or set BINARIC_CRYPTO_RT_LIB=/path/to/libbinaric_crypto_rt.a"
+             Keep {lib_name} from the release archive alongside binaric, install it into \
+             <prefix>/lib/{lib_name}, or set BINARIC_CRYPTO_RT_LIB=/path/to/{lib_name}"
         )));
     }
 
@@ -5158,12 +5190,11 @@ fn resolve_crypto_rt_staticlib(
     }
     let out = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            LlvmError::CompilerFailed(
-                "could not locate libbinaric_crypto_rt.a and `cargo` is not available on PATH to build it. \
-                 Keep libbinaric_crypto_rt.a alongside binaric, install it into <prefix>/lib/libbinaric_crypto_rt.a, \
-                 or set BINARIC_CRYPTO_RT_LIB=/path/to/libbinaric_crypto_rt.a"
-                    .to_string(),
-            )
+            LlvmError::CompilerFailed(format!(
+                "could not locate {lib_name} and `cargo` is not available on PATH to build it. \
+                 Keep {lib_name} alongside binaric, install it into <prefix>/lib/{lib_name}, \
+                 or set BINARIC_CRYPTO_RT_LIB=/path/to/{lib_name}"
+            ))
         } else {
             e.into()
         }
@@ -5175,17 +5206,17 @@ fn resolve_crypto_rt_staticlib(
             String::from_utf8_lossy(&out.stdout)
         )));
     }
-    let built = target_dir.join(profiles[0]).join("libbinaric_crypto_rt.a");
+    let built = target_dir.join(profiles[0]).join(lib_name);
     if built.is_file() {
         return Ok(built);
     }
     Err(LlvmError::CompilerFailed(format!(
-        "could not locate libbinaric_crypto_rt.a at {}",
+        "could not locate {lib_name} at {}",
         built.display()
     )))
 }
 
-fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
+fn locate_crypto_rt_staticlib(mingw: bool) -> Result<PathBuf, LlvmError> {
     let env_path = std::env::var_os("BINARIC_CRYPTO_RT_LIB");
     let exe_dir = std::env::current_exe()
         .ok()
@@ -5201,6 +5232,7 @@ fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
     };
     resolve_crypto_rt_staticlib(
         env_path.as_deref(),
+        crypto_rt_lib_name(mingw),
         exe_dir.as_deref(),
         &target_dir,
         manifest_dir,
@@ -5210,7 +5242,7 @@ fn locate_crypto_rt_staticlib() -> Result<PathBuf, LlvmError> {
 
 /// Libraries and linker settings the generated program needs, `crypto` meaning it also links
 /// `binaric-crypto-rt`.
-fn native_link_args(crypto: bool) -> Vec<&'static str> {
+fn native_link_args(crypto: bool, mingw: bool) -> Vec<&'static str> {
     if !cfg!(windows) {
         return if crypto {
             vec!["-lpthread", "-ldl", "-lm"]
@@ -5218,11 +5250,6 @@ fn native_link_args(crypto: bool) -> Vec<&'static str> {
             vec!["-lpthread"]
         };
     }
-    // clang targets MinGW or MSVC, depending on where it came from.
-    let mingw = Command::new("clang")
-        .arg("-dumpmachine")
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("windows-gnu"));
     // The main thread gets the 8 MiB stack it has on Linux.
     let mut args = vec![
         if mingw {
@@ -5268,8 +5295,9 @@ pub fn compile_to_native_with_options(
 ) -> Result<NativeBuildReport, LlvmError> {
     let module = emit_llvm_module_with_options(root, resolver, opts)?;
     let c_shim = emit_c_runtime_shim_with_crypto(root, module.uses_crypto);
+    let mingw = clang_targets_mingw();
     let crypto_lib = if module.uses_crypto {
-        Some(locate_crypto_rt_staticlib()?)
+        Some(locate_crypto_rt_staticlib(mingw)?)
     } else {
         None
     };
@@ -5312,7 +5340,7 @@ pub fn compile_to_native_with_options(
     if let Some(ref lib_path) = crypto_lib {
         clang.arg(lib_path);
     }
-    clang.args(native_link_args(crypto_lib.is_some()));
+    clang.args(native_link_args(crypto_lib.is_some(), mingw));
     clang.arg("-o").arg(out_path);
     let output = clang.output();
 
@@ -6155,6 +6183,7 @@ mod tests {
 
     #[test]
     fn resolve_crypto_rt_staticlib_paths_and_errors() {
+        const LIB: &str = MINGW_OR_UNIX_CRYPTO_RT_LIB;
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let root = std::env::temp_dir().join(format!("binaric_crypto_rt_lookup_{pid}_{seq}"));
@@ -6169,6 +6198,7 @@ mod tests {
         std::fs::write(&explicit, b"stub").unwrap();
         let got = resolve_crypto_rt_staticlib(
             Some(explicit.as_os_str()),
+            LIB,
             Some(&bin_dir),
             &empty_target,
             &missing_manifest,
@@ -6180,6 +6210,7 @@ mod tests {
         let missing_explicit = root.join("does_not_exist.a");
         let err = resolve_crypto_rt_staticlib(
             Some(missing_explicit.as_os_str()),
+            LIB,
             Some(&bin_dir),
             &empty_target,
             &missing_manifest,
@@ -6192,6 +6223,7 @@ mod tests {
         // Without the staticlib anywhere and without Cargo.toml, fail cleanly without spawning cargo.
         let err = resolve_crypto_rt_staticlib(
             None,
+            LIB,
             Some(&bin_dir),
             &empty_target,
             &missing_manifest,
@@ -6208,6 +6240,7 @@ mod tests {
         // Empty BINARIC_CRYPTO_RT_LIB falls through to executable-relative lookup.
         let got = resolve_crypto_rt_staticlib(
             Some(std::ffi::OsStr::new("")),
+            LIB,
             Some(&bin_dir),
             &empty_target,
             &missing_manifest,
@@ -6221,6 +6254,7 @@ mod tests {
         std::fs::write(&beside, b"beside").unwrap();
         let got = resolve_crypto_rt_staticlib(
             None,
+            LIB,
             Some(&bin_dir),
             &empty_target,
             &missing_manifest,
@@ -6228,6 +6262,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, beside);
+
+        // An MSVC library beside a MinGW clang is explained, not reported as missing.
+        std::fs::remove_file(&beside).unwrap();
+        std::fs::remove_file(&fhs_lib).unwrap();
+        std::fs::write(bin_dir.join(MSVC_CRYPTO_RT_LIB), b"msvc").unwrap();
+        let find = |lib| {
+            resolve_crypto_rt_staticlib(
+                None,
+                lib,
+                Some(&bin_dir),
+                &empty_target,
+                &missing_manifest,
+                &["release"],
+            )
+        };
+        assert!(find(MSVC_CRYPTO_RT_LIB).is_ok());
+        let msg = find(LIB).unwrap_err().to_string();
+        assert!(msg.contains("targets MinGW"), "unexpected: {msg}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

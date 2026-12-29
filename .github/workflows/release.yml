@@ -162,10 +162,10 @@ jobs:
   # Linux release binaries are built on `ubuntu-22.04` (glibc 2.35 baseline) for
   # broad portability across older distros and cloud GPU containers.
   #
-  # Linux release targets also build `binaric-crypto-rt` (`staticlib`) and
-  # bundle `libbinaric_crypto_rt.a` alongside `binaric` inside
-  # `binaric-<target>.tar.gz`, so `binaric compile` works for crypto/TLS/gzip
-  # programs with only `clang` installed (no Rust toolchain or source checkout).
+  # Every target also builds `binaric-crypto-rt` (`staticlib`) and bundles it with
+  # `binaric` (`libbinaric_crypto_rt.a`, or `binaric_crypto_rt.lib` on Windows), so
+  # `binaric compile` works for crypto/TLS/gzip programs with only `clang` installed
+  # (on Windows also the Visual Studio Build Tools), without Rust or a source checkout.
   # ---------------------------------------------------------------------------
   release-binaries:
     name: release (${{ matrix.target }})
@@ -189,25 +189,29 @@ jobs:
           #   os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            crypto_rt: target/x86_64-pc-windows-msvc/release/binaric_crypto_rt.lib
           - target: aarch64-pc-windows-msvc
             os: windows-latest
+            crypto_rt: target/aarch64-pc-windows-msvc/release/binaric_crypto_rt.lib
     steps:
+      # Check out the tag, not just its commit: build.rs takes the version from it.
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.create-release.outputs.tag }}
 
-      - name: Install Rust toolchain (Linux)
-        if: matrix.crypto_rt != ''
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build `binaric-crypto-rt` staticlib (Linux)
-        if: matrix.crypto_rt != ''
+      - name: Build `binaric-crypto-rt` staticlib
+        shell: bash
         env:
           CARGO_NET_RETRY: 10
           RUSTUP_MAX_RETRIES: 10
         run: |
           set -euo pipefail
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+          if [ "${{ matrix.target }}" != "aarch64-unknown-linux-gnu" ]; then
             cargo build --release -p binaric-crypto-rt --target "${{ matrix.target }}"
           else
             if ! command -v cross >/dev/null 2>&1; then
@@ -226,6 +230,13 @@ jobs:
           include: ${{ matrix.crypto_rt }}
           ref: refs/tags/${{ needs.create-release.outputs.tag }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check the version in the binary
+        if: startsWith(matrix.target, 'x86_64-')
+        shell: bash
+        env:
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: target/${{ matrix.target }}/release/binaric --version | grep -F "binaric $TAG"
 
       - name: Build and upload `binaric-runtime` (portable runtime)
         uses: taiki-e/upload-rust-binary-action@v1

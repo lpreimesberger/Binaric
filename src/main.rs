@@ -82,7 +82,7 @@ fn main() {
 
 /// Start-menu landing screen (the Store requires a visible entry for the CLI).
 fn welcome_and_wait() {
-    let version = option_env!("BINARIC_VERSION").unwrap_or("0.1+DEV");
+    let version = binaric::VERSION;
     println!(
         "Binaric {version}\n\
          \n\
@@ -330,8 +330,11 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("project", "sbom") => Some("usage: binaric project sbom [--path <binaric.json>] [-o <out.json>]"),
         ("bundle", "keygen") => Some("usage: binaric bundle keygen [--alg ml-dsa-87|ed25519] [--with-disclosure-kem] -o <prefix>"),
         ("advisory", "create") => Some("usage: binaric advisory create --target <core_hash> --severity bug|security|critical --title <text> --description <text> [--witness <witness.json>] [--embed-bundle <file.bnr>] --key <auditor.bkey.json|env:VAR|-> --seq <n> -o <out.bmsg.json>"),
+        ("advisory", "runtime-create") => Some("usage: binaric advisory runtime-create --component binaric|binaric-ui|binaric-embed|any [--os any|linux|windows|macos] --affected-before <0.1+N> [--affected-from <0.1+N>] --severity bug|security|critical [--effects <csv>] --title <text> --description <text> [--url <https://...>] --key <k.bkey.json|env:VAR|-> --seq <n> [--markdown] -o <out>"),
         ("advisory", "respond") => Some("usage: binaric advisory respond <advisory.bmsg.json> --status acknowledged|disputed --rationale <text> [--superseded-by <hash>] --key <author.bkey.json|env:VAR|-> --seq <n> -o <out.bmsg.json>"),
         ("advisory", "verify") => Some("usage: binaric advisory verify <file.bmsg.json> [--store <dir>] [--bundle <file.bnr>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--manifest <binaric.json>] [--json]"),
+        ("advisory", "sync") => Some("usage: binaric advisory sync [--source <github:owner/repo|url>]... [--manifest <binaric.json>] [--cache <dir>] [--tls-ca <ca.pem>] [--force] [--json]"),
+        ("advisory", "check-runtime") => Some("usage: binaric advisory check-runtime [--component binaric|binaric-ui|binaric-embed|any] [--version <0.1+N>] [--os any|linux|windows|macos] [--cache <dir>] [--sync] [--source <spec>]... [--tls-ca <ca.pem>] [--trust <k.bpub.json>]... [--trust-auditor <k.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--json]"),
         ("advisory", "seal") => Some("usage: binaric advisory seal <advisory.bmsg.json> --to <author.bpub.json> -o <advisory.bsealed.json>"),
         ("advisory", "open") => Some("usage: binaric advisory open <advisory.bsealed.json> --key <author.bkey.json|env:VAR|-> -o <advisory.bmsg.json>"),
         ("pkg", "retract") => Some("usage: binaric pkg retract <core_hash> --severity bug|security|critical --reason <text> [--superseded-by <hash>] --key <k.bkey.json|env:VAR|-> --seq <n> -o <out.bmsg.json>"),
@@ -340,7 +343,7 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("msg", "seal") => Some("usage: binaric msg seal <in> --to <pub.bpub.json> -o <out.bsealed.json>"),
         ("msg", "open") => Some("usage: binaric msg open <in.bsealed.json> --key <k.bkey.json|env:VAR|-> -o <out>"),
         ("bundle", "sign") => Some("usage: binaric bundle sign <in.bnr> --key <k.bkey.json|env:VAR|-> [-o <out.bnr>]"),
-        ("bundle", "verify") => Some("usage: binaric bundle verify <file.bnr> [--trust <file.bpub>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]"),
+        ("bundle", "verify") => Some("usage: binaric bundle verify <file.bnr> [--trust <file.bpub>]... [--trust-auditor <file.bpub>]... [--trust-dir <dir>] [--use-trust-store] [--advisories <dir>] [--use-advisory-cache] [--manifest <binaric.json>] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]"),
         ("trust", _) => Some("usage: binaric trust <add|rm|list|show> ...\n  add <key.bpub.json> --label <name> [--role author|catalog|auditor]... [--trust-dir <dir>]\n  rm <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>]\n  list [--trust-dir <dir>] [--json]\n  show <pubkey_sha256_or_unique_prefix> [--trust-dir <dir>] [--json]"),
         ("bundle", "inspect") => Some("usage: binaric bundle inspect <file.bnr> [--graph-json] [--sexpr] [--trust <file.bpub>]..."),
         ("pkg", "search") => Some("usage: binaric pkg search [<query>...] [--directory <url>] [--index <url>]... [--trust <cat.bpub>]... [--pure] [--effect <e>]... [--args <csv>] [--results <csv>] [--cap <c>]... [--name <pkg>] [--license <spdx>] [--author <fp>] [--limit <n>] [--tls-ca <pem>] [--json | --dep-json]"),
@@ -525,7 +528,7 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
 }
 
 fn cmd_version() -> Result<(), String> {
-    let version = option_env!("BINARIC_VERSION").unwrap_or("0.1+DEV");
+    let version = binaric::VERSION;
     let commit = option_env!("BINARIC_GIT_COMMIT");
     let short = option_env!("BINARIC_GIT_COMMIT_SHORT");
     let dirty = option_env!("BINARIC_GIT_DIRTY").unwrap_or("0") == "1";
@@ -1345,6 +1348,7 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
     let mut fs_root: Option<PathBuf> = None;
     let mut trust_dir: Option<PathBuf> = None;
     let mut use_trust_store = false;
+    let mut offline = false;
     let mut fuel: u64 = DEFAULT_FUEL;
     let mut pos_args: Vec<std::ffi::OsString> = Vec::new();
     let mut key_flags = KeyFlags::default();
@@ -1355,6 +1359,21 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
             continue;
         }
         match rest[i].to_str() {
+            Some("--offline") => {
+                offline = true;
+                i += 1;
+            }
+            Some("--advisories") | Some("--use-advisory-cache") => {
+                let step = if rest[i].to_str() == Some("--advisories") {
+                    2
+                } else {
+                    1
+                };
+                if step == 2 && rest.get(i + 1).is_none() {
+                    return Err("--advisories requires a directory path".to_string());
+                }
+                i += step;
+            }
             Some("--store") => {
                 let dir = rest
                     .get(i + 1)
@@ -1576,6 +1595,12 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
         (host.lines, results)
     };
 
+    binaric::advisory_sync::maybe_refresh_and_warn_runtime(
+        advisory::RuntimeComponent::Binaric,
+        binaric::VERSION,
+        Some(committed.program.declared_effects),
+        offline,
+    );
     for line in &lines {
         println!("{line}");
     }
@@ -1713,8 +1738,12 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut trust_paths: Vec<PathBuf> = Vec::new();
+    let mut trust_auditor_paths: Vec<PathBuf> = Vec::new();
     let mut trust_dir: Option<PathBuf> = None;
     let mut use_trust_store = false;
+    let mut advisories_dir: Option<PathBuf> = None;
+    let mut use_advisory_cache = false;
+    let mut offline = false;
     let mut require_signed = false;
     let mut strict = false;
     let mut fixed_clock_ms: Option<i64> = None;
@@ -1909,6 +1938,28 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
                 trust_paths.push(PathBuf::from(p));
                 i += 2;
             }
+            Some("--trust-auditor") => {
+                let p = args.get(i + 1).ok_or_else(|| {
+                    "--trust-auditor requires a .bpub.json public key path".to_string()
+                })?;
+                trust_auditor_paths.push(PathBuf::from(p));
+                i += 2;
+            }
+            Some("--advisories") => {
+                let d = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--advisories requires a directory path".to_string())?;
+                advisories_dir = Some(PathBuf::from(d));
+                i += 2;
+            }
+            Some("--use-advisory-cache") => {
+                use_advisory_cache = true;
+                i += 1;
+            }
+            Some("--offline") => {
+                offline = true;
+                i += 1;
+            }
             Some("--trust-dir") => {
                 let dir = args
                     .get(i + 1)
@@ -2006,6 +2057,24 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
     let (_root_meta, committed, imports) = bundle
         .select_root(root_name.as_deref())
         .map_err(|e| e.to_string())?;
+    let adv_trust = TrustOpts {
+        trust: trust_paths.clone(),
+        trust_auditor: trust_auditor_paths,
+        trust_dir: trust_dir.clone(),
+        use_store: use_trust_store,
+    };
+    binaric::advisory_sync::warn_bundle_advisories(
+        &bundle,
+        advisories_dir.as_deref(),
+        use_advisory_cache,
+        &adv_trust,
+    );
+    binaric::advisory_sync::maybe_refresh_and_warn_runtime(
+        advisory::RuntimeComponent::Binaric,
+        binaric::VERSION,
+        Some(imports.effects.union(committed.program.declared_effects)),
+        offline,
+    );
 
     // Step 11: Default-deny authority check against entry caps.
     let mut granted: BTreeSet<String> =
@@ -4360,15 +4429,21 @@ fn ota_advisories(
     enforcement.evaluate(&[root], &lookup, &provenance)
 }
 
-const ADVISORY_SUBS: &str = "create, respond, verify, seal, open";
+const ADVISORY_SUBS: &str =
+    "create, runtime-create, respond, verify, sync, check-runtime, seal, open";
 
 fn advisory_help() -> String {
     [
         "binaric advisory: security advisories (see CANON_SECURITY.md)",
         "  binaric advisory create --target <core_hash> --severity bug|security|critical --title <text> --description <text> [--witness <witness.json>] [--embed-bundle <file.bnr>] --key <auditor.bkey.json> --seq <n> -o <out.bmsg.json>",
+        "  binaric advisory runtime-create --component binaric|binaric-ui|binaric-embed|any [--os any|linux|windows|macos] --affected-before <0.1+N> [--affected-from <0.1+N>] --severity bug|security|critical [--effects <csv>] --title <text> --description <text> [--url <https://...>] --key <k.bkey.json> --seq <n> [--markdown] -o <out>",
         "  binaric advisory respond <advisory.bmsg.json> --status acknowledged|disputed --rationale <text> [--superseded-by <hash>] --key <author.bkey.json> --seq <n> -o <out.bmsg.json>",
         "  binaric advisory verify <file.bmsg.json> [--store <dir>] [--bundle <file.bnr>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--manifest <binaric.json>] [--json]",
         "      Exit 0 only when the signature is valid, the signer holds the needed role and any witness is VERIFIED",
+        "  binaric advisory sync [--source <github:owner/repo|url>]... [--manifest <binaric.json>] [--cache <dir>] [--tls-ca <ca.pem>] [--force] [--json]",
+        "      Pull GHSA feeds (with ETag 304 caching) and extract fenced binaric-msg-v1 envelopes into the advisory cache",
+        "  binaric advisory check-runtime [--component binaric|binaric-ui|binaric-embed|any] [--version <0.1+N>] [--os any|linux|windows|macos] [--cache <dir>] [--sync] [--source <spec>]... [--tls-ca <ca.pem>] [--trust <k.bpub.json>]... [--trust-auditor <k.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--json]",
+        "      Check cached runtime advisories for this version and warn loudly on stderr (always exits 0)",
         "  binaric advisory seal <advisory.bmsg.json> --to <author.bpub.json> -o <advisory.bsealed.json>",
         "  binaric advisory open <advisory.bsealed.json> --key <author.bkey.json> -o <advisory.bmsg.json>",
     ]
@@ -4376,6 +4451,7 @@ fn advisory_help() -> String {
 }
 
 fn cmd_advisory(args: &[String]) -> Result<(), String> {
+    use binaric::advisory_sync;
     use binaric::msg;
 
     let sub = args.first().map(String::as_str);
@@ -4395,6 +4471,21 @@ fn cmd_advisory(args: &[String]) -> Result<(), String> {
             "--seq",
             "-o",
         ],
+        Some("runtime-create") => &[
+            "--component",
+            "--os",
+            "--affected-before",
+            "--affected-from",
+            "--severity",
+            "--effects",
+            "--title",
+            "--description",
+            "--url",
+            "--key",
+            "--seq",
+            "--markdown",
+            "-o",
+        ],
         Some("respond") => &[
             "--status",
             "--rationale",
@@ -4404,6 +4495,24 @@ fn cmd_advisory(args: &[String]) -> Result<(), String> {
             "-o",
         ],
         Some("verify") => &["--store", "--bundle", "--manifest", "--json"],
+        Some("sync") => &[
+            "--source",
+            "--manifest",
+            "--cache",
+            "--tls-ca",
+            "--force",
+            "--json",
+        ],
+        Some("check-runtime") => &[
+            "--component",
+            "--version",
+            "--os",
+            "--cache",
+            "--sync",
+            "--source",
+            "--tls-ca",
+            "--json",
+        ],
         Some("seal") => &["--to", "-o"],
         Some("open") => &["--key", "-o"],
         other => return Err(sub_error("advisory", other, ADVISORY_SUBS)),
@@ -4411,11 +4520,15 @@ fn cmd_advisory(args: &[String]) -> Result<(), String> {
 
     let mut input: Option<&String> = None;
     let mut flags: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut sources: Vec<String> = Vec::new();
     let mut trust = TrustOpts::default();
     let mut json = false;
+    let mut markdown = false;
+    let mut force = false;
+    let mut do_sync = false;
     let mut i = 1usize;
     while i < args.len() {
-        if sub == Some("verify") && trust.take_flag(args, &mut i)? {
+        if matches!(sub, Some("verify" | "check-runtime")) && trust.take_flag(args, &mut i)? {
             continue;
         }
         let arg = &args[i];
@@ -4437,8 +4550,24 @@ fn cmd_advisory(args: &[String]) -> Result<(), String> {
             json = true;
             continue;
         }
+        if flag == "--markdown" {
+            markdown = true;
+            continue;
+        }
+        if flag == "--force" {
+            force = true;
+            continue;
+        }
+        if flag == "--sync" {
+            do_sync = true;
+            continue;
+        }
         let value = args.get(i).ok_or_else(|| format!("{arg} needs a value"))?;
-        flags.insert(flag, value);
+        if flag == "--source" {
+            sources.push(value.to_string());
+        } else {
+            flags.insert(flag, value);
+        }
         i += 1;
     }
 
@@ -4508,6 +4637,199 @@ fn cmd_advisory(args: &[String]) -> Result<(), String> {
             };
             let signed = advisory::sign_payload(&payload, &signing_key()?)?;
             write(signed.to_json().map_err(err)?.as_bytes())
+        }
+        Some("runtime-create") => {
+            if input().is_ok() {
+                return Err(advisory_help());
+            }
+            let affected_effects = flags
+                .get("--effects")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let payload = advisory::RuntimeAdvisory {
+                component: advisory::RuntimeComponent::parse(need("--component")?)?,
+                os: advisory::TargetOs::parse(flags.get("--os").copied().unwrap_or("any"))?,
+                affected_before: need("--affected-before")?.to_string(),
+                affected_from: flags.get("--affected-from").map(|s| s.to_string()),
+                severity: advisory::Severity::parse(need("--severity")?)?,
+                affected_effects,
+                title: need("--title")?.to_string(),
+                description: need("--description")?.to_string(),
+                url: flags.get("--url").map(|s| s.to_string()),
+                seq: seq()?,
+            };
+            let signed = advisory::sign_payload(&payload, &signing_key()?)?;
+            let text = signed.to_json().map_err(err)?;
+            let out = if markdown {
+                advisory_sync::format_markdown_block(&text)
+            } else {
+                text
+            };
+            write(out.as_bytes())
+        }
+        Some("sync") => {
+            let cache = match flags.get("--cache") {
+                Some(p) => PathBuf::from(p),
+                None => advisory_sync::default_advisory_cache_dir()?,
+            };
+            let tls_cfg = match flags.get("--tls-ca") {
+                Some(ca) => {
+                    let pem = fs::read(ca).map_err(|e| format!("--tls-ca '{ca}': {e}"))?;
+                    let mut cfg = binaric_crypto_rt::tls::TlsConfig::new();
+                    cfg.add_ca_pem(&pem).map_err(|e| format!("--tls-ca: {e}"))?;
+                    Some(cfg)
+                }
+                None => None,
+            };
+            if sources.is_empty() {
+                sources.push(advisory_sync::DEFAULT_RUNTIME_REPO.to_string());
+                let manifest_path = flags.get("--manifest").map(PathBuf::from).or_else(|| {
+                    let p = PathBuf::from("binaric.json");
+                    p.is_file().then_some(p)
+                });
+                if let Some(mp) = manifest_path {
+                    let text =
+                        fs::read_to_string(&mp).map_err(|e| format!("'{}': {e}", mp.display()))?;
+                    let cfg = advisory::SecurityConfig::from_manifest_json(&text)
+                        .map_err(|e| format!("'{}': {e}", mp.display()))?;
+                    for s in cfg.advisory_sources {
+                        if !sources.contains(&s) {
+                            sources.push(s);
+                        }
+                    }
+                }
+            }
+            let summary = advisory_sync::sync_sources(
+                &sources,
+                &advisory_sync::SyncOptions::interactive(&cache, tls_cfg.as_ref(), force),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                );
+            } else {
+                for src in &summary.sources {
+                    if src.not_modified {
+                        println!("{}: up to date (304)", src.source);
+                    } else {
+                        println!(
+                            "{}: {} envelope(s), {} runtime notice(s)",
+                            src.source, src.envelopes_written, src.runtime_notices
+                        );
+                    }
+                }
+                for w in &summary.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            let ring = binaric::trust::default_trust_dir()
+                .ok()
+                .and_then(|d| binaric::trust::load_trust_dir_or_empty(&d).ok());
+            let findings = advisory_sync::check_runtime_in_cache(
+                &cache,
+                advisory::RuntimeComponent::Binaric,
+                binaric::VERSION,
+                advisory::TargetOs::current(),
+                None,
+                ring.as_ref(),
+            );
+            if !findings.is_empty() {
+                eprint!(
+                    "{}",
+                    advisory_sync::format_runtime_scream(
+                        advisory::RuntimeComponent::Binaric,
+                        binaric::VERSION,
+                        &findings,
+                    )
+                );
+            }
+            Ok(())
+        }
+        Some("check-runtime") => {
+            let component = advisory::RuntimeComponent::parse(
+                flags.get("--component").copied().unwrap_or("binaric"),
+            )?;
+            let version = flags.get("--version").copied().unwrap_or(binaric::VERSION);
+            let os = match flags.get("--os") {
+                Some(s) => advisory::TargetOs::parse(s)?,
+                None => advisory::TargetOs::current(),
+            };
+            let cache = match flags.get("--cache") {
+                Some(p) => PathBuf::from(p),
+                None => advisory_sync::default_advisory_cache_dir()?,
+            };
+            if do_sync {
+                let tls_cfg = match flags.get("--tls-ca") {
+                    Some(ca) => {
+                        let pem = fs::read(ca).map_err(|e| format!("--tls-ca '{ca}': {e}"))?;
+                        let mut cfg = binaric_crypto_rt::tls::TlsConfig::new();
+                        cfg.add_ca_pem(&pem).map_err(|e| format!("--tls-ca: {e}"))?;
+                        Some(cfg)
+                    }
+                    None => None,
+                };
+                let sync_list = if sources.is_empty() {
+                    vec![advisory_sync::DEFAULT_RUNTIME_REPO.to_string()]
+                } else {
+                    sources.clone()
+                };
+                if let Err(e) = advisory_sync::sync_sources(
+                    &sync_list,
+                    &advisory_sync::SyncOptions::interactive(&cache, tls_cfg.as_ref(), false),
+                ) {
+                    eprintln!("warning: could not refresh runtime advisories: {e}");
+                }
+            }
+            let ring = if trust.trust_dir.is_some()
+                || trust.use_store
+                || !trust.trust.is_empty()
+                || !trust.trust_auditor.is_empty()
+            {
+                Some(trust.ring(&[])?)
+            } else {
+                binaric::trust::default_trust_dir()
+                    .ok()
+                    .and_then(|d| binaric::trust::load_trust_dir_or_empty(&d).ok())
+            };
+            let findings = advisory_sync::check_runtime_in_cache(
+                &cache,
+                component,
+                version,
+                os,
+                None,
+                ring.as_ref(),
+            );
+            if json {
+                let doc = serde_json::json!({
+                    "component": component.as_str(),
+                    "version": version,
+                    "os": os.as_str(),
+                    "findings": findings,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+                );
+            } else if findings.is_empty() {
+                println!(
+                    "{} {version} ({}): no matching runtime advisories",
+                    component.as_str(),
+                    os.as_str()
+                );
+            } else {
+                eprint!(
+                    "{}",
+                    advisory_sync::format_runtime_scream(component, version, &findings)
+                );
+            }
+            Ok(())
         }
         Some("respond") => {
             let raw = msg::read_bounded(input()?, advisory::MAX_ADVISORY_FILE_LEN).map_err(err)?;
@@ -4591,6 +4913,15 @@ fn advisory_verify(
             .map(|_| ())
             .map_err(|e| e.to_string());
         out["response"] = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+    } else if verified.kind == advisory::KIND_RUNTIME_ADVISORY {
+        let p: advisory::RuntimeAdvisory = advisory::parse_payload(&verified)?;
+        trust_result = msg::check_trust(&verified, &ring, None)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        out["runtime_advisory"] = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+        out["severity"] = p.severity.as_str().into();
+        out["title"] = p.title.clone().into();
+        out["description"] = p.description.clone().into();
     } else {
         let p: advisory::Advisory = advisory::parse_payload(&verified)?;
         trust_result = advisory::check_auditor(&verified, &ring, &config.trusted_auditors);
@@ -5019,8 +5350,12 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
         Some("verify") => {
             let mut path: Option<String> = None;
             let mut trust_paths: Vec<PathBuf> = Vec::new();
+            let mut trust_auditor_paths: Vec<PathBuf> = Vec::new();
             let mut trust_dir: Option<PathBuf> = None;
             let mut use_trust_store = false;
+            let mut advisories_dir: Option<PathBuf> = None;
+            let mut use_advisory_cache = false;
+            let mut manifest_path: Option<PathBuf> = None;
             let mut require_signed = false;
             let mut strict = false;
             let mut profile = CryptoProfile::Default;
@@ -5032,6 +5367,31 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                             "--trust requires a .bpub.json public key path".to_string()
                         })?;
                         trust_paths.push(PathBuf::from(p));
+                        i += 2;
+                    }
+                    "--trust-auditor" => {
+                        let p = args.get(i + 1).ok_or_else(|| {
+                            "--trust-auditor requires a .bpub.json public key path".to_string()
+                        })?;
+                        trust_auditor_paths.push(PathBuf::from(p));
+                        i += 2;
+                    }
+                    "--advisories" => {
+                        let d = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--advisories requires a directory path".to_string())?;
+                        advisories_dir = Some(PathBuf::from(d));
+                        i += 2;
+                    }
+                    "--use-advisory-cache" => {
+                        use_advisory_cache = true;
+                        i += 1;
+                    }
+                    "--manifest" => {
+                        let m = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--manifest requires a binaric.json path".to_string())?;
+                        manifest_path = Some(PathBuf::from(m));
                         i += 2;
                     }
                     "--trust-dir" => {
@@ -5075,7 +5435,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
                 }
             }
             let path = path.ok_or_else(|| {
-                "usage: binaric bundle verify <file.bnr> [--trust <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]".to_string()
+                "usage: binaric bundle verify <file.bnr> [--trust <file.bpub.json>]... [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store] [--advisories <dir>] [--use-advisory-cache] [--manifest <binaric.json>] [--require-signed] [--strict] [--profile <default|cnsa-2.0>]".to_string()
             })?;
             let p = Path::new(&path);
             if p.is_dir() {
@@ -5087,6 +5447,37 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
             let extra = ring.as_ref().map(trusted_from_ring).unwrap_or_default();
             let signers =
                 verify_bundle_trust_extra(&bundle, &trust_paths, &extra, require_signed, strict)?;
+            if advisories_dir.is_some() || use_advisory_cache || manifest_path.is_some() {
+                let mut dirs = Vec::new();
+                if let Some(d) = &advisories_dir {
+                    dirs.push(d.clone());
+                }
+                if use_advisory_cache {
+                    let cache = binaric::advisory_sync::default_advisory_cache_dir()?;
+                    let md = binaric::advisory_sync::messages_dir(&cache);
+                    if md.is_dir() {
+                        dirs.push(md);
+                    }
+                }
+                let adv_trust = TrustOpts {
+                    trust: trust_paths.clone(),
+                    trust_auditor: trust_auditor_paths,
+                    trust_dir: trust_dir.clone(),
+                    use_store: use_trust_store,
+                };
+                if let Some(enf) =
+                    advisory::Enforcement::load_dirs(&dirs, manifest_path.as_deref(), &adv_trust)?
+                {
+                    let report = advisory::evaluate_bundle(&enf, &bundle)?;
+                    advisory::enforce(&report)?;
+                }
+            }
+            binaric::advisory_sync::maybe_refresh_and_warn_runtime(
+                advisory::RuntimeComponent::Binaric,
+                binaric::VERSION,
+                None,
+                false,
+            );
             if profile != CryptoProfile::Default {
                 let mut violations = Vec::new();
                 for root in &bundle.roots {

@@ -23,6 +23,9 @@ options:
   --fuel <n|unlimited>     Step budget (default: unlimited; 10000000 with --screenshot)
   --trust <key.bpub.json>  Require a signature by a trusted key (repeatable, .bnr only)
   --require-signed         Reject unsigned or unverified bundles (.bnr only)
+  --advisories <dir>       Warn on cell advisories matching this .bnr (non-blocking)
+  --use-advisory-cache     Warn from the local GHSA advisory cache (non-blocking)
+  --offline                Skip automatic runtime advisory refresh
   --screenshot <out.png>   Run without a display and write the last presented frame
   --events <events.json>   Scripted window events (with --screenshot)
   --trace <out.json>       Record polls, events, frames, titles, fullscreen, image and font
@@ -59,6 +62,9 @@ struct RunArgs {
     frames: Option<PathBuf>,
     allow_mono: bool,
     allow_args: bool,
+    advisories: Option<PathBuf>,
+    use_advisory_cache: bool,
+    offline: bool,
     /// Everything after `--`.
     app_args: Vec<Vec<u8>>,
 }
@@ -90,7 +96,7 @@ fn run_cli(args: &[OsString]) -> Result<(), String> {
             Ok(())
         }
         Some("version" | "--version" | "-V") => {
-            println!("binaric-ui {}", env!("CARGO_PKG_VERSION"));
+            println!("binaric-ui {}", binaric::VERSION);
             Ok(())
         }
         Some("run")
@@ -129,6 +135,9 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         frames: None,
         allow_mono: false,
         allow_args: false,
+        advisories: None,
+        use_advisory_cache: false,
+        offline: false,
         app_args: Vec::new(),
     };
     let mut it = args.iter();
@@ -164,6 +173,14 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             out.allow_args = true;
             continue;
         }
+        if flag == "--use-advisory-cache" {
+            out.use_advisory_cache = true;
+            continue;
+        }
+        if flag == "--offline" {
+            out.offline = true;
+            continue;
+        }
         if flag == "--fullscreen" {
             out.fullscreen = Fullscreen::Start;
             continue;
@@ -189,6 +206,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 | "--fs-root"
                 | "--clipboard"
                 | "--trust-dir"
+                | "--advisories"
                 | "--trace"
                 | "--frames"
         ) {
@@ -220,6 +238,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 out.trust_dir = Some(PathBuf::from(value));
                 out.allow_trust = true;
             }
+            "--advisories" => out.advisories = Some(PathBuf::from(value)),
             "--engine" => {
                 out.engine = match text()? {
                     "birc" => Engine::Birc,
@@ -279,6 +298,25 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         },
     )?
     .with_fullscreen(args.fullscreen);
+    if args.advisories.is_some() || args.use_advisory_cache {
+        let adv_trust = binaric::advisory::TrustOpts {
+            trust: args.load.trust.clone(),
+            trust_auditor: Vec::new(),
+            trust_dir: args.trust_dir.clone(),
+            use_store: args.allow_trust && args.trust_dir.is_none(),
+        };
+        app.warn_advisories(
+            args.advisories.as_deref(),
+            args.use_advisory_cache,
+            &adv_trust,
+        );
+    }
+    binaric::advisory_sync::maybe_refresh_and_warn_runtime(
+        binaric::advisory::RuntimeComponent::BinaricUi,
+        binaric::VERSION,
+        Some(app.effects()),
+        args.offline || args.screenshot.is_some(),
+    );
     let title = args.title.unwrap_or_else(|| {
         args.app
             .file_name()

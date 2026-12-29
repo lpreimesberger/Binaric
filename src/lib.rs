@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Creative Artistic Technology Camp
 
 pub mod advisory;
+pub mod advisory_sync;
+/// Release tag (`0.1+N`) when built on a release tag, otherwise `0.1+DEV`.
+pub const VERSION: &str = env!("BINARIC_VERSION");
 pub mod batch;
 pub mod blake3_ref;
 pub mod bota;

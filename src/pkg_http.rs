@@ -393,17 +393,112 @@ fn read_to_end_bounded<R: Read>(r: &mut R, lim: &mut Limit) -> Result<Vec<u8>, F
 // HTTP/1.1 request/response.
 // ---------------------------------------------------------------------------
 
-fn connect(host: &str, port: u16) -> Result<TcpStream, FetchError> {
+/// Options for [`fetch_url_with_options`].
+#[derive(Debug, Clone)]
+pub struct FetchOptions<'a> {
+    pub headers: &'a [(&'a str, &'a str)],
+    pub connect_timeout: Duration,
+    pub io_timeout: Duration,
+}
+
+impl Default for FetchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            headers: &[],
+            connect_timeout: CONNECT_TIMEOUT,
+            io_timeout: IO_TIMEOUT,
+        }
+    }
+}
+
+/// Outcome of a conditional GET via [`fetch_url_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchOutcome {
+    Modified { body: Vec<u8>, etag: Option<String> },
+    NotModified,
+}
+
+fn validate_extra_headers(headers: &[(&str, &str)]) -> Result<(), FetchError> {
+    for &(name, value) in headers {
+        if name.is_empty()
+            || name.contains(['\r', '\n', '\0', ':'])
+            || value.contains(['\r', '\n', '\0'])
+        {
+            return Err(FetchError::Http(format!("invalid request header '{name}'")));
+        }
+    }
+    Ok(())
+}
+
+/// True if `s` contains any ASCII control char (incl. CR, LF, NUL, DEL), space, backslash, or
+/// fragment `#`. Used for full URLs where `?query` is permitted.
+fn has_bad_full_url_byte(s: &str) -> bool {
+    has_bad_url_byte(s) || s.contains('#')
+}
+
+fn parse_full_url_origin(url: &str) -> Result<Origin, FetchError> {
+    if let Some(rest) = url.strip_prefix("file://") {
+        if rest.is_empty() {
+            return Err(FetchError::BadOrigin(
+                url.to_string(),
+                "empty file path".to_string(),
+            ));
+        }
+        let rest = match rest.strip_prefix('/') {
+            Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => drive,
+            _ => rest,
+        };
+        return Ok(Origin::File(PathBuf::from(rest)));
+    }
+    let (rest, tls) = if let Some(rest) = url.strip_prefix("https://") {
+        (rest, true)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (rest, false)
+    } else {
+        return Err(FetchError::BadOrigin(
+            url.to_string(),
+            "unsupported scheme".to_string(),
+        ));
+    };
+    if has_bad_full_url_byte(rest) {
+        return Err(FetchError::BadOrigin(
+            rest.escape_debug().to_string(),
+            "control characters, spaces, backslashes or fragments are not allowed".to_string(),
+        ));
+    }
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = parse_authority(authority)?;
+    if !tls && !is_loopback_host(&host) {
+        return Err(FetchError::InsecureHttp);
+    }
+    let port = port.unwrap_or(if tls { 443 } else { 80 });
+    Ok(Origin::Http {
+        host,
+        port,
+        prefix: path_and_query.to_string(),
+        tls,
+    })
+}
+
+fn connect(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<TcpStream, FetchError> {
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(FetchError::Io)?
         .collect();
     let mut last = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, connect_timeout) {
             Ok(s) => {
-                s.set_read_timeout(Some(IO_TIMEOUT))?;
-                s.set_write_timeout(Some(IO_TIMEOUT))?;
+                s.set_read_timeout(Some(io_timeout))?;
+                s.set_write_timeout(Some(io_timeout))?;
                 s.set_nodelay(true)?;
                 return Ok(s);
             }
@@ -454,8 +549,10 @@ fn http_get(
     tls: bool,
     tls_cfg: Option<&TlsConfig>,
     max_bytes: usize,
+    opts: &FetchOptions<'_>,
 ) -> Result<HttpResponse, FetchError> {
-    let mut stream = connect(host, port)?;
+    validate_extra_headers(opts.headers)?;
+    let mut stream = connect(host, port, opts.connect_timeout, opts.io_timeout)?;
     let mut io = if tls {
         let client_cfg = match tls_cfg {
             Some(c) => c.client_config().map_err(FetchError::Tls)?,
@@ -471,10 +568,17 @@ fn http_get(
         Io::Plain(stream)
     };
 
-    let request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
+    let mut request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n",
         host_header(host, port, tls)
     );
+    for &(name, value) in opts.headers {
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
     io.write_all(request.as_bytes())?;
 
     let mut lim = Limit::new(max_bytes);
@@ -491,7 +595,9 @@ fn http_get(
         headers.push(parse_header(&line)?);
     }
 
-    let body = if header_value(&headers, "transfer-encoding")
+    let body = if status == 304 {
+        Vec::new()
+    } else if header_value(&headers, "transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
         read_chunked(&mut io, &mut lim)?
@@ -620,7 +726,15 @@ pub fn fetch_bytes(
                 } else {
                     format!("{prefix}/{rel_path}")
                 };
-                let resp = http_get(&host, port, &target, tls, tls_cfg, max_bytes)?;
+                let resp = http_get(
+                    &host,
+                    port,
+                    &target,
+                    tls,
+                    tls_cfg,
+                    max_bytes,
+                    &FetchOptions::default(),
+                )?;
                 if is_redirect(resp.status) {
                     let location = header_value(&resp.headers, "location")
                         .ok_or_else(|| FetchError::Http("redirect without Location".to_string()))?;
@@ -633,6 +747,60 @@ pub fn fetch_bytes(
                     return Err(FetchError::Http(format!("HTTP status {}", resp.status)));
                 }
                 return Ok(resp.body);
+            }
+        }
+    }
+    Err(FetchError::TooManyRedirects)
+}
+
+/// Fetch a full `https://`, loopback-only `http://`, or `file://` URL with custom headers,
+/// configurable timeouts, and HTTP `304 Not Modified` support. Query strings (`?per_page=100`)
+/// are allowed; control characters, spaces, backslashes, and `#` fragments are rejected.
+pub fn fetch_url_with_options(
+    url: &str,
+    max_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+    opts: &FetchOptions<'_>,
+) -> Result<FetchOutcome, FetchError> {
+    validate_extra_headers(opts.headers)?;
+    let mut current = url.to_string();
+    let mut redirected = false;
+    for _ in 0..=MAX_REDIRECTS {
+        let parsed = parse_full_url_origin(&current)?;
+        match parsed {
+            Origin::File(_) if redirected => {
+                return Err(FetchError::BadRedirect(current));
+            }
+            Origin::File(path) => {
+                let body = read_file(&path, max_bytes)?;
+                return Ok(FetchOutcome::Modified { body, etag: None });
+            }
+            Origin::Http {
+                host,
+                port,
+                prefix,
+                tls,
+            } => {
+                let resp = http_get(&host, port, &prefix, tls, tls_cfg, max_bytes, opts)?;
+                if is_redirect(resp.status) {
+                    let location = header_value(&resp.headers, "location")
+                        .ok_or_else(|| FetchError::Http("redirect without Location".to_string()))?;
+                    let next = resolve_redirect(&current, location)?;
+                    current = next;
+                    redirected = true;
+                    continue;
+                }
+                if resp.status == 304 {
+                    return Ok(FetchOutcome::NotModified);
+                }
+                if resp.status != 200 {
+                    return Err(FetchError::Http(format!("HTTP status {}", resp.status)));
+                }
+                let etag = header_value(&resp.headers, "etag").map(str::to_string);
+                return Ok(FetchOutcome::Modified {
+                    body: resp.body,
+                    etag,
+                });
             }
         }
     }
@@ -963,5 +1131,84 @@ mod tests {
             Err(FetchError::BadOrigin(..))
         ));
         assert!(parse_origin("https://example.com:8443/mirror/v1").is_ok());
+    }
+
+    #[test]
+    fn fetch_url_supports_etag_304_headers_query_and_rejects_crlf() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                seen.push(req);
+                if i == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 2\r\n\r\n[]",
+                        )
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                }
+            }
+            seen
+        });
+
+        let url = format!("http://127.0.0.1:{port}/repos/o/r/security-advisories?per_page=100");
+        let opts1 = FetchOptions {
+            headers: &[
+                ("User-Agent", "binaric/test"),
+                ("Accept", "application/vnd.github+json"),
+            ],
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+        };
+        assert_eq!(
+            fetch_url_with_options(&url, 1024, None, &opts1).unwrap(),
+            FetchOutcome::Modified {
+                body: b"[]".to_vec(),
+                etag: Some("\"v1\"".to_string()),
+            }
+        );
+
+        let opts2 = FetchOptions {
+            headers: &[("User-Agent", "binaric/test"), ("If-None-Match", "\"v1\"")],
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+        };
+        assert_eq!(
+            fetch_url_with_options(&url, 1024, None, &opts2).unwrap(),
+            FetchOutcome::NotModified
+        );
+
+        let seen = handle.join().unwrap();
+        assert!(seen[0].starts_with("GET /repos/o/r/security-advisories?per_page=100 HTTP/1.1\r\n"));
+        assert!(seen[0].contains("User-Agent: binaric/test\r\n"));
+        assert!(seen[0].contains("Accept: application/vnd.github+json\r\n"));
+        assert!(seen[1].contains("If-None-Match: \"v1\"\r\n"));
+
+        let bad_opts = FetchOptions {
+            headers: &[("X-Bad", "ok\r\nInjected: 1")],
+            ..FetchOptions::default()
+        };
+        assert!(matches!(
+            fetch_url_with_options(&url, 1024, None, &bad_opts),
+            Err(FetchError::Http(_))
+        ));
+        assert!(matches!(
+            fetch_url_with_options(
+                "https://example.com/a#frag",
+                1024,
+                None,
+                &FetchOptions::default()
+            ),
+            Err(FetchError::BadOrigin(..))
+        ));
     }
 }

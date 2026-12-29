@@ -975,3 +975,14 @@ fn v025_fractional_text_and_metrics_render_headless() {
     assert!(px.contains(&0xffffff), "expected white text pixels");
     assert!(!px.contains(&0xff0000), "unexpected red failure pixels");
 }
+
+#[test]
+fn version_matches_binaric_release_stamp() {
+    let dir = Dir::new("ver");
+    let o = run(&dir, &["--version"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        format!("binaric-ui {}", binaric::VERSION)
+    );
+}

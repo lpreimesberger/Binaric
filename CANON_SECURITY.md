@@ -168,3 +168,46 @@ beyond fuel and memory.
 Sealing is `binaric-msg-sealed-v1` (ML-KEM-1024, AES-256-GCM). It hides the content, not who
 sent it; `seal` and `open` both require the content to be a self-consistent signed envelope, and
 `open` does not judge whether its signer is trusted.
+
+## GitHub Security Advisories (GHSA) sync and bundle verification
+
+GitHub Security Advisories act as an untrusted, CDN-backed transport for signed `binaric-msg-v1`
+envelopes. Put the envelope JSON inside a fenced ```` ```binaric-msg-v1 ```` block in the GHSA
+description (use `binaric advisory runtime-create --markdown` to format one):
+
+```
+binaric advisory sync [--source github:<owner>/<repo>|--source <url>]... \
+    [--manifest binaric.json] [--cache <dir>] [--tls-ca <ca.pem>] [--force] [--json]
+```
+
+- Uses `If-None-Match` ETag caching (`304 Not Modified` does not consume GitHub API quota) and
+  writes verified envelopes to `<cache>/messages/<message_id>.bmsg.json` (`$BINARIC_ADVISORY_CACHE`,
+  else `%LOCALAPPDATA%\binaric\advisories` or `~/.cache/binaric/advisories`).
+- `binaric.json` may list `"advisory_sources": ["github:lpreimesberger/bhttpd"]`.
+- `binaric bundle verify <file.bnr> --advisories <dir> | --use-advisory-cache | --manifest binaric.json`
+  enforces cell advisories across all roots in the bundle (blocking on unwaived `security`/`critical`).
+- `binaric run` and `binaric-ui run` accept `--advisories <dir>`, `--use-advisory-cache`, and
+  `--offline`; they print warnings to stderr and never block execution.
+
+## Runtime advisories ("UPDATE ME", warn-only)
+
+Host/runtime vulnerabilities (such as a Windows path-escape fix in `0.1+N`) target a release version
+rather than a cell `core_hash` via `kind = "runtime_advisory"`:
+
+```
+binaric advisory runtime-create --component binaric|binaric-ui|binaric-embed|any \
+    [--os any|linux|windows|macos] --affected-before 0.1+45 [--affected-from 0.1+10] \
+    --severity critical [--effects fs] --title T --description D [--url https://...] \
+    --key author.bkey.json --seq 1 [--markdown] -o r.md
+binaric advisory check-runtime [--component binaric|binaric-ui|binaric-embed|any] \
+    [--version 0.1+N] [--os any|linux|windows|macos] [--cache <dir>] [--sync] [--json]
+```
+
+- `0.1+DEV` builds never match `affected_before`.
+- Signed `runtime_advisory` envelopes and raw GHSA vulnerability ranges targeting `binaric`,
+  `binaric-ui`, or `binaric-embed` (`0.1+N`) are matched against the running version and OS.
+- Release builds refresh `github:lpreimesberger/Binaric` at most once every 24 h (with 1 h error
+  backoff and short timeouts; disabled by `--offline`, `--screenshot`, `CI`, or
+  `BINARIC_NO_UPDATE_CHECK=1`).
+- Runtime advisories **never block** execution — they only print a loud `UPDATE REQUIRED` banner
+  on stderr pointing to Microsoft Store and GitHub Releases.

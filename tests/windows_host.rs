@@ -189,3 +189,30 @@ fn store_refuses_device_names_and_git_init_writes_slashes() {
         );
     }
 }
+
+/// `binaric compile` for a plain program and for one that links `binaric-crypto-rt`.
+#[test]
+fn compiled_programs_run_with_and_without_the_crypto_library() {
+    let tmp = TempDir::new("compile");
+    let plain = "(program [] ((%n i64)) -> (i64) (results %n))";
+    let gzip = "(program [crypto] ((%d bytes) (%l i64)) -> (bool bytes i64)
+  ((%ok %gz %err) (bedrock gzip_compress %d %l))
+  (results %ok %gz %err))";
+    for (name, source, args, want) in [
+        ("plain", plain, &["42"][..], "42"),
+        ("gzip", gzip, &["hello", "6"][..], "#x\"1f8b08"),
+    ] {
+        let file = format!("{name}.sexpr");
+        std::fs::write(tmp.0.join(&file), source).unwrap();
+        let out = binaric(&tmp.0, &["compile", &file, "-o", name]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: {err}");
+        let exe = tmp.0.join(format!("{name}.exe"));
+        let run = Command::new(exe).args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains(want),
+            "{name}: {run:?}"
+        );
+    }
+}

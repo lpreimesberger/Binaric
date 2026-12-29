@@ -1,0 +1,5 @@
+# Link the C runtime statically with MSVC. The executables then run on a Windows install without
+# the Visual C++ redistributable, and binaric_crypto_rt.lib matches the static runtime clang uses
+# for the programs `binaric compile` builds.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

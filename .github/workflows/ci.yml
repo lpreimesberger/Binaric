@@ -139,9 +139,16 @@ jobs:
       - name: Check workspace (all crates)
         run: cargo check --workspace
 
-      - name: Test Windows host behaviour (sandbox, errno, ACLs)
+      - name: Test Windows host behaviour (sandbox, errno, ACLs, compile)
         if: runner.os == 'Windows'
         run: cargo test -p binaric --test windows_host
+
+      # The runner's clang targets MSVC, like the release builds.
+      - name: Test native compilation with TLS
+        if: runner.os == 'Windows'
+        run: |
+          clang -dumpmachine
+          cargo test -p binaric --test phase31_native_tls_chan_spawn
 
   # ---------------------------------------------------------------------------
   # ESP32-S3 firmware: build for the Xtensa target. Build only — this never

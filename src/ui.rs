@@ -7,7 +7,10 @@
 //! `ui_poll_event` timeouts are clamped with [`clamp_timeout_ms`]. A backend sees only valid
 //! requests.
 
-use crate::bui::{Cmd, MAX_FONT_SIZE_PX};
+use crate::bui::{Cmd, MAX_FONT_SIZE_FX, MAX_FONT_SIZE_PX};
+
+/// Most Unicode scalars accepted by `ui_text_advances` (4 bytes each = 256 KiB).
+pub const MAX_TEXT_ADVANCES_CHARS: usize = 65_536;
 
 /// Longest wait `ui_poll_event` accepts; longer positive timeouts are cut to this.
 pub const MAX_POLL_TIMEOUT_MS: i64 = 60_000;
@@ -352,6 +355,25 @@ pub trait UiHost {
     }
     /// `size_px` is in `1..=MAX_FONT_SIZE_PX`.
     fn font_metrics(&mut self, _font_id: i64, _size_px: u16) -> Result<FontMetrics, i64> {
+        Err(ENOSYS)
+    }
+    /// `ui_measure_text_fx`: `(width_x1000, height_x1000)` in thousandths of a logical pixel.
+    fn measure_text_fx(
+        &mut self,
+        _font_id: u16,
+        _size_64: u16,
+        _max_w_px: Option<f32>,
+        _text: &str,
+    ) -> (i64, i64) {
+        (0, 0)
+    }
+    /// `ui_text_advances`: packed LE `i32` advances in thousandths of a logical pixel, one per
+    /// Unicode scalar.
+    fn text_advances(&mut self, _font_id: i64, _size_64: u16, _text: &str) -> Result<Vec<u8>, i64> {
+        Err(ENOSYS)
+    }
+    /// `ui_font_line_metrics`: the face's own OpenType line metrics in thousandths of a logical pixel.
+    fn font_line_metrics(&mut self, _font_id: i64, _size_64: u16) -> Result<FontLineMetrics, i64> {
         Err(ENOSYS)
     }
     /// Enters or leaves fullscreen. [`EACCES`] to enter it without a grant; leaving always works.
@@ -1289,6 +1311,70 @@ pub const fn text_line_height(size_px: u16) -> i64 {
     (size_px as i64 * 12 + 9) / 10
 }
 
+/// The `DrawTextFx` line height in logical pixels: whole-pixel sizes keep [`text_line_height`];
+/// fractional sizes use `size_px * 1.2`.
+pub fn text_line_height_fx(size_64: u16) -> f32 {
+    if size_64.is_multiple_of(64) {
+        text_line_height(size_64 / 64) as f32
+    } else {
+        f32::from(size_64) / 64.0 * 1.2
+    }
+}
+
+/// A face's natural OpenType line metrics, scaled to thousandths of a logical pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontLineMetrics {
+    pub ascent_x1000: i64,
+    pub descent_x1000: i64,
+    pub line_gap_x1000: i64,
+    pub units_per_em: i64,
+}
+
+impl FontLineMetrics {
+    /// The four metric outputs of `ui_font_line_metrics`, in order.
+    pub const fn to_abi(self) -> [i64; 4] {
+        [
+            self.ascent_x1000,
+            self.descent_x1000,
+            self.line_gap_x1000,
+            self.units_per_em,
+        ]
+    }
+}
+
+/// Checks a `ui_measure_text_fx` request, or `None` for one that measures `(0, 0)`.
+pub fn measure_fx_request(
+    font_id: i64,
+    size_64: i64,
+    max_w_64: i64,
+    text: &str,
+) -> Option<(u16, u16, Option<f32>)> {
+    let font = u16::try_from(font_id).ok()?;
+    let size = font_size_fx_request(size_64).ok()?;
+    if text.len() > MAX_MEASURE_BYTES {
+        return None;
+    }
+    let max_w = (max_w_64 > 0).then(|| max_w_64.min(i64::from(u32::MAX)) as f32 / 64.0);
+    Some((font, size, max_w))
+}
+
+/// Checks a 1/64 px font size (`1..=MAX_FONT_SIZE_FX`).
+pub fn font_size_fx_request(size_64: i64) -> Result<u16, i64> {
+    u16::try_from(size_64)
+        .ok()
+        .filter(|s| (1..=MAX_FONT_SIZE_FX).contains(s))
+        .ok_or(EINVAL)
+}
+
+/// Checks a `ui_text_advances` request (`size_64` in range and char count within cap).
+pub fn text_advances_request(size_64: i64, text: &str) -> Result<u16, i64> {
+    let size = font_size_fx_request(size_64)?;
+    if text.chars().count() > MAX_TEXT_ADVANCES_CHARS {
+        return Err(EFBIG);
+    }
+    Ok(size)
+}
+
 /// Checks a `ui_font_load` request that needs no window: the face index, or an errno.
 pub fn font_load_request(len: usize, face_index: i64) -> Result<u32, i64> {
     if len > MAX_FONT_INPUT {
@@ -1439,6 +1525,74 @@ impl RecordingFonts {
     pub fn metrics(&self, font_id: i64, size_px: u16) -> Result<FontMetrics, i64> {
         self.live_id(font_id).ok_or(ENOENT)?;
         Ok(recording_metrics(size_px))
+    }
+
+    pub fn line_metrics(&self, font_id: i64, size_64: u16) -> Result<FontLineMetrics, i64> {
+        self.live_id(font_id).ok_or(ENOENT)?;
+        Ok(recording_line_metrics(size_64))
+    }
+
+    pub fn text_advances(&self, font_id: i64, size_64: u16, text: &str) -> Result<Vec<u8>, i64> {
+        self.live_id(font_id).ok_or(ENOENT)?;
+        Ok(recording_text_advances(size_64, text))
+    }
+}
+
+/// Deterministic fractional measurement for `RecordingHost` (0.6 em per char, 1.2 em per line).
+pub fn recording_measure_fx(size_64: u16, max_w_px: Option<f32>, text: &str) -> (i64, i64) {
+    let size = f64::from(size_64) / 64.0;
+    let char_w = size * 0.6;
+    let line_h = f64::from(text_line_height_fx(size_64));
+    let cap = max_w_px.map(|w| ((f64::from(w) / char_w).floor() as usize).max(1));
+    let mut lines = 0i64;
+    let mut widest = 0usize;
+    for line in text.split('\n') {
+        let len = line.chars().count();
+        match cap {
+            Some(c) if len > c => {
+                lines += len.div_ceil(c) as i64;
+                widest = widest.max(c);
+            }
+            _ => {
+                lines += 1;
+                widest = widest.max(len);
+            }
+        }
+    }
+    let width_x1000 = (widest as f64 * char_w * 1000.0).round() as i64;
+    let height_x1000 = (lines as f64 * line_h * 1000.0).round() as i64;
+    (width_x1000, height_x1000)
+}
+
+/// Deterministic per-scalar advances for `RecordingHost`, matching [`recording_measure_fx`].
+pub fn recording_text_advances(size_64: u16, text: &str) -> Vec<u8> {
+    let char_w = (f64::from(size_64) / 64.0) * 0.6;
+    let mut out = Vec::with_capacity(text.chars().count() * 4);
+    let mut running = 0.0f64;
+    let mut prev = 0i64;
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            running = 0.0;
+            prev = 0;
+            out.extend_from_slice(&0i32.to_le_bytes());
+        } else {
+            running += char_w;
+            let cur = (running * 1000.0).round() as i64;
+            out.extend_from_slice(&((cur - prev) as i32).to_le_bytes());
+            prev = cur;
+        }
+    }
+    out
+}
+
+/// Deterministic natural line metrics for `RecordingHost` (upem=1000, 950/250/0).
+pub fn recording_line_metrics(size_64: u16) -> FontLineMetrics {
+    let size = f64::from(size_64) / 64.0;
+    FontLineMetrics {
+        ascent_x1000: (size * 950.0).round() as i64,
+        descent_x1000: (size * 250.0).round() as i64,
+        line_gap_x1000: 0,
+        units_per_em: 1000,
     }
 }
 

@@ -1337,6 +1337,13 @@ pub fn inflate_raw(data: &[u8], max_out: i64) -> (bool, Vec<u8>, i64) {
     (true, out, 0)
 }
 
+/// v0.25 `crc32`: unsigned IEEE 802.3 / ZIP / PNG / GZIP CRC-32 (`0xEDB88320`).
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
+}
+
 /// # Safety
 /// `in_ptr` must be valid for `in_len` bytes when `in_len > 0`; `out_ptr` and `out_len` must be
 /// writable. Returns 0 on success or an errno (output untouched).

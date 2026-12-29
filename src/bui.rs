@@ -15,6 +15,8 @@ pub const MAX_COMMANDS: usize = 4096;
 pub const MAX_CLIP_DEPTH: usize = 16;
 /// Largest `DrawText` / `ui_measure_text` font size (the smallest is 1).
 pub const MAX_FONT_SIZE_PX: u16 = 512;
+/// Largest `DrawTextFx` / `ui_measure_text_fx` font size in 1/64 px (`512.0 px`).
+pub const MAX_FONT_SIZE_FX: u16 = MAX_FONT_SIZE_PX * 64;
 
 pub const OP_CLEAR: u8 = 0x01;
 pub const OP_FILL_RECT: u8 = 0x02;
@@ -25,6 +27,7 @@ pub const OP_CLIP_PUSH: u8 = 0x06;
 pub const OP_CLIP_POP: u8 = 0x07;
 pub const OP_BLIT_RGBA: u8 = 0x08;
 pub const OP_DRAW_IMAGE: u8 = 0x09;
+pub const OP_DRAW_TEXT_FX: u8 = 0x0A;
 
 const EINVAL: i64 = 22;
 const EFBIG: i64 = 27;
@@ -130,6 +133,17 @@ pub enum Cmd {
         w: i32,
         h: i32,
         image_id: u32,
+    },
+    /// Like [`Cmd::DrawText`], with 1/64 logical-pixel position, wrap width, and size.
+    /// `size_64` is in `1..=MAX_FONT_SIZE_FX` (`1/64 px` to `512.0 px`).
+    DrawTextFx {
+        x_64: i32,
+        y_64: i32,
+        max_w_64: i32,
+        font_id: u16,
+        size_64: u16,
+        rgba: u32,
+        text: String,
     },
 }
 
@@ -293,6 +307,32 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Cmd>, BuiError> {
                     text,
                 }
             }
+            OP_DRAW_TEXT_FX => {
+                let (x_64, y_64, max_w_64) = (r.i32()?, r.i32()?, r.i32()?);
+                let font_id = r.u16()?;
+                let size_64 = r.u16()?;
+                let rgba = r.u32()?;
+                let len = usize::from(r.u16()?);
+                let raw = r.take(len)?;
+                if size_64 == 0 || size_64 > MAX_FONT_SIZE_FX {
+                    return Err(BuiError::BadFontSize {
+                        size_px: size_64,
+                        offset,
+                    });
+                }
+                let text = std::str::from_utf8(raw)
+                    .map_err(|_| BuiError::InvalidUtf8 { offset })?
+                    .to_string();
+                Cmd::DrawTextFx {
+                    x_64,
+                    y_64,
+                    max_w_64,
+                    font_id,
+                    size_64,
+                    rgba,
+                    text,
+                }
+            }
             OP_CLIP_PUSH => {
                 let (x, y, w, h) = r.rect()?;
                 if depth == MAX_CLIP_DEPTH {
@@ -402,6 +442,29 @@ impl BuiWriter {
         })
     }
 
+    /// Appends `DrawTextFx` (1/64 logical-pixel coordinates and size).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_fx(
+        &mut self,
+        x_64: i32,
+        y_64: i32,
+        max_w_64: i32,
+        font_id: u16,
+        size_64: u16,
+        rgba: u32,
+        text: &str,
+    ) -> &mut Self {
+        self.push(&Cmd::DrawTextFx {
+            x_64,
+            y_64,
+            max_w_64,
+            font_id,
+            size_64,
+            rgba,
+            text: text.to_string(),
+        })
+    }
+
     pub fn push(&mut self, cmd: &Cmd) -> &mut Self {
         match *cmd {
             Cmd::Clear { rgba } => self.op(OP_CLEAR).u32(rgba),
@@ -489,6 +552,25 @@ impl BuiWriter {
                 self.op(OP_DRAW_IMAGE).i32s(&[x, y, w, h]).u32(image_id);
                 self
             }
+            Cmd::DrawTextFx {
+                x_64,
+                y_64,
+                max_w_64,
+                font_id,
+                size_64,
+                rgba,
+                ref text,
+            } => {
+                let len = text.len().min(usize::from(u16::MAX));
+                self.op(OP_DRAW_TEXT_FX)
+                    .i32s(&[x_64, y_64, max_w_64])
+                    .u16(font_id)
+                    .u16(size_64)
+                    .u32(rgba)
+                    .u16(len as u16);
+                self.buf.extend_from_slice(&text.as_bytes()[..len]);
+                self
+            }
         }
     }
 }
@@ -501,10 +583,10 @@ pub fn draw_image_ids(cmds: &[Cmd]) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// Every `DrawText` font id in `cmds`, in order.
+/// Every `DrawText` / `DrawTextFx` font id in `cmds`, in order.
 pub fn draw_text_font_ids(cmds: &[Cmd]) -> impl Iterator<Item = u16> + '_ {
     cmds.iter().filter_map(|cmd| match cmd {
-        Cmd::DrawText { font_id, .. } => Some(*font_id),
+        Cmd::DrawText { font_id, .. } | Cmd::DrawTextFx { font_id, .. } => Some(*font_id),
         _ => None,
     })
 }
@@ -638,8 +720,8 @@ mod tests {
         assert_eq!(decode(b""), Err(BuiError::BadMagic));
         assert_eq!(decode(b"BUI2"), Err(BuiError::BadMagic));
         assert!(matches!(
-            decode(b"BUI1\x0a"),
-            Err(BuiError::UnknownOpcode { opcode: 10, .. })
+            decode(b"BUI1\x0b"),
+            Err(BuiError::UnknownOpcode { opcode: 11, .. })
         ));
         assert!(matches!(
             decode(b"BUI1\x00"),
@@ -820,5 +902,37 @@ mod tests {
         assert!(decode(&max).is_ok());
         max.resize(MAX_FRAME_BYTES + 1, 0);
         assert_eq!(errno_of(&max), 27);
+    }
+
+    #[test]
+    fn draw_text_fx_roundtrips_and_validates() {
+        let fx = |size_64, text: &str| Cmd::DrawTextFx {
+            x_64: -65,
+            y_64: 1451,
+            max_w_64: 0,
+            font_id: 7,
+            size_64,
+            rgba: 0x1122_33ff,
+            text: text.to_string(),
+        };
+        let encoded = frame(&[fx(1, "a"), fx(1451, "22.67px"), fx(MAX_FONT_SIZE_FX, "z")]);
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!(
+            decoded,
+            vec![fx(1, "a"), fx(1451, "22.67px"), fx(MAX_FONT_SIZE_FX, "z")]
+        );
+        assert_eq!(draw_text_font_ids(&decoded).collect::<Vec<_>>(), [7, 7, 7]);
+        for bad in [0, MAX_FONT_SIZE_FX + 1] {
+            assert!(matches!(
+                decode(&frame(&[fx(bad, "x")])),
+                Err(BuiError::BadFontSize { .. })
+            ));
+        }
+        let mut bad_utf8 = frame(&[fx(64, "a")]);
+        *bad_utf8.last_mut().unwrap() = 0xff;
+        assert!(matches!(
+            decode(&bad_utf8),
+            Err(BuiError::InvalidUtf8 { .. })
+        ));
     }
 }

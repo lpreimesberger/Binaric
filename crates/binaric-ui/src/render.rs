@@ -23,8 +23,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use binaric::bui::{Cmd, FONT_BOLD, FONT_MONO, FONT_SANS, MAX_FONT_SIZE_PX};
-use binaric::ui::{text_line_height, FontMetrics, FIRST_LOADED_FONT_ID};
+use binaric::bui::{Cmd, FONT_BOLD, FONT_MONO, FONT_SANS, MAX_FONT_SIZE_FX, MAX_FONT_SIZE_PX};
+use binaric::ui::{
+    text_line_height, text_line_height_fx, FontLineMetrics, FontMetrics, FIRST_LOADED_FONT_ID,
+};
+use cosmic_text::skrifa::raw::TableProvider;
+use cosmic_text::skrifa::FontRef;
 use cosmic_text::{
     fontdb, Attrs, AttrsList, Buffer, CacheKey, Command, Fallback, Family, FontSystem, Hinting,
     LayoutLine, LayoutRun, Metrics, PlatformFallback, ShapeGlyph, ShapeLine, ShapeWord, Shaping,
@@ -336,15 +340,15 @@ impl Face {
         Self::new(own_db, own)
     }
 
-    fn layout(
+    fn layout_sized(
         &mut self,
         attrs: &Attrs<'_>,
-        size_px: u16,
-        max_w: Option<u32>,
+        size_px: f32,
+        line_height: f32,
+        max_w: Option<f32>,
         text: &str,
     ) -> Layout {
-        let size_px = size_px.clamp(1, MAX_FONT_SIZE_PX);
-        let metrics = Metrics::new(f32::from(size_px), text_line_height(size_px) as f32);
+        let metrics = Metrics::new(size_px, line_height);
         let mut buffer = Buffer::new_empty(metrics);
         // The buffer only splits the text into paragraphs; each is shaped and laid out here.
         buffer.set_text(text, attrs, Shaping::Advanced, None);
@@ -358,7 +362,7 @@ impl Face {
             kern_across_words(&mut self.fonts, &text, attrs, &mut shape);
             let visual = shape.layout(
                 metrics.font_size,
-                max_w.map(|w| w as f32),
+                max_w,
                 Wrap::WordOrGlyph,
                 None,
                 None,
@@ -486,6 +490,24 @@ impl Renderer {
         max_w: Option<u32>,
         text: &str,
     ) -> Option<(Layout, u16)> {
+        let size_px = size_px.clamp(1, MAX_FONT_SIZE_PX);
+        self.layout_sized(
+            font_id,
+            f32::from(size_px),
+            text_line_height(size_px) as f32,
+            max_w.map(|w| w as f32),
+            text,
+        )
+    }
+
+    fn layout_sized(
+        &mut self,
+        font_id: u16,
+        size_px: f32,
+        line_height: f32,
+        max_w: Option<f32>,
+        text: &str,
+    ) -> Option<(Layout, u16)> {
         let named = |family| Attrs::new().family(Family::Name(family));
         let attrs = match font_id {
             FONT_SANS => named(SANS),
@@ -495,7 +517,7 @@ impl Renderer {
                 self.loaded.get(&id)?;
                 let face = self.face(id);
                 let laid_out = catch_unwind(AssertUnwindSafe(|| {
-                    face.layout(&named(fonts::FAMILY), size_px, max_w, text)
+                    face.layout_sized(&named(fonts::FAMILY), size_px, line_height, max_w, text)
                 }));
                 if let Ok(layout) = laid_out {
                     return Some((layout, id));
@@ -508,8 +530,140 @@ impl Renderer {
                 named(SANS)
             }
         };
-        let layout = self.builtin.layout(&attrs, size_px, max_w, text);
+        let layout = self
+            .builtin
+            .layout_sized(&attrs, size_px, line_height, max_w, text);
         Some((layout, FONT_SANS))
+    }
+
+    /// The unrounded `(width_x1000, height_x1000)` in thousandths of a logical pixel at `size_64`
+    /// (`1/64 px`); `(0, 0)` for a font that is not live or out-of-range size.
+    pub fn measure_text_fx(
+        &mut self,
+        font_id: u16,
+        size_64: u16,
+        max_w_px: Option<f32>,
+        text: &str,
+    ) -> (i64, i64) {
+        if !(1..=MAX_FONT_SIZE_FX).contains(&size_64) {
+            return (0, 0);
+        }
+        let size_px = f32::from(size_64) / 64.0;
+        let line_h = text_line_height_fx(size_64);
+        let Some((layout, _)) = self.layout_sized(font_id, size_px, line_h, max_w_px, text) else {
+            return (0, 0);
+        };
+        let (mut width, mut height) = (0f32, 0f32);
+        for run in layout.runs() {
+            width = width.max(run.line_w);
+            height += run.line_height;
+        }
+        (
+            (f64::from(width) * 1000.0).round() as i64,
+            (f64::from(height) * 1000.0).round() as i64,
+        )
+    }
+
+    /// Packed little-endian `i32` advances in thousandths of a logical pixel, one per Unicode
+    /// scalar in `text`, laid out single-line with `kern_across_words`. Error-diffused so the sum
+    /// matches [`Renderer::measure_text_fx`] width on a single line.
+    pub fn text_advances(&mut self, font_id: u16, size_64: u16, text: &str) -> Option<Vec<u8>> {
+        if !(1..=MAX_FONT_SIZE_FX).contains(&size_64) {
+            return None;
+        }
+        let size_px = f32::from(size_64) / 64.0;
+        let line_h = text_line_height_fx(size_64);
+        let (layout, _) = self.layout_sized(font_id, size_px, line_h, None, text)?;
+        let mut char_offsets: Vec<usize> = Vec::with_capacity(text.chars().count());
+        for (byte_off, _) in text.char_indices() {
+            char_offsets.push(byte_off);
+        }
+        let mut advances = vec![0.0f64; char_offsets.len()];
+        let para_starts = paragraph_byte_starts(text);
+        for line in &layout.0 {
+            let base = para_starts.get(line.paragraph).copied().unwrap_or(0);
+            for glyph in &line.layout.glyphs {
+                let byte_pos = base + glyph.start;
+                if let Ok(idx) = char_offsets.binary_search(&byte_pos) {
+                    advances[idx] += f64::from(glyph.w);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(advances.len() * 4);
+        let mut running = 0.0f64;
+        let mut prev = 0i64;
+        for (idx, adv) in advances.into_iter().enumerate() {
+            let byte_pos = char_offsets[idx];
+            if text[byte_pos..].starts_with(['\n', '\r']) {
+                running = 0.0;
+                prev = 0;
+                out.extend_from_slice(&0i32.to_le_bytes());
+            } else {
+                running += adv;
+                let cur = (running * 1000.0).round() as i64;
+                out.extend_from_slice(&((cur - prev) as i32).to_le_bytes());
+                prev = cur;
+            }
+        }
+        Some(out)
+    }
+
+    /// Reads the face's own OpenType line metrics scaled to `size_64` (`1/64 px`) in thousandths
+    /// of a logical pixel, following OpenType precedence: `OS/2` typo when `USE_TYPO_METRICS` is
+    /// set, else non-zero `hhea`, else non-zero `OS/2` typo, else `OS/2` win (with gap `0`).
+    pub fn font_line_metrics(&self, font_id: u16, size_64: u16) -> Option<FontLineMetrics> {
+        if !(1..=MAX_FONT_SIZE_FX).contains(&size_64) {
+            return None;
+        }
+        let (bytes, index) = match font_id {
+            FONT_SANS => (BUILTIN_FONTS[0], 0),
+            FONT_MONO => (BUILTIN_FONTS[2], 0),
+            FONT_BOLD => (BUILTIN_FONTS[1], 0),
+            id => self.loaded.get(&id)?.0.raw_face(),
+        };
+        let face = FontRef::from_index(bytes, index).ok()?;
+        let upem = i64::from(face.head().ok()?.units_per_em());
+        if upem == 0 {
+            return None;
+        }
+        let os2 = face.os2().ok();
+        let hhea = face.hhea().ok();
+        let (asc, desc, gap) = match (os2.as_ref(), hhea.as_ref()) {
+            (Some(o), _) if (o.fs_selection().bits() & 0x0080) != 0 => (
+                i32::from(o.s_typo_ascender()),
+                -i32::from(o.s_typo_descender()),
+                i32::from(o.s_typo_line_gap()),
+            ),
+            (_, Some(h)) if h.ascender().to_i16() != 0 || h.descender().to_i16() != 0 => (
+                i32::from(h.ascender().to_i16()),
+                -i32::from(h.descender().to_i16()),
+                i32::from(h.line_gap().to_i16()),
+            ),
+            (Some(o), _) if o.s_typo_ascender() != 0 || o.s_typo_descender() != 0 => (
+                i32::from(o.s_typo_ascender()),
+                -i32::from(o.s_typo_descender()),
+                i32::from(o.s_typo_line_gap()),
+            ),
+            (Some(o), _) => (
+                i32::from(o.us_win_ascent()),
+                i32::from(o.us_win_descent()),
+                0,
+            ),
+            (None, Some(h)) => (
+                i32::from(h.ascender().to_i16()),
+                -i32::from(h.descender().to_i16()),
+                i32::from(h.line_gap().to_i16()),
+            ),
+            (None, None) => return None,
+        };
+        let size = f64::from(size_64) / 64.0;
+        let scale = |units: i32| (f64::from(units) * size / upem as f64 * 1000.0).round() as i64;
+        Some(FontLineMetrics {
+            ascent_x1000: scale(asc),
+            descent_x1000: scale(desc),
+            line_gap_x1000: scale(gap),
+            units_per_em: upem,
+        })
     }
 
     /// The `(width, height)` in logical pixels of `text` as `DrawText` would lay it out;
@@ -844,6 +998,25 @@ impl Renderer {
                         scale,
                     );
                 }
+                Cmd::DrawTextFx {
+                    x_64,
+                    y_64,
+                    max_w_64,
+                    font_id,
+                    size_64,
+                    rgba,
+                    text,
+                } => {
+                    let max_w = (*max_w_64 > 0).then(|| *max_w_64 as f32 / 64.0);
+                    self.draw_text_fx(
+                        pixmap,
+                        clip,
+                        (f64::from(*x_64) / 64.0, f64::from(*y_64) / 64.0),
+                        (*font_id, *size_64, max_w, text),
+                        *rgba,
+                        scale,
+                    );
+                }
                 Cmd::BlitRgba { x, y, w, h, pixels } => {
                     let Some(source) = premultiplied(*w, *h, pixels) else {
                         continue;
@@ -910,17 +1083,17 @@ impl Renderer {
         Some(())
     }
 
-    fn draw_text(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_fx(
         &mut self,
         pixmap: &mut Pixmap,
         clip: Clip,
-        (x, y): (i32, i32),
-        (font_id, size_px, max_w, text): (u16, u16, Option<u32>, &str),
+        (x, y): (f64, f64),
+        (font_id, size_64, max_w, text): (u16, u16, Option<f32>, &str),
         rgba: u32,
         scale: f32,
     ) {
-        let origin = (x as f32 * scale, y as f32 * scale);
-        // A box starting past the canvas, or absurdly far before it, shows nothing.
+        let origin = ((x * f64::from(scale)) as f32, (y * f64::from(scale)) as f32);
         const FAR: f32 = -1.0e6;
         if origin.0 >= clip.x1 as f32 || origin.1 >= clip.y1 as f32 {
             return;
@@ -928,13 +1101,41 @@ impl Renderer {
         if origin.0 < FAR || origin.1 < FAR {
             return;
         }
-        let Some((layout, used)) = self.layout(font_id, size_px, max_w, text) else {
+        let size_px = f32::from(size_64) / 64.0;
+        let line_h = text_line_height_fx(size_64);
+        let Some((layout, used)) = self.layout_sized(font_id, size_px, line_h, max_w, text) else {
             return;
         };
+        self.paint_layout(
+            pixmap,
+            clip,
+            origin,
+            y,
+            size_px * scale,
+            &layout,
+            used,
+            rgba,
+            scale,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_layout(
+        &mut self,
+        pixmap: &mut Pixmap,
+        clip: Clip,
+        origin: (f32, f32),
+        y: f64,
+        device_size: f32,
+        layout: &Layout,
+        used: u16,
+        rgba: u32,
+        scale: f32,
+        snap_baseline: bool,
+    ) {
         let width = i64::from(pixmap.width());
         let color = rgba.to_be_bytes();
-        // Glyphs further than this from the clip cannot touch it.
-        let device_size = f32::from(size_px) * scale;
         let reach = i64::from((device_size * MAX_GLYPH_REACH) as u32) + 2;
         let near = Clip {
             x0: clip.x0 - reach,
@@ -943,8 +1144,11 @@ impl Renderer {
             y1: clip.y1 + reach,
         };
         for run in layout.runs() {
-            // Summed in logical pixels: equal baselines give equal device rows at every scale.
-            let line = ((f64::from(y) + baseline(&run)) * f64::from(scale)).round();
+            let line = if snap_baseline {
+                ((y + baseline(&run)) * f64::from(scale)).round()
+            } else {
+                (y + f64::from(run.line_y)) * f64::from(scale)
+            };
             let offset = (origin.0, line as f32);
             if !(near.y0..near.y1).contains(&(offset.1 as i64)) {
                 continue;
@@ -992,6 +1196,64 @@ impl Renderer {
             }
         }
     }
+
+    fn draw_text(
+        &mut self,
+        pixmap: &mut Pixmap,
+        clip: Clip,
+        (x, y): (i32, i32),
+        (font_id, size_px, max_w, text): (u16, u16, Option<u32>, &str),
+        rgba: u32,
+        scale: f32,
+    ) {
+        let origin = (x as f32 * scale, y as f32 * scale);
+        // A box starting past the canvas, or absurdly far before it, shows nothing.
+        const FAR: f32 = -1.0e6;
+        if origin.0 >= clip.x1 as f32 || origin.1 >= clip.y1 as f32 {
+            return;
+        }
+        if origin.0 < FAR || origin.1 < FAR {
+            return;
+        }
+        let Some((layout, used)) = self.layout(font_id, size_px, max_w, text) else {
+            return;
+        };
+        let device_size = f32::from(size_px) * scale;
+        self.paint_layout(
+            pixmap,
+            clip,
+            origin,
+            f64::from(y),
+            device_size,
+            &layout,
+            used,
+            rgba,
+            scale,
+            true,
+        );
+    }
+}
+
+/// Byte offset in `text` where each paragraph of `cosmic_text::Buffer::set_text` begins.
+fn paragraph_byte_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            starts.push(i);
+        } else if bytes[i] == b'\n' {
+            i += 1;
+            starts.push(i);
+        } else {
+            i += 1;
+        }
+    }
+    starts
 }
 
 /// `a * b / 255`, rounded.

@@ -5,6 +5,7 @@ const MAX_FRAME_BYTES: usize = 256 * 1024;
 const MAX_COMMANDS: usize = 4096;
 const MAX_CLIP_DEPTH: usize = 16;
 const MAX_FONT_SIZE_PX: u16 = 512;
+const MAX_FONT_SIZE_FX: u16 = MAX_FONT_SIZE_PX * 64;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -105,6 +106,18 @@ fn well_formed(frame: &[u8]) -> Option<()> {
             0x09 => {
                 r.rect()?;
                 if r.u32()? == 0 {
+                    return None;
+                }
+            }
+            // DrawTextFx: x_64, y_64, max_w_64, font_id (any), size_64, rgba, len, text
+            0x0A => {
+                r.take(14)?;
+                let size_64 = r.u16()?;
+                r.u32()?;
+                let len = usize::from(r.u16()?);
+                let text = r.take(len)?;
+                if !(1..=MAX_FONT_SIZE_FX).contains(&size_64) || core::str::from_utf8(text).is_err()
+                {
                     return None;
                 }
             }

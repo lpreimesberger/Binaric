@@ -192,9 +192,9 @@ fn contracts_are_additive_and_pinned() {
             Some(id)
         );
     }
-    assert_eq!(BedrockExtOp::from_u8(208), None);
+    assert_eq!(BedrockExtOp::from_u8(212), None);
     assert_eq!(
-        &BedrockId::ALL[BedrockId::ALL.len() - 9..BedrockId::ALL.len() - 5],
+        &BedrockId::ALL[BedrockId::ALL.len() - 13..BedrockId::ALL.len() - 9],
         &V022_BEDROCKS
     );
 }

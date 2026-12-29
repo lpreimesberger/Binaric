@@ -7,7 +7,7 @@ use crate::ir::{
     MAX_CONN_TIMEOUT_MS,
 };
 use crate::trust::TrustRing;
-use crate::ui::{ClipboardHost, FontMetrics, UiEvent, UiHost};
+use crate::ui::{ClipboardHost, FontLineMetrics, FontMetrics, UiEvent, UiHost};
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2029,6 +2029,30 @@ impl HostEnv for OsHost {
         self.ui
             .as_mut()
             .map_or(Err(38), |ui| ui.font_metrics(font_id, size_px))
+    }
+
+    fn ui_measure_text_fx(
+        &mut self,
+        font_id: u16,
+        size_64: u16,
+        max_w_px: Option<f32>,
+        text: &str,
+    ) -> (i64, i64) {
+        self.ui.as_mut().map_or((0, 0), |ui| {
+            ui.measure_text_fx(font_id, size_64, max_w_px, text)
+        })
+    }
+
+    fn ui_text_advances(&mut self, font_id: i64, size_64: u16, text: &str) -> Result<Vec<u8>, i64> {
+        self.ui
+            .as_mut()
+            .map_or(Err(38), |ui| ui.text_advances(font_id, size_64, text))
+    }
+
+    fn ui_font_line_metrics(&mut self, font_id: i64, size_64: u16) -> Result<FontLineMetrics, i64> {
+        self.ui
+            .as_mut()
+            .map_or(Err(38), |ui| ui.font_line_metrics(font_id, size_64))
     }
 
     fn ui_set_fullscreen(&mut self, enabled: bool) -> (bool, i64) {

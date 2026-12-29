@@ -281,10 +281,16 @@ def build_workload(name: str, sexpr: str, rust_src: str, py_src: str) -> dict:
 
     birc_info = json.loads(run_cmd([str(BINARIC_BIN), "bytecode", str(sexpr_path)]).stdout)
 
+    store_dir = d / "store"
+    bnr_path = d / f"{name}.bnr"
+    run_cmd([str(BINARIC_BIN), "store", "put", str(sexpr_path), "--name", name, "--store", str(store_dir)])
+    run_cmd([str(BINARIC_BIN), "store", "export", name, "-o", str(bnr_path), "--store", str(store_dir)])
+
     return {
         "name": name,
         "dir": d,
         "sexpr": sexpr_path,
+        "bnr": bnr_path,
         "elf": elf,
         "elf_stripped": elf_stripped,
         "rust_elf": rust_elf,
@@ -306,15 +312,42 @@ def reference_python(data: bytes, name: str) -> bytes:
     raise ValueError(name)
 
 
-def check_equivalence(w: dict, data: bytes, data_hex: str) -> str:
+def check_equivalence(w: dict, data: bytes, data_hex: str, large: bool = False) -> str:
     """Assert interp == BIRC VM == native ELF == Rust -O == Python, return hex."""
-    cmds = {
-        "binaric_interp": [str(BINARIC_BIN), "run", str(w["sexpr"]), f'#x"{data_hex}"'],
-        "binaric_birc": [str(BINARIC_BIN), "bytecode", str(w["sexpr"]), "--run", f'#x"{data_hex}"'],
-        "binaric_elf": [str(w["elf"]), f'#x"{data_hex}"'],
-        "rust_opt": [str(w["rust_elf"]), data_hex],
-        "python_3_12": [PYTHON_BIN, str(w["py"]), data_hex],
-    }
+    if large:
+        cmds = {
+            "binaric_interp": [
+                str(BINARIC_BIN),
+                "run",
+                str(w["bnr"]),
+                "--engine",
+                "interp",
+                "--fuel",
+                "unlimited",
+                f'#x"{data_hex}"',
+            ],
+            "binaric_birc": [
+                str(BINARIC_BIN),
+                "run",
+                str(w["bnr"]),
+                "--engine",
+                "birc",
+                "--fuel",
+                "unlimited",
+                f'#x"{data_hex}"',
+            ],
+            "binaric_elf": [str(w["elf"]), f'#x"{data_hex}"'],
+            "rust_opt": [str(w["rust_elf"]), data_hex],
+            "python_3_12": [PYTHON_BIN, str(w["py"]), data_hex],
+        }
+    else:
+        cmds = {
+            "binaric_interp": [str(BINARIC_BIN), "run", str(w["sexpr"]), f'#x"{data_hex}"'],
+            "binaric_birc": [str(BINARIC_BIN), "bytecode", str(w["sexpr"]), "--run", f'#x"{data_hex}"'],
+            "binaric_elf": [str(w["elf"]), f'#x"{data_hex}"'],
+            "rust_opt": [str(w["rust_elf"]), data_hex],
+            "python_3_12": [PYTHON_BIN, str(w["py"]), data_hex],
+        }
     norm: dict[str, str] = {}
     for rt, cmd in cmds.items():
         res = run_cmd(cmd)
@@ -356,7 +389,7 @@ def main() -> None:
             "python": PYTHON_BIN,
             "small_input_bytes": SMALL_INPUT_BYTES,
             "large_input_bytes": LARGE_INPUT_BYTES,
-            "fuel_note": "interpreter/BIRC VM use DEFAULT_FUEL=10_000; native ELF has no fuel bound",
+            "fuel_note": "small-input CLI checks use DEFAULT_FUEL=10_000; large-input binaric_birc/binaric_interp run .bnr with --fuel unlimited; native ELF has no fuel bound",
             "runs": {"throughput_warmup": 2, "throughput_runs": 10},
         },
         "workloads": {},
@@ -368,10 +401,39 @@ def main() -> None:
         small_hex = small.hex()
         eq = check_equivalence(w, small, small_hex)
 
-        # Throughput at large input (native ELF has no fuel bound)
+        # Throughput at large input (native ELF has no fuel bound; .bnr uses --fuel unlimited)
         large_hex = large.hex()
+        check_equivalence(w, large, large_hex, large=True)
         throughput = {
             "binaric_elf": time_command([str(w["elf"]), f'#x"{large_hex}"'], warmup=2, runs=10),
+            "binaric_birc": time_command(
+                [
+                    str(BINARIC_BIN),
+                    "run",
+                    str(w["bnr"]),
+                    "--engine",
+                    "birc",
+                    "--fuel",
+                    "unlimited",
+                    f'#x"{large_hex}"',
+                ],
+                warmup=2,
+                runs=10,
+            ),
+            "binaric_interp": time_command(
+                [
+                    str(BINARIC_BIN),
+                    "run",
+                    str(w["bnr"]),
+                    "--engine",
+                    "interp",
+                    "--fuel",
+                    "unlimited",
+                    f'#x"{large_hex}"',
+                ],
+                warmup=2,
+                runs=10,
+            ),
             "rust_opt": time_command([str(w["rust_elf"]), large_hex], warmup=2, runs=10),
             "python_3_12": time_command([PYTHON_BIN, str(w["py"]), large_hex], warmup=2, runs=10),
         }

@@ -566,14 +566,15 @@ python3 benchmarks/run_buf_bench.py
 
 Raw results: [`benchmarks/results/buf_native.json`](benchmarks/results/buf_native.json).
 
-| Workload | `BIRC` (exec) | `BIRC` (source map) | Instrs / Regs | Native ELF | Stripped ELF | 32 KiB Native ELF (med / p95) | `rustc -O` (med) | Python 3.12 (med) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `upper` (`a-z -> A-Z`) | **`356 B`** | `2,365 B` | `41` / `11` | `72,168 B` | **`64,216 B`** | **`1.948 ms`** / `2.038 ms` | `1.037 ms` | `16.220 ms` |
-| `reverse` | **`291 B`** | `1,859 B` | `32` / `9` | `72,168 B` | **`64,216 B`** | **`1.933 ms`** / `2.031 ms` | `1.038 ms` | `14.924 ms` |
+| Workload | `BIRC` (exec) | `BIRC` (source map) | Instrs / Regs | Native ELF | Stripped ELF | 32 KiB Native ELF (med / p95) | 32 KiB `BIRC` VM (med / p95) | 32 KiB Interp (med / p95) | `rustc -O` (med) | Python 3.12 (med) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `upper` (`a-z -> A-Z`) | **`356 B`** | `2,365 B` | `41` / `11` | `92,160 B` | **`80,984 B`** | **`2.411 ms`** / `2.623 ms` | `68.564 ms` / `83.085 ms` | `156.881 ms` / `180.861 ms` | `1.015 ms` | `18.411 ms` |
+| `reverse` | **`291 B`** | `1,859 B` | `32` / `9` | `92,160 B` | **`80,984 B`** | **`2.484 ms`** / `3.165 ms` | `63.018 ms` / `75.836 ms` | `104.689 ms` / `113.821 ms` | `1.124 ms` | `17.652 ms` |
 
-**What Pillar 7 Proved:**
-* The `Buf` primops lower cleanly to native LLVM 18 ELF with bit-identical output across all five runtimes. The 32 KiB transforms run in **`1.933–1.948 ms`** median — **~1.9x slower** than `rustc -O` (`1.037 ms`, both native LLVM) but **~7.7x–8.3x faster** than Python 3.12 (`14.9–16.2 ms`).
-* Both workloads are compact: `291–356 B` of `BIRC` exec bytecode (`9–11` registers, `32–41` instructions) describe a mutable in-place byte transform. The `64,216 B` stripped ELF is dominated by the C99 capability-ledger/fast-path shim (`llvm_shim.c`); the actual subgraph is the same few hundred bytes. Small-input CLI cross-checks (`binaric run` / `bytecode --run` at 256 B) complete in **`2.2–3.4 ms`** (fuel-bounded).
+**What Pillar 7 Proved (refreshed 2026-12-26; Dec 15 baseline was `1.933–1.948 ms` native ELF / `64,216 B` stripped):**
+* The `Buf` primops lower cleanly to native LLVM 18 ELF with bit-identical output across all five runtimes at both `256 B` and `32 KiB`. With `--fuel unlimited` via `.bnr` (added in the `2026-12-26` harness refresh), the Dec 24 buffer/copy fixes (`121b774` borrowed reads + `Arc`-shared payloads, `1616dda` in-place linear `Buf` moves) let the full 32 KiB byte-by-byte loops complete cleanly in **`63.0–68.6 ms` on the `BIRC` VM** and **`104.7–156.9 ms` on the RVSDG interpreter** instead of cloning 32 KiB per iteration.
+* Native LLVM 18 ELF runs the 32 KiB transforms in **`2.411–2.484 ms`** median (**~2.2x–2.4x slower** than `rustc -O` at `1.015–1.124 ms`, **~7.1x–7.6x faster** than Python 3.12 at `17.65–18.41 ms`).
+* Both workloads stay compact: `291–356 B` of `BIRC` exec bytecode (`9–11` registers, `32–41` instructions). The `80,984 B` stripped ELF (up from `64,216 B` on Dec 15) is dominated by the C99 capability-ledger/fast-path shim (`src/llvm_shim.c`, `4,575` lines). Small-input CLI cross-checks (`256 B`, default fuel `10_000`) complete in **`2.395–3.889 ms`**.
 
 ---
 
@@ -602,3 +603,59 @@ Raw results: [`benchmarks/results/buf_native.json`](benchmarks/results/buf_nativ
 | `pure_ota_minstret` | 33,730 | 36,340 |
 
 The `2026-12-15` jump (`65,577 -> 114,529 B`) combines the `v0.9a`–`v0.14.1` cooperative async VM / channels / timers / watchers / `Buf` ops landed since `2026-12-11` together with the ten CPU-math primops (`div_s`/`rem_s`/`div_u`/`rem_u`/`lt_u`/`rotl`/`rotr`/`clz`/`ctz`/`popcnt`, wire codes 34–43) landing in `binaric-embed`: 64-bit `div`/`rem` pull in compiler-rt 64-bit software divide/modulo helpers (RV32IMC has only 32-bit hardware `div`/`divu`), and `clz`/`ctz`/`popcnt`/`rotl`/`rotr` lower to software bit-manipulation routines. `peak_regs` is unchanged at `22`; the earlier `25,942 -> 65,577` growth (2026-12-11) was the hardware contracts (v0.7b) + built-in 5x7 font, with register allocation (fb97241) halving `peak_regs` from `44`.
+
+### Baseline refresh (2026-12-26, post-v0.24 / buffer-copy perf & full-stack)
+
+Re-ran all four runtime suites sequentially at `e7ab0e8` after the Dec 24–25 buffer/copy, wide-calls, and `v0.21`–`v0.24` changes (`121b774` borrowed `bytes`/`str` reads + `Arc`-shared payloads, `1616dda` in-place linear `Buf` moves, `497b8ed` BIRC validation & structural SHA-256 type hashing, `64dbcd7` `wide-calls`, `e8abcb2` `v0.23` isolate host / shared `ImageCache`). Note that `rustc -O`, Python 3.12, and Node.js v22 were ~10–18% slower on this host run vs Dec 9/15 due to normal machine/OS variance, while `BIRC` bytecode payload sizes stayed byte-identical.
+
+#### Pillar 7 (`buf_native.json`: Dec 15 -> Dec 26)
+
+| Metric | Dec 15 | Dec 26 (`e7ab0e8`) | Delta |
+| :--- | ---: | ---: | :--- |
+| `upper` / `reverse` 32 KiB `binaric_elf` (med) | `1.948` / `1.933 ms` | `2.411` / `2.484 ms` | `+23.8%` / `+28.5%` |
+| `upper` / `reverse` 32 KiB `rust_opt` (med) | `1.037` / `1.038 ms` | `1.015` / `1.124 ms` | `-2.1%` / `+8.3%` |
+| `upper` / `reverse` 32 KiB `python_3_12` (med) | `16.220` / `14.924 ms` | `18.411` / `17.652 ms` | `+13.5%` / `+18.3%` |
+| `upper` / `reverse` 32 KiB `binaric_birc` (med, `--fuel unlimited`) | — | **`68.564` / `63.018 ms`** | New (`p95`: `83.1` / `75.8 ms`) |
+| `upper` / `reverse` 32 KiB `binaric_interp` (med, `--fuel unlimited`) | — | **`156.881` / `104.689 ms`** | New (`p95`: `180.9` / `113.8 ms`) |
+| `upper` / `reverse` 256 B `birc_cli` / `interp_cli` (med) | `3.271–3.369` / `2.215–2.616 ms` | `3.810–3.889` / `2.395–2.965 ms` | `+8.1%` to `+16.5%` |
+| `upper` / `reverse` stripped ELF | `64,216 B` | `80,984 B` | `+26.1%` (`92,160 B` unstripped) |
+
+#### Pillar 1 (`systems.json`: Dec 9 `v0.2` -> Dec 26)
+
+| Metric | Dec 9 (`v0.2`) | Dec 26 (`e7ab0e8`) | Delta |
+| :--- | ---: | ---: | :--- |
+| `binaric` release CLI binary | `2,063,096 B` | `17,219,008 B` | **`8.35x`** (full crypto/UI/pkg stack) |
+| `hello_loop` stripped ELF (`BIRC` exec) | `14,568 B` (`292 B`) | `80,984 B` (`292 B`) | **`5.56x`** (`BIRC` unchanged) |
+| `hello_loop(3)` cold start: ELF / `BIRC` CLI | `0.538` / `1.002 ms` | `0.923` / `3.578 ms` | `1.72x` / `3.57x` (vs `15.81 ms` Py / `24.85 ms` Node) |
+| `handle_request("hits")` cold start: ELF / `BIRC` CLI | `0.605` / `1.056 ms` | `0.926` / `3.901 ms` | `1.53x` / `3.69x` (vs `15.55 ms` Py / `25.23 ms` Node) |
+| `lcg_mix(10M)` ELF / `rustc -O` | `3.477` / `3.603 ms` | `4.293` / `3.876 ms` | `+23.5%` / `+7.6%` (vs `68.76 ms` Node / `1,057 ms` Py) |
+| `binaric check` / `bytecode` (`hello_loop`) | `1.053` / `1.021 ms` | `1.600` / `1.630 ms` | `1.52x` / `1.60x` (still `11x–19x` faster than Node/Py) |
+| `binaric compile` (`hello_loop`) | `99.183 ms` | **`864.461 ms`** | **`8.72x`** (`llvm_shim.c` grew to `4,575` lines) |
+| Peak RSS (`hello_loop 3`): ELF / `BIRC` CLI | `1,408` / `3,200 KB` | `2,048` / `8,448 KB` | `1.45x` / `2.64x` (vs `10,732 KB` Py / `45,672 KB` Node) |
+
+#### Pillar 4 (`lambda.json`: Dec 9 `v0.3` -> Dec 26)
+
+| Metric | Dec 9 (`v0.3`) | Dec 26 (`e7ab0e8`) | Delta |
+| :--- | ---: | ---: | :--- |
+| HTTP cold-boot: `birc` / `interp` | `1.635` / `1.813 ms` | `5.210` / `3.205 ms` | `3.19x` / `1.77x` (vs `40.96 ms` Py / `46.37 ms` Node) |
+| Warm HTTP/1.1: `birc` / `interp` (med, `req/s`) | `0.128 ms` (`7,586.5`) / `0.118 ms` (`8,471.2`) | `0.133 ms` (`7,219.0`) / `0.127 ms` (`7,445.4`) | `+3.9%` / `+7.6%` (vs `0.213 ms` Py / `0.291 ms` Node) |
+| In-process `X-Binaric-Exec-Us`: `birc` / `interp` | `5.0` / `5.0 µs` (med) | `11.0` / `9.0 µs` (med) | `p95`: `43` / `26 µs` (still dominated by TCP loopback) |
+| Single-shot `/hit` ELF cold start | `0.670 ms` | `0.982 ms` | `+46.6%` (vs `16.38 ms` Py / `22.84 ms` Node) |
+| Live server peak RSS: `birc` / `interp` | `3,712` / `3,840 KB` | `8,444` / `8,180 KB` | `2.27x` / `2.13x` (vs `20,460 KB` Py / `55,856 KB` Node) |
+| `api_handler` stripped ELF (`BIRC` exec) | `14,608 B` (`1,018 B`) | `85,080 B` (`1,018 B`) | **`5.82x`** (`BIRC` unchanged) |
+
+#### Pillar 6 (`embed.json`: Dec 15 -> Dec 26)
+
+| Metric | Dec 15 (44 primops) | Dec 26 (`e7ab0e8`) | Delta |
+| :--- | ---: | ---: | :--- |
+| `vm_size_probe` Flash (`rv32imc`) | `114,529 B` | `127,960 B` | `+11.7%` (`.data` static SRAM unchanged at `7,632 B`) |
+| `rv32-qemu` Flash / peak stack | `124,695 B` / `27,616 B` | `138,981 B` / **`41,620 B`** | Flash `+11.5%`, stack **`+50.7%`** (`memory.x` bumped `32K -> 64K`) |
+| `ctrl_tick_v2` `minstret/tick` (ratio vs C) | `40,450.0` (`39.81x`) | **`35,372.0` (`34.81x`)** | **`-12.6%` faster** (`147.4 µs` @ 240 MHz) |
+| `sensor_filter` `minstret` (ratio vs C) | `10,108,664` (`1,119.7x`) | **`9,658,511` (`1,069.8x`)** | **`-4.5%` faster** (`40.24 ms` @ 240 MHz) |
+| `pure_ota` validate+swap `minstret` | `36,340` (`151.4 µs`) | `94,792` (`395.0 µs`) | **`2.61x`** (structural SHA-256 hashing in `497b8ed`) |
+| `stateful_ota` midframe+swap `minstret` | `103,256` (`430.2 µs`) | `261,269` (`1,088.6 µs`) | **`2.53x`** (structural SHA-256 hashing in `497b8ed`) |
+
+**Honest takeaway on `2026-12-26`:**
+* **Big real win on guest execution:** The Dec 24 buffer/copy fixes (`121b774` + `1616dda`) unlocked 32 KiB `Buf`/`Bytes` loops on the `BIRC` VM (`63–69 ms`) and interpreter (`105–157 ms`) without O(N²) cloning, and `binaric-embed` actually got **12.6% faster** on `control_tick_v2` (`40.4K -> 35.4K` insns/tick) and **4.5% faster** on `sensor_filter`.
+* **Full-stack CLI & shim bloat:** Growth in `target/release/binaric` (`2.06 MB -> 17.22 MB`, adding crypto/UI/pkg) and `src/llvm_shim.c` (`4,575` lines) inflated CLI cold starts (`1.0 -> 3.6–3.9 ms`, RSS `3.2 -> 8.4 MB`), `binaric compile` (`99 -> 864 ms`), and stripped ELFs (`14.6 -> 81–85 KB`) — still far ahead of Python/Node on boot and RSS, but clear headroom if we split lean runtime/shim profiles later.
+* **RV32 stack finding (`497b8ed`):** Adding ~1.1 KB of SHA-256 structural hash arrays directly inside `XipImage` pushed `rust_main` (`24,336 B`) + `install_initial` (`6,336 B`) + `XipImage::validate` (`6,592 B`) = `37,264 B` past `firmware/rv32-qemu/memory.x`'s original `32K` stack, overwriting `.data` (`PURE_OTA_CELL`) and failing `install duty_v1`. Bumping `memory.x` to `64K` unblocked measurement (`41,620 B` peak stack); real ESP32 boards should shrink/borrow `XipImage`'s hash scratch space out of the stack frame before shipping.

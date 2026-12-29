@@ -5136,9 +5136,9 @@ fn resolve_crypto_rt_staticlib(
     if let Some(dir) = exe_dir {
         for candidate in [
             dir.join(lib_name),
-            dir.join("../lib").join(lib_name),
-            dir.join("..").join(lib_name),
-            dir.join("deps").join(lib_name),
+            dir.join(format!("../lib/{lib_name}")),
+            dir.join(format!("../{lib_name}")),
+            dir.join(format!("deps/{lib_name}")),
         ] {
             if candidate.is_file() {
                 return Ok(candidate);
@@ -5157,9 +5157,9 @@ fn resolve_crypto_rt_staticlib(
             Some(dir) => format!(
                 "{}, {}, {}, {}",
                 dir.join(lib_name).display(),
-                dir.join("../lib").join(lib_name).display(),
-                dir.join("..").join(lib_name).display(),
-                dir.join("deps").join(lib_name).display(),
+                dir.join(format!("../lib/{lib_name}")).display(),
+                dir.join(format!("../{lib_name}")).display(),
+                dir.join(format!("deps/{lib_name}")).display(),
             ),
             None => format!("next to the binaric binary and ../lib/{lib_name}"),
         };
@@ -6153,7 +6153,7 @@ mod tests {
                 ])
                 .arg(&ll)
                 .arg(&c)
-                .args(native_link_args(false))
+                .args(native_link_args(false, clang_targets_mingw()))
                 .arg("-o")
                 .arg(&bin)
                 .output()

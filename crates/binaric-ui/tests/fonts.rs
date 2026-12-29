@@ -439,3 +439,203 @@ fn damaged_fonts_never_panic() {
     }
     assert!(loaded > 20, "only {loaded} damaged fonts loaded");
 }
+
+struct Os2Metrics {
+    fs_selection: u16,
+    typo_asc: i16,
+    typo_desc: i16,
+    typo_gap: i16,
+    win_asc: u16,
+    win_desc: u16,
+}
+
+fn build_metrics_font(
+    hhea_asc: i16,
+    hhea_desc: i16,
+    hhea_gap: i16,
+    os2: Option<Os2Metrics>,
+) -> Vec<u8> {
+    let be =
+        |vs: &[i32]| -> Vec<u8> { vs.iter().flat_map(|v| (*v as u16).to_be_bytes()).collect() };
+    let units = 1000i32;
+    let count = 2i32;
+    let mut glyf = Vec::new();
+    let mut loca = vec![0u32, 0];
+    glyf.extend(be(&[1, 100, 0, 900, 700, 3, 0]));
+    glyf.extend([1u8; 4]);
+    glyf.extend(be(&[100, 0, 800, 0, 0, 700, 0, -700]));
+    loca.push(glyf.len() as u32);
+    let mut cmap = be(&[0, 1, 3, 10, 0, 12, 12, 0]);
+    for v in [28u32, 0, 1, 'x' as u32, 'x' as u32, 1] {
+        cmap.extend(v.to_be_bytes());
+    }
+    let mut head = be(&[1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, units]);
+    head.extend([0; 16]);
+    head.extend(be(&[0, 0, units, units, 0, 8, 2, 1, 0]));
+    let mut hhea = be(&[
+        1,
+        0,
+        hhea_asc.into(),
+        hhea_desc.into(),
+        hhea_gap.into(),
+        units,
+    ]);
+    hhea.extend(be(&[0, 0, units, 1, 0, 0, 0, 0, 0, 0, 0, count]));
+    let mut maxp = be(&[1, 0, count, 4, 1]);
+    maxp.extend([0; 22]);
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"cmap", cmap),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", be(&[units, 0].repeat(count as usize))),
+        (b"loca", loca.iter().flat_map(|v| v.to_be_bytes()).collect()),
+        (b"maxp", maxp),
+    ];
+    if let Some(m) = os2 {
+        let mut buf = vec![0u8; 96];
+        buf[0..2].copy_from_slice(&4u16.to_be_bytes());
+        buf[62..64].copy_from_slice(&m.fs_selection.to_be_bytes());
+        buf[68..70].copy_from_slice(&m.typo_asc.to_be_bytes());
+        buf[70..72].copy_from_slice(&m.typo_desc.to_be_bytes());
+        buf[72..74].copy_from_slice(&m.typo_gap.to_be_bytes());
+        buf[74..76].copy_from_slice(&m.win_asc.to_be_bytes());
+        buf[76..78].copy_from_slice(&m.win_desc.to_be_bytes());
+        tables.push((b"OS/2", buf));
+    }
+    let mut out = be(&[1, 0, tables.len() as i32, 0, 0, 0]);
+    let mut at = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        out.extend(*tag);
+        for v in [0, at as u32, data.len() as u32] {
+            out.extend(v.to_be_bytes());
+        }
+        at += data.len().next_multiple_of(4);
+    }
+    for (_, data) in tables {
+        out.extend(&data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+#[test]
+fn font_line_metrics_follow_opentype_precedence_and_keep_v1_metrics() {
+    let r = Renderer::new(FontMode::BuiltinOnly);
+    for font in [FONT_SANS, FONT_MONO, FONT_BOLD] {
+        let m16 = r.font_line_metrics(font, 16 * 64).unwrap();
+        let m32 = r.font_line_metrics(font, 32 * 64).unwrap();
+        assert!(m16.ascent_x1000 > 0 && m16.descent_x1000 > 0 && m16.units_per_em > 0);
+        assert_eq!(m16.units_per_em, m32.units_per_em);
+        assert!((m32.ascent_x1000 - 2 * m16.ascent_x1000).abs() <= 2);
+        assert_eq!(r.font_line_metrics(font, 0), None);
+        assert_eq!(r.font_line_metrics(font, 32769), None);
+    }
+
+    // 1. USE_TYPO_METRICS (0x0080) set -> OS/2 typo wins over hhea; natural height != 1.2x.
+    let f1 = build_metrics_font(
+        900,
+        -100,
+        50,
+        Some(Os2Metrics {
+            fs_selection: 0x0080,
+            typo_asc: 1100,
+            typo_desc: -300,
+            typo_gap: 200,
+            win_asc: 1200,
+            win_desc: 400,
+        }),
+    );
+    // 2. USE_TYPO_METRICS unset + non-zero hhea -> hhea wins.
+    let f2 = build_metrics_font(
+        950,
+        -250,
+        150,
+        Some(Os2Metrics {
+            fs_selection: 0,
+            typo_asc: 1100,
+            typo_desc: -300,
+            typo_gap: 200,
+            win_asc: 1200,
+            win_desc: 400,
+        }),
+    );
+    // 3. Zero hhea + non-zero OS/2 typo -> OS/2 typo wins.
+    let f3 = build_metrics_font(
+        0,
+        0,
+        0,
+        Some(Os2Metrics {
+            fs_selection: 0,
+            typo_asc: 850,
+            typo_desc: -150,
+            typo_gap: 100,
+            win_asc: 1200,
+            win_desc: 400,
+        }),
+    );
+    // 4. Zero hhea + zero OS/2 typo -> OS/2 win wins with gap 0.
+    let f4 = build_metrics_font(
+        0,
+        0,
+        0,
+        Some(Os2Metrics {
+            fs_selection: 0,
+            typo_asc: 0,
+            typo_desc: 0,
+            typo_gap: 99,
+            win_asc: 1050,
+            win_desc: 350,
+        }),
+    );
+
+    let (mut r, _) = with_fonts(&[&f1, &f2, &f3, &f4]);
+    let s = 20 * 64;
+    let m1 = r.font_line_metrics(3, s).unwrap();
+    assert_eq!(
+        (
+            m1.ascent_x1000,
+            m1.descent_x1000,
+            m1.line_gap_x1000,
+            m1.units_per_em
+        ),
+        (22_000, 6_000, 4_000, 1000)
+    );
+    let m2 = r.font_line_metrics(4, s).unwrap();
+    assert_eq!(
+        (
+            m2.ascent_x1000,
+            m2.descent_x1000,
+            m2.line_gap_x1000,
+            m2.units_per_em
+        ),
+        (19_000, 5_000, 3_000, 1000)
+    );
+    let m3 = r.font_line_metrics(5, s).unwrap();
+    assert_eq!(
+        (
+            m3.ascent_x1000,
+            m3.descent_x1000,
+            m3.line_gap_x1000,
+            m3.units_per_em
+        ),
+        (17_000, 3_000, 2_000, 1000)
+    );
+    let m4 = r.font_line_metrics(6, s).unwrap();
+    assert_eq!(
+        (
+            m4.ascent_x1000,
+            m4.descent_x1000,
+            m4.line_gap_x1000,
+            m4.units_per_em
+        ),
+        (21_000, 7_000, 0, 1000)
+    );
+
+    // Existing `ui_font_metrics` (`/1`) stays at `text_line_height(20) * 1000 == 24000`.
+    let v1 = r.font_metrics(3, 20).unwrap();
+    assert_eq!(
+        v1.line_height_x1000,
+        binaric::ui::text_line_height(20) as i64 * 1000
+    );
+}

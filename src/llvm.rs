@@ -270,6 +270,9 @@ fn region_may_alloc(prog: &Program, region_id: RegionId) -> bool {
                         | PrimOp::BytesConcat
                         | PrimOp::BytesSlice
                         | PrimOp::BytesOfU8
+                        | PrimOp::BytesOfU16Le
+                        | PrimOp::BytesOfU32Le
+                        | PrimOp::BytesOfU64Le
                         | PrimOp::StrAsBytes
                         | PrimOp::StrFromBytes
                         | PrimOp::BufNew
@@ -438,6 +441,23 @@ fn lower_region(
                         let _ = writeln!(
                             out,
                             "  {ok_raw} = call i64 @binaric_buf_set(ptr {}, i64 {}, i64 {})",
+                            inputs[0], inputs[1], inputs[2]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        vec![inputs[0].clone(), ok_reg]
+                    }
+                    PrimOp::BufSetU16Le | PrimOp::BufSetU32Le | PrimOp::BufSetU64Le => {
+                        let sym = match op {
+                            PrimOp::BufSetU16Le => "binaric_buf_set_u16_le",
+                            PrimOp::BufSetU32Le => "binaric_buf_set_u32_le",
+                            PrimOp::BufSetU64Le => "binaric_buf_set_u64_le",
+                            _ => unreachable!(),
+                        };
+                        let ok_reg = format!("%n{id}_1");
+                        let ok_raw = format!("%bset_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @{sym}(ptr {}, i64 {}, i64 {})",
                             inputs[0], inputs[1], inputs[2]
                         );
                         let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
@@ -658,6 +678,53 @@ fn lower_region(
                         );
                         vec![reg]
                     }
+                    PrimOp::BytesOfU16Le | PrimOp::BytesOfU32Le | PrimOp::BytesOfU64Le => {
+                        let sym = match op {
+                            PrimOp::BytesOfU16Le => "binaric_bytes_of_u16_le",
+                            PrimOp::BytesOfU32Le => "binaric_bytes_of_u32_le",
+                            PrimOp::BytesOfU64Le => "binaric_bytes_of_u64_le",
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(out, "  {reg} = call ptr @{sym}(i64 {})", inputs[0]);
+                        vec![reg]
+                    }
+                    PrimOp::BytesU16Le | PrimOp::BytesU32Le | PrimOp::BytesU64Le => {
+                        let sym = match op {
+                            PrimOp::BytesU16Le => "binaric_bytes_u16_le",
+                            PrimOp::BytesU32Le => "binaric_bytes_u32_le",
+                            PrimOp::BytesU64Le => "binaric_bytes_u64_le",
+                            _ => unreachable!(),
+                        };
+                        let ok_reg = format!("%n{id}_0");
+                        let val_reg = format!("%n{id}_1");
+                        let ok_raw = format!("%ba_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @{sym}(ptr {}, i64 {}, ptr %ba{id}_out)",
+                            inputs[0], inputs[1]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        let _ = writeln!(out, "  {val_reg} = load i64, ptr %ba{id}_out");
+                        vec![ok_reg, val_reg]
+                    }
+                    PrimOp::BytesFind | PrimOp::BytesFindAny => {
+                        let sym = match op {
+                            PrimOp::BytesFind => "binaric_bytes_find",
+                            PrimOp::BytesFindAny => "binaric_bytes_find_any",
+                            _ => unreachable!(),
+                        };
+                        let ok_reg = format!("%n{id}_0");
+                        let val_reg = format!("%n{id}_1");
+                        let ok_raw = format!("%ba_ok_{id}");
+                        let _ = writeln!(
+                            out,
+                            "  {ok_raw} = call i64 @{sym}(ptr {}, i64 {}, ptr {}, ptr %ba{id}_out)",
+                            inputs[0], inputs[1], inputs[2]
+                        );
+                        let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                        let _ = writeln!(out, "  {val_reg} = load i64, ptr %ba{id}_out");
+                        vec![ok_reg, val_reg]
+                    }
                     PrimOp::StrAsBytes => {
                         let _ = writeln!(
                             out,
@@ -714,7 +781,10 @@ fn lower_region(
                 | BedrockId::UiFontLoad
                 | BedrockId::UiFontFree
                 | BedrockId::UiFontMetrics
-                | BedrockId::UiSetFullscreen => {
+                | BedrockId::UiSetFullscreen
+                | BedrockId::UiMeasureTextFx
+                | BedrockId::UiTextAdvances
+                | BedrockId::UiFontLineMetrics => {
                     return Err(LlvmError::Unsupported(format!(
                         "{} (window UI) has no native lowering; {UI_HINT}",
                         bedrock.name()
@@ -1342,6 +1412,22 @@ fn lower_region(
                     let _ = writeln!(out, "  {data_reg} = load ptr, ptr %bx{id}_data");
                     let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
                     vec![ok_reg, data_reg, err_reg]
+                }
+                BedrockId::Crc32 => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "crc32 expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let sum_reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {sum_reg} = call i64 @binaric_crc32(ptr {})",
+                        inputs[0]
+                    );
+                    vec![sum_reg]
                 }
                 BedrockId::FsList => {
                     if inputs.len() != 2 {
@@ -3181,7 +3267,14 @@ fn lower_function(
                 let _ = writeln!(out, "  %bx{id}_port = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_err = alloca i64");
             }
-            NodeKind::PrimOp(PrimOp::BytesAt) => {
+            NodeKind::PrimOp(
+                PrimOp::BytesAt
+                | PrimOp::BytesFind
+                | PrimOp::BytesFindAny
+                | PrimOp::BytesU16Le
+                | PrimOp::BytesU32Le
+                | PrimOp::BytesU64Le,
+            ) => {
                 let _ = writeln!(out, "  %ba{id}_out = alloca i64");
             }
             NodeKind::PrimOp(PrimOp::BytesSlice) => {
@@ -4191,6 +4284,33 @@ pub fn emit_llvm_module_with_options(
         "declare i64 @binaric_bytes_slice(ptr, i64, i64, ptr)"
     );
     let _ = writeln!(ir_text, "declare ptr @binaric_bytes_of_u8(i64)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_bytes_find(ptr, i64, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_bytes_find_any(ptr, i64, ptr, ptr)"
+    );
+    let _ = writeln!(ir_text, "declare i64 @binaric_bytes_u16_le(ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_bytes_u32_le(ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_bytes_u64_le(ptr, i64, ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_bytes_of_u16_le(i64)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_bytes_of_u32_le(i64)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_bytes_of_u64_le(i64)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_buf_set_u16_le(ptr, i64, i64)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_buf_set_u32_le(ptr, i64, i64)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_buf_set_u64_le(ptr, i64, i64)"
+    );
+    let _ = writeln!(ir_text, "declare i64 @binaric_crc32(ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_buf_new(i64, i64, ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_buf_of_bytes(ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_buf_set(ptr, i64, i64)");

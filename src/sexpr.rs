@@ -4406,6 +4406,17 @@ fn prim_op_from_name(name: &str) -> Option<PrimOp> {
         "clz" => PrimOp::Clz,
         "ctz" => PrimOp::Ctz,
         "popcnt" => PrimOp::Popcnt,
+        "bytes_find" => PrimOp::BytesFind,
+        "bytes_find_any" => PrimOp::BytesFindAny,
+        "bytes_u16_le" => PrimOp::BytesU16Le,
+        "bytes_u32_le" => PrimOp::BytesU32Le,
+        "bytes_u64_le" => PrimOp::BytesU64Le,
+        "bytes_of_u16_le" => PrimOp::BytesOfU16Le,
+        "bytes_of_u32_le" => PrimOp::BytesOfU32Le,
+        "bytes_of_u64_le" => PrimOp::BytesOfU64Le,
+        "buf_set_u16_le" => PrimOp::BufSetU16Le,
+        "buf_set_u32_le" => PrimOp::BufSetU32Le,
+        "buf_set_u64_le" => PrimOp::BufSetU64Le,
         _ => return None,
     })
 }

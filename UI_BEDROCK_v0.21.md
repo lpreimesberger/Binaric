@@ -567,4 +567,13 @@ app cannot jump straight back.
 
 Requests are checked first, as frames are: `22` and `27` for a file over 8 MiB, a negative
 `face_index`, freeing a built-in font, or a bad `size_px`; everything else is `38` `ENOSYS`. This
-holds for `OsHost` without a backend and `binaric-embed`. Native compilation refuses ops 204..=207.
+holds for `OsHost` without a backend and `binaric-embed`. Native compilation refuses ops 204..=207 and 209..=211.
+
+## 13. Fractional text and natural font line metrics (v0.25)
+
+Ops `209..=211` and BUI1 opcode `0x0A` are additive; `OP_DRAW_TEXT` (`0x05`) and `ui_font_metrics` (`/1`) are unchanged.
+
+* **BUI1 `0x0A` `DrawTextFx`:** little-endian `x_64: i32`, `y_64: i32`, `max_w_64: i32` (`<= 0` no wrap), `font_id: u16`, `size_64: u16` (`1..=32768`, i.e. `1/64 px` to `512.0 px`, else `22`), `rgba: u32`, `len: u16`, `utf8[len]`. Whole-pixel `size_64` multiples of 64 keep `ceil(size_px * 1.2)` line height; fractional sizes use `size_px * 1.2`. Baselines are not snapped to whole logical pixels. Unloaded or freed `font_id` fails the whole frame with `2`.
+* **`ui_measure_text_fx(cap window, font_id, size_64, max_w_64, text str)`** -> `(cap window, width_x1000, height_x1000)`: unrounded layout bounds in thousandths of a logical pixel; bad `font_id`, `size_64` outside `1..=32768`, or text over `65535` bytes returns `(0, 0)`.
+* **`ui_text_advances(cap window, font_id, size_64, text str)`** -> `(cap window, ok, bytes, err)`: packed little-endian `i32` advances in thousandths of a logical pixel, one per Unicode scalar, laid out single-line with word-edge kerning. Cumulative rounding matches `ui_measure_text_fx` width on a single line. `size_64` outside `1..=32768` is `22`, more than `65536` scalars is `27`, a font that is not live is `2`.
+* **`ui_font_line_metrics(cap window, font_id, size_64)`** -> `(cap window, ok, ascent_x1000, descent_x1000, line_gap_x1000, units_per_em, err)`: reads the face's own OpenType tables scaled to `size_64 / 64` px in thousandths of a logical pixel, using OpenType precedence: (1) `OS/2` typo metrics (`sTypoAscender`, `-sTypoDescender`, `sTypoLineGap`) when `fsSelection & 0x0080` (`USE_TYPO_METRICS`) is set, (2) else non-zero `hhea` (`ascender`, `-descender`, `lineGap`), (3) else non-zero `OS/2` typo metrics, (4) else `OS/2` `usWinAscent` / `usWinDescent` with `line_gap = 0`. Bad `size_64` is `22`; a font that is not live is `2`.

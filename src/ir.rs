@@ -936,6 +936,17 @@ pub enum PrimOp {
     Clz,
     Ctz,
     Popcnt,
+    BytesFind,
+    BytesFindAny,
+    BytesU16Le,
+    BytesU32Le,
+    BytesU64Le,
+    BytesOfU16Le,
+    BytesOfU32Le,
+    BytesOfU64Le,
+    BufSetU16Le,
+    BufSetU32Le,
+    BufSetU64Le,
 }
 
 /// Largest `Buf` `buf_new` makes (the `no_std` VM addresses its arena with `u16`).
@@ -965,6 +976,9 @@ impl PrimOp {
             PrimOp::StrEq | PrimOp::StrConcat => &[Type::Str, Type::Str],
             PrimOp::I64ToStr
             | PrimOp::BytesOfU8
+            | PrimOp::BytesOfU16Le
+            | PrimOp::BytesOfU32Le
+            | PrimOp::BytesOfU64Le
             | PrimOp::BitNot
             | PrimOp::Clz
             | PrimOp::Ctz
@@ -973,14 +987,19 @@ impl PrimOp {
             PrimOp::And | PrimOp::Or => &[Type::Bool, Type::Bool],
             PrimOp::BytesLen | PrimOp::StrFromBytes => &[Type::Bytes],
             PrimOp::BytesEq | PrimOp::BytesConcat => &[Type::Bytes, Type::Bytes],
-            PrimOp::BytesAt => &[Type::Bytes, Type::I64],
+            PrimOp::BytesAt | PrimOp::BytesU16Le | PrimOp::BytesU32Le | PrimOp::BytesU64Le => {
+                &[Type::Bytes, Type::I64]
+            }
             PrimOp::BytesSlice => &[Type::Bytes, Type::I64, Type::I64],
+            PrimOp::BytesFind | PrimOp::BytesFindAny => &[Type::Bytes, Type::I64, Type::Bytes],
             PrimOp::StrAsBytes => &[Type::Str],
             PrimOp::BufNew => &[Type::I64, Type::I64],
             PrimOp::BufOfBytes => &[Type::Bytes],
             PrimOp::BufLen | PrimOp::BufFreeze => &[Type::Buf],
             PrimOp::BufGet => &[Type::Buf, Type::I64],
-            PrimOp::BufSet => &[Type::Buf, Type::I64, Type::I64],
+            PrimOp::BufSet | PrimOp::BufSetU16Le | PrimOp::BufSetU32Le | PrimOp::BufSetU64Le => {
+                &[Type::Buf, Type::I64, Type::I64]
+            }
             PrimOp::BufWrite => &[Type::Buf, Type::I64, Type::Bytes],
             PrimOp::BufRead => &[Type::Buf, Type::I64, Type::I64],
         }
@@ -1013,8 +1032,18 @@ impl PrimOp {
             | PrimOp::Or
             | PrimOp::BytesEq => &[Type::Bool],
             PrimOp::StrConcat | PrimOp::I64ToStr => &[Type::Str],
-            PrimOp::BytesConcat | PrimOp::BytesOfU8 | PrimOp::StrAsBytes => &[Type::Bytes],
-            PrimOp::BytesAt => &[Type::Bool, Type::I64],
+            PrimOp::BytesConcat
+            | PrimOp::BytesOfU8
+            | PrimOp::BytesOfU16Le
+            | PrimOp::BytesOfU32Le
+            | PrimOp::BytesOfU64Le
+            | PrimOp::StrAsBytes => &[Type::Bytes],
+            PrimOp::BytesAt
+            | PrimOp::BytesFind
+            | PrimOp::BytesFindAny
+            | PrimOp::BytesU16Le
+            | PrimOp::BytesU32Le
+            | PrimOp::BytesU64Le => &[Type::Bool, Type::I64],
             PrimOp::DivS | PrimOp::RemS | PrimOp::DivU | PrimOp::RemU => &[Type::Bool, Type::I64],
             PrimOp::BytesSlice => &[Type::Bool, Type::Bytes],
             PrimOp::StrFromBytes => &[Type::Bool, Type::Str],
@@ -1022,7 +1051,11 @@ impl PrimOp {
             PrimOp::BufOfBytes => &[Type::Buf],
             PrimOp::BufLen => &[Type::Buf, Type::I64],
             PrimOp::BufGet => &[Type::Buf, Type::Bool, Type::I64],
-            PrimOp::BufSet | PrimOp::BufWrite => &[Type::Buf, Type::Bool],
+            PrimOp::BufSet
+            | PrimOp::BufSetU16Le
+            | PrimOp::BufSetU32Le
+            | PrimOp::BufSetU64Le
+            | PrimOp::BufWrite => &[Type::Buf, Type::Bool],
             PrimOp::BufRead => &[Type::Buf, Type::Bool, Type::Bytes],
             PrimOp::BufFreeze => &[Type::Bytes],
         }
@@ -1078,6 +1111,17 @@ impl PrimOp {
             PrimOp::Clz => "clz",
             PrimOp::Ctz => "ctz",
             PrimOp::Popcnt => "popcnt",
+            PrimOp::BytesFind => "bytes_find",
+            PrimOp::BytesFindAny => "bytes_find_any",
+            PrimOp::BytesU16Le => "bytes_u16_le",
+            PrimOp::BytesU32Le => "bytes_u32_le",
+            PrimOp::BytesU64Le => "bytes_u64_le",
+            PrimOp::BytesOfU16Le => "bytes_of_u16_le",
+            PrimOp::BytesOfU32Le => "bytes_of_u32_le",
+            PrimOp::BytesOfU64Le => "bytes_of_u64_le",
+            PrimOp::BufSetU16Le => "buf_set_u16_le",
+            PrimOp::BufSetU32Le => "buf_set_u32_le",
+            PrimOp::BufSetU64Le => "buf_set_u64_le",
         }
     }
 
@@ -1127,6 +1171,17 @@ impl PrimOp {
             PrimOp::Clz => 41,
             PrimOp::Ctz => 42,
             PrimOp::Popcnt => 43,
+            PrimOp::BytesFind => 44,
+            PrimOp::BytesFindAny => 45,
+            PrimOp::BytesU16Le => 46,
+            PrimOp::BytesU32Le => 47,
+            PrimOp::BytesU64Le => 48,
+            PrimOp::BytesOfU16Le => 49,
+            PrimOp::BytesOfU32Le => 50,
+            PrimOp::BytesOfU64Le => 51,
+            PrimOp::BufSetU16Le => 52,
+            PrimOp::BufSetU32Le => 53,
+            PrimOp::BufSetU64Le => 54,
         }
     }
 
@@ -1176,6 +1231,17 @@ impl PrimOp {
             41 => Some(PrimOp::Clz),
             42 => Some(PrimOp::Ctz),
             43 => Some(PrimOp::Popcnt),
+            44 => Some(PrimOp::BytesFind),
+            45 => Some(PrimOp::BytesFindAny),
+            46 => Some(PrimOp::BytesU16Le),
+            47 => Some(PrimOp::BytesU32Le),
+            48 => Some(PrimOp::BytesU64Le),
+            49 => Some(PrimOp::BytesOfU16Le),
+            50 => Some(PrimOp::BytesOfU32Le),
+            51 => Some(PrimOp::BytesOfU64Le),
+            52 => Some(PrimOp::BufSetU16Le),
+            53 => Some(PrimOp::BufSetU32Le),
+            54 => Some(PrimOp::BufSetU64Le),
             _ => None,
         }
     }
@@ -1226,6 +1292,17 @@ impl PrimOp {
         PrimOp::Clz,
         PrimOp::Ctz,
         PrimOp::Popcnt,
+        PrimOp::BytesFind,
+        PrimOp::BytesFindAny,
+        PrimOp::BytesU16Le,
+        PrimOp::BytesU32Le,
+        PrimOp::BytesU64Le,
+        PrimOp::BytesOfU16Le,
+        PrimOp::BytesOfU32Le,
+        PrimOp::BytesOfU64Le,
+        PrimOp::BufSetU16Le,
+        PrimOp::BufSetU32Le,
+        PrimOp::BufSetU64Le,
     ];
 }
 
@@ -1966,6 +2043,18 @@ pub enum BedrockId {
     UiFontMetrics,
     /// v0.24 (wire op 207): `(Cap<Window>, Bool enabled) -> (Cap<Window>, Bool, I64 err)`.
     UiSetFullscreen,
+    /// v0.25 (wire op 208): pure IEEE 802.3 / ZIP / PNG / GZIP CRC-32 (`0xEDB88320`):
+    /// `(Bytes) -> (I64)`.
+    Crc32,
+    /// v0.25 (wire op 209): fractional measure in thousandths of a logical pixel:
+    /// `(Cap<Window>, I64 font_id, I64 size_64, I64 max_w_64, Str) -> (Cap<Window>, I64 w_x1000, I64 h_x1000)`.
+    UiMeasureTextFx,
+    /// v0.25 (wire op 210): packed LE `i32` per-scalar advances in thousandths of a logical pixel:
+    /// `(Cap<Window>, I64 font_id, I64 size_64, Str) -> (Cap<Window>, Bool ok, Bytes, I64 err)`.
+    UiTextAdvances,
+    /// v0.25 (wire op 211): font's natural OpenType line metrics in thousandths of a logical pixel:
+    /// `(Cap<Window>, I64 font_id, I64 size_64) -> (Cap<Window>, Bool ok, I64 ascent, I64 descent, I64 line_gap, I64 upem, I64 err)`.
+    UiFontLineMetrics,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2085,6 +2174,15 @@ pub const V024_BEDROCKS: [BedrockId; 5] = [
     BedrockId::UiSetFullscreen,
 ];
 
+/// The v0.25 (CRC-32, fractional UI text, natural font line metrics) additive bedrocks,
+/// wire ops `208..=211`, appended after [`V024_BEDROCKS`].
+pub const V025_BEDROCKS: [BedrockId; 4] = [
+    BedrockId::Crc32,
+    BedrockId::UiMeasureTextFx,
+    BedrockId::UiTextAdvances,
+    BedrockId::UiFontLineMetrics,
+];
+
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
 pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
 
@@ -2188,7 +2286,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V021B_BEDROCKS.len()
     + V021C_BEDROCKS.len()
     + V022_BEDROCKS.len()
-    + V024_BEDROCKS.len();
+    + V024_BEDROCKS.len()
+    + V025_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2284,6 +2383,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         out[i] = V024_BEDROCKS[v24];
         i += 1;
         v24 += 1;
+    }
+    let mut v25 = 0;
+    while v25 < V025_BEDROCKS.len() {
+        out[i] = V025_BEDROCKS[v25];
+        i += 1;
+        v25 += 1;
     }
     out
 }
@@ -2450,6 +2555,10 @@ impl BedrockId {
             BedrockId::UiFontFree => "ui_font_free",
             BedrockId::UiFontMetrics => "ui_font_metrics",
             BedrockId::UiSetFullscreen => "ui_set_fullscreen",
+            BedrockId::Crc32 => "crc32",
+            BedrockId::UiMeasureTextFx => "ui_measure_text_fx",
+            BedrockId::UiTextAdvances => "ui_text_advances",
+            BedrockId::UiFontLineMetrics => "ui_font_line_metrics",
         }
     }
 
@@ -2627,6 +2736,10 @@ impl BedrockId {
             BedrockId::UiFontFree => "binaric.ui.font_free/1",
             BedrockId::UiFontMetrics => "binaric.ui.font_metrics/1",
             BedrockId::UiSetFullscreen => "binaric.ui.set_fullscreen/1",
+            BedrockId::Crc32 => "binaric.compress.crc32/1",
+            BedrockId::UiMeasureTextFx => "binaric.ui.measure_text_fx/1",
+            BedrockId::UiTextAdvances => "binaric.ui.text_advances/1",
+            BedrockId::UiFontLineMetrics => "binaric.ui.font_line_metrics/1",
         }
     }
 
@@ -2932,7 +3045,11 @@ impl BedrockId {
             | BedrockId::UiFontLoad
             | BedrockId::UiFontFree
             | BedrockId::UiFontMetrics
-            | BedrockId::UiSetFullscreen => CapLaw::Preserve,
+            | BedrockId::UiSetFullscreen
+            | BedrockId::Crc32
+            | BedrockId::UiMeasureTextFx
+            | BedrockId::UiTextAdvances
+            | BedrockId::UiFontLineMetrics => CapLaw::Preserve,
         }
     }
 
@@ -3181,6 +3298,23 @@ impl BedrockId {
                 vec![Type::Cap(ResourceId::Window), Type::I64, Type::I64]
             }
             BedrockId::UiSetFullscreen => vec![Type::Cap(ResourceId::Window), Type::Bool],
+            BedrockId::Crc32 => vec![Type::Bytes],
+            BedrockId::UiMeasureTextFx => vec![
+                Type::Cap(ResourceId::Window),
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::Str,
+            ],
+            BedrockId::UiTextAdvances => vec![
+                Type::Cap(ResourceId::Window),
+                Type::I64,
+                Type::I64,
+                Type::Str,
+            ],
+            BedrockId::UiFontLineMetrics => {
+                vec![Type::Cap(ResourceId::Window), Type::I64, Type::I64]
+            }
             BedrockId::TlsAcceptWithKey => vec![
                 Type::Cap(ResourceId::Conn),
                 Type::Cap(ResourceId::Key(KeyAlg::EcdsaP384)),
@@ -3606,6 +3740,25 @@ impl BedrockId {
                 Type::I64,
                 Type::I64,
             ],
+            BedrockId::Crc32 => vec![Type::I64],
+            BedrockId::UiMeasureTextFx => {
+                vec![Type::Cap(ResourceId::Window), Type::I64, Type::I64]
+            }
+            BedrockId::UiTextAdvances => vec![
+                Type::Cap(ResourceId::Window),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::UiFontLineMetrics => vec![
+                Type::Cap(ResourceId::Window),
+                Type::Bool,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+                Type::I64,
+            ],
             BedrockId::UiClipboardGet => vec![
                 Type::Cap(ResourceId::Clipboard),
                 Type::Bool,
@@ -3763,7 +3916,10 @@ impl BedrockId {
             | BedrockId::UiFontLoad
             | BedrockId::UiFontFree
             | BedrockId::UiFontMetrics
-            | BedrockId::UiSetFullscreen => EffectMask::UI,
+            | BedrockId::UiSetFullscreen
+            | BedrockId::UiMeasureTextFx
+            | BedrockId::UiTextAdvances
+            | BedrockId::UiFontLineMetrics => EffectMask::UI,
             BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => EffectMask::CLIPBOARD,
             BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
                 EffectMask::TRUST
@@ -3780,9 +3936,10 @@ impl BedrockId {
             // v0.15: a total destructor has the effects of its `/1` contract.
             BedrockId::Total(t) => t.base().effect(),
             // v0.16: compression is pure computation over its inputs.
-            BedrockId::GzipCompress | BedrockId::GzipDecompress | BedrockId::InflateRaw => {
-                EffectMask::PURE
-            }
+            BedrockId::GzipCompress
+            | BedrockId::GzipDecompress
+            | BedrockId::InflateRaw
+            | BedrockId::Crc32 => EffectMask::PURE,
         }
     }
 

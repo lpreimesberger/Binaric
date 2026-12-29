@@ -6,8 +6,9 @@ use crate::ir::{
     FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
 use crate::ui::{
-    clamp_timeout_ms, font_free_request, font_load_request, font_metrics_request, measure_request,
-    recording_measure, FontMetrics, UiEvent,
+    clamp_timeout_ms, font_free_request, font_load_request, font_metrics_request,
+    font_size_fx_request, measure_fx_request, measure_request, recording_measure,
+    recording_measure_fx, text_advances_request, FontLineMetrics, FontMetrics, UiEvent,
 };
 use binaric_crypto_rt::{
     ed25519_verify, mldsa87_verify, sha256_digest, sha384_digest, sha512_digest, KeyVault,
@@ -947,6 +948,33 @@ pub trait HostEnv {
     }
     /// `ui_font_metrics` with `size_px` in range. `Err` is an errno.
     fn ui_font_metrics(&mut self, _font_id: i64, _size_px: u16) -> Result<FontMetrics, i64> {
+        Err(38)
+    }
+    /// `ui_measure_text_fx` for a request that passed [`crate::ui::measure_fx_request`].
+    fn ui_measure_text_fx(
+        &mut self,
+        _font_id: u16,
+        _size_64: u16,
+        _max_w_px: Option<f32>,
+        _text: &str,
+    ) -> (i64, i64) {
+        (0, 0)
+    }
+    /// `ui_text_advances` for a request that passed [`crate::ui::text_advances_request`].
+    fn ui_text_advances(
+        &mut self,
+        _font_id: i64,
+        _size_64: u16,
+        _text: &str,
+    ) -> Result<Vec<u8>, i64> {
+        Err(38)
+    }
+    /// `ui_font_line_metrics` for a request that passed [`crate::ui::font_size_fx_request`].
+    fn ui_font_line_metrics(
+        &mut self,
+        _font_id: i64,
+        _size_64: u16,
+    ) -> Result<FontLineMetrics, i64> {
         Err(38)
     }
     fn ui_set_fullscreen(&mut self, _enabled: bool) -> (bool, i64) {
@@ -3729,6 +3757,27 @@ impl HostEnv for RecordingHost {
         self.ui.fonts.metrics(font_id, size_px)
     }
 
+    fn ui_measure_text_fx(
+        &mut self,
+        font_id: u16,
+        size_64: u16,
+        max_w_px: Option<f32>,
+        text: &str,
+    ) -> (i64, i64) {
+        if !self.ui.fonts.contains(font_id) {
+            return (0, 0);
+        }
+        recording_measure_fx(size_64, max_w_px, text)
+    }
+
+    fn ui_text_advances(&mut self, font_id: i64, size_64: u16, text: &str) -> Result<Vec<u8>, i64> {
+        self.ui.fonts.text_advances(font_id, size_64, text)
+    }
+
+    fn ui_font_line_metrics(&mut self, font_id: i64, size_64: u16) -> Result<FontLineMetrics, i64> {
+        self.ui.fonts.line_metrics(font_id, size_64)
+    }
+
     fn ui_set_fullscreen(&mut self, enabled: bool) -> (bool, i64) {
         if enabled && !self.ui.allow_fullscreen {
             return (false, crate::ui::EACCES);
@@ -4733,11 +4782,15 @@ fn eval_region<'s, 'e>(
         // BytesLen and BytesAt only read their operand, so they borrow it
         // instead of cloning the whole value.
         let borrowed = match &node.kind {
-            NodeKind::PrimOp(op @ (PrimOp::BytesAt | PrimOp::BytesLen))
-                if node.inputs.len() == op.input_types().len() =>
-            {
-                Some(*op)
-            }
+            NodeKind::PrimOp(
+                op @ (PrimOp::BytesAt
+                | PrimOp::BytesLen
+                | PrimOp::BytesFind
+                | PrimOp::BytesFindAny
+                | PrimOp::BytesU16Le
+                | PrimOp::BytesU32Le
+                | PrimOp::BytesU64Le),
+            ) if node.inputs.len() == op.input_types().len() => Some(*op),
             _ => None,
         };
         let mut inputs = Vec::with_capacity(node.inputs.len());
@@ -4766,13 +4819,20 @@ fn eval_region<'s, 'e>(
                         .iter()
                         .map(|&src| resolve_src_ref(region_id, &region_args, &node_outputs, src))
                         .collect::<Result<Vec<&Value>, _>>()?;
-                    eval_bytes_read_op(read_op, &refs)?
+                    eval_bytes_read_op(read_op, &refs, fuel)?
                 }
-                None => eval_prim_op(*op, inputs)?,
+                None => eval_prim_op(*op, inputs, fuel)?,
             },
-            NodeKind::BedrockCall(id) => {
-                eval_bedrock_call(*id, subgraph_hash, region_id, nid, &inputs, host, tracker)?
-            }
+            NodeKind::BedrockCall(id) => eval_bedrock_call(
+                *id,
+                subgraph_hash,
+                region_id,
+                nid,
+                &inputs,
+                host,
+                tracker,
+                fuel,
+            )?,
             NodeKind::PeriphCall { op, param } => {
                 eval_periph_call(*op, *param, &inputs, host, tracker)?
             }
@@ -6253,6 +6313,7 @@ fn eval_destroy_bedrock(
     Ok(vec![res])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_bedrock_call(
     id: BedrockId,
     subgraph_hash: SubgraphHash,
@@ -6261,6 +6322,7 @@ fn eval_bedrock_call(
     inputs: &[Value],
     host: &mut dyn HostEnv,
     tracker: &mut TokenTracker,
+    fuel: &mut u64,
 ) -> Result<Vec<Value>, InterpError> {
     match id {
         BedrockId::StdoutWrite => {
@@ -7114,6 +7176,16 @@ fn eval_bedrock_call(
                 Value::I64(err),
             ])
         }
+        BedrockId::Crc32 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("Crc32 expected 1 input".into()));
+            }
+            let data = extract_bytes(&inputs[0], "Crc32", 0)?;
+            let cost = (data.len() as u64) / 256;
+            *fuel = fuel.checked_sub(cost).ok_or(InterpError::OutOfFuel)?;
+            let sum = binaric_crypto_rt::crc32(data);
+            Ok(vec![Value::I64(i64::from(sum))])
+        }
         BedrockId::FsList => {
             if inputs.len() != 2 {
                 return Err(InterpError::RuntimeError("FsList expected 2 inputs".into()));
@@ -7759,7 +7831,10 @@ fn eval_bedrock_call(
         | BedrockId::UiFontLoad
         | BedrockId::UiFontFree
         | BedrockId::UiFontMetrics
-        | BedrockId::UiSetFullscreen => eval_ui_bedrock(id, inputs, host, tracker),
+        | BedrockId::UiSetFullscreen
+        | BedrockId::UiMeasureTextFx
+        | BedrockId::UiTextAdvances
+        | BedrockId::UiFontLineMetrics => eval_ui_bedrock(id, inputs, host, tracker),
         BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
             eval_clipboard_bedrock(id, inputs, host, tracker)
         }
@@ -8082,6 +8157,55 @@ pub fn eval_ui_bedrock(
             let (m, err) = match got {
                 Ok(m) => (m, 0),
                 Err(err) => (FontMetrics::default(), err),
+            };
+            out.extend(m.to_abi().map(Value::I64));
+            out.push(Value::I64(err));
+        }
+        BedrockId::UiMeasureTextFx => {
+            let (font_id, size_64, max_w_64) = (int(1)?, int(2)?, int(3)?);
+            let text = extract_str(&inputs[4], name, 4)?;
+            let (w, h) = match measure_fx_request(font_id, size_64, max_w_64, text) {
+                Some((font, size, max_w)) => host.ui_measure_text_fx(font, size, max_w, text),
+                None => (0, 0),
+            };
+            out.push(Value::I64(w));
+            out.push(Value::I64(h));
+        }
+        BedrockId::UiTextAdvances => {
+            let font_id = int(1)?;
+            let size_64 = int(2)?;
+            let text = extract_str(&inputs[3], name, 3)?;
+            let got = text_advances_request(size_64, text)
+                .and_then(|size| host.ui_text_advances(font_id, size, text));
+            match got {
+                Ok(bytes) => {
+                    out.push(Value::Bool(true));
+                    out.push(Value::Bytes(charged_bytes(bytes)?));
+                    out.push(Value::I64(0));
+                }
+                Err(err) => {
+                    out.push(Value::Bool(false));
+                    out.push(Value::Bytes(Vec::new().into()));
+                    out.push(Value::I64(err));
+                }
+            }
+        }
+        BedrockId::UiFontLineMetrics => {
+            let font_id = int(1)?;
+            let got = font_size_fx_request(int(2)?)
+                .and_then(|size_64| host.ui_font_line_metrics(font_id, size_64));
+            out.push(Value::Bool(got.is_ok()));
+            let (m, err) = match got {
+                Ok(m) => (m, 0),
+                Err(err) => (
+                    FontLineMetrics {
+                        ascent_x1000: 0,
+                        descent_x1000: 0,
+                        line_gap_x1000: 0,
+                        units_per_em: 0,
+                    },
+                    err,
+                ),
             };
             out.extend(m.to_abi().map(Value::I64));
             out.push(Value::I64(err));
@@ -8570,6 +8694,27 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, 
             };
             Ok(vec![Value::Buf(b), Value::Bool(ok)])
         }
+        PrimOp::BufSetU16Le | PrimOp::BufSetU32Le | PrimOp::BufSetU64Le => {
+            let mut b = into_buf(it.next().unwrap(), name, 0)?;
+            let off_v = it.next().unwrap();
+            let val_v = it.next().unwrap();
+            let off = extract_i64(&off_v, name, 1)?;
+            let val = extract_i64(&val_v, name, 2)?;
+            let width = match op {
+                PrimOp::BufSetU16Le => 2,
+                PrimOp::BufSetU32Le => 4,
+                PrimOp::BufSetU64Le => 8,
+                _ => unreachable!(),
+            };
+            let ok = match buf_range(off, width as i64, b.len()) {
+                Some(r) => {
+                    b[r].copy_from_slice(&val.to_le_bytes()[..width]);
+                    true
+                }
+                None => false,
+            };
+            Ok(vec![Value::Buf(b), Value::Bool(ok)])
+        }
         PrimOp::BufRead => {
             let b = into_buf(it.next().unwrap(), name, 0)?;
             let off_v = it.next().unwrap();
@@ -8600,8 +8745,12 @@ pub(crate) fn eval_buf_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, 
     }
 }
 
-/// `BytesLen` and `BytesAt` over borrowed operands (`inputs` are the op's operands).
-fn eval_bytes_read_op(op: PrimOp, inputs: &[&Value]) -> Result<Vec<Value>, InterpError> {
+/// Borrowed read-only bytes primops (`inputs` are the op's operands).
+fn eval_bytes_read_op(
+    op: PrimOp,
+    inputs: &[&Value],
+    fuel: &mut u64,
+) -> Result<Vec<Value>, InterpError> {
     match op {
         PrimOp::BytesLen => {
             let b = extract_bytes(inputs[0], "BytesLen", 0)?;
@@ -8620,13 +8769,43 @@ fn eval_bytes_read_op(op: PrimOp, inputs: &[&Value]) -> Result<Vec<Value>, Inter
                 Ok(vec![Value::Bool(false), Value::I64(0)])
             }
         }
+        PrimOp::BytesFind | PrimOp::BytesFindAny => {
+            let data = extract_bytes(inputs[0], op.name(), 0)?;
+            let start = extract_i64(inputs[1], op.name(), 1)?;
+            let pat = extract_bytes(inputs[2], op.name(), 2)?;
+            let res = if op == PrimOp::BytesFind {
+                binaric_embed::bytes_find_fuel(data, start, pat, fuel)
+            } else {
+                binaric_embed::bytes_find_any_fuel(data, start, pat, fuel)
+            };
+            let (found, idx) = res.map_err(|()| InterpError::OutOfFuel)?;
+            Ok(vec![Value::Bool(found), Value::I64(idx)])
+        }
+        PrimOp::BytesU16Le | PrimOp::BytesU32Le | PrimOp::BytesU64Le => {
+            let b = extract_bytes(inputs[0], op.name(), 0)?;
+            let off = extract_i64(inputs[1], op.name(), 1)?;
+            let width = match op {
+                PrimOp::BytesU16Le => 2,
+                PrimOp::BytesU32Le => 4,
+                PrimOp::BytesU64Le => 8,
+                _ => unreachable!(),
+            };
+            if let Ok(s) = usize::try_from(off) {
+                if let Some(slice) = s.checked_add(width).and_then(|e| b.get(s..e)) {
+                    let mut buf = [0u8; 8];
+                    buf[..width].copy_from_slice(slice);
+                    return Ok(vec![Value::Bool(true), Value::I64(i64::from_le_bytes(buf))]);
+                }
+            }
+            Ok(vec![Value::Bool(false), Value::I64(0)])
+        }
         _ => Err(InterpError::RuntimeError(format!(
             "PrimOp {op:?} is not a borrowed bytes read"
         ))),
     }
 }
 
-fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpError> {
+fn eval_prim_op(op: PrimOp, inputs: Vec<Value>, fuel: &mut u64) -> Result<Vec<Value>, InterpError> {
     let expected = op.input_types().len();
     if inputs.len() != expected {
         return Err(InterpError::RuntimeError(format!(
@@ -8640,9 +8819,20 @@ fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpErro
         | PrimOp::BufLen
         | PrimOp::BufGet
         | PrimOp::BufSet
+        | PrimOp::BufSetU16Le
+        | PrimOp::BufSetU32Le
+        | PrimOp::BufSetU64Le
         | PrimOp::BufWrite
         | PrimOp::BufRead
         | PrimOp::BufFreeze => eval_buf_op(op, inputs),
+        PrimOp::BytesFind
+        | PrimOp::BytesFindAny
+        | PrimOp::BytesU16Le
+        | PrimOp::BytesU32Le
+        | PrimOp::BytesU64Le => {
+            let refs: Vec<&Value> = inputs.iter().collect();
+            eval_bytes_read_op(op, &refs, fuel)
+        }
         PrimOp::Add
         | PrimOp::Sub
         | PrimOp::Mul
@@ -8766,7 +8956,7 @@ fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpErro
         }
         PrimOp::BytesLen | PrimOp::BytesAt => {
             let refs: Vec<&Value> = inputs.iter().collect();
-            eval_bytes_read_op(op, &refs)
+            eval_bytes_read_op(op, &refs, fuel)
         }
         PrimOp::BytesEq => {
             let a = extract_bytes(&inputs[0], "BytesEq", 0)?;
@@ -8807,6 +8997,17 @@ fn eval_prim_op(op: PrimOp, inputs: Vec<Value>) -> Result<Vec<Value>, InterpErro
             let v = extract_i64(&inputs[0], "BytesOfU8", 0)?;
             charge_alloc(1)?;
             Ok(vec![Value::Bytes(vec![(v & 0xff) as u8].into())])
+        }
+        PrimOp::BytesOfU16Le | PrimOp::BytesOfU32Le | PrimOp::BytesOfU64Le => {
+            let v = extract_i64(&inputs[0], op.name(), 0)?;
+            let width = match op {
+                PrimOp::BytesOfU16Le => 2,
+                PrimOp::BytesOfU32Le => 4,
+                PrimOp::BytesOfU64Le => 8,
+                _ => unreachable!(),
+            };
+            charge_alloc(width as u64)?;
+            Ok(vec![Value::Bytes(v.to_le_bytes()[..width].into())])
         }
         PrimOp::StrAsBytes => {
             let s = extract_str(&inputs[0], "StrAsBytes", 0)?;

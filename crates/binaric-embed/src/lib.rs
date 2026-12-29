@@ -380,6 +380,17 @@ pub const OP_UI_FONT_LOAD: u8 = 204;
 pub const OP_UI_FONT_FREE: u8 = 205;
 pub const OP_UI_FONT_METRICS: u8 = 206;
 pub const OP_UI_SET_FULLSCREEN: u8 = 207;
+/// v0.25 pure IEEE 802.3 CRC-32: `(Bytes) -> (I64)`.
+pub const OP_CRC32: u8 = 208;
+/// v0.25 fractional UI text and natural font line metrics, ops `209..=211` (hostless: validate
+/// first, then answer `ENOSYS` / `(0, 0)`).
+pub const OP_UI_MEASURE_TEXT_FX: u8 = 209;
+pub const OP_UI_TEXT_ADVANCES: u8 = 210;
+pub const OP_UI_FONT_LINE_METRICS: u8 = 211;
+/// Largest `DrawTextFx` / `ui_measure_text_fx` font size in 1/64 px (`512.0 px`).
+pub const MAX_FONT_SIZE_FX: i64 = 512 * 64;
+/// Most Unicode scalars accepted by `ui_text_advances`.
+pub const MAX_TEXT_ADVANCES_CHARS: usize = 65_536;
 /// Largest font file `ui_font_load` accepts, in bytes.
 pub const MAX_FONT_INPUT: usize = 8 * 1024 * 1024;
 /// Longest clipboard text accepted by `clipboard_set`, in bytes.
@@ -718,6 +729,17 @@ pub enum PrimOpTag {
     Clz = 41,
     Ctz = 42,
     Popcnt = 43,
+    BytesFind = 44,
+    BytesFindAny = 45,
+    BytesU16Le = 46,
+    BytesU32Le = 47,
+    BytesU64Le = 48,
+    BytesOfU16Le = 49,
+    BytesOfU32Le = 50,
+    BytesOfU64Le = 51,
+    BufSetU16Le = 52,
+    BufSetU32Le = 53,
+    BufSetU64Le = 54,
 }
 
 impl PrimOpTag {
@@ -767,6 +789,17 @@ impl PrimOpTag {
             41 => Ok(Self::Clz),
             42 => Ok(Self::Ctz),
             43 => Ok(Self::Popcnt),
+            44 => Ok(Self::BytesFind),
+            45 => Ok(Self::BytesFindAny),
+            46 => Ok(Self::BytesU16Le),
+            47 => Ok(Self::BytesU32Le),
+            48 => Ok(Self::BytesU64Le),
+            49 => Ok(Self::BytesOfU16Le),
+            50 => Ok(Self::BytesOfU32Le),
+            51 => Ok(Self::BytesOfU64Le),
+            52 => Ok(Self::BufSetU16Le),
+            53 => Ok(Self::BufSetU32Le),
+            54 => Ok(Self::BufSetU64Le),
             other => Err(EmbedError::BadPrimOp(other)),
         }
     }
@@ -3974,6 +4007,7 @@ fn eval_buf_prim<const REGS: usize, const STR_BUF: usize>(
         PrimOpTag::BufLen => (1, 2),
         PrimOpTag::BufGet => (2, 3),
         PrimOpTag::BufSet | PrimOpTag::BufWrite => (3, 2),
+        PrimOpTag::BufSetU16Le | PrimOpTag::BufSetU32Le | PrimOpTag::BufSetU64Le => (3, 2),
         PrimOpTag::BufRead => (3, 3),
         _ => return Err(EmbedError::BadPrimOp(ptag as u8)),
     };
@@ -4082,6 +4116,28 @@ fn eval_buf_prim<const REGS: usize, const STR_BUF: usize>(
             put(scratch, 0, SlotVal::ArenaBuf { off, len })?;
             put(scratch, 1, SlotVal::Bool(ok))?;
         }
+        PrimOpTag::BufSetU16Le | PrimOpTag::BufSetU32Le | PrimOpTag::BufSetU64Le => {
+            let (off, len) = read_buf(scratch)?;
+            let i = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let val = read_i64_slot(scratch, reg_base, nregs, arg_regs[2], pc_u32)?;
+            let width = match ptag {
+                PrimOpTag::BufSetU16Le => 2,
+                PrimOpTag::BufSetU32Le => 4,
+                PrimOpTag::BufSetU64Le => 8,
+                _ => unreachable!(),
+            };
+            let ok = match buf_range(i, width as i64, len as usize) {
+                Some((s, e)) => {
+                    let le = val.to_le_bytes();
+                    scratch.str_arena[off as usize + s..off as usize + e]
+                        .copy_from_slice(&le[..width]);
+                    true
+                }
+                None => false,
+            };
+            put(scratch, 0, SlotVal::ArenaBuf { off, len })?;
+            put(scratch, 1, SlotVal::Bool(ok))?;
+        }
         PrimOpTag::BufWrite => {
             let (off, len) = read_buf(scratch)?;
             let at = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
@@ -4162,6 +4218,198 @@ struct FrameWindow {
     pc_u32: u32,
 }
 
+/// `const` IEEE 802.3 / ZIP / PNG / GZIP CRC-32 lookup table (`0xEDB88320`).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Pure `#![no_std]` IEEE 802.3 CRC-32 (`""` -> `0`, `"123456789"` -> `0xCBF43926`).
+pub fn crc32_ieee_nostd(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Maximal suffix for Crochemore-Perrin Two-Way substring search (`rev = false` for `>`, `true`
+/// for `<`). Returns `(split, period)`.
+fn two_way_max_suffix(needle: &[u8], rev: bool) -> (usize, usize) {
+    let n = needle.len();
+    let mut ms = 0usize;
+    let mut j = 1usize;
+    let mut k = 0usize;
+    let mut p = 1usize;
+    while j + k < n {
+        let a = needle[j + k];
+        let b = needle[ms + k];
+        if a == b {
+            if k + 1 == p {
+                j += p;
+                k = 0;
+            } else {
+                k += 1;
+            }
+        } else if (a > b) ^ rev {
+            ms = j;
+            j = ms + 1;
+            k = 0;
+            p = 1;
+        } else {
+            j += k + 1;
+            k = 0;
+            p = j - ms;
+        }
+    }
+    (ms, p)
+}
+
+/// O(n + m) time, O(1) space `#![no_std]` substring search (Crochemore-Perrin Two-Way).
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
+    }
+    if n > hay.len() {
+        return None;
+    }
+    if n == 1 {
+        let b = needle[0];
+        return hay.iter().position(|&x| x == b);
+    }
+    let (ms1, p1) = two_way_max_suffix(needle, false);
+    let (ms2, p2) = two_way_max_suffix(needle, true);
+    let (ell, mut p) = if ms1 >= ms2 { (ms1, p1) } else { (ms2, p2) };
+    let periodic = ell <= p && p + ell <= n && needle[..ell] == needle[p..p + ell];
+    if !periodic {
+        p = ell.max(n - ell) + 1;
+    }
+    let mut pos = 0usize;
+    let mut memory = 0usize;
+    let limit = hay.len() - n;
+    while pos <= limit {
+        let mut i = ell.max(memory);
+        while i < n && needle[i] == hay[pos + i] {
+            i += 1;
+        }
+        if i < n {
+            pos += i - ell + 1;
+            memory = 0;
+            continue;
+        }
+        let mut j = ell;
+        while j > memory && needle[j - 1] == hay[pos + j - 1] {
+            j -= 1;
+        }
+        if j <= memory {
+            return Some(pos);
+        }
+        pos += p;
+        memory = if periodic { n - p } else { 0 };
+    }
+    None
+}
+
+/// Fuel-checked substring search shared across `interp`, `bytecode`, and `binaric-embed`.
+/// Charges `scanned / 256` fuel; returns `Err(())` when fuel runs out before finishing the scan.
+#[allow(clippy::result_unit_err)]
+pub fn bytes_find_fuel(
+    data: &[u8],
+    start: i64,
+    pat: &[u8],
+    fuel: &mut u64,
+) -> Result<(bool, i64), ()> {
+    if start < 0 {
+        return Ok((false, 0));
+    }
+    let Ok(s) = usize::try_from(start) else {
+        return Ok((false, 0));
+    };
+    if s > data.len() {
+        return Ok((false, 0));
+    }
+    if pat.is_empty() {
+        return Ok((true, start));
+    }
+    let rem = data.len() - s;
+    if pat.len() > rem {
+        return Ok((false, 0));
+    }
+    let max_scanned =
+        usize::try_from((*fuel).saturating_mul(256).saturating_add(255)).unwrap_or(usize::MAX);
+    let window = rem.min(max_scanned);
+    match find_subslice(&data[s..s + window], pat) {
+        Some(pos) => {
+            let cost = ((pos + pat.len()) as u64) / 256;
+            *fuel = fuel.checked_sub(cost).ok_or(())?;
+            Ok((true, (s + pos) as i64))
+        }
+        None if rem > max_scanned => Err(()),
+        None => {
+            let cost = (rem as u64) / 256;
+            *fuel = fuel.checked_sub(cost).ok_or(())?;
+            Ok((false, 0))
+        }
+    }
+}
+
+/// Fuel-checked single-byte set search shared across `interp`, `bytecode`, and `binaric-embed`.
+/// Charges `scanned / 256` fuel; returns `Err(())` when fuel runs out before finishing the scan.
+#[allow(clippy::result_unit_err)]
+pub fn bytes_find_any_fuel(
+    data: &[u8],
+    start: i64,
+    needles: &[u8],
+    fuel: &mut u64,
+) -> Result<(bool, i64), ()> {
+    if start < 0 || needles.is_empty() {
+        return Ok((false, 0));
+    }
+    let Ok(s) = usize::try_from(start) else {
+        return Ok((false, 0));
+    };
+    if s >= data.len() {
+        return Ok((false, 0));
+    }
+    let mut table = [0u64; 4];
+    for &b in needles {
+        table[usize::from(b >> 6)] |= 1u64 << (b & 63);
+    }
+    let rem = data.len() - s;
+    let max_scanned =
+        usize::try_from((*fuel).saturating_mul(256).saturating_add(255)).unwrap_or(usize::MAX);
+    let window = rem.min(max_scanned);
+    for (pos, &b) in data[s..s + window].iter().enumerate() {
+        if (table[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0 {
+            let cost = ((pos + 1) as u64) / 256;
+            *fuel = fuel.checked_sub(cost).ok_or(())?;
+            return Ok((true, (s + pos) as i64));
+        }
+    }
+    if rem > max_scanned {
+        return Err(());
+    }
+    let cost = (rem as u64) / 256;
+    *fuel = fuel.checked_sub(cost).ok_or(())?;
+    Ok((false, 0))
+}
+
 fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
     ptag: PrimOpTag,
     arg_regs: &[u16],
@@ -4169,6 +4417,7 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
     image: &XipImage<'_>,
     scratch: &mut VmScratch<REGS, STR_BUF>,
     fw: FrameWindow,
+    fuel: &mut u64,
 ) -> Result<(), EmbedError> {
     let FrameWindow {
         reg_base,
@@ -4181,6 +4430,9 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
         | PrimOpTag::BufLen
         | PrimOpTag::BufGet
         | PrimOpTag::BufSet
+        | PrimOpTag::BufSetU16Le
+        | PrimOpTag::BufSetU32Le
+        | PrimOpTag::BufSetU64Le
         | PrimOpTag::BufWrite
         | PrimOpTag::BufRead
         | PrimOpTag::BufFreeze => {
@@ -4426,6 +4678,72 @@ fn eval_embed_prim<const REGS: usize, const STR_BUF: usize>(
                 dst_regs[0],
                 SlotVal::ArenaBytes { off, len },
             )?;
+        }
+        PrimOpTag::BytesOfU16Le | PrimOpTag::BytesOfU32Le | PrimOpTag::BytesOfU64Le => {
+            if arg_regs.len() != 1 || dst_regs.len() != 1 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let v = read_i64_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let le = v.to_le_bytes();
+            let width = match ptag {
+                PrimOpTag::BytesOfU16Le => 2,
+                PrimOpTag::BytesOfU32Le => 4,
+                PrimOpTag::BytesOfU64Le => 8,
+                _ => unreachable!(),
+            };
+            let (off, len) = scratch.alloc_str_bytes(&le[..width], pc_u32)?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                dst_regs[0],
+                SlotVal::ArenaBytes { off, len },
+            )?;
+        }
+        PrimOpTag::BytesU16Le | PrimOpTag::BytesU32Le | PrimOpTag::BytesU64Le => {
+            if arg_regs.len() != 2 || dst_regs.len() != 2 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let b_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let idx = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let bytes = resolve_bytes_ref(b_slot, image, scratch, pc_u32)?;
+            let width = match ptag {
+                PrimOpTag::BytesU16Le => 2,
+                PrimOpTag::BytesU32Le => 4,
+                PrimOpTag::BytesU64Le => 8,
+                _ => unreachable!(),
+            };
+            let (ok, val) = match (usize::try_from(idx), width) {
+                (Ok(s), _) => match s.checked_add(width).and_then(|e| bytes.get(s..e)) {
+                    Some(slice) => {
+                        let mut buf = [0u8; 8];
+                        buf[..width].copy_from_slice(slice);
+                        (true, i64::from_le_bytes(buf))
+                    }
+                    None => (false, 0),
+                },
+                _ => (false, 0),
+            };
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, dst_regs[1], SlotVal::I64(val))?;
+        }
+        PrimOpTag::BytesFind | PrimOpTag::BytesFindAny => {
+            if arg_regs.len() != 3 || dst_regs.len() != 2 {
+                return Err(EmbedError::ArgMismatch);
+            }
+            let d_slot = read_slot(scratch, reg_base, nregs, arg_regs[0], pc_u32)?;
+            let start = read_i64_slot(scratch, reg_base, nregs, arg_regs[1], pc_u32)?;
+            let p_slot = read_slot(scratch, reg_base, nregs, arg_regs[2], pc_u32)?;
+            let data = resolve_bytes_ref(d_slot, image, scratch, pc_u32)?;
+            let pat = resolve_bytes_ref(p_slot, image, scratch, pc_u32)?;
+            let res = if ptag == PrimOpTag::BytesFind {
+                bytes_find_fuel(data, start, pat, fuel)
+            } else {
+                bytes_find_any_fuel(data, start, pat, fuel)
+            };
+            let (found, index) = res.map_err(|()| EmbedError::OutOfFuel { pc: pc_u32 })?;
+            write_slot(scratch, reg_base, nregs, dst_regs[0], SlotVal::Bool(found))?;
+            write_slot(scratch, reg_base, nregs, dst_regs[1], SlotVal::I64(index))?;
         }
         PrimOpTag::StrAsBytes => {
             if arg_regs.len() != 1 || dst_regs.len() != 1 {
@@ -4703,6 +5021,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                         nregs,
                         pc_u32,
                     },
+                    fuel,
                 )?;
                 pc += 1;
             }
@@ -5070,6 +5389,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                         nregs,
                         pc_u32,
                     },
+                    fuel,
                 )?;
                 pc += 1;
             }
@@ -5091,6 +5411,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                         nregs,
                         pc_u32,
                     },
+                    fuel,
                 )?;
                 pc += 1;
             }
@@ -5413,6 +5734,7 @@ fn run_loop<'f, const REGS: usize, const STR_BUF: usize>(
                     },
                     host,
                     ledger,
+                    fuel,
                 )?;
                 if scratch.chans.dead != 0 {
                     ledger.sweep(host, &mut scratch.chans);
@@ -6088,6 +6410,12 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_PURE,
             sum: ExtSumSpec::None,
         },
+        OP_CRC32 => BedrockExtSpec {
+            in_len: 1,
+            out_len: 1,
+            effect: EFFECT_PURE,
+            sum: ExtSumSpec::None,
+        },
         OP_CONN_SET_TIMEOUTS => BedrockExtSpec {
             in_len: 3,
             out_len: 3,
@@ -6220,11 +6548,13 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             sum: ExtSumSpec::Open(ResourceId::Tls),
         },
         // v0.21a window UI: `(Cap<Window>, args..) -> (Cap<Window>, results..)`.
-        OP_UI_SIZE..=OP_UI_IMAGE_RENDER | OP_UI_FONT_LOAD..=OP_UI_SET_FULLSCREEN => {
+        OP_UI_SIZE..=OP_UI_IMAGE_RENDER
+        | OP_UI_FONT_LOAD..=OP_UI_SET_FULLSCREEN
+        | OP_UI_MEASURE_TEXT_FX..=OP_UI_FONT_LINE_METRICS => {
             let (in_len, out_len) = match op_byte {
                 OP_UI_SIZE => (1, 4),
                 OP_UI_SET_TITLE | OP_UI_PRESENT => (2, 3),
-                OP_UI_MEASURE_TEXT => (5, 3),
+                OP_UI_MEASURE_TEXT | OP_UI_MEASURE_TEXT_FX => (5, 3),
                 OP_UI_POLL_EVENT => (2, 6),
                 OP_UI_IMAGE_STAT => (2, 7),
                 OP_UI_IMAGE_LOAD => (4, 5),
@@ -6234,6 +6564,8 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
                 OP_UI_IMAGE_RENDER | OP_UI_FONT_LOAD => (3, 3),
                 OP_UI_FONT_FREE | OP_UI_SET_FULLSCREEN => (2, 3),
                 OP_UI_FONT_METRICS => (3, 8),
+                OP_UI_TEXT_ADVANCES => (4, 4),
+                OP_UI_FONT_LINE_METRICS => (3, 7),
                 _ => return Err(EmbedError::BadOpcode(op_byte)),
             };
             BedrockExtSpec {
@@ -9343,6 +9675,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
     fw: FrameWindow,
     host: &mut dyn EmbedHost,
     ledger: &mut TokenLedger<'_>,
+    fuel: &mut u64,
 ) -> Result<(), EmbedError> {
     let FrameWindow {
         reg_base,
@@ -9751,7 +10084,9 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
-        OP_UI_SIZE..=OP_UI_IMAGE_RENDER | OP_UI_FONT_LOAD..=OP_UI_SET_FULLSCREEN => {
+        OP_UI_SIZE..=OP_UI_IMAGE_RENDER
+        | OP_UI_FONT_LOAD..=OP_UI_SET_FULLSCREEN
+        | OP_UI_MEASURE_TEXT_FX..=OP_UI_FONT_LINE_METRICS => {
             let tok = read_cap_slot(
                 scratch,
                 reg_base,
@@ -9771,13 +10106,31 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                         return Err(EmbedError::TypeMismatch { pc: pc_u32 });
                     }
                 }
-                OP_UI_MEASURE_TEXT => {
+                OP_UI_MEASURE_TEXT | OP_UI_MEASURE_TEXT_FX => {
                     for &reg in &in_regs[1..4] {
                         read_i64_slot(scratch, reg_base, nregs, reg, pc_u32)?;
                     }
                     let text = read_slot(scratch, reg_base, nregs, in_regs[4], pc_u32)?;
                     if !matches!(text, SlotVal::ConstStr(_) | SlotVal::ArenaStr { .. }) {
                         return Err(EmbedError::TypeMismatch { pc: pc_u32 });
+                    }
+                }
+                OP_UI_TEXT_ADVANCES => {
+                    read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    let size_64 = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+                    let text_slot = read_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+                    let text = resolve_str_ref(text_slot, image, scratch, pc_u32)?;
+                    if !(1..=MAX_FONT_SIZE_FX).contains(&size_64) {
+                        err = ERRNO_EINVAL;
+                    } else if text.chars().count() > MAX_TEXT_ADVANCES_CHARS {
+                        err = ERRNO_EFBIG;
+                    }
+                }
+                OP_UI_FONT_LINE_METRICS => {
+                    read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                    let size_64 = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+                    if !(1..=MAX_FONT_SIZE_FX).contains(&size_64) {
+                        err = ERRNO_EINVAL;
                     }
                 }
                 OP_UI_PRESENT => {
@@ -9882,17 +10235,28 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 zero,
                 SlotVal::I64(err),
             ];
+            let line_metrics = [
+                SlotVal::Bool(false),
+                zero,
+                zero,
+                zero,
+                zero,
+                SlotVal::I64(err),
+            ];
             let encode = [SlotVal::Bool(false), empty, SlotVal::I64(ERRNO_ENOSYS)];
+            let advances = [SlotVal::Bool(false), empty, SlotVal::I64(err)];
             let rest: &[SlotVal] = match op_byte {
                 OP_UI_SIZE => &[zero, zero, zero],
                 OP_UI_SET_TITLE | OP_UI_PRESENT | OP_UI_IMAGE_FREE | OP_UI_IMAGE_RENDER
                 | OP_UI_FONT_FREE | OP_UI_SET_FULLSCREEN => &failed,
-                OP_UI_MEASURE_TEXT => &[zero, zero],
+                OP_UI_MEASURE_TEXT | OP_UI_MEASURE_TEXT_FX => &[zero, zero],
                 OP_UI_POLL_EVENT => &closed,
                 OP_UI_IMAGE_STAT => &stat,
                 OP_UI_IMAGE_LOAD => &load,
                 OP_UI_IMAGE_CREATE | OP_UI_FONT_LOAD => &create,
                 OP_UI_FONT_METRICS => &metrics,
+                OP_UI_FONT_LINE_METRICS => &line_metrics,
+                OP_UI_TEXT_ADVANCES => &advances,
                 OP_UI_IMAGE_ENCODE_PNG => &encode,
                 _ => &closed,
             };
@@ -10096,6 +10460,22 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[0], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[1], out_slot)?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        OP_CRC32 => {
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
+            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let cost = (data.len() as u64) / 256;
+            *fuel = fuel
+                .checked_sub(cost)
+                .ok_or(EmbedError::OutOfFuel { pc: pc_u32 })?;
+            let sum = crc32_ieee_nostd(data);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::I64(sum as i64),
+            )?;
         }
         0 => {
             // TraceEmit

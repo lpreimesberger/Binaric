@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use binaric::bui::Cmd;
 use binaric::ui::{
-    FontMetrics, ImageCreate, ImageEncode, ImageLoad, ImageStat, Key, UiEvent, UiHost,
-    BUTTONS_LEFT, BUTTONS_MIDDLE, BUTTONS_RIGHT, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, EACCES,
-    ENOENT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
+    FontLineMetrics, FontMetrics, ImageCreate, ImageEncode, ImageLoad, ImageStat, Key, UiEvent,
+    UiHost, BUTTONS_LEFT, BUTTONS_MIDDLE, BUTTONS_RIGHT, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT,
+    EACCES, ENOENT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -313,6 +313,30 @@ impl UiHost for LiveHost {
     fn font_metrics(&mut self, font_id: i64, size_px: u16) -> Result<FontMetrics, i64> {
         let id = self.fonts.live_id(font_id).ok_or(ENOENT)?;
         self.renderer.font_metrics(id, size_px).ok_or(ENOENT)
+    }
+
+    fn measure_text_fx(
+        &mut self,
+        font_id: u16,
+        size_64: u16,
+        max_w_px: Option<f32>,
+        text: &str,
+    ) -> (i64, i64) {
+        if self.fonts.live_id(font_id.into()).is_none() {
+            return (0, 0);
+        }
+        self.renderer
+            .measure_text_fx(font_id, size_64, max_w_px, text)
+    }
+
+    fn text_advances(&mut self, font_id: i64, size_64: u16, text: &str) -> Result<Vec<u8>, i64> {
+        let id = self.fonts.live_id(font_id).ok_or(ENOENT)?;
+        self.renderer.text_advances(id, size_64, text).ok_or(ENOENT)
+    }
+
+    fn font_line_metrics(&mut self, font_id: i64, size_64: u16) -> Result<FontLineMetrics, i64> {
+        let id = self.fonts.live_id(font_id).ok_or(ENOENT)?;
+        self.renderer.font_line_metrics(id, size_64).ok_or(ENOENT)
     }
 
     fn set_fullscreen(&mut self, enabled: bool) -> Result<(), i64> {

@@ -68,6 +68,11 @@ impl LoadedFont {
         .flatten()
     }
 
+    /// Raw bytes and face index for reading OpenType line-metric tables directly.
+    pub(crate) fn raw_face(&self) -> (&[u8], u32) {
+        (&self.data, self.index)
+    }
+
     /// The database entry: a regular upright face under a fixed private family.
     pub(crate) fn face_info(&self) -> fontdb::FaceInfo {
         fontdb::FaceInfo {

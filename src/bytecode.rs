@@ -248,6 +248,11 @@ pub enum BedrockExtOp {
     UiFontFree = 205,
     UiFontMetrics = 206,
     UiSetFullscreen = 207,
+    /// v0.25 (`208..=211`): pure CRC-32, fractional UI text, natural font line metrics.
+    Crc32 = 208,
+    UiMeasureTextFx = 209,
+    UiTextAdvances = 210,
+    UiFontLineMetrics = 211,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -476,6 +481,10 @@ impl BedrockExtOp {
             205 => Some(Self::UiFontFree),
             206 => Some(Self::UiFontMetrics),
             207 => Some(Self::UiSetFullscreen),
+            208 => Some(Self::Crc32),
+            209 => Some(Self::UiMeasureTextFx),
+            210 => Some(Self::UiTextAdvances),
+            211 => Some(Self::UiFontLineMetrics),
             _ => None,
         }
     }
@@ -624,6 +633,10 @@ impl BedrockExtOp {
             BedrockId::UiFontFree => Some(Self::UiFontFree),
             BedrockId::UiFontMetrics => Some(Self::UiFontMetrics),
             BedrockId::UiSetFullscreen => Some(Self::UiSetFullscreen),
+            BedrockId::Crc32 => Some(Self::Crc32),
+            BedrockId::UiMeasureTextFx => Some(Self::UiMeasureTextFx),
+            BedrockId::UiTextAdvances => Some(Self::UiTextAdvances),
+            BedrockId::UiFontLineMetrics => Some(Self::UiFontLineMetrics),
             _ => None,
         }
     }
@@ -802,6 +815,10 @@ impl BedrockExtOp {
             Self::UiFontFree => BedrockId::UiFontFree,
             Self::UiFontMetrics => BedrockId::UiFontMetrics,
             Self::UiSetFullscreen => BedrockId::UiSetFullscreen,
+            Self::Crc32 => BedrockId::Crc32,
+            Self::UiMeasureTextFx => BedrockId::UiMeasureTextFx,
+            Self::UiTextAdvances => BedrockId::UiTextAdvances,
+            Self::UiFontLineMetrics => BedrockId::UiFontLineMetrics,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -1542,6 +1559,9 @@ impl<'a> Compiler<'a> {
                     op,
                     PrimOp::BytesLen
                         | PrimOp::BytesOfU8
+                        | PrimOp::BytesOfU16Le
+                        | PrimOp::BytesOfU32Le
+                        | PrimOp::BytesOfU64Le
                         | PrimOp::StrAsBytes
                         | PrimOp::BitNot
                         | PrimOp::BufOfBytes
@@ -4183,6 +4203,7 @@ fn eval_bytecode_prim(
     regs: &mut [Option<Value>],
     image: &BytecodeImage,
     pc: usize,
+    fuel: &mut u64,
 ) -> Result<Vec<Value>, VmError> {
     let expect = |n: usize| -> Result<(), VmError> {
         if args.len() != n {
@@ -4201,6 +4222,9 @@ fn eval_bytecode_prim(
         | PrimOp::BufLen
         | PrimOp::BufGet
         | PrimOp::BufSet
+        | PrimOp::BufSetU16Le
+        | PrimOp::BufSetU32Le
+        | PrimOp::BufSetU64Le
         | PrimOp::BufWrite
         | PrimOp::BufRead
         | PrimOp::BufFreeze => {
@@ -4379,6 +4403,50 @@ fn eval_bytecode_prim(
             vm_charge(1, image, pc)?;
             Ok(vec![Value::Bytes(vec![(v & 0xff) as u8].into())])
         }
+        PrimOp::BytesOfU16Le | PrimOp::BytesOfU32Le | PrimOp::BytesOfU64Le => {
+            expect(1)?;
+            let v = read_i64(regs, args[0], image, pc, op.name())?;
+            let width = match op {
+                PrimOp::BytesOfU16Le => 2,
+                PrimOp::BytesOfU32Le => 4,
+                PrimOp::BytesOfU64Le => 8,
+                _ => unreachable!(),
+            };
+            vm_charge(width as u64, image, pc)?;
+            Ok(vec![Value::Bytes(v.to_le_bytes()[..width].into())])
+        }
+        PrimOp::BytesU16Le | PrimOp::BytesU32Le | PrimOp::BytesU64Le => {
+            expect(2)?;
+            let b = read_bytes_ref(regs, args[0], image, pc, op.name())?;
+            let off = read_i64(regs, args[1], image, pc, op.name())?;
+            let width = match op {
+                PrimOp::BytesU16Le => 2,
+                PrimOp::BytesU32Le => 4,
+                PrimOp::BytesU64Le => 8,
+                _ => unreachable!(),
+            };
+            if let Ok(s) = usize::try_from(off) {
+                if let Some(slice) = s.checked_add(width).and_then(|e| b.get(s..e)) {
+                    let mut buf = [0u8; 8];
+                    buf[..width].copy_from_slice(slice);
+                    return Ok(vec![Value::Bool(true), Value::I64(i64::from_le_bytes(buf))]);
+                }
+            }
+            Ok(vec![Value::Bool(false), Value::I64(0)])
+        }
+        PrimOp::BytesFind | PrimOp::BytesFindAny => {
+            expect(3)?;
+            let data = read_bytes_ref(regs, args[0], image, pc, op.name())?;
+            let start = read_i64(regs, args[1], image, pc, op.name())?;
+            let pat = read_bytes_ref(regs, args[2], image, pc, op.name())?;
+            let res = if op == PrimOp::BytesFind {
+                binaric_embed::bytes_find_fuel(data, start, pat, fuel)
+            } else {
+                binaric_embed::bytes_find_any_fuel(data, start, pat, fuel)
+            };
+            let (found, idx) = res.map_err(|()| VmError::OutOfFuel(prov_at(image, pc)))?;
+            Ok(vec![Value::Bool(found), Value::I64(idx)])
+        }
         PrimOp::StrAsBytes => {
             expect(1)?;
             let s = read_str_ref(regs, args[0], image, pc, "StrAsBytes src")?;
@@ -4533,6 +4601,7 @@ fn exec_vm_bedrock_ext(
     pc: usize,
     host: &mut dyn HostEnv,
     tracker: &mut TokenTracker,
+    fuel: &mut u64,
 ) -> Result<(), VmError> {
     let bid = op.to_bedrock_id();
     let get_sum_variants = || -> Result<Vec<Vec<Type>>, VmError> {
@@ -4867,6 +4936,15 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::Crc32 => {
+            let data = read_bytes_ref(regs, inputs[0], image, pc, "Crc32 data")?;
+            let cost = (data.len() as u64) / 256;
+            *fuel = fuel
+                .checked_sub(cost)
+                .ok_or_else(|| VmError::OutOfFuel(prov_at(image, pc)))?;
+            let sum = binaric_crypto_rt::crc32(data);
+            write_reg(regs, outputs[0], Value::I64(i64::from(sum)), image, pc)?;
         }
         BedrockId::FsList => {
             let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsList")?;
@@ -5292,7 +5370,10 @@ fn exec_vm_bedrock_ext(
         | BedrockId::UiFontLoad
         | BedrockId::UiFontFree
         | BedrockId::UiFontMetrics
-        | BedrockId::UiSetFullscreen => {
+        | BedrockId::UiSetFullscreen
+        | BedrockId::UiMeasureTextFx
+        | BedrockId::UiTextAdvances
+        | BedrockId::UiFontLineMetrics => {
             let args = inputs
                 .iter()
                 .map(|&r| read_reg(regs, r, image, pc))
@@ -6295,7 +6376,7 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::PrimOp { op, dst, lhs, rhs } => {
-                let mut outs = eval_bytecode_prim(*op, &[*lhs, *rhs], &mut regs, image, pc)?;
+                let mut outs = eval_bytecode_prim(*op, &[*lhs, *rhs], &mut regs, image, pc, fuel)?;
                 let out = outs
                     .pop()
                     .ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
@@ -6303,7 +6384,7 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::PrimUnary { op, dst, src } => {
-                let mut outs = eval_bytecode_prim(*op, &[*src], &mut regs, image, pc)?;
+                let mut outs = eval_bytecode_prim(*op, &[*src], &mut regs, image, pc, fuel)?;
                 let out = outs
                     .pop()
                     .ok_or_else(|| vm_err(image, pc, "missing prim output"))?;
@@ -6311,7 +6392,7 @@ fn vm_run_code<'s, 'e>(
                 pc += 1;
             }
             Instr::PrimMulti { op, args, dsts } => {
-                let outs = eval_bytecode_prim(*op, args, &mut regs, image, pc)?;
+                let outs = eval_bytecode_prim(*op, args, &mut regs, image, pc, fuel)?;
                 if outs.len() != dsts.len() {
                     return Err(vm_err(
                         image,
@@ -7124,6 +7205,7 @@ fn vm_run_code<'s, 'e>(
             } => {
                 exec_vm_bedrock_ext(
                     *op, inputs, outputs, *meta_a, *meta_b, &mut regs, image, pc, host, tracker,
+                    fuel,
                 )?;
                 pc += 1;
             }

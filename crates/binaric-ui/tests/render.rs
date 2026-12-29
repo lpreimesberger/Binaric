@@ -328,3 +328,57 @@ fn tab_stops_survive_kerning() {
     assert_eq!(width("y-T\t"), width("\t"));
     assert_eq!(width("y-T y-T\t"), width("\t\t"));
 }
+
+#[test]
+fn fractional_text_and_advances_match_rendered_ink() {
+    let mut r = Renderer::new(FontMode::BuiltinOnly);
+    let text = "y-T y-V y-Y";
+    let w22 = r.measure_text_fx(Font::Sans.id(), 22 * 64, None, text).0;
+    let w_frac = r.measure_text_fx(Font::Sans.id(), 1451, None, text).0; // 22.67 px
+    let w23 = r.measure_text_fx(Font::Sans.id(), 23 * 64, None, text).0;
+    assert!(
+        w22 < w_frac && w_frac < w23,
+        "expected {w22} < {w_frac} < {w23}"
+    );
+
+    let frame = decoded(&[Cmd::DrawTextFx {
+        x_64: 0,
+        y_64: 0,
+        max_w_64: 0,
+        font_id: Font::Sans.id(),
+        size_64: 1451,
+        rgba: WHITE,
+        text: text.to_string(),
+    }]);
+    let p = r.render(&frame, 200, 64, 1.0).unwrap();
+    let right = (0..p.width())
+        .rev()
+        .find(|&x| (0..p.height()).any(|y| rgb(&p, x, y) != 0))
+        .unwrap();
+    let measured_px = w_frac as f64 / 1000.0;
+    assert!(
+        ((measured_px - 3.0)..=(measured_px + 2.0)).contains(&f64::from(right)),
+        "ink ends at {right}, measured_px={measured_px}"
+    );
+
+    for sample in [text, "héllo Wörld", ""] {
+        let adv = r.text_advances(Font::Sans.id(), 1451, sample).unwrap();
+        assert_eq!(adv.len(), sample.chars().count() * 4);
+        let sum: i64 = adv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i64::from(i32::from_le_bytes(*c)))
+            .sum();
+        let mw = r.measure_text_fx(Font::Sans.id(), 1451, None, sample).0;
+        assert!(
+            (sum - mw).abs() <= 1,
+            "sample={sample:?}: sum={sum} mw={mw}"
+        );
+    }
+
+    assert_eq!(r.measure_text_fx(Font::Sans.id(), 0, None, "a"), (0, 0));
+    assert_eq!(r.measure_text_fx(Font::Sans.id(), 32769, None, "a"), (0, 0));
+    assert_eq!(r.text_advances(Font::Sans.id(), 0, "a"), None);
+    assert_eq!(r.text_advances(Font::Sans.id(), 32769, "a"), None);
+}

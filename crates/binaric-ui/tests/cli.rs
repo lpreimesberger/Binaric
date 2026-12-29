@@ -926,3 +926,52 @@ fn help_flags_after_double_dash_reach_the_app() {
         assert_eq!(px.iter().position(|p| *p == 0xff0000), Some(11), "{flag}");
     }
 }
+
+#[test]
+fn v025_fractional_text_and_metrics_render_headless() {
+    let dir = Dir::new("v025_fx");
+    let app = r#"(program [ui] ((%w (cap window))) -> ((cap window))
+  (%text (const str "Hello 22.67px"))
+  ((%w1 %mw %mh) (bedrock ui_measure_text_fx %w 0 1451 0 %text))
+  ((%w2 %aok %adv %aerr) (bedrock ui_text_advances %w1 0 1451 %text))
+  ((%w3 %lok %asc %desc %gap %upem %lerr) (bedrock ui_font_line_metrics %w2 0 1451))
+  (%raw (prim str_as_bytes %text))
+  (%len (prim bytes_len %raw))
+  (%ok_all (prim and %aok (prim and %lok (prim and (prim gt %mw 0) (prim gt %upem 0)))))
+  (%rgba (select %ok_all #x"ffffffff" #x"ff0000ff"))
+  ((%ok_r %rgba_i64) (prim bytes_u32_le %rgba 0))
+  ((%ok_b %b0) (prim buf_new 23 0))
+  ((%b1 %s0) (prim buf_set %b0 0 10))
+  ((%b2 %s1) (prim buf_set_u32_le %b1 1 512))
+  ((%b3 %s2) (prim buf_set_u32_le %b2 5 512))
+  ((%b4 %s3) (prim buf_set_u32_le %b3 9 0))
+  ((%b5 %s4) (prim buf_set_u16_le %b4 13 0))
+  ((%b6 %s5) (prim buf_set_u16_le %b5 15 1451))
+  ((%b7 %s6) (prim buf_set_u32_le %b6 17 %rgba_i64))
+  ((%b8 %s7) (prim buf_set_u16_le %b7 21 %len))
+  (%hdr (prim buf_freeze %b8))
+  (%frame (prim bytes_concat #x"4255493101000000ff" %hdr %raw))
+  ((%w4 %pok %perr) (bedrock ui_present %w3 %frame))
+  (results %w4))"#;
+    dir.write("app.sexpr", app);
+    dir.write("events.json", "[]");
+    let o = run(
+        &dir,
+        &[
+            "run",
+            "app.sexpr",
+            "--width",
+            "260",
+            "--height",
+            "64",
+            "--events",
+            "events.json",
+            "--screenshot",
+            "fx.png",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let (_, _, px) = read_png(&dir.0.join("fx.png"));
+    assert!(px.contains(&0xffffff), "expected white text pixels");
+    assert!(!px.contains(&0xff0000), "unexpected red failure pixels");
+}

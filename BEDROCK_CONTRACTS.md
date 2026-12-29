@@ -1129,3 +1129,18 @@ Ops 203..=207, appended in `V024_BEDROCKS` after `V022_BEDROCKS`, all `CapLaw::P
 **`inflate_raw`.** Decompresses exactly one raw DEFLATE stream (RFC 1951), as a ZIP method-8 member stores it: no zlib or gzip header. The rules are those of `gzip_decompress`: `max_out` outside `0..=64 MiB` is `(false, b"", 22)`; output over `max_out` is `(false, b"", 27)`, having produced at most `max_out + 1` bytes; a corrupt, empty or truncated stream, or any byte after the final block, is `(false, b"", 22)`. Raw DEFLATE has no checksum, so a program reading a ZIP should compare the size and CRC-32 of the archive's directory itself. The one implementation is `inflate_raw` in `crates/binaric-crypto-rt`, used by the interpreter, the BIRC VM, `binaric-embed` with its `gzip` feature, and native code (which links `libbinaric_crypto_rt`). `binaric-embed` without `gzip` answers `(false, b"", 38)`.
 
 **Window ops.** Semantics, limits, the shell's `--fullscreen` and `--allow-fullscreen` grants, and the key codes added in v0.24 are in `UI_BEDROCK_v0.21.md` sections 3 and 12.
+
+## v0.25 additive bedrocks: CRC-32, fractional UI text, natural font line metrics
+
+Ops `208..=211`, appended in `V025_BEDROCKS` after `V024_BEDROCKS`, all `CapLaw::Preserve`. `HASH_FORMAT_VERSION` stays 3.
+
+| Surface name | Contract id | Op | Effect | Signature |
+| :--- | :--- | :--- | :--- | :--- |
+| `crc32` | `binaric.compress.crc32/1` | 208 | pure | `(Bytes data) -> (I64 crc)` |
+| `ui_measure_text_fx` | `binaric.ui.measure_text_fx/1` | 209 | `UI` | `(Cap<Window>, I64 font_id, I64 size_64, I64 max_w_64, Str text) -> (Cap<Window>, I64 w_x1000, I64 h_x1000)` |
+| `ui_text_advances` | `binaric.ui.text_advances/1` | 210 | `UI` | `(Cap<Window>, I64 font_id, I64 size_64, Str text) -> (Cap<Window>, Bool ok, Bytes advances_i32_le, I64 err)` |
+| `ui_font_line_metrics` | `binaric.ui.font_line_metrics/1` | 211 | `UI` | `(Cap<Window>, I64 font_id, I64 size_64) -> (Cap<Window>, Bool ok, I64 ascent_x1000, I64 descent_x1000, I64 line_gap_x1000, I64 units_per_em, I64 err)` |
+
+**`crc32` exception.** Although checksums normally stay white-box graphs, the host already ships IEEE 802.3 CRC-32 (`0xEDB88320`) inside `flate2` for `gzip_compress`/`gzip_decompress`, and pure-Binaric CRC-32 dominated ZIP extraction (`#27`). `crc32` returns the unsigned 32-bit digest zero-extended into `0..=0xFFFF_FFFF` (`""` -> `0`, `"123456789"` -> `0xCBF43926`) and charges `data.len() / 256` fuel on `interp`, BIRC, and `binaric-embed`. Native code calls `binaric_crc32` in `src/llvm_shim.c` (no `binaric-crypto-rt` dependency).
+
+**Window ops.** Semantics, BUI1 opcode `0x0A` (`DrawTextFx`), validation, and OpenType line-metric precedence are in `UI_BEDROCK_v0.21.md`.

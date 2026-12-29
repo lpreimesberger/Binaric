@@ -28,8 +28,11 @@ Minimal pure function (`double.sexpr` — returns `x * 2`):
 ```
 
 Syntax rules:
-- **Value/operand positions** (`prim`/`bedrock`/`call` args, `if`/`select` condition and arms, `gamma`/`theta` inits, `(results ...)`) take a `%var`, a `?hole`, an **inline literal** (`42`, `-1`, `true`/`false`, `"str"`, `#x"ab"`), or a **nested pure single-output expression**: `(const T lit)`, `(select c a b)`, or a `prim` with exactly one output and no `buf` input or output, e.g. `(prim eq (prim add %x 1) 5)`. Operands desugar left to right into the same flat SSA (same hash). Nested expressions may use outer `%var`s inside `if`/`match`/`theta`/`par` bodies.
-- **Always bound at statement level** (nesting is an error): `bedrock`, `periph`, `typed`, `call`, `spawn`, `seq`, `inject`, `if`, `gamma`, `theta`, `match`, `par`, every `buf_*` prim, and multi-output prims (`bytes_at`, `bytes_slice`, `str_from_bytes`, `div_*`, `rem_*`). Bind them with `(%v ...)` or `((%a %b) ...)` first. Regions still end with `(results ...)`: write `(then (results "neg"))`, never a bare value.
+- **Value/operand positions** (`prim`/`bedrock`/`call` args, `if`/`cond`/`select` condition and arms, `gamma`/`theta` inits, `(results ...)`) take a `%var`, a `?hole`, an **inline literal** (`42`, `-1`, `true`/`false`, `"str"`, `#x"ab"`), a `define`d constant name, or a **nested pure single-output expression**: `(const T lit)`, `(select c a b)`, a `prim` with exactly one output and no `buf` input or output (e.g. `(prim eq (prim add %x 1) 5)`), or a pure, single-output, non-linear `(call ...)`, `(if ...)`, or `(cond ...)`. Operands desugar left to right into the same flat SSA (same hash). Nested expressions may use outer `%var`s inside `if`/`cond`/`match`/`theta`/`par` bodies.
+- **Always bound at statement level** (nesting is an error): `bedrock`, `periph`, `typed`, `spawn`, `seq`, `inject`, `gamma`, `theta`, `match`, `par`, every `buf_*` prim, multi-output prims (`bytes_at`, `bytes_slice`, `str_from_bytes`, `div_*`, `rem_*`), and any effectful, multi-output, or linear `call`/`if`/`cond`. Bind them with `(%v ...)` or `((%a %b) ...)` first. Regions still end with `(results ...)`: write `(then (results "neg"))`, never a bare value.
+- **File-local constants (`define`):** `(define NAME literal)` goes between the program signature and the first statement and accepts `i64`, `bool`, `str`, or `bytes` literals (duplicate or reserved names are rejected). It expands to the same `const` nodes as writing the literal inline.
+- **Multi-branch conditional (`cond`):** `(cond (c1 stmt* (results ...)) ... (else stmt* (results ...)))` desugars to nested `if`s, with at least one condition clause followed by `else`.
+- **Named `theta` state updates (`next`):** `(next %cont (field val) ...)` may terminate a `theta` body in place of `(results %cont ...)`. Each `field` is a loop state variable name without `%`; unlisted fields carry their current value forward in slot order (omitting a consumed linear state variable still fails linearity checking).
 - **Statement bindings:** single-output expressions bind as `(%x expr)` (`((%x) expr)` is also accepted); multi-output expressions (2+ outputs, including multi-output `if`/`gamma`/`theta`/`match`/`prim`/`bedrock`/`call`) destructure as `((%a %b ...) expr)`.
 - **Variadic concat:** `(prim str_concat a b c ...)` and `(prim bytes_concat a b c ...)` take 2 or more operands and left-fold, e.g. `(prim str_concat "{\"k\":" %k "}")`.
 - **Literals:** `(const i64 42)`, `(const bool true)` / `(const bool false)`, `(const str "a\"b")`, `(const bytes #x"deadbeef")`. String literal escapes are Rust-style: `\\`, `\"`, `\n`, `\r`, `\t`, `\0`, and `\u{XXXX}` (no `\b`, `\f`, or bare `\uXXXX`; to write a JSON escape like `\u0041`, double the backslash as `"\\u0041"`). In bash/sh, always quote heredocs (`<<'EOF'`) so backslashes aren't collapsed.
@@ -154,7 +157,7 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 317861c3dfdc04f066c3750666e5bceb42e0976e75c274661f00f01c6b90a819
+inventory_stamp: 18199eb9c32c18fac439c10e2851bcc32e7eb16680da82f735db037604c25a83
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.

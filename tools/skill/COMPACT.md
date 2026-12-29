@@ -3,13 +3,13 @@ Author `.sexpr` only (never JS/Python/Rust; `.binaric/` is the store). Write via
 
 ## Syntax
 `(program [effects] ((%a T)...) -> (T...) stmt... (results %v...))`
-Bind `(%x expr)` or `(%x lit)`; 2+ outputs `((%a %b) expr)`. Args: `%var`, `?hole`, inline literals (`42 true "s" #x"ab"`) or pure 1-out `(prim eq (prim add %x 1) 5)`; `(prim str_concat ..)`/`(prim bytes_concat ..)` take 2+. Sugar: `(prim gt|le|ge|gt_u|le_u|ge_u|ne|min|max a b)`. Bind `bedrock`/`call`/`if`/`theta`/`match`/`par`, `buf_*`, multi-out (`bytes_at`, `div_*`) first. Regions end with `(results ...)`. One sum return needs parens: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
+Bind `(%x expr)` or `(%x lit)`; 2+ outputs `((%a %b) expr)`. `(define NAME lit)` before body. Args: `%var`, `?hole`, lits (`42 true "s" #x"ab"`), `define`, or pure 1-out non-linear `prim`/`call`/`if`/`cond` (e.g. `(prim eq (prim add %x 1) 5)`); `str_concat`/`bytes_concat` take 2+. Sugar: `(prim gt|le|ge|gt_u|le_u|ge_u|ne|min|max a b)`. Bind `bedrock`/`spawn`/`seq`/`inject`/`gamma`/`theta`/`match`/`par`, `buf_*`, multi-out (`bytes_at`, `div_*`), or impure/linear/multi-out `call`/`if`/`cond` first. Regions end in `(results ..)`. One sum return: `-> ((sum (i64) (str)))`. Types: `i64 bool str bytes buf (cap R) (sum (T..) (T..))`.
 - `(const i64 42)` `(const bool true)` `(const str "a\n")` `(const bytes #x"ab")`
 - `(prim add %a %b)` `(bedrock stdout_write %out %msg)` `(periph <op> ..)` `(typed <op> <T> ..)`
 - `(call @name %args..)` or `(call #<64hex> ..)`: callee in store first; acyclic, loop via `theta`.
-- Bind `(%r (if %c (then .. (results %v)) (else .. (results %v))))` or `((%a %b) (if ..))` — never bare `(if ..)`; `(select %c %a %b)` picks non-linear values.
+- Bind `(%r (if %c (then .. (results %v)) (else .. (results %v))))`, `((%a %b) (if ..))`, or `(cond (c ..) .. (else ..))` — never bare `(if ..)`; `(select %c %a %b)` picks non-linear values.
 - `(gamma %c ((%in T %src)..) -> (T..) (branch false (..) .. (results ..)) (branch true ..))`: false first (`if` = else first).
-- `(theta ((%s T %init)..) body.. (results %cont %s0..))`: >=1x; `%cont` true repeats; linear in state.
+- `(theta ((%s T %init)..) body.. (results %cont %s0..))` or `(next %cont (f v)..)`: >=1x; `%cont` true repeats; linear in state.
 - `(match %sum (arm 0 (%f..) .. (results ..)) (arm 1 ..))`; `(inject (sum () (i64)) 1 %v)`.
 - `((%a %b) (par (branch .. (results ..)) (branch ..)))`: disjoint inputs. `(spawn @f [eff] (T..) %sched %args..)` -> `(cap sched)` + sum.
 - `((%x1 %y1) (seq %x %y))` orders caps.

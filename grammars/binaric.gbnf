@@ -15,10 +15,12 @@
 #   - Sums: tag bounds, duplicate or missing `match` arms.
 #   - Store lookups: whether @name or #hash exists and matches the written signature.
 #   - Depth limits, and holes (legal to parse, rejected at commit).
+#   - Purity, single-output, and non-linearity of nested `call`/`if`/`cond`, and `define` resolution.
 #
 # ENFORCED beyond bare s-expressions: operand counts of prim/bedrock/periph/typed ops, which
 # expressions may nest as operands, i64 and u16 ranges, even-length hex, Unicode scalar escapes,
-# one `false` and one `true` gamma branch, and `results` last in every region.
+# one `false` and one `true` gamma branch, `define` before body, `cond` ending in `else`, and
+# `results` (or `next` in `theta`) last in every region.
 #
 # NARROWER THAN THE PARSER, to keep sampling on canonical text:
 #   - Whitespace is LF and spaces, always bounded, one space after a form head. The lexer also
@@ -31,7 +33,9 @@ root   ::= fenced | bare
 fenced ::= "```sexpr\n" header program "\n```" "\n"?
 bare   ::= header program trailer
 
-program ::= "(program " effects gap bindings arrow types body close
+program ::= "(program " effects gap bindings arrow types (gap define)* body close
+define  ::= "(define " const-name " " lit close
+const-name ::= [A-Za-z_] [A-Za-z0-9_]{0,63}
 
 # A region body: statements, then the mandatory `results`.
 body ::= (gap stmt)* gap "(results" operands close
@@ -150,10 +154,10 @@ stmt ::=
 # ---- Operands: a name, a literal, or a nested pure single-output expression ----
 
 lit      ::= int | bool | string | bytes
-operand  ::= var | hole-id | lit | value-expr
+operand  ::= var | hole-id | lit | const-name | value-expr
 operands ::= (gap operand)*
 
-value-expr ::= const | select | "(prim " value-prim close
+value-expr ::= const | select | "(prim " value-prim close | call | if | cond
 const      ::= "(const " ("i64 " int | "bool " bool | "str " string | "bytes " bytes) ")"
 select     ::= "(select" gap operand gap operand gap operand close
 
@@ -166,7 +170,7 @@ expr ::=
   "(periph " periph close |
   "(typed " typed close |
   "(seq" gap operand operands close |
-  call | spawn | inject | if | gamma | theta | match | par
+  spawn | inject | gamma | theta | match | par
 
 # ---- Primops, grouped by operand count ----
 
@@ -332,6 +336,7 @@ tag    ::= "ok" | "err" | u16
 # ---- Control flow ----
 
 if   ::= "(if" gap operand gap "(then" body close gap "(else" body close close
+cond ::= "(cond" (gap "(" operand body close)+ gap "(else" body close close
 
 gamma ::= "(gamma" gap operand gap inits arrow types gap gamma-branches close
 gamma-branches ::=
@@ -339,7 +344,8 @@ gamma-branches ::=
   "(branch true " gamma-branch gap "(branch false " gamma-branch
 gamma-branch ::= bindings arrow types body close
 
-theta ::= "(theta" gap inits body close
+theta      ::= "(theta" gap inits theta-body close
+theta-body ::= (gap stmt)* gap ("(results" operands close | "(next" gap operand (gap "(" name gap operand close)* close)
 
 match ::= "(match" gap operand (match-typed | match-short) close
 match-typed ::= gap inits arrow types (gap "(arm " tag " " bindings arrow types body close)+

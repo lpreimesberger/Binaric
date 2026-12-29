@@ -93,7 +93,12 @@ fn run_cli(args: &[OsString]) -> Result<(), String> {
             println!("binaric-ui {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("run") if args[1..].iter().any(|a| a == "--help" || a == "-h") => {
+        Some("run")
+            if args[1..]
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a == "--help" || a == "-h") =>
+        {
             println!("{USAGE}");
             Ok(())
         }

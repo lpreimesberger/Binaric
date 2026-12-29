@@ -1075,7 +1075,11 @@ impl Packed {
     /// also shown in a small window when nobody would see stderr (#35); see
     /// [`startup_error_window_wanted`].
     pub fn run(&self, args: &[OsString]) -> Result<(), String> {
-        if args.iter().any(|a| a == "--help" || a == "-h") {
+        if args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--help" || a == "-h")
+        {
             println!("{}", self.usage());
             return Ok(());
         }
@@ -1085,7 +1089,10 @@ impl Packed {
             Ok(Some(started)) => started,
             Ok(None) => return Ok(()),
             Err(e) => {
-                let screenshot = args.iter().any(|a| a == "--screenshot");
+                let screenshot = args
+                    .iter()
+                    .take_while(|a| *a != "--")
+                    .any(|a| a == "--screenshot");
                 if startup_error_window_wanted(
                     std::io::IsTerminal::is_terminal(&io::stderr()),
                     binaric::console::launched_into_own_console(),

@@ -883,3 +883,46 @@ fn fullscreen_is_opt_in_and_needs_a_display_to_start() {
         kind(binaric::ui::UiEvent::RedrawRequested { w, h })
     );
 }
+
+#[test]
+fn help_flags_after_double_dash_reach_the_app() {
+    let dir = Dir::new("args_help");
+    for flag in ["--help", "-h"] {
+        let app = format!(
+            r#"(program [ui io] ((%w (cap window)) (%g (cap args))) -> ((cap window) (cap args))
+  ((%g1 %n) (bedrock args_count %g))
+  ((%g2 %ok %arg) (bedrock args_get %g1 0))
+  (%same (prim bytes_eq %arg (prim str_as_bytes "{flag}")))
+  (%x (prim add (prim mul %n 10) (select (prim and %ok %same) 1 0)))
+  (%frame (prim bytes_concat #x"42554931" #x"02" (prim bytes_of_u8 %x)
+    #x"000000" #x"000000000100000001000000" #x"0000" #x"ff0000ff"))
+  ((%w1 %pok %perr) (bedrock ui_present %w %frame))
+  (results %w1 %g2))"#
+        );
+        dir.write("app.sexpr", app);
+        let o = run(
+            &dir,
+            &[
+                "run",
+                "app.sexpr",
+                "--allow-args",
+                "--width",
+                "64",
+                "--height",
+                "1",
+                "--screenshot",
+                "out.png",
+                "--",
+                flag,
+            ],
+        );
+        assert!(o.status.success(), "{flag}: {}", stderr(&o));
+        assert!(
+            !String::from_utf8_lossy(&o.stdout).contains("usage:"),
+            "{flag}: stdout={}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+        let (_, _, px) = read_png(&dir.0.join("out.png"));
+        assert_eq!(px.iter().position(|p| *p == 0xff0000), Some(11), "{flag}");
+    }
+}

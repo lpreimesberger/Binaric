@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions (Q&A, Ideas, Show & Tell)
+    url: https://github.com/lpreimesberger/Binaric/discussions
+    about: Ask questions, propose features, or share Binaric apps and Canon packages.
+  - name: Sponsor CAT Camp (501(c)(3))
+    url: https://github.com/sponsors/thatcatcamp
+    about: Support Creative Artistic Technology Camp and Project Binaric development.

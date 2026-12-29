@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 pub const KIND_RETRACT: &str = "retract";
 pub const KIND_ADVISORY: &str = "advisory";
 pub const KIND_RESPONSE: &str = "advisory_response";
+pub const KIND_RUNTIME_ADVISORY: &str = "runtime_advisory";
 
 /// Fuel ceiling of a witness replay.
 pub const MAX_WITNESS_FUEL: u64 = 10_000_000;
@@ -192,6 +193,191 @@ pub struct AdvisoryResponse {
     pub seq: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeComponent {
+    Binaric,
+    BinaricUi,
+    BinaricEmbed,
+    Any,
+}
+
+impl RuntimeComponent {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "binaric" => Ok(Self::Binaric),
+            "binaric-ui" => Ok(Self::BinaricUi),
+            "binaric-embed" => Ok(Self::BinaricEmbed),
+            "any" | "*" => Ok(Self::Any),
+            other => Err(format!(
+                "unknown component '{other}' (expected binaric, binaric-ui, binaric-embed or any)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Binaric => "binaric",
+            Self::BinaricUi => "binaric-ui",
+            Self::BinaricEmbed => "binaric-embed",
+            Self::Any => "any",
+        }
+    }
+
+    pub fn matches(self, current: Self) -> bool {
+        self == Self::Any || current == Self::Any || self == current
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetOs {
+    #[default]
+    Any,
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl TargetOs {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "any" | "*" => Ok(Self::Any),
+            "linux" => Ok(Self::Linux),
+            "windows" => Ok(Self::Windows),
+            "macos" => Ok(Self::Macos),
+            other => Err(format!(
+                "unknown os '{other}' (expected any, linux, windows or macos)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+        }
+    }
+
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Any
+        }
+    }
+
+    pub fn matches(self, current: Self) -> bool {
+        self == Self::Any || current == Self::Any || self == current
+    }
+}
+
+/// Signed advisory targeting a Binaric host/runtime release (`0.1+N`) rather than a cell hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeAdvisory {
+    pub component: RuntimeComponent,
+    #[serde(default)]
+    pub os: TargetOs,
+    /// Exclusive upper bound (`0.1+45` means builds strictly older than `0.1+45` are affected).
+    pub affected_before: String,
+    /// Optional inclusive lower bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_from: Option<String>,
+    pub severity: Severity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_effects: Vec<String>,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub seq: u64,
+}
+
+/// Parses a release version `<major>.<minor>+<build>` (optional leading `v`).
+/// Rejects `+DEV` and non-numeric components so development builds never trigger advisories.
+pub fn parse_release_version(s: &str) -> Option<(u32, u32, u64)> {
+    let s = s.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let (majmin, build) = s.split_once('+')?;
+    if build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (maj, min) = majmin.split_once('.')?;
+    if maj.is_empty()
+        || min.is_empty()
+        || !maj.bytes().all(|b| b.is_ascii_digit())
+        || !min.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((maj.parse().ok()?, min.parse().ok()?, build.parse().ok()?))
+}
+
+/// True when `current` is a release version strictly below `affected_before` and at or above
+/// `affected_from` (when supplied). Non-release versions (e.g. `0.1+DEV`) always return `false`.
+pub fn version_is_affected(
+    current: &str,
+    affected_from: Option<&str>,
+    affected_before: &str,
+) -> bool {
+    let Some(cur) = parse_release_version(current) else {
+        return false;
+    };
+    let Some(before) = parse_release_version(affected_before) else {
+        return false;
+    };
+    if cur >= before {
+        return false;
+    }
+    match affected_from {
+        Some(from_s) => parse_release_version(from_s).is_some_and(|from| cur >= from),
+        None => true,
+    }
+}
+
+impl Payload for RuntimeAdvisory {
+    const KIND: &'static str = KIND_RUNTIME_ADVISORY;
+
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let before = parse_release_version(&self.affected_before).ok_or_else(|| {
+            format!(
+                "affected_before '{}' must be a release version like 0.1+45",
+                self.affected_before
+            )
+        })?;
+        if let Some(from_s) = &self.affected_from {
+            let from = parse_release_version(from_s).ok_or_else(|| {
+                format!("affected_from '{from_s}' must be a release version like 0.1+10")
+            })?;
+            if from >= before {
+                return Err("affected_from must be strictly less than affected_before".to_string());
+            }
+        }
+        check_text("title", &self.title, MAX_TITLE_LEN)?;
+        check_text("description", &self.description, MAX_DESCRIPTION_LEN)?;
+        if let Some(url) = &self.url {
+            if !url.starts_with("https://") || url.len() > 512 {
+                return Err("url must start with https:// and be at most 512 bytes".to_string());
+            }
+        }
+        for eff in &self.affected_effects {
+            crate::skill::parse_effect_filter(eff)?;
+        }
+        Ok(())
+    }
+}
+
 fn is_hash_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -333,6 +519,9 @@ pub struct SecurityConfig {
     /// Advisory directory, relative to the manifest.
     #[serde(default)]
     pub advisories: Option<String>,
+    /// Remote advisory feeds (`github:<owner>/<repo>` or `https://...`) for `advisory sync`.
+    #[serde(default)]
+    pub advisory_sources: Vec<String>,
     #[serde(default)]
     pub waivers: Vec<Waiver>,
     #[serde(default)]
@@ -521,10 +710,16 @@ impl Provenance {
 #[derive(Debug, Default)]
 pub struct Messages {
     pub envelopes: Vec<(String, Envelope)>,
+    pub runtime_advisories: Vec<(Verified, RuntimeAdvisory)>,
     pub warnings: Vec<String>,
 }
 
 impl Messages {
+    /// Signed runtime advisories parsed from the loaded directories.
+    pub fn runtime_advisories(&self) -> &[(Verified, RuntimeAdvisory)] {
+        &self.runtime_advisories
+    }
+
     /// Reads every `*.bmsg.json` regular file directly inside `dir`, in name order.
     pub fn load_dir(&mut self, dir: &Path) -> Result<(), String> {
         let err = |e: std::io::Error| format!("advisory directory '{}': {e}", dir.display());
@@ -562,6 +757,16 @@ impl Messages {
             match msg::read_bounded(&path, MAX_ADVISORY_FILE_LEN)
                 .and_then(|b| Envelope::from_json(&b))
             {
+                Ok(env) if env.kind == KIND_RUNTIME_ADVISORY => {
+                    match env
+                        .verify()
+                        .map_err(|e| e.to_string())
+                        .and_then(|v| parse_payload::<RuntimeAdvisory>(&v).map(|p| (v, p)))
+                    {
+                        Ok(pair) => self.runtime_advisories.push(pair),
+                        Err(e) => self.warnings.push(format!("ignored '{name}': {e}")),
+                    }
+                }
                 Ok(env) => self.envelopes.push((name, env)),
                 Err(e) => self.warnings.push(format!("ignored '{name}': {e}")),
             }
@@ -849,6 +1054,7 @@ pub fn evaluate(
                     Err(e) => ignore(e),
                 }
             }
+            KIND_RUNTIME_ADVISORY => continue,
             other => ignore(format!("unsupported kind '{other}'")),
         }
     }
@@ -1066,6 +1272,71 @@ impl Enforcement {
             &provenance,
         )
     }
+
+    /// Combines multiple explicit advisory directories with optional manifest config.
+    /// `None` when `dirs` is empty and the manifest names no advisory directory.
+    pub fn load_dirs(
+        extra_dirs: &[PathBuf],
+        manifest: Option<&Path>,
+        trust: &TrustOpts,
+    ) -> Result<Option<Self>, String> {
+        let (config, base) = match manifest {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+                let config = SecurityConfig::from_manifest_json(&text)
+                    .map_err(|e| format!("'{}': {e}", path.display()))?;
+                (config, crate::project::project_base_dir(path))
+            }
+            None => (SecurityConfig::default(), PathBuf::from(".")),
+        };
+        let mut dirs: Vec<PathBuf> = extra_dirs.to_vec();
+        dirs.extend(config.advisories.as_ref().map(|d| base.join(d)));
+        if dirs.is_empty() {
+            return Ok(None);
+        }
+        let mut messages = Messages::default();
+        for dir in &dirs {
+            messages.load_dir(dir)?;
+        }
+        let authors: Vec<PathBuf> = config
+            .pkg_deps
+            .iter()
+            .flat_map(|d| d.author_trust.iter().map(|p| base.join(p)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok(Some(Self {
+            messages,
+            trust: trust.ring(&authors)?,
+            waivers: config.waivers,
+            trusted_auditors: config.trusted_auditors,
+        }))
+    }
+}
+
+/// Evaluates all roots of a `.bnr` bundle against `enforcement`.
+pub fn evaluate_bundle(enforcement: &Enforcement, bundle: &Bundle) -> Result<Report, String> {
+    let mut provenance = Provenance::default();
+    provenance.add_bundle(bundle);
+    let mut roots = Vec::with_capacity(bundle.roots.len());
+    for root in &bundle.roots {
+        let (_meta, committed, _imports) = bundle
+            .select_root(Some(root.name.as_str()))
+            .map_err(|e| e.to_string())?;
+        roots.push(EntryRoot::new(root.name.clone(), committed));
+    }
+    enforcement.evaluate(
+        &roots,
+        &|hash| {
+            bundle
+                .objects
+                .get(&hash)
+                .map(CellInfo::of)
+                .ok_or_else(|| format!("missing object #{}", hash.to_hex()))
+        },
+        &provenance,
+    )
 }
 
 /// Prints the report to stderr; an error when a finding blocks.

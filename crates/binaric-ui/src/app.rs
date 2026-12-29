@@ -209,6 +209,28 @@ impl App {
         self.clipboard
     }
 
+    pub fn effects(&self) -> EffectMask {
+        self.effects
+    }
+
+    /// Checks a loaded `.bnr` bundle against advisory directories/cache and warns on stderr.
+    /// Never blocks execution.
+    pub fn warn_advisories(
+        &self,
+        advisories_dir: Option<&Path>,
+        use_cache: bool,
+        trust: &binaric::advisory::TrustOpts,
+    ) {
+        if let Resolver::Bundle(bundle) = &self.resolver {
+            binaric::advisory_sync::warn_bundle_advisories(
+                bundle,
+                advisories_dir,
+                use_cache,
+                trust,
+            );
+        }
+    }
+
     pub fn grants(&self) -> Grants {
         Grants {
             fs_root: self.fs_root.is_some(),

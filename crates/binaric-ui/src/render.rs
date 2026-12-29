@@ -1007,7 +1007,7 @@ impl Renderer {
                     rgba,
                     text,
                 } => {
-                    let max_w = (*max_w_64 > 0).then(|| *max_w_64 as f32 / 64.0);
+                    let max_w = (*max_w_64 > 0).then_some(*max_w_64 as f32 / 64.0);
                     self.draw_text_fx(
                         pixmap,
                         clip,

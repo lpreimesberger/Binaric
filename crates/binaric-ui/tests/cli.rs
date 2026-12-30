@@ -1368,3 +1368,64 @@ fn spawned_workers_scan_loopback_and_the_hit_is_drawn() {
         assert_eq!(squares(engine, SCAN_NET_POLICY), [GREY, GREY, GREY]);
     }
 }
+
+/// v0.27a: `(cap exit)` needs no flag, brings nothing else with it, and its status is the
+/// process's.
+#[test]
+fn the_process_ends_with_the_apps_exit_status() {
+    let dir = Dir::new("exitstatus");
+    let app = |a: i64, b: i64| {
+        format!(
+            r#"(program [ui io] ((%w (cap window)) (%x (cap exit))) -> ((cap window) (cap exit))
+  ((%x1 %_1 %_2) (bedrock exit_set %x {a}))
+  ((%x2 %_3 %e) (bedrock exit_set %x1 {b}))
+  ((%_4 %w1) (seq %e %w))
+  ((%w2 %_5 %_6) (bedrock ui_present %w1 #x"42554931"))
+  (results %w2 %x2))"#
+        )
+    };
+    for engine in ["birc", "interp"] {
+        for (a, b, status) in [
+            (1, 0, 0),
+            (0, 1, 1),
+            (1, 42, 42),
+            (42, 125, 125),
+            (42, -1, 42),
+            (42, 126, 42),
+        ] {
+            dir.write("app.sexpr", app(a, b));
+            let shot = format!("{engine}{a}_{b}.png");
+            let out = run(
+                &dir,
+                &[
+                    "run",
+                    "app.sexpr",
+                    "--engine",
+                    engine,
+                    "--screenshot",
+                    &shot,
+                ],
+            );
+            assert_eq!(out.status.code(), Some(status), "{engine} {a} {b}: {out:?}");
+            // Set before the frame, and the frame was still written.
+            assert!(dir.0.join(&shot).exists());
+        }
+    }
+
+    let refuse = |src: &str, why: &str| {
+        dir.write("no.sexpr", src);
+        refused(
+            &run(&dir, &["run", "no.sexpr", "--screenshot", "no.png"]),
+            why,
+        );
+    };
+    refuse(&grant_app("ui io", &["exit", "stdout"]), "(cap stdout)");
+    refuse(&grant_app("ui io", &["exit", "stderr"]), "(cap stderr)");
+    refuse(&grant_app("ui io", &["exit", "args"]), "(cap args)");
+    refuse(
+        r#"(program [ui] ((%w (cap window)) (%x (cap exit)) (%y (cap exit))) -> ((cap window) (cap exit) (cap exit))
+  ((%w1 %_1 %_2) (bedrock ui_present %w #x"42554931"))
+  (results %w1 %x %y))"#,
+        "(cap exit)",
+    );
+}

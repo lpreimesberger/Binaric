@@ -25,7 +25,7 @@ use binaric::bundle::{
 use binaric::bytecode::{compile_to_bytecode, vm_exec_with_fastpath};
 use binaric::cloud::{enforce_crypto_profile, serve_http, CloudEngine, CryptoProfile, ServeConfig};
 use binaric::device::DevicePolicy;
-use binaric::interp::{exec_with_resolver, HostArg, HostResult, NetPolicy};
+use binaric::interp::{exec_with_resolver, HostArg, HostEnv, HostResult, NetPolicy};
 use binaric::ir::{EffectMask, ResourceId, Type};
 use binaric::os_host::OsHost;
 use binaric_crypto_rt::KeyFlags;
@@ -661,11 +661,12 @@ fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     // Default-deny authority check against the entry capabilities.
-    let mut granted: BTreeSet<String> =
-        ["stdout", "stderr", "stdin", "log", "clock", "mono", "args"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+    let mut granted: BTreeSet<String> = [
+        "stdout", "stderr", "stdin", "log", "clock", "mono", "args", "exit",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     for pin in &granted_pins {
         granted.insert(ResourceId::Pin(*pin).name().into_owned());
     }
@@ -841,6 +842,13 @@ fn cmd_run(path: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
         }
     }
     eprintln!("results={results:?}");
+    // Last: the program has returned and its output is printed.
+    let code = host.exit_code();
+    // Exiting skips destructors, and the host's wipe keys and flush TPM handles.
+    drop(host);
+    if code != 0 {
+        std::process::exit(i32::from(code));
+    }
     Ok(())
 }
 

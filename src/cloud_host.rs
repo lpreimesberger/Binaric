@@ -675,7 +675,8 @@ fn cap_effect(name: &str) -> Option<EffectMask> {
         | ResourceId::Stdin
         | ResourceId::Stderr
         | ResourceId::Log
-        | ResourceId::Args => EffectMask::IO,
+        | ResourceId::Args
+        | ResourceId::Exit => EffectMask::IO,
         ResourceId::Kv => EffectMask::KV,
         ResourceId::Secret => EffectMask::SECRET,
         ResourceId::Clock | ResourceId::Mono => EffectMask::CLOCK,

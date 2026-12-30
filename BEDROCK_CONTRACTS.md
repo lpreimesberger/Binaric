@@ -116,7 +116,7 @@ Plus a literal: `(const bytes #x"deadbeef")`. Out-of-range is a **value**, so CS
 ### Fixed-width ints, `Never`, `Buf`
 
 - **`U8`/`U32`: not now.** Byte values and indices fit `I64`; 32-bit mixers (BLAKE3, CRC32C) mask with `bitand 0xffffffff`. Revisit when public graphs do wrapping 32-bit math at scale. Sealed crypto takes `Bytes` and keeps width inside the host *(G, Ge)*.
-- **`Never`: dropped.** The root result is an `I64` and the host exits *(G)*.
+- **`Never`: dropped.** The root result is an `I64` and the host exits *(G)*. Since v0.27 a program can also set its exit status with `exit_set`, which does not diverge.
 - **`Buf` (shipped v0.8a).** The only mutable memory: a **linear** byte buffer, used exactly once like a cap, so each write can happen in place with no one able to observe the old contents. It is **linear data, not authority**: no effect bit, no cap family, invisible to CBOM and device policy *(Ge)*, and its operations are pure primops, not host contracts. Every operation threads the buffer through; failures are values and leave it unchanged.
 
   | Primop | Signature | Notes |
@@ -163,7 +163,7 @@ Status: **shipped** / v0.5 / v0.6 / v0.7 / later.
 Notes:
 - `S` is a nominal stream family (`Stdout`, `Stderr`, `Stdin`, later files and sockets), granted by `HostEnv`. Short writes are legal.
 - `stream_read` returns EOF as `ok` with empty `data`.
-- **Dropped:** `exit` *(G)*. Program arguments are exposed as read-only `(Cap<Args>)` via `args_count` and `args_get` (added in v0.18; see below). Framing for vectors (`fs_list`, DNS answers) is length-prefixed `Bytes`, **defined by the contract**; "encoded blob" is not a framing.
+- **Dropped:** `exit` *(G)*: nothing aborts a program. The process status is set with `exit_set` on `(Cap<Exit>)` (added in v0.27; see below). Program arguments are exposed as read-only `(Cap<Args>)` via `args_count` and `args_get` (added in v0.18; see below). Framing for vectors (`fs_list`, DNS answers) is length-prefixed `Bytes`, **defined by the contract**; "encoded blob" is not a framing.
 - `sleep_ms` is on the monotonic cap; wall-clock sleep is a footgun *(G)*.
 - `trace_emit` attaches `(subgraph_hash, region, node_id)` from `CrashProvenance`/LLVM provenance to every record at no extra cost *(Ge)*.
 - `random_bytes` is **non-secret** randomness only (request IDs, jitter, UUIDv4), and takes a cap distinct from the one `keygen` takes, so key entropy can never be read out *(Ge)*. `entropy_fill` into a buffer is removed because it would put secret bytes in a copyable value *(G)*. Non-crypto randomness otherwise is a white-box PRNG seeded with explicit `Bytes`.
@@ -654,7 +654,7 @@ A channel is a FIFO of `Bytes` (copy values; caps do not travel in v0.9b). Its e
 | `tx_close` | `(Cap<Tx>) -> Sum[(), (Cap<Tx>, I64 err)]` | `Destroy{Tx}` | `SCHED` |
 | `rx_close` | `(Cap<Rx>) -> Sum[(), (Cap<Rx>, I64 err)]` | `Destroy{Rx}` | `SCHED` |
 
-- **`chan_send` never blocks.** The queue is unbounded up to a host limit (`OsHost`: 4096 messages or 64 MiB queued); past it, `ENOBUFS` (105). After `rx_close`, `EPIPE` (32).
+- **`chan_send` never blocks.** The queue is unbounded up to a host limit (`OsHost`: 4096 messages or 64 MiB queued); past it, `ENOBUFS` (105). After `rx_close`, `EPIPE` (32). A worker pool must check `ok` or bound its jobs in flight; see [v0.27](#v027a-additive-bedrocks-non-blocking-receive-process-exit-status).
 - **`chan_recv` blocks** until a message arrives (`ok`, the message, `err` 0). Once every `Tx` of the channel is closed and the queue is drained it returns `ok = false`, `err = EPIPE`: end of stream. Messages from one `Tx` arrive in send order; messages from different `Tx`s interleave in arrival order.
 - **Deadlock is an error, not a hang** (`EDEADLK`, 35). The host counts the program's **runnable** threads: the root, every concurrent `par` branch and every task holding a host. A thread blocked in `chan_recv` is not runnable; a parent waiting at a `par` join is not runnable until its last forked branch finishes, which hands its count straight back to the parent (no instant where both are zero). A thread blocked in any other host call (`conn_read`, `sleep_ms`) stays runnable: the world can wake it. When the runnable count reaches zero while a receiver is blocked, nothing can ever send, so every blocked `chan_recv` returns `ok = false`, `err = EDEADLK`. A receiver released this way returns `EDEADLK` even if another released thread sends to it before it wakes, so the outcome does not depend on timing. A single-threaded host (sequential schedule) has one runnable thread, so `chan_recv` on an empty queue whose channel still has a live `Tx` returns `EDEADLK` at once. Engines report the thread lifecycle to the host with two `HostEnv` hooks (default no-ops): `sched_wait(forked)` when a thread starts waiting on `forked` concurrent branches at a `par`, and `sched_done()` when a branch, task or the root's graph code finishes.
 - **Forking.** `Tx`/`Rx` tokens move to child hosts like any cap; the queue itself is shared between all hosts that hold an end of it (`Arc`), so a `par` branch can feed another. This is the only host state that children share, and it is a queue whose ends are linear.
@@ -810,6 +810,7 @@ Two consequences of recursion, both accepted:
 | `chan_send_t<T>` (T linear) | `(Cap<Tx<T>>, T) -> (Cap<Tx<T>>, Sum[(), (T, I64 err)])` | `Hand{keep Tx<T>, give T}` |
 | `chan_recv_t<T>` (T copy) | `(Cap<Rx<T>>) -> (Cap<Rx<T>>, Bool ok, T, I64 err)` | `Preserve` |
 | `chan_recv_t<T>` (T linear) | `(Cap<Rx<T>>) -> (Cap<Rx<T>>, Sum[(T), (I64 err)])` | `MintDerived{Rx<T> -> T}` |
+| `chan_try_recv_t<T>` (v0.27) | as `chan_recv_t<T>`, copy or linear | as `chan_recv_t<T>` |
 | `tx_close_t<T>` | `(Cap<Tx<T>>) -> Sum[(), (Cap<Tx<T>>, I64 err)]` | `Destroy{Tx<T>}` |
 | `rx_close_t<T>` | `(Cap<Rx<T>>) -> Sum[(), (Cap<Rx<T>>, I64 err)]` | `Destroy{Rx<T>}` |
 
@@ -962,7 +963,7 @@ The wake sources are GPIO0 (low level) and the timer (`set_wakeup_deadline`). Th
 | `signal` / `setjmp` / `longjmp` | Not supported; non-local exits are what `Gamma`/`Sum` are for |
 | `time` / `rand` / `srand` | `Cap<Clock>` / `Cap<Mono>` / `Cap<PublicRng>`; no hidden state. `rand()` never. |
 | `system` / `fork` / `exec` | Gone. `proc_spawn` behind `Cap<Proc>` and an exec allowlist (v0.10): no shell, no `PATH`, explicit environment. |
-| `exit` | Root `I64` result; the host exits |
+| `exit` | `exit_set` on `Cap<Exit>` (v0.27) sets the status the process ends with; it does not stop the program. `abort` has no equivalent |
 
 ---
 
@@ -1013,6 +1014,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.12-v0.13** | `rx_dup` shared receive queues; typed channels `Tx<T>`/`Rx<T>` (recursive `ResourceId`, hash format 3) |
 | **v0.14: async on the device** | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device; `waiti` halt with interrupt wakeup (v0.14.1); light sleep opt-in, later; hardware events as typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, plus the typed timer `chan_send_after_t`). No `Pending<T>` |
 | **v0.18: CLI flags & `Cap<Args>`** | Native compiled ELF host runtime CLI flags (`--fs-root`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--max-tasks`, `--chan-max-msgs`, `--chan-max-bytes`, `--clock-ms`, `--mono-ns`, `--secret`, `--trace-out`, `--`, `--help`/`--binaric-help`); `Cap<Args>` (wire code 27) with `args_count` (`binaric.args.count/1`, op 142) and `args_get` (`binaric.args.get/1`, op 143) across `interp`, BIRC, `binaric-embed`, LLVM native, `binaric run`, `store run`, and `cloud` |
+| **v0.27a: try-receive, exit status** | `chan_try_recv` (op 215) and `chan_try_recv_t` (typed op 13): receive without waiting; `Cap<Exit>` (wire code 32) with `exit_set` (op 216); `binaric check --native` |
 | **later** | more `_watch` sources, GPU |
 
 ---
@@ -1177,6 +1179,44 @@ Ops `212..=214`, appended in `V026_BEDROCKS` after `V025_BEDROCKS`. `HASH_FORMAT
 - **Errors:** Linux numbers on every platform: `110` no answer in time, `111` refused, `113` / `101` unreachable, `2` unknown name.
 - **Result:** an ordinary blocking connection with `TCP_NODELAY`, as `net_connect` gives.
 - **Parity:** native code uses a non-blocking `connect` with `poll` (`select` on Windows). `RecordingHost` checks arguments and policy the same way; its connections open or are refused at once. `binaric-embed` checks the arguments, then answers `38` (`ENOSYS`).
+
+## v0.27a additive bedrocks: non-blocking receive, process exit status
+
+Ops `215..=216`, appended in `V027_BEDROCKS` after `V026_BEDROCKS`, plus typed-channel op `13` and resource wire code `32` (`Cap<Exit>`). `HASH_FORMAT_VERSION` stays 3.
+
+| Surface name | Contract id | Op | Effect | Law | Signature |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `chan_try_recv` | `binaric.chan.try_recv/1` | 215 | `SCHED` | `Preserve` | `(Cap<Rx>) -> (Cap<Rx>, Bool ok, Bytes, I64 err)` |
+| `exit_set` | `binaric.exit.set/1` | 216 | `IO` | `Preserve` | `(Cap<Exit>, I64 code) -> (Cap<Exit>, Bool ok, I64 err)` |
+| `chan_try_recv_t<T>` (T copy) | `binaric.chan.try_recv_t/1#<T>` | typed 13 | `SCHED` | `Preserve` | `(Cap<Rx<T>>) -> (Cap<Rx<T>>, Bool ok, T, I64 err)` |
+| `chan_try_recv_t<T>` (T linear) | the same | typed 13 | `SCHED` | `MintDerived{Rx<T> -> T}` | `(Cap<Rx<T>>) -> (Cap<Rx<T>>, Sum[(T), (I64 err)])` |
+
+### `chan_try_recv`, `chan_try_recv_t`
+
+- **Why:** a window's event loop has to keep polling the window, so it cannot wait in `chan_recv` for its workers.
+- **A message is queued:** the oldest is returned, exactly as `chan_recv` would (`err` 0, or arm 0).
+- **Empty, a sender is live:** `11` (`EAGAIN`). A pending timer or event watcher counts as a sender.
+- **Empty, every sender closed:** `32` (`EPIPE`): end of stream. An unknown handle is `9`.
+- **Never waits.** The caller is never counted as blocked, so the call cannot return `EDEADLK` (35) and cannot cause another receiver to.
+- **Do not spin.** Between tries do other work or wait (`ui_poll_event` with a timeout, `sleep_ms`). On the `no_std` VM, tasks switch only when one waits in `chan_recv`, so there a loop that only tries never lets a sender task run.
+- **Parity:** the interpreter, the VM and `binaric-embed` run both. Native code runs `chan_try_recv` and refuses `chan_try_recv_t`, like every typed channel op. `RecordingHost` and `binaric-embed` deliver a timer whose time has come at a try-receive but never wait for one.
+
+### Send limits and worker pools
+
+`chan_send` and `chan_send_t` never wait either. At 4096 queued messages or 64 MiB they return `105` (`ENOBUFS`) and the message is not queued. The limits are `--chan-max-msgs` / `--chan-max-bytes`, or `BINARIC_CHAN_MAX_MSGS` / `BINARIC_CHAN_MAX_BYTES`. A pool that queues all its jobs first loses the ones past the limit unless it checks `ok`. Bound the jobs in flight instead: send the first `K`, then send one more only after receiving one result. Neither queue can then hold more than `K` messages.
+
+### `Cap<Exit>`, `exit_set`
+
+- **Deferred:** the call stores a status and returns. The program runs on to its normal end, its results are printed and its caps are closed as usual; then the process exits with the stored status.
+- **Range:** `0..=125`, else `(exit, false, 22)` and the stored status stays. `126` and up mean something else to shells.
+- **Last valid call wins.** Without one the status is `0`. All of a program's tasks and `par` branches share one status.
+- **Failures keep their own status:** a runtime error exits `1` and a native trap `2`, whatever was stored.
+- **Granting:** `Cap<Exit>` gives no access to anything, so `binaric run`, `store run`, `project test`, `binaric-runtime` and native ELFs grant it without a flag, and `binaric-ui` grants at most one, for a window and for `--screenshot`. It does not bring `Stdin`, `Stdout`, `Stderr` or `Args` with it. No op destroys it: the entry returns it.
+- **Parity:** the interpreter, the VM and native code. `binaric-embed` calls `EmbedHost::exit_set`; a device has no process, so the default accepts a valid code and ignores it.
+
+### `binaric check --native`
+
+`binaric check --native <file.sexpr>` runs the native compiler's own lowering on the program and every subgraph it calls, without needing `clang`. It exits non-zero and names the first op it cannot lower and the subgraph that op is in (typed channels, `ui_*`, hardware and other ops native code refuses).
 
 ## Network policies
 

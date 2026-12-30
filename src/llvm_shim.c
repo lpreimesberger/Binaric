@@ -250,6 +250,7 @@ extern void binaric_entry(int64_t *args_i64, const void **args_str, int64_t *out
 #define BINARIC_RES_KEY_KDF_SECRET 35
 #define BINARIC_RES_KEYSTORE 36
 #define BINARIC_RES_KEY_ECDSA_P384 37
+#define BINARIC_RES_EXIT 41
 
 /* v0.19b: set once any --key-slot / --key-policy / --allow-keystore host flag was parsed. The
  * generated main refuses to start a program whose entry wants (cap keystore) otherwise. */
@@ -3282,24 +3283,50 @@ int64_t binaric_chan_send(int64_t tx_tok, const BinaricBytes *msg, int64_t *out_
     return tx_tok;
 }
 
+/* Takes the oldest message, leaving the caller to free it. Caller holds ch->mu. */
+static BinaricChanMsg *binaric_chan_pop_locked(BinaricChan *ch) {
+    BinaricChanMsg *node = ch->head;
+    if (!node) { return NULL; }
+    ch->head = node->next;
+    if (!ch->head) { ch->tail = NULL; }
+    ch->q_len--;
+    ch->q_bytes -= node->len;
+    return node;
+}
+
+/* Hands a popped message to the program and frees it. */
+static void binaric_chan_give(BinaricChanMsg *node, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
+    const BinaricBytes *res = binaric_bytes_alloc_copy(node->data, node->len);
+    free(node->data);
+    free(node);
+    if (!res) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 12; return; }
+    *out_ok = 1; *out_data = res; *out_err = 0;
+}
+
+/* v0.27: never waits. The caller stays runnable, so the scheduler state is not involved. */
+int64_t binaric_chan_try_recv(int64_t rx_tok, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
+    BinaricChan *ch = binaric_cap_ref_chan(BINARIC_RES_RX, rx_tok);
+    if (!ch) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 9; return rx_tok; }
+    pthread_mutex_lock(&ch->mu);
+    BinaricChanMsg *node = binaric_chan_pop_locked(ch);
+    size_t live_tx = ch->live_tx;
+    pthread_mutex_unlock(&ch->mu);
+    binaric_chan_unref(ch);
+    if (node) { binaric_chan_give(node, out_ok, out_data, out_err); return rx_tok; }
+    *out_ok = 0; *out_data = &g_empty_bytes; *out_err = live_tx == 0u ? 32 : 11;
+    return rx_tok;
+}
+
 int64_t binaric_chan_recv(int64_t rx_tok, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
     BinaricChan *ch = binaric_cap_ref_chan(BINARIC_RES_RX, rx_tok);
     if (!ch) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 9; return rx_tok; }
     pthread_mutex_lock(&ch->mu);
     for (;;) {
-        if (ch->head) {
-            BinaricChanMsg *node = ch->head;
-            ch->head = node->next;
-            if (!ch->head) { ch->tail = NULL; }
-            ch->q_len--;
-            ch->q_bytes -= node->len;
+        BinaricChanMsg *node = binaric_chan_pop_locked(ch);
+        if (node) {
             pthread_mutex_unlock(&ch->mu);
-            const BinaricBytes *res = binaric_bytes_alloc_copy(node->data, node->len);
-            free(node->data);
-            free(node);
             binaric_chan_unref(ch);
-            if (!res) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 12; return rx_tok; }
-            *out_ok = 1; *out_data = res; *out_err = 0;
+            binaric_chan_give(node, out_ok, out_data, out_err);
             return rx_tok;
         }
         if (ch->live_tx == 0u) {
@@ -4627,6 +4654,28 @@ const BinaricBytes *binaric_fastpath_blake3_hash(const BinaricBytes *input) {
     out->len = 32;
     out->data = buf;
     return out;
+}
+
+/* v0.27 exit_set: the status main returns once the program has returned and its caps are
+   released. A spawned task may set it, hence the lock. */
+static pthread_mutex_t g_exit_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_exit_code = 0;
+
+int64_t binaric_exit_set(int64_t tok, int64_t code, int64_t *out_ok, int64_t *out_err) {
+    binaric_cap_require(BINARIC_RES_EXIT, tok);
+    if (code < 0 || code > 125) { *out_ok = 0; *out_err = 22; return tok; }
+    pthread_mutex_lock(&g_exit_mu);
+    g_exit_code = (int)code;
+    pthread_mutex_unlock(&g_exit_mu);
+    *out_ok = 1; *out_err = 0;
+    return tok;
+}
+
+int binaric_get_exit_code(void) {
+    pthread_mutex_lock(&g_exit_mu);
+    int code = g_exit_code;
+    pthread_mutex_unlock(&g_exit_mu);
+    return code;
 }
 
 static const char **g_prog_argv = NULL;

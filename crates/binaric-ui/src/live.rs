@@ -208,7 +208,7 @@ struct Shared {
 
 enum Wake {
     Mail,
-    Done(Result<(), String>),
+    Done(Result<u8, String>),
 }
 
 struct LiveHost {
@@ -545,7 +545,7 @@ struct Shell {
     exit_key: Option<WinitKey>,
     fullscreen_told: FullscreenTracker,
     close_deadline: Option<Instant>,
-    outcome: Option<Result<(), String>>,
+    outcome: Option<Result<u8, String>>,
 }
 
 impl Shell {
@@ -833,14 +833,15 @@ impl ApplicationHandler<Wake> for Shell {
 }
 
 /// Opens a window and runs `app` in it until the program returns. Must be called on the main
-/// thread. The VM thread may still be running on an error return; the caller exits.
+/// thread. Returns the app's `exit_set` status. The VM thread may still be running on an error
+/// return; the caller exits.
 pub fn run(
     app: App,
     engine: Engine,
     fuel: u64,
     title: String,
     size: (u32, u32),
-) -> Result<(), String> {
+) -> Result<u8, String> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| {
         format!("cannot open a window (is there a display? --screenshot needs none): {e}")
     })?;

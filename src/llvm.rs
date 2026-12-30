@@ -749,25 +749,18 @@ fn lower_region(
                 }
             }
             NodeKind::BedrockCall(bedrock) => match bedrock {
-                BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
-                    return Err(LlvmError::Unsupported(format!(
-                        "{} (carrying channels and timers) has no native lowering; use the interpreter or BIRC",
-                        bedrock.name()
-                    )));
-                }
-                BedrockId::EnvGet
+                // Refused by `native_refusal` before this match.
+                BedrockId::ChanSendAfter
+                | BedrockId::ChanCarry(..)
+                | BedrockId::RxDupOf(..)
+                | BedrockId::EnvGet
                 | BedrockId::ProcSpawn
                 | BedrockId::ChildWrite
                 | BedrockId::ChildCloseStdin
                 | BedrockId::ChildRead
                 | BedrockId::ChildKill
-                | BedrockId::ChildWait => {
-                    return Err(LlvmError::Unsupported(format!(
-                        "{} (environment and processes) has no native lowering; use the interpreter or BIRC",
-                        bedrock.name()
-                    )));
-                }
-                BedrockId::UiSize
+                | BedrockId::ChildWait
+                | BedrockId::UiSize
                 | BedrockId::UiSetTitle
                 | BedrockId::UiMeasureText
                 | BedrockId::UiPresent
@@ -784,28 +777,14 @@ fn lower_region(
                 | BedrockId::UiSetFullscreen
                 | BedrockId::UiMeasureTextFx
                 | BedrockId::UiTextAdvances
-                | BedrockId::UiFontLineMetrics => {
-                    return Err(LlvmError::Unsupported(format!(
-                        "{} (window UI) has no native lowering; {UI_HINT}",
-                        bedrock.name()
-                    )));
-                }
-                BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
-                    return Err(LlvmError::Unsupported(format!(
-                        "{} (clipboard) has no native lowering; {UI_HINT}",
-                        bedrock.name()
-                    )));
-                }
-                BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
-                    return Err(LlvmError::Unsupported(format!(
-                        "{} (trust) has no native lowering; {UI_HINT}",
-                        bedrock.name()
-                    )));
-                }
-                BedrockId::OtaApply => {
-                    return Err(LlvmError::Unsupported(
-                        "ota_apply has no native host target; use BIRC/embed".to_string(),
-                    ));
+                | BedrockId::UiFontLineMetrics
+                | BedrockId::UiClipboardGet
+                | BedrockId::UiClipboardSet
+                | BedrockId::TrustCount
+                | BedrockId::TrustLookup
+                | BedrockId::TrustAt
+                | BedrockId::OtaApply => {
+                    return Err(refused_native(&node.kind));
                 }
                 BedrockId::StdoutWrite => {
                     if inputs.len() != 2 {
@@ -892,6 +871,28 @@ fn lower_region(
                     );
                     let _ = writeln!(out, "  {ms_reg} = load i64, ptr %clk{id}_out");
                     vec![cap_reg, ms_reg]
+                }
+                BedrockId::ExitSet => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ExitSet expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let err_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_exit_set(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, err_reg]
                 }
                 BedrockId::ArgsCount => {
                     if inputs.len() != 1 {
@@ -1119,10 +1120,7 @@ fn lower_region(
                 // returns the errno (0 = ok), so the outputs are `(Bool ok, I64 err)`.
                 BedrockId::Total(which) => {
                     if matches!(which, TotalClose::CarryTx(_) | TotalClose::CarryRx(_)) {
-                        return Err(LlvmError::Unsupported(format!(
-                            "{} has no native lowering (as for its /1 form); use the interpreter or BIRC",
-                            bedrock.name()
-                        )));
+                        return Err(refused_native(&node.kind));
                     }
                     if inputs.len() != 1 {
                         return Err(InterpError::RuntimeError(format!(
@@ -2499,10 +2497,11 @@ fn lower_region(
                     let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
                     vec![cap_reg, ok_reg, err_reg]
                 }
-                BedrockId::ChanRecv => {
+                BedrockId::ChanRecv | BedrockId::ChanTryRecv => {
                     if inputs.len() != 1 {
                         return Err(InterpError::RuntimeError(format!(
-                            "ChanRecv expected 1 input, got {}",
+                            "{} expected 1 input, got {}",
+                            bedrock.name(),
                             inputs.len()
                         ))
                         .into());
@@ -2514,7 +2513,8 @@ fn lower_region(
                     let ok_raw = format!("%bx{id}_oraw");
                     let _ = writeln!(
                         out,
-                        "  {cap_reg} = call i64 @binaric_chan_recv(i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        "  {cap_reg} = call i64 @binaric_{}(i64 {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        bedrock.name(),
                         inputs[0]
                     );
                     let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
@@ -3012,14 +3012,10 @@ fn lower_region(
                 res
             }
             NodeKind::Hole(_) => {
-                return Err(LlvmError::Unsupported(format!(
-                    "cannot lower uncommitted Hole node {nid:?}"
-                )));
+                return Err(refused_native(&node.kind));
             }
             NodeKind::Par { .. } => {
-                return Err(LlvmError::Unsupported(format!(
-                    "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
-                )));
+                return Err(refused_native(&node.kind));
             }
             NodeKind::Spawn {
                 target, arg_types, ..
@@ -3076,18 +3072,12 @@ fn lower_region(
                 vec![cap_reg, sum_reg]
             }
             NodeKind::ChanTyped { .. } => {
-                return Err(LlvmError::Unsupported(
-                    "typed channels and event sources (v0.13, v0.14) have no native lowering; use the interpreter or BIRC"
-                        .to_string(),
-                ));
+                return Err(refused_native(&node.kind));
             }
             // SSA aliases; nodes are emitted in topological order, which is the ordering.
             NodeKind::Seq { .. } => inputs.clone(),
-            NodeKind::PeriphCall { op, param } => {
-                return Err(LlvmError::Unsupported(format!(
-                    "hardware contract {}({param}) has no native host target; use BIRC/embed",
-                    op.name()
-                )));
+            NodeKind::PeriphCall { .. } => {
+                return Err(refused_native(&node.kind));
             }
         };
 
@@ -3251,6 +3241,7 @@ fn lower_function(
                 | BedrockId::ConnRead
                 | BedrockId::TlsRead
                 | BedrockId::ChanRecv
+                | BedrockId::ChanTryRecv
                 | BedrockId::RandomBytes
                 | BedrockId::SignMlDsa87
                 | BedrockId::SignEd25519
@@ -3289,6 +3280,7 @@ fn lower_function(
                 | BedrockId::ConnWrite
                 | BedrockId::ConnSetTimeouts
                 | BedrockId::ConnSetDeadline
+                | BedrockId::ExitSet
                 | BedrockId::TlsWrite
                 | BedrockId::ChanSend
                 | BedrockId::UdpSend,
@@ -4040,6 +4032,146 @@ fn matched_fastpath(
     }
 }
 
+/// Why native code cannot run `kind`, naming the op; `None` if it can. The one list of refused
+/// ops: [`emit_llvm_module`] applies it to every reachable subgraph before lowering, and
+/// `binaric check --native` through [`check_native_lowerable`].
+fn native_node_refusal(kind: &NodeKind) -> Option<String> {
+    match kind {
+        NodeKind::Hole(_) => Some("cannot lower an uncommitted Hole node".to_string()),
+        NodeKind::Par { .. } => Some(
+            "par (structured fork-join) has no native lowering; use the interpreter or BIRC"
+                .to_string(),
+        ),
+        NodeKind::ChanTyped { op, .. } => Some(format!(
+            "{} (typed channels and event sources) has no native lowering; use the Bytes channel ops, the interpreter or BIRC",
+            op.name()
+        )),
+        NodeKind::PeriphCall { op, param } => Some(format!(
+            "hardware contract {}({param}) has no native host target; use BIRC/embed",
+            op.name()
+        )),
+        NodeKind::BedrockCall(bedrock) => match bedrock {
+            BedrockId::Total(TotalClose::CarryTx(_) | TotalClose::CarryRx(_)) => Some(format!(
+                "{} has no native lowering (as for its /1 form); use the interpreter or BIRC",
+                bedrock.name()
+            )),
+            BedrockId::ChanSendAfter | BedrockId::ChanCarry(..) | BedrockId::RxDupOf(..) => {
+                Some(format!(
+                    "{} (carrying channels and timers) has no native lowering; use the interpreter or BIRC",
+                    bedrock.name()
+                ))
+            }
+            BedrockId::EnvGet
+            | BedrockId::ProcSpawn
+            | BedrockId::ChildWrite
+            | BedrockId::ChildCloseStdin
+            | BedrockId::ChildRead
+            | BedrockId::ChildKill
+            | BedrockId::ChildWait => {
+                Some(format!(
+                    "{} (environment and processes) has no native lowering; use the interpreter or BIRC",
+                    bedrock.name()
+                ))
+            }
+            BedrockId::UiSize
+            | BedrockId::UiSetTitle
+            | BedrockId::UiMeasureText
+            | BedrockId::UiPresent
+            | BedrockId::UiPollEvent
+            | BedrockId::UiImageStat
+            | BedrockId::UiImageLoad
+            | BedrockId::UiImageCreate
+            | BedrockId::UiImageEncodePng
+            | BedrockId::UiImageFree
+            | BedrockId::UiImageRender
+            | BedrockId::UiFontLoad
+            | BedrockId::UiFontFree
+            | BedrockId::UiFontMetrics
+            | BedrockId::UiSetFullscreen
+            | BedrockId::UiMeasureTextFx
+            | BedrockId::UiTextAdvances
+            | BedrockId::UiFontLineMetrics => {
+                Some(format!(
+                    "{} (window UI) has no native lowering; {UI_HINT}",
+                    bedrock.name()
+                ))
+            }
+            BedrockId::UiClipboardGet | BedrockId::UiClipboardSet => {
+                Some(format!(
+                    "{} (clipboard) has no native lowering; {UI_HINT}",
+                    bedrock.name()
+                ))
+            }
+            BedrockId::TrustCount | BedrockId::TrustLookup | BedrockId::TrustAt => {
+                Some(format!(
+                    "{} (trust) has no native lowering; {UI_HINT}",
+                    bedrock.name()
+                ))
+            }
+            BedrockId::OtaApply => {
+                Some("ota_apply has no native host target; use BIRC/embed".to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn refused_native(kind: &NodeKind) -> LlvmError {
+    LlvmError::Unsupported(
+        native_node_refusal(kind).unwrap_or_else(|| "no native lowering".to_string()),
+    )
+}
+
+/// Why native code cannot run `prog`: an op it refuses, or else a capability it has no runtime
+/// for (a program may pass one along without using it).
+fn native_refusal(prog: &Program) -> Option<String> {
+    if let Some(why) = prog
+        .nodes
+        .values()
+        .find_map(|n| native_node_refusal(&n.kind))
+    {
+        return Some(why);
+    }
+    prog.regions
+        .values()
+        .flat_map(|r| r.args.iter().chain(r.results.iter()))
+        .find_map(native_type_refusal)
+}
+
+fn native_type_refusal(ty: &Type) -> Option<String> {
+    let res = match ty {
+        Type::Cap(res) => res,
+        Type::Sum(variants) => return variants.iter().flatten().find_map(native_type_refusal),
+        _ => return None,
+    };
+    let (what, hint) = match res {
+        ResourceId::Window => ("window UI", UI_HINT),
+        ResourceId::Clipboard => ("clipboard", UI_HINT),
+        ResourceId::Trust => ("trust", UI_HINT),
+        ResourceId::TxOf(_) | ResourceId::RxOf(_) => ("carrying channels", USE_OTHER_ENGINE),
+        ResourceId::TxT(_) | ResourceId::RxT(_) => ("typed channels", USE_OTHER_ENGINE),
+        ResourceId::Env | ResourceId::Proc | ResourceId::Child => {
+            ("environment and processes", USE_OTHER_ENGINE)
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "Cap<{}> ({what}) has no native lowering; {hint}",
+        res.name()
+    ))
+}
+
+/// Whether `binaric compile` can lower `root` and everything it calls or spawns. The error
+/// names the offending op and the subgraph it is in. This runs the real lowering and drops its
+/// output, so the two cannot disagree; no C compiler is needed.
+pub fn check_native_lowerable(
+    root: &CommittedProgram,
+    resolver: &dyn SubgraphResolver,
+) -> Result<(), LlvmError> {
+    emit_llvm_module(root, resolver).map(|_| ())
+}
+
 pub fn emit_llvm_module(
     root: &CommittedProgram,
     resolver: &dyn SubgraphResolver,
@@ -4104,65 +4236,13 @@ pub fn emit_llvm_module_with_options(
         if matched_fastpath(curr_hash, curr_prog, opts).is_some() {
             continue;
         }
-        if let Some(nid) = curr_prog
-            .nodes
-            .values()
-            .find_map(|n| matches!(n.kind, NodeKind::Par { .. }).then_some(n.id))
-        {
-            return Err(LlvmError::Unsupported(format!(
-                "par {nid:?} (structured fork-join) has no native lowering; use the interpreter or BIRC"
-            )));
-        }
-        // v0.21a: there is no native window host.
-        if curr_prog
-            .regions
-            .values()
-            .any(|r| r.args.iter().chain(r.results.iter()).any(takes_window))
-        {
-            return Err(LlvmError::Unsupported(format!(
-                "Cap<window> (window UI) has no native lowering; {UI_HINT}"
-            )));
-        }
-        // v0.21c: there is no native clipboard host.
-        if curr_prog
-            .regions
-            .values()
-            .any(|r| r.args.iter().chain(r.results.iter()).any(takes_clipboard))
-        {
-            return Err(LlvmError::Unsupported(format!(
-                "Cap<clipboard> (clipboard) has no native lowering; {UI_HINT}"
-            )));
-        }
-        // v0.22: there is no native trust host.
-        if curr_prog
-            .regions
-            .values()
-            .any(|r| r.args.iter().chain(r.results.iter()).any(takes_trust))
-        {
-            return Err(LlvmError::Unsupported(format!(
-                "Cap<trust> (trust) has no native lowering; {UI_HINT}"
-            )));
-        }
-        // v0.11: carrying channels (`TxOf`/`RxOf`) have no native runtime.
-        if let Some(res) = curr_prog
-            .regions
-            .values()
-            .find_map(|r| r.args.iter().chain(r.results.iter()).find_map(sched_cap_in))
-        {
-            return Err(LlvmError::Unsupported(format!(
-                "Cap<{}> (carrying channels) has no native lowering; use the interpreter or BIRC",
-                res.name()
-            )));
-        }
-        if let Some(res) = curr_prog
-            .regions
-            .values()
-            .find_map(|r| r.args.iter().chain(r.results.iter()).find_map(proc_cap_in))
-        {
-            return Err(LlvmError::Unsupported(format!(
-                "Cap<{}> (environment and processes) has no native lowering; use the interpreter or BIRC",
-                res.name()
-            )));
+        if let Some(why) = native_refusal(curr_prog) {
+            let place = if curr_hash == root_hash {
+                "the root program".to_string()
+            } else {
+                format!("subgraph #{}", curr_hash.to_hex())
+            };
+            return Err(LlvmError::Unsupported(format!("{why} (in {place})")));
         }
         type CallSiteSpec = (
             NodeId,
@@ -4514,6 +4594,11 @@ pub fn emit_llvm_module_with_options(
     );
     let _ = writeln!(
         ir_text,
+        "declare i64 @binaric_chan_try_recv(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(ir_text, "declare i64 @binaric_exit_set(i64, i64, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
         "declare i64 @binaric_spawn(i64, ptr, ptr, ptr, i64, ptr)"
     );
     let _ = writeln!(ir_text, "declare ptr @binaric_clone_str(ptr)");
@@ -4778,6 +4863,7 @@ fn res_code(r: ResourceId) -> i32 {
         ResourceId::Tx => 26,
         ResourceId::Rx => 27,
         ResourceId::Args => 31,
+        ResourceId::Exit => 41,
         // Unreachable in practice: emission rejects environment and process caps up front.
         ResourceId::Env => 28,
         ResourceId::Proc => 29,
@@ -4792,48 +4878,11 @@ fn res_code(r: ResourceId) -> i32 {
     }
 }
 
-fn sched_cap_in(ty: &Type) -> Option<ResourceId> {
-    match ty {
-        Type::Cap(r @ (ResourceId::TxOf(_) | ResourceId::RxOf(_))) => Some(r.clone()),
-        Type::Sum(vs) => vs.iter().flatten().find_map(sched_cap_in),
-        _ => None,
-    }
-}
-
-fn proc_cap_in(ty: &Type) -> Option<ResourceId> {
-    match ty {
-        Type::Cap(r @ (ResourceId::Env | ResourceId::Proc | ResourceId::Child)) => Some(r.clone()),
-        Type::Sum(vs) => vs.iter().flatten().find_map(proc_cap_in),
-        _ => None,
-    }
-}
-
 /// Where UI programs run instead of a native ELF.
 const UI_HINT: &str = "UI apps run as .bnr bundles inside binaric-ui";
 
-fn takes_window(ty: &Type) -> bool {
-    match ty {
-        Type::Cap(r) => *r == ResourceId::Window,
-        Type::Sum(vs) => vs.iter().flatten().any(takes_window),
-        _ => false,
-    }
-}
-
-fn takes_clipboard(ty: &Type) -> bool {
-    match ty {
-        Type::Cap(r) => *r == ResourceId::Clipboard,
-        Type::Sum(vs) => vs.iter().flatten().any(takes_clipboard),
-        _ => false,
-    }
-}
-
-fn takes_trust(ty: &Type) -> bool {
-    match ty {
-        Type::Cap(r) => *r == ResourceId::Trust,
-        Type::Sum(vs) => vs.iter().flatten().any(takes_trust),
-        _ => false,
-    }
-}
+/// Where programs with other unsupported parts run.
+const USE_OTHER_ENGINE: &str = "use the interpreter or BIRC";
 
 fn hw_cap_in(ty: &Type) -> Option<ResourceId> {
     match ty {
@@ -5279,7 +5328,7 @@ pub fn emit_c_runtime_shim_with_crypto(root: &CommittedProgram, enable_crypto_rt
 
     let _ = writeln!(c, "    binaric_cap_cleanup();");
     let _ = writeln!(c, "    binaric_arena_free_all();");
-    let _ = writeln!(c, "    return 0;");
+    let _ = writeln!(c, "    return binaric_get_exit_code();");
     let _ = writeln!(c, "}}");
     c
 }

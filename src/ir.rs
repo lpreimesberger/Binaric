@@ -325,6 +325,9 @@ pub enum ResourceId {
     /// `Cap<Trust>`: read-only view of the user's trusted public keys (v0.22). A root cap;
     /// linear; no bedrock mints or destroys it. The host CLI is the only writer.
     Trust,
+    /// `Cap<Exit>`: the status the process ends with (v0.27). A root cap; linear; no bedrock
+    /// mints or destroys it. `exit_set` records a status and stops nothing.
+    Exit,
     Key(KeyAlg),
     /// `Cap<Pin(n)>`: one GPIO pin, host-minted (HW tier). Distinct `n` are distinct types.
     Pin(u16),
@@ -390,6 +393,7 @@ impl ResourceId {
         ResourceId::Window,
         ResourceId::Clipboard,
         ResourceId::Trust,
+        ResourceId::Exit,
         ResourceId::Key(KeyAlg::MlDsa87),
         ResourceId::Key(KeyAlg::Ed25519),
         ResourceId::Key(KeyAlg::Aes256Gcm),
@@ -447,6 +451,7 @@ impl ResourceId {
             ResourceId::Window => CapWire::Simple(29),
             ResourceId::Clipboard => CapWire::Simple(30),
             ResourceId::Trust => CapWire::Simple(31),
+            ResourceId::Exit => CapWire::Simple(32),
             ResourceId::Key(alg) => CapWire::Parameterized {
                 family: CAP_FAMILY_KEY,
                 param: alg.wire_param(),
@@ -549,6 +554,7 @@ impl ResourceId {
             29 => Some(ResourceId::Window),
             30 => Some(ResourceId::Clipboard),
             31 => Some(ResourceId::Trust),
+            32 => Some(ResourceId::Exit),
             _ => None,
         }
     }
@@ -667,6 +673,7 @@ impl ResourceId {
             ResourceId::Proc => "proc",
             ResourceId::Child => "child",
             ResourceId::Args => "args",
+            ResourceId::Exit => "exit",
             ResourceId::KeyStore => "keystore",
             ResourceId::Window => "window",
             ResourceId::Clipboard => "clipboard",
@@ -727,6 +734,7 @@ impl ResourceId {
             "proc" => Some(ResourceId::Proc),
             "child" => Some(ResourceId::Child),
             "args" => Some(ResourceId::Args),
+            "exit" => Some(ResourceId::Exit),
             "keystore" | "key_store" => Some(ResourceId::KeyStore),
             "window" => Some(ResourceId::Window),
             "clipboard" => Some(ResourceId::Clipboard),
@@ -1419,6 +1427,9 @@ pub enum ChanTypedOp {
     TxCloseTotalT,
     /// v0.15 total `rx_close_t/2`: `(Cap<Rx<T>>) -> (Bool ok, I64 err)`, wire op 12.
     RxCloseTotalT,
+    /// v0.27 `chan_try_recv_t`: the shape of [`ChanTypedOp::ChanRecvT`], but it never waits:
+    /// an empty queue with a live sender is `EAGAIN`. Wire op 13.
+    ChanTryRecvT,
 }
 
 impl ChanTypedOp {
@@ -1435,7 +1446,7 @@ impl ChanTypedOp {
     ];
 
     /// One representative (arm 0, instance 0) of every op, for inventories and docs.
-    pub const ALL_KINDS: [ChanTypedOp; 13] = [
+    pub const ALL_KINDS: [ChanTypedOp; 14] = [
         ChanTypedOp::ChanNewT,
         ChanTypedOp::TxDupT,
         ChanTypedOp::RxDupT,
@@ -1449,6 +1460,7 @@ impl ChanTypedOp {
         ChanTypedOp::StdinWatchT { arm: 0 },
         ChanTypedOp::TxCloseTotalT,
         ChanTypedOp::RxCloseTotalT,
+        ChanTypedOp::ChanTryRecvT,
     ];
 
     /// The wire op code (0-6 are v0.13, 7-10 are v0.14 and are followed by their static data).
@@ -1467,6 +1479,7 @@ impl ChanTypedOp {
             ChanTypedOp::StdinWatchT { .. } => 10,
             ChanTypedOp::TxCloseTotalT => 11,
             ChanTypedOp::RxCloseTotalT => 12,
+            ChanTypedOp::ChanTryRecvT => 13,
         }
     }
 
@@ -1483,6 +1496,7 @@ impl ChanTypedOp {
             10 => Some(ChanTypedOp::StdinWatchT { arm }),
             11 => Some(ChanTypedOp::TxCloseTotalT),
             12 => Some(ChanTypedOp::RxCloseTotalT),
+            13 => Some(ChanTypedOp::ChanTryRecvT),
             i => ChanTypedOp::ALL.get(i).copied(),
         }
     }
@@ -1557,6 +1571,7 @@ impl ChanTypedOp {
             ChanTypedOp::StdinWatchT { .. } => "stdin_watch_t",
             ChanTypedOp::TxCloseTotalT => "tx_close_t/2",
             ChanTypedOp::RxCloseTotalT => "rx_close_t/2",
+            ChanTypedOp::ChanTryRecvT => "chan_try_recv_t",
         }
     }
 
@@ -1577,6 +1592,7 @@ impl ChanTypedOp {
             "stdin_watch_t" => Some(ChanTypedOp::StdinWatchT { arm: 0 }),
             "tx_close_t/2" => Some(ChanTypedOp::TxCloseTotalT),
             "rx_close_t/2" => Some(ChanTypedOp::RxCloseTotalT),
+            "chan_try_recv_t" => Some(ChanTypedOp::ChanTryRecvT),
             _ => None,
         }
     }
@@ -1610,6 +1626,7 @@ impl ChanTypedOp {
             ChanTypedOp::StdinWatchT { .. } => "binaric.stream.stdin_watch_t/1",
             ChanTypedOp::TxCloseTotalT => "binaric.chan.tx_close_t/2",
             ChanTypedOp::RxCloseTotalT => "binaric.chan.rx_close_t/2",
+            ChanTypedOp::ChanTryRecvT => "binaric.chan.try_recv_t/1",
         }
     }
 }
@@ -2062,6 +2079,12 @@ pub enum BedrockId {
     NetConnectTimeout,
     /// v0.26 (wire op 214): `net_scoped_connect` that gives up after a timeout.
     NetScopedConnectTimeout,
+    /// v0.27 (wire op 215): `chan_recv` that never waits; an empty queue with a live sender is
+    /// `EAGAIN`.
+    ChanTryRecv,
+    /// v0.27 (wire op 216): the exit status the process ends with once the program returns:
+    /// `(Cap<Exit>, I64 code) -> (Cap<Exit>, Bool ok, I64 err)`. It stops nothing.
+    ExitSet,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2197,6 +2220,13 @@ pub const V026_BEDROCKS: [BedrockId; 3] = [
     BedrockId::NetScopedConnectTimeout,
 ];
 
+/// The v0.27 additive bedrocks, wire ops `215..=216`, appended after [`V026_BEDROCKS`].
+pub const V027_BEDROCKS: [BedrockId; 2] = [BedrockId::ChanTryRecv, BedrockId::ExitSet];
+
+/// Largest status `exit_set` accepts. Shells give 126, 127 and `128 + signal` meanings of
+/// their own.
+pub const MAX_EXIT_CODE: i64 = 125;
+
 /// Upper bound (one minute in milliseconds) accepted by `net_connect_timeout` and
 /// `net_scoped_connect_timeout`.
 pub const MAX_CONNECT_TIMEOUT_MS: i64 = 60_000;
@@ -2307,7 +2337,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V022_BEDROCKS.len()
     + V024_BEDROCKS.len()
     + V025_BEDROCKS.len()
-    + V026_BEDROCKS.len();
+    + V026_BEDROCKS.len()
+    + V027_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2416,6 +2447,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         i += 1;
         v26 += 1;
     }
+    let mut v27 = 0;
+    while v27 < V027_BEDROCKS.len() {
+        out[i] = V027_BEDROCKS[v27];
+        i += 1;
+        v27 += 1;
+    }
     out
 }
 
@@ -2463,6 +2500,8 @@ impl BedrockId {
             BedrockId::NetRestrict => "net_restrict",
             BedrockId::NetScopedConnect => "net_scoped_connect",
             BedrockId::NetScopedConnectTimeout => "net_scoped_connect_timeout",
+            BedrockId::ChanTryRecv => "chan_try_recv",
+            BedrockId::ExitSet => "exit_set",
             BedrockId::NetScopedClose => "net_scoped_close",
             BedrockId::ConnRead => "conn_read",
             BedrockId::ConnWrite => "conn_write",
@@ -2641,6 +2680,8 @@ impl BedrockId {
             BedrockId::NetRestrict => "binaric.net.restrict/1",
             BedrockId::NetScopedConnect => "binaric.net.scoped_connect/1",
             BedrockId::NetScopedConnectTimeout => "binaric.net.scoped_connect_timeout/1",
+            BedrockId::ChanTryRecv => "binaric.chan.try_recv/1",
+            BedrockId::ExitSet => "binaric.exit.set/1",
             BedrockId::NetScopedClose => "binaric.net.scoped_close/1",
             BedrockId::ConnRead => "binaric.conn.read/1",
             BedrockId::ConnWrite => "binaric.conn.write/1",
@@ -2837,6 +2878,8 @@ impl BedrockId {
             | BedrockId::TlsWrite
             | BedrockId::ChanSend
             | BedrockId::ChanRecv
+            | BedrockId::ChanTryRecv
+            | BedrockId::ExitSet
             | BedrockId::EnvGet
             | BedrockId::ChildWrite
             | BedrockId::ChildCloseStdin
@@ -3214,7 +3257,10 @@ impl BedrockId {
             BedrockId::ChanNew => vec![Type::Cap(ResourceId::Sched)],
             BedrockId::TxDup | BedrockId::TxClose => vec![Type::Cap(ResourceId::Tx)],
             BedrockId::ChanSend => vec![Type::Cap(ResourceId::Tx), Type::Bytes],
-            BedrockId::ChanRecv | BedrockId::RxClose | BedrockId::RxDup => {
+            BedrockId::ChanRecv
+            | BedrockId::ChanTryRecv
+            | BedrockId::RxClose
+            | BedrockId::RxDup => {
                 vec![Type::Cap(ResourceId::Rx)]
             }
             BedrockId::EnvGet => vec![Type::Cap(ResourceId::Env), Type::Bytes],
@@ -3253,6 +3299,7 @@ impl BedrockId {
                 vec![Type::Cap(ResourceId::Conn), Type::I64, Type::I64]
             }
             BedrockId::ConnSetDeadline => vec![Type::Cap(ResourceId::Conn), Type::I64],
+            BedrockId::ExitSet => vec![Type::Cap(ResourceId::Exit), Type::I64],
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args)],
             BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::GzipCompress | BedrockId::GzipDecompress => vec![Type::Bytes, Type::I64],
@@ -3573,7 +3620,7 @@ impl BedrockId {
             ],
             BedrockId::TxDup => vec![Type::Cap(ResourceId::Tx), open_sum(ResourceId::Tx)],
             BedrockId::ChanSend => vec![Type::Cap(ResourceId::Tx), Type::Bool, Type::I64],
-            BedrockId::ChanRecv => vec![
+            BedrockId::ChanRecv | BedrockId::ChanTryRecv => vec![
                 Type::Cap(ResourceId::Rx),
                 Type::Bool,
                 Type::Bytes,
@@ -3640,6 +3687,7 @@ impl BedrockId {
             BedrockId::ConnSetTimeouts | BedrockId::ConnSetDeadline => {
                 vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64]
             }
+            BedrockId::ExitSet => vec![Type::Cap(ResourceId::Exit), Type::Bool, Type::I64],
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::Bool, Type::Bytes],
             BedrockId::Sha384 | BedrockId::Sha512 => vec![Type::Bytes],
@@ -3856,6 +3904,7 @@ impl BedrockId {
             | BedrockId::StreamClose
             | BedrockId::StdinClose
             | BedrockId::StderrClose
+            | BedrockId::ExitSet
             | BedrockId::ArgsCount
             | BedrockId::ArgsGet => EffectMask::IO,
             BedrockId::KvGet | BedrockId::KvPut | BedrockId::KvLookup => EffectMask::KV,
@@ -3950,6 +3999,7 @@ impl BedrockId {
             | BedrockId::TxDup
             | BedrockId::ChanSend
             | BedrockId::ChanRecv
+            | BedrockId::ChanTryRecv
             | BedrockId::TxClose
             | BedrockId::RxClose
             | BedrockId::RxDup => EffectMask::SCHED,
@@ -4388,6 +4438,7 @@ pub fn chan_typed_input_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
         }
         ChanTypedOp::RxDupT
         | ChanTypedOp::ChanRecvT
+        | ChanTypedOp::ChanTryRecvT
         | ChanTypedOp::RxCloseT
         | ChanTypedOp::RxCloseTotalT => {
             vec![rx_t_cap(msg_ty)]
@@ -4455,7 +4506,7 @@ pub fn chan_typed_output_types(op: ChanTypedOp, msg_ty: &Type) -> Vec<Type> {
                 vec![tx_t_cap(msg_ty), Type::Bool, Type::I64]
             }
         }
-        ChanTypedOp::ChanRecvT => {
+        ChanTypedOp::ChanRecvT | ChanTypedOp::ChanTryRecvT => {
             if msg_ty.is_linear() {
                 vec![
                     rx_t_cap(msg_ty),
@@ -4508,7 +4559,7 @@ pub fn chan_typed_cap_law(op: ChanTypedOp, msg_ty: &Type) -> CapLaw {
                 CapLaw::Preserve
             }
         }
-        ChanTypedOp::ChanRecvT => {
+        ChanTypedOp::ChanRecvT | ChanTypedOp::ChanTryRecvT => {
             if msg_ty.is_linear() {
                 CapLaw::MintDerived {
                     parent: ResourceId::RxT(Box::new(msg_ty.clone())),

@@ -1112,25 +1112,26 @@ impl Packed {
         Ok(ring)
     }
 
-    /// Runs the packed app with its runtime arguments (without the program name).
+    /// Runs the packed app with its runtime arguments (without the program name). Returns the
+    /// app's `exit_set` status.
     ///
     /// A failure before the app starts (a bad or missing path, a failed signature check) is
     /// also shown in a small window when nobody would see stderr (#35); see
     /// [`startup_error_window_wanted`].
-    pub fn run(&self, args: &[OsString]) -> Result<(), String> {
+    pub fn run(&self, args: &[OsString]) -> Result<u8, String> {
         if args
             .iter()
             .take_while(|a| *a != "--")
             .any(|a| a == "--help" || a == "-h")
         {
             println!("{}", self.usage());
-            return Ok(());
+            return Ok(0);
         }
         // Held until the app is done; dropping it removes the copy on every way out.
         let mut private = None;
         let started = match self.start(args, &mut private) {
             Ok(Some(started)) => started,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(0),
             Err(e) => {
                 let screenshot = args
                     .iter()

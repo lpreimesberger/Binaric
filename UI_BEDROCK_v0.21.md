@@ -189,8 +189,9 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
 ```
 
 `--width` and `--height` are logical pixels, `1..=8192`. `--fuel` defaults to unlimited for a
-window and to 10000000 with `--screenshot`. The process exits 0 when the app returns and 1 on
-any refusal or error.
+window and to 10000000 with `--screenshot`. When the app returns, the process
+exits with the status it set with `exit_set` (`0..=125`), or 0 if it set none, for a window and
+with `--screenshot` alike. Any refusal or error exits 1.
 
 ### Loading and grants
 
@@ -208,9 +209,13 @@ any refusal or error.
   declares no crypto capability (`key_rng`, `keystore`, or `key:*`): the reachable ops are
   keyless hashes and public-key verifiers. Crypto capabilities stay refused. Effects other
   than `ui`, keyless `crypto`, and `fs` / `clipboard` / `trust` / `clock` (with
-  `--allow-mono`) / `io` (with `--allow-args`) / `net` (with `--allow-net` or `--allow-dns`) /
+  `--allow-mono`) / `io` (with `--allow-args` or an entry
+  that takes `(cap exit)`) / `net` (with `--allow-net` or `--allow-dns`) /
   `sched` (with `--allow-sched`) when that grant is present are refused. The entry may take any
   subset of the granted caps, in any order, and no value arguments.
+* `(cap exit)` needs no flag: the entry may take at most one. It only sets the process exit
+  status. It allows effect `io`, but the entry still gets no `(cap stdin)`, `(cap stdout)`,
+  `(cap stderr)` or (without `--allow-args`) `(cap args)`.
 * **Network and scheduler**, for `run` and `pack`, all denied by default:
   * `--allow-net <policy|any>` grants `(cap net)` and effect `net`. A policy limits what the app
     reaches, in the runtime's network policy grammar (`host:<name>;ports:<lo>-<hi>`,

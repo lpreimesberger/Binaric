@@ -83,27 +83,32 @@ fn main() {
         Ok(None) => run_cli(&args),
         Err(e) => Err(e),
     };
-    if let Err(msg) = result {
-        eprintln!("error: {msg}");
-        // Also ends a VM thread that outlived its window.
-        process::exit(1);
+    match result {
+        Ok(0) => {}
+        // The app's own `exit_set` status, once it has returned.
+        Ok(code) => process::exit(i32::from(code)),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            // Also ends a VM thread that outlived its window.
+            process::exit(1);
+        }
     }
 }
 
-fn run_cli(args: &[OsString]) -> Result<(), String> {
+fn run_cli(args: &[OsString]) -> Result<u8, String> {
     match args.first().and_then(|a| a.to_str()) {
         None => {
             println!("{USAGE}");
             binaric::console::pause_if_launched_alone();
-            Ok(())
+            Ok(0)
         }
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
-            Ok(())
+            Ok(0)
         }
         Some("version" | "--version" | "-V") => {
             println!("binaric-ui {}", binaric::VERSION);
-            Ok(())
+            Ok(0)
         }
         Some("run")
             if args[1..]
@@ -112,10 +117,10 @@ fn run_cli(args: &[OsString]) -> Result<(), String> {
                 .any(|a| a == "--help" || a == "-h") =>
         {
             println!("{USAGE}");
-            Ok(())
+            Ok(0)
         }
         Some("run") => cmd_run(parse_run_args(&args[1..])?),
-        Some("pack") => pack::cmd_pack(&args[1..]),
+        Some("pack") => pack::cmd_pack(&args[1..]).map(|()| 0),
         Some(other) => Err(format!("unknown command '{other}'\n\n{USAGE}")),
     }
 }
@@ -290,7 +295,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
     Ok(out)
 }
 
-fn cmd_run(args: RunArgs) -> Result<(), String> {
+fn cmd_run(args: RunArgs) -> Result<u8, String> {
     let script = read_script(args.events.as_deref())?;
     if let Some(root) = &args.fs_root {
         let meta =

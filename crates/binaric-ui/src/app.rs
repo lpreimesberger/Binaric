@@ -15,7 +15,7 @@ use binaric::bundle::{
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::hash::{canonicalize_and_hash, CommittedProgram, HashError};
 use binaric::interp::{
-    exec_with_resolver, EmptyResolver, HostArg, InterpError, NetPolicy, SubgraphResolver,
+    exec_with_resolver, EmptyResolver, HostArg, HostEnv, InterpError, NetPolicy, SubgraphResolver,
 };
 use binaric::ir::{EffectMask, ResourceId, SubgraphHash, Type};
 use binaric::os_host::OsHost;
@@ -371,8 +371,9 @@ impl App {
         )
     }
 
-    /// Prints the banner, then runs the app headless into a screenshot or in a window.
-    pub fn launch(self, launch: Launch) -> Result<(), String> {
+    /// Prints the banner, then runs the app headless into a screenshot or in a window. Returns
+    /// the app's `exit_set` status, 0 if it set none.
+    pub fn launch(self, launch: Launch) -> Result<u8, String> {
         eprintln!("{}", self.banner());
         match launch.screenshot {
             Some(out) => {
@@ -397,7 +398,8 @@ impl App {
                         .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
                 }
                 std::fs::write(&out, to_png(&shot.pixmap)?)
-                    .map_err(|e| format!("failed to write '{}': {e}", out.display()))
+                    .map_err(|e| format!("failed to write '{}': {e}", out.display()))?;
+                Ok(shot.exit_code)
             }
             None => live::run(
                 self,
@@ -409,14 +411,15 @@ impl App {
         }
     }
 
-    /// Runs the app to completion against `ui` on the calling thread.
+    /// Runs the app to completion against `ui` on the calling thread. Returns its `exit_set`
+    /// status, 0 if it set none.
     pub fn run(
         &self,
         engine: Engine,
         fuel: u64,
         ui: Box<dyn UiHost + Send>,
         clipboard: Option<Box<dyn ClipboardHost>>,
-    ) -> Result<(), String> {
+    ) -> Result<u8, String> {
         let mut host = match &self.fs_root {
             Some(root) => OsHost::with_fs_root(root),
             None => OsHost::new(),
@@ -442,7 +445,9 @@ impl App {
         let mut args = Vec::with_capacity(params.len());
         for ty in params {
             match ty {
-                Type::Cap(ResourceId::Window) => args.push(HostArg::Cap(ResourceId::Window)),
+                Type::Cap(res @ (ResourceId::Window | ResourceId::Exit)) => {
+                    args.push(HostArg::Cap(res.clone()));
+                }
                 Type::Cap(ResourceId::Net) if self.net.is_some() => {
                     args.push(HostArg::Cap(ResourceId::Net));
                 }
@@ -486,7 +491,7 @@ impl App {
                     .map_err(|e| e.to_string())?;
             }
         }
-        Ok(())
+        Ok(host.exit_code())
     }
 }
 
@@ -579,7 +584,7 @@ fn check_grants(
         ..
     } = granted;
     let net = net.is_some();
-    let policy = "binaric-ui grants (cap window), plus (cap net), (cap dns), (cap sched), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args) when those flags are passed";
+    let policy = "binaric-ui grants (cap window) and (cap exit), plus (cap net), (cap dns), (cap sched), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args) when those flags are passed";
     // Names the flag that would have granted what was refused.
     let hint = |refused: &[&str]| {
         let flags: Vec<&str> = [
@@ -599,6 +604,7 @@ fn check_grants(
     };
     let allowed = |cap: &str| {
         cap == "window"
+            || cap == "exit"
             || (net && cap == "net")
             || (dns && cap == "dns")
             || (sched && cap == "sched")
@@ -623,8 +629,10 @@ fn check_grants(
         ));
     }
     let has_crypto_cap = entry_caps.iter().any(|c| crypto_cap(c));
-    // `mono_now_ns` is a `clock` effect and `args_*` an `io` one; neither reaches anything
-    // else without a capability the shell does not grant.
+    // `mono_now_ns` is a `clock` effect, `args_*` and `exit_set` are `io` ones; none reaches
+    // anything else without a capability the shell does not grant (stdin, stdout and stderr
+    // were refused above).
+    let exit = entry_caps.iter().any(|c| c == "exit");
     let extra_effects: Vec<&str> = effect_names(effects)
         .into_iter()
         .filter(|name| {
@@ -635,7 +643,7 @@ fn check_grants(
                 && !(clipboard && *name == "clipboard")
                 && !(trust && *name == "trust")
                 && !(mono && *name == "clock")
-                && !(argv && *name == "io")
+                && !((argv || exit) && *name == "io")
                 && !(*name == "crypto" && !has_crypto_cap)
         })
         .collect();
@@ -666,8 +674,9 @@ fn check_grants(
     let trusts = count(ResourceId::Trust);
     let monos = count(ResourceId::Mono);
     let argses = count(ResourceId::Args);
+    let exits = count(ResourceId::Exit);
     let counts = [
-        windows, nets, dnses, scheds, roots, clips, trusts, monos, argses,
+        windows, nets, dnses, scheds, roots, clips, trusts, monos, argses, exits,
     ];
     let ok_shape = counts.iter().all(|n| *n <= 1)
         && args.len() == counts.iter().sum::<usize>()
@@ -681,7 +690,7 @@ fn check_grants(
         && (argses == 0 || argv);
     if !ok_shape {
         return Err(format!(
-            "not a UI app: the entry may take (cap window), (cap net), (cap dns), (cap sched), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args), it takes {} argument(s)",
+            "not a UI app: the entry may take (cap window), (cap exit), (cap net), (cap dns), (cap sched), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args), it takes {} argument(s)",
             args.len()
         ));
     }

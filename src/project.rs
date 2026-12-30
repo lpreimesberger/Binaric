@@ -787,15 +787,15 @@ fn run_one_test(
     let has_args_cap = arg_types
         .iter()
         .any(|ty| matches!(ty, Type::Cap(ResourceId::Args)));
-    let has_other_cap = arg_types
-        .iter()
-        .any(|ty| matches!(ty, Type::Cap(res) if *res != ResourceId::Args));
+    let has_other_cap = arg_types.iter().any(
+        |ty| matches!(ty, Type::Cap(res) if !matches!(res, ResourceId::Args | ResourceId::Exit)),
+    );
 
     let (host_args, prog_args): (Vec<HostArg>, Vec<Vec<u8>>) = match test.cli_args {
         Some(ref cli_args) => {
             if has_other_cap {
                 return Err(
-                    "capability arguments other than (cap args) are not grantable in project tests (schema_version 1 default-deny)"
+                    "capability arguments other than (cap args) and (cap exit) are not grantable in project tests (schema_version 1 default-deny)"
                         .to_string(),
                 );
             }
@@ -820,7 +820,9 @@ fn run_one_test(
             let mut cursor = 0usize;
             for ty in &arg_types {
                 match ty {
-                    Type::Cap(ResourceId::Args) => built.push(HostArg::Cap(ResourceId::Args)),
+                    Type::Cap(res @ (ResourceId::Args | ResourceId::Exit)) => {
+                        built.push(HostArg::Cap(res.clone()));
+                    }
                     other => {
                         built.push(parse_test_arg(&test.args[cursor], other, cursor)?);
                         cursor += 1;
@@ -831,20 +833,27 @@ fn run_one_test(
             (built, prog_args)
         }
         None => {
-            if test.args.len() != arg_types.len() {
+            // `(cap exit)` reaches nothing outside the program, so it is granted without an entry
+            // in "args".
+            let is_exit = |ty: &Type| matches!(ty, Type::Cap(ResourceId::Exit));
+            let wanted = arg_types.iter().filter(|ty| !is_exit(ty)).count();
+            if test.args.len() != wanted {
                 return Err(format!(
-                    "root '{store_name}' expects {} argument(s) ({arg_types:?}), test declares {}",
-                    arg_types.len(),
+                    "root '{store_name}' expects {wanted} argument(s) ({arg_types:?}), test declares {}",
                     test.args.len()
                 ));
             }
-            let built = test
-                .args
+            let mut declared = test.args.iter().enumerate();
+            let built = arg_types
                 .iter()
-                .zip(arg_types.iter())
-                .enumerate()
-                .map(|(i, (json, ty))| parse_test_arg(json, ty, i))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|ty| {
+                    if is_exit(ty) {
+                        return Ok(HostArg::Cap(ResourceId::Exit));
+                    }
+                    let (i, json) = declared.next().expect("counted above");
+                    parse_test_arg(json, ty, i)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             (built, Vec::new())
         }
     };

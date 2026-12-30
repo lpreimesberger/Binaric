@@ -1200,8 +1200,8 @@ fn lan_and_cidr_policies_are_named_as_given() {
 }
 
 // The scanner: the connect statement its workers run and the policy it is run under.
-const SCAN_CONNECT: &str = "(bedrock net_scoped_connect %scoped %host %port)";
-const SCAN_NET_POLICY: &str = "host:127.0.0.1;ports:1-65535";
+const SCAN_CONNECT: &str = "(bedrock net_scoped_connect_timeout %scoped %host %port %timeout)";
+const SCAN_NET_POLICY: &str = "cidr:127.0.0.0/8";
 
 /// Connects to `%port` once, within its own scoped cap, and sends `%id`, or 0 on failure.
 fn scan_worker() -> String {
@@ -1361,6 +1361,7 @@ fn spawned_workers_scan_loopback_and_the_hit_is_drawn() {
         assert_eq!(squares(engine, SCAN_NET_POLICY), [GREY, RED, GREY]);
         // The tasks inherit the policy: with another host granted, nothing is reached.
         assert_eq!(squares(engine, "host:192.0.2.1"), [GREY, GREY, GREY]);
+        assert_eq!(squares(engine, "cidr:10.0.0.0/8"), [GREY, GREY, GREY]);
     }
     drop(listener);
     for engine in ["birc", "interp"] {

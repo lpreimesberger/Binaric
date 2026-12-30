@@ -183,6 +183,7 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
   [--allow-clipboard] [--clipboard <text>]
   [--allow-trust] [--trust-dir <dir>]
   [--allow-mono] [--allow-args]
+  [--allow-net <policy|any>] [--allow-dns] [--allow-sched]
   [--fullscreen | --allow-fullscreen]
   [-- <app args>...]
 ```
@@ -200,14 +201,27 @@ any refusal or error.
   which carries no signature.
 * The shell grants `(cap window)` and nothing else unless `--fs-root <dir>`,
   `--allow-clipboard`, `--allow-trust` / `--trust-dir`, `--allow-mono` (`(cap mono)`, the
-  monotonic clock) or `--allow-args` (`(cap args)`: the arguments after `--`; without the flag
-  arguments after `--` are refused) is passed. Before anything runs it
+  monotonic clock), `--allow-args` (`(cap args)`: the arguments after `--`; without the flag
+  arguments after `--` are refused) or a network or scheduler flag (below) is passed. Before
+  anything runs it
   refuses, by name, any other entry capability. Effect `crypto` is allowed when the entry
   declares no crypto capability (`key_rng`, `keystore`, or `key:*`): the reachable ops are
   keyless hashes and public-key verifiers. Crypto capabilities stay refused. Effects other
   than `ui`, keyless `crypto`, and `fs` / `clipboard` / `trust` / `clock` (with
-  `--allow-mono`) / `io` (with `--allow-args`) when that grant is present are refused. The entry may take any subset of the granted caps, in any order, and no
-  value arguments.
+  `--allow-mono`) / `io` (with `--allow-args`) / `net` (with `--allow-net` or `--allow-dns`) /
+  `sched` (with `--allow-sched`) when that grant is present are refused. The entry may take any
+  subset of the granted caps, in any order, and no value arguments.
+* **Network and scheduler**, for `run` and `pack`, all denied by default:
+  * `--allow-net <policy|any>` grants `(cap net)` and effect `net`. A policy limits what the app
+    reaches, in the runtime's network policy grammar (`host:<name>;ports:<lo>-<hi>`,
+    `cidr:<ip>/<prefix>` or `lan`, the last two with an optional `;ports:...`); `any` does not
+    limit it. The text may hold only ASCII letters, digits and `. - _ : ; / , *`, at most 128
+    characters, with no spaces; any other text, or one that does not parse, is an error.
+  * `--allow-dns` grants `(cap dns)` and effect `net`, never `(cap net)`.
+  * `--allow-sched` grants `(cap sched)` and effect `sched`: `spawn` and channels. Spawned
+    tasks inherit the network policy; the window stays with whoever holds `(cap window)`. The
+    app returns only when its tasks have finished, so a task still busy 5 seconds after the
+    window closes ends the process with an error.
 * **Capability banner.** Built from the verified effects and entry capabilities and printed to
   stderr before the window opens:
 
@@ -218,6 +232,15 @@ any refusal or error.
   While the app runs, the title bar, which frames cannot paint, starts with
   `[binaric-ui caps=window]`. A program title follows it, without control characters and cut to
   200 characters.
+
+  With a network or scheduler grant both name it, after `window` in the order `net`, `dns`,
+  `sched`, then the others. A limited network grant shows the policy as it was given, an
+  unlimited one plain `net`:
+
+  ```
+  [binaric-ui] effects=[net sched ui] caps=[window net(lan) sched] (no fs, no env, no proc)
+  [binaric-ui caps=window net(lan) sched mono] IP Scanner
+  ```
 
 ### Threads
 

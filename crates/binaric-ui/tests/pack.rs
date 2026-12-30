@@ -719,3 +719,133 @@ fn help_flags_after_double_dash_reach_the_packed_app() {
         assert_eq!(px.iter().position(|p| *p == 0xff0000), Some(11), "{flag}");
     }
 }
+
+/// Takes the network and the scheduler, presents and returns.
+const NET_SCHED_APP: &str = r#"(program [ui net sched] ((%w (cap window)) (%n (cap net)) (%s (cap sched))) -> ((cap window) (cap net) (cap sched))
+  ((%w1 %ok %err) (bedrock ui_present %w #x"42554931"))
+  (results %w1 %n %s))"#;
+
+const PACK_NET_POLICY: &str = "lan";
+
+#[test]
+fn net_dns_and_sched_grants_are_packed_and_enforced() {
+    let dir = Dir::new("netpack");
+    dir.bundle("net.bnr", NET_SCHED_APP);
+    let no = ["pack", "net.bnr", "-o", "no"];
+    let refused = |flags: &[&str], why: &str| {
+        let mut args = no.to_vec();
+        args.extend_from_slice(flags);
+        fails(&tool(&dir, &args), why);
+    };
+    refused(&[], "requires (cap net), (cap sched)");
+    refused(&[], "(pass --allow-net <policy|any>, --allow-sched)");
+    refused(&["--allow-sched"], "requires (cap net)");
+    refused(&["--allow-sched", "--allow-dns"], "requires (cap net)");
+    refused(&["--allow-net", "any"], "requires (cap sched)");
+    for bad in ["nonsense", "host:x)", "host:a b", ""] {
+        refused(
+            &["--allow-sched", "--allow-net", bad],
+            "invalid --allow-net policy",
+        );
+    }
+    refused(&["--allow-net"], "--allow-net requires a value");
+    assert!(!dir.path("no").exists());
+
+    let app = pack(
+        &dir,
+        "net.bnr",
+        "net",
+        &[
+            "--allow-net",
+            PACK_NET_POLICY,
+            "--allow-sched",
+            "--allow-dns",
+        ],
+    );
+    let named = format!("window net({PACK_NET_POLICY}) dns sched");
+    let o = ok(exec(&app, &dir, &["--screenshot", "out.png"], &[]));
+    assert!(
+        stderr(&o).contains(&format!("grants=[{named}]")),
+        "{}",
+        stderr(&o)
+    );
+    assert!(
+        stderr(&o).contains(&format!("caps=[window net({PACK_NET_POLICY}) sched]")),
+        "{}",
+        stderr(&o)
+    );
+    let info = ok(exec(&app, &dir, &["--info"], &[]));
+    assert!(String::from_utf8_lossy(&info.stdout).contains(&format!("grants: {named}\n")));
+    for flags in [
+        &["--allow-net", "any"][..],
+        &["--allow-dns"],
+        &["--allow-sched"],
+    ] {
+        fails(
+            &exec(&app, &dir, flags, &[]),
+            "grants are fixed when it is packed",
+        );
+    }
+}
+
+#[test]
+fn a_manifest_cannot_widen_or_forge_the_net_grant() {
+    let dir = Dir::new("netmanifest");
+    dir.bundle("net.bnr", NET_SCHED_APP);
+    let policy = "host:127.0.0.1;ports:80-80";
+    let app = pack(
+        &dir,
+        "net.bnr",
+        "net",
+        &["--allow-net", policy, "--allow-sched"],
+    );
+    let o = ok(exec(&app, &dir, &["--screenshot", "out.png"], &[]));
+    assert!(
+        stderr(&o).contains(&format!("grants=[window net({policy}) sched]")),
+        "{}",
+        stderr(&o)
+    );
+    let image = fs::read(&app).unwrap();
+    // Same-length edits of the manifest, resealed so that only the edit itself is judged.
+    let edited = |from: &str, to: &str| {
+        assert_eq!(from.len(), to.len());
+        let mut image = image.clone();
+        let (offset, len) = payload_range(&image);
+        let at = offset
+            + image[offset..offset + len]
+                .windows(from.len())
+                .position(|w| w == from.as_bytes())
+                .unwrap_or_else(|| panic!("no {from} in the manifest"));
+        image[at..at + to.len()].copy_from_slice(to.as_bytes());
+        reseal(&mut image);
+        let path = dir.path("edited");
+        write_exe(&path, &image);
+        exec(&path, &dir, &["--screenshot", "no.png"], &[])
+    };
+    for bad in [
+        "nonsense-nonsense-nonsense",
+        "host:127.0.0.1]ports:80-80",
+        "host:127.0.0.1)ports:80-80",
+        "host:127.0.0.1 ports:80-80",
+    ] {
+        fails(&edited(policy, bad), "invalid manifest field 'allow_net'");
+    }
+    fails(
+        &edited(&format!("\"{policy}\""), &format!("{:<28}", "false")),
+        "invalid manifest field 'allow_net'",
+    );
+    // A manifest that does not mention a grant, as older ones do not, denies it.
+    fails(
+        &edited("\"allow_net\"", "\"allow_nex\""),
+        "requires (cap net)",
+    );
+    fails(
+        &edited("\"allow_sched\"", "\"allow_schex\""),
+        "requires (cap sched)",
+    );
+    fails(
+        &edited("\"allow_sched\":true", "\"allow_sched\":null"),
+        "invalid manifest field 'allow_sched'",
+    );
+    assert!(!dir.path("no.png").exists());
+}

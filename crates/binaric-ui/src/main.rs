@@ -6,7 +6,7 @@ use std::process;
 
 use binaric_ui::app::{
     load_trust_ring, parse_fuel, parse_side, read_script, App, Engine, Fullscreen, Launch,
-    LoadOptions, Offer,
+    LoadOptions, NetGrant, Offer,
 };
 use binaric_ui::pack;
 
@@ -38,10 +38,13 @@ options:
   --trust-dir <dir>        Grant (cap trust) loaded from this directory (implies --allow-trust)
   --allow-mono             Grant (cap mono); with --screenshot the clock is scripted (delay_ms)
   --allow-args             Grant (cap args): the arguments after --
+  --allow-net <policy|any> Grant (cap net), limited to a host:, cidr: or lan policy, or 'any'
+  --allow-dns              Grant (cap dns): name lookup
+  --allow-sched            Grant (cap sched): spawn and channels
   --fullscreen             Start fullscreen and let the app switch (not with --screenshot)
   --allow-fullscreen       Start windowed and let the app switch to fullscreen
 
-The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard). --allow-trust or --trust-dir grants (cap trust). --allow-mono grants (cap mono). --allow-args grants (cap args). Keyless crypto (hashes and signature verify) needs no extra flag. Alt+F11 or Super+Escape always leaves fullscreen.";
+The app is granted (cap window). --fs-root also grants (cap fs_root). --allow-clipboard grants (cap clipboard). --allow-trust or --trust-dir grants (cap trust). --allow-mono grants (cap mono). --allow-args grants (cap args). --allow-net grants (cap net), --allow-dns grants (cap dns) and --allow-sched grants (cap sched). Keyless crypto (hashes and signature verify) needs no extra flag. Alt+F11 or Super+Escape always leaves fullscreen.";
 
 struct RunArgs {
     app: PathBuf,
@@ -62,6 +65,9 @@ struct RunArgs {
     frames: Option<PathBuf>,
     allow_mono: bool,
     allow_args: bool,
+    allow_net: Option<NetGrant>,
+    allow_dns: bool,
+    allow_sched: bool,
     advisories: Option<PathBuf>,
     use_advisory_cache: bool,
     offline: bool,
@@ -135,6 +141,9 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
         frames: None,
         allow_mono: false,
         allow_args: false,
+        allow_net: None,
+        allow_dns: false,
+        allow_sched: false,
         advisories: None,
         use_advisory_cache: false,
         offline: false,
@@ -173,6 +182,14 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             out.allow_args = true;
             continue;
         }
+        if flag == "--allow-dns" {
+            out.allow_dns = true;
+            continue;
+        }
+        if flag == "--allow-sched" {
+            out.allow_sched = true;
+            continue;
+        }
         if flag == "--use-advisory-cache" {
             out.use_advisory_cache = true;
             continue;
@@ -204,6 +221,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
                 | "--screenshot"
                 | "--events"
                 | "--fs-root"
+                | "--allow-net"
                 | "--clipboard"
                 | "--trust-dir"
                 | "--advisories"
@@ -231,6 +249,7 @@ fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
             "--screenshot" => out.screenshot = Some(PathBuf::from(value)),
             "--events" => out.events = Some(PathBuf::from(value)),
             "--fs-root" => out.fs_root = Some(PathBuf::from(value)),
+            "--allow-net" => out.allow_net = Some(NetGrant::parse(text()?)?),
             "--clipboard" => out.clipboard = Some(text()?.to_string()),
             "--trace" => out.trace = Some(PathBuf::from(value)),
             "--frames" => out.frames = Some(PathBuf::from(value)),
@@ -290,6 +309,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         &args.app,
         &args.load,
         Offer {
+            net: args.allow_net,
+            dns: args.allow_dns,
+            sched: args.allow_sched,
             fs_root: args.fs_root.clone(),
             clipboard: args.allow_clipboard,
             trust,

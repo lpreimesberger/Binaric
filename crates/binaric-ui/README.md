@@ -4,8 +4,10 @@ The window shell for Binaric display-list UI apps. An app gets one linear capabi
 `(cap window)`: it can draw into its window, keep retained images, and read that window's
 events. Clipboard access is a separate capability, granted only with `--allow-clipboard`. Keyless crypto needs no flag. The read-only trust keyring is granted with `--allow-trust` or `--trust-dir`.
 Filesystem access is granted only with `binaric-ui run --fs-root <dir>` (or a packed app's
-`--fs-policy`), network, environment and process access never, and an app that asks for any
-other cap is refused.
+`--fs-policy`). The network is granted only with `--allow-net <policy|any>` (`(cap net)`, limited
+to the policy) or `--allow-dns` (`(cap dns)`), and tasks and channels only with `--allow-sched`;
+the title bar names each, as in `caps=window net(lan) sched`. Environment and process access are
+never granted, and an app that asks for any other cap is refused.
 
 ```
 binaric-ui run app.sexpr
@@ -35,7 +37,7 @@ license and a manifest. The result runs without Binaric installed (on the host p
 packed on, with that platform's usual system libraries). Only `.bnr` bundles can be packed.
 
 Grants are fixed by the pack flags: `--allow-clipboard`, `--allow-trust`, `--allow-mono`,
-`--allow-args`, `--fullscreen` or `--allow-fullscreen`, and `--fs-policy`. `pack` loads the app under exactly those grants, so an
+`--allow-args`, `--allow-net <policy|any>`, `--allow-dns`, `--allow-sched`, `--fullscreen` or `--allow-fullscreen`, and `--fs-policy`. `pack` loads the app under exactly those grants, so an
 app that needs more is refused then. The other pack flags are `--root`, `--title`, `--width`,
 `--height`, `--engine`, `--fuel`, `--trust` and `--require-signed`.
 

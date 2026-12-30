@@ -2,7 +2,9 @@
 //! bundle decoding and trust (`Bundle::enforce_trust`) for `.bnr`, parse and check for
 //! `.sexpr`. This module adds the shell's grant policy: `(cap window)`, plus `(cap fs_root)`
 //! with `--fs-root`, `(cap clipboard)` with `--allow-clipboard`, `(cap trust)` with
-//! `--allow-trust`, `(cap mono)` with `--allow-mono` and `(cap args)` with `--allow-args`.
+//! `--allow-trust`, `(cap mono)` with `--allow-mono`, `(cap args)` with `--allow-args`,
+//! `(cap net)` with `--allow-net`, `(cap dns)` with `--allow-dns` and `(cap sched)` with
+//! `--allow-sched`.
 //! Keyless `crypto` (hashes and public-key verify) is allowed; crypto caps are not.
 
 use std::path::{Path, PathBuf};
@@ -12,7 +14,9 @@ use binaric::bundle::{
 };
 use binaric::bytecode::{compile_to_bytecode, vm_exec};
 use binaric::hash::{canonicalize_and_hash, CommittedProgram, HashError};
-use binaric::interp::{exec_with_resolver, EmptyResolver, HostArg, InterpError, SubgraphResolver};
+use binaric::interp::{
+    exec_with_resolver, EmptyResolver, HostArg, InterpError, NetPolicy, SubgraphResolver,
+};
 use binaric::ir::{EffectMask, ResourceId, SubgraphHash, Type};
 use binaric::os_host::OsHost;
 use binaric::sexpr::{parse_program_with_debug_info, CallTargetResolver};
@@ -66,9 +70,70 @@ pub enum Fullscreen {
     Start,
 }
 
+/// Longest `--allow-net` policy, so that the notice stays readable.
+const MAX_NET_POLICY: usize = 128;
+
+/// `--allow-net <policy|any>`. Built only by [`NetGrant::parse`], so its text is safe to show
+/// inside the notice's `net(...)`.
+#[derive(Debug, Clone)]
+pub struct NetGrant {
+    text: String,
+    /// `None`: `any`, no restriction.
+    policy: Option<NetPolicy>,
+}
+
+impl NetGrant {
+    /// `any`, or a policy [`NetPolicy::parse`] accepts, made of characters that cannot close or
+    /// imitate the notice around it.
+    pub fn parse(raw: &str) -> Result<NetGrant, String> {
+        let invalid = |why: &str| {
+            let shown: String = raw.chars().take(MAX_NET_POLICY).collect();
+            format!(
+                "invalid --allow-net policy '{}': {why}",
+                shown.escape_default()
+            )
+        };
+        let plain = |c: char| c.is_ascii_alphanumeric() || ".-_:;/,*".contains(c);
+        if raw.len() > MAX_NET_POLICY || !raw.chars().all(plain) {
+            return Err(invalid(&format!(
+                "only ASCII letters, digits and . - _ : ; / , * are accepted, at most {MAX_NET_POLICY} characters"
+            )));
+        }
+        let policy = if raw == "any" {
+            None
+        } else {
+            Some(NetPolicy::parse(raw.as_bytes()).map_err(|_| {
+                invalid("expected 'any' or a policy such as 'host:<name>;ports:<lo>-<hi>'")
+            })?)
+        };
+        Ok(NetGrant {
+            text: raw.to_string(),
+            policy,
+        })
+    }
+
+    /// The policy as it was given.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// How the notice names a network grant: `net`, or `net(<policy>)` when restricted.
+pub(crate) fn net_label(text: &str) -> String {
+    if text == "any" {
+        "net".to_string()
+    } else {
+        format!("net({text})")
+    }
+}
+
 /// What the shell granted beyond the window, as the title bar names it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grants {
+    /// The `--allow-net` text ([`NetGrant::text`]).
+    pub net: Option<String>,
+    pub dns: bool,
+    pub sched: bool,
     pub fs_root: bool,
     pub clipboard: bool,
     pub trust: bool,
@@ -80,6 +145,12 @@ pub struct Grants {
 /// The capabilities a launch offers beyond `(cap window)`. An app may take any subset.
 #[derive(Debug, Clone, Default)]
 pub struct Offer {
+    /// `--allow-net`: `(cap net)`, restricted to this policy.
+    pub net: Option<NetGrant>,
+    /// `--allow-dns`: `(cap dns)`.
+    pub dns: bool,
+    /// `--allow-sched`: `(cap sched)`, tasks and channels.
+    pub sched: bool,
     /// `--fs-root`: `(cap fs_root)` rooted here.
     pub fs_root: Option<PathBuf>,
     /// `--allow-clipboard`: `(cap clipboard)`.
@@ -125,6 +196,12 @@ pub struct App {
     resolver: Resolver,
     effects: EffectMask,
     entry_caps: Vec<String>,
+    /// `--allow-net` granted `(cap net)`.
+    net: Option<NetGrant>,
+    /// `--allow-dns` granted `(cap dns)`.
+    dns: bool,
+    /// `--allow-sched` granted `(cap sched)`.
+    sched: bool,
     /// Present only when `--fs-root` granted `(cap fs_root)`.
     fs_root: Option<PathBuf>,
     /// `--allow-clipboard` granted `(cap clipboard)`.
@@ -173,6 +250,9 @@ impl App {
     fn grant((program, resolver, imports): Loaded, offer: Offer) -> Result<App, String> {
         let effects = imports.effects.union(program.program.declared_effects);
         let granted = Grants {
+            net: offer.net.as_ref().map(|n| n.text().to_string()),
+            dns: offer.dns,
+            sched: offer.sched,
             fs_root: offer.fs_root.is_some(),
             clipboard: offer.clipboard,
             trust: offer.trust.is_some(),
@@ -186,6 +266,9 @@ impl App {
             resolver,
             effects,
             entry_caps: imports.entry_caps,
+            net: offer.net,
+            dns: offer.dns,
+            sched: offer.sched,
             fs_root: offer.fs_root,
             clipboard: offer.clipboard,
             trust: offer.trust,
@@ -233,6 +316,9 @@ impl App {
 
     pub fn grants(&self) -> Grants {
         Grants {
+            net: self.net.as_ref().map(|n| n.text().to_string()),
+            dns: self.dns,
+            sched: self.sched,
             fs_root: self.fs_root.is_some(),
             clipboard: self.clipboard,
             trust: self.trust.is_some(),
@@ -255,9 +341,26 @@ impl App {
         .filter(|(mask, _)| !self.effects.contains(*mask))
         .map(|(_, name)| format!("no {name}"))
         .collect();
-        let mut caps = self.entry_caps.join(" ");
+        let grants = self.grants();
+        let mut names = self.entry_caps.clone();
+        // With a network or scheduler grant, those caps follow the window, in a fixed order.
+        if grants.net.is_some() || grants.dns || grants.sched {
+            names.sort_by_key(|cap| match cap.as_str() {
+                "window" => 0,
+                "net" => 1,
+                "dns" => 2,
+                "sched" => 3,
+                _ => 4,
+            });
+        }
+        if let Some(text) = &grants.net {
+            for cap in names.iter_mut().filter(|c| *c == "net") {
+                *cap = net_label(text);
+            }
+        }
+        let mut caps = names.join(" ");
         let mut exit = String::new();
-        if self.grants().fullscreen {
+        if grants.fullscreen {
             caps.push_str(" fullscreen");
             exit = format!("\n[binaric-ui] fullscreen: {EXIT_CHORDS} always returns to the window");
         }
@@ -319,6 +422,7 @@ impl App {
             None => OsHost::new(),
         }
         .with_ui(ui);
+        host.root_net_policy = self.net.as_ref().and_then(|n| n.policy.clone());
         if let Some(clip) = clipboard {
             host = host.with_clipboard(clip);
         }
@@ -339,6 +443,15 @@ impl App {
         for ty in params {
             match ty {
                 Type::Cap(ResourceId::Window) => args.push(HostArg::Cap(ResourceId::Window)),
+                Type::Cap(ResourceId::Net) if self.net.is_some() => {
+                    args.push(HostArg::Cap(ResourceId::Net));
+                }
+                Type::Cap(ResourceId::Dns) if self.dns => {
+                    args.push(HostArg::Cap(ResourceId::Dns));
+                }
+                Type::Cap(ResourceId::Sched) if self.sched => {
+                    args.push(HostArg::Cap(ResourceId::Sched));
+                }
                 Type::Cap(ResourceId::FsRoot) if self.fs_root.is_some() => {
                     args.push(HostArg::Cap(ResourceId::FsRoot));
                 }
@@ -455,6 +568,9 @@ fn check_grants(
     granted: Grants,
 ) -> Result<(), String> {
     let Grants {
+        net,
+        dns,
+        sched,
         fs_root,
         clipboard,
         trust,
@@ -462,9 +578,30 @@ fn check_grants(
         args: argv,
         ..
     } = granted;
-    let policy = "binaric-ui grants (cap window), plus (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args) when those flags are passed";
+    let net = net.is_some();
+    let policy = "binaric-ui grants (cap window), plus (cap net), (cap dns), (cap sched), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args) when those flags are passed";
+    // Names the flag that would have granted what was refused.
+    let hint = |refused: &[&str]| {
+        let flags: Vec<&str> = [
+            ("net", "--allow-net <policy|any>"),
+            ("dns", "--allow-dns"),
+            ("sched", "--allow-sched"),
+        ]
+        .iter()
+        .filter(|(name, _)| refused.contains(name))
+        .map(|(_, flag)| *flag)
+        .collect();
+        if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" (pass {})", flags.join(", "))
+        }
+    };
     let allowed = |cap: &str| {
         cap == "window"
+            || (net && cap == "net")
+            || (dns && cap == "dns")
+            || (sched && cap == "sched")
             || (fs_root && cap == "fs_root")
             || (clipboard && cap == "clipboard")
             || (trust && cap == "trust")
@@ -472,15 +609,17 @@ fn check_grants(
             || (argv && cap == "args")
     };
     let crypto_cap = |cap: &str| cap == "key_rng" || cap == "keystore" || cap.starts_with("key:");
-    let extra_caps: Vec<String> = entry_caps
+    let extra_caps: Vec<&str> = entry_caps
         .iter()
+        .map(String::as_str)
         .filter(|c| !allowed(c))
-        .map(|c| format!("(cap {c})"))
         .collect();
     if !extra_caps.is_empty() {
+        let named: Vec<String> = extra_caps.iter().map(|c| format!("(cap {c})")).collect();
         return Err(format!(
-            "permission denied: this app requires {}; {policy}",
-            extra_caps.join(", ")
+            "permission denied: this app requires {}; {policy}{}",
+            named.join(", "),
+            hint(&extra_caps)
         ));
     }
     let has_crypto_cap = entry_caps.iter().any(|c| crypto_cap(c));
@@ -490,6 +629,8 @@ fn check_grants(
         .into_iter()
         .filter(|name| {
             *name != "ui"
+                && !((net || dns) && *name == "net")
+                && !(sched && *name == "sched")
                 && !(fs_root && *name == "fs")
                 && !(clipboard && *name == "clipboard")
                 && !(trust && *name == "trust")
@@ -500,8 +641,9 @@ fn check_grants(
         .collect();
     if !extra_effects.is_empty() {
         return Err(format!(
-            "permission denied: this app declares effect(s) {}; {policy}",
-            extra_effects.join(", ")
+            "permission denied: this app declares effect(s) {}; {policy}{}",
+            extra_effects.join(", "),
+            hint(&extra_effects)
         ));
     }
     let args = &program
@@ -516,15 +658,22 @@ fn check_grants(
             .count()
     };
     let windows = count(ResourceId::Window);
+    let nets = count(ResourceId::Net);
+    let dnses = count(ResourceId::Dns);
+    let scheds = count(ResourceId::Sched);
     let roots = count(ResourceId::FsRoot);
     let clips = count(ResourceId::Clipboard);
     let trusts = count(ResourceId::Trust);
     let monos = count(ResourceId::Mono);
     let argses = count(ResourceId::Args);
-    let ok_shape = [windows, roots, clips, trusts, monos, argses]
-        .iter()
-        .all(|n| *n <= 1)
-        && args.len() == windows + roots + clips + trusts + monos + argses
+    let counts = [
+        windows, nets, dnses, scheds, roots, clips, trusts, monos, argses,
+    ];
+    let ok_shape = counts.iter().all(|n| *n <= 1)
+        && args.len() == counts.iter().sum::<usize>()
+        && (nets == 0 || net)
+        && (dnses == 0 || dns)
+        && (scheds == 0 || sched)
         && (roots == 0 || fs_root)
         && (clips == 0 || clipboard)
         && (trusts == 0 || trust)
@@ -532,7 +681,7 @@ fn check_grants(
         && (argses == 0 || argv);
     if !ok_shape {
         return Err(format!(
-            "not a UI app: the entry may take (cap window), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args), it takes {} argument(s)",
+            "not a UI app: the entry may take (cap window), (cap net), (cap dns), (cap sched), (cap fs_root), (cap clipboard), (cap trust), (cap mono) and (cap args), it takes {} argument(s)",
             args.len()
         ));
     }

@@ -21,6 +21,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Packaging is otherwise only exercised at release time.
+      - name: Check packaging files (MSIX manifest, Linux MIME/desktop, nfpm paths)
+        run: python3 packaging/test_packaging.py
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

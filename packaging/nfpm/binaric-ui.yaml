@@ -11,6 +11,11 @@ description: |
   Links zero system C GUI libraries; X11 and Wayland are loaded dynamically.
 homepage: "https://binariccanon.com"
 license: "MIT OR Apache-2.0"
+# Its triggers register the .bnr MIME type; the shell itself runs without it.
+# The desktop, MIME and icon caches need no maintainer scripts: deb and rpm
+# distros refresh them with file triggers.
+recommends:
+  - shared-mime-info
 
 contents:
   - src: "${STAGE_DIR}/binaric-ui"
@@ -27,5 +32,30 @@ contents:
       mode: 0644
   - src: "LICENSE-APACHE"
     dst: "/usr/share/doc/binaric-ui/LICENSE-APACHE"
+    file_info:
+      mode: 0644
+  # .bnr double-click: `binaric-ui open <file>`.
+  - src: "packaging/linux/binaric-ui.desktop"
+    dst: "/usr/share/applications/binaric-ui.desktop"
+    file_info:
+      mode: 0644
+  - src: "packaging/linux/binaric-ui.xml"
+    dst: "/usr/share/mime/packages/binaric-ui.xml"
+    file_info:
+      mode: 0644
+  - src: "assets/logo/binaric-icon.svg"
+    dst: "/usr/share/icons/hicolor/scalable/apps/binaric-ui.svg"
+    file_info:
+      mode: 0644
+  - src: "assets/logo/binaric-icon.svg"
+    dst: "/usr/share/icons/hicolor/scalable/mimetypes/application-x-binaric-bundle.svg"
+    file_info:
+      mode: 0644
+  - src: "assets/logo/binaric-icon-256.png"
+    dst: "/usr/share/icons/hicolor/256x256/apps/binaric-ui.png"
+    file_info:
+      mode: 0644
+  - src: "assets/logo/binaric-icon-256.png"
+    dst: "/usr/share/icons/hicolor/256x256/mimetypes/application-x-binaric-bundle.png"
     file_info:
       mode: 0644

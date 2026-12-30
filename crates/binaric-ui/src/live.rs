@@ -446,13 +446,13 @@ pub fn scroll_delta(delta: MouseScrollDelta, scale: f64) -> (i64, i64) {
     ((-x * 10.0).round() as i64, (-y * 10.0).round() as i64)
 }
 
-struct Surface {
-    window: Arc<Window>,
+pub(crate) struct Surface {
+    pub(crate) window: Arc<Window>,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
 }
 
 impl Surface {
-    fn open(
+    pub(crate) fn open(
         event_loop: &ActiveEventLoop,
         title: &str,
         size: (u32, u32),
@@ -485,7 +485,7 @@ impl Surface {
     }
 
     /// `(logical width, logical height, scale x 1000)`.
-    fn size(&self) -> (i64, i64, i64) {
+    pub(crate) fn size(&self) -> (i64, i64, i64) {
         let scale = self.window.scale_factor();
         let logical = self.window.inner_size().to_logical::<f64>(scale);
         (
@@ -495,7 +495,7 @@ impl Surface {
         )
     }
 
-    fn draw(
+    pub(crate) fn draw(
         &mut self,
         renderer: &mut Renderer,
         frame: &[Cmd],

@@ -250,7 +250,10 @@ jobs:
       - name: Build and upload `binaric-ui` (display-list UI window shell)
         uses: taiki-e/upload-rust-binary-action@v1
         with:
-          bin: binaric-ui
+          # binaric-launcher (the .bnr double-click target) ships only for Windows, in the
+          # same zip. With two bins the action needs an explicit archive name.
+          bin: ${{ contains(matrix.target, 'windows') && 'binaric-ui,binaric-launcher' || 'binaric-ui' }}
+          archive: binaric-ui-$target
           package: binaric-ui
           target: ${{ matrix.target }}
           # The binary embeds DejaVu subsets, whose license must travel with every copy.
@@ -264,8 +267,9 @@ jobs:
   #
   # Repackages the Windows release zips (x64 + arm64) into one unsigned
   # `.msixbundle` holding binaric, binaric-runtime and binaric-ui, exposed on
-  # PATH via app execution aliases (manifest: packaging/msix/). The Store
-  # re-signs it with Microsoft's certificate, so no code-signing cert is needed.
+  # PATH via app execution aliases, plus binaric-launcher as the .bnr handler
+  # (manifest: packaging/msix/). The Store re-signs it with Microsoft's
+  # certificate, so no code-signing cert is needed.
   # The bundle is attached to the GitHub Release (it cannot be sideloaded
   # unsigned; it is the Store upload artifact).
   #

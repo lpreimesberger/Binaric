@@ -58,6 +58,8 @@ jobs:
               python -m zipfile -e "zips/${pkg}-${target}.zip" "$stage"
               test -f "$stage/${pkg}.exe"
             done
+            # binaric-launcher.exe comes in the binaric-ui zip; older tags lack it,
+            # and render.py then leaves it out of the manifest.
             python packaging/msix/render.py --arch "$arch" --version "$PKG_VERSION" --stage "$stage"
           done
           find stage -type f | sort

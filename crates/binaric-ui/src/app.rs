@@ -172,6 +172,8 @@ pub struct LoadOptions {
     /// `.bpub.json` keys a bundle must be signed by.
     pub trust: Vec<PathBuf>,
     pub require_signed: bool,
+    /// Refuse a file with any other BLAKE3 hash. The launcher pins the bytes it showed.
+    pub expect_blake3: Option<String>,
 }
 
 enum Resolver {
@@ -226,6 +228,16 @@ impl App {
     pub fn load_granted(path: &Path, opts: &LoadOptions, offer: Offer) -> Result<App, String> {
         let raw =
             std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        if opts
+            .expect_blake3
+            .as_ref()
+            .is_some_and(|want| *want != binaric::ui::blake3_hex(&raw))
+        {
+            return Err(format!(
+                "'{}' is not the file that was approved: its BLAKE3 hash differs",
+                path.display()
+            ));
+        }
         let loaded = if is_bundle_bytes(&raw) {
             load_bundle(&raw, opts)?
         } else {
@@ -545,6 +557,14 @@ pub fn parse_side(flag: &str, raw: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("invalid {flag} (expected 1..={MAX_CANVAS})"))
 }
 
+/// An `--expect-blake3` value: 64 hex digits.
+pub fn parse_blake3(raw: &str) -> Result<String, String> {
+    if raw.len() != 64 || !raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid --expect-blake3 (expected 64 hex digits)".to_string());
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
 /// A `--fuel` value.
 pub fn parse_fuel(raw: &str) -> Result<u64, String> {
     if matches!(raw, "unlimited" | "none" | "inf") {
@@ -558,12 +578,32 @@ pub fn parse_fuel(raw: &str) -> Result<u64, String> {
     }
 }
 
-fn effect_names(effects: EffectMask) -> Vec<&'static str> {
+pub(crate) fn effect_names(effects: EffectMask) -> Vec<&'static str> {
     EFFECT_NAMES
         .iter()
         .filter(|(mask, _)| effects.contains(*mask))
         .map(|(_, name)| *name)
         .collect()
+}
+
+/// Why no combination of flags lets the shell run this entry; `Ok` if some does.
+pub(crate) fn check_grantable(
+    program: &CommittedProgram,
+    imports: &RootImports,
+) -> Result<(), String> {
+    let all = Grants {
+        net: Some("any".to_string()),
+        dns: true,
+        sched: true,
+        fs_root: true,
+        clipboard: true,
+        trust: true,
+        fullscreen: true,
+        mono: true,
+        args: true,
+    };
+    let effects = imports.effects.union(program.program.declared_effects);
+    check_grants(program, &imports.entry_caps, effects, all)
 }
 
 fn check_grants(

@@ -12,11 +12,17 @@ Binaric Runtime, Binaric UI): makeappx allows one alias per Application, and
 the Store rejects hidden Applications as "headless apps". Launched from Start,
 a tool shows its help and waits for Enter instead of flashing and closing.
 
+It also installs Binaric Launcher (`binaric-launcher.exe`, a GUI-subsystem app
+with no alias) as the handler for `.bnr` files. The exe ships in the
+`binaric-ui` zip; for older tags without it, `render.py` leaves the launcher and
+the association out.
+
 The `runFullTrust` capability triggers a "restricted capability" warning. In
 the submission's capability justification, answer: *Binaric is a desktop
 command-line toolchain (compiler, runtime, UI shell) packaged as MSIX; it runs
 as a full-trust console process launched from a terminal via app execution
-aliases.*
+aliases. It also includes a full-trust desktop window app, Binaric Launcher,
+that opens and runs .bnr files from File Explorer.*
 
 ## One-time setup
 
@@ -49,13 +55,15 @@ Store certification (hours to a couple of days).
 ## Local check
 
 `python3 packaging/msix/render.py --arch x64 --version 0.1.32 --stage /tmp/s`
-renders the manifest and copies the logos (standard library only).
+renders the manifest and copies the logos (standard library only). Put a file
+named `binaric-launcher.exe` in the stage directory first to include the launcher.
+`python3 packaging/test_packaging.py` checks both forms and the Linux files.
 
 ## Logos
 
 `Assets/*.png` are rendered from the master `assets/logo/binaric-icon.svg`:
 
-    for p in StoreLogo:50 Square44x44Logo:44 Square150x150Logo:150; do
+    for p in StoreLogo:50 Square44x44Logo:44 Square150x150Logo:150 BnrFile:256; do
       inkscape assets/logo/binaric-icon.svg -w ${p#*:} -h ${p#*:} -o packaging/msix/Assets/${p%:*}.png
     done
 

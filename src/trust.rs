@@ -115,26 +115,28 @@ pub fn default_trust_dir() -> Result<PathBuf, String> {
             return Ok(PathBuf::from(dir));
         }
     }
+    Ok(default_config_dir()?.join("trust"))
+}
+
+/// Binaric's directory in the platform's per-user configuration directory.
+pub fn default_config_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             if !appdata.is_empty() {
-                return Ok(PathBuf::from(appdata).join("binaric").join("trust"));
+                return Ok(PathBuf::from(appdata).join("binaric"));
             }
         }
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            return Ok(PathBuf::from(xdg).join("binaric").join("trust"));
+            return Ok(PathBuf::from(xdg).join("binaric"));
         }
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .ok_or_else(|| "cannot resolve the trust directory: HOME is unset".to_string())?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("binaric")
-        .join("trust"))
+        .ok_or_else(|| "cannot resolve the configuration directory: HOME is unset".to_string())?;
+    Ok(PathBuf::from(home).join(".config").join("binaric"))
 }
 
 /// Loads `dir`. A missing directory is an error; use [`load_trust_dir_or_empty`] for the

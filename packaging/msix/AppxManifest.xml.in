@@ -4,15 +4,16 @@
   render.py, which fills in the at-sign placeholders. The Store re-signs the
   package with Microsoft's certificate, so the bundle we build is unsigned.
   Each console tool is a visible Application with one app execution alias;
-  see render.py for why.
+  Binaric Launcher is the .bnr file handler. See render.py for why.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
   xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap5 desktop4 rescap">
+  IgnorableNamespaces="uap uap3 uap5 desktop4 rescap">
 
   <Identity
     Name="@IDENTITY_NAME@"

@@ -2055,6 +2055,9 @@ pub enum BedrockId {
     /// v0.25 (wire op 211): font's natural OpenType line metrics in thousandths of a logical pixel:
     /// `(Cap<Window>, I64 font_id, I64 size_64) -> (Cap<Window>, Bool ok, I64 ascent, I64 descent, I64 line_gap, I64 upem, I64 err)`.
     UiFontLineMetrics,
+    /// v0.26 (wire op 212): `conn_set_deadline`, one absolute time limit over every later
+    /// operation on a connection, TLS handshakes included.
+    ConnSetDeadline,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2183,7 +2186,11 @@ pub const V025_BEDROCKS: [BedrockId; 4] = [
     BedrockId::UiFontLineMetrics,
 ];
 
-/// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts`.
+/// The v0.26 additive bedrocks, wire op `212`, appended after [`V025_BEDROCKS`].
+pub const V026_BEDROCKS: [BedrockId; 1] = [BedrockId::ConnSetDeadline];
+
+/// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts` and
+/// `conn_set_deadline`.
 pub const MAX_CONN_TIMEOUT_MS: i64 = 86_400_000;
 
 /// Every unparameterized contract, in declaration order; [`BedrockId::ALL`] appends the
@@ -2287,7 +2294,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V021C_BEDROCKS.len()
     + V022_BEDROCKS.len()
     + V024_BEDROCKS.len()
-    + V025_BEDROCKS.len();
+    + V025_BEDROCKS.len()
+    + V026_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2390,6 +2398,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         i += 1;
         v25 += 1;
     }
+    let mut v26 = 0;
+    while v26 < V026_BEDROCKS.len() {
+        out[i] = V026_BEDROCKS[v26];
+        i += 1;
+        v26 += 1;
+    }
     out
 }
 
@@ -2489,6 +2503,7 @@ impl BedrockId {
             BedrockId::GzipCompress => "gzip_compress",
             BedrockId::GzipDecompress => "gzip_decompress",
             BedrockId::ConnSetTimeouts => "conn_set_timeouts",
+            BedrockId::ConnSetDeadline => "conn_set_deadline",
             BedrockId::ArgsCount => "args_count",
             BedrockId::ArgsGet => "args_get",
             BedrockId::Sha384 => "sha384",
@@ -2664,6 +2679,7 @@ impl BedrockId {
             BedrockId::GzipCompress => "binaric.compress.gzip_compress/1",
             BedrockId::GzipDecompress => "binaric.compress.gzip_decompress/1",
             BedrockId::ConnSetTimeouts => "binaric.conn.set_timeouts/1",
+            BedrockId::ConnSetDeadline => "binaric.conn.set_deadline/1",
             BedrockId::ArgsCount => "binaric.args.count/1",
             BedrockId::ArgsGet => "binaric.args.get/1",
             BedrockId::Sha384 => "binaric.crypto.sha384/1",
@@ -2770,6 +2786,7 @@ impl BedrockId {
             | BedrockId::FsStatV2
             | BedrockId::ConnPeerAddr
             | BedrockId::ConnSetTimeouts
+            | BedrockId::ConnSetDeadline
             | BedrockId::ArgsCount
             | BedrockId::ArgsGet
             | BedrockId::GzipCompress
@@ -3205,6 +3222,7 @@ impl BedrockId {
             BedrockId::ConnSetTimeouts => {
                 vec![Type::Cap(ResourceId::Conn), Type::I64, Type::I64]
             }
+            BedrockId::ConnSetDeadline => vec![Type::Cap(ResourceId::Conn), Type::I64],
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args)],
             BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::GzipCompress | BedrockId::GzipDecompress => vec![Type::Bytes, Type::I64],
@@ -3587,7 +3605,7 @@ impl BedrockId {
             BedrockId::GzipCompress | BedrockId::GzipDecompress => {
                 vec![Type::Bool, Type::Bytes, Type::I64]
             }
-            BedrockId::ConnSetTimeouts => {
+            BedrockId::ConnSetTimeouts | BedrockId::ConnSetDeadline => {
                 vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64]
             }
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args), Type::I64],
@@ -3837,6 +3855,7 @@ impl BedrockId {
             | BedrockId::ConnClose
             | BedrockId::ConnPeerAddr
             | BedrockId::ConnSetTimeouts
+            | BedrockId::ConnSetDeadline
             | BedrockId::ListenerClose
             | BedrockId::UdpSend
             | BedrockId::UdpRecv => EffectMask::NET,

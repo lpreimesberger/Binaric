@@ -1144,3 +1144,22 @@ Ops `208..=211`, appended in `V025_BEDROCKS` after `V024_BEDROCKS`, all `CapLaw:
 **`crc32` exception.** Although checksums normally stay white-box graphs, the host already ships IEEE 802.3 CRC-32 (`0xEDB88320`) inside `flate2` for `gzip_compress`/`gzip_decompress`, and pure-Binaric CRC-32 dominated ZIP extraction (`#27`). `crc32` returns the unsigned 32-bit digest zero-extended into `0..=0xFFFF_FFFF` (`""` -> `0`, `"123456789"` -> `0xCBF43926`) and charges `data.len() / 256` fuel on `interp`, BIRC, and `binaric-embed`. Native code calls `binaric_crc32` in `src/llvm_shim.c` (no `binaric-crypto-rt` dependency).
 
 **Window ops.** Semantics, BUI1 opcode `0x0A` (`DrawTextFx`), validation, and OpenType line-metric precedence are in `UI_BEDROCK_v0.21.md`.
+
+## v0.26 additive bedrock: connection deadline
+
+Op `212`, appended in `V026_BEDROCKS` after `V025_BEDROCKS`. `HASH_FORMAT_VERSION` stays 3.
+
+| Surface name | Contract id | Op | Effect | Law | Signature |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `conn_set_deadline` | `binaric.conn.set_deadline/1` | 212 | `NET` | `Preserve` | `(Cap<Conn>, I64 ms) -> (Cap<Conn>, Bool ok, I64 err)` |
+
+- **Why:** `conn_set_timeouts` limits each socket call. A peer that sends or reads a few bytes per call, always inside the timeout, can hold a TLS handshake or a large write open for ever (slowloris), and the program gets no turn to stop it.
+- **Semantics:** `ms` counts from the call on the monotonic clock (`BINARIC_MONO_NS` does not affect it). Once it has passed, `conn_read`, `conn_write`, `tls_accept`, `tls_accept_with_key`, `tls_connect`, `tls_read` and `tls_write` on the connection fail with `110` (`ETIMEDOUT`), including a call in progress and including a read whose data has already arrived. `0` clears the deadline; another call replaces it, from the next operation on.
+- **Bounds:** `0..=86_400_000` (24 h), else `(conn, false, 22)` and the current deadline stays. A closed or unknown token is `(conn, false, 9)`.
+- **With `conn_set_timeouts`:** both apply, whichever ends first; the program's timeouts are left as it set them.
+- **Live TLS sessions:** allowed (no `EBUSY`), like `conn_set_timeouts`.
+- **After it passes:** a handshake that fails shuts the socket down, as for any handshake error. `conn_write` and `tls_write` may have sent part of their data and do not say how much, so close the connection. `tls_close`'s `close_notify` flush is held to the deadline too (skipped once it has passed), so closing never waits on a stalled peer.
+- **Moves:** the deadline belongs to the connection and goes with it into `par` branches, `spawn`ed tasks and `chan_send_conn`.
+- **Parity:** the interpreter, the VM and native code enforce it. `RecordingHost` runs it on its virtual clock (`mono_ns`). `binaric-embed` decodes op `212` and calls `EmbedHost::conn_set_deadline`, which defaults to `(false, 38)` (`ENOSYS`).
+
+`tls_write` also now sends data of any length. It used to fail with errno `5` after 64 KiB, the size of the TLS library's queue.

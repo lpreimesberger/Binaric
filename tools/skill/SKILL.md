@@ -157,12 +157,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: d6595a68a404d5fe16f27a6f96232dfc1a1a8cbfb3adb2e9f28bf2feb9bf4faf
+inventory_stamp: 508e10fffb3476ed5999d043877a57ad724698f979446a7abad3d223f18612fe
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-55 primops, 225 bedrock contracts, 13 peripheral ops, 13 typed-channel ops.
+55 primops, 226 bedrock contracts, 13 peripheral ops, 13 typed-channel ops.
 
 ## Types
 
@@ -559,6 +559,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.ui.measure_text_fx/1` | `ui_measure_text_fx` | `(cap window) i64 i64 i64 str` | `(cap window) i64 i64` | `ui` | `preserve` |
 | `binaric.ui.text_advances/1` | `ui_text_advances` | `(cap window) i64 i64 str` | `(cap window) bool bytes i64` | `ui` | `preserve` |
 | `binaric.ui.font_line_metrics/1` | `ui_font_line_metrics` | `(cap window) i64 i64` | `(cap window) bool i64 i64 i64 i64 i64` | `ui` | `preserve` |
+| `binaric.conn.set_deadline/1` | `conn_set_deadline` | `(cap conn) i64` | `(cap conn) bool i64` | `net` | `preserve` |
 
 Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
 
@@ -573,6 +574,8 @@ Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`
 `conn_peer_addr`: `(cap conn) -> (cap conn, ok bool, ip bytes, port i64, err i64)`. `ip` is the remote IP as text (`127.0.0.1`, `::1`) and `port` the remote port; it works on accepted and outbound connections. An invalid or closed connection gives `(conn, false, empty bytes, 0, 9)`.
 
 `conn_set_timeouts`: `(cap conn, read_ms i64, write_ms i64) -> (cap conn, ok bool, err i64)`. Sets per-socket receive and send timeouts (`SO_RCVTIMEO` / `SO_SNDTIMEO`). Both values must be in `0..=86400000` (24 h, else errno `22` without modifying either timeout); `0` clears the timeout (restores blocking mode). Allowed while a TLS session is live on that `conn` (no `EBUSY`). Timeouts return errno `110` (`ETIMEDOUT`) on `conn_read`, `conn_write`, `tls_accept`, `tls_connect`, `tls_read`, and `tls_write`.
+
+`conn_set_deadline`: `(cap conn, ms i64) -> (cap conn, ok bool, err i64)`. One time limit over everything done on the connection from now on: once `ms` milliseconds have passed, `conn_read`, `conn_write`, `tls_accept`, `tls_accept_with_key`, `tls_connect`, `tls_read` and `tls_write` fail with errno `110`, including a call already waiting. Servers should set it: `conn_set_timeouts` restarts on every socket call, so a client that trickles bytes can hold a connection for ever. `0` clears it, calling again replaces it (e.g. 10000 for the handshake and request, then more per response chunk); outside `0..=86400000` is errno `22` and changes nothing. Allowed while a TLS session is live. A write cut off by it may have sent part of its data, so close the connection.
 
 Gzip (pure, no capability): `gzip_compress` is `(data bytes, level i64) -> (ok bool, gz bytes, err i64)`; `level` must be `0..=9` (else errno `22`) and the output is deterministic (header mtime 0, fixed OS byte), so equal inputs give equal bytes on every engine. `gzip_decompress` is `(gz bytes, max_out i64) -> (ok bool, data bytes, err i64)`; `max_out` is mandatory and must be `0..=67108864` (64 MiB), else errno `22`. Output larger than `max_out` returns `(false, empty bytes, 27)` (`EFBIG`), so a zip bomb is cut off at the cap. Corrupt, truncated or CRC-bad input, or any bytes after the first gzip member, return `(false, empty bytes, 22)` (`EINVAL`): only a single member is accepted. `inflate_raw` is `(data bytes, max_out i64) -> (ok bool, out bytes, err i64)` with the same `max_out` rule and errnos, for one raw DEFLATE stream with no header, as a ZIP method-8 member holds it; it has no checksum, so check the ZIP's size and CRC-32 yourself.
 

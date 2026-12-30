@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Creative Artistic Technology Camp
 
+pub mod deadline;
 pub mod os_errno;
 #[cfg(windows)]
 pub mod os_private;
@@ -1467,8 +1468,31 @@ fn load_tls_server_cfg() -> Result<Arc<rustls::ServerConfig>, i32> {
         .clone()
 }
 
+/// A handshake that fails leaves the stream unusable, so the socket is shut down.
 #[cfg(any(unix, windows))]
-unsafe fn with_borrowed_stream<R>(fd: i32, f: impl FnOnce(&mut std::net::TcpStream) -> R) -> R {
+fn handshake_or_shutdown(
+    sess: &mut tls::TlsSession,
+    stream: &mut std::net::TcpStream,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), i64> {
+    let r = sess.handshake(&mut deadline::DeadlineStream::new(stream, deadline));
+    if r.is_err() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    r
+}
+
+/// Runs `f` on the caller's socket and its `conn_set_deadline`. `left_ns` is the time the C shim
+/// has left on that deadline: negative for none, `0` once it has passed.
+#[cfg(any(unix, windows))]
+unsafe fn with_borrowed_stream<R>(
+    fd: i32,
+    left_ns: i64,
+    f: impl FnOnce(&mut std::net::TcpStream, Option<std::time::Instant>) -> R,
+) -> R {
+    let deadline = u64::try_from(left_ns)
+        .ok()
+        .map(|ns| std::time::Instant::now() + std::time::Duration::from_nanos(ns));
     use std::mem::ManuallyDrop;
     #[cfg(unix)]
     let stream = {
@@ -1482,7 +1506,7 @@ unsafe fn with_borrowed_stream<R>(fd: i32, f: impl FnOnce(&mut std::net::TcpStre
         unsafe { std::net::TcpStream::from_raw_socket(fd as u32 as _) }
     };
     let mut stream = ManuallyDrop::new(stream);
-    f(&mut stream)
+    f(&mut stream, deadline)
 }
 
 /// # Safety
@@ -2187,12 +2211,13 @@ pub unsafe extern "C" fn binaric_rt_key_open(
 pub unsafe extern "C" fn binaric_rt_tls_connect(
     tok: u64,
     fd: i32,
+    left_ns: i64,
     sni_ptr: *const u8,
     sni_len: usize,
 ) -> i32 {
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (tok, fd, sni_ptr, sni_len);
+        let _ = (tok, fd, left_ns, sni_ptr, sni_len);
         return 38;
     }
     #[cfg(any(unix, windows))]
@@ -2210,12 +2235,8 @@ pub unsafe extern "C" fn binaric_rt_tls_connect(
             Err(e) => return e as i32,
         };
         let res = unsafe {
-            with_borrowed_stream(fd, |stream| {
-                let r = sess.handshake(stream);
-                if r.is_err() {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
-                r
+            with_borrowed_stream(fd, left_ns, |stream, deadline| {
+                handshake_or_shutdown(&mut sess, stream, deadline)
             })
         };
         match res {
@@ -2234,10 +2255,10 @@ pub unsafe extern "C" fn binaric_rt_tls_connect(
 /// # Safety
 /// `fd` must be a valid open stream socket (on Windows, the SOCKET value) owned by the caller for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn binaric_rt_tls_accept(tok: u64, fd: i32) -> i32 {
+pub unsafe extern "C" fn binaric_rt_tls_accept(tok: u64, fd: i32, left_ns: i64) -> i32 {
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (tok, fd);
+        let _ = (tok, fd, left_ns);
         return 38;
     }
     #[cfg(any(unix, windows))]
@@ -2254,12 +2275,8 @@ pub unsafe extern "C" fn binaric_rt_tls_accept(tok: u64, fd: i32) -> i32 {
             Err(e) => return e as i32,
         };
         let res = unsafe {
-            with_borrowed_stream(fd, |stream| {
-                let r = sess.handshake(stream);
-                if r.is_err() {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
-                r
+            with_borrowed_stream(fd, left_ns, |stream, deadline| {
+                handshake_or_shutdown(&mut sess, stream, deadline)
             })
         };
         match res {
@@ -2287,13 +2304,14 @@ pub unsafe extern "C" fn binaric_rt_tls_accept(tok: u64, fd: i32) -> i32 {
 pub unsafe extern "C" fn binaric_rt_tls_accept_with_key(
     tok: u64,
     fd: i32,
+    left_ns: i64,
     key_tok: u64,
     pem_ptr: *const u8,
     pem_len: usize,
 ) -> i32 {
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (tok, fd, key_tok, pem_ptr, pem_len);
+        let _ = (tok, fd, left_ns, key_tok, pem_ptr, pem_len);
         return 38;
     }
     #[cfg(any(unix, windows))]
@@ -2320,12 +2338,8 @@ pub unsafe extern "C" fn binaric_rt_tls_accept_with_key(
             Err(e) => return e as i32,
         };
         let res = unsafe {
-            with_borrowed_stream(fd, |stream| {
-                let r = sess.handshake(stream);
-                if r.is_err() {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
-                r
+            with_borrowed_stream(fd, left_ns, |stream, deadline| {
+                handshake_or_shutdown(&mut sess, stream, deadline)
             })
         };
         ident.revoke();
@@ -2349,13 +2363,14 @@ pub unsafe extern "C" fn binaric_rt_tls_accept_with_key(
 pub unsafe extern "C" fn binaric_rt_tls_read(
     tok: u64,
     fd: i32,
+    left_ns: i64,
     max_len: i64,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (tok, fd, max_len, out_ptr, out_len);
+        let _ = (tok, fd, left_ns, max_len, out_ptr, out_len);
         return 38;
     }
     #[cfg(any(unix, windows))]
@@ -2379,7 +2394,11 @@ pub unsafe extern "C" fn binaric_rt_tls_read(
             return 5;
         };
         let cap = (max_len as usize).min(16 * 1024 * 1024);
-        match unsafe { with_borrowed_stream(fd, |stream| sess.read(stream, cap)) } {
+        match unsafe {
+            with_borrowed_stream(fd, left_ns, |stream, deadline| {
+                sess.read_by(stream, deadline, cap)
+            })
+        } {
             Ok(buf) => unsafe { write_out_buf(&buf, out_ptr, out_len) },
             Err(e) => e as i32,
         }
@@ -2393,13 +2412,14 @@ pub unsafe extern "C" fn binaric_rt_tls_read(
 pub unsafe extern "C" fn binaric_rt_tls_write(
     tok: u64,
     fd: i32,
+    left_ns: i64,
     data_ptr: *const u8,
     data_len: usize,
     out_written: *mut i64,
 ) -> i32 {
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (tok, fd, data_ptr, data_len, out_written);
+        let _ = (tok, fd, left_ns, data_ptr, data_len, out_written);
         return 38;
     }
     #[cfg(any(unix, windows))]
@@ -2420,7 +2440,11 @@ pub unsafe extern "C" fn binaric_rt_tls_write(
         let Ok(mut sess) = handle.lock() else {
             return 5;
         };
-        match unsafe { with_borrowed_stream(fd, |stream| sess.write(stream, data)) } {
+        match unsafe {
+            with_borrowed_stream(fd, left_ns, |stream, deadline| {
+                sess.write_by(stream, deadline, data)
+            })
+        } {
             Ok(n) => {
                 if !out_written.is_null() {
                     unsafe {
@@ -2438,10 +2462,10 @@ pub unsafe extern "C" fn binaric_rt_tls_write(
 /// If `fd >= 0`, `fd` must be a valid open stream socket owned by the caller for the duration of
 /// the call.
 #[no_mangle]
-pub unsafe extern "C" fn binaric_rt_tls_close(tok: u64, fd: i32) -> i32 {
+pub unsafe extern "C" fn binaric_rt_tls_close(tok: u64, fd: i32, left_ns: i64) -> i32 {
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (tok, fd);
+        let _ = (tok, fd, left_ns);
         return 38;
     }
     #[cfg(any(unix, windows))]
@@ -2458,7 +2482,9 @@ pub unsafe extern "C" fn binaric_rt_tls_close(tok: u64, fd: i32) -> i32 {
         if fd >= 0 {
             if let Ok(mut sess) = handle.lock() {
                 unsafe {
-                    with_borrowed_stream(fd, |stream| sess.close(stream));
+                    with_borrowed_stream(fd, left_ns, |stream, deadline| {
+                        sess.close(&mut deadline::DeadlineStream::new(stream, deadline));
+                    });
                 }
             }
         }

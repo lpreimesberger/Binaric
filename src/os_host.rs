@@ -8,6 +8,7 @@ use crate::ir::{
 };
 use crate::trust::TrustRing;
 use crate::ui::{ClipboardHost, FontLineMetrics, FontMetrics, UiEvent, UiHost};
+use binaric_crypto_rt::deadline::DeadlineStream;
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -192,8 +193,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// v0.11: the host state behind a cap in flight on a carrying channel. It was removed from
 /// the sender's tables exactly as `par_fork` moves it into a child, and is installed into
 /// the receiver's under the engine's new token, so the cap lives in exactly one place.
+/// A connection with its `conn_set_deadline`, which so follows it through `par`, `spawn` and
+/// carrying channels.
+struct NetConn {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl NetConn {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            deadline: None,
+        }
+    }
+
+    fn io(&mut self) -> DeadlineStream<'_> {
+        DeadlineStream::new(&mut self.stream, self.deadline)
+    }
+}
+
 enum Carried {
-    Conn(TcpStream),
+    Conn(NetConn),
     Listener(TcpListener),
     File(File),
     /// The process with its stdin pipe and stdout drain thread.
@@ -209,7 +230,7 @@ impl Carried {
     fn reclaim(self, sched: &Sched) {
         match self {
             Carried::Conn(s) => {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+                let _ = s.stream.shutdown(std::net::Shutdown::Both);
             }
             Carried::Listener(_) | Carried::File(_) => {}
             Carried::Child(c) => c.kill_and_reap(),
@@ -1083,7 +1104,7 @@ pub struct OsHost {
     fs_roots: BTreeMap<u64, PathBuf>,
     open_files: BTreeMap<u64, File>,
     listeners: BTreeMap<u64, TcpListener>,
-    conns: BTreeMap<u64, TcpStream>,
+    conns: BTreeMap<u64, NetConn>,
     /// v0.21a: the window backend behind `Cap<Window>` (`with_ui`). `None`: no window, every
     /// `ui_*` answers as the `HostEnv` default does. Moves to whichever `par`/`spawn` child
     /// holds the window cap.
@@ -1769,15 +1790,16 @@ impl OsHost {
             Ok(s) => s,
             Err(e) => return (false, e),
         };
-        let stream = self.conns.get_mut(&conn_tok).expect("checked above");
-        match sess.handshake(stream) {
+        let conn = self.conns.get_mut(&conn_tok).expect("checked above");
+        let shaken = sess.handshake(&mut conn.io());
+        match shaken {
             Ok(()) => {
                 self.tls_sessions.insert(new_tok, (conn_tok, sess));
                 self.tls_busy.insert(conn_tok);
                 (true, 0)
             }
             Err(e) => {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                let _ = conn.stream.shutdown(std::net::Shutdown::Both);
                 (false, e)
             }
         }
@@ -1806,8 +1828,8 @@ impl OsHost {
             }
             ResourceId::Tls => {
                 if let Some((conn_tok, mut sess)) = self.tls_sessions.remove(&token_id) {
-                    if let Some(stream) = self.conns.get_mut(&conn_tok) {
-                        sess.close(stream);
+                    if let Some(conn) = self.conns.get_mut(&conn_tok) {
+                        sess.close(&mut conn.io());
                     }
                     self.tls_busy.remove(&conn_tok);
                 } else if self.tls_dead.remove(&token_id) {
@@ -2807,7 +2829,7 @@ impl HostEnv for OsHost {
         match TcpStream::connect((host_str, port as u16)) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
-                self.conns.insert(new_tok, stream);
+                self.conns.insert(new_tok, NetConn::new(stream));
                 (true, 0)
             }
             Err(e) => (false, errno_of(&e)),
@@ -2844,7 +2866,7 @@ impl HostEnv for OsHost {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nodelay(true);
-                self.conns.insert(new_tok, stream);
+                self.conns.insert(new_tok, NetConn::new(stream));
                 (true, 0)
             }
             Err(e) => (false, errno_of(&e)),
@@ -2890,12 +2912,12 @@ impl HostEnv for OsHost {
         if self.conn_busy(conn_tok) {
             return (false, Vec::new(), 16);
         }
-        let Some(stream) = self.conns.get_mut(&conn_tok) else {
+        let Some(conn) = self.conns.get_mut(&conn_tok) else {
             return (false, Vec::new(), 9);
         };
         let cap = (max_len as usize).min(16 * 1024 * 1024);
         let mut buf = vec![0u8; cap];
-        match stream.read(&mut buf) {
+        match conn.io().read(&mut buf) {
             Ok(n) => {
                 buf.truncate(n);
                 (true, buf, 0)
@@ -2905,10 +2927,10 @@ impl HostEnv for OsHost {
     }
 
     fn conn_peer_addr(&mut self, conn_tok: u64) -> (bool, Vec<u8>, i64, i64) {
-        let Some(stream) = self.conns.get(&conn_tok) else {
+        let Some(conn) = self.conns.get(&conn_tok) else {
             return (false, Vec::new(), 0, 9);
         };
-        match stream.peer_addr() {
+        match conn.stream.peer_addr() {
             Ok(a) => (
                 true,
                 a.ip().to_string().into_bytes(),
@@ -2927,7 +2949,7 @@ impl HostEnv for OsHost {
         {
             return (false, EINVAL);
         }
-        let Some(stream) = self.conns.get(&conn_tok) else {
+        let Some(NetConn { stream, .. }) = self.conns.get(&conn_tok) else {
             return (false, 9);
         };
         let to_dur = |ms: i64| {
@@ -2948,14 +2970,29 @@ impl HostEnv for OsHost {
         (true, 0)
     }
 
+    /// Allowed while a TLS session is live on `conn_tok`, like `conn_set_timeouts`.
+    fn conn_set_deadline(&mut self, conn_tok: u64, ms: i64) -> (bool, i64) {
+        if !(0..=MAX_CONN_TIMEOUT_MS).contains(&ms) {
+            return (false, EINVAL);
+        }
+        let Some(conn) = self.conns.get_mut(&conn_tok) else {
+            return (false, 9);
+        };
+        conn.deadline = (ms != 0).then(|| Instant::now() + Duration::from_millis(ms as u64));
+        (true, 0)
+    }
+
     fn conn_write(&mut self, conn_tok: u64, data: &[u8]) -> (bool, i64) {
         if self.conn_busy(conn_tok) {
             return (false, 16);
         }
-        let Some(stream) = self.conns.get_mut(&conn_tok) else {
+        let Some(conn) = self.conns.get_mut(&conn_tok) else {
             return (false, 9);
         };
-        match stream.write(data) {
+        let mut io = conn.io();
+        match io.write(data) {
+            // The kernel took part of it before the deadline cut the call off.
+            Ok(n) if n < data.len() && io.expired() => (false, ETIMEDOUT),
             Ok(n) => (true, n as i64),
             Err(e) => (false, conn_io_errno(&e)),
         }
@@ -3018,11 +3055,11 @@ impl HostEnv for OsHost {
         let Some((conn_tok, sess)) = self.tls_sessions.get_mut(&tls_tok) else {
             return (false, Vec::new(), 9);
         };
-        let Some(stream) = self.conns.get_mut(conn_tok) else {
+        let Some(conn) = self.conns.get_mut(conn_tok) else {
             return (false, Vec::new(), 9);
         };
         let cap = (max_len as usize).min(16 * 1024 * 1024);
-        match sess.read(stream, cap) {
+        match sess.read_by(&mut conn.stream, conn.deadline, cap) {
             Ok(b) => (true, b, 0),
             Err(e) => (false, Vec::new(), e),
         }
@@ -3035,10 +3072,10 @@ impl HostEnv for OsHost {
         let Some((conn_tok, sess)) = self.tls_sessions.get_mut(&tls_tok) else {
             return (false, 9);
         };
-        let Some(stream) = self.conns.get_mut(conn_tok) else {
+        let Some(conn) = self.conns.get_mut(conn_tok) else {
             return (false, 9);
         };
-        match sess.write(stream, data) {
+        match sess.write_by(&mut conn.stream, conn.deadline, data) {
             Ok(n) => (true, n as i64),
             Err(e) => (false, e),
         }
@@ -3896,8 +3933,8 @@ impl HostEnv for OsHost {
         for (res, tok) in caps.iter().cloned() {
             if res == ResourceId::Tls {
                 if let Some((conn_tok, mut sess)) = self.tls_sessions.remove(&tok) {
-                    if let Some(stream) = self.conns.get_mut(&conn_tok) {
-                        sess.close(stream);
+                    if let Some(conn) = self.conns.get_mut(&conn_tok) {
+                        sess.close(&mut conn.io());
                     }
                     self.tls_busy.remove(&conn_tok);
                 }
@@ -3913,7 +3950,7 @@ impl HostEnv for OsHost {
                         continue;
                     }
                     if let Some(s) = self.conns.remove(&tok) {
-                        let _ = s.shutdown(std::net::Shutdown::Both);
+                        let _ = s.stream.shutdown(std::net::Shutdown::Both);
                     }
                 }
                 ResourceId::Listener => {

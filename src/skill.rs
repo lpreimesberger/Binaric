@@ -571,6 +571,9 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
         out.push_str(
             "`conn_set_timeouts`: `(cap conn, read_ms i64, write_ms i64) -> (cap conn, ok bool, err i64)`. Sets per-socket receive and send timeouts (`SO_RCVTIMEO` / `SO_SNDTIMEO`). Both values must be in `0..=86400000` (24 h, else errno `22` without modifying either timeout); `0` clears the timeout (restores blocking mode). Allowed while a TLS session is live on that `conn` (no `EBUSY`). Timeouts return errno `110` (`ETIMEDOUT`) on `conn_read`, `conn_write`, `tls_accept`, `tls_connect`, `tls_read`, and `tls_write`.\n\n",
         );
+        out.push_str(
+            "`conn_set_deadline`: `(cap conn, ms i64) -> (cap conn, ok bool, err i64)`. One time limit over everything done on the connection from now on: once `ms` milliseconds have passed, `conn_read`, `conn_write`, `tls_accept`, `tls_accept_with_key`, `tls_connect`, `tls_read` and `tls_write` fail with errno `110`, including a call already waiting. Servers should set it: `conn_set_timeouts` restarts on every socket call, so a client that trickles bytes can hold a connection for ever. `0` clears it, calling again replaces it (e.g. 10000 for the handshake and request, then more per response chunk); outside `0..=86400000` is errno `22` and changes nothing. Allowed while a TLS session is live. A write cut off by it may have sent part of its data, so close the connection.\n\n",
+        );
     }
 
     out.push_str(

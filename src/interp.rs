@@ -655,6 +655,11 @@ pub trait HostEnv {
     fn conn_set_timeouts(&mut self, _conn_tok: u64, _read_ms: i64, _write_ms: i64) -> (bool, i64) {
         (false, 38)
     }
+    /// v0.26 `conn_set_deadline`: every operation on the connection, one already running
+    /// included, fails with `ETIMEDOUT` once `ms` have passed from now (`0` clears); `(ok, err)`.
+    fn conn_set_deadline(&mut self, _conn_tok: u64, _ms: i64) -> (bool, i64) {
+        (false, 38)
+    }
     fn fs_list(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, Vec<u8>, i64) {
         (false, Vec::new(), 38)
     }
@@ -2134,6 +2139,14 @@ pub struct VirtualConnEnd {
     read_queue_id: usize,
     read_pos: usize,
     write_queue_id: usize,
+    /// `conn_set_deadline`, on the host's virtual monotonic clock.
+    deadline_ns: Option<i64>,
+}
+
+impl VirtualConnEnd {
+    fn expired(&self, now_ns: i64) -> bool {
+        self.deadline_ns.is_some_and(|d| now_ns >= d)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -3219,6 +3232,20 @@ impl HostEnv for RecordingHost {
         }
     }
 
+    /// Deterministic: the deadline runs on the virtual clock (`mono_ns`), which `sleep_ms` and
+    /// timers advance.
+    fn conn_set_deadline(&mut self, conn_tok: u64, ms: i64) -> (bool, i64) {
+        if !(0..=crate::ir::MAX_CONN_TIMEOUT_MS).contains(&ms) {
+            return (false, 22);
+        }
+        let now = self.mono_ns;
+        let Some(end) = self.vnet_conns.get_mut(&conn_tok) else {
+            return (false, 9);
+        };
+        end.deadline_ns = (ms != 0).then(|| now.saturating_add(ms * 1_000_000));
+        (true, 0)
+    }
+
     fn fs_list(&mut self, root_tok: u64, path: &[u8]) -> (bool, Vec<u8>, i64) {
         let rel = match self.resolve_vfs_path(root_tok, path, true) {
             Ok(p) => p,
@@ -3356,6 +3383,7 @@ impl HostEnv for RecordingHost {
                 read_queue_id: s2c,
                 read_pos: 0,
                 write_queue_id: c2s,
+                deadline_ns: None,
             },
         );
         self.vnet_pending
@@ -3365,6 +3393,7 @@ impl HostEnv for RecordingHost {
                 read_queue_id: c2s,
                 read_pos: 0,
                 write_queue_id: s2c,
+                deadline_ns: None,
             });
         (true, 0)
     }
@@ -3451,6 +3480,9 @@ impl HostEnv for RecordingHost {
         let Some(end) = self.vnet_conns.get_mut(&conn_tok) else {
             return (false, Vec::new(), 9);
         };
+        if end.expired(self.mono_ns) {
+            return (false, Vec::new(), 110);
+        }
         let q = &self.vnet_pipes[end.read_queue_id];
         let avail = q.len().saturating_sub(end.read_pos);
         let n = avail.min(max_len as usize);
@@ -3463,6 +3495,9 @@ impl HostEnv for RecordingHost {
         let Some(end) = self.vnet_conns.get(&conn_tok) else {
             return (false, 9);
         };
+        if end.expired(self.mono_ns) {
+            return (false, 110);
+        }
         let wid = end.write_queue_id;
         self.vnet_pipes[wid].extend_from_slice(data);
         (true, data.len() as i64)
@@ -7122,6 +7157,25 @@ fn eval_bedrock_call(
             let write_ms = extract_i64(&inputs[2], "ConnSetTimeouts", 2)?;
             tracker.require_live(ResourceId::Conn, ctok)?;
             let (ok, err) = host.conn_set_timeouts(ctok, read_ms, write_ms);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::ConnSetDeadline => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "ConnSetDeadline expected 2 inputs".into(),
+                ));
+            }
+            let ctok = extract_cap(&inputs[0], ResourceId::Conn, "ConnSetDeadline")?;
+            let ms = extract_i64(&inputs[1], "ConnSetDeadline", 1)?;
+            tracker.require_live(ResourceId::Conn, ctok)?;
+            let (ok, err) = host.conn_set_deadline(ctok, ms);
             Ok(vec![
                 Value::Cap {
                     resource: ResourceId::Conn,

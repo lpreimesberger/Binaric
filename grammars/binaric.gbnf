@@ -258,7 +258,8 @@ bedrock-2 ::=
   "key_open_hmac_sha384" | "key_open_hmac_sha512" | "key_open_ml_kem_1024" | "key_open_kdf_secret" |
   "sign_ecdsa_p384" | "key_open_ecdsa_p384" | "ui_set_title" | "ui_present" | "ui_poll_event" |
   "ui_image_stat" | "ui_image_encode_png" | "ui_image_free" | "clipboard_set" |
-  "trust_lookup" | "trust_at" | "inflate_raw" | "ui_font_free" | "ui_set_fullscreen"
+  "trust_lookup" | "trust_at" | "inflate_raw" | "ui_font_free" | "ui_set_fullscreen" |
+  "conn_set_deadline"
 
 bedrock-3 ::=
   "kv_put" | "http_respond" | "secret_eq" | "trace_emit" | "fs_open" | "fs_rename" | "net_connect" |

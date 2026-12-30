@@ -1798,7 +1798,7 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
                 if pol_raw != "any" && pol_raw != "*" {
                     let parsed = NetPolicy::parse(pol_raw.as_bytes()).map_err(|_| {
                         format!(
-                            "invalid --allow-net policy '{pol_raw}' (expected 'any', '*', or 'host:...;port:...')"
+                            "invalid --allow-net policy '{pol_raw}' (expected 'any', '*', or one of 'host:<name>', 'cidr:<ip>/<prefix>' and 'lan', then optionally ';port:<n>' or ';ports:<lo>-<hi>')"
                         )
                     })?;
                     root_net_policy = Some(parsed);

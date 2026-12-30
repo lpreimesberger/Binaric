@@ -19,7 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{Fullscreen as WinitFullscreen, Window, WindowId};
 
-use crate::app::{App, Engine, Fullscreen, Grants};
+use crate::app::{net_label, App, Engine, Fullscreen, Grants};
 use crate::fonts::{FontSet, FontStore};
 use crate::images::ImageStore;
 use crate::render::{font_database, to_softbuffer, FontMode, Renderer};
@@ -362,7 +362,13 @@ pub fn window_title_for(title: &str, grants: Grants) -> String {
         .take(200)
         .collect();
     let mut caps = String::from("window");
+    if let Some(text) = &grants.net {
+        caps.push(' ');
+        caps.push_str(&net_label(text));
+    }
     for (granted, name) in [
+        (grants.dns, " dns"),
+        (grants.sched, " sched"),
         (grants.fs_root, " fs_root"),
         (grants.clipboard, " clipboard"),
         (grants.trust, " trust"),
@@ -656,7 +662,7 @@ impl ApplicationHandler<Wake> for Shell {
         if self.surface.is_some() || self.close_deadline.is_some() {
             return;
         }
-        let title = window_title_for(&self.title, self.grants);
+        let title = window_title_for(&self.title, self.grants.clone());
         match Surface::open(event_loop, &title, self.initial_size, self.start_fullscreen) {
             Ok(surface) => {
                 let (w, h, scale) = surface.size();
@@ -683,7 +689,8 @@ impl ApplicationHandler<Wake> for Shell {
                     (mail.frame.take(), mail.title.take(), fullscreen)
                 };
                 if let (Some(title), Some(s)) = (title, &self.surface) {
-                    s.window.set_title(&window_title_for(&title, self.grants));
+                    s.window
+                        .set_title(&window_title_for(&title, self.grants.clone()));
                 }
                 if let (Some(enabled), Some(s)) = (fullscreen, &self.surface) {
                     s.set_fullscreen(enabled);

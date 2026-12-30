@@ -1145,13 +1145,17 @@ Ops `208..=211`, appended in `V025_BEDROCKS` after `V024_BEDROCKS`, all `CapLaw:
 
 **Window ops.** Semantics, BUI1 opcode `0x0A` (`DrawTextFx`), validation, and OpenType line-metric precedence are in `UI_BEDROCK_v0.21.md`.
 
-## v0.26 additive bedrock: connection deadline
+## v0.26 additive bedrocks: connection deadline, timed connects
 
-Op `212`, appended in `V026_BEDROCKS` after `V025_BEDROCKS`. `HASH_FORMAT_VERSION` stays 3.
+Ops `212..=214`, appended in `V026_BEDROCKS` after `V025_BEDROCKS`. `HASH_FORMAT_VERSION` stays 3.
 
 | Surface name | Contract id | Op | Effect | Law | Signature |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `conn_set_deadline` | `binaric.conn.set_deadline/1` | 212 | `NET` | `Preserve` | `(Cap<Conn>, I64 ms) -> (Cap<Conn>, Bool ok, I64 err)` |
+| `net_connect_timeout` | `binaric.net.connect_timeout/1` | 213 | `NET` | `MintDerived` | `(Cap<Net>, Bytes host, I64 port, I64 timeout_ms) -> (Cap<Net>, Sum<Cap<Conn>, I64 err>)` |
+| `net_scoped_connect_timeout` | `binaric.net.scoped_connect_timeout/1` | 214 | `NET` | `MintDerived` | `(Cap<NetScoped>, Bytes host, I64 port, I64 timeout_ms) -> (Cap<NetScoped>, Sum<Cap<Conn>, I64 err>)` |
+
+### `conn_set_deadline`
 
 - **Why:** `conn_set_timeouts` limits each socket call. A peer that sends or reads a few bytes per call, always inside the timeout, can hold a TLS handshake or a large write open for ever (slowloris), and the program gets no turn to stop it.
 - **Semantics:** `ms` counts from the call on the monotonic clock (`BINARIC_MONO_NS` does not affect it). Once it has passed, `conn_read`, `conn_write`, `tls_accept`, `tls_accept_with_key`, `tls_connect`, `tls_read` and `tls_write` on the connection fail with `110` (`ETIMEDOUT`), including a call in progress and including a read whose data has already arrived. `0` clears the deadline; another call replaces it, from the next operation on.
@@ -1163,3 +1167,30 @@ Op `212`, appended in `V026_BEDROCKS` after `V025_BEDROCKS`. `HASH_FORMAT_VERSIO
 - **Parity:** the interpreter, the VM and native code enforce it. `RecordingHost` runs it on its virtual clock (`mono_ns`). `binaric-embed` decodes op `212` and calls `EmbedHost::conn_set_deadline`, which defaults to `(false, 38)` (`ENOSYS`).
 
 `tls_write` also now sends data of any length. It used to fail with errno `5` after 64 KiB, the size of the TLS library's queue.
+
+### `net_connect_timeout`, `net_scoped_connect_timeout`
+
+- **Why two:** `Cap<Net>` is linear, so concurrent tasks cannot share it. A coordinator mints one `Cap<NetScoped>` per worker with `net_restrict`, and each worker connects with that.
+- **Arguments:** `timeout_ms` in `1..=60_000`, `port` in `1..=65535`, `host` non-empty UTF-8 without NUL. Anything else is `22`, before the policy or the network is consulted.
+- **Policy:** the scoped cap's policy and the host's `--allow-net` policy must both allow the connection, else `13`. Under `cidr:` or `lan` every address is checked again just before connecting to it.
+- **Time:** one limit over all of the host's addresses. A name lookup counts toward it but cannot be cut short; an IP literal needs none.
+- **Errors:** Linux numbers on every platform: `110` no answer in time, `111` refused, `113` / `101` unreachable, `2` unknown name.
+- **Result:** an ordinary blocking connection with `TCP_NODELAY`, as `net_connect` gives.
+- **Parity:** native code uses a non-blocking `connect` with `poll` (`select` on Windows). `RecordingHost` checks arguments and policy the same way; its connections open or are refused at once. `binaric-embed` checks the arguments, then answers `38` (`ENOSYS`).
+
+## Network policies
+
+`net_restrict` and `--allow-net` take one target and an optional port clause, separated by `;`:
+
+| Clause | Allows |
+| :--- | :--- |
+| `host:<name_or_ip>` | exactly this host text |
+| `cidr:<ip>/<prefix>` | addresses in the range (IPv4 `/0..=32`, IPv6 `/0..=128`); host bits in `<ip>` are ignored |
+| `lan` | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16`, `::1/128`, `fc00::/7`, `fe80::/10` |
+| `port:<n>`, `ports:<lo>-<hi>` | these ports; all when absent |
+
+- **Names are refused under `cidr:` and `lan`** (`13`): the host must be an IP literal. Otherwise whoever controls a name could point it at any address (DNS rebinding).
+- **IPv4-mapped IPv6** (`::ffff:a.b.c.d`) counts as the IPv4 address, so an IPv6 range never covers it.
+- **Malformed policies** (bad address or prefix, two targets, two port clauses, an unknown clause) are `22`.
+- **Narrowing only:** the host's policy is checked on every connection as well, so `net_restrict` cannot widen it.
+- **What they cover:** connecting and `udp_send`. They do not limit `net_listen` or `udp_recv`, which only receive.

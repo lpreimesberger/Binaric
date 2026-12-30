@@ -707,6 +707,37 @@ static BW_UNUSED int bw_accept(int fd) {
     return bw_sock_put(s);
 }
 
+/* A failed connect shows up in select's third set, not the second. */
+static BW_UNUSED int bw_connect_timeout(int fd, const struct sockaddr *addr, socklen_t len, int64_t left_ns) {
+    SOCKET s = bw_sock(fd);
+    u_long nonblocking = 1;
+    if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) { return bw_fail((DWORD)WSAGetLastError()); }
+    if (connect(s, addr, len) != 0) {
+        DWORD code = (DWORD)WSAGetLastError();
+        if (code != WSAEWOULDBLOCK) { return bw_fail(code); }
+        fd_set done, failed;
+        struct timeval tv;
+        FD_ZERO(&done);
+        FD_ZERO(&failed);
+        done.fd_array[0] = s;
+        done.fd_count = 1;
+        failed.fd_array[0] = s;
+        failed.fd_count = 1;
+        int64_t left_us = (left_ns + 999) / 1000;
+        tv.tv_sec = (long)(left_us / 1000000);
+        tv.tv_usec = (long)(left_us % 1000000);
+        int ready = select(0, NULL, &done, &failed, &tv);
+        if (ready < 0) { return bw_fail((DWORD)WSAGetLastError()); }
+        if (ready == 0) { errno = ETIMEDOUT; return -1; }
+        int err = 0;
+        int err_len = (int)sizeof(err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &err_len) != 0) { return bw_fail((DWORD)WSAGetLastError()); }
+        if (err != 0) { return bw_fail((DWORD)err); }
+    }
+    nonblocking = 0;
+    return bw_sock_rc(ioctlsocket(s, FIONBIO, &nonblocking));
+}
+
 /* Timeouts are a DWORD of milliseconds here, not a timeval. SO_REUSEADDR would let another
  * process take over the port, and rebinding after a close works without it. */
 static BW_UNUSED int bw_setsockopt(int fd, int level, int opt, const void *val, socklen_t len) {
@@ -828,6 +859,7 @@ static BW_UNUSED void bw_startup(int *argc, char ***argv) {
 
 #define socket(f, t, p) bw_socket((f), (t), (p))
 #define connect(fd, a, l) bw_sock_rc(connect(bw_sock(fd), (a), (socklen_t)(l)))
+#define binaric_connect_timeout(fd, a, l, ns) bw_connect_timeout((fd), (a), (l), (ns))
 #define bind(fd, a, l) bw_sock_rc(bind(bw_sock(fd), (a), (socklen_t)(l)))
 #define listen(fd, n) bw_sock_rc(listen(bw_sock(fd), (n)))
 #define accept(fd, a, l) bw_accept(fd)

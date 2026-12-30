@@ -8,6 +8,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -2561,7 +2562,15 @@ int64_t binaric_fs_mkdir(int64_t rtok, const BinaricBytes *path, int64_t *out_ok
     return rtok;
 }
 
+#define BINARIC_NET_HOST 0
+#define BINARIC_NET_CIDR 1
+#define BINARIC_NET_LAN 2
+
 typedef struct {
+    int kind; /* BINARIC_NET_* */
+    int family;       /* cidr */
+    uint8_t addr[16]; /* cidr, network order */
+    int prefix;       /* cidr */
     char host[256];
     uint16_t port_lo;
     uint16_t port_hi;
@@ -2585,6 +2594,83 @@ static int binaric_parse_u16_strict(const char *s, size_t len, uint16_t *out) {
     return 1;
 }
 
+static int binaric_prefix_eq(const uint8_t *a, const uint8_t *b, int prefix) {
+    size_t whole = (size_t)(prefix / 8);
+    int rest = prefix % 8;
+    if (memcmp(a, b, whole) != 0) { return 0; }
+    return rest == 0 || ((a[whole] ^ b[whole]) >> (8 - rest)) == 0;
+}
+
+/* The address is in the policy's range; mirrors NetPolicy::allows_ip. An IPv4-mapped IPv6
+ * address counts as the IPv4 address it reaches. */
+static int binaric_policy_allows_ip(const BinaricNetPolicy *pol, int family, const uint8_t *ip) {
+    static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    static const struct { uint8_t net[2]; int prefix; } lan4[5] = {
+        {{10, 0}, 8}, {{172, 16}, 12}, {{192, 168}, 16}, {{127, 0}, 8}, {{169, 254}, 16}
+    };
+    static const uint8_t loop6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static const uint8_t ula6[1] = {0xfc};
+    static const uint8_t link6[2] = {0xfe, 0x80};
+    if (pol->kind == BINARIC_NET_HOST) { return 1; }
+    if (family == AF_INET6 && memcmp(ip, mapped, sizeof(mapped)) == 0) { family = AF_INET; ip += 12; }
+    if (pol->kind == BINARIC_NET_CIDR) { return family == pol->family && binaric_prefix_eq(ip, pol->addr, pol->prefix); }
+    if (family == AF_INET) {
+        for (size_t i = 0u; i < 5u; i++) {
+            if (binaric_prefix_eq(ip, lan4[i].net, lan4[i].prefix)) { return 1; }
+        }
+        return 0;
+    }
+    return family == AF_INET6 && (memcmp(ip, loop6, 16u) == 0 || binaric_prefix_eq(ip, ula6, 7) || binaric_prefix_eq(ip, link6, 10));
+}
+
+static int binaric_policy_allows_sockaddr(const BinaricNetPolicy *pol, const struct sockaddr *sa) {
+    if (!pol || pol->kind == BINARIC_NET_HOST) { return 1; }
+    if (sa->sa_family == AF_INET) {
+        struct sockaddr_in a;
+        memcpy(&a, sa, sizeof(a));
+        return binaric_policy_allows_ip(pol, AF_INET, (const uint8_t *)&a.sin_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        struct sockaddr_in6 a;
+        memcpy(&a, sa, sizeof(a));
+        return binaric_policy_allows_ip(pol, AF_INET6, (const uint8_t *)&a.sin6_addr);
+    }
+    return 0;
+}
+
+/* Mirrors NetPolicy::allows: an address range admits only an IP literal. */
+static int binaric_policy_allows(const BinaricNetPolicy *pol, const char *host, int64_t port) {
+    if (port < (int64_t)pol->port_lo || port > (int64_t)pol->port_hi) { return 0; }
+    if (pol->kind == BINARIC_NET_HOST) { return strcmp(pol->host, host) == 0; }
+    uint8_t ip[16];
+    if (inet_pton(AF_INET, host, ip) == 1) { return binaric_policy_allows_ip(pol, AF_INET, ip); }
+    if (inet_pton(AF_INET6, host, ip) == 1) { return binaric_policy_allows_ip(pol, AF_INET6, ip); }
+    return 0;
+}
+
+static int binaric_parse_cidr(const char *s, size_t len, BinaricNetPolicy *pol) {
+    const char *slash = (const char *)memchr(s, '/', len);
+    char ip[64];
+    if (!slash) { return 0; }
+    size_t ip_len = (size_t)(slash - s);
+    size_t digits = len - ip_len - 1u;
+    if (ip_len == 0u || ip_len >= sizeof(ip) || digits == 0u) { return 0; }
+    memcpy(ip, s, ip_len);
+    ip[ip_len] = '\0';
+    if (inet_pton(AF_INET, ip, pol->addr) == 1) { pol->family = AF_INET; }
+    else if (inet_pton(AF_INET6, ip, pol->addr) == 1) { pol->family = AF_INET6; }
+    else { return 0; }
+    int prefix = 0;
+    for (size_t i = 1u; i <= digits; i++) {
+        if (slash[i] < '0' || slash[i] > '9') { return 0; }
+        prefix = prefix * 10 + (slash[i] - '0');
+        if (prefix > (pol->family == AF_INET ? 32 : 128)) { return 0; }
+    }
+    pol->prefix = prefix;
+    pol->kind = BINARIC_NET_CIDR;
+    return 1;
+}
+
 static BinaricNetPolicy *binaric_parse_net_policy(const BinaricBytes *raw, int *out_err) {
     size_t len = 0u;
     char *s = binaric_cstr_from_bytes(raw, &len, out_err);
@@ -2595,7 +2681,7 @@ static BinaricNetPolicy *binaric_parse_net_policy(const BinaricBytes *raw, int *
     if (len == 0u) { free(s); *out_err = 22; return NULL; }
     BinaricNetPolicy *pol = (BinaricNetPolicy *)calloc(1u, sizeof(BinaricNetPolicy));
     if (!pol) { free(s); *out_err = 12; return NULL; }
-    int has_host = 0, has_ports = 0;
+    int has_target = 0, has_ports = 0;
     size_t pos = 0u;
     while (pos <= len) {
         size_t semi = pos;
@@ -2609,8 +2695,16 @@ static BinaricNetPolicy *binaric_parse_net_policy(const BinaricBytes *raw, int *
             const char *h = c + 5u; size_t hlen = clen - 5u;
             while (hlen > 0u && binaric_is_space(*h)) { h++; hlen--; }
             while (hlen > 0u && binaric_is_space(h[hlen - 1u])) { hlen--; }
-            if (hlen == 0u || has_host || hlen >= sizeof(pol->host)) { free(pol); free(s); *out_err = 22; return NULL; }
-            memcpy(pol->host, h, hlen); pol->host[hlen] = '\0'; has_host = 1;
+            if (hlen == 0u || has_target || hlen >= sizeof(pol->host)) { free(pol); free(s); *out_err = 22; return NULL; }
+            memcpy(pol->host, h, hlen); pol->host[hlen] = '\0'; has_target = 1;
+        } else if (clen >= 5u && memcmp(c, "cidr:", 5u) == 0) {
+            const char *n = c + 5u; size_t nlen = clen - 5u;
+            while (nlen > 0u && binaric_is_space(*n)) { n++; nlen--; }
+            if (has_target || !binaric_parse_cidr(n, nlen, pol)) { free(pol); free(s); *out_err = 22; return NULL; }
+            has_target = 1;
+        } else if (clen == 3u && memcmp(c, "lan", 3u) == 0) {
+            if (has_target) { free(pol); free(s); *out_err = 22; return NULL; }
+            pol->kind = BINARIC_NET_LAN; has_target = 1;
         } else if (clen >= 5u && memcmp(c, "port:", 5u) == 0) {
             if (has_ports) { free(pol); free(s); *out_err = 22; return NULL; }
             uint16_t port = 0u;
@@ -2637,12 +2731,40 @@ static BinaricNetPolicy *binaric_parse_net_policy(const BinaricBytes *raw, int *
         pos = semi + 1u;
     }
     free(s);
-    if (!has_host) { free(pol); *out_err = 22; return NULL; }
+    if (!has_target) { free(pol); *out_err = 22; return NULL; }
     if (!has_ports) { pol->port_lo = 1u; pol->port_hi = 65535u; }
     return pol;
 }
 
-static int binaric_tcp_connect_host(const char *host, int64_t port, int *out_err) {
+#ifndef _WIN32 /* bw_connect_timeout in llvm_shim_win.h */
+/* connect(2) that gives up after left_ns with ETIMEDOUT; the socket is blocking again after. */
+static int binaric_connect_timeout(int s, const struct sockaddr *addr, socklen_t len, int64_t left_ns) {
+    int64_t deadline_ns = binaric_deadline_now() + left_ns;
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) != 0) { return -1; }
+    if (connect(s, addr, len) != 0) {
+        if (errno != EINPROGRESS && errno != EINTR) { return -1; }
+        struct pollfd p;
+        p.fd = s;
+        p.events = POLLOUT;
+        int ready;
+        do {
+            p.revents = 0;
+            ready = poll(&p, 1, (int)((binaric_deadline_left(deadline_ns) + 999999) / 1000000));
+        } while (ready < 0 && errno == EINTR);
+        if (ready < 0) { return -1; }
+        if (ready == 0) { errno = ETIMEDOUT; return -1; }
+        int err = 0;
+        socklen_t err_len = (socklen_t)sizeof(err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) { return -1; }
+        if (err != 0) { errno = err; return -1; }
+    }
+    return fcntl(s, F_SETFL, flags);
+}
+#endif
+
+/* Tries each of host's addresses that `pol` (if any) covers. deadline_ns: 0 for no limit. */
+static int binaric_tcp_connect_by(const char *host, int64_t port, const BinaricNetPolicy *pol, int64_t deadline_ns, int *out_err) {
     if (!host || host[0] == '\0' || port < 1 || port > 65535) { *out_err = 22; return -1; }
     char port_buf[16];
     snprintf(port_buf, sizeof(port_buf), "%" PRId64, port);
@@ -2655,20 +2777,36 @@ static int binaric_tcp_connect_host(const char *host, int64_t port, int *out_err
     int last_err = 111;
     int fd = -1;
     for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        if (!binaric_policy_allows_sockaddr(pol, rp->ai_addr)) { last_err = 13; continue; }
+        int64_t left_ns = binaric_deadline_left(deadline_ns);
+        if (left_ns == 0) { last_err = 110; break; }
         int s = socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC, rp->ai_protocol);
         if (s < 0) { last_err = errno ? errno : 5; continue; }
-        if (connect(s, rp->ai_addr, rp->ai_addrlen) == 0) {
+        errno = 0;
+        int rc = left_ns < 0 ? connect(s, rp->ai_addr, rp->ai_addrlen)
+                             : binaric_connect_timeout(s, rp->ai_addr, (socklen_t)rp->ai_addrlen, left_ns);
+        if (rc == 0) {
             int one = 1;
             (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
             fd = s;
             break;
         }
-        last_err = errno ? errno : 111;
+        last_err = errno == ETIMEDOUT ? 110 : errno ? errno : 111;
         close(s);
     }
     freeaddrinfo(res);
     if (fd < 0) { *out_err = last_err; return -1; }
     return fd;
+}
+
+/* The argument checks of the timed connects: a C string, or NULL and *out_err. */
+static char *binaric_timed_connect_host(const BinaricBytes *host, int64_t port, int64_t timeout_ms, int *out_err) {
+    *out_err = 22;
+    if (port < 1 || port > 65535 || timeout_ms < 1 || timeout_ms > 60000) { return NULL; }
+    size_t len = 0u;
+    char *chost = binaric_cstr_from_bytes(host, &len, out_err);
+    if (chost && len == 0u) { free(chost); *out_err = 22; return NULL; }
+    return chost;
 }
 
 int64_t binaric_net_resolve(int64_t dtok, const BinaricBytes *name, int64_t *out_ok, const BinaricBytes **out_addrs, int64_t *out_err) {
@@ -2723,7 +2861,22 @@ int64_t binaric_net_connect(int64_t ntok, const BinaricBytes *host, int64_t port
     int err = 22;
     char *chost = binaric_cstr_from_bytes(host, NULL, &err);
     if (!chost) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, err); return ntok; }
-    int fd = binaric_tcp_connect_host(chost, port, &err);
+    int fd = binaric_tcp_connect_by(chost, port, NULL, 0, &err);
+    free(chost);
+    if (fd < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, err); return ntok; }
+    int64_t ctok = binaric_cap_mint_derived(BINARIC_RES_CONN, fd, NULL);
+    if (ctok < 0) { close(fd); *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ntok; }
+    *out_sum = binaric_make_mint_sum(1, ctok, 0, 0, 0);
+    return ntok;
+}
+
+int64_t binaric_net_connect_timeout(int64_t ntok, const BinaricBytes *host, int64_t port, int64_t timeout_ms, const BinaricSum **out_sum) {
+    binaric_cap_require(BINARIC_RES_NET, ntok);
+    int err = 22;
+    char *chost = binaric_timed_connect_host(host, port, timeout_ms, &err);
+    int64_t deadline_ns = binaric_deadline_now() + timeout_ms * 1000000;
+    if (!chost) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, err); return ntok; }
+    int fd = binaric_tcp_connect_by(chost, port, NULL, deadline_ns, &err);
     free(chost);
     if (fd < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, err); return ntok; }
     int64_t ctok = binaric_cap_mint_derived(BINARIC_RES_CONN, fd, NULL);
@@ -2803,7 +2956,7 @@ int64_t binaric_net_restrict(int64_t ntok, const BinaricBytes *policy, const Bin
     return ntok;
 }
 
-int64_t binaric_net_scoped_connect(int64_t stok, const BinaricBytes *host, int64_t port, const BinaricSum **out_sum) {
+static int64_t binaric_scoped_connect_by(int64_t stok, const BinaricBytes *host, int64_t port, int timed, int64_t timeout_ms, const BinaricSum **out_sum) {
     BinaricNetPolicy pol_copy;
     int has_pol = 0;
     pthread_mutex_lock(&g_cap_mu);
@@ -2818,20 +2971,29 @@ int64_t binaric_net_scoped_connect(int64_t stok, const BinaricBytes *host, int64
     }
     pthread_mutex_unlock(&g_cap_mu);
     int err = 22;
-    char *chost = binaric_cstr_from_bytes(host, NULL, &err);
+    char *chost = timed ? binaric_timed_connect_host(host, port, timeout_ms, &err) : binaric_cstr_from_bytes(host, NULL, &err);
+    int64_t deadline_ns = timed ? binaric_deadline_now() + timeout_ms * 1000000 : 0;
     if (!chost) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, err); return stok; }
-    if (!has_pol || strcmp(pol_copy.host, chost) != 0 || port < (int64_t)pol_copy.port_lo || port > (int64_t)pol_copy.port_hi) {
+    if (!has_pol || !binaric_policy_allows(&pol_copy, chost, port)) {
         free(chost);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 13);
         return stok;
     }
-    int fd = binaric_tcp_connect_host(chost, port, &err);
+    int fd = binaric_tcp_connect_by(chost, port, &pol_copy, deadline_ns, &err);
     free(chost);
     if (fd < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, err); return stok; }
     int64_t ctok = binaric_cap_mint_derived(BINARIC_RES_CONN, fd, NULL);
     if (ctok < 0) { close(fd); *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return stok; }
     *out_sum = binaric_make_mint_sum(1, ctok, 0, 0, 0);
     return stok;
+}
+
+int64_t binaric_net_scoped_connect(int64_t stok, const BinaricBytes *host, int64_t port, const BinaricSum **out_sum) {
+    return binaric_scoped_connect_by(stok, host, port, 0, 0, out_sum);
+}
+
+int64_t binaric_net_scoped_connect_timeout(int64_t stok, const BinaricBytes *host, int64_t port, int64_t timeout_ms, const BinaricSum **out_sum) {
+    return binaric_scoped_connect_by(stok, host, port, 1, timeout_ms, out_sum);
 }
 
 int64_t binaric_conn_read(int64_t ctok, int64_t max_len, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {

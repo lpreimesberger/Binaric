@@ -1583,6 +1583,24 @@ fn lower_region(
                     let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
                     vec![cap_reg, sum_reg]
                 }
+                BedrockId::NetConnectTimeout => {
+                    if inputs.len() != 4 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetConnectTimeout expected 4 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_connect_timeout(i64 {}, ptr {}, i64 {}, i64 {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1], inputs[2], inputs[3]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
                 BedrockId::NetListen => {
                     if inputs.len() != 3 {
                         return Err(InterpError::RuntimeError(format!(
@@ -1651,6 +1669,24 @@ fn lower_region(
                         out,
                         "  {cap_reg} = call i64 @binaric_net_scoped_connect(i64 {}, ptr {}, i64 {}, ptr %bx{id}_sum)",
                         inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
+                    vec![cap_reg, sum_reg]
+                }
+                BedrockId::NetScopedConnectTimeout => {
+                    if inputs.len() != 4 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "NetScopedConnectTimeout expected 4 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let sum_reg = format!("%n{id}_1");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_net_scoped_connect_timeout(i64 {}, ptr {}, i64 {}, i64 {}, ptr %bx{id}_sum)",
+                        inputs[0], inputs[1], inputs[2], inputs[3]
                     );
                     let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
                     vec![cap_reg, sum_reg]
@@ -3178,10 +3214,12 @@ fn lower_function(
                 BedrockId::FsOpen
                 | BedrockId::FsSubdir
                 | BedrockId::NetConnect
+                | BedrockId::NetConnectTimeout
                 | BedrockId::NetListen
                 | BedrockId::NetAccept
                 | BedrockId::NetRestrict
                 | BedrockId::NetScopedConnect
+                | BedrockId::NetScopedConnectTimeout
                 | BedrockId::KeygenMlDsa87
                 | BedrockId::KeygenEd25519
                 | BedrockId::KeygenAes256Gcm
@@ -4433,6 +4471,14 @@ pub fn emit_llvm_module_with_options(
     let _ = writeln!(
         ir_text,
         "declare i64 @binaric_conn_set_deadline(i64, i64, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_connect_timeout(i64, ptr, i64, i64, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_scoped_connect_timeout(i64, ptr, i64, i64, ptr)"
     );
     let _ = writeln!(ir_text, "declare i64 @binaric_net_restrict(i64, ptr, ptr)");
     let _ = writeln!(

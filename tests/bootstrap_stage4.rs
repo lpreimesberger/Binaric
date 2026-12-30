@@ -532,7 +532,7 @@ fn closed_ext(idx: usize) -> Option<u8> {
 
 #[test]
 fn bct1_index_matches_bedrock_ext_op() {
-    assert_eq!(BedrockId::ALL.len(), 226);
+    assert_eq!(BedrockId::ALL.len(), 228);
     for (idx, id) in BedrockId::ALL.iter().enumerate() {
         let mapped = BedrockExtOp::from_bedrock_id(*id).map(|op| op as u8);
         assert_eq!(mapped, closed_ext(idx), "bedrock {idx} {}", id.name());

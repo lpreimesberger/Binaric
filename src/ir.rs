@@ -2058,6 +2058,10 @@ pub enum BedrockId {
     /// v0.26 (wire op 212): `conn_set_deadline`, one absolute time limit over every later
     /// operation on a connection, TLS handshakes included.
     ConnSetDeadline,
+    /// v0.26 (wire op 213): `net_connect` that gives up after a timeout.
+    NetConnectTimeout,
+    /// v0.26 (wire op 214): `net_scoped_connect` that gives up after a timeout.
+    NetScopedConnectTimeout,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2186,8 +2190,16 @@ pub const V025_BEDROCKS: [BedrockId; 4] = [
     BedrockId::UiFontLineMetrics,
 ];
 
-/// The v0.26 additive bedrocks, wire op `212`, appended after [`V025_BEDROCKS`].
-pub const V026_BEDROCKS: [BedrockId; 1] = [BedrockId::ConnSetDeadline];
+/// The v0.26 additive bedrocks, wire ops `212..=214`, appended after [`V025_BEDROCKS`].
+pub const V026_BEDROCKS: [BedrockId; 3] = [
+    BedrockId::ConnSetDeadline,
+    BedrockId::NetConnectTimeout,
+    BedrockId::NetScopedConnectTimeout,
+];
+
+/// Upper bound (one minute in milliseconds) accepted by `net_connect_timeout` and
+/// `net_scoped_connect_timeout`.
+pub const MAX_CONNECT_TIMEOUT_MS: i64 = 60_000;
 
 /// Upper bound (24 hours in milliseconds) accepted by `conn_set_timeouts` and
 /// `conn_set_deadline`.
@@ -2445,10 +2457,12 @@ impl BedrockId {
             BedrockId::FsMkdir => "fs_mkdir",
             BedrockId::NetResolve => "net_resolve",
             BedrockId::NetConnect => "net_connect",
+            BedrockId::NetConnectTimeout => "net_connect_timeout",
             BedrockId::NetListen => "net_listen",
             BedrockId::NetAccept => "net_accept",
             BedrockId::NetRestrict => "net_restrict",
             BedrockId::NetScopedConnect => "net_scoped_connect",
+            BedrockId::NetScopedConnectTimeout => "net_scoped_connect_timeout",
             BedrockId::NetScopedClose => "net_scoped_close",
             BedrockId::ConnRead => "conn_read",
             BedrockId::ConnWrite => "conn_write",
@@ -2621,10 +2635,12 @@ impl BedrockId {
             BedrockId::FsMkdir => "binaric.fs.mkdir/1",
             BedrockId::NetResolve => "binaric.net.resolve/1",
             BedrockId::NetConnect => "binaric.net.connect/1",
+            BedrockId::NetConnectTimeout => "binaric.net.connect_timeout/1",
             BedrockId::NetListen => "binaric.net.listen/1",
             BedrockId::NetAccept => "binaric.net.accept/1",
             BedrockId::NetRestrict => "binaric.net.restrict/1",
             BedrockId::NetScopedConnect => "binaric.net.scoped_connect/1",
+            BedrockId::NetScopedConnectTimeout => "binaric.net.scoped_connect_timeout/1",
             BedrockId::NetScopedClose => "binaric.net.scoped_close/1",
             BedrockId::ConnRead => "binaric.conn.read/1",
             BedrockId::ConnWrite => "binaric.conn.write/1",
@@ -2936,7 +2952,7 @@ impl BedrockId {
                 parent: ResourceId::FsRoot,
                 child: Type::Cap(ResourceId::FsRoot),
             },
-            BedrockId::NetConnect => CapLaw::MintDerived {
+            BedrockId::NetConnect | BedrockId::NetConnectTimeout => CapLaw::MintDerived {
                 parent: ResourceId::Net,
                 child: Type::Cap(ResourceId::Conn),
             },
@@ -2952,10 +2968,12 @@ impl BedrockId {
                 parent: ResourceId::Net,
                 child: Type::Cap(ResourceId::NetScoped),
             },
-            BedrockId::NetScopedConnect => CapLaw::MintDerived {
-                parent: ResourceId::NetScoped,
-                child: Type::Cap(ResourceId::Conn),
-            },
+            BedrockId::NetScopedConnect | BedrockId::NetScopedConnectTimeout => {
+                CapLaw::MintDerived {
+                    parent: ResourceId::NetScoped,
+                    child: Type::Cap(ResourceId::Conn),
+                }
+            }
             BedrockId::KeygenMlDsa87 => CapLaw::MintDerived {
                 parent: ResourceId::KeyRng,
                 child: Type::Cap(ResourceId::Key(KeyAlg::MlDsa87)),
@@ -3104,6 +3122,18 @@ impl BedrockId {
             BedrockId::FsMkdir => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
             BedrockId::NetResolve => vec![Type::Cap(ResourceId::Dns), Type::Bytes],
             BedrockId::NetConnect => vec![Type::Cap(ResourceId::Net), Type::Bytes, Type::I64],
+            BedrockId::NetConnectTimeout => vec![
+                Type::Cap(ResourceId::Net),
+                Type::Bytes,
+                Type::I64,
+                Type::I64,
+            ],
+            BedrockId::NetScopedConnectTimeout => vec![
+                Type::Cap(ResourceId::NetScoped),
+                Type::Bytes,
+                Type::I64,
+                Type::I64,
+            ],
             BedrockId::NetListen => vec![Type::Cap(ResourceId::Net), Type::Bytes, Type::I64],
             BedrockId::NetAccept => vec![Type::Cap(ResourceId::Listener)],
             BedrockId::NetRestrict => vec![Type::Cap(ResourceId::Net), Type::Bytes],
@@ -3412,7 +3442,9 @@ impl BedrockId {
                     Type::I64,
                 ]
             }
-            BedrockId::NetConnect => vec![Type::Cap(ResourceId::Net), open_sum(ResourceId::Conn)],
+            BedrockId::NetConnect | BedrockId::NetConnectTimeout => {
+                vec![Type::Cap(ResourceId::Net), open_sum(ResourceId::Conn)]
+            }
             BedrockId::NetListen => vec![
                 Type::Cap(ResourceId::Net),
                 Type::Sum(vec![
@@ -3426,7 +3458,7 @@ impl BedrockId {
             BedrockId::NetRestrict => {
                 vec![Type::Cap(ResourceId::Net), open_sum(ResourceId::NetScoped)]
             }
-            BedrockId::NetScopedConnect => {
+            BedrockId::NetScopedConnect | BedrockId::NetScopedConnectTimeout => {
                 vec![Type::Cap(ResourceId::NetScoped), open_sum(ResourceId::Conn)]
             }
             BedrockId::NetScopedClose => vec![close_sum(ResourceId::NetScoped)],
@@ -3845,10 +3877,12 @@ impl BedrockId {
             | BedrockId::FsMkdir => EffectMask::FS,
             BedrockId::NetResolve
             | BedrockId::NetConnect
+            | BedrockId::NetConnectTimeout
             | BedrockId::NetListen
             | BedrockId::NetAccept
             | BedrockId::NetRestrict
             | BedrockId::NetScopedConnect
+            | BedrockId::NetScopedConnectTimeout
             | BedrockId::NetScopedClose
             | BedrockId::ConnRead
             | BedrockId::ConnWrite

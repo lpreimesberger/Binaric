@@ -1,6 +1,7 @@
 use crate::bui::Cmd;
 use crate::interp::{
-    decode_typed_value, encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord, Value,
+    check_timed_connect, decode_typed_value, encode_framed_entries, HostEnv, NetPolicy, ParHost,
+    TraceRecord, Value,
 };
 use crate::ir::{
     Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
@@ -1805,6 +1806,51 @@ impl OsHost {
         }
     }
 
+    /// Connects within `scope` and the host's own policy, giving up `timeout_ms` from now however
+    /// many addresses `host` has. `port` is already checked. A name lookup counts toward the time
+    /// but cannot be cut short.
+    fn connect_timed(
+        &mut self,
+        scope: Option<&NetPolicy>,
+        host: &str,
+        port: i64,
+        timeout_ms: i64,
+        new_tok: u64,
+    ) -> (bool, i64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let policies = || scope.into_iter().chain(self.root_net_policy.as_ref());
+        if !policies().all(|p| p.allows(host, port)) {
+            return (false, 13);
+        }
+        let addrs = match (host, port as u16).to_socket_addrs() {
+            Ok(a) => a,
+            Err(e) => {
+                let errno = binaric_crypto_rt::os_errno::os_errno(&e).unwrap_or(ENOENT);
+                return (false, errno);
+            }
+        };
+        let mut err = ENOENT;
+        for addr in addrs {
+            if !policies().all(|p| p.allows_ip(addr.ip())) {
+                err = 13;
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return (false, ETIMEDOUT);
+            }
+            match TcpStream::connect_timeout(&addr, left) {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    self.conns.insert(new_tok, NetConn::new(stream));
+                    return (true, 0);
+                }
+                Err(e) => err = conn_io_errno(&e),
+            }
+        }
+        (false, err)
+    }
+
     /// Shared body of `cap_close` and `cap_close_total`. A `/1` close that fails keeps the
     /// handle (the cap goes back to the caller); a total close always releases it, then
     /// reports. With a live `Tls` on the conn, `conn_close/2` tears the session down without
@@ -2903,6 +2949,38 @@ impl HostEnv for OsHost {
             return (false, 13);
         }
         self.net_connect(0, host, port, new_tok)
+    }
+
+    fn net_connect_timeout(
+        &mut self,
+        _net_tok: u64,
+        host: &[u8],
+        port: i64,
+        timeout_ms: i64,
+        new_tok: u64,
+    ) -> (bool, i64) {
+        match check_timed_connect(host, port, timeout_ms) {
+            Ok(h) => self.connect_timed(None, h, port, timeout_ms, new_tok),
+            Err(e) => (false, e),
+        }
+    }
+
+    fn net_scoped_connect_timeout(
+        &mut self,
+        scoped_tok: u64,
+        host: &[u8],
+        port: i64,
+        timeout_ms: i64,
+        new_tok: u64,
+    ) -> (bool, i64) {
+        let h = match check_timed_connect(host, port, timeout_ms) {
+            Ok(h) => h,
+            Err(e) => return (false, e),
+        };
+        let Some(scope) = self.scoped_policies.get(&scoped_tok).cloned() else {
+            return (false, 9);
+        };
+        self.connect_timed(Some(&scope), h, port, timeout_ms, new_tok)
     }
 
     fn conn_read(&mut self, conn_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {

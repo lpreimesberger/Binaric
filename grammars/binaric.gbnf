@@ -273,7 +273,8 @@ bedrock-3 ::=
 
 bedrock-4 ::=
   "udp_send" | "aead_seal_aes256gcm" | "proc_spawn" | "chan_send_after" | "ui_image_load" |
-  "ui_image_create" | "verify_mldsa87_ctx" | "ui_text_advances"
+  "ui_image_create" | "verify_mldsa87_ctx" | "ui_text_advances" |
+  "net_connect_timeout" | "net_scoped_connect_timeout"
 
 bedrock-5 ::=
   "udp_recv" | "ui_measure_text" | "ui_measure_text_fx"

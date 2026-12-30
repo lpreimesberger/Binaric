@@ -1,7 +1,7 @@
 use crate::bui::Cmd;
 use crate::interp::{
-    check_timed_connect, decode_typed_value, encode_framed_entries, HostEnv, NetPolicy, ParHost,
-    TraceRecord, Value,
+    check_exit_code, check_timed_connect, decode_typed_value, encode_framed_entries, HostEnv,
+    NetPolicy, ParHost, TraceRecord, Value,
 };
 use crate::ir::{
     Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -379,6 +380,20 @@ impl Chan {
         st.bytes += msg.len();
         self.wake_one(sched, st.waiting);
         Ok(())
+    }
+
+    /// The oldest queued message, or at once `EAGAIN` with a sender alive and `EPIPE` without
+    /// one. The caller stays runnable throughout, so the scheduler registry is not involved.
+    fn try_recv(&self) -> Result<Msg, i64> {
+        let mut st = lock(&self.state);
+        match st.queue.pop_front() {
+            Some(m) => {
+                st.bytes -= m.len();
+                Ok(m)
+            }
+            None if st.live_tx == 0 => Err(EPIPE),
+            None => Err(EAGAIN),
+        }
     }
 
     fn close_tx(&self, sched: &Sched) {
@@ -1169,6 +1184,9 @@ pub struct OsHost {
     env_snapshot: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
     /// v0.18: read-only program argument snapshot (`with_args`). Shared with `par` children.
     args_snapshot: Arc<Vec<Vec<u8>>>,
+    /// v0.27: the last valid `exit_set` status. Shared with every forked host, so a task that
+    /// was handed the `Cap<Exit>` sets the status of the whole run.
+    exit_code: Arc<AtomicU8>,
     /// v0.10: the exec allowlist (`with_exec_allow`). Read-only config, shared.
     exec_allow: Arc<Vec<ExecAllow>>,
     /// v0.10: children's working directory (`with_exec_cwd`); `None` is the host's cwd.
@@ -1308,6 +1326,7 @@ impl OsHost {
             next_fork_is_task: false,
             env_snapshot: Arc::new(BTreeMap::new()),
             args_snapshot: Arc::new(Vec::new()),
+            exit_code: Arc::new(AtomicU8::new(0)),
             exec_allow: Arc::new(Vec::new()),
             exec_cwd: None,
             children: BTreeMap::new(),
@@ -1637,6 +1656,22 @@ impl OsHost {
             out.push((res, tok));
         }
         out
+    }
+
+    /// The value of a received typed message, its caps installed on this host.
+    #[allow(clippy::type_complexity)]
+    fn open_typed_msg(
+        &mut self,
+        ty: &Type,
+        msg: Msg,
+        fresh_tok: &mut dyn FnMut() -> u64,
+    ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
+        let Msg::Typed(msg, carried) = msg else {
+            return Err(EBADF);
+        };
+        let caps = self.install_typed_caps(carried, fresh_tok);
+        let val = decode_typed_value(ty, &msg, &caps).map_err(|_| EIO)?;
+        Ok((val, caps))
     }
 
     /// Blocks until a message, end of stream (`EPIPE`) or deadlock (`EDEADLK`). While it
@@ -3508,6 +3543,13 @@ impl HostEnv for OsHost {
         }
     }
 
+    fn chan_try_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
+        match Self::chan_end_bytes(&self.rxs, rx_tok)?.try_recv()? {
+            Msg::Plain(msg, None) => Ok(msg),
+            _ => Err(EBADF),
+        }
+    }
+
     fn tx_close(&mut self, tx_tok: u64) -> Result<(), i64> {
         Self::chan_end_bytes(&self.txs, tx_tok)?;
         let chan = self.txs.remove(&tx_tok).expect("checked above");
@@ -3587,6 +3629,16 @@ impl HostEnv for OsHost {
             return None;
         }
         self.args_snapshot.get(idx as usize).cloned()
+    }
+
+    fn exit_set(&mut self, _exit_tok: u64, code: i64) -> Result<(), i64> {
+        self.exit_code
+            .store(check_exit_code(code)?, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn exit_code(&self) -> u8 {
+        self.exit_code.load(Ordering::SeqCst)
     }
 
     // v0.10 environment and processes.
@@ -3901,13 +3953,18 @@ impl HostEnv for OsHost {
         fresh_tok: &mut dyn FnMut() -> u64,
     ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
         let chan = Self::chan_end_typed(&self.rxs, rx_tok, ty)?;
-        let (msg, carried) = match self.recv_msg(chan)? {
-            Msg::Typed(msg, carried) => (msg, carried),
-            _ => return Err(EBADF),
-        };
-        let caps = self.install_typed_caps(carried, fresh_tok);
-        let val = decode_typed_value(ty, &msg, &caps).map_err(|_| EIO)?;
-        Ok((val, caps))
+        let msg = self.recv_msg(chan)?;
+        self.open_typed_msg(ty, msg, fresh_tok)
+    }
+
+    fn chan_try_recv_t(
+        &mut self,
+        ty: &Type,
+        rx_tok: u64,
+        fresh_tok: &mut dyn FnMut() -> u64,
+    ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
+        let msg = Self::chan_end_typed(&self.rxs, rx_tok, ty)?.try_recv()?;
+        self.open_typed_msg(ty, msg, fresh_tok)
     }
 
     fn tx_close_t(&mut self, ty: &Type, tx_tok: u64) -> Result<(), i64> {
@@ -4152,6 +4209,7 @@ impl HostEnv for OsHost {
         c.root_open_err = self.root_open_err;
         c.env_snapshot = Arc::clone(&self.env_snapshot);
         c.args_snapshot = Arc::clone(&self.args_snapshot);
+        c.exit_code = Arc::clone(&self.exit_code);
         c.exec_allow = Arc::clone(&self.exec_allow);
         c.exec_cwd = self.exec_cwd.clone();
 

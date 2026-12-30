@@ -48,6 +48,8 @@ pub struct Screenshot {
     pub pixmap: Pixmap,
     /// The trace, when [`Record::trace`] was set.
     pub trace: Option<Vec<Value>>,
+    /// The app's `exit_set` status, 0 if it set none.
+    pub exit_code: u8,
 }
 
 #[derive(Default)]
@@ -406,7 +408,7 @@ pub fn screenshot(
     }
     let trace = rec.record.trace.then(|| std::mem::take(&mut rec.entries));
     drop(rec);
-    ran?;
+    let exit_code = ran?;
     let shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
     let (frame, fonts) = shown
         .frame
@@ -419,5 +421,9 @@ pub fn screenshot(
     let pixmap = renderer
         .render_with(frame, w, h, 1.0, &store)
         .ok_or_else(|| format!("cannot render a {w}x{h} frame"))?;
-    Ok(Screenshot { pixmap, trace })
+    Ok(Screenshot {
+        pixmap,
+        trace,
+        exit_code,
+    })
 }

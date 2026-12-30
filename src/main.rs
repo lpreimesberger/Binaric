@@ -33,13 +33,13 @@ use binaric::hash::{
 };
 use binaric::hello_loop_trace;
 use binaric::interp::{
-    exec, exec_with_resolver, EmptyResolver, HostArg, HostResult, InterpError, NetPolicy,
+    exec, exec_with_resolver, EmptyResolver, HostArg, HostEnv, HostResult, InterpError, NetPolicy,
     RecordingHost, SubgraphResolver,
 };
 use binaric::ir::{DstPort, EffectMask, NodeId, RegionId, ResourceId, SrcPort, SubgraphHash, Type};
 use binaric::llvm::{
-    compile_to_native, compile_to_native_with_options, emit_llvm_module_with_options,
-    LlvmEmitOptions,
+    check_native_lowerable, compile_to_native, compile_to_native_with_options,
+    emit_llvm_module_with_options, LlvmEmitOptions,
 };
 use binaric::os_host::OsHost;
 use binaric::sexpr::{
@@ -181,6 +181,7 @@ fn run_cli() -> Result<(), String> {
         Some("check") => {
             let (store_dir, rest) = split_optional_store(&args[2..])?;
             let mut graph_json_flag = false;
+            let mut native = false;
             let mut trust_paths: Vec<PathBuf> = Vec::new();
             let mut pos: Vec<&String> = Vec::new();
             let mut advisories: Option<PathBuf> = None;
@@ -207,6 +208,10 @@ fn run_cli() -> Result<(), String> {
                         graph_json_flag = true;
                         i += 1;
                     }
+                    "--native" => {
+                        native = true;
+                        i += 1;
+                    }
                     "--trust" => {
                         let p = rest.get(i + 1).ok_or_else(|| {
                             "--trust requires a .bpub.json public key path".to_string()
@@ -224,11 +229,11 @@ fn run_cli() -> Result<(), String> {
                 }
             }
             let path = pos.first().copied().ok_or_else(|| {
-                "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]".to_string()
+                "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--native] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]".to_string()
             })?;
             if pos.len() > 1 {
                 return Err(
-                    "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]".to_string(),
+                    "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--native] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]".to_string(),
                 );
             }
             trust.trust = trust_paths.clone();
@@ -238,6 +243,7 @@ fn run_cli() -> Result<(), String> {
                 path,
                 store_dir.as_deref(),
                 graph_json_flag,
+                native,
                 &trust_paths,
                 enforcement.as_ref(),
             )
@@ -463,8 +469,9 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
     }
     let text: &[&str] = match cmd {
         "check" => &[
-            "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]",
+            "usage: binaric check <file.sexpr> [--store <dir>] [--graph-json] [--native] [--trust <file.bpub.json>]... [--advisories <dir>] [--manifest <binaric.json>] [--trust-auditor <file.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]",
             "  Parse and type-check a program; prints its hash and effect set. Exit 0 = accepted.",
+            "  --native also requires that 'binaric compile' can lower it, and names the first op it cannot.",
         ],
         "run" => &[
             "usage: binaric run <file.sexpr> [--store <dir>] [--fs-root <dir>] [--fuel <n|unlimited>] [args...]",
@@ -1222,6 +1229,7 @@ fn cmd_check(
     path: &str,
     store_dir: Option<&Path>,
     graph_json_mode: bool,
+    native: bool,
     trust_paths: &[PathBuf],
     enforcement: Option<&Enforcement>,
 ) -> Result<(), String> {
@@ -1275,6 +1283,9 @@ fn cmd_check(
         println!("BLAKE3: {}", committed.hash_hex());
         println!("{}", print_program(&committed.program));
     }
+    if native {
+        check_native(&committed, store_opt.as_ref())?;
+    }
     if let Some(enforcement) = enforcement {
         let roots = [EntryRoot::new(path, &committed)];
         let report = match &store_opt {
@@ -1289,6 +1300,63 @@ fn cmd_check(
     }
     Ok(())
 }
+
+/// `check --native`: fails, naming the op, when `binaric compile` could not lower the program.
+fn check_native(committed: &CommittedProgram, store: Option<&Store>) -> Result<(), String> {
+    let resolver: &dyn SubgraphResolver = match store {
+        Some(store) => store,
+        None => &EmptyResolver,
+    };
+    check_native_lowerable(committed, resolver).map_err(|e| {
+        let mut msg = e.to_string();
+        // Name the subgraph as the store does.
+        for (name, hash) in store.and_then(|s| s.list_names().ok()).unwrap_or_default() {
+            let hex = format!("#{})", hash.to_hex());
+            if msg.contains(&hex) {
+                msg = msg.replace(&hex, &format!("@{name} {hex}"));
+                break;
+            }
+        }
+        format!("not native-compilable: {msg}")
+    })
+}
+
+/// Ends the process with the program's `exit_set` status, if it set one other than 0. Called
+/// last, once the program has returned and its output is printed.
+fn exit_with_program_status(code: u8) {
+    if code != 0 {
+        std::process::exit(i32::from(code));
+    }
+}
+
+/// `(cap exit)` needs no positional argument: explicit arguments that leave out just those
+/// match the rest of the signature.
+fn omits_only_exit(given: usize, arg_types: &[Type]) -> bool {
+    let exits = arg_types.iter().filter(|t| **t == EXIT_CAP).count();
+    exits > 0 && given + exits == arg_types.len()
+}
+
+/// Builds the arguments accepted by [`omits_only_exit`].
+fn fill_exit_caps<S: AsRef<std::ffi::OsStr>>(
+    given: &[S],
+    arg_types: &[Type],
+) -> Result<Vec<HostArg>, String> {
+    let mut given = given.iter().enumerate();
+    arg_types
+        .iter()
+        .map(|ty| {
+            if *ty == EXIT_CAP {
+                return Ok(HostArg::Cap(ResourceId::Exit));
+            }
+            let (i, raw) = given
+                .next()
+                .ok_or_else(|| "too few arguments".to_string())?;
+            parse_host_arg(os_to_str(raw.as_ref(), &format!("arg {i}"))?, ty, i)
+        })
+        .collect()
+}
+
+const EXIT_CAP: Type = Type::Cap(ResourceId::Exit);
 
 fn keystore_denied_message() -> String {
     "permission denied: program requires (cap keystore); pass --key-slot <name>=<uri>, --key-policy <path.json> or --allow-keystore".to_string()
@@ -1499,6 +1567,8 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         (built, Vec::new())
+    } else if omits_only_exit(pos_args.len(), body_args) {
+        (fill_exit_caps(&pos_args, body_args)?, Vec::new())
     } else if pos_args.len() == non_cap_types.len() {
         let mut built = Vec::with_capacity(body_args.len());
         let mut cursor = 0usize;
@@ -1559,7 +1629,7 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
     }
 
     let trust_ring = load_optional_trust_ring(trust_dir.as_deref(), use_trust_store, &[])?;
-    let (lines, results) = if let Some(dir) = fs_root {
+    let (lines, results, exit_code) = if let Some(dir) = fs_root {
         let mut host = OsHost::with_fs_root(dir)
             .with_args(prog_args)
             .with_inherited_stdin(true);
@@ -1572,7 +1642,7 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
             None => exec(&committed, host_args, &mut host, fuel),
         }
         .map_err(|e| e.to_string())?;
-        (std::mem::take(&mut host.lines), results)
+        (std::mem::take(&mut host.lines), results, host.exit_code())
     } else {
         let mut host = RecordingHost::default().with_args(prog_args);
         host.trust = trust_ring;
@@ -1592,7 +1662,8 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
             None => exec(&committed, host_args, &mut host, fuel),
         }
         .map_err(|e| e.to_string())?;
-        (host.lines, results)
+        let exit_code = host.exit_code();
+        (host.lines, results, exit_code)
     };
 
     binaric::advisory_sync::maybe_refresh_and_warn_runtime(
@@ -1605,6 +1676,7 @@ fn cmd_run_os(path: &Path, rest: &[std::ffi::OsString]) -> Result<(), String> {
         println!("{line}");
     }
     eprintln!("results={results:?}");
+    exit_with_program_status(exit_code);
     Ok(())
 }
 
@@ -2077,11 +2149,12 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
     );
 
     // Step 11: Default-deny authority check against entry caps.
-    let mut granted: BTreeSet<String> =
-        ["stdout", "stderr", "stdin", "log", "clock", "mono", "args"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+    let mut granted: BTreeSet<String> = [
+        "stdout", "stderr", "stdin", "log", "clock", "mono", "args", "exit",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     for pin in &granted_pins {
         granted.insert(ResourceId::Pin(*pin).name().into_owned());
     }
@@ -2262,6 +2335,10 @@ fn cmd_run_bundle_os(raw: &[u8], args: &[std::ffi::OsString]) -> Result<(), Stri
         }
     }
     eprintln!("results={results:?}");
+    let exit_code = host.exit_code();
+    // Exiting skips destructors, and the host's wipe keys and flush TPM handles.
+    drop(host);
+    exit_with_program_status(exit_code);
     Ok(())
 }
 
@@ -3069,7 +3146,7 @@ fn project_help() -> String {
         "",
         "binaric project test:",
         "  Runs each test under a pure, default-deny RecordingHost: interp and BIRC must",
-        "  agree on results. Set \"cli_args\": [...] to grant (cap args); other caps stay",
+        "  agree on results. Set \"cli_args\": [...] to grant (cap args); (cap exit) is always granted; other caps stay",
         "  denied. expect_bool / expect_i64 / expect_str / expect_bytes assert the first",
         "  non-cap result.",
         "",
@@ -3365,6 +3442,9 @@ fn parse_run_args_with_optional_args_cap_os(
         return Ok((host_args, prog_args));
     }
 
+    if omits_only_exit(effective_args.len(), arg_types) {
+        return Ok((fill_exit_caps(&effective_args, arg_types)?, Vec::new()));
+    }
     if effective_args.len() != arg_types.len() {
         return Err(format!(
             "program expects {} argument(s) ({:?}), got {}",
@@ -3446,16 +3526,20 @@ fn cmd_store_run_os(args: &[std::ffi::OsString]) -> Result<(), String> {
         kv: BTreeMap<String, i64>,
         results: Vec<String>,
     }
+    let exit_code = host.exit_code();
     let out = StoreRunOut {
         hash: hash.to_hex(),
-        stdout: host.lines,
-        kv: host.kv,
+        stdout: std::mem::take(&mut host.lines),
+        kv: std::mem::take(&mut host.kv),
         results: format_host_results(&results),
     };
     println!(
         "{}",
         serde_json::to_string(&out).map_err(|e| e.to_string())?
     );
+    // Exiting skips destructors, and the host's wipe keys and flush TPM handles.
+    drop(host);
+    exit_with_program_status(exit_code);
     Ok(())
 }
 

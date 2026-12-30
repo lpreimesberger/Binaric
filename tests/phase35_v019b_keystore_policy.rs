@@ -443,7 +443,7 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     assert_eq!(HASH_FORMAT_VERSION, 3, "HASH_FORMAT_VERSION must not move");
     assert_eq!(V019B_BEDROCKS.len(), 16);
     // v0.20a (7), v0.21a (5), v0.21b (6), v0.21c (2), v0.22 (4), v0.24 (5), v0.25 (4) and v0.26 (3) follow the v0.19b block.
-    let v19b_end = BedrockId::ALL.len() - 36;
+    let v19b_end = BedrockId::ALL.len() - 38;
     let tail = &BedrockId::ALL[v19b_end - 16..v19b_end];
     assert_eq!(tail, &V019B_BEDROCKS[..]);
     assert_eq!(
@@ -491,7 +491,7 @@ fn registry_names_ids_laws_effects_and_wire_ops() {
     }
     assert_eq!(BedrockExtOp::from_u8(178).map(|o| o as u8), Some(178));
     // 179..=185 are v0.20a (phase37).
-    assert!(BedrockExtOp::from_u8(215).is_none());
+    assert!(BedrockExtOp::from_u8(217).is_none());
     // The cap: wire 28, S-expr `(cap keystore)`, linear, never defaulted.
     assert_eq!(ResourceId::KeyStore.name(), "keystore");
     assert_eq!(ResourceId::KeyStore.wire_repr(), CapWire::Simple(28));

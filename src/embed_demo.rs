@@ -303,6 +303,7 @@ fn embed_res_to_std_shallow(r: binaric_embed::ResourceId) -> ResourceId {
         binaric_embed::ResourceId::Proc => ResourceId::Proc,
         binaric_embed::ResourceId::Child => ResourceId::Child,
         binaric_embed::ResourceId::Args => ResourceId::Args,
+        binaric_embed::ResourceId::Exit => ResourceId::Exit,
         binaric_embed::ResourceId::KeyStore => ResourceId::KeyStore,
         binaric_embed::ResourceId::Window => ResourceId::Window,
         binaric_embed::ResourceId::Clipboard => ResourceId::Clipboard,

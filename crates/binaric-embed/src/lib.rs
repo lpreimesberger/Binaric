@@ -394,6 +394,14 @@ pub const OP_CONN_SET_DEADLINE: u8 = 212;
 pub const OP_NET_CONNECT_TIMEOUT: u8 = 213;
 /// v0.26 `net_scoped_connect_timeout`: the same from a `Cap<NetScoped>`.
 pub const OP_NET_SCOPED_CONNECT_TIMEOUT: u8 = 214;
+/// v0.27 `chan_try_recv`: `(Cap<Rx>) -> (Cap<Rx>, Bool, Bytes, I64 err)`. Never parks the task:
+/// an empty queue with a live sender is `EAGAIN`. Tasks here are cooperative, so a loop of
+/// these does not let another task run; only a waiting `chan_recv` does.
+pub const OP_CHAN_TRY_RECV: u8 = 215;
+/// v0.27 `exit_set`: `(Cap<Exit>, I64 code) -> (Cap<Exit>, Bool, I64 err)`.
+pub const OP_EXIT_SET: u8 = 216;
+/// Largest status `exit_set` accepts.
+pub const MAX_EXIT_CODE: i64 = 125;
 /// Largest `DrawTextFx` / `ui_measure_text_fx` font size in 1/64 px (`512.0 px`).
 pub const MAX_FONT_SIZE_FX: i64 = 512 * 64;
 /// Most Unicode scalars accepted by `ui_text_advances`.
@@ -473,6 +481,8 @@ pub enum ResourceId {
     Clipboard,
     /// Read-only trust keyring (v0.22; simple wire code 31). This VM has none.
     Trust,
+    /// The program's exit status (v0.27; simple wire code 32).
+    Exit,
     Key(KeyAlg),
     /// One GPIO pin (HW tier). `u8` on purpose: it keeps `ResourceId` at 2 bytes and
     /// `ValType` small, which is most of the VM's RV32 stack. The wire `param` is `u16`;
@@ -539,6 +549,7 @@ impl ResourceId {
             29 => Ok(Self::Window),
             30 => Ok(Self::Clipboard),
             31 => Ok(Self::Trust),
+            32 => Ok(Self::Exit),
             r => Err(EmbedError::BadResourceId(r)),
         }
     }
@@ -2599,6 +2610,18 @@ impl ChanTable {
         }
     }
 
+    /// Queues the events and timers that are ready now. A receive that never waits calls it, as
+    /// the scheduler (which otherwise does this) may not run between two of them.
+    fn poll_sources(&mut self, host: &mut dyn EmbedHost) {
+        if self.n_watchers > 0 {
+            self.pump_events(host);
+        }
+        if self.n_timers > 0 {
+            let now = host.mono_now_ns();
+            self.fire_due(now);
+        }
+    }
+
     /// Takes what the host has reported so far (at most `MAX_EVENTS_PER_POLL`).
     fn pump_events(&mut self, host: &mut dyn EmbedHost) {
         for _ in 0..MAX_EVENTS_PER_POLL {
@@ -3256,6 +3279,11 @@ pub trait EmbedHost {
     fn args_get(&mut self, _args_tok: u64, _idx: i64, _out: &mut [u8]) -> Option<usize> {
         None
     }
+    /// v0.27 `exit_set`: record the program's exit status, already checked to be in
+    /// `0..=`[`MAX_EXIT_CODE`]. The program keeps running. Default: accepted and ignored.
+    fn exit_set(&mut self, _exit_tok: u64, _code: i64) -> Result<(), i64> {
+        Ok(())
+    }
     /// v0.10 `env_get`: copy the allowlisted variable `name` into `out` and return its
     /// length; `None` when unset, not allowlisted or longer than `out`. Default: `None`.
     fn env_get(&mut self, _env_tok: u64, _name: &[u8], _out: &mut [u8]) -> Option<usize> {
@@ -3819,6 +3847,7 @@ fn hash_resource_into(h: &mut Sha256, res: ResourceId) -> Result<(), EmbedError>
         ResourceId::Window => h.update(&[29]),
         ResourceId::Clipboard => h.update(&[30]),
         ResourceId::Trust => h.update(&[31]),
+        ResourceId::Exit => h.update(&[32]),
         ResourceId::Key(alg) => h.update(&[40, key_alg_tag(alg)]),
         ResourceId::Pin(n) => h.update(&[41, n]),
         ResourceId::Pwm(n) => h.update(&[42, n]),
@@ -6308,7 +6337,7 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_SCHED,
             sum: ExtSumSpec::None,
         },
-        56 => BedrockExtSpec {
+        56 | OP_CHAN_TRY_RECV => BedrockExtSpec {
             in_len: 1,
             out_len: 4,
             effect: EFFECT_SCHED,
@@ -6444,6 +6473,12 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             in_len: 2,
             out_len: 3,
             effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        OP_EXIT_SET => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_IO,
             sum: ExtSumSpec::None,
         },
         OP_ARGS_COUNT => BedrockExtSpec {
@@ -7911,13 +7946,7 @@ fn run_sched<'f, const REGS: usize, const STR_BUF: usize>(
         cur = loop {
             // Hardware events first (at every task switch, so a program that is always busy
             // still sees them), then the timers that came due. Neither charges fuel.
-            if scratch.chans.n_watchers > 0 {
-                scratch.chans.pump_events(host);
-            }
-            if scratch.chans.n_timers > 0 {
-                let now = host.mono_now_ns();
-                scratch.chans.fire_due(now);
-            }
+            scratch.chans.poll_sources(host);
             sched.drain_wakes(scratch);
             if let Some(t) = sched.pop_ready() {
                 break t;
@@ -8476,13 +8505,13 @@ fn chan_typed_arity(op_byte: u8, linear: bool) -> (usize, usize) {
                 (2, 3)
             }
         } // chan_send_t
-        4 => {
+        4 | 13 => {
             if linear {
                 (1, 2)
             } else {
                 (1, 4)
             }
-        } // chan_recv_t
+        } // chan_recv_t, chan_try_recv_t
         5 => (1, 1), // tx_close_t
         11 | 12 => (1, 2), // v0.15 tx_close_t/2, rx_close_t/2: (Bool ok, I64 err)
         // v0.14 phase 3 event sources: (source cap, [copy args], Tx<T>) -> (kept cap, Hand sum).
@@ -8570,7 +8599,7 @@ fn validate_chan_typed(
     allow_param_caps: bool,
 ) -> Result<(), EmbedError> {
     let op_byte = r.read_u8()?;
-    if op_byte > 12 {
+    if op_byte > 13 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
     if (7..=10).contains(&op_byte) {
@@ -8916,21 +8945,24 @@ enum Taken {
 }
 
 /// The shared front of a `chan_recv`: the end's family check, the deadlock release, a queued
-/// message, end of stream, or parking the task (which re-runs the receive when woken).
+/// message, end of stream, or parking the task (which re-runs the receive when woken). With
+/// `wait` false (`chan_try_recv*`) it answers `EAGAIN` instead of parking.
 fn take_msg<const REGS: usize, const STR_BUF: usize>(
     scratch: &mut VmScratch<REGS, STR_BUF>,
     family: u32,
     rtok: u64,
+    wait: bool,
 ) -> Taken {
     match scratch.chans.end_in(rtok, family, false) {
         None => Taken::Err(ERRNO_EBADF),
-        Some(_) if scratch.released => {
+        Some(_) if wait && scratch.released => {
             scratch.released = false;
             Taken::Err(ERRNO_EDEADLK)
         }
         Some((_, e)) => match scratch.chans.first_msg(e.chan) {
             Some((i, off, len)) => Taken::Msg(i, off, len),
             None if scratch.chans.chans[e.chan as usize].live_tx == 0 => Taken::Err(ERRNO_EPIPE),
+            None if !wait => Taken::Err(ERRNO_EAGAIN),
             None => {
                 scratch.chans.wait(scratch.cur_task, e.chan);
                 scratch.blocked = true;
@@ -9053,7 +9085,7 @@ fn exec_chan_carry<const REGS: usize, const STR_BUF: usize>(
             // chan_recv_F: `MintDerived { Rx:F -> F }`, the success arm also holds the bytes.
             let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx, pc_u32)?;
             ledger.require_live(rx, rtok)?;
-            let arm = match take_msg(scratch, family, rtok) {
+            let arm = match take_msg(scratch, family, rtok, true) {
                 Taken::Parked => return Ok(()),
                 Taken::Err(err) => sum_arm(scratch, sum_idx, 1, &[SlotVal::I64(err)], pc_u32)?,
                 Taken::Msg(i, off, len) => {
@@ -9300,7 +9332,7 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
         pc_u32,
     } = fw;
     let op_byte = r.read_u8()?;
-    if op_byte > 12 {
+    if op_byte > 13 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
     let (arm, instance) = if (7..=10).contains(&op_byte) {
@@ -9500,10 +9532,14 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
             }
         }
         _ => {
-            // chan_recv_t.
+            // chan_recv_t (4), chan_try_recv_t (13).
             let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], rx_res, pc_u32)?;
             ledger.require_live(rx_res, rtok)?;
-            let got = match take_msg(scratch, family, rtok) {
+            let wait = op_byte != 13;
+            if !wait {
+                scratch.chans.poll_sources(host);
+            }
+            let got = match take_msg(scratch, family, rtok, wait) {
                 Taken::Parked => return Ok(()),
                 Taken::Err(err) => Err(err),
                 Taken::Msg(i, off, len) => {
@@ -10469,6 +10505,41 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                     SlotVal::I64(ERRNO_ENOSYS),
                 )?;
             }
+        }
+        OP_EXIT_SET => {
+            let tok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Exit,
+                pc_u32,
+            )?;
+            ledger.require_live(ResourceId::Exit, tok)?;
+            let code = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let err = if (0..=MAX_EXIT_CODE).contains(&code) {
+                host.exit_set(tok, code).err().unwrap_or(0)
+            } else {
+                ERRNO_EINVAL
+            };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Exit,
+                    token_id: tok,
+                },
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[1],
+                SlotVal::Bool(err == 0),
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
         OP_ARGS_COUNT => {
             let atok = read_cap_slot(
@@ -11939,19 +12010,24 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
-        56 => {
+        56 | OP_CHAN_TRY_RECV => {
             // ChanRecv. An empty queue with a live sender parks the task (`scratch.blocked`;
             // the loop leaves its `pc` here, so this runs again when it wakes). Everything
             // else answers at once: a message; end of stream (`EPIPE`, every sender gone and
             // the queue drained); or `EDEADLK` if the scheduler released the task because
             // nothing could ever send (whatever the queue holds, so the outcome never
             // depends on timing).
+            // ChanTryRecv answers `EAGAIN` where ChanRecv would park, so it is never released.
+            let wait = op_byte == 56;
+            if !wait {
+                scratch.chans.poll_sources(host);
+            }
             let rtok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Rx, pc_u32)?;
             ledger.require_live(ResourceId::Rx, rtok)?;
             let none = SlotVal::ArenaBytes { off: 0, len: 0 };
             let (ok, data_slot, err) = match scratch.chans.end_in(rtok, FAMILY_BYTES, false) {
                 None => (false, none, ERRNO_EBADF),
-                Some(_) if scratch.released => {
+                Some(_) if wait && scratch.released => {
                     scratch.released = false;
                     (false, none, ERRNO_EDEADLK)
                 }
@@ -11980,6 +12056,7 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                     None if scratch.chans.chans[e.chan as usize].live_tx == 0 => {
                         (false, none, ERRNO_EPIPE)
                     }
+                    None if !wait => (false, none, ERRNO_EAGAIN),
                     None => {
                         scratch.chans.wait(scratch.cur_task, e.chan);
                         scratch.blocked = true;

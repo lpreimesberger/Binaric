@@ -6,7 +6,8 @@ events. Clipboard access is a separate capability, granted only with `--allow-cl
 Filesystem access is granted only with `binaric-ui run --fs-root <dir>` (or a packed app's
 `--fs-policy`). The network is granted only with `--allow-net <policy|any>` (`(cap net)`, limited
 to the policy) or `--allow-dns` (`(cap dns)`), and tasks and channels only with `--allow-sched`;
-the title bar names each, as in `caps=window net(lan) sched`. Environment and process access are
+the title bar names each, as in `caps=window net(lan) sched`. `(cap exit)`,
+which only sets the process exit status (`exit_set`), needs no flag. Environment and process access are
 never granted, and an app that asks for any other cap is refused.
 
 ```

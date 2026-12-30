@@ -158,6 +158,7 @@ fn to_embed_arg_non_sum(arg: &HostArg) -> EmbedHostArg<'_> {
             ResourceId::Proc => EmbedResourceId::Proc,
             ResourceId::Child => EmbedResourceId::Child,
             ResourceId::Args => EmbedResourceId::Args,
+            ResourceId::Exit => EmbedResourceId::Exit,
             ResourceId::KeyStore => EmbedResourceId::KeyStore,
             ResourceId::Window => EmbedResourceId::Window,
             ResourceId::Clipboard => EmbedResourceId::Clipboard,

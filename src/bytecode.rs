@@ -258,6 +258,9 @@ pub enum BedrockExtOp {
     /// v0.26: connects with a timeout.
     NetConnectTimeout = 213,
     NetScopedConnectTimeout = 214,
+    /// v0.27: a receive that never waits, and the deferred exit status.
+    ChanTryRecv = 215,
+    ExitSet = 216,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -493,6 +496,8 @@ impl BedrockExtOp {
             212 => Some(Self::ConnSetDeadline),
             213 => Some(Self::NetConnectTimeout),
             214 => Some(Self::NetScopedConnectTimeout),
+            215 => Some(Self::ChanTryRecv),
+            216 => Some(Self::ExitSet),
             _ => None,
         }
     }
@@ -648,6 +653,8 @@ impl BedrockExtOp {
             BedrockId::ConnSetDeadline => Some(Self::ConnSetDeadline),
             BedrockId::NetConnectTimeout => Some(Self::NetConnectTimeout),
             BedrockId::NetScopedConnectTimeout => Some(Self::NetScopedConnectTimeout),
+            BedrockId::ChanTryRecv => Some(Self::ChanTryRecv),
+            BedrockId::ExitSet => Some(Self::ExitSet),
             _ => None,
         }
     }
@@ -833,6 +840,8 @@ impl BedrockExtOp {
             Self::ConnSetDeadline => BedrockId::ConnSetDeadline,
             Self::NetConnectTimeout => BedrockId::NetConnectTimeout,
             Self::NetScopedConnectTimeout => BedrockId::NetScopedConnectTimeout,
+            Self::ChanTryRecv => BedrockId::ChanTryRecv,
+            Self::ExitSet => BedrockId::ExitSet,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -1112,7 +1121,7 @@ pub enum Instr {
     ///
     /// ```text
     /// u8   opcode = 35
-    /// u8   op                      ChanTypedOp::index() (0..=12)
+    /// u8   op                      ChanTypedOp::index() (0..=13)
     /// u16  arm                     only ops 7-10 (v0.14 event sources)
     /// u16  pin / panel             only ops 8 (gpio_watch_t) and 9 (touch_watch_t)
     /// Type ty                      message type (encoded like a sum field; a Sum is a
@@ -5647,10 +5656,15 @@ fn exec_vm_bedrock_ext(
             write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
             write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
         }
-        BedrockId::ChanRecv => {
-            let rtok = read_cap(regs, inputs[0], ResourceId::Rx, image, pc, "ChanRecv")?;
+        BedrockId::ChanRecv | BedrockId::ChanTryRecv => {
+            let rtok = read_cap(regs, inputs[0], ResourceId::Rx, image, pc, bid.name())?;
             check_live(tracker, ResourceId::Rx, rtok)?;
-            let (ok, data, err) = match host.chan_recv(rtok) {
+            let got = if bid == BedrockId::ChanRecv {
+                host.chan_recv(rtok)
+            } else {
+                host.chan_try_recv(rtok)
+            };
+            let (ok, data, err) = match got {
                 Ok(d) => (true, d, 0),
                 Err(e) => (false, Vec::new(), e),
             };
@@ -5673,6 +5687,27 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
             write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ExitSet => {
+            let tok = read_cap(regs, inputs[0], ResourceId::Exit, image, pc, "ExitSet")?;
+            check_live(tracker, ResourceId::Exit, tok)?;
+            let code = read_i64(regs, inputs[1], image, pc, "ExitSet code")?;
+            let (ok, err) = match host.exit_set(tok, code) {
+                Ok(()) => (true, 0),
+                Err(e) => (false, e),
+            };
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Exit,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
         }
         BedrockId::ArgsCount => {
             let tok = read_cap(regs, inputs[0], ResourceId::Args, image, pc, "ArgsCount")?;

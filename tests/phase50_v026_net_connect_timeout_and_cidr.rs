@@ -178,8 +178,11 @@ fn metadata_wire_ops_and_text_round_trip() {
         BedrockId::NetScopedConnectTimeout,
     ];
     assert_eq!(V026_BEDROCKS[1..], ids);
-    assert!(BedrockId::ALL.ends_with(&V026_BEDROCKS));
-    assert_eq!(BedrockExtOp::from_u8(215), None);
+    assert_eq!(
+        &BedrockId::ALL[BedrockId::ALL.len() - 5..BedrockId::ALL.len() - 2],
+        &V026_BEDROCKS
+    );
+    assert_eq!(BedrockExtOp::from_u8(217), None);
     assert_eq!(HASH_FORMAT_VERSION, 3);
     let rows = [
         (

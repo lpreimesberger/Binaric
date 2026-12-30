@@ -470,6 +470,15 @@ impl NetPolicy {
     }
 }
 
+/// The status `exit_set` stores for `code`: `EINVAL` (22) outside
+/// `0..=`[`MAX_EXIT_CODE`](crate::ir::MAX_EXIT_CODE).
+pub fn check_exit_code(code: i64) -> Result<u8, i64> {
+    u8::try_from(code)
+        .ok()
+        .filter(|c| i64::from(*c) <= crate::ir::MAX_EXIT_CODE)
+        .ok_or(22)
+}
+
 /// The argument checks of `net_connect_timeout` and `net_scoped_connect_timeout`, made before
 /// anything else. Returns the host text.
 pub fn check_timed_connect(host: &[u8], port: i64, timeout_ms: i64) -> Result<&str, i64> {
@@ -1198,6 +1207,12 @@ pub trait HostEnv {
     fn chan_recv(&mut self, _rx_tok: u64) -> Result<Vec<u8>, i64> {
         Err(38)
     }
+    /// v0.27 `chan_try_recv`: the oldest queued message, or at once `Err(EAGAIN)` while a
+    /// sender (or a pending timer) is alive and `Err(EPIPE)` once none is. It never waits, so
+    /// it is never `EDEADLK`. Default: `ENOSYS`.
+    fn chan_try_recv(&mut self, _rx_tok: u64) -> Result<Vec<u8>, i64> {
+        Err(38)
+    }
     /// `tx_close`: destroy the sending end `tx_tok` (used instead of `cap_close` for
     /// `Cap<Tx>`). On `Err` the program gets the cap back. Default: `ENOSYS`.
     fn tx_close(&mut self, _tx_tok: u64) -> Result<(), i64> {
@@ -1252,6 +1267,15 @@ pub trait HostEnv {
     /// `None` when out of range. Default: `None`.
     fn args_get(&mut self, _args_tok: u64, _idx: i64) -> Option<Vec<u8>> {
         None
+    }
+    /// v0.27 `exit_set`: record the status the process ends with once the program returns
+    /// ([`check_exit_code`] validates it; an invalid code changes nothing). Default: `ENOSYS`.
+    fn exit_set(&mut self, _exit_tok: u64, _code: i64) -> Result<(), i64> {
+        Err(38)
+    }
+    /// The status recorded by the last valid `exit_set`, 0 without one.
+    fn exit_code(&self) -> u8 {
+        0
     }
 
     // ---- v0.10 environment and processes ---------------------------------------------
@@ -1424,6 +1448,16 @@ pub trait HostEnv {
     /// install each cap's state, and return the value plus `(resource, token)` for every
     /// minted cap. Default: `ENOSYS`.
     fn chan_recv_t(
+        &mut self,
+        _ty: &Type,
+        _rx_tok: u64,
+        _fresh_tok: &mut dyn FnMut() -> u64,
+    ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
+        Err(38)
+    }
+    /// v0.27 `chan_try_recv_t<T>`: `chan_recv_t` that never waits, with the errnos of
+    /// `chan_try_recv`. Default: `ENOSYS`.
+    fn chan_try_recv_t(
         &mut self,
         _ty: &Type,
         _rx_tok: u64,
@@ -2325,6 +2359,8 @@ pub struct RecordingHost {
     /// v0.18 `args_count`/`args_get`: program arguments supplied to this invocation
     /// (0-indexed, excluding binary path `argv[0]`).
     pub args: Vec<Vec<u8>>,
+    /// v0.27: the last valid `exit_set` status (default 0). Nothing exits.
+    pub exit_code: u8,
     /// v0.10 scripted processes: absolute exe path -> (canned stdout, exit status). Only
     /// these exes may be spawned (`EACCES` otherwise); nothing really runs.
     pub proc_script: BTreeMap<Vec<u8>, (Vec<u8>, i64)>,
@@ -2828,6 +2864,55 @@ impl RecordingHost {
             c.live_tx = c.live_tx.saturating_sub(1);
             if let Some(msg) = Self::rec_event_msg(&ty, arm, Vec::new()) {
                 let c = &mut self.typed_chans[i];
+                c.bytes += msg.len();
+                c.queue.push_back((msg, Vec::new()));
+            }
+        }
+    }
+
+    /// Queues the message of every timer on `Bytes` channel `i` that is due by now and closes
+    /// its `Tx`, as the clock would have. Used by the receives that do not sleep.
+    fn rec_fire_due(&mut self, i: usize) {
+        let now = self.mono_ns;
+        let mut due: Vec<usize> = (0..self.timers.len())
+            .filter(|&t| {
+                let t = &self.timers[t];
+                t.chan == i && !t.fired && t.due_ns <= now
+            })
+            .collect();
+        due.sort_by_key(|&t| self.timers[t].due_ns);
+        for t in due {
+            self.timers[t].fired = true;
+            let msg = self.timers[t].msg.clone();
+            let c = &mut self.chans[i];
+            c.live_tx = c.live_tx.saturating_sub(1);
+            c.bytes += msg.len();
+            c.queue.push_back(msg);
+        }
+    }
+
+    /// As `rec_fire_due` for the `chan_send_after_t` timers of typed channel `i`. Scripted
+    /// hardware and stdin events have no arrival time, so only a waiting receive pulls them.
+    fn rec_fire_due_typed(&mut self, i: usize) {
+        let now = self.mono_ns;
+        let due_of = |src: &RecordingTypedSource| match src.kind {
+            RecordingSourceKind::Timer { due_ns, .. } if src.chan == i && !src.done => Some(due_ns),
+            _ => None,
+        };
+        let mut due: Vec<(i64, usize)> = self
+            .typed_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(s, src)| due_of(src).filter(|&d| d <= now).map(|d| (d, s)))
+            .collect();
+        due.sort_unstable();
+        let ty = self.typed_chans[i].msg_ty.clone();
+        for (_, s) in due {
+            self.typed_sources[s].done = true;
+            let msg = Self::rec_event_msg(&ty, self.typed_sources[s].arm, Vec::new());
+            let c = &mut self.typed_chans[i];
+            c.live_tx = c.live_tx.saturating_sub(1);
+            if let Some(msg) = msg {
                 c.bytes += msg.len();
                 c.queue.push_back((msg, Vec::new()));
             }
@@ -4153,6 +4238,17 @@ impl HostEnv for RecordingHost {
         Ok(msg)
     }
 
+    fn chan_try_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
+        let i = *self.chan_rx.get(&rx_tok).ok_or(9i64)?;
+        self.rec_fire_due(i);
+        let c = &mut self.chans[i];
+        let Some(m) = c.queue.pop_front() else {
+            return Err(if c.live_tx == 0 { 32 } else { 11 }); // EPIPE / EAGAIN
+        };
+        c.bytes -= m.len();
+        Ok(m)
+    }
+
     fn tx_close(&mut self, tx_tok: u64) -> Result<(), i64> {
         self.rec_close_tx(tx_tok)
     }
@@ -4176,6 +4272,15 @@ impl HostEnv for RecordingHost {
             return None;
         }
         self.args.get(idx as usize).cloned()
+    }
+
+    fn exit_set(&mut self, _exit_tok: u64, code: i64) -> Result<(), i64> {
+        self.exit_code = check_exit_code(code)?;
+        Ok(())
+    }
+
+    fn exit_code(&self) -> u8 {
+        self.exit_code
     }
 
     // v0.10: environment snapshot and scripted processes (nothing really runs).
@@ -4432,6 +4537,21 @@ impl HostEnv for RecordingHost {
         let caps = self.rec_install_typed_caps(carried, fresh_tok);
         let val = decode_typed_value(ty, &msg, &caps).map_err(|_| 5i64)?; // EIO
         Ok((val, caps))
+    }
+
+    fn chan_try_recv_t(
+        &mut self,
+        ty: &Type,
+        rx_tok: u64,
+        fresh_tok: &mut dyn FnMut() -> u64,
+    ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
+        let i = self.rec_typed_chan(&self.typed_rx, ty, rx_tok)?;
+        self.rec_fire_due_typed(i);
+        let c = &self.typed_chans[i];
+        if c.queue.is_empty() {
+            return Err(if c.live_tx == 0 { 32 } else { 11 }); // EPIPE / EAGAIN
+        }
+        self.chan_recv_t(ty, rx_tok, fresh_tok)
     }
 
     fn tx_close_t(&mut self, ty: &Type, tx_tok: u64) -> Result<(), i64> {
@@ -6287,13 +6407,19 @@ pub fn eval_chan_typed(
                 Ok(vec![cap(tx_res, ttok), Value::Bool(ok), Value::I64(err)])
             }
         }
-        ChanTypedOp::ChanRecvT => {
+        ChanTypedOp::ChanRecvT | ChanTypedOp::ChanTryRecvT => {
             let rtok = take(tracker, 0, rx_res.clone())?;
+            let mut fresh = || tracker.alloc_id();
+            let got = if op == ChanTypedOp::ChanRecvT {
+                host.chan_recv_t(msg_ty, rtok, &mut fresh)
+            } else {
+                host.chan_try_recv_t(msg_ty, rtok, &mut fresh)
+            };
             if linear {
                 // `MintDerived { Rx<T> -> T }`: a fresh message value is minted, its caps
                 // allocated by the engine's counter via `fresh_tok`.
                 let variants = vec![vec![msg_ty.clone()], vec![Type::I64]];
-                let sum = match host.chan_recv_t(msg_ty, rtok, &mut || tracker.alloc_id()) {
+                let sum = match got {
                     Ok((val, minted)) => {
                         for (res, tok) in minted {
                             tracker.mint_live(res, tok);
@@ -6313,14 +6439,13 @@ pub fn eval_chan_typed(
                 Ok(vec![cap(rx_res, rtok), sum])
             } else {
                 // `Preserve`: `(Rx<T>, Bool ok, T, I64 err)`; on failure a placeholder value.
-                let (ok, val, err) =
-                    match host.chan_recv_t(msg_ty, rtok, &mut || tracker.alloc_id()) {
-                        Ok((val, minted)) => {
-                            debug_assert!(minted.is_empty(), "copy message must carry no caps");
-                            (true, val, 0)
-                        }
-                        Err(e) => (false, default_value(msg_ty), e),
-                    };
+                let (ok, val, err) = match got {
+                    Ok((val, minted)) => {
+                        debug_assert!(minted.is_empty(), "copy message must carry no caps");
+                        (true, val, 0)
+                    }
+                    Err(e) => (false, default_value(msg_ty), e),
+                };
                 Ok(vec![
                     cap(rx_res, rtok),
                     Value::Bool(ok),
@@ -6797,6 +6922,25 @@ fn eval_bedrock_call(
         BedrockId::RxClose => {
             eval_destroy_bedrock(ResourceId::Rx, "RxClose", inputs, host, tracker)
         }
+        BedrockId::ExitSet => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "ExitSet expected 2 inputs".into(),
+                ));
+            }
+            let tok = extract_cap(&inputs[0], ResourceId::Exit, "ExitSet")?;
+            tracker.require_live(ResourceId::Exit, tok)?;
+            let code = extract_i64(&inputs[1], "ExitSet", 1)?;
+            let (ok, err) = host_unit(host.exit_set(tok, code));
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Exit,
+                    token_id: tok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
         BedrockId::ArgsCount => {
             if inputs.len() != 1 {
                 return Err(InterpError::RuntimeError(
@@ -7023,15 +7167,21 @@ fn eval_bedrock_call(
                 Value::I64(err),
             ])
         }
-        BedrockId::ChanRecv => {
+        BedrockId::ChanRecv | BedrockId::ChanTryRecv => {
+            let name = id.name();
             if inputs.len() != 1 {
-                return Err(InterpError::RuntimeError(
-                    "ChanRecv expected 1 input".into(),
-                ));
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 1 input"
+                )));
             }
-            let rtok = extract_cap(&inputs[0], ResourceId::Rx, "ChanRecv")?;
+            let rtok = extract_cap(&inputs[0], ResourceId::Rx, name)?;
             tracker.require_live(ResourceId::Rx, rtok)?;
-            let (ok, data, err) = match host.chan_recv(rtok) {
+            let got = if id == BedrockId::ChanRecv {
+                host.chan_recv(rtok)
+            } else {
+                host.chan_try_recv(rtok)
+            };
+            let (ok, data, err) = match got {
                 Ok(d) => (true, d, 0),
                 Err(e) => (false, Vec::new(), e),
             };

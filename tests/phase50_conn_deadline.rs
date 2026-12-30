@@ -384,7 +384,7 @@ fn metadata_wire_op_and_text_round_trip() {
         BedrockExtOp::from_u8(212)
     );
     assert_eq!(BedrockExtOp::ConnSetDeadline.to_bedrock_id(), id);
-    assert_eq!(BedrockExtOp::from_u8(215), None);
+    assert_eq!(BedrockExtOp::from_u8(217), None);
     assert_eq!(HASH_FORMAT_VERSION, 3);
     let prog = commit(SET_ONLY);
     let again = commit(&print_program(&prog.program));

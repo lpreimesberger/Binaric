@@ -26,7 +26,8 @@ use binaric::trust::TrustRing;
 use serde_json::{json, Map, Value};
 
 use crate::app::{
-    load_trust_ring, parse_fuel, parse_side, read_script, App, Engine, Fullscreen, Launch, Offer,
+    load_trust_ring, net_label, parse_fuel, parse_side, read_script, App, Engine, Fullscreen,
+    Launch, NetGrant, Offer,
 };
 
 const MAGIC: [u8; 8] = *b"BNRUIPK1";
@@ -50,6 +51,9 @@ options (all fixed in the packed app):
   --allow-trust            Grant (cap trust)
   --allow-mono             Grant (cap mono), the monotonic clock
   --allow-args             Grant (cap args): the arguments after -- on the packed app's command line
+  --allow-net <policy|any> Grant (cap net), limited to a host:, cidr: or lan policy, or 'any'
+  --allow-dns              Grant (cap dns): name lookup
+  --allow-sched            Grant (cap sched): spawn and channels
   --fullscreen             Start fullscreen and let the app switch
   --allow-fullscreen       Start windowed and let the app switch to fullscreen
   --fs-policy <policy>     none (default): no filesystem
@@ -130,6 +134,9 @@ struct Config {
     allow_trust: bool,
     allow_mono: bool,
     allow_args: bool,
+    allow_net: Option<NetGrant>,
+    allow_dns: bool,
+    allow_sched: bool,
     fullscreen: Fullscreen,
     fs_policy: FsPolicy,
 }
@@ -372,6 +379,16 @@ fn decode_payload(payload: &[u8]) -> Result<Packed, String> {
             allow_trust: flag("allow_trust")?,
             allow_mono: optional_flag("allow_mono")?,
             allow_args: optional_flag("allow_args")?,
+            // A policy that does not parse is a damaged app, never an unrestricted one.
+            allow_net: match map.get("allow_net") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    NetGrant::parse(v.as_str().ok_or_else(|| bad("allow_net"))?)
+                        .map_err(|why| format!("{}: {why}", bad("allow_net")))?,
+                ),
+            },
+            allow_dns: optional_flag("allow_dns")?,
+            allow_sched: optional_flag("allow_sched")?,
             fullscreen: parse_fullscreen(text("fullscreen")?)?,
             fs_policy: FsPolicy::parse(text("fs_policy")?)?,
         },
@@ -419,6 +436,9 @@ fn encode_payload(config: &Config, bundle: &[u8], keys: &[TrustKey]) -> Vec<u8> 
             "allow_trust": config.allow_trust,
             "allow_mono": config.allow_mono,
             "allow_args": config.allow_args,
+            "allow_net": config.allow_net.as_ref().map(NetGrant::text),
+            "allow_dns": config.allow_dns,
+            "allow_sched": config.allow_sched,
             "fullscreen": fullscreen_name(config.fullscreen),
             "fs_policy": config.fs_policy.name(),
             "bundle": bundle,
@@ -476,6 +496,9 @@ fn parse_pack_args(args: &[OsString]) -> Result<PackArgs, String> {
         allow_trust: false,
         allow_mono: false,
         allow_args: false,
+        allow_net: None,
+        allow_dns: false,
+        allow_sched: false,
         fullscreen: Fullscreen::Denied,
         fs_policy: FsPolicy::None,
     };
@@ -494,6 +517,8 @@ fn parse_pack_args(args: &[OsString]) -> Result<PackArgs, String> {
             "--allow-trust" => config.allow_trust = true,
             "--allow-mono" => config.allow_mono = true,
             "--allow-args" => config.allow_args = true,
+            "--allow-dns" => config.allow_dns = true,
+            "--allow-sched" => config.allow_sched = true,
             "--fullscreen" => config.fullscreen = Fullscreen::Start,
             "--allow-fullscreen" => {
                 if config.fullscreen == Fullscreen::Denied {
@@ -501,7 +526,7 @@ fn parse_pack_args(args: &[OsString]) -> Result<PackArgs, String> {
                 }
             }
             "-o" | "--root" | "--title" | "--width" | "--height" | "--engine" | "--fuel"
-            | "--trust" | "--fs-policy" => {
+            | "--trust" | "--fs-policy" | "--allow-net" => {
                 let value = it
                     .next()
                     .ok_or_else(|| format!("{flag} requires a value"))?;
@@ -513,6 +538,7 @@ fn parse_pack_args(args: &[OsString]) -> Result<PackArgs, String> {
                 match flag {
                     "-o" => output = Some(PathBuf::from(value)),
                     "--trust" => trust.push(PathBuf::from(value)),
+                    "--allow-net" => config.allow_net = Some(NetGrant::parse(text()?)?),
                     "--root" => root = Some(text()?.to_string()),
                     "--title" => title = Some(text()?.to_string()),
                     "--width" => config.size.0 = parse_side(flag, text()?)?,
@@ -592,6 +618,9 @@ pub fn cmd_pack(args: &[OsString]) -> Result<(), String> {
         config.require_signed,
         &trusted,
         Offer {
+            net: config.allow_net.clone(),
+            dns: config.allow_dns,
+            sched: config.allow_sched,
             fs_root: (config.fs_policy != FsPolicy::None).then(|| PathBuf::from(".")),
             clipboard: config.allow_clipboard,
             trust: ring,
@@ -878,7 +907,8 @@ impl Packed {
                 "--info" => out.info = true,
                 "--license" => out.license = true,
                 "--allow-clipboard" | "--allow-trust" | "--allow-mono" | "--allow-args"
-                | "--fullscreen" | "--allow-fullscreen" => {
+                | "--allow-net" | "--allow-dns" | "--allow-sched" | "--fullscreen"
+                | "--allow-fullscreen" => {
                     return Err(format!(
                         "{flag} is refused: a packed app's grants are fixed when it is packed"
                     ));
@@ -961,6 +991,9 @@ impl Packed {
             c.require_signed,
             &trusted_keys(&self.keys)?,
             Offer {
+                net: c.allow_net.clone(),
+                dns: c.allow_dns,
+                sched: c.allow_sched,
                 fs_root,
                 clipboard: c.allow_clipboard,
                 trust,
@@ -975,6 +1008,16 @@ impl Packed {
     fn grants(&self) -> String {
         let c = &self.config;
         let mut out = "window".to_string();
+        if let Some(net) = &c.allow_net {
+            out.push(' ');
+            out.push_str(&net_label(net.text()));
+        }
+        if c.allow_dns {
+            out.push_str(" dns");
+        }
+        if c.allow_sched {
+            out.push_str(" sched");
+        }
         if c.fs_policy != FsPolicy::None {
             out.push_str(&format!(" fs_root({})", c.fs_policy.name()));
         }

@@ -986,3 +986,384 @@ fn version_matches_binaric_release_stamp() {
         format!("binaric-ui {}", binaric::VERSION)
     );
 }
+
+/// Takes `params` (after the window), declares `effects`, presents one frame and returns.
+fn grant_app(effects: &str, params: &[&str]) -> String {
+    let mut takes = "(%w (cap window))".to_string();
+    let mut types = "(cap window)".to_string();
+    let mut values = String::new();
+    for cap in params {
+        takes.push_str(&format!(" (%{cap} (cap {cap}))"));
+        types.push_str(&format!(" (cap {cap})"));
+        values.push_str(&format!(" %{cap}"));
+    }
+    format!(
+        "(program [{effects}] ({takes}) -> ({types})\n  \
+         ((%w1 %ok %err) (bedrock ui_present %w #x\"42554931\"))\n  (results %w1{values}))"
+    )
+}
+
+#[test]
+fn net_dns_and_sched_are_opt_in() {
+    let dir = Dir::new("netgrants");
+    dir.write("net.sexpr", grant_app("ui net", &["net"]));
+    dir.write("dns.sexpr", grant_app("ui net", &["dns"]));
+    dir.write("sched.sexpr", grant_app("ui sched", &["sched"]));
+    dir.write("neteffect.sexpr", grant_app("ui net", &[]));
+    dir.write("schedeffect.sexpr", grant_app("ui sched", &[]));
+    let shot = |app: &str, flags: &[&str]| {
+        let mut args = vec!["run", app, "--screenshot", "out.png"];
+        args.extend_from_slice(flags);
+        run(&dir, &args)
+    };
+    let net: &[&str] = &["--allow-net", "any"];
+    let dns: &[&str] = &["--allow-dns"];
+    let sched: &[&str] = &["--allow-sched"];
+    for (app, flags, why, flag) in [
+        ("net.sexpr", &[][..], "requires (cap net)", "--allow-net"),
+        ("dns.sexpr", &[][..], "requires (cap dns)", "--allow-dns"),
+        (
+            "sched.sexpr",
+            &[][..],
+            "requires (cap sched)",
+            "--allow-sched",
+        ),
+        // Name lookup is not the network, and neither is the scheduler.
+        ("net.sexpr", dns, "requires (cap net)", "--allow-net"),
+        ("net.sexpr", sched, "requires (cap net)", "--allow-net"),
+        ("dns.sexpr", net, "requires (cap dns)", "--allow-dns"),
+        ("sched.sexpr", net, "requires (cap sched)", "--allow-sched"),
+        (
+            "neteffect.sexpr",
+            &[][..],
+            "declares effect(s) net",
+            "--allow-net",
+        ),
+        (
+            "schedeffect.sexpr",
+            dns,
+            "declares effect(s) sched",
+            "--allow-sched",
+        ),
+    ] {
+        let o = shot(app, flags);
+        refused(&o, why);
+        assert!(
+            stderr(&o).contains(&format!("(pass {flag}")),
+            "{}",
+            stderr(&o)
+        );
+    }
+    assert!(!dir.0.join("out.png").exists());
+
+    for (app, flags, banner) in [
+        (
+            "net.sexpr",
+            net,
+            "effects=[net ui] caps=[window net] (no fs, no env, no proc)",
+        ),
+        (
+            "net.sexpr",
+            &["--allow-net", "host:127.0.0.1;ports:80-90"][..],
+            "effects=[net ui] caps=[window net(host:127.0.0.1;ports:80-90)] (no fs, no env, no proc)",
+        ),
+        (
+            "dns.sexpr",
+            dns,
+            "effects=[net ui] caps=[window dns] (no fs, no env, no proc)",
+        ),
+        (
+            "sched.sexpr",
+            sched,
+            "effects=[sched ui] caps=[window sched] (no fs, no net, no env, no proc)",
+        ),
+    ] {
+        let o = shot(app, flags);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert_eq!(stderr(&o).trim(), format!("[binaric-ui] {banner}"));
+    }
+
+    // Whatever order the entry takes them in, the notice has one.
+    dir.write(
+        "all.sexpr",
+        r#"(program [ui net clock sched] ((%m (cap mono)) (%s (cap sched)) (%d (cap dns)) (%n (cap net)) (%w (cap window))) -> ((cap window) (cap net) (cap dns) (cap sched) (cap mono))
+  ((%w1 %ok %err) (bedrock ui_present %w #x"42554931"))
+  (results %w1 %n %d %s %m))"#,
+    );
+    let o = shot(
+        "all.sexpr",
+        &[
+            "--allow-mono",
+            "--allow-sched",
+            "--allow-dns",
+            "--allow-net",
+            "any",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("caps=[window net dns sched mono]"),
+        "{}",
+        stderr(&o)
+    );
+
+    let title = |net: Option<&str>, dns, sched| {
+        binaric_ui::live::window_title_for(
+            "IP Scanner",
+            binaric_ui::app::Grants {
+                net: net.map(str::to_string),
+                dns,
+                sched,
+                mono: true,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(
+        title(Some("lan"), false, true),
+        "[binaric-ui caps=window net(lan) sched mono] IP Scanner"
+    );
+    assert_eq!(
+        title(Some("any"), true, false),
+        "[binaric-ui caps=window net dns mono] IP Scanner"
+    );
+}
+
+#[test]
+fn a_net_policy_that_is_bad_or_could_forge_the_notice_is_refused() {
+    let dir = Dir::new("netpolicy");
+    dir.write("net.sexpr", grant_app("ui net", &["net"]));
+    let long = format!("host:{}", "a".repeat(200));
+    for policy in [
+        "",
+        "Any",
+        "nonsense",
+        "ports:1-2",
+        "host:127.0.0.1;ports:9-1",
+        "host:x]",
+        "host:x)",
+        "host:x) sched mono",
+        "host:x\n[binaric-ui] caps=[window]",
+        "host:x\u{1b}[2J",
+        "host:\u{202e}x",
+        &long,
+    ] {
+        let o = run(
+            &dir,
+            &[
+                "run",
+                "net.sexpr",
+                "--screenshot",
+                "no.png",
+                "--allow-net",
+                policy,
+            ],
+        );
+        refused(&o, "invalid --allow-net policy");
+        // One line: the policy cannot write lines of its own.
+        assert_eq!(stderr(&o).trim_end().lines().count(), 1, "{}", stderr(&o));
+        assert!(
+            stderr(&o).trim_end().chars().all(|c| !c.is_control()),
+            "{policy:?}"
+        );
+    }
+    refused(
+        &run(&dir, &["run", "net.sexpr", "--allow-net"]),
+        "--allow-net requires a value",
+    );
+    assert!(!dir.0.join("no.png").exists());
+}
+
+#[test]
+fn lan_and_cidr_policies_are_named_as_given() {
+    let dir = Dir::new("netcidr");
+    dir.write("net.sexpr", grant_app("ui net", &["net"]));
+    for policy in ["lan", "cidr:192.168.1.0/24;ports:1-65535"] {
+        let o = run(
+            &dir,
+            &[
+                "run",
+                "net.sexpr",
+                "--screenshot",
+                "out.png",
+                "--allow-net",
+                policy,
+            ],
+        );
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(
+            stderr(&o).contains(&format!("caps=[window net({policy})]")),
+            "{}",
+            stderr(&o)
+        );
+    }
+}
+
+// The scanner: the connect statement its workers run and the policy it is run under.
+const SCAN_CONNECT: &str = "(bedrock net_scoped_connect %scoped %host %port)";
+const SCAN_NET_POLICY: &str = "host:127.0.0.1;ports:1-65535";
+
+/// Connects to `%port` once, within its own scoped cap, and sends `%id`, or 0 on failure.
+fn scan_worker() -> String {
+    format!(
+        r#"(program [net sched] ((%scoped (cap net_scoped)) (%tx (cap (tx_t i64))) (%port i64) (%id i64)) -> (bool)
+  (%host (const bytes #x"3132372e302e302e31"))
+  (%timeout (const i64 2000))
+  ((%scoped1 %res) {SCAN_CONNECT})
+  (%found (match %res
+    (arm 0 (%conn)
+      ((%cok %cerr) (bedrock conn_close/2 %conn))
+      (results %id))
+    (arm 1 (%e)
+      (%zero (const i64 0))
+      (results %zero))))
+  ((%sok %serr) (bedrock net_scoped_close/2 %scoped1))
+  ((%tx1 %ok %err) (typed chan_send_t i64 %tx %found))
+  ((%tok %terr) (typed tx_close_t/2 i64 %tx1))
+  (results %tok))"#
+    )
+}
+
+/// Mints a `(cap net_scoped)` for one port and spawns a worker with it and its own sender.
+fn scan_launcher(worker: &str) -> String {
+    format!(
+        r#"(program [net sched] ((%net (cap net)) (%sched (cap sched)) (%tx (cap (tx_t i64))) (%policy bytes) (%port i64) (%id i64)) -> ((cap net) (cap sched) (cap (tx_t i64)))
+  ((%tx1 %dup) (typed tx_dup_t i64 %tx))
+  ((%net1 %sched1) (match %dup
+    (arm 0 (%wtx)
+      ((%net2 %res) (bedrock net_restrict %net %policy))
+      (%sched2 (match %res
+        (arm 0 (%scoped)
+          ((%s1 %sp) (spawn #{worker} [net sched] ((cap net_scoped) (cap (tx_t i64)) i64 i64) %sched %scoped %wtx %port %id))
+          (%started (match %sp
+            (arm 0 () (%yes (const bool true)) (results %yes))
+            (arm 1 (%c %t %p %i %e)
+              ((%sok %serr) (bedrock net_scoped_close/2 %c))
+              ((%tok %terr) (typed tx_close_t/2 i64 %t))
+              (%no (const bool false))
+              (results %no))))
+          (results %s1))
+        (arm 1 (%e)
+          ((%tok %terr) (typed tx_close_t/2 i64 %wtx))
+          (results %sched))))
+      (results %net2 %sched2))
+    (arm 1 (%e) (results %net %sched))))
+  (results %net1 %sched1 %tx1))"#
+    )
+}
+
+/// Probes three loopback ports with a worker each and draws a square per port: red for a hit.
+fn scan_app(launcher: &str, ports: [u16; 3]) -> String {
+    let [p1, p2, p3] = ports;
+    let policy = |p: u16| hex(format!("host:127.0.0.1;ports:{p}-{p}").as_bytes());
+    let (q1, q2, q3) = (policy(p1), policy(p2), policy(p3));
+    let hit = |k: u8| {
+        format!(
+            r#"(%h{k} (prim or (prim or (prim eq %v1 {k}) (prim eq %v2 {k})) (prim eq %v3 {k})))"#
+        )
+    };
+    let (h1, h2, h3) = (hit(1), hit(2), hit(3));
+    format!(
+        r##"(program [ui net clock sched] ((%w (cap window)) (%net (cap net)) (%sched (cap sched)) (%mono (cap mono))) -> ((cap window) (cap net) (cap sched) (cap mono))
+  ((%mono1 %now) (bedrock mono_now_ns %mono))
+  ((%sched1 %ch) (typed chan_new_t i64 %sched))
+  ((%net1 %sched2 %c1 %c2 %c3) (match %ch
+    (arm 0 (%tx %rx)
+      ((%n1 %s1 %t1) (call #{launcher} %net %sched1 %tx #x"{q1}" {p1} 1))
+      ((%n2 %s2 %t2) (call #{launcher} %n1 %s1 %t1 #x"{q2}" {p2} 2))
+      ((%n3 %s3 %t3) (call #{launcher} %n2 %s2 %t2 #x"{q3}" {p3} 3))
+      ((%tok %terr) (typed tx_close_t/2 i64 %t3))
+      ((%rx0 %closed) (seq %rx %tok))
+      ((%rx1 %ok1 %v1 %e1) (typed chan_recv_t i64 %rx0))
+      ((%rx2 %ok2 %v2 %e2) (typed chan_recv_t i64 %rx1))
+      ((%rx3 %ok3 %v3 %e3) (typed chan_recv_t i64 %rx2))
+      ((%rok %rerr) (typed rx_close_t/2 i64 %rx3))
+      {h1}
+      {h2}
+      {h3}
+      (%red (const bytes #x"ff0000ff"))
+      (%grey (const bytes #x"ff404040"))
+      (results %n3 %s3 (select %h1 %red %grey) (select %h2 %red %grey) (select %h3 %red %grey)))
+    (arm 1 (%e)
+      (%none (const bytes #x"ff000000"))
+      (results %net %sched1 %none %none %none))))
+  (%frame (prim bytes_concat #x"42554931" #x"01ff000000"
+    #x"02" #x"040000000400000008000000080000000000" %c1
+    #x"02" #x"140000000400000008000000080000000000" %c2
+    #x"02" #x"240000000400000008000000080000000000" %c3))
+  ((%w1 %pok %perr) (bedrock ui_present %w %frame))
+  (results %w1 %net1 %sched2 %mono1))"##
+    )
+}
+
+#[test]
+fn spawned_workers_scan_loopback_and_the_hit_is_drawn() {
+    let dir = Dir::new("scan");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Ports that were free a moment ago and have no listener.
+    let free: Vec<u16> = {
+        let held: Vec<_> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        held.iter()
+            .map(|l| l.local_addr().unwrap().port())
+            .collect()
+    };
+    let open = listener.local_addr().unwrap().port();
+
+    let store = Store::open(dir.0.join("store")).unwrap();
+    let put = |source: &str| {
+        let program = binaric::sexpr::parse_program_with_resolver(source, Some(&store)).unwrap();
+        hex(&store
+            .put(&canonicalize_and_hash(&program).unwrap())
+            .unwrap()
+            .0)
+    };
+    let worker = put(&scan_worker());
+    let launcher = put(&scan_launcher(&worker));
+    dir.write("scan.sexpr", scan_app(&launcher, [free[0], open, free[1]]));
+
+    let squares = |engine: &str, policy: &str| {
+        let o = run(
+            &dir,
+            &[
+                "run",
+                "scan.sexpr",
+                "--store",
+                "store",
+                "--engine",
+                engine,
+                "--allow-net",
+                policy,
+                "--allow-sched",
+                "--allow-mono",
+                "--width",
+                "48",
+                "--height",
+                "16",
+                "--screenshot",
+                "out.png",
+            ],
+        );
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert_eq!(
+            stderr(&o).trim(),
+            format!(
+                "[binaric-ui] effects=[clock net sched ui] caps=[window net({policy}) sched mono] (no fs, no env, no proc)"
+            )
+        );
+        let (w, _, px) = read_png(&dir.0.join("out.png"));
+        [8, 24, 40].map(|x| px[8 * w as usize + x])
+    };
+    const RED: u32 = 0xff0000;
+    const GREY: u32 = 0x404040;
+    for engine in ["birc", "interp"] {
+        assert_eq!(squares(engine, SCAN_NET_POLICY), [GREY, RED, GREY]);
+        // The tasks inherit the policy: with another host granted, nothing is reached.
+        assert_eq!(squares(engine, "host:192.0.2.1"), [GREY, GREY, GREY]);
+    }
+    drop(listener);
+    for engine in ["birc", "interp"] {
+        assert_eq!(squares(engine, SCAN_NET_POLICY), [GREY, GREY, GREY]);
+    }
+}

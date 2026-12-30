@@ -1,0 +1,26 @@
+title: "[Q&A] "
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask anything about Binaric, the Canon package ecosystem, `binaric-ui`, or embedded targets.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What are you trying to do, and where did you get stuck?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Binaric version & OS
+      description: Output of `binaric --version` (or `binaric-ui --version`) and OS.
+      placeholder: "binaric 0.1+45 / Linux x86_64"
+  - type: textarea
+    id: context
+    attributes:
+      label: Minimal snippet or error output (optional)
+      render: sexpr

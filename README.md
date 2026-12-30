@@ -7,7 +7,7 @@
 > ![Status: v0.20 · RVSDG + Linear Caps + CNSA 2.0 / TPM 2.0 + Canon](https://img.shields.io/badge/status-v0.20%20%C2%B7%20RVSDG%20%2B%20Linear%20Caps%20%2B%20CNSA%202.0%20%2F%20TPM%202.0%20%2B%20Canon-brightgreen)
 > ![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
-**[Live site (served by Binaric `bhttpd`)](https://binariccanon.com/)** · **[Canon package directory](https://thatcatcamp.github.io/binaric-directory/)** · **[Open fine-tuned models & dataset](https://huggingface.co/CATCamp)** · **[Prebuilt binaries](https://github.com/lpreimesberger/Binaric/releases)**
+**[Live site (served by Binaric `bhttpd`)](https://binariccanon.com/)** · **[Canon package directory](https://thatcatcamp.github.io/binaric-directory/)** · **[Open fine-tuned models & dataset](https://huggingface.co/CATCamp)** · **[Prebuilt binaries](https://github.com/lpreimesberger/Binaric/releases)** · **[Discussions](https://github.com/lpreimesberger/Binaric/discussions)** · **[Sponsor CAT Camp](https://github.com/sponsors/thatcatcamp)**
 
 Human programming languages serialize rich multi-dimensional program structure into 1D text—forcing compilers and AI models alike to waste cycles rediscovering scope, dataflow, and side effects.
 

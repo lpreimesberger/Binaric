@@ -1,0 +1,22 @@
+title: "[Idea] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share ideas for language ergonomics, Canon libraries, `binaric-ui`, or tooling.
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem or motivation
+      description: What friction or use case does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed direction
+      description: How should it work? Mention any capability/effect or compatibility constraints.
+    validations:
+      required: true

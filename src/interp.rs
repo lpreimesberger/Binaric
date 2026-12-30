@@ -15,6 +15,7 @@ use binaric_crypto_rt::{
     RUNTIME_CRYPTO_CTX,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
@@ -314,9 +315,61 @@ pub struct TraceRecord {
     pub msg: Vec<u8>,
 }
 
+/// The addresses a [`NetPolicy`] covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetTarget {
+    /// `host:<name_or_ip>`: exactly this text.
+    Host(String),
+    /// `cidr:<ip>/<prefix>`.
+    Cidr(IpAddr, u8),
+    /// `lan`: loopback, private and link-local addresses.
+    Lan,
+}
+
+/// The ranges behind `lan`. None is routable on the public internet.
+const LAN_NETS: [(IpAddr, u8); 8] = [
+    (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+    (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+    (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+    (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8),
+    (IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16),
+    (IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+    (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+    (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10),
+];
+
+/// `ip` is in `net/prefix`. An IPv4-mapped IPv6 address counts as the IPv4 address it reaches, so
+/// no IPv6 range covers it.
+fn in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip.to_canonical(), net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            (u32::from(a) ^ u32::from(n)) & mask == 0
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            (u128::from(a) ^ u128::from(n)) & mask == 0
+        }
+        _ => false,
+    }
+}
+
+fn parse_cidr(s: &str) -> Option<NetTarget> {
+    let (ip, prefix) = s.split_once('/')?;
+    let ip: IpAddr = ip.parse().ok()?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let prefix: u8 = prefix.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    (prefix <= max).then_some(NetTarget::Cidr(ip, prefix))
+}
+
+/// What a `net_scoped` cap, or a host's `--allow-net`, may connect to: one target
+/// (`host:..`, `cidr:..` or `lan`) and an optional `port:N` or `ports:LO-HI`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetPolicy {
-    pub host: String,
+    pub target: NetTarget,
     pub port_lo: u16,
     pub port_hi: u16,
 }
@@ -331,7 +384,7 @@ impl NetPolicy {
         if trimmed.is_empty() {
             return Err(22);
         }
-        let mut host: Option<String> = None;
+        let mut target: Option<NetTarget> = None;
         let mut port_range: Option<(u16, u16)> = None;
         for clause in trimmed.split(';') {
             let clause = clause.trim();
@@ -340,10 +393,20 @@ impl NetPolicy {
             }
             if let Some(h) = clause.strip_prefix("host:") {
                 let h = h.trim();
-                if h.is_empty() || host.is_some() {
+                if h.is_empty() || target.is_some() {
                     return Err(22);
                 }
-                host = Some(h.to_string());
+                target = Some(NetTarget::Host(h.to_string()));
+            } else if let Some(c) = clause.strip_prefix("cidr:") {
+                if target.is_some() {
+                    return Err(22);
+                }
+                target = Some(parse_cidr(c.trim()).ok_or(22i64)?);
+            } else if clause == "lan" {
+                if target.is_some() {
+                    return Err(22);
+                }
+                target = Some(NetTarget::Lan);
             } else if let Some(p_str) = clause.strip_prefix("port:") {
                 if port_range.is_some() {
                     return Err(22);
@@ -368,17 +431,23 @@ impl NetPolicy {
                 return Err(22);
             }
         }
-        let host = host.ok_or(22i64)?;
+        let target = target.ok_or(22i64)?;
         let (port_lo, port_hi) = port_range.unwrap_or((1, u16::MAX));
         Ok(Self {
-            host,
+            target,
             port_lo,
             port_hi,
         })
     }
 
+    /// An address range admits only an IP literal: a name could resolve to anything by the time
+    /// it is used.
     pub fn allows(&self, host: &str, port: i64) -> bool {
-        if self.host != host {
+        let host_ok = match &self.target {
+            NetTarget::Host(h) => h == host,
+            _ => host.parse().is_ok_and(|ip| self.allows_ip(ip)),
+        };
+        if !host_ok {
             return false;
         }
         if !(1..=i64::from(u16::MAX)).contains(&port) {
@@ -387,6 +456,31 @@ impl NetPolicy {
         let p = port as u16;
         p >= self.port_lo && p <= self.port_hi
     }
+
+    /// The address about to be connected to is in the policy's range. A `host:` policy names no
+    /// addresses, so it admits whatever its host resolved to.
+    pub fn allows_ip(&self, ip: IpAddr) -> bool {
+        match &self.target {
+            NetTarget::Host(_) => true,
+            NetTarget::Cidr(net, prefix) => in_cidr(ip, *net, *prefix),
+            NetTarget::Lan => LAN_NETS
+                .iter()
+                .any(|(net, prefix)| in_cidr(ip, *net, *prefix)),
+        }
+    }
+}
+
+/// The argument checks of `net_connect_timeout` and `net_scoped_connect_timeout`, made before
+/// anything else. Returns the host text.
+pub fn check_timed_connect(host: &[u8], port: i64, timeout_ms: i64) -> Result<&str, i64> {
+    if host.is_empty()
+        || host.contains(&0)
+        || !(1..=i64::from(u16::MAX)).contains(&port)
+        || !(1..=crate::ir::MAX_CONNECT_TIMEOUT_MS).contains(&timeout_ms)
+    {
+        return Err(22);
+    }
+    std::str::from_utf8(host).map_err(|_| 22)
 }
 
 pub fn encode_framed_entries(entries: &[Vec<u8>]) -> Vec<u8> {
@@ -653,6 +747,28 @@ pub trait HostEnv {
     }
     /// v0.17 `conn_set_timeouts`: sets read/write timeouts (`0` clears) on a connection; `(ok, err)`.
     fn conn_set_timeouts(&mut self, _conn_tok: u64, _read_ms: i64, _write_ms: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// v0.26 `net_connect_timeout`: `net_connect` that fails with `ETIMEDOUT` after `timeout_ms`.
+    fn net_connect_timeout(
+        &mut self,
+        _net_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _timeout_ms: i64,
+        _new_tok: u64,
+    ) -> (bool, i64) {
+        (false, 38)
+    }
+    /// v0.26 `net_scoped_connect_timeout`: the same within a `net_scoped` cap's policy.
+    fn net_scoped_connect_timeout(
+        &mut self,
+        _scoped_tok: u64,
+        _host: &[u8],
+        _port: i64,
+        _timeout_ms: i64,
+        _new_tok: u64,
+    ) -> (bool, i64) {
         (false, 38)
     }
     /// v0.26 `conn_set_deadline`: every operation on the connection, one already running
@@ -3471,6 +3587,35 @@ impl HostEnv for RecordingHost {
             return (false, 13); // EACCES
         }
         self.net_connect(0, host, port, new_tok)
+    }
+
+    /// Virtual connections open at once or are refused, so none times out.
+    fn net_connect_timeout(
+        &mut self,
+        net_tok: u64,
+        host: &[u8],
+        port: i64,
+        timeout_ms: i64,
+        new_tok: u64,
+    ) -> (bool, i64) {
+        match check_timed_connect(host, port, timeout_ms) {
+            Ok(_) => self.net_connect(net_tok, host, port, new_tok),
+            Err(e) => (false, e),
+        }
+    }
+
+    fn net_scoped_connect_timeout(
+        &mut self,
+        scoped_tok: u64,
+        host: &[u8],
+        port: i64,
+        timeout_ms: i64,
+        new_tok: u64,
+    ) -> (bool, i64) {
+        match check_timed_connect(host, port, timeout_ms) {
+            Ok(_) => self.net_scoped_connect(scoped_tok, host, port, new_tok),
+            Err(e) => (false, e),
+        }
     }
 
     fn conn_read(&mut self, conn_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {
@@ -7359,6 +7504,30 @@ fn eval_bedrock_call(
                 make_mint_sum(ResourceId::Conn, ok, ctok, None, err),
             ])
         }
+        BedrockId::NetConnectTimeout => {
+            if inputs.len() != 4 {
+                return Err(InterpError::RuntimeError(
+                    "NetConnectTimeout expected 4 inputs".into(),
+                ));
+            }
+            let ntok = extract_cap(&inputs[0], ResourceId::Net, "NetConnectTimeout")?;
+            tracker.require_live(ResourceId::Net, ntok)?;
+            let h = extract_bytes(&inputs[1], "NetConnectTimeout", 1)?;
+            let p = extract_i64(&inputs[2], "NetConnectTimeout", 2)?;
+            let ms = extract_i64(&inputs[3], "NetConnectTimeout", 3)?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_connect_timeout(ntok, h, p, ms, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                make_mint_sum(ResourceId::Conn, ok, ctok, None, err),
+            ])
+        }
         BedrockId::NetListen => {
             if inputs.len() != 3 {
                 return Err(InterpError::RuntimeError(
@@ -7437,6 +7606,30 @@ fn eval_bedrock_call(
             let p = extract_i64(&inputs[2], "NetScopedConnect", 2)?;
             let ctok = tracker.alloc_id();
             let (ok, err) = host.net_scoped_connect(stok, h, p, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::NetScoped,
+                    token_id: stok,
+                },
+                make_mint_sum(ResourceId::Conn, ok, ctok, None, err),
+            ])
+        }
+        BedrockId::NetScopedConnectTimeout => {
+            if inputs.len() != 4 {
+                return Err(InterpError::RuntimeError(
+                    "NetScopedConnectTimeout expected 4 inputs".into(),
+                ));
+            }
+            let stok = extract_cap(&inputs[0], ResourceId::NetScoped, "NetScopedConnectTimeout")?;
+            tracker.require_live(ResourceId::NetScoped, stok)?;
+            let h = extract_bytes(&inputs[1], "NetScopedConnectTimeout", 1)?;
+            let p = extract_i64(&inputs[2], "NetScopedConnectTimeout", 2)?;
+            let ms = extract_i64(&inputs[3], "NetScopedConnectTimeout", 3)?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_scoped_connect_timeout(stok, h, p, ms, ctok);
             if ok {
                 tracker.mint_live(ResourceId::Conn, ctok);
             }

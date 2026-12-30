@@ -389,6 +389,11 @@ pub const OP_UI_TEXT_ADVANCES: u8 = 210;
 pub const OP_UI_FONT_LINE_METRICS: u8 = 211;
 /// v0.26 `conn_set_deadline`: `(Cap<Conn>, I64 ms) -> (Cap<Conn>, Bool, I64 err)`.
 pub const OP_CONN_SET_DEADLINE: u8 = 212;
+/// v0.26 `net_connect_timeout`: `(Cap<Net>, Bytes host, I64 port, I64 timeout_ms) ->
+/// (Cap<Net>, Sum[(Cap<Conn>), (I64)])`. This VM checks the arguments and answers `ENOSYS`.
+pub const OP_NET_CONNECT_TIMEOUT: u8 = 213;
+/// v0.26 `net_scoped_connect_timeout`: the same from a `Cap<NetScoped>`.
+pub const OP_NET_SCOPED_CONNECT_TIMEOUT: u8 = 214;
 /// Largest `DrawTextFx` / `ui_measure_text_fx` font size in 1/64 px (`512.0 px`).
 pub const MAX_FONT_SIZE_FX: i64 = 512 * 64;
 /// Most Unicode scalars accepted by `ui_text_advances`.
@@ -6429,6 +6434,12 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_NET,
             sum: ExtSumSpec::None,
         },
+        OP_NET_CONNECT_TIMEOUT | OP_NET_SCOPED_CONNECT_TIMEOUT => BedrockExtSpec {
+            in_len: 4,
+            out_len: 2,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::Open(ResourceId::Conn),
+        },
         OP_CONN_SET_DEADLINE => BedrockExtSpec {
             in_len: 2,
             out_len: 3,
@@ -10096,6 +10107,44 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        OP_NET_CONNECT_TIMEOUT | OP_NET_SCOPED_CONNECT_TIMEOUT => {
+            let res = if op_byte == OP_NET_CONNECT_TIMEOUT {
+                ResourceId::Net
+            } else {
+                ResourceId::NetScoped
+            };
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+            ledger.require_live(res, tok)?;
+            let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
+            let host_ok = !h.is_empty() && !h.contains(&0) && core::str::from_utf8(h).is_ok();
+            let port = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let ms = read_i64_slot(scratch, reg_base, nregs, in_regs[3], pc_u32)?;
+            let valid = host_ok && (1..=65_535).contains(&port) && (1..=60_000).contains(&ms);
+            let sum_slot = make_ext_mint_sum(
+                scratch,
+                MintSumInfo {
+                    sum_idx: meta_a as u16,
+                    child_res: ResourceId::Conn,
+                    ok: false,
+                    child_tok: 0,
+                    extra_i64: None,
+                    err: if valid { ERRNO_ENOSYS } else { 22 },
+                },
+                pc_u32,
+            )?;
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: res,
+                    token_id: tok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)?;
         }
         OP_CONN_SET_DEADLINE => {
             let ctok = read_cap_slot(

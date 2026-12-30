@@ -255,6 +255,9 @@ pub enum BedrockExtOp {
     UiFontLineMetrics = 211,
     /// v0.26: per-connection deadline.
     ConnSetDeadline = 212,
+    /// v0.26: connects with a timeout.
+    NetConnectTimeout = 213,
+    NetScopedConnectTimeout = 214,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -488,6 +491,8 @@ impl BedrockExtOp {
             210 => Some(Self::UiTextAdvances),
             211 => Some(Self::UiFontLineMetrics),
             212 => Some(Self::ConnSetDeadline),
+            213 => Some(Self::NetConnectTimeout),
+            214 => Some(Self::NetScopedConnectTimeout),
             _ => None,
         }
     }
@@ -641,6 +646,8 @@ impl BedrockExtOp {
             BedrockId::UiTextAdvances => Some(Self::UiTextAdvances),
             BedrockId::UiFontLineMetrics => Some(Self::UiFontLineMetrics),
             BedrockId::ConnSetDeadline => Some(Self::ConnSetDeadline),
+            BedrockId::NetConnectTimeout => Some(Self::NetConnectTimeout),
+            BedrockId::NetScopedConnectTimeout => Some(Self::NetScopedConnectTimeout),
             _ => None,
         }
     }
@@ -824,6 +831,8 @@ impl BedrockExtOp {
             Self::UiTextAdvances => BedrockId::UiTextAdvances,
             Self::UiFontLineMetrics => BedrockId::UiFontLineMetrics,
             Self::ConnSetDeadline => BedrockId::ConnSetDeadline,
+            Self::NetConnectTimeout => BedrockId::NetConnectTimeout,
+            Self::NetScopedConnectTimeout => BedrockId::NetScopedConnectTimeout,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -5110,6 +5119,43 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
         }
+        BedrockId::NetConnectTimeout => {
+            let ntok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::Net,
+                image,
+                pc,
+                "NetConnectTimeout",
+            )?;
+            check_live(tracker, ResourceId::Net, ntok)?;
+            let h = read_bytes(regs, inputs[1], image, pc, "NetConnectTimeout host")?;
+            let p = read_i64(regs, inputs[2], image, pc, "NetConnectTimeout port")?;
+            let ms = read_i64(regs, inputs[3], image, pc, "NetConnectTimeout timeout_ms")?;
+            let variants = get_sum_variants()?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_connect_timeout(ntok, &h, p, ms, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Net,
+                    token_id: ntok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Conn, ok, ctok, None, err),
+                image,
+                pc,
+            )?;
+        }
         BedrockId::NetListen => {
             let ntok = read_cap(regs, inputs[0], ResourceId::Net, image, pc, "NetListen")?;
             check_live(tracker, ResourceId::Net, ntok)?;
@@ -5223,6 +5269,49 @@ fn exec_vm_bedrock_ext(
             let variants = get_sum_variants()?;
             let ctok = tracker.alloc_id();
             let (ok, err) = host.net_scoped_connect(stok, &h, p, ctok);
+            if ok {
+                tracker.mint_live(ResourceId::Conn, ctok);
+            }
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::NetScoped,
+                    token_id: stok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(
+                regs,
+                outputs[1],
+                vm_make_mint_sum(variants, ResourceId::Conn, ok, ctok, None, err),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::NetScopedConnectTimeout => {
+            let stok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::NetScoped,
+                image,
+                pc,
+                "NetScopedConnectTimeout",
+            )?;
+            check_live(tracker, ResourceId::NetScoped, stok)?;
+            let h = read_bytes(regs, inputs[1], image, pc, "NetScopedConnectTimeout host")?;
+            let p = read_i64(regs, inputs[2], image, pc, "NetScopedConnectTimeout port")?;
+            let ms = read_i64(
+                regs,
+                inputs[3],
+                image,
+                pc,
+                "NetScopedConnectTimeout timeout_ms",
+            )?;
+            let variants = get_sum_variants()?;
+            let ctok = tracker.alloc_id();
+            let (ok, err) = host.net_scoped_connect_timeout(stok, &h, p, ms, ctok);
             if ok {
                 tracker.mint_live(ResourceId::Conn, ctok);
             }

@@ -253,6 +253,8 @@ pub enum BedrockExtOp {
     UiMeasureTextFx = 209,
     UiTextAdvances = 210,
     UiFontLineMetrics = 211,
+    /// v0.26: per-connection deadline.
+    ConnSetDeadline = 212,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -485,6 +487,7 @@ impl BedrockExtOp {
             209 => Some(Self::UiMeasureTextFx),
             210 => Some(Self::UiTextAdvances),
             211 => Some(Self::UiFontLineMetrics),
+            212 => Some(Self::ConnSetDeadline),
             _ => None,
         }
     }
@@ -637,6 +640,7 @@ impl BedrockExtOp {
             BedrockId::UiMeasureTextFx => Some(Self::UiMeasureTextFx),
             BedrockId::UiTextAdvances => Some(Self::UiTextAdvances),
             BedrockId::UiFontLineMetrics => Some(Self::UiFontLineMetrics),
+            BedrockId::ConnSetDeadline => Some(Self::ConnSetDeadline),
             _ => None,
         }
     }
@@ -819,6 +823,7 @@ impl BedrockExtOp {
             Self::UiMeasureTextFx => BedrockId::UiMeasureTextFx,
             Self::UiTextAdvances => BedrockId::UiTextAdvances,
             Self::UiFontLineMetrics => BedrockId::UiFontLineMetrics,
+            Self::ConnSetDeadline => BedrockId::ConnSetDeadline,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4906,6 +4911,31 @@ fn exec_vm_bedrock_ext(
             let write_ms = read_i64(regs, inputs[2], image, pc, "ConnSetTimeouts write_ms")?;
             check_live(tracker, ResourceId::Conn, ctok)?;
             let (ok, err) = host.conn_set_timeouts(ctok, read_ms, write_ms);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ConnSetDeadline => {
+            let ctok = read_cap(
+                regs,
+                inputs[0],
+                ResourceId::Conn,
+                image,
+                pc,
+                "ConnSetDeadline",
+            )?;
+            let ms = read_i64(regs, inputs[1], image, pc, "ConnSetDeadline ms")?;
+            check_live(tracker, ResourceId::Conn, ctok)?;
+            let (ok, err) = host.conn_set_deadline(ctok, ms);
             write_reg(
                 regs,
                 outputs[0],

@@ -189,8 +189,11 @@ fn v025_registry_and_additive_invariants() {
     }
 
     assert_eq!(V025_BEDROCKS.len(), 4);
-    assert_eq!(&BedrockId::ALL[BedrockId::ALL.len() - 4..], &V025_BEDROCKS);
-    assert_eq!(BedrockExtOp::from_u8(212), None);
+    assert_eq!(
+        &BedrockId::ALL[BedrockId::ALL.len() - 5..BedrockId::ALL.len() - 1],
+        &V025_BEDROCKS
+    );
+    assert_eq!(BedrockExtOp::from_u8(213), None);
 
     let w = || Type::Cap(ResourceId::Window);
     let rows = [

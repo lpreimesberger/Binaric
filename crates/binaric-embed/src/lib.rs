@@ -387,6 +387,8 @@ pub const OP_CRC32: u8 = 208;
 pub const OP_UI_MEASURE_TEXT_FX: u8 = 209;
 pub const OP_UI_TEXT_ADVANCES: u8 = 210;
 pub const OP_UI_FONT_LINE_METRICS: u8 = 211;
+/// v0.26 `conn_set_deadline`: `(Cap<Conn>, I64 ms) -> (Cap<Conn>, Bool, I64 err)`.
+pub const OP_CONN_SET_DEADLINE: u8 = 212;
 /// Largest `DrawTextFx` / `ui_measure_text_fx` font size in 1/64 px (`512.0 px`).
 pub const MAX_FONT_SIZE_FX: i64 = 512 * 64;
 /// Most Unicode scalars accepted by `ui_text_advances`.
@@ -3161,6 +3163,11 @@ pub trait EmbedHost {
     }
     /// v0.17 `conn_set_timeouts`: sets per-socket read/write timeouts; `(ok, err)`.
     fn conn_set_timeouts(&mut self, _conn_tok: u64, _read_ms: i64, _write_ms: i64) -> (bool, i64) {
+        (false, 38)
+    }
+    /// v0.26 `conn_set_deadline`: fails every later operation on the connection with 110 once
+    /// `ms` have passed from now (`0` clears); `(ok, err)`.
+    fn conn_set_deadline(&mut self, _conn_tok: u64, _ms: i64) -> (bool, i64) {
         (false, 38)
     }
     fn fs_list(&mut self, _root_tok: u64, _path: &[u8], _out: &mut [u8]) -> (bool, usize, i64) {
@@ -6418,6 +6425,12 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
         },
         OP_CONN_SET_TIMEOUTS => BedrockExtSpec {
             in_len: 3,
+            out_len: 3,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        OP_CONN_SET_DEADLINE => BedrockExtSpec {
+            in_len: 2,
             out_len: 3,
             effect: EFFECT_NET,
             sum: ExtSumSpec::None,
@@ -10071,6 +10084,31 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             let write_ms = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
             ledger.require_live(ResourceId::Conn, ctok)?;
             let (ok, err) = host.conn_set_timeouts(ctok, read_ms, write_ms);
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: ctok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        OP_CONN_SET_DEADLINE => {
+            let ctok = read_cap_slot(
+                scratch,
+                reg_base,
+                nregs,
+                in_regs[0],
+                ResourceId::Conn,
+                pc_u32,
+            )?;
+            let ms = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            ledger.require_live(ResourceId::Conn, ctok)?;
+            let (ok, err) = host.conn_set_deadline(ctok, ms);
             write_slot(
                 scratch,
                 reg_base,

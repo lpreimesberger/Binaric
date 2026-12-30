@@ -3,6 +3,7 @@
 //! Sealed TLS (v0.8b): rustls + aws-lc-rs, IO-agnostic. The caller owns the socket and passes it
 //! to each call, so one `TlsSession` can sit on any `Read + Write` (a `TcpStream` in the host).
 
+use crate::deadline::DeadlineStream;
 use crate::keystore::P384Signer;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -12,7 +13,9 @@ use rustls::{
     ClientConfig, Connection, RootCertStore, ServerConfig, SignatureAlgorithm, SignatureScheme,
 };
 use std::io::{self, Read, Write};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const EIO: i64 = 5;
 pub const EINVAL: i64 = 22;
@@ -435,13 +438,49 @@ impl TlsSession {
 
     /// Encrypt and send all of `data`; returns `data.len()`.
     pub fn write<T: Read + Write>(&mut self, io: &mut T, data: &[u8]) -> Result<usize, i64> {
-        self.conn
-            .writer()
-            .write_all(data)
-            .map_err(|e| errno_of(&e))?;
+        // rustls queues a bounded amount (64 KiB), so send as it fills.
+        let mut rest = data;
+        while !rest.is_empty() {
+            let n = self.conn.writer().write(rest).map_err(|e| errno_of(&e))?;
+            rest = &rest[n..];
+            let sent = self.conn.wants_write();
+            self.flush(io)?;
+            if n == 0 && !sent {
+                return Err(EIO);
+            }
+        }
         self.flush(io)?;
         io.flush().map_err(|e| errno_of(&e))?;
         Ok(data.len())
+    }
+
+    /// [`Self::read`] under a `conn_set_deadline`. Once it has passed this is `ETIMEDOUT`, even
+    /// with decrypted data waiting.
+    pub fn read_by(
+        &mut self,
+        stream: &mut TcpStream,
+        deadline: Option<Instant>,
+        max: usize,
+    ) -> Result<Vec<u8>, i64> {
+        let mut io = DeadlineStream::new(stream, deadline);
+        if io.expired() {
+            return Err(ETIMEDOUT);
+        }
+        self.read(&mut io, max)
+    }
+
+    /// [`Self::write`] under a `conn_set_deadline`. Nothing is queued once it has passed.
+    pub fn write_by(
+        &mut self,
+        stream: &mut TcpStream,
+        deadline: Option<Instant>,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        let mut io = DeadlineStream::new(stream, deadline);
+        if io.expired() {
+            return Err(ETIMEDOUT);
+        }
+        self.write(&mut io, data)
     }
 
     /// Best-effort `close_notify`.
@@ -455,7 +494,7 @@ impl TlsSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::thread;
 
     struct Pki {

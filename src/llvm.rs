@@ -1384,6 +1384,28 @@ fn lower_region(
                     let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
                     vec![cap_reg, ok_reg, err_reg]
                 }
+                BedrockId::ConnSetDeadline => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ConnSetDeadline expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let err_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_conn_set_deadline(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, err_reg]
+                }
                 BedrockId::GzipCompress | BedrockId::GzipDecompress | BedrockId::InflateRaw => {
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
@@ -3228,6 +3250,7 @@ fn lower_function(
                 | BedrockId::FsMkdir
                 | BedrockId::ConnWrite
                 | BedrockId::ConnSetTimeouts
+                | BedrockId::ConnSetDeadline
                 | BedrockId::TlsWrite
                 | BedrockId::ChanSend
                 | BedrockId::UdpSend,
@@ -4406,6 +4429,10 @@ pub fn emit_llvm_module_with_options(
     let _ = writeln!(
         ir_text,
         "declare i64 @binaric_conn_set_timeouts(i64, i64, i64, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_conn_set_deadline(i64, i64, ptr, ptr)"
     );
     let _ = writeln!(ir_text, "declare i64 @binaric_net_restrict(i64, ptr, ptr)");
     let _ = writeln!(

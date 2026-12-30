@@ -316,15 +316,16 @@ extern int32_t binaric_rt_key_set_min_tier(uint32_t tier);
 extern int32_t binaric_rt_key_allow_keystore(void);
 extern int32_t binaric_rt_key_load_policy(const uint8_t *path_ptr, size_t path_len, uint8_t **msg_out, size_t *msg_len);
 extern int32_t binaric_rt_key_open(uint16_t alg, uint64_t tok, const uint8_t *slot_ptr, size_t slot_len, uint8_t **pk_out, size_t *pk_len);
-extern int32_t binaric_rt_tls_connect(uint64_t tok, int32_t fd, const uint8_t *sni_ptr, size_t sni_len);
-extern int32_t binaric_rt_tls_accept(uint64_t tok, int32_t fd);
+/* `left_ns`: time left on the conn's deadline, as binaric_deadline_left reports it. */
+extern int32_t binaric_rt_tls_connect(uint64_t tok, int32_t fd, int64_t left_ns, const uint8_t *sni_ptr, size_t sni_len);
+extern int32_t binaric_rt_tls_accept(uint64_t tok, int32_t fd, int64_t left_ns);
 extern int32_t binaric_rt_keygen_ecdsa_p384(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
 extern int32_t binaric_rt_sign_ecdsa_p384(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
 extern int64_t binaric_rt_verify_ecdsa_p384(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *sig_ptr, size_t sig_len);
-extern int32_t binaric_rt_tls_accept_with_key(uint64_t tok, int32_t fd, uint64_t key_tok, const uint8_t *pem_ptr, size_t pem_len);
-extern int32_t binaric_rt_tls_read(uint64_t tok, int32_t fd, int64_t max_len, uint8_t **out_ptr, size_t *out_len);
-extern int32_t binaric_rt_tls_write(uint64_t tok, int32_t fd, const uint8_t *data_ptr, size_t data_len, int64_t *out_written);
-extern int32_t binaric_rt_tls_close(uint64_t tok, int32_t fd);
+extern int32_t binaric_rt_tls_accept_with_key(uint64_t tok, int32_t fd, int64_t left_ns, uint64_t key_tok, const uint8_t *pem_ptr, size_t pem_len);
+extern int32_t binaric_rt_tls_read(uint64_t tok, int32_t fd, int64_t left_ns, int64_t max_len, uint8_t **out_ptr, size_t *out_len);
+extern int32_t binaric_rt_tls_write(uint64_t tok, int32_t fd, int64_t left_ns, const uint8_t *data_ptr, size_t data_len, int64_t *out_written);
+extern int32_t binaric_rt_tls_close(uint64_t tok, int32_t fd, int64_t left_ns);
 extern void binaric_rt_tls_abort(uint64_t tok);
 #endif
 
@@ -628,6 +629,7 @@ typedef struct {
     int64_t tls_tok;
     int64_t conn_tok;
     int tls_dead;
+    int64_t deadline_ns; /* conn: conn_set_deadline, on CLOCK_MONOTONIC (0 = none) */
     BinaricChan *chan;
 } BinaricCapEntry;
 
@@ -655,6 +657,7 @@ static void binaric_cap_init(void) {
         g_caps[i].tls_tok = 0;
         g_caps[i].conn_tok = 0;
         g_caps[i].tls_dead = 0;
+        g_caps[i].deadline_ns = 0;
         g_caps[i].chan = NULL;
     }
     g_cap_count = 0;
@@ -735,6 +738,28 @@ static int binaric_cap_get_fd(int res, int64_t tok, int *out_err) {
     return fd;
 }
 
+/* Real monotonic time: a deadline does not follow BINARIC_MONO_NS. */
+static int64_t binaric_deadline_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) { return 0; }
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/* Nanoseconds left: -1 with no deadline, 0 once it has passed. */
+static int64_t binaric_deadline_left(int64_t deadline_ns) {
+    if (deadline_ns == 0) { return -1; }
+    int64_t left = deadline_ns - binaric_deadline_now();
+    return left > 0 ? left : 0;
+}
+
+static int64_t binaric_conn_deadline(int64_t ctok) {
+    pthread_mutex_lock(&g_cap_mu);
+    int idx = binaric_cap_find_locked(BINARIC_RES_CONN, ctok);
+    int64_t deadline_ns = idx >= 0 ? g_caps[idx].deadline_ns : 0;
+    pthread_mutex_unlock(&g_cap_mu);
+    return deadline_ns;
+}
+
 static int binaric_cap_get_conn_fd(int64_t ctok, int *out_busy) {
     pthread_mutex_lock(&g_cap_mu);
     int idx = binaric_cap_find_locked(BINARIC_RES_CONN, ctok);
@@ -804,6 +829,7 @@ void binaric_cap_mint_root(int res, int64_t tok) {
     g_caps[idx].tls_tok = 0;
     g_caps[idx].conn_tok = 0;
     g_caps[idx].tls_dead = 0;
+    g_caps[idx].deadline_ns = 0;
     g_caps[idx].chan = NULL;
     pthread_mutex_unlock(&g_cap_mu);
 }
@@ -833,6 +859,7 @@ static int64_t binaric_cap_mint_derived_ext(int res, int fd, void *policy, Binar
     g_caps[idx].tls_tok = 0;
     g_caps[idx].conn_tok = 0;
     g_caps[idx].tls_dead = 0;
+    g_caps[idx].deadline_ns = 0;
     g_caps[idx].chan = chan;
     pthread_mutex_unlock(&g_cap_mu);
     return tok;
@@ -1472,11 +1499,13 @@ const BinaricSum *binaric_cap_close(int64_t res, int64_t cap) {
     if (res == BINARIC_RES_TLS) {
         int dead = g_caps[idx].tls_dead;
         int tls_fd = -1;
+        int64_t tls_deadline = 0;
         if (!dead) {
             int64_t conn_tok = g_caps[idx].conn_tok;
             int cidx = binaric_cap_find_locked(BINARIC_RES_CONN, conn_tok);
             if (cidx >= 0) {
                 tls_fd = g_caps[cidx].fd;
+                tls_deadline = g_caps[cidx].deadline_ns;
                 g_caps[cidx].tls_busy = 0;
                 g_caps[cidx].tls_tok = 0;
             }
@@ -1486,9 +1515,10 @@ const BinaricSum *binaric_cap_close(int64_t res, int64_t cap) {
         g_caps[idx].tls_dead = 0;
         pthread_mutex_unlock(&g_cap_mu);
 #ifdef BINARIC_ENABLE_CRYPTO_RT
-        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, BINARIC_NATIVE_SOCKET(tls_fd)); }
+        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, BINARIC_NATIVE_SOCKET(tls_fd), binaric_deadline_left(tls_deadline)); }
 #else
         (void)tls_fd;
+        (void)tls_deadline;
         (void)dead;
 #endif
         return binaric_sum_alloc(0, 0);
@@ -1573,11 +1603,13 @@ int64_t binaric_cap_close_total(int64_t res, int64_t cap) {
     if (res == BINARIC_RES_TLS) {
         int dead = g_caps[idx].tls_dead;
         int tls_fd = -1;
+        int64_t tls_deadline = 0;
         if (!dead) {
             int64_t conn_tok = g_caps[idx].conn_tok;
             int cidx = binaric_cap_find_locked(BINARIC_RES_CONN, conn_tok);
             if (cidx >= 0) {
                 tls_fd = g_caps[cidx].fd;
+                tls_deadline = g_caps[cidx].deadline_ns;
                 g_caps[cidx].tls_busy = 0;
                 g_caps[cidx].tls_tok = 0;
             }
@@ -1587,9 +1619,10 @@ int64_t binaric_cap_close_total(int64_t res, int64_t cap) {
         g_caps[idx].tls_dead = 0;
         pthread_mutex_unlock(&g_cap_mu);
 #ifdef BINARIC_ENABLE_CRYPTO_RT
-        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, BINARIC_NATIVE_SOCKET(tls_fd)); }
+        if (!dead) { (void)binaric_rt_tls_close((uint64_t)cap, BINARIC_NATIVE_SOCKET(tls_fd), binaric_deadline_left(tls_deadline)); }
 #else
         (void)tls_fd;
+        (void)tls_deadline;
         (void)dead;
 #endif
         return err;
@@ -2358,6 +2391,52 @@ int64_t binaric_conn_set_timeouts(int64_t ctok, int64_t read_ms, int64_t write_m
     return ctok;
 }
 
+int64_t binaric_conn_set_deadline(int64_t ctok, int64_t ms, int64_t *out_ok, int64_t *out_err) {
+    int fd = binaric_cap_get_conn_fd(ctok, NULL);
+    if (ms < 0 || ms > 86400000) { *out_ok = 0; *out_err = 22; return ctok; }
+    if (fd < 0) { *out_ok = 0; *out_err = 9; return ctok; }
+    int64_t deadline_ns = ms ? binaric_deadline_now() + ms * 1000000 : 0;
+    pthread_mutex_lock(&g_cap_mu);
+    int idx = binaric_cap_find_locked(BINARIC_RES_CONN, ctok);
+    if (idx >= 0) { g_caps[idx].deadline_ns = deadline_ns; }
+    pthread_mutex_unlock(&g_cap_mu);
+    *out_ok = 1; *out_err = 0;
+    return ctok;
+}
+
+/* One read(2) or write(2) on a conn, held to its deadline by shortening the socket timeout for
+ * the call; the conn_set_timeouts value applies if shorter and is put back afterwards. The
+ * caller holds the only cap that can use the fd meanwhile. */
+static ssize_t binaric_conn_io(int64_t ctok, int fd, void *rbuf, const void *wbuf, size_t len) {
+    int64_t deadline_ns = binaric_conn_deadline(ctok);
+    errno = 0;
+    if (deadline_ns == 0) { return rbuf ? read(fd, rbuf, len) : write(fd, wbuf, len); }
+    int opt = rbuf ? SO_RCVTIMEO : SO_SNDTIMEO;
+    struct timeval prev;
+    socklen_t prev_len = (socklen_t)sizeof(prev);
+    memset(&prev, 0, sizeof(prev));
+    if (getsockopt(fd, SOL_SOCKET, opt, &prev, &prev_len) != 0) { return -1; }
+    int64_t prev_ms = (int64_t)prev.tv_sec * 1000 + ((int64_t)prev.tv_usec + 999) / 1000;
+    ssize_t n = -1;
+    int err = 0;
+    do {
+        int64_t left_ms = (binaric_deadline_left(deadline_ns) + 999999) / 1000000;
+        if (left_ms == 0) { n = -1; err = ETIMEDOUT; break; }
+        int64_t ms = prev_ms > 0 && prev_ms < left_ms ? prev_ms : left_ms;
+        struct timeval tv;
+        tv.tv_sec = (time_t)(ms / 1000);
+        tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
+        if (setsockopt(fd, SOL_SOCKET, opt, &tv, (socklen_t)sizeof(tv)) != 0) { n = -1; err = errno; break; }
+        errno = 0;
+        n = rbuf ? read(fd, rbuf, len) : write(fd, wbuf, len);
+        err = errno;
+    } while (n < 0 && err == EINTR);
+    (void)setsockopt(fd, SOL_SOCKET, opt, &prev, prev_len);
+    if (wbuf && n >= 0 && (size_t)n < len && binaric_deadline_left(deadline_ns) == 0) { n = -1; err = ETIMEDOUT; }
+    errno = err;
+    return n;
+}
+
 int64_t binaric_fs_list(int64_t rtok, const BinaricBytes *path, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
     int cap_err = 0;
     int dirfd = binaric_cap_get_fd(BINARIC_RES_FS_ROOT, rtok, &cap_err);
@@ -2762,11 +2841,10 @@ int64_t binaric_conn_read(int64_t ctok, int64_t max_len, int64_t *out_ok, const 
     if (busy) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 16; return ctok; }
     if (fd < 0) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 9; return ctok; }
     size_t cap = (uint64_t)max_len > (uint64_t)(16u * 1024u * 1024u) ? (16u * 1024u * 1024u) : (size_t)max_len;
-    if (cap == 0u) { *out_ok = 1; *out_data = &g_empty_bytes; *out_err = 0; return ctok; }
-    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (cap == 0u && binaric_deadline_left(binaric_conn_deadline(ctok)) != 0) { *out_ok = 1; *out_data = &g_empty_bytes; *out_err = 0; return ctok; }
+    uint8_t *buf = (uint8_t *)malloc(cap ? cap : 1u);
     if (!buf) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 12; return ctok; }
-    errno = 0;
-    ssize_t n = read(fd, buf, cap);
+    ssize_t n = binaric_conn_io(ctok, fd, buf, NULL, cap);
     if (n < 0) { int err = binaric_conn_io_errno(errno); free(buf); *out_ok = 0; *out_data = &g_empty_bytes; *out_err = err; return ctok; }
     const BinaricBytes *res = binaric_bytes_alloc_copy(buf, (size_t)n);
     free(buf);
@@ -2782,9 +2860,8 @@ int64_t binaric_conn_write(int64_t ctok, const BinaricBytes *data, int64_t *out_
     const BinaricBytes *b = data ? data : &g_empty_bytes;
     if (b->len < 0) { *out_ok = 0; *out_val = 22; return ctok; }
     if (fd < 0) { *out_ok = 0; *out_val = 9; return ctok; }
-    errno = 0;
     const void *ptr = (b->len > 0 && b->data) ? (const void *)b->data : (const void *)g_empty_byte;
-    ssize_t n = write(fd, ptr, (size_t)b->len);
+    ssize_t n = binaric_conn_io(ctok, fd, NULL, ptr, (size_t)b->len);
     if (n < 0) { *out_ok = 0; *out_val = (int64_t)binaric_conn_io_errno(errno); return ctok; }
     *out_ok = 1; *out_val = (int64_t)n;
     return ctok;
@@ -3955,7 +4032,8 @@ static int binaric_tls_link(int64_t ctok, int64_t ttok) {
     return 1;
 }
 
-static int binaric_tls_get_fd(int64_t ttok, int *out_dead) {
+static int binaric_tls_get_fd(int64_t ttok, int *out_dead, int64_t *out_deadline) {
+    *out_deadline = 0;
     pthread_mutex_lock(&g_cap_mu);
     int tidx = binaric_cap_find_locked(BINARIC_RES_TLS, ttok);
     if (tidx < 0) {
@@ -3970,6 +4048,7 @@ static int binaric_tls_get_fd(int64_t ttok, int *out_dead) {
     int64_t ctok = g_caps[tidx].conn_tok;
     int cidx = binaric_cap_find_locked(BINARIC_RES_CONN, ctok);
     int fd = (cidx >= 0) ? g_caps[cidx].fd : -1;
+    if (cidx >= 0) { *out_deadline = g_caps[cidx].deadline_ns; }
     pthread_mutex_unlock(&g_cap_mu);
     *out_dead = 0;
     return fd;
@@ -3985,7 +4064,7 @@ int64_t binaric_tls_connect(int64_t ctok, const BinaricBytes *server_name, const
     const uint8_t *sni_ptr = binaric_crypto_bytes_ptr(server_name, &sni_len);
     int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
     if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
-    int32_t rc = binaric_rt_tls_connect((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), sni_ptr, sni_len);
+    int32_t rc = binaric_rt_tls_connect((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), binaric_deadline_left(binaric_conn_deadline(ctok)), sni_ptr, sni_len);
     if (rc != 0) {
         binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
@@ -4008,7 +4087,7 @@ int64_t binaric_tls_accept(int64_t ctok, const BinaricSum **out_sum) {
     if (fd < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 9); return ctok; }
     int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
     if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
-    int32_t rc = binaric_rt_tls_accept((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd));
+    int32_t rc = binaric_rt_tls_accept((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), binaric_deadline_left(binaric_conn_deadline(ctok)));
     if (rc != 0) {
         binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
@@ -4038,7 +4117,7 @@ int64_t binaric_tls_accept_with_key(int64_t ctok, int64_t ktok, const BinaricByt
     const uint8_t *pem_ptr = binaric_crypto_bytes_ptr(chain_pem, &pem_len);
     int64_t ttok = binaric_cap_mint_derived(BINARIC_RES_TLS, -1, NULL);
     if (ttok < 0) { *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 12); return ctok; }
-    int32_t rc = binaric_rt_tls_accept_with_key((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), (uint64_t)ktok, pem_ptr, pem_len);
+    int32_t rc = binaric_rt_tls_accept_with_key((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), binaric_deadline_left(binaric_conn_deadline(ctok)), (uint64_t)ktok, pem_ptr, pem_len);
     if (rc != 0) {
         binaric_cap_release_slot(BINARIC_RES_TLS, ttok);
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, (int64_t)rc);
@@ -4056,13 +4135,14 @@ int64_t binaric_tls_accept_with_key(int64_t ctok, int64_t ktok, const BinaricByt
 
 int64_t binaric_tls_read(int64_t ttok, int64_t max_len, int64_t *out_ok, const BinaricBytes **out_data, int64_t *out_err) {
     int dead = 0;
-    int fd = binaric_tls_get_fd(ttok, &dead);
+    int64_t deadline_ns = 0;
+    int fd = binaric_tls_get_fd(ttok, &dead, &deadline_ns);
     if (max_len < 0) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 22; return ttok; }
     if (dead) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 32; return ttok; }
     if (fd < 0) { *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 9; return ttok; }
     uint8_t *raw = NULL;
     size_t raw_len = 0u;
-    int32_t rc = binaric_rt_tls_read((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), max_len, &raw, &raw_len);
+    int32_t rc = binaric_rt_tls_read((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), binaric_deadline_left(deadline_ns), max_len, &raw, &raw_len);
     if (rc != 0) {
         if (raw) { binaric_rt_free(raw, raw_len); }
         *out_ok = 0; *out_data = &g_empty_bytes; *out_err = (int64_t)rc;
@@ -4080,14 +4160,15 @@ int64_t binaric_tls_read(int64_t ttok, int64_t max_len, int64_t *out_ok, const B
 
 int64_t binaric_tls_write(int64_t ttok, const BinaricBytes *data, int64_t *out_ok, int64_t *out_val) {
     int dead = 0;
-    int fd = binaric_tls_get_fd(ttok, &dead);
+    int64_t deadline_ns = 0;
+    int fd = binaric_tls_get_fd(ttok, &dead, &deadline_ns);
     if (dead) { *out_ok = 0; *out_val = 32; return ttok; }
     if (fd < 0) { *out_ok = 0; *out_val = 9; return ttok; }
     if (data && data->len < 0) { *out_ok = 0; *out_val = 22; return ttok; }
     size_t len = 0u;
     const uint8_t *ptr = binaric_crypto_bytes_ptr(data, &len);
     int64_t written = 0;
-    int32_t rc = binaric_rt_tls_write((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), ptr, len, &written);
+    int32_t rc = binaric_rt_tls_write((uint64_t)ttok, BINARIC_NATIVE_SOCKET(fd), binaric_deadline_left(deadline_ns), ptr, len, &written);
     if (rc != 0) {
         *out_ok = 0; *out_val = (int64_t)rc;
         return ttok;

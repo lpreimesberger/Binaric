@@ -358,7 +358,7 @@ fn canon_sync_join_rank_and_advisories() {
         "--json",
     ]))
     .unwrap();
-    let hits = hits.as_array().unwrap();
+    let hits = hits["matches"].as_array().unwrap();
     let dbl = hits.iter().find(|h| h["cell"] == "dbl").expect("dbl cell");
     assert_eq!(dbl["verified_source"], "catalog_signed");
     assert_eq!(dbl["core_hash"], fx.cell_hash);
@@ -374,8 +374,9 @@ fn canon_sync_join_rank_and_advisories() {
         "--json",
     ]))
     .unwrap();
-    let hidden = hidden.as_array().unwrap();
-    assert!(hidden
+    assert_eq!(hidden["hidden"], 2);
+    let hidden_matches = hidden["matches"].as_array().unwrap();
+    assert!(hidden_matches
         .iter()
         .all(|h| h["cell"] != "bad" && h["cell"] != "gone"));
     assert!(hits
@@ -396,7 +397,7 @@ fn canon_sync_join_rank_and_advisories() {
         "--json",
     ]))
     .unwrap();
-    let ranked = ranked.as_array().unwrap();
+    let ranked = ranked["matches"].as_array().unwrap();
     assert_eq!(ranked[0]["cell"], "dbl");
     assert_eq!(ranked[0]["author_trusted"], true);
 
@@ -528,6 +529,50 @@ fn canon_etag_304_skips_index_rewrite() {
     assert!(second["not_modified"].as_u64().unwrap() >= 1);
     let after = std::fs::metadata(&index).unwrap().modified().unwrap();
     assert_eq!(before, after);
+
+    let extra = fx.root.join("late-adv");
+    std::fs::create_dir_all(&extra).unwrap();
+    let late = fx.root.join("late.bmsg.json");
+    run_ok(&[
+        "advisory",
+        "create",
+        "--target",
+        &fx.cell_hash,
+        "--severity",
+        "security",
+        "--title",
+        "late finding",
+        "--description",
+        "arrived after the first sync",
+        "--key",
+        &format!("{}.bkey.json", fx.root.join("auditor").display()),
+        "--seq",
+        "2",
+        "-o",
+        late.to_str().unwrap(),
+    ]);
+    std::fs::copy(&late, extra.join("late.bmsg.json")).unwrap();
+    let third = {
+        let text = run_ok(&[
+            "canon",
+            "sync",
+            "--cache",
+            cache.to_str().unwrap(),
+            "--directory",
+            &format!("{base}/dir"),
+            "--index",
+            &format!("{base}/mirror"),
+            "--trust",
+            &format!("{}.bpub.json", fx.root.join("catalog").display()),
+            "--advisory-source",
+            &format!("{base}/ghsa.json"),
+            "--advisories",
+            extra.to_str().unwrap(),
+            "--json",
+        ]);
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    assert_eq!(third["wrote_index"], true, "{third}");
     let _ = mirror.hits;
 }
 
@@ -644,6 +689,7 @@ fn mcp_stdio_session_is_json_rpc_and_gated() {
     ] {
         assert!(names.iter().any(|n| n == need), "missing {need}");
     }
+    assert!(!names.iter().any(|n| n == "canon_sync" || n == "canon_pin"));
 
     let resource = mcp.call("resources/read", json!({"uri":"binaric://canon/summary"}));
     assert!(resource["result"]["contents"][0]["text"]
@@ -663,7 +709,17 @@ fn mcp_stdio_session_is_json_rpc_and_gated() {
     assert_eq!(search["result"]["isError"], false);
     let search_text = search["result"]["content"][0]["text"].as_str().unwrap();
     assert!(search_text.contains("catalog_signed"), "{search_text}");
+    assert!(search_text.contains("\"hidden\""), "{search_text}");
     assert!(!search_text.contains("\"cell\": \"gone\""));
+    let filtered = mcp.call(
+        "tools/call",
+        json!({"name":"canon_search","arguments":{"query":"dbl","args":"i64","results":"i64"}}),
+    );
+    assert_eq!(filtered["result"]["isError"], false, "{filtered}");
+    assert!(filtered["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("dbl"));
 
     let inspect = mcp.call(
         "tools/call",
@@ -734,6 +790,15 @@ fn mcp_stdio_session_is_json_rpc_and_gated() {
         "initialize",
         json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0"}}),
     );
+    let allowed_tools = allowed.call("tools/list", json!({}));
+    let allowed_names: Vec<String> = allowed_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(allowed_names.iter().any(|n| n == "canon_sync"));
+    assert!(allowed_names.iter().any(|n| n == "canon_pin"));
     let synced = allowed.call("tools/call", json!({"name":"canon_sync","arguments":{}}));
     assert_eq!(synced["result"]["isError"], false, "{synced}");
     let pinned = allowed.call(
@@ -748,6 +813,284 @@ fn mcp_stdio_session_is_json_rpc_and_gated() {
         json!({"name":"canon_pin","arguments":{"selector":"dbl","path":"../outside.json"}}),
     );
     assert_eq!(escaped["result"]["isError"], true, "{escaped}");
+    let slashed = allowed.call(
+        "tools/call",
+        json!({"name":"canon_pin","arguments":{"selector":"..\\outside"}}),
+    );
+    assert_eq!(slashed["result"]["isError"], true, "{slashed}");
+}
+
+fn export_signed_catalog(root: &Path, label: &str, cell: &str) -> (PathBuf, PathBuf) {
+    let author = root.join(format!("{label}-author"));
+    let catalog = root.join(format!("{label}-catalog"));
+    keygen(&author);
+    keygen(&catalog);
+    let src = root.join(format!("{label}.sexpr"));
+    std::fs::write(&src, DBL).unwrap();
+    let store = root.join(format!("{label}-store"));
+    run_ok(&[
+        "store",
+        "put",
+        src.to_str().unwrap(),
+        "--name",
+        cell,
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    let bundle = root.join(format!("{label}.bnr"));
+    run_ok(&[
+        "store",
+        "export",
+        cell,
+        "-o",
+        bundle.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    run_ok(&[
+        "bundle",
+        "sign",
+        bundle.to_str().unwrap(),
+        "--key",
+        &format!("{}.bkey.json", author.display()),
+    ]);
+    let record = root.join(format!("{label}.pkg.json"));
+    run_ok(&[
+        "pkg",
+        "record",
+        bundle.to_str().unwrap(),
+        "--key",
+        &format!("{}.bkey.json", author.display()),
+        "--name",
+        &format!("{label}-pkg"),
+        "--seq",
+        "1",
+        "--license",
+        "MIT",
+        "--copyright",
+        "Copyright (c) 2026 Test",
+        "-o",
+        record.to_str().unwrap(),
+    ]);
+    let catalog_dir = root.join(format!("{label}-catalog-dir"));
+    run_ok(&[
+        "pkg",
+        "catalog-add",
+        catalog_dir.to_str().unwrap(),
+        "--record",
+        record.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--catalog-key",
+        &format!("{}.bkey.json", catalog.display()),
+        "--author-trust",
+        &format!("{}.bpub.json", author.display()),
+    ]);
+    let mirror = root.join(format!("{label}-mirror"));
+    run_ok(&[
+        "pkg",
+        "catalog-export",
+        catalog_dir.to_str().unwrap(),
+        "-o",
+        mirror.to_str().unwrap(),
+    ]);
+    (mirror, catalog)
+}
+
+#[test]
+fn catalog_snapshot_must_match_trusted_head() {
+    let fx = build_fixture();
+    let (attacker_mirror, _) = export_signed_catalog(&fx.root, "attacker", "forged");
+    let head: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.catalog_origin.join("catalog").join("head.json")).unwrap(),
+    )
+    .unwrap();
+    let victim_hash = head["snapshot_hash"].as_str().unwrap();
+    let attacker_head: Value = serde_json::from_str(
+        &std::fs::read_to_string(attacker_mirror.join("catalog").join("head.json")).unwrap(),
+    )
+    .unwrap();
+    let attacker_hash = attacker_head["snapshot_hash"].as_str().unwrap();
+    std::fs::copy(
+        attacker_mirror
+            .join("catalog")
+            .join(format!("{attacker_hash}.json")),
+        fx.catalog_origin
+            .join("catalog")
+            .join(format!("{victim_hash}.json")),
+    )
+    .unwrap();
+
+    let report: Value = serde_json::from_str(&run_ok(&[
+        "canon",
+        "sync",
+        "--cache",
+        fx.cache.to_str().unwrap(),
+        "--directory",
+        &file_url(&fx.dir_origin),
+        "--index",
+        &file_url(&fx.catalog_origin),
+        "--trust",
+        &format!("{}.bpub.json", fx.root.join("catalog").display()),
+        "--advisory-source",
+        &file_url(&fx.ghsa),
+        "--json",
+    ]))
+    .unwrap();
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("embedded head does not match")),
+        "{report}"
+    );
+    let hits: Value = serde_json::from_str(&run_ok(&[
+        "canon",
+        "search",
+        "--cache",
+        fx.cache.to_str().unwrap(),
+        "--include-advised",
+        "--json",
+    ]))
+    .unwrap();
+    let matches = hits["matches"].as_array().unwrap();
+    assert!(matches.iter().all(|h| h["cell"] != "forged"), "{hits}");
+    let dbl = matches
+        .iter()
+        .find(|h| h["cell"] == "dbl")
+        .expect("directory dbl");
+    assert_eq!(dbl["verified_source"], "directory_unverified");
+}
+
+#[test]
+fn foreign_retraction_does_not_hide_another_authors_cell() {
+    let fx = build_fixture();
+    let stranger = fx.root.join("stranger");
+    keygen(&stranger);
+    run_ok(&[
+        "trust",
+        "add",
+        &format!("{}.bpub.json", stranger.display()),
+        "--label",
+        "stranger",
+        "--role",
+        "author",
+        "--trust-dir",
+        fx.trust.to_str().unwrap(),
+    ]);
+    let msg = fx.root.join("foreign.bmsg.json");
+    run_ok(&[
+        "pkg",
+        "retract",
+        &fx.cell_hash,
+        "--severity",
+        "critical",
+        "--reason",
+        "not mine",
+        "--key",
+        &format!("{}.bkey.json", stranger.display()),
+        "--seq",
+        "9",
+        "-o",
+        msg.to_str().unwrap(),
+    ]);
+    let adv = fx.root.join("foreign-adv");
+    std::fs::create_dir_all(&adv).unwrap();
+    std::fs::copy(&msg, adv.join("foreign.bmsg.json")).unwrap();
+    run_ok(&[
+        "canon",
+        "sync",
+        "--cache",
+        fx.cache.to_str().unwrap(),
+        "--directory",
+        &file_url(&fx.dir_origin),
+        "--index",
+        &file_url(&fx.catalog_origin),
+        "--trust",
+        &format!("{}.bpub.json", fx.root.join("catalog").display()),
+        "--advisory-source",
+        &file_url(&fx.ghsa),
+        "--advisories",
+        adv.to_str().unwrap(),
+        "--json",
+    ]);
+    let hits: Value = serde_json::from_str(&run_ok(&[
+        "canon",
+        "search",
+        "dbl",
+        "--cache",
+        fx.cache.to_str().unwrap(),
+        "--trust-dir",
+        fx.trust.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    let dbl = hits["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["cell"] == "dbl")
+        .expect("dbl stays visible");
+    assert_ne!(dbl["advisory_status"], "retracted");
+}
+
+#[test]
+fn highest_retraction_seq_wins() {
+    let fx = build_fixture();
+    let newer = fx.root.join("retract2.bmsg.json");
+    let replacement = "33".repeat(32);
+    run_ok(&[
+        "pkg",
+        "retract",
+        &fx.gone_hash,
+        "--severity",
+        "bug",
+        "--reason",
+        "replaced",
+        "--superseded-by",
+        &replacement,
+        "--key",
+        &format!("{}.bkey.json", fx.root.join("author").display()),
+        "--seq",
+        "2",
+        "-o",
+        newer.to_str().unwrap(),
+    ]);
+    let adv = fx.root.join("seq-adv");
+    std::fs::create_dir_all(&adv).unwrap();
+    std::fs::copy(&newer, adv.join("retract2.bmsg.json")).unwrap();
+    sync_file(&fx);
+    run_ok(&[
+        "canon",
+        "sync",
+        "--cache",
+        fx.cache.to_str().unwrap(),
+        "--directory",
+        &file_url(&fx.dir_origin),
+        "--index",
+        &file_url(&fx.catalog_origin),
+        "--trust",
+        &format!("{}.bpub.json", fx.root.join("catalog").display()),
+        "--advisory-source",
+        &file_url(&fx.ghsa),
+        "--advisories",
+        adv.to_str().unwrap(),
+        "--json",
+    ]);
+    let inspect: Value = serde_json::from_str(&run_ok(&[
+        "canon",
+        "inspect",
+        "gone",
+        "--cache",
+        fx.cache.to_str().unwrap(),
+        "--trust-dir",
+        fx.trust.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(inspect["advisory_status"], "retracted");
+    assert_eq!(inspect["superseded_by"], replacement);
 }
 
 #[test]

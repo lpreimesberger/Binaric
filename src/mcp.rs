@@ -1,8 +1,7 @@
 //! Read-only stdio MCP discovery server. Stdout carries JSON-RPC only.
 
 use crate::canon::{
-    self, advisories_for_hash, cache_summary, inspect_entry, search_canon, CanonSearchFilter,
-    SyncRequest,
+    self, advisories_for_hash, cache_summary, inspect_entry, CanonSearchFilter, SyncRequest,
 };
 use crate::hash::canonicalize_and_hash;
 use crate::interp::EmptyResolver;
@@ -209,7 +208,11 @@ fn tool_list(cfg: &McpConfig) -> Vec<Value> {
                 "limit":{"type":"integer"},
                 "name":{"type":"string"},
                 "license":{"type":"string"},
-                "author":{"type":"string"}
+                "author":{"type":"string"},
+                "effects":{"type":"array","items":{"type":"string"}},
+                "args":{"type":"string"},
+                "results":{"type":"string"},
+                "caps":{"type":"array","items":{"type":"string"}}
             }}),
         ),
         tool(
@@ -247,22 +250,14 @@ fn tool_list(cfg: &McpConfig) -> Vec<Value> {
             "Sync the local Canon cache from configured sources.",
             json!({"type":"object","properties":{}}),
         ));
-    } else {
+    }
+    if cfg.project.is_some() {
         tools.push(tool(
-            "canon_sync",
-            "Refused unless binaric mcp was started with --allow-sync.",
-            json!({"type":"object","properties":{}}),
+            "canon_pin",
+            "Pin a Canon selector into the --project binaric.json.",
+            json!({"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"]}),
         ));
     }
-    tools.push(tool(
-        "canon_pin",
-        if cfg.project.is_some() {
-            "Pin a Canon selector into the --project binaric.json."
-        } else {
-            "Refused unless binaric mcp was started with --project <dir>."
-        },
-        json!({"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"]}),
-    ));
     tools
 }
 
@@ -338,13 +333,41 @@ fn canon_search_tool(cfg: &McpConfig, args: &Value) -> Result<Value, String> {
             .get("limit")
             .and_then(Value::as_u64)
             .map(|n| n as usize),
-        ..CanonSearchFilter::default()
+        effects: string_list(args, "effects"),
+        args_csv: args
+            .get("args")
+            .or_else(|| args.get("args_csv"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        results_csv: args
+            .get("results")
+            .or_else(|| args.get("results_csv"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        caps: string_list(args, "caps"),
     };
     if filter.query.as_deref() == Some("") {
         filter.query = None;
     }
-    let hits = search_canon(&cfg.cache, &filter, &ring(cfg)?)?;
-    serde_json::to_value(hits).map_err(|e| e.to_string())
+    let result = canon::search_canon_report(&cfg.cache, &filter, &ring(cfg)?)?;
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+fn string_list(args: &Value, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn canon_inspect_tool(cfg: &McpConfig, args: &Value) -> Result<Value, String> {
@@ -416,7 +439,11 @@ fn pin_tool(cfg: &McpConfig, args: &Value) -> Result<Value, String> {
         .get("selector")
         .and_then(Value::as_str)
         .ok_or_else(|| "canon_pin requires selector".to_string())?;
-    if selector.contains("..") || selector.contains('/') && selector.starts_with('/') {
+    if selector.contains("..")
+        || selector.starts_with('/')
+        || selector.starts_with('\\')
+        || selector.contains('\\')
+    {
         return Err("canon_pin selector must stay inside the project".to_string());
     }
     let manifest = project.join("binaric.json");
@@ -446,7 +473,14 @@ fn pin_tool(cfg: &McpConfig, args: &Value) -> Result<Value, String> {
         deps.push(json!({ "package": selector }));
     }
     let bytes = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
-    let tmp = project.join("binaric.json.tmp");
+    let tmp = project.join(format!(
+        "binaric.json.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &manifest).map_err(|e| e.to_string())?;
     Ok(json!({ "manifest": manifest.display().to_string(), "selector": selector }))

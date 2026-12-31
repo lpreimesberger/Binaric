@@ -4,7 +4,7 @@ use crate::advisory::{
     check_auditor, parse_payload, Advisory, Messages, Retraction, KIND_ADVISORY, KIND_RETRACT,
 };
 use crate::advisory_sync::{self, SyncOptions, DEFAULT_RUNTIME_REPO};
-use crate::bundle::{decode_hex_bytes, encode_hex_bytes, load_pubkey_file};
+use crate::bundle::{decode_hex_bytes, encode_hex_bytes, load_pubkey_file, TrustedPubKey};
 use crate::cloud::format_effect_names;
 use crate::license::{license_allowed, validate_spdx_license};
 use crate::pkg::{self, CatalogHead, CatalogSnapshot, DirectoryCell};
@@ -368,17 +368,9 @@ fn entry_from_directory(cell: &DirectoryCell) -> CanonEntry {
     }
 }
 
-fn catalog_trust_matches(head: &CatalogHead, trust_path: &Path) -> Result<(), String> {
+fn catalog_trust_key(trust_path: &Path) -> Result<TrustedPubKey, String> {
     let key = load_pubkey_file(trust_path).map_err(|e| e.to_string())?;
-    let trusted = key.to_trusted().map_err(|e| e.to_string())?;
-    if trusted.alg != head.signer.alg_id || trusted.pubkey != head.signer.pubkey {
-        return Err(format!(
-            "catalog signer {} does not match --trust '{}'",
-            head.signer.pubkey_sha256(),
-            trust_path.display()
-        ));
-    }
-    Ok(())
+    key.to_trusted().map_err(|e| e.to_string())
 }
 
 fn entries_from_catalog(snapshot: &CatalogSnapshot) -> Vec<CanonEntry> {
@@ -525,10 +517,23 @@ fn severity_rank(status: &str) -> u8 {
     }
 }
 
+struct ChosenRetract {
+    seq: u64,
+    severity: crate::advisory::Severity,
+    message_id: String,
+    superseded_by: Option<String>,
+    summary: AdvisorySummary,
+}
+
+fn retract_is_newer(new: &ChosenRetract, old: &ChosenRetract) -> bool {
+    (new.seq, new.severity, new.message_id.as_str())
+        > (old.seq, old.severity, old.message_id.as_str())
+}
+
 fn apply_advisories(entries: &mut [CanonEntry], messages: &Messages, ring: &TrustRing) {
     let enforce_trust = !ring.is_empty();
     let mut by_hash: BTreeMap<String, Vec<AdvisorySummary>> = BTreeMap::new();
-    let mut retracted: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut retractions: BTreeMap<(String, String), ChosenRetract> = BTreeMap::new();
     let mut worst: BTreeMap<String, String> = BTreeMap::new();
 
     for (_file, envelope) in &messages.envelopes {
@@ -545,16 +550,26 @@ fn apply_advisories(entries: &mut [CanonEntry], messages: &Messages, ring: &Trus
                 let Ok(payload) = parse_payload::<Retraction>(&verified) else {
                     continue;
                 };
-                by_hash
-                    .entry(payload.target_hash.clone())
-                    .or_default()
-                    .push(AdvisorySummary {
+                let signer = verified.fingerprint_hex();
+                let chosen = ChosenRetract {
+                    seq: payload.seq,
+                    severity: payload.severity,
+                    message_id: verified.message_id_hex(),
+                    superseded_by: payload.superseded_by.clone(),
+                    summary: AdvisorySummary {
                         kind: "retract".to_string(),
                         severity: payload.severity.as_str().to_string(),
                         reason: payload.reason.clone(),
-                        signer_fingerprint: verified.fingerprint_hex(),
-                    });
-                retracted.insert(payload.target_hash.clone(), payload.superseded_by.clone());
+                        signer_fingerprint: signer.clone(),
+                    },
+                };
+                let key = (signer, payload.target_hash.clone());
+                let newer = retractions
+                    .get(&key)
+                    .is_none_or(|old| retract_is_newer(&chosen, old));
+                if newer {
+                    retractions.insert(key, chosen);
+                }
             }
             KIND_ADVISORY => {
                 if enforce_trust && check_auditor(&verified, ring, &[]).is_err() {
@@ -585,18 +600,58 @@ fn apply_advisories(entries: &mut [CanonEntry], messages: &Messages, ring: &Trus
     for entry in entries {
         let Some(hash) = entry.core_hash.clone() else {
             entry.advisory_status = "unknown_hash".to_string();
+            entry.advisories.clear();
+            entry.superseded_by = None;
             continue;
         };
-        entry.advisories = by_hash.get(&hash).cloned().unwrap_or_default();
-        if let Some(super_by) = retracted.get(&hash) {
+        let mut summaries = by_hash.get(&hash).cloned().unwrap_or_default();
+        let author_retract = retractions.get(&(entry.author_fp.clone(), hash.clone()));
+        if let Some(retract) = author_retract {
+            summaries.push(retract.summary.clone());
+        }
+        entry.advisories = summaries;
+        if let Some(retract) = author_retract {
             entry.advisory_status = "retracted".to_string();
-            entry.superseded_by = super_by.clone();
+            entry.superseded_by = retract.superseded_by.clone();
         } else if let Some(status) = worst.get(&hash) {
             entry.advisory_status = status.clone();
+            entry.superseded_by = None;
         } else {
             entry.advisory_status = "clean".to_string();
+            entry.superseded_by = None;
         }
     }
+}
+
+fn advisory_fingerprint(cache: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let mut dirs = vec![cache.join("advisories").join("messages")];
+    if let Ok(dir) = advisory_sync::default_advisory_cache_dir() {
+        let msgs = advisory_sync::messages_dir(&dir);
+        if !dirs.contains(&msgs) {
+            dirs.push(msgs);
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".bmsg.json"))
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            hasher.update(path.to_string_lossy().as_bytes());
+            if let Ok(bytes) = std::fs::read(&path) {
+                hasher.update(&bytes);
+            }
+        }
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 fn effective_sources(cache: &Path, req: &SyncRequest) -> Result<Vec<CanonSource>, String> {
@@ -727,7 +782,14 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
                         continue;
                     }
                 };
-                if let Err(e) = catalog_trust_matches(&head, Path::new(trust)) {
+                let trusted = match catalog_trust_key(Path::new(trust)) {
+                    Ok(key) => key,
+                    Err(e) => {
+                        warnings.push(e);
+                        continue;
+                    }
+                };
+                if let Err(e) = pkg::verify_trusted_head(&head, std::slice::from_ref(&trusted)) {
                     warnings.push(e);
                     continue;
                 }
@@ -756,15 +818,12 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
                             warnings.push(e.to_string());
                             continue;
                         }
-                        for rec in &snapshot.records {
-                            match pkg::verify_record(rec) {
-                                Ok(true) => {}
-                                Ok(false) => warnings.push(format!(
-                                    "record for '{}' seq {} has an invalid author signature",
-                                    rec.name, rec.seq
-                                )),
-                                Err(e) => warnings.push(e.to_string()),
-                            }
+                        if snapshot.head != head {
+                            warnings.push(
+                                "catalog snapshot embedded head does not match trusted head"
+                                    .to_string(),
+                            );
+                            continue;
                         }
                         collected.extend(entries_from_catalog(&snapshot));
                     }
@@ -784,18 +843,26 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
         advisory_specs.push(DEFAULT_RUNTIME_REPO.to_string());
     }
     let adv_cache = cache.join("advisories");
+    let before_advisories = advisory_fingerprint(cache);
     let opts = SyncOptions::interactive(&adv_cache, tls.as_ref(), req.force);
+    let mut advisory_sync_failed = false;
     match advisory_sync::sync_sources(&advisory_specs, &opts) {
         Ok(summary) => warnings.extend(summary.warnings),
-        Err(e) => warnings.push(format!("advisory sync: {e}")),
+        Err(e) => {
+            advisory_sync_failed = true;
+            warnings.push(format!("advisory sync: {e}"));
+        }
     }
     for dir in &req.advisory_dirs {
         if let Err(e) = copy_advisory_messages(dir, &cache.join("advisories").join("messages")) {
             warnings.push(e);
         }
     }
+    let advisories_changed =
+        advisory_sync_failed || advisory_fingerprint(cache) != before_advisories;
 
-    let all_cached = counts.not_modified > 0 && counts.modified == 0 && !req.force;
+    let all_cached =
+        counts.not_modified > 0 && counts.modified == 0 && !req.force && !advisories_changed;
     let index_exists = index_path(cache).exists();
     if all_cached && index_exists && state.index_written {
         state.last_sync = now_secs();
@@ -912,74 +979,102 @@ fn exact_match(query: Option<&str>, entry: &CanonEntry) -> bool {
     entry.cell == q || entry.package == q
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CanonSearchResult {
+    pub matches: Vec<CanonEntry>,
+    pub hidden: usize,
+    pub hidden_by_status: BTreeMap<String, usize>,
+}
+
+fn entry_matches_filters(entry: &CanonEntry, filter: &CanonSearchFilter) -> bool {
+    if filter.trusted_only && !entry.author_trusted {
+        return false;
+    }
+    if filter.pure && !entry.is_pure {
+        return false;
+    }
+    if !filter.effects.is_empty()
+        && !filter
+            .effects
+            .iter()
+            .all(|want| entry.effects.iter().any(|e| e == want))
+    {
+        return false;
+    }
+    if let Some(csv) = &filter.args_csv {
+        if !csv_match(&entry.args, csv) {
+            return false;
+        }
+    }
+    if let Some(csv) = &filter.results_csv {
+        if !csv_match(&entry.results, csv) {
+            return false;
+        }
+    }
+    if !filter.caps.is_empty()
+        && !filter
+            .caps
+            .iter()
+            .all(|cap| entry.entry_caps.iter().any(|c| c == cap))
+    {
+        return false;
+    }
+    if let Some(name) = &filter.name {
+        if &entry.package != name {
+            return false;
+        }
+    }
+    if let Some(license) = &filter.license {
+        if !license_ok(entry.license.as_deref(), license) {
+            return false;
+        }
+    }
+    if let Some(author) = &filter.author {
+        if &entry.author_fp != author {
+            return false;
+        }
+    }
+    if let Some(query) = &filter.query {
+        if !query_match(query, entry) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Search the derived index. Trust and advisory joins are applied for this call.
 pub fn search_canon(
     cache: &Path,
     filter: &CanonSearchFilter,
     ring: &TrustRing,
 ) -> Result<Vec<CanonEntry>, String> {
+    Ok(search_canon_report(cache, filter, ring)?.matches)
+}
+
+/// Search and report how many otherwise matching cells were hidden by advisory status.
+pub fn search_canon_report(
+    cache: &Path,
+    filter: &CanonSearchFilter,
+    ring: &TrustRing,
+) -> Result<CanonSearchResult, String> {
     let mut cells = load_index(cache)?;
     apply_trust(&mut cells, ring);
     let messages = load_messages(cache, &[])?;
     apply_advisories(&mut cells, &messages, ring);
+    let mut hidden_by_status: BTreeMap<String, usize> = BTreeMap::new();
     cells.retain(|entry| {
+        if !entry_matches_filters(entry, filter) {
+            return false;
+        }
         if !filter.include_advised && hidden_status(&entry.advisory_status) {
+            *hidden_by_status
+                .entry(entry.advisory_status.clone())
+                .or_default() += 1;
             return false;
-        }
-        if filter.trusted_only && !entry.author_trusted {
-            return false;
-        }
-        if filter.pure && !entry.is_pure {
-            return false;
-        }
-        if !filter.effects.is_empty()
-            && !filter
-                .effects
-                .iter()
-                .all(|want| entry.effects.iter().any(|e| e == want))
-        {
-            return false;
-        }
-        if let Some(csv) = &filter.args_csv {
-            if !csv_match(&entry.args, csv) {
-                return false;
-            }
-        }
-        if let Some(csv) = &filter.results_csv {
-            if !csv_match(&entry.results, csv) {
-                return false;
-            }
-        }
-        if !filter.caps.is_empty()
-            && !filter
-                .caps
-                .iter()
-                .all(|cap| entry.entry_caps.iter().any(|c| c == cap))
-        {
-            return false;
-        }
-        if let Some(name) = &filter.name {
-            if &entry.package != name {
-                return false;
-            }
-        }
-        if let Some(license) = &filter.license {
-            if !license_ok(entry.license.as_deref(), license) {
-                return false;
-            }
-        }
-        if let Some(author) = &filter.author {
-            if &entry.author_fp != author {
-                return false;
-            }
-        }
-        if let Some(query) = &filter.query {
-            if !query_match(query, entry) {
-                return false;
-            }
         }
         true
     });
+    let hidden = hidden_by_status.values().sum();
     let query = filter.query.as_deref();
     cells.sort_by(|a, b| {
         b.author_trusted
@@ -998,7 +1093,27 @@ pub fn search_canon(
     if let Some(limit) = filter.limit {
         cells.truncate(limit);
     }
-    Ok(cells)
+    Ok(CanonSearchResult {
+        matches: cells,
+        hidden,
+        hidden_by_status,
+    })
+}
+
+pub fn hidden_note(result: &CanonSearchResult) -> Option<String> {
+    if result.hidden == 0 {
+        return None;
+    }
+    let parts: Vec<String> = result
+        .hidden_by_status
+        .iter()
+        .map(|(status, count)| format!("{count} {status}"))
+        .collect();
+    Some(format!(
+        "{} hidden: {} — pass --include-advised",
+        result.hidden,
+        parts.join(", ")
+    ))
 }
 
 /// Inspect one cell by name, 64-hex `core_hash`, or `<author_fp>/<package>/<cell>@<seq>` selector.
@@ -1062,7 +1177,31 @@ pub fn advisories_for_hash(
         superseded_by: None,
     };
     apply_advisories(std::slice::from_mut(&mut probe), &messages, ring);
-    Ok(probe.advisories)
+    let mut found = probe.advisories;
+    let hash = core_hash.to_ascii_lowercase();
+    for (_file, envelope) in &messages.envelopes {
+        let Ok(verified) = envelope.verify() else {
+            continue;
+        };
+        if verified.kind != KIND_RETRACT {
+            continue;
+        }
+        if !ring.is_empty() && crate::msg::check_trust(&verified, ring, Some("author")).is_err() {
+            continue;
+        }
+        let Ok(payload) = parse_payload::<Retraction>(&verified) else {
+            continue;
+        };
+        if payload.target_hash == hash {
+            found.push(AdvisorySummary {
+                kind: "retract".to_string(),
+                severity: payload.severity.as_str().to_string(),
+                reason: payload.reason.clone(),
+                signer_fingerprint: verified.fingerprint_hex(),
+            });
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1373,22 +1512,27 @@ fn cli_search(args: &[String]) -> Result<(), String> {
         sync_cache(&cache, &SyncRequest::default())?;
     }
     let ring = load_trust_ring(trust_dir.as_deref(), use_store)?;
-    let hits = search_canon(&cache, &filter, &ring)?;
+    let result = search_canon_report(&cache, &filter, &ring)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&hits).unwrap());
-    } else if hits.is_empty() {
-        println!("no canon matches");
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else {
-        for hit in hits {
-            println!(
-                "{} {}@{} {} {} {}",
-                hit.package,
-                hit.cell,
-                hit.seq,
-                hit.verified_source,
-                hit.advisory_status,
-                hit.core_hash.as_deref().unwrap_or("-")
-            );
+        if result.matches.is_empty() {
+            println!("no canon matches");
+        } else {
+            for hit in &result.matches {
+                println!(
+                    "{} {}@{} {} {} {}",
+                    hit.package,
+                    hit.cell,
+                    hit.seq,
+                    hit.verified_source,
+                    hit.advisory_status,
+                    hit.core_hash.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        if let Some(note) = hidden_note(&result) {
+            println!("{note}");
         }
     }
     Ok(())

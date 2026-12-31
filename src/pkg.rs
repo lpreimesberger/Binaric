@@ -4031,7 +4031,10 @@ fn cmd_check_update(args: &[String]) -> Result<(), String> {
 /// Verify a fetched head against operator catalog trust (§6.2 step 2): the signer must be in
 /// `catalog_trust`, `snapshot_hash` must be the recomputed hash of the head's own fields, and the
 /// head signature must verify over it under `PKG_SNAPSHOT_CTX`.
-fn verify_trusted_head(head: &CatalogHead, catalog_trust: &[TrustedPubKey]) -> Result<(), String> {
+pub(crate) fn verify_trusted_head(
+    head: &CatalogHead,
+    catalog_trust: &[TrustedPubKey],
+) -> Result<(), String> {
     if !catalog_trust
         .iter()
         .any(|t| t.alg == head.signer.alg_id && t.pubkey == head.signer.pubkey)

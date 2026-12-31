@@ -2394,43 +2394,59 @@ struct DirectoryCellsDoc {
     cells: Vec<DirectoryCell>,
 }
 
-#[derive(Debug, Deserialize)]
-struct DirectoryCell {
-    cell: String,
-    package: String,
-    seq: u64,
-    author_fp: String,
-    bundle_id: String,
-    signature: String,
+#[derive(Debug, Clone, Deserialize)]
+pub struct DirectoryCell {
+    pub cell: String,
+    pub package: String,
+    pub seq: u64,
+    pub author_fp: String,
+    pub bundle_id: String,
+    pub signature: String,
     #[serde(default)]
-    license: Option<String>,
+    pub license: Option<String>,
     #[serde(default)]
-    summary: Option<String>,
+    pub summary: Option<String>,
     #[serde(default)]
-    mirror_url: Option<String>,
+    pub mirror_url: Option<String>,
     #[serde(default)]
-    catalog_slug: Option<String>,
+    pub catalog_slug: Option<String>,
     #[serde(default)]
-    catalog_fp: Option<String>,
+    pub catalog_fp: Option<String>,
     #[serde(default)]
-    author_key_url: Option<String>,
+    pub author_key_url: Option<String>,
     #[serde(default)]
-    catalog_key_url: Option<String>,
+    pub catalog_key_url: Option<String>,
     #[serde(default)]
-    graph_url: Option<String>,
+    pub graph_url: Option<String>,
     #[serde(default)]
-    keywords: Vec<String>,
+    pub keywords: Vec<String>,
     #[serde(default)]
-    args: Vec<String>,
+    pub args: Vec<String>,
     #[serde(default)]
-    results: Vec<String>,
+    pub results: Vec<String>,
     #[serde(default)]
-    effects: Vec<String>,
+    pub effects: Vec<String>,
     #[serde(default)]
     #[allow(dead_code)]
-    is_pure: bool,
+    pub is_pure: bool,
     #[serde(default)]
-    entry_caps: Vec<String>,
+    pub entry_caps: Vec<String>,
+    /// Exact cell `core_hash` when a newer directory feed publishes it.
+    #[serde(default)]
+    pub core_hash: Option<String>,
+}
+
+/// Parses a `binaric-directory-cells/1` document. Older feeds without `core_hash` stay valid.
+pub fn parse_directory_cells(raw: &[u8]) -> Result<Vec<DirectoryCell>, String> {
+    let doc: DirectoryCellsDoc =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid directory cells JSON: {e}"))?;
+    if doc.format != DIRECTORY_CELLS_FORMAT {
+        return Err(format!(
+            "unexpected directory cells format '{}' (expected '{DIRECTORY_CELLS_FORMAT}')",
+            doc.format
+        ));
+    }
+    Ok(doc.cells)
 }
 
 struct DirectorySearchFilter<'a> {

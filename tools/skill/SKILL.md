@@ -75,6 +75,8 @@ Commands, with `--store .binaric` when the graphs are in a store:
 - `binaric project import-dir|check|test|build|export-sexpr|sbom`
 - `binaric git init`, `binaric diff <old> <new>`
 - `binaric cloud audit|invoke|serve`
+- `binaric canon sync|search|inspect|sources` — local Canon cache; search hides retracted, security, and critical cells unless `--include-advised`
+- `binaric mcp` — read-only stdio MCP discovery (`canon_search`, `canon_inspect`, `canon_advisories`, `binaric_skill`, `binaric_check`); `canon_sync` needs `--allow-sync`, `canon_pin` needs `--project`
 
 On `cloud invoke` (`--path`, `--query`, `--api-key`, `--body`) and `cloud serve`, the host supplies each capability from its type, wherever it sits in the argument list. Non-cap `str` arguments follow in order: `path`, `query["key"]` (default `"default"`), `api_key`, `body`, and raw query string (`"k1=v1&k2=v2"`).
 

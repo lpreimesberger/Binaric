@@ -2,6 +2,12 @@
 //! Everything between the `binaric:inventory` and `binaric:fixtures` markers is rebuilt
 //! from the compiler enums and the fixture files. `binaric skill --write` refreshes the
 //! file; `binaric skill --check` fails when the marked regions drift.
+//!
+//! Agent discovery outside this guide: `binaric canon` keeps a local cache of directory
+//! cells, signed catalog records, trust, and advisories; `binaric mcp` serves that cache
+//! read-only over stdio JSON-RPC (`canon_search`, `canon_inspect`, `canon_advisories`,
+//! `binaric_skill`, `binaric_check`). Sync and pin stay off unless the operator passes
+//! `--allow-sync` or `--project`.
 
 use crate::cloud::format_effect_names;
 use crate::hash::{HASH_DOMAIN_TAG, HASH_FORMAT_VERSION};

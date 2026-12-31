@@ -753,6 +753,26 @@ pub fn fetch_bytes(
     Err(FetchError::TooManyRedirects)
 }
 
+/// Conditional GET used by the Canon cache. Sends `If-None-Match` when `etag` is set.
+pub fn fetch_conditional(
+    url: &str,
+    etag: Option<&str>,
+    max_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+) -> Result<FetchOutcome, FetchError> {
+    let ua = format!("binaric/{}", crate::VERSION);
+    let mut headers: Vec<(&str, &str)> = vec![("User-Agent", ua.as_str())];
+    if let Some(tag) = etag {
+        headers.push(("If-None-Match", tag));
+    }
+    let opts = FetchOptions {
+        headers: &headers,
+        connect_timeout: CONNECT_TIMEOUT,
+        io_timeout: IO_TIMEOUT,
+    };
+    fetch_url_with_options(url, max_bytes, tls_cfg, &opts)
+}
+
 /// Fetch a full `https://`, loopback-only `http://`, or `file://` URL with custom headers,
 /// configurable timeouts, and HTTP `304 Not Modified` support. Query strings (`?per_page=100`)
 /// are allowed; control characters, spaces, backslashes, and `#` fragments are rejected.

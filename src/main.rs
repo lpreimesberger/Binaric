@@ -284,6 +284,8 @@ fn run_cli() -> Result<(), String> {
         Some("trust") => cmd_trust(&args[2..]),
         Some("msg") => cmd_msg(&args[2..]),
         Some("advisory") => cmd_advisory(&args[2..]),
+        Some("canon") => binaric::canon::run_cli(&args[2..]),
+        Some("mcp") => binaric::mcp::run_cli(&args[2..]),
         _ => Err(usage()),
     }
 }
@@ -412,6 +414,7 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
             | "pkg"
             | "msg"
             | "advisory"
+            | "canon"
     ) {
         if !rest[..end]
             .iter()
@@ -463,6 +466,7 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
             "device" => "usage: binaric device <check|...> (run 'binaric device help' for details)".to_string(),
             "embed" => "usage: binaric embed <demo|export|help> ...".to_string(),
             "pkg" => "usage: binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|retract|help> ...".to_string(),
+            "canon" => "usage: binaric canon <sync|search|inspect|sources|help> ...".to_string(),
             _ => unreachable!(),
         };
         return Some(fallback);
@@ -578,6 +582,8 @@ fn usage() -> String {
         "  binaric bundle <keygen|sign|verify|inspect|help> ...",
         "  binaric trust <add|rm|list|show|help> ...",
         "  binaric pkg <record|catalog-add|catalog-export|import-local|search|pin|get|sync|status|check-update|retract|help> ...",
+        "  binaric canon <sync|search|inspect|sources|help> ...",
+        "  binaric mcp [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--offline] [--allow-sync] [--project <dir>]",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
         "  binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",

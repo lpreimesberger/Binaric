@@ -71,13 +71,38 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Test workspace (nextest)
-        run: cargo nextest run --workspace --no-fail-fast
+      - name: Test workspace (nextest, excluding bootstrap stages)
+        run: cargo nextest run --workspace --no-fail-fast -E 'not binary(/^bootstrap_/)'
 
       - name: Run doc tests and check examples
         run: |
           cargo test --workspace --doc
           cargo check --workspace --examples
+
+  # ---------------------------------------------------------------------------
+  # Self-hosting bootstrap stages (oracle + 1..5). Run with `cargo test --release`
+  # so each binary keeps its process-local `OnceLock` cache intact and the BIRC
+  # VM runs optimized instead of debug.
+  # ---------------------------------------------------------------------------
+  bootstrap:
+    name: bootstrap (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run bootstrap oracle and stages 1-5 (release)
+        run: |
+          cargo test --release -p binaric \
+            --test bootstrap_oracle \
+            --test bootstrap_stage1 \
+            --test bootstrap_stage2 \
+            --test bootstrap_stage3 \
+            --test bootstrap_stage4 \
+            --test bootstrap_stage5_fixedpoint
 
   # ---------------------------------------------------------------------------
   # Committed BIRC images must match the current compiler. Rebuild the release

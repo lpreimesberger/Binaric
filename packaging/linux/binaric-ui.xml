@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-binaric-bundle">
+    <comment>Binaric bundle</comment>
+    <glob pattern="*.bnr"/>
+    <!-- BUNDLE_MAGIC in src/bundle.rs. Above the default 50: eight exact bytes
+         at offset 0 are a sure match, even for a renamed file. -->
+    <magic priority="60">
+      <match type="string" offset="0" value="BINARIC\0"/>
+    </magic>
+  </mime-type>
+</mime-info>

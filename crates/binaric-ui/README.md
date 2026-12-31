@@ -16,6 +16,10 @@ binaric-ui run app.bnr --require-signed --trust author.bpub.json
 binaric-ui run app.sexpr --screenshot out.png --events events.json   # no display needed
 ```
 
+`binaric-ui open app.bnr`, which is what double-clicking a `.bnr` runs once a package is
+installed, shows who signed the bundle and what it asks for, and runs it with what you allow.
+On Windows `binaric-launcher.exe` does the same without a console window.
+
 Apps may load their own fonts. Covering the whole screen needs `--fullscreen` or
 `--allow-fullscreen`; Alt+F11 or Super+Escape always returns to the window.
 

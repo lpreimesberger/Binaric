@@ -229,6 +229,7 @@ Mid-edit, unfinished wires live as explicit typed holes (`?h0`, `?h1`) so the ma
 - [`crates/binaric-embed/`](crates/binaric-embed/src/lib.rs) — Zero-dependency `#![no_std]` XIP `BIRC` v1 VM and capability-safe `OtaSlotManager` for microcontrollers
 - [`crates/binaric-crypto-rt/`](crates/binaric-crypto-rt/) — Post-quantum & CNSA 2.0 crypto runtime (`ML-DSA-87`, `ML-KEM-1024`, `Ed25519`, `ECDSA P-384`, `AES-256-GCM`, `SHA-256/384/512`, `HMAC`, `HKDF`, gzip, and pure-Rust TPM 2.0 `KeyProvider`)
 - [`crates/binaric-runtime/`](crates/binaric-runtime/) — Portable standalone `.bnr` / `.birc` runtime binary
+- [`crates/binaric-ui/`](crates/binaric-ui/) — Window shell for UI apps, and the launcher a double-clicked `.bnr` opens: shows the signer, advisories and requested capabilities before anything runs
 - [`firmware/`](firmware/) — Bare-metal RISC-V32 QEMU Rust firmware (`rv32-qemu` + `vm_size_probe`), freestanding native C (`-Os`) baseline (`c-baseline`), and ESP32-S3 Xtensa firmware (`esp32s3`)
 - [`src/ir.rs`](src/ir.rs) — RVSDG IR, types, `EffectMask`, `NodeBlueprint`, and region locality primitives
 - [`src/check.rs`](src/check.rs) — `check_edit` and `check_commit` verifiers

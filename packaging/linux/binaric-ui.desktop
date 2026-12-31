@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Binaric Launcher
+Comment=Open and run Binaric bundles
+Exec=binaric-ui open %f
+Icon=binaric-ui
+Terminal=false
+Categories=Development;
+MimeType=application/x-binaric-bundle;

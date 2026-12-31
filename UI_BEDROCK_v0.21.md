@@ -185,6 +185,7 @@ binaric-ui run <app.bnr|app.sexpr> [--root <name>] [--store <dir>]
   [--allow-mono] [--allow-args]
   [--allow-net <policy|any>] [--allow-dns] [--allow-sched]
   [--fullscreen | --allow-fullscreen]
+  [--expect-blake3 <hex>]
   [-- <app args>...]
 ```
 
@@ -246,6 +247,43 @@ with `--screenshot` alike. Any refusal or error exits 1.
   [binaric-ui] effects=[net sched ui] caps=[window net(lan) sched] (no fs, no env, no proc)
   [binaric-ui caps=window net(lan) sched mono] IP Scanner
   ```
+
+### The launcher
+
+```
+binaric-ui open [app.bnr] [--screenshot <out.png>] [--width 680] [--height 640]
+binaric-launcher [app.bnr]        # the same, with no console window on Windows
+```
+
+What a double-clicked `.bnr` opens. It shows the bundle and runs nothing until the user presses
+Run. It has no grants of its own and makes no network requests.
+
+* **Checks.** The signature against the user's trust ring (trusted, unknown signer, unsigned or
+  invalid), and the bundle and this version of `binaric-ui` against the advisories already
+  cached by `binaric advisory sync`. Without a cache the sheet says they were not checked; it
+  also counts cached messages it had to leave out. An invalid signature never runs. A blocking
+  advisory, or a cache that cannot be read, has to be acknowledged each time.
+* **An entry with `(cap window)`** gets one control per capability it asks for. All start off,
+  and Run stays disabled until each is given, since an entry cannot run without a capability it
+  takes. The network choices are none, `lan`, one host or range (`example.com`, `10.0.0.0/8`,
+  either with `:port`, or a policy as for `--allow-net`) and `any`. An entry that asks for
+  nothing beyond its window needs one click.
+* **Run** starts `binaric-ui run` in a new process with exactly the flags chosen, and
+  `--expect-blake3 <hex>`, which refuses the file if its bytes are no longer those shown. The
+  launcher exits with the app's status. If the app is refused or crashes, the sheet returns with
+  the reason.
+* **Remember** keeps the choices in `<config>/launcher/<core_hash>.json` (or
+  `$BINARIC_LAUNCHER_DIR`). They fill in the controls the next time, for exactly that program;
+  Run still needs a click.
+* **Other entries.** One with capabilities or effects but no window is a command-line app: the
+  sheet shows its signature and effects, the `binaric run` command to copy, and, where a
+  terminal and `binaric` are found, a button that runs it in one with nothing granted, which
+  stays open until Enter. A pure entry is a library function. With several entries the sheet
+  opens on the only window app if there is one, and otherwise lists them.
+
+The MSIX package associates `.bnr` with `binaric-launcher.exe`. The `.deb` and `.rpm` packages
+install a desktop entry and the MIME type `application/x-binaric-bundle` (`*.bnr`, or the eight
+bytes `BINARIC\0` at the start of a file).
 
 ### Threads
 

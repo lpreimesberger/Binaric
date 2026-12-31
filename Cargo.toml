@@ -24,3 +24,10 @@ rcgen = "0.14"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+# Optimize external dependencies in dev/test builds so crypto (ML-DSA-87,
+# BLAKE3, TLS) and UI rendering (tiny-skia, cosmic-text) run at near-release
+# speed in tests while keeping workspace crate incremental rebuilds fast.
+# `profile.test` inherits from `profile.dev`, so both share one compiled dep set.
+[profile.dev.package."*"]
+opt-level = 2

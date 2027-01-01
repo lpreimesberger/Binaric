@@ -4,7 +4,7 @@
 //! file; `binaric skill --check` fails when the marked regions drift.
 //!
 //! Agent discovery outside this guide: `binaric canon` keeps a local cache of directory
-//! cells, signed catalog records, trust, and advisories; `binaric mcp` serves that cache
+//! cells, signed catalog and relay records, trust, and advisories; `binaric mcp` serves that cache
 //! read-only over stdio JSON-RPC (`canon_search`, `canon_inspect`, `canon_advisories`,
 //! `binaric_skill`, `binaric_check`). Sync and pin stay off unless the operator passes
 //! `--allow-sync` or `--project`.

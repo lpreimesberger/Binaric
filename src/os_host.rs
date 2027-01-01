@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Linux errno values on every platform). Real OS failures flow through `errno_of`, which
 // translates Windows codes to the same numbering.
 const ENOENT: i64 = 2;
+const EEXIST: i64 = 17;
 const EXDEV: i64 = 18;
 const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
@@ -136,7 +137,11 @@ fn lock_file(file: &File, mode: i64) -> Result<(), i64> {
     let want = mode & !FS_LOCK_NONBLOCK;
     let shared = want == FS_LOCK_SHARED;
     if cfg!(windows) || want == FS_LOCK_UNLOCK {
-        file.unlock().map_err(|e| errno_of(&e))?;
+        match file.unlock() {
+            // Windows: ERROR_NOT_LOCKED, which `flock` does not count as an error.
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(158) => {}
+            other => other.map_err(|e| errno_of(&e))?,
+        }
     }
     if want == FS_LOCK_UNLOCK {
         return Ok(());
@@ -2667,7 +2672,9 @@ impl HostEnv for OsHost {
         let file = match opts.open(&target) {
             Ok(f) => f,
             // Windows refuses to open a directory at all, with "access denied".
-            Err(_) if cfg!(windows) && !excl && target.is_dir() => return (false, EISDIR),
+            Err(_) if cfg!(windows) && target.is_dir() => {
+                return (false, if excl { EEXIST } else { EISDIR });
+            }
             Err(e) => return (false, errno_of(&e)),
         };
         if file.metadata().map(|m| m.is_dir()).unwrap_or(false) {

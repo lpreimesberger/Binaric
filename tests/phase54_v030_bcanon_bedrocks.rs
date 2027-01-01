@@ -451,7 +451,9 @@ fn a_blake3_program_links_no_crypto_library() {
         !image.windows(needle.len()).any(|w| w == needle),
         "the crypto runtime was linked in"
     );
-    assert!(image.len() < 200_000, "{} bytes", image.len());
+    // Windows executables carry a static C library.
+    let limit = if cfg!(windows) { 400_000 } else { 200_000 };
+    assert!(image.len() < limit, "{} bytes", image.len());
 }
 
 // ---- sign_mldsa87_ctx ------------------------------------------------------------------------

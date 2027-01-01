@@ -1298,3 +1298,252 @@ fn non_utf8_os_args_forwarded_losslessly() {
     let out_sr_str = String::from_utf8_lossy(&out_sr.stdout);
     assert!(out_sr_str.contains("fffe"), "stdout:\n{out_sr_str}");
 }
+
+fn bytes_line(text: &str) -> String {
+    let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("#x\"{hex}\"")
+}
+
+fn args_dump_src(count: usize) -> String {
+    let mut src = String::from("(program [io] ((%a (cap args))) -> ((cap args) i64");
+    for _ in 0..count {
+        src.push_str(" bytes");
+    }
+    src.push_str(")\n  ((%a0 %n) (bedrock args_count %a))\n");
+    let mut prev = "%a0".to_string();
+    for i in 0..count {
+        src.push_str(&format!("  (%i{i} (const i64 {i}))\n"));
+        src.push_str(&format!(
+            "  ((%a{} %_o{i} %v{i}) (bedrock args_get {prev} %i{i}))\n",
+            i + 1
+        ));
+        prev = format!("%a{}", i + 1);
+    }
+    src.push_str(&format!("  (results {prev} %n"));
+    for i in 0..count {
+        src.push_str(&format!(" %v{i}"));
+    }
+    src.push_str("))\n");
+    src
+}
+
+fn run_native(bin: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(bin).args(args).output().unwrap()
+}
+
+fn assert_native_ok(out: &std::process::Output, label: &str) {
+    assert!(
+        out.status.success(),
+        "{label} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn issue71_native_host_options_are_prefix_only() {
+    let dir = TempDir::new("issue71");
+
+    let dump5 = commit(&args_dump_src(5));
+    check_shim_c99(&dir, "issue71_dump5", &dump5, false);
+    let dump5_bin = dir.path.join("dump5");
+    compile_to_native(&dump5, &EmptyResolver, &dump5_bin).unwrap();
+
+    let repro1 = ["--param", "--tls-ca", "/nonexistent.pem", "--param", "y"];
+    let out = run_native(&dump5_bin, &repro1);
+    assert_native_ok(&out, "issue 71 repro 1");
+    let mut expect = vec!["5".to_string()];
+    expect.extend(repro1.iter().map(|a| bytes_line(a)));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        expect
+    );
+
+    let dump2 = commit(&args_dump_src(2));
+    let dump2_bin = dir.path.join("dump2");
+    compile_to_native(&dump2, &EmptyResolver, &dump2_bin).unwrap();
+    let repro2 = ["--param", "--secret"];
+    let out = run_native(&dump2_bin, &repro2);
+    assert_native_ok(&out, "issue 71 repro 2");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("--secret requires KEY=VALUE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["2", &bytes_line("--param"), &bytes_line("--secret")]
+    );
+
+    let www = dir.path.join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("hello.txt"), b"hi cli").unwrap();
+    let fs_args = commit(
+        r#"(program [io fs] ((%a (cap args)) (%r (cap fs_root))) -> ((cap args) (cap fs_root) i64 bytes bytes bytes bytes bytes bytes bytes bytes)
+  ((%a0 %n) (bedrock args_count %a))
+  (%i0 (const i64 0))
+  (%i1 (const i64 1))
+  (%i2 (const i64 2))
+  (%i3 (const i64 3))
+  (%i4 (const i64 4))
+  (%i5 (const i64 5))
+  (%i6 (const i64 6))
+  ((%a1 %_o0 %v0) (bedrock args_get %a0 %i0))
+  ((%a2 %_o1 %v1) (bedrock args_get %a1 %i1))
+  ((%a3 %_o2 %v2) (bedrock args_get %a2 %i2))
+  ((%a4 %_o3 %v3) (bedrock args_get %a3 %i3))
+  ((%a5 %_o4 %v4) (bedrock args_get %a4 %i4))
+  ((%a6 %_o5 %v5) (bedrock args_get %a5 %i5))
+  ((%a7 %_o6 %v6) (bedrock args_get %a6 %i6))
+  (%p (const bytes #x"68656c6c6f2e747874"))
+  (%fl (const i64 1))
+  (%mx (const i64 64))
+  ((%r1 %os) (bedrock fs_open %r %p %fl))
+  (%fval
+    (match %os
+      (arm 0 (%f)
+        ((%f1 %_rok %d %_e) (bedrock fs_read %f %mx))
+        ((%_c %_ce) (bedrock fs_close/2 %f1))
+        (results %d))
+      (arm 1 (%_e)
+        (%em (const bytes #x""))
+        (results %em))))
+  (results %a7 %r1 %n %v0 %v1 %v2 %v3 %v4 %v5 %v6 %fval))"#,
+    );
+    check_shim_c99(&dir, "issue71_fs_args", &fs_args, false);
+    let fs_args_bin = dir.path.join("fs_args");
+    compile_to_native(&fs_args, &EmptyResolver, &fs_args_bin).unwrap();
+    let www_s = www.display().to_string();
+    let inject = [
+        "--fs-root",
+        www_s.as_str(),
+        "--param",
+        "--fs-root",
+        "/nonexistent",
+        "--secret=TOKEN=injected",
+        "--binaric-help",
+        "--binaric-end",
+        "--",
+    ];
+    let out = Command::new(&fs_args_bin)
+        .env("BINARIC_FS_ROOT", "/nonexistent_issue71")
+        .args(inject)
+        .output()
+        .unwrap();
+    assert_native_ok(&out, "prefix fs-root plus trailing injection");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("Host options"),
+        "help leaked into stdout:\n{stdout}"
+    );
+    let trailing = [
+        "--param",
+        "--fs-root",
+        "/nonexistent",
+        "--secret=TOKEN=injected",
+        "--binaric-help",
+        "--binaric-end",
+        "--",
+    ];
+    let mut expect = vec!["7".to_string()];
+    expect.extend(trailing.iter().map(|a| bytes_line(a)));
+    expect.push(bytes_line("hi cli"));
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), expect);
+
+    let secret_args = commit(
+        r#"(program [io secret] ((%a (cap args)) (%s (cap secret))) -> ((cap args) (cap secret) str i64 bytes bytes bytes bytes)
+  (%k (const str "TOKEN"))
+  ((%s1 %tok) (bedrock secret_get %s %k))
+  ((%a0 %n) (bedrock args_count %a))
+  (%i0 (const i64 0))
+  (%i1 (const i64 1))
+  (%i2 (const i64 2))
+  (%i3 (const i64 3))
+  ((%a1 %_o0 %v0) (bedrock args_get %a0 %i0))
+  ((%a2 %_o1 %v1) (bedrock args_get %a1 %i1))
+  ((%a3 %_o2 %v2) (bedrock args_get %a2 %i2))
+  ((%a4 %_o3 %v3) (bedrock args_get %a3 %i3))
+  (results %a4 %s1 %tok %n %v0 %v1 %v2 %v3))"#,
+    );
+    let secret_bin = dir.path.join("secret_args");
+    compile_to_native(&secret_args, &EmptyResolver, &secret_bin).unwrap();
+    let secret_argv = [
+        "--secret",
+        "TOKEN=real",
+        "--param",
+        "--secret",
+        "TOKEN=evil",
+        "--secret=TOKEN=evil2",
+    ];
+    let out = run_native(&secret_bin, &secret_argv);
+    assert_native_ok(&out, "secret isolation");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            "real".to_string(),
+            "4".to_string(),
+            bytes_line("--param"),
+            bytes_line("--secret"),
+            bytes_line("TOKEN=evil"),
+            bytes_line("--secret=TOKEN=evil2"),
+        ]
+    );
+
+    let echo_prog = commit(
+        r#"(program [] ((%n i64) (%s str)) -> (i64 str)
+  (results %n %s))"#,
+    );
+    check_shim_c99(&dir, "issue71_echo", &echo_prog, false);
+    let echo_bin = dir.path.join("echo");
+    compile_to_native(&echo_prog, &EmptyResolver, &echo_bin).unwrap();
+    for second in ["--fs-root=/nonexistent", "--help"] {
+        let out = run_native(&echo_bin, &["42", second]);
+        assert_native_ok(&out, second);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["42", second]
+        );
+    }
+    let unk = run_native(&echo_bin, &["--bogus", "1", "a"]);
+    assert!(!unk.status.success());
+    assert!(String::from_utf8_lossy(&unk.stderr).contains("unknown option '--bogus'"));
+
+    let hybrid = commit(
+        r#"(program [io] ((%fixed i64) (%a (cap args))) -> ((cap args) i64 i64 bytes bytes bytes)
+  ((%a0 %n) (bedrock args_count %a))
+  (%i0 (const i64 0))
+  (%i1 (const i64 1))
+  (%i2 (const i64 2))
+  ((%a1 %_o0 %v0) (bedrock args_get %a0 %i0))
+  ((%a2 %_o1 %v1) (bedrock args_get %a1 %i1))
+  ((%a3 %_o2 %v2) (bedrock args_get %a2 %i2))
+  (results %a3 %fixed %n %v0 %v1 %v2))"#,
+    );
+    let hybrid_bin = dir.path.join("hybrid");
+    compile_to_native(&hybrid, &EmptyResolver, &hybrid_bin).unwrap();
+    let out = run_native(
+        &hybrid_bin,
+        &["99", "--fs-root", "/nonexistent", "--secret"],
+    );
+    assert_native_ok(&out, "hybrid trailing host-looking args");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![
+            "99",
+            "3",
+            &bytes_line("--fs-root"),
+            &bytes_line("/nonexistent"),
+            &bytes_line("--secret"),
+        ]
+    );
+}

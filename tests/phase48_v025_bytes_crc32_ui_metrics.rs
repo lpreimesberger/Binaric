@@ -190,10 +190,10 @@ fn v025_registry_and_additive_invariants() {
 
     assert_eq!(V025_BEDROCKS.len(), 4);
     assert_eq!(
-        &BedrockId::ALL[BedrockId::ALL.len() - 9..BedrockId::ALL.len() - 5],
+        &BedrockId::ALL[BedrockId::ALL.len() - 14..BedrockId::ALL.len() - 10],
         &V025_BEDROCKS
     );
-    assert_eq!(BedrockExtOp::from_u8(217), None);
+    assert_eq!(BedrockExtOp::from_u8(222), None);
 
     let w = || Type::Cap(ResourceId::Window);
     let rows = [

@@ -1,9 +1,10 @@
 use crate::bui::{self, Cmd};
 use crate::hash::CommittedProgram;
 use crate::ir::{
-    BedrockId, Carry, ChanCarryOp, ChanTypedOp, KeyAlg, Lit, NodeId, NodeKind, PeriphOp, PrimOp,
-    RegionId, ResourceId, SrcPort, SubgraphHash, TotalClose, Type, FS_O_APPEND, FS_O_CREATE,
-    FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
+    fs_lock_mode_ok, BedrockId, Carry, ChanCarryOp, ChanTypedOp, KeyAlg, Lit, NodeId, NodeKind,
+    PeriphOp, PrimOp, RegionId, ResourceId, SrcPort, SubgraphHash, TotalClose, Type, CONN_SHUT_RD,
+    CONN_SHUT_RDWR, CONN_SHUT_WR, FS_LOCK_NONBLOCK, FS_LOCK_SHARED, FS_LOCK_UNLOCK, FS_O_APPEND,
+    FS_O_CREATE, FS_O_EXCL, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
 };
 use crate::ui::{
     clamp_timeout_ms, font_free_request, font_load_request, font_metrics_request,
@@ -785,6 +786,22 @@ pub trait HostEnv {
     fn conn_set_deadline(&mut self, _conn_tok: u64, _ms: i64) -> (bool, i64) {
         (false, 38)
     }
+    /// v0.30 `conn_shutdown`: stops reading (0), writing (1) or both (2); `(ok, err)`. `EBUSY`
+    /// (16) while a TLS session is live on the connection.
+    fn conn_shutdown(&mut self, _conn_tok: u64, how: i64) -> (bool, i64) {
+        if !(CONN_SHUT_RD..=CONN_SHUT_RDWR).contains(&how) {
+            return (false, 22);
+        }
+        (false, 38)
+    }
+    /// v0.30 `fs_lock`: advisory whole-file lock held by this open file; `(ok, err)`.
+    fn fs_lock(&mut self, _file_tok: u64, mode: i64) -> (bool, i64) {
+        (false, if fs_lock_mode_ok(mode) { 38 } else { 22 })
+    }
+    /// v0.30 `fs_sync_dir`: flushes the directory's entries to disk; `(ok, err)`.
+    fn fs_sync_dir(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, i64) {
+        (false, 38)
+    }
     fn fs_list(&mut self, _root_tok: u64, _path: &[u8]) -> (bool, Vec<u8>, i64) {
         (false, Vec::new(), 38)
     }
@@ -897,6 +914,15 @@ pub trait HostEnv {
     }
     fn crypto_sign_mldsa87(&mut self, _key_tok: u64, _msg: &[u8]) -> (bool, Vec<u8>, i64) {
         (false, Vec::new(), 38)
+    }
+    /// v0.30: ML-DSA-87 signature under a caller context. `ctx.len() > 255` is `EINVAL`.
+    fn crypto_sign_mldsa87_ctx(
+        &mut self,
+        _key_tok: u64,
+        _msg: &[u8],
+        ctx: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        (false, Vec::new(), if ctx.len() > 255 { 22 } else { 38 })
     }
     fn crypto_verify_mldsa87(&mut self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         mldsa87_verify(pk, msg, sig, RUNTIME_CRYPTO_CTX)
@@ -2282,6 +2308,8 @@ pub struct VirtualOpenFile {
     can_read: bool,
     can_write: bool,
     append: bool,
+    /// `fs_lock` held by this open file: `FS_LOCK_UNLOCK`, `FS_LOCK_SHARED` or `FS_LOCK_EX`.
+    lock: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2291,6 +2319,9 @@ pub struct VirtualConnEnd {
     write_queue_id: usize,
     /// `conn_set_deadline`, on the host's virtual monotonic clock.
     deadline_ns: Option<i64>,
+    /// Directions closed by `conn_shutdown`.
+    shut_rd: bool,
+    shut_wr: bool,
 }
 
 impl VirtualConnEnd {
@@ -2958,6 +2989,24 @@ impl RecordingHost {
 }
 
 impl RecordingHost {
+    /// Every open file, including those in flight on a channel.
+    fn open_files_anywhere(&self) -> impl Iterator<Item = &VirtualOpenFile> {
+        let carried = self
+            .carry_chans
+            .iter()
+            .flat_map(|c| c.queue.iter().map(|(_, cap)| cap));
+        let typed = self
+            .typed_chans
+            .iter()
+            .flat_map(|c| c.queue.iter())
+            .flat_map(|(_, caps)| caps.iter().map(|(_, cap)| cap));
+        let in_flight = carried.chain(typed).filter_map(|cap| match cap {
+            RecordingCarried::File(f) => Some(f),
+            _ => None,
+        });
+        self.vfs_open_files.values().chain(in_flight)
+    }
+
     fn resolve_vfs_path(&self, root_tok: u64, raw: &[u8], allow_dot: bool) -> Result<String, i64> {
         let Some(base) = self.vfs_roots.get(&root_tok) else {
             return Err(9); // EBADF
@@ -3284,15 +3333,19 @@ impl HostEnv for RecordingHost {
         if let Err(e) = self.vfs_parent_exists(&rel) {
             return (false, e);
         }
-        if self.vfs_dirs.contains(&rel) {
-            return (false, 21); // EISDIR
-        }
-        if (flags & !31) != 0 || (flags & 3) == 0 {
-            return (false, 22); // EINVAL
-        }
         let can_read = (flags & FS_O_READ) != 0;
         let can_write = (flags & FS_O_WRITE) != 0;
         let create = (flags & FS_O_CREATE) != 0;
+        let excl = (flags & FS_O_EXCL) != 0;
+        if excl && !(create && can_write) {
+            return (false, 22); // EINVAL
+        }
+        if self.vfs_dirs.contains(&rel) {
+            return (false, if excl { 17 } else { 21 }); // EEXIST, EISDIR
+        }
+        if (flags & !63) != 0 || (flags & 3) == 0 {
+            return (false, 22); // EINVAL
+        }
         let trunc = (flags & FS_O_TRUNC) != 0;
         let append = (flags & FS_O_APPEND) != 0;
         if !self.vfs_files.contains_key(&rel) {
@@ -3300,6 +3353,8 @@ impl HostEnv for RecordingHost {
                 return (false, 2); // ENOENT
             }
             self.vfs_files.insert(rel.clone(), Vec::new());
+        } else if excl {
+            return (false, 17); // EEXIST
         } else if trunc && can_write {
             if let Some(buf) = self.vfs_files.get_mut(&rel) {
                 buf.clear();
@@ -3318,6 +3373,7 @@ impl HostEnv for RecordingHost {
                 can_read,
                 can_write,
                 append,
+                lock: FS_LOCK_UNLOCK,
             },
         );
         (true, 0)
@@ -3444,6 +3500,61 @@ impl HostEnv for RecordingHost {
             return (false, 9);
         };
         end.deadline_ns = (ms != 0).then(|| now.saturating_add(ms * 1_000_000));
+        (true, 0)
+    }
+
+    fn conn_shutdown(&mut self, conn_tok: u64, how: i64) -> (bool, i64) {
+        if !(CONN_SHUT_RD..=CONN_SHUT_RDWR).contains(&how) {
+            return (false, 22);
+        }
+        // This host opens no TLS sessions, so no connection is ever busy.
+        let Some(end) = self.vnet_conns.get_mut(&conn_tok) else {
+            return (false, 9);
+        };
+        end.shut_rd |= how != CONN_SHUT_WR;
+        end.shut_wr |= how != CONN_SHUT_RD;
+        (true, 0)
+    }
+
+    /// Like `flock(2)`: asking for another mode first drops the lock held, so a refused change
+    /// leaves the file unlocked. Waiting here could never end, so it is `EDEADLK` (35).
+    fn fs_lock(&mut self, file_tok: u64, mode: i64) -> (bool, i64) {
+        if !fs_lock_mode_ok(mode) {
+            return (false, 22);
+        }
+        let want = mode & !FS_LOCK_NONBLOCK;
+        let Some(file) = self.vfs_open_files.get_mut(&file_tok) else {
+            return (false, 9);
+        };
+        file.lock = FS_LOCK_UNLOCK;
+        let path = file.path.clone();
+        let conflict = want != FS_LOCK_UNLOCK
+            && self.open_files_anywhere().any(|f| {
+                f.path == path
+                    && f.lock != FS_LOCK_UNLOCK
+                    && !(want == FS_LOCK_SHARED && f.lock == FS_LOCK_SHARED)
+            });
+        if conflict {
+            let waits = (mode & FS_LOCK_NONBLOCK) == 0;
+            return (false, if waits { 35 } else { 11 });
+        }
+        if let Some(file) = self.vfs_open_files.get_mut(&file_tok) {
+            file.lock = want;
+        }
+        (true, 0)
+    }
+
+    fn fs_sync_dir(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64) {
+        let rel = match self.resolve_vfs_path(root_tok, path, true) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        if self.vfs_files.contains_key(&rel) {
+            return (false, 20); // ENOTDIR
+        }
+        if !rel.is_empty() && !self.vfs_dirs.contains(&rel) {
+            return (false, 2); // ENOENT
+        }
         (true, 0)
     }
 
@@ -3585,6 +3696,8 @@ impl HostEnv for RecordingHost {
                 read_pos: 0,
                 write_queue_id: c2s,
                 deadline_ns: None,
+                shut_rd: false,
+                shut_wr: false,
             },
         );
         self.vnet_pending
@@ -3595,6 +3708,8 @@ impl HostEnv for RecordingHost {
                 read_pos: 0,
                 write_queue_id: s2c,
                 deadline_ns: None,
+                shut_rd: false,
+                shut_wr: false,
             });
         (true, 0)
     }
@@ -3713,6 +3828,9 @@ impl HostEnv for RecordingHost {
         if end.expired(self.mono_ns) {
             return (false, Vec::new(), 110);
         }
+        if end.shut_rd {
+            return (true, Vec::new(), 0);
+        }
         let q = &self.vnet_pipes[end.read_queue_id];
         let avail = q.len().saturating_sub(end.read_pos);
         let n = avail.min(max_len as usize);
@@ -3727,6 +3845,9 @@ impl HostEnv for RecordingHost {
         };
         if end.expired(self.mono_ns) {
             return (false, 110);
+        }
+        if end.shut_wr {
+            return (false, 32); // EPIPE
         }
         let wid = end.write_queue_id;
         self.vnet_pipes[wid].extend_from_slice(data);
@@ -3794,6 +3915,18 @@ impl HostEnv for RecordingHost {
 
     fn crypto_sign_mldsa87(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
         match self.crypto_vault.0.sign_mldsa87(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_mldsa87_ctx(
+        &mut self,
+        key_tok: u64,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.0.sign_mldsa87_ctx(key_tok, msg, ctx) {
             Ok(sig) => (true, sig, 0),
             Err(e) => (false, Vec::new(), e),
         }
@@ -7535,6 +7668,71 @@ fn eval_bedrock_call(
             let sum = binaric_crypto_rt::crc32(data);
             Ok(vec![Value::I64(i64::from(sum))])
         }
+        BedrockId::Blake3 => {
+            if inputs.len() != 1 {
+                return Err(InterpError::RuntimeError("Blake3 expected 1 input".into()));
+            }
+            let data = extract_bytes(&inputs[0], "Blake3", 0)?;
+            let cost = (data.len() as u64) / 64;
+            *fuel = fuel.checked_sub(cost).ok_or(InterpError::OutOfFuel)?;
+            let digest = blake3::hash(data).as_bytes().to_vec();
+            Ok(vec![Value::Bytes(charged_bytes(digest)?)])
+        }
+        BedrockId::FsLock => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError("FsLock expected 2 inputs".into()));
+            }
+            let tok = extract_cap(&inputs[0], ResourceId::File, "FsLock")?;
+            let arg = extract_i64(&inputs[1], "FsLock", 1)?;
+            tracker.require_live(ResourceId::File, tok)?;
+            let (ok, err) = host.fs_lock(tok, arg);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: tok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::FsSyncDir => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "FsSyncDir expected 2 inputs".into(),
+                ));
+            }
+            let tok = extract_cap(&inputs[0], ResourceId::FsRoot, "FsSyncDir")?;
+            let arg = extract_bytes(&inputs[1], "FsSyncDir", 1)?;
+            tracker.require_live(ResourceId::FsRoot, tok)?;
+            let (ok, err) = host.fs_sync_dir(tok, arg);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: tok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::ConnShutdown => {
+            if inputs.len() != 2 {
+                return Err(InterpError::RuntimeError(
+                    "ConnShutdown expected 2 inputs".into(),
+                ));
+            }
+            let tok = extract_cap(&inputs[0], ResourceId::Conn, "ConnShutdown")?;
+            let arg = extract_i64(&inputs[1], "ConnShutdown", 1)?;
+            tracker.require_live(ResourceId::Conn, tok)?;
+            let (ok, err) = host.conn_shutdown(tok, arg);
+            Ok(vec![
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: tok,
+                },
+                Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
         BedrockId::FsList => {
             if inputs.len() != 2 {
                 return Err(InterpError::RuntimeError("FsList expected 2 inputs".into()));
@@ -7936,6 +8134,28 @@ fn eval_bedrock_call(
             tracker.require_live(child_res.clone(), ktok)?;
             let msg = extract_bytes(&inputs[1], "SignMlDsa87", 1)?;
             let (ok, sig, err) = host.crypto_sign_mldsa87(ktok, msg);
+            Ok(vec![
+                Value::Cap {
+                    resource: child_res,
+                    token_id: ktok,
+                },
+                Value::Bool(ok),
+                Value::Bytes(charged_bytes(sig)?),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::SignMlDsa87Ctx => {
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(
+                    "SignMlDsa87Ctx expected 3 inputs".into(),
+                ));
+            }
+            let child_res = ResourceId::Key(KeyAlg::MlDsa87);
+            let ktok = extract_cap(&inputs[0], child_res.clone(), "SignMlDsa87Ctx")?;
+            tracker.require_live(child_res.clone(), ktok)?;
+            let msg = extract_bytes(&inputs[1], "SignMlDsa87Ctx", 1)?;
+            let ctx = extract_bytes(&inputs[2], "SignMlDsa87Ctx", 2)?;
+            let (ok, sig, err) = host.crypto_sign_mldsa87_ctx(ktok, msg, ctx);
             Ok(vec![
                 Value::Cap {
                     resource: child_res,

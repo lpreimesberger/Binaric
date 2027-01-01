@@ -188,6 +188,8 @@ Notes:
 | `fs_subdir` | `(Cap<FsRoot>, Bytes path) -> (Cap<FsRoot>, Sum<Cap<FsRoot>, Err>)` | `FS` | MintDerived |
 | `fs_stat` / `fs_list` / `fs_remove` / `fs_rename` / `fs_mkdir` | rooted; results are triples (copy values) | `FS` | Preserve |
 | `fs_sync` | `(Cap<File>) -> (Cap<File>, Bool, I64)` | `FS` | Preserve |
+| `fs_lock` (v0.30) | `(Cap<File>, I64 mode) -> (Cap<File>, Bool, I64)` | `FS` | Preserve |
+| `fs_sync_dir` (v0.30) | `(Cap<FsRoot>, Bytes path) -> (Cap<FsRoot>, Bool, I64)` | `FS` | Preserve |
 | `net_resolve` | `(Cap<Dns>, Bytes name) -> (Cap<Dns>, Bool, Bytes addrs, I64)` | `NET` | Preserve |
 | `net_connect` | `(Cap<Net>, Bytes host, I64 port) -> (Cap<Net>, Sum<Cap<Conn>, Err>)` | `NET` | MintDerived |
 | `net_listen` / `net_accept` | listener is a derived cap | `NET` | MintDerived |
@@ -1015,6 +1017,7 @@ Resolved in review round 1 *(G, Ge, Claude)*:
 | **v0.14: async on the device** | Resumable `no_std` VM (explicit frame stack); cooperative tasks, channels and timers on the device; `waiti` halt with interrupt wakeup (v0.14.1); light sleep opt-in, later; hardware events as typed host-owned senders (`gpio_watch_t`, `touch_watch_t`, `stdin_watch_t`, plus the typed timer `chan_send_after_t`). No `Pending<T>` |
 | **v0.18: CLI flags & `Cap<Args>`** | Native compiled ELF host runtime CLI flags (`--fs-root`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--max-tasks`, `--chan-max-msgs`, `--chan-max-bytes`, `--clock-ms`, `--mono-ns`, `--secret`, `--trace-out`, `--`, `--help`/`--binaric-help`); `Cap<Args>` (wire code 27) with `args_count` (`binaric.args.count/1`, op 142) and `args_get` (`binaric.args.get/1`, op 143) across `interp`, BIRC, `binaric-embed`, LLVM native, `binaric run`, `store run`, and `cloud` |
 | **v0.27a: try-receive, exit status** | `chan_try_recv` (op 215) and `chan_try_recv_t` (typed op 13): receive without waiting; `Cap<Exit>` (wire code 32) with `exit_set` (op 216); `binaric check --native` |
+| **v0.30: durable logs, peer signing** | `blake3` (op 217), `sign_mldsa87_ctx` (218), `fs_lock` (219), `fs_sync_dir` (220), `conn_shutdown` (221); `fs_open` flag `32` (exclusive create) |
 | **later** | more `_watch` sources, GPU |
 
 ---
@@ -1106,7 +1109,7 @@ Ops 191..=196, appended after `V021A_BEDROCKS`, all `CapLaw::Preserve` on `Cap<W
 
 ## v0.22 additive bedrocks: domain-separated ML-DSA-87 verify and a read-only trust keyring
 
-`verify_mldsa87_ctx` is wire op 199, contract `binaric.crypto.verify_mldsa87_ctx/1`, appended in `V022_BEDROCKS` after `V021C_BEDROCKS`. Inputs are `bytes pk`, `bytes msg`, `bytes ctx`, `bytes sig`; the output is `bool`. The law is `CapLaw::Preserve` and the effect is `crypto`. The op is allowed under `--profile cnsa-2.0`. A context longer than 255 bytes, or an invalid public key or signature, returns `false`. Otherwise the host calls `mldsa87_verify` with the caller context. `sign_mldsa87` stays pinned to `binaric-crypto-v1`, so a guest cannot mint a bundle or package signature.
+`verify_mldsa87_ctx` is wire op 199, contract `binaric.crypto.verify_mldsa87_ctx/1`, appended in `V022_BEDROCKS` after `V021C_BEDROCKS`. Inputs are `bytes pk`, `bytes msg`, `bytes ctx`, `bytes sig`; the output is `bool`. The law is `CapLaw::Preserve` and the effect is `crypto`. The op is allowed under `--profile cnsa-2.0`. A context longer than 255 bytes, or an invalid public key or signature, returns `false`. Otherwise the host calls `mldsa87_verify` with the caller context. `sign_mldsa87` signs under `binaric-crypto-v1` only, so it cannot make a bundle or package signature. `sign_mldsa87_ctx` (v0.30) signs under any context.
 
 `(cap trust)` is wire 31, effect `trust` (bit 15). It is linear and is never minted or destroyed by a bedrock. Ops 200..=202 are `CapLaw::Preserve` and are unaffected by `--profile cnsa-2.0`:
 
@@ -1217,6 +1220,61 @@ Ops `215..=216`, appended in `V027_BEDROCKS` after `V026_BEDROCKS`, plus typed-c
 ### `binaric check --native`
 
 `binaric check --native <file.sexpr>` runs the native compiler's own lowering on the program and every subgraph it calls, without needing `clang`. It exits non-zero and names the first op it cannot lower and the subgraph that op is in (typed channels, `ui_*`, hardware and other ops native code refuses).
+
+## v0.30 additive bedrocks: BLAKE3, context signing, durable files, half-close
+
+Ops `217..=221`, appended in `V030_BEDROCKS` after `V027_BEDROCKS`, plus flag `32` on `fs_open`. `HASH_FORMAT_VERSION` stays 3.
+
+| Surface name | Contract id | Op | Effect | Law | Signature |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `blake3` | `binaric.hash.blake3/1` | 217 | pure | `Preserve` | `(Bytes data) -> (Bytes digest)` |
+| `sign_mldsa87_ctx` | `binaric.crypto.sign_mldsa87_ctx/1` | 218 | `CRYPTO` | `Preserve` | `(Cap<Key<MlDsa87>>, Bytes msg, Bytes ctx) -> (Cap<Key<MlDsa87>>, Bool ok, Bytes sig, I64 err)` |
+| `fs_lock` | `binaric.fs.lock/1` | 219 | `FS` | `Preserve` | `(Cap<File>, I64 mode) -> (Cap<File>, Bool ok, I64 err)` |
+| `fs_sync_dir` | `binaric.fs.sync_dir/1` | 220 | `FS` | `Preserve` | `(Cap<FsRoot>, Bytes path) -> (Cap<FsRoot>, Bool ok, I64 err)` |
+| `conn_shutdown` | `binaric.net.conn_shutdown/1` | 221 | `NET` | `Preserve` | `(Cap<Conn>, I64 how) -> (Cap<Conn>, Bool ok, I64 err)` |
+
+### `blake3`
+
+- The unkeyed 32-byte BLAKE3 digest of input of any length, as `b3sum` prints it. It costs `data.len() / 64` fuel on the interpreter, the VM and `binaric-embed`.
+- Native code computes it in `src/llvm_shim.c`, so a program that only hashes with `blake3` does not link `libbinaric_crypto_rt`.
+- It has no crypto effect and `--profile cnsa-2.0` does not reject it, but it is not a CNSA 2.0 hash: use it for content addresses and checksums, and `sha384` / `sha512` where CNSA 2.0 applies.
+
+### `sign_mldsa87_ctx`
+
+- Signs with the FIPS 204 context `ctx`, and `verify_mldsa87_ctx` checks it. `sign_mldsa87` is the same with the context `binaric-crypto-v1`.
+- **Errors:** `22` if `ctx` is longer than 255 bytes, `9` for a closed key. The signature is then empty.
+- **Keys:** ephemeral ones and every `key_open_ml_dsa_87` slot (`file://`, `software://`, `tpm2://`).
+- **What a key cap allows:** a program that holds a key can sign for any context, including `binaric-bundle-v1` and the package ones. Do not give a program a key that also signs bundles or packages.
+- `binaric-embed` answers `22` for a long context, else `38` (`ENOSYS`).
+
+### `fs_open` flag `32`: exclusive create
+
+- With create (`4`) and write (`2`), the open fails with `17` (`EEXIST`) if the path already exists, and creating it is atomic: of several processes, one wins. Without both of them it is `22`. A symlink is `40`.
+
+### `fs_lock`
+
+- **Modes:** `0` unlock, `1` shared, `2` exclusive; add `4` to `1` or `2` to fail at once with `11` (`EAGAIN`) instead of waiting. Anything else is `22`.
+- **Scope:** the whole file, held by this open file. Closing it, or the process ending, releases the lock. Two opens of one file conflict even within a program.
+- **Advisory on Unix** (`flock`): only other lockers notice. **On Windows** the lock also stops other handles from reading and writing the file while it is exclusive, and from writing while it is shared. Lock a separate `.lock` file to get the same behaviour everywhere.
+- **Changing mode** drops the old lock first, so another process may take the file in between, and a refused change leaves it unlocked.
+- **Waiting** has no timeout and is not seen by the deadlock detector: two tasks that wait for each other's files hang. Prefer `5` and `6` with a `sleep_ms` between tries.
+- **Parity:** the interpreter, the VM and native code. On `RecordingHost` nothing else can run while a task waits, so a wait is `35` (`EDEADLK`). `binaric-embed` checks the mode, then answers `38`.
+
+### `fs_sync_dir`
+
+- Flushes a directory's entries, so that a file just created, renamed or removed in it survives a crash. `fs_sync` covers only the file's own content. To replace a file durably: write a temporary file, `fs_sync`, close, `fs_rename`, then `fs_sync_dir` on the directory.
+- An empty path or `.` is the root itself. A file is `20`, a missing path `2`, a symlink `40`, a path outside the root `18`.
+- **Windows** has no such call: the path is checked and the answer is success.
+- `binaric-embed` answers `38`.
+
+### `conn_shutdown`
+
+- **`how`:** `0` stops reading, `1` stops writing, `2` both. Anything else is `22`. The connection stays open and still has to be closed.
+- **Why:** closing a socket with unread bytes in its receive buffer makes TCP send a reset, and the peer can lose the end of the response. Instead send it, `conn_shutdown` with `1`, read until empty (with `conn_set_deadline`), then close.
+- **After `1` or `2`** the peer reads end of stream once it has all the data, and `conn_write` here fails with `32` (`EPIPE`).
+- **After `0` or `2`** `conn_read` gives end of stream (empty bytes). On Linux, bytes already received can still be read first; on `RecordingHost` they are gone.
+- **Errors:** `16` (`EBUSY`) while a TLS session is live on the connection (`tls_close/2` it first), `107` (`ENOTCONN`) if the peer already reset it.
+- `binaric-embed` checks `how`, then answers `38`.
 
 ## Network policies
 

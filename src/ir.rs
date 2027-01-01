@@ -1319,6 +1319,25 @@ pub const FS_O_WRITE: i64 = 2;
 pub const FS_O_CREATE: i64 = 4;
 pub const FS_O_TRUNC: i64 = 8;
 pub const FS_O_APPEND: i64 = 16;
+/// v0.30: with [`FS_O_CREATE`] and [`FS_O_WRITE`], fail with `EEXIST` (17) if the path exists.
+pub const FS_O_EXCL: i64 = 32;
+
+/// `fs_lock` modes. [`FS_LOCK_NONBLOCK`] may be added to the shared and exclusive ones.
+pub const FS_LOCK_UNLOCK: i64 = 0;
+pub const FS_LOCK_SHARED: i64 = 1;
+pub const FS_LOCK_EX: i64 = 2;
+pub const FS_LOCK_NONBLOCK: i64 = 4;
+
+/// Whether `fs_lock` accepts `mode`: `0`, `1`, `2`, `5` or `6`. Unlocking never waits, so it
+/// takes no [`FS_LOCK_NONBLOCK`].
+pub const fn fs_lock_mode_ok(mode: i64) -> bool {
+    matches!(mode, 0 | 1 | 2 | 5 | 6)
+}
+
+/// `conn_shutdown` directions.
+pub const CONN_SHUT_RD: i64 = 0;
+pub const CONN_SHUT_WR: i64 = 1;
+pub const CONN_SHUT_RDWR: i64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CapLaw {
@@ -2037,8 +2056,7 @@ pub enum BedrockId {
     /// v0.21c (wire op 198): `(Cap<Clipboard>, Str) -> (Cap<Clipboard>, Bool, I64 err)`.
     UiClipboardSet,
     /// v0.22 (wire op 199): `(Bytes pk, Bytes msg, Bytes ctx, Bytes sig) -> Bool`.
-    /// ML-DSA-87 verify with a caller-supplied FIPS 204 context. Signing stays pinned to
-    /// `binaric-crypto-v1`.
+    /// ML-DSA-87 verify with a caller-supplied FIPS 204 context.
     VerifyMlDsa87Ctx,
     /// v0.22 (wire op 200): `(Cap<Trust>) -> (Cap<Trust>, I64 count)`.
     TrustCount,
@@ -2085,6 +2103,20 @@ pub enum BedrockId {
     /// v0.27 (wire op 216): the exit status the process ends with once the program returns:
     /// `(Cap<Exit>, I64 code) -> (Cap<Exit>, Bool ok, I64 err)`. It stops nothing.
     ExitSet,
+    /// v0.30 (wire op 217): unkeyed 32-byte BLAKE3 digest: `(Bytes) -> (Bytes)`. Pure.
+    Blake3,
+    /// v0.30 (wire op 218): ML-DSA-87 signature under a caller context:
+    /// `(Cap<Key>, Bytes msg, Bytes ctx) -> (Cap<Key>, Bool ok, Bytes sig, I64 err)`.
+    SignMlDsa87Ctx,
+    /// v0.30 (wire op 219): advisory whole-file lock:
+    /// `(Cap<File>, I64 mode) -> (Cap<File>, Bool ok, I64 err)`.
+    FsLock,
+    /// v0.30 (wire op 220): flushes a directory's entries to disk:
+    /// `(Cap<FsRoot>, Bytes path) -> (Cap<FsRoot>, Bool ok, I64 err)`.
+    FsSyncDir,
+    /// v0.30 (wire op 221): shuts down one or both directions of a connection:
+    /// `(Cap<Conn>, I64 how) -> (Cap<Conn>, Bool ok, I64 err)`.
+    ConnShutdown,
 }
 
 /// The v0.16 additive bedrocks, appended after [`BedrockId::Total`] in [`BedrockId::ALL`].
@@ -2223,6 +2255,15 @@ pub const V026_BEDROCKS: [BedrockId; 3] = [
 /// The v0.27 additive bedrocks, wire ops `215..=216`, appended after [`V026_BEDROCKS`].
 pub const V027_BEDROCKS: [BedrockId; 2] = [BedrockId::ChanTryRecv, BedrockId::ExitSet];
 
+/// The v0.30 additive bedrocks, wire ops `217..=221`, appended after [`V027_BEDROCKS`].
+pub const V030_BEDROCKS: [BedrockId; 5] = [
+    BedrockId::Blake3,
+    BedrockId::SignMlDsa87Ctx,
+    BedrockId::FsLock,
+    BedrockId::FsSyncDir,
+    BedrockId::ConnShutdown,
+];
+
 /// Largest status `exit_set` accepts. Shells give 126, 127 and `128 + signal` meanings of
 /// their own.
 pub const MAX_EXIT_CODE: i64 = 125;
@@ -2338,7 +2379,8 @@ const BEDROCK_ALL_LEN: usize = BEDROCK_BASE.len()
     + V024_BEDROCKS.len()
     + V025_BEDROCKS.len()
     + V026_BEDROCKS.len()
-    + V027_BEDROCKS.len();
+    + V027_BEDROCKS.len()
+    + V030_BEDROCKS.len();
 
 const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
     let mut out = [BedrockId::StdoutWrite; BEDROCK_ALL_LEN];
@@ -2453,6 +2495,12 @@ const fn bedrock_all() -> [BedrockId; BEDROCK_ALL_LEN] {
         i += 1;
         v27 += 1;
     }
+    let mut v30 = 0;
+    while v30 < V030_BEDROCKS.len() {
+        out[i] = V030_BEDROCKS[v30];
+        i += 1;
+        v30 += 1;
+    }
     out
 }
 
@@ -2502,6 +2550,11 @@ impl BedrockId {
             BedrockId::NetScopedConnectTimeout => "net_scoped_connect_timeout",
             BedrockId::ChanTryRecv => "chan_try_recv",
             BedrockId::ExitSet => "exit_set",
+            BedrockId::Blake3 => "blake3",
+            BedrockId::SignMlDsa87Ctx => "sign_mldsa87_ctx",
+            BedrockId::FsLock => "fs_lock",
+            BedrockId::FsSyncDir => "fs_sync_dir",
+            BedrockId::ConnShutdown => "conn_shutdown",
             BedrockId::NetScopedClose => "net_scoped_close",
             BedrockId::ConnRead => "conn_read",
             BedrockId::ConnWrite => "conn_write",
@@ -2682,6 +2735,11 @@ impl BedrockId {
             BedrockId::NetScopedConnectTimeout => "binaric.net.scoped_connect_timeout/1",
             BedrockId::ChanTryRecv => "binaric.chan.try_recv/1",
             BedrockId::ExitSet => "binaric.exit.set/1",
+            BedrockId::Blake3 => "binaric.hash.blake3/1",
+            BedrockId::SignMlDsa87Ctx => "binaric.crypto.sign_mldsa87_ctx/1",
+            BedrockId::FsLock => "binaric.fs.lock/1",
+            BedrockId::FsSyncDir => "binaric.fs.sync_dir/1",
+            BedrockId::ConnShutdown => "binaric.net.conn_shutdown/1",
             BedrockId::NetScopedClose => "binaric.net.scoped_close/1",
             BedrockId::ConnRead => "binaric.conn.read/1",
             BedrockId::ConnWrite => "binaric.conn.write/1",
@@ -2880,6 +2938,11 @@ impl BedrockId {
             | BedrockId::ChanRecv
             | BedrockId::ChanTryRecv
             | BedrockId::ExitSet
+            | BedrockId::Blake3
+            | BedrockId::SignMlDsa87Ctx
+            | BedrockId::FsLock
+            | BedrockId::FsSyncDir
+            | BedrockId::ConnShutdown
             | BedrockId::EnvGet
             | BedrockId::ChildWrite
             | BedrockId::ChildCloseStdin
@@ -3300,6 +3363,15 @@ impl BedrockId {
             }
             BedrockId::ConnSetDeadline => vec![Type::Cap(ResourceId::Conn), Type::I64],
             BedrockId::ExitSet => vec![Type::Cap(ResourceId::Exit), Type::I64],
+            BedrockId::Blake3 => vec![Type::Bytes],
+            BedrockId::SignMlDsa87Ctx => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::MlDsa87)),
+                Type::Bytes,
+                Type::Bytes,
+            ],
+            BedrockId::FsLock => vec![Type::Cap(ResourceId::File), Type::I64],
+            BedrockId::FsSyncDir => vec![Type::Cap(ResourceId::FsRoot), Type::Bytes],
+            BedrockId::ConnShutdown => vec![Type::Cap(ResourceId::Conn), Type::I64],
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args)],
             BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::GzipCompress | BedrockId::GzipDecompress => vec![Type::Bytes, Type::I64],
@@ -3688,6 +3760,16 @@ impl BedrockId {
                 vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64]
             }
             BedrockId::ExitSet => vec![Type::Cap(ResourceId::Exit), Type::Bool, Type::I64],
+            BedrockId::Blake3 => vec![Type::Bytes],
+            BedrockId::SignMlDsa87Ctx => vec![
+                Type::Cap(ResourceId::Key(KeyAlg::MlDsa87)),
+                Type::Bool,
+                Type::Bytes,
+                Type::I64,
+            ],
+            BedrockId::FsLock => vec![Type::Cap(ResourceId::File), Type::Bool, Type::I64],
+            BedrockId::FsSyncDir => vec![Type::Cap(ResourceId::FsRoot), Type::Bool, Type::I64],
+            BedrockId::ConnShutdown => vec![Type::Cap(ResourceId::Conn), Type::Bool, Type::I64],
             BedrockId::ArgsCount => vec![Type::Cap(ResourceId::Args), Type::I64],
             BedrockId::ArgsGet => vec![Type::Cap(ResourceId::Args), Type::Bool, Type::Bytes],
             BedrockId::Sha384 | BedrockId::Sha512 => vec![Type::Bytes],
@@ -3923,6 +4005,8 @@ impl BedrockId {
             | BedrockId::FsList
             | BedrockId::FsRemove
             | BedrockId::FsRename
+            | BedrockId::FsLock
+            | BedrockId::FsSyncDir
             | BedrockId::FsMkdir => EffectMask::FS,
             BedrockId::NetResolve
             | BedrockId::NetConnect
@@ -3939,6 +4023,7 @@ impl BedrockId {
             | BedrockId::ConnPeerAddr
             | BedrockId::ConnSetTimeouts
             | BedrockId::ConnSetDeadline
+            | BedrockId::ConnShutdown
             | BedrockId::ListenerClose
             | BedrockId::UdpSend
             | BedrockId::UdpRecv => EffectMask::NET,
@@ -3946,6 +4031,7 @@ impl BedrockId {
             | BedrockId::Sha256
             | BedrockId::KeygenMlDsa87
             | BedrockId::SignMlDsa87
+            | BedrockId::SignMlDsa87Ctx
             | BedrockId::VerifyMlDsa87
             | BedrockId::VerifyMlDsa87Ctx
             | BedrockId::KeyDestroyMlDsa87
@@ -4042,7 +4128,8 @@ impl BedrockId {
             BedrockId::GzipCompress
             | BedrockId::GzipDecompress
             | BedrockId::InflateRaw
-            | BedrockId::Crc32 => EffectMask::PURE,
+            | BedrockId::Crc32
+            | BedrockId::Blake3 => EffectMask::PURE,
         }
     }
 

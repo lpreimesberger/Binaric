@@ -201,7 +201,8 @@ fn on_native(
 fn registry_and_wire_codes_are_pinned() {
     assert_eq!(HASH_FORMAT_VERSION, 3);
     assert_eq!(V027_BEDROCKS, [BedrockId::ChanTryRecv, BedrockId::ExitSet]);
-    assert!(BedrockId::ALL.ends_with(&V027_BEDROCKS));
+    let v27_end = BedrockId::ALL.len() - 5;
+    assert!(BedrockId::ALL[..v27_end].ends_with(&V027_BEDROCKS));
     let (rx, exit) = (Type::Cap(ResourceId::Rx), Type::Cap(ResourceId::Exit));
     for (code, id, ext, name, contract, effect, ins, outs) in [
         (
@@ -237,7 +238,7 @@ fn registry_and_wire_codes_are_pinned() {
         id.verify_cap_law();
     }
     assert_eq!(BedrockExtOp::from_u8(214).map(|o| o as u8), Some(214));
-    assert_eq!(BedrockExtOp::from_u8(217), None);
+    assert_eq!(BedrockExtOp::from_u8(222), None);
 
     assert_eq!(ResourceId::Exit.wire_repr(), CapWire::Simple(32));
     assert_eq!(ResourceId::from_simple_wire(32), Some(ResourceId::Exit));

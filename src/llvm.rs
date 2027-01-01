@@ -1449,6 +1449,88 @@ fn lower_region(
                     );
                     vec![sum_reg]
                 }
+                BedrockId::Blake3 => {
+                    if inputs.len() != 1 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "blake3 expected 1 input, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let digest_reg = format!("%n{id}_0");
+                    let _ = writeln!(
+                        out,
+                        "  {digest_reg} = call ptr @binaric_blake3(ptr {})",
+                        inputs[0]
+                    );
+                    vec![digest_reg]
+                }
+                BedrockId::FsLock => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsLock expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let err_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_lock(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, err_reg]
+                }
+                BedrockId::FsSyncDir => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "FsSyncDir expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let err_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_fs_sync_dir(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, err_reg]
+                }
+                BedrockId::ConnShutdown => {
+                    if inputs.len() != 2 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "ConnShutdown expected 2 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let err_reg = format!("%n{id}_2");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_conn_shutdown(i64 {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_val");
+                    vec![cap_reg, ok_reg, err_reg]
+                }
                 BedrockId::FsList => {
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
@@ -1860,6 +1942,30 @@ fn lower_region(
                         out,
                         "  {cap_reg} = call i64 @binaric_crypto_sign_mldsa87(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
                         inputs[0], inputs[1]
+                    );
+                    let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
+                    let _ = writeln!(out, "  {sig_reg} = load ptr, ptr %bx{id}_data");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, sig_reg, err_reg]
+                }
+                BedrockId::SignMlDsa87Ctx => {
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "SignMlDsa87Ctx expected 3 inputs, got {}",
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let sig_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let ok_raw = format!("%bx{id}_oraw");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @binaric_crypto_sign_mldsa87_ctx(i64 {}, ptr {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_data, ptr %bx{id}_err)",
+                        inputs[0], inputs[1], inputs[2]
                     );
                     let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
                     let _ = writeln!(out, "  {ok_reg} = icmp ne i64 {ok_raw}, 0");
@@ -3244,6 +3350,7 @@ fn lower_function(
                 | BedrockId::ChanTryRecv
                 | BedrockId::RandomBytes
                 | BedrockId::SignMlDsa87
+                | BedrockId::SignMlDsa87Ctx
                 | BedrockId::SignEd25519
                 | BedrockId::AeadOpenAes256Gcm
                 | BedrockId::HmacSha256Sign
@@ -3281,6 +3388,9 @@ fn lower_function(
                 | BedrockId::ConnSetTimeouts
                 | BedrockId::ConnSetDeadline
                 | BedrockId::ExitSet
+                | BedrockId::FsLock
+                | BedrockId::FsSyncDir
+                | BedrockId::ConnShutdown
                 | BedrockId::TlsWrite
                 | BedrockId::ChanSend
                 | BedrockId::UdpSend,
@@ -3508,7 +3618,7 @@ fn emit_entry_wrapper(root: &CommittedProgram) -> Result<String, LlvmError> {
 
 /// True when the contract's native lowering calls into `libbinaric_crypto_rt` (the crypto
 /// contracts, sealed TLS, and v0.16 gzip, whose shared implementations live in that crate).
-fn is_crypto_bedrock(b: BedrockId) -> bool {
+pub fn is_crypto_bedrock(b: BedrockId) -> bool {
     matches!(
         b,
         BedrockId::GzipCompress
@@ -3519,6 +3629,7 @@ fn is_crypto_bedrock(b: BedrockId) -> bool {
             | BedrockId::KeygenMlDsa87
             | BedrockId::SignMlDsa87
             | BedrockId::VerifyMlDsa87
+            | BedrockId::SignMlDsa87Ctx
             | BedrockId::VerifyMlDsa87Ctx
             | BedrockId::KeyDestroyMlDsa87
             | BedrockId::KeygenEd25519
@@ -4452,6 +4563,16 @@ pub fn emit_llvm_module_with_options(
         "declare i64 @binaric_buf_set_u64_le(ptr, i64, i64)"
     );
     let _ = writeln!(ir_text, "declare i64 @binaric_crc32(ptr)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_blake3(ptr)");
+    let _ = writeln!(ir_text, "declare i64 @binaric_fs_lock(i64, i64, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_fs_sync_dir(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_conn_shutdown(i64, i64, ptr, ptr)"
+    );
     let _ = writeln!(ir_text, "declare i64 @binaric_buf_new(i64, i64, ptr)");
     let _ = writeln!(ir_text, "declare ptr @binaric_buf_of_bytes(ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_buf_set(ptr, i64, i64)");
@@ -4639,6 +4760,10 @@ pub fn emit_llvm_module_with_options(
         let _ = writeln!(
             ir_text,
             "declare i64 @binaric_crypto_sign_mldsa87(i64, ptr, ptr, ptr, ptr)"
+        );
+        let _ = writeln!(
+            ir_text,
+            "declare i64 @binaric_crypto_sign_mldsa87_ctx(i64, ptr, ptr, ptr, ptr, ptr)"
         );
         let _ = writeln!(
             ir_text,

@@ -261,6 +261,12 @@ pub enum BedrockExtOp {
     /// v0.27: a receive that never waits, and the deferred exit status.
     ChanTryRecv = 215,
     ExitSet = 216,
+    /// v0.30: BLAKE3, signing under a context, file locks, directory sync, half-close.
+    Blake3 = 217,
+    SignMlDsa87Ctx = 218,
+    FsLock = 219,
+    FsSyncDir = 220,
+    ConnShutdown = 221,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -498,6 +504,11 @@ impl BedrockExtOp {
             214 => Some(Self::NetScopedConnectTimeout),
             215 => Some(Self::ChanTryRecv),
             216 => Some(Self::ExitSet),
+            217 => Some(Self::Blake3),
+            218 => Some(Self::SignMlDsa87Ctx),
+            219 => Some(Self::FsLock),
+            220 => Some(Self::FsSyncDir),
+            221 => Some(Self::ConnShutdown),
             _ => None,
         }
     }
@@ -655,6 +666,11 @@ impl BedrockExtOp {
             BedrockId::NetScopedConnectTimeout => Some(Self::NetScopedConnectTimeout),
             BedrockId::ChanTryRecv => Some(Self::ChanTryRecv),
             BedrockId::ExitSet => Some(Self::ExitSet),
+            BedrockId::Blake3 => Some(Self::Blake3),
+            BedrockId::SignMlDsa87Ctx => Some(Self::SignMlDsa87Ctx),
+            BedrockId::FsLock => Some(Self::FsLock),
+            BedrockId::FsSyncDir => Some(Self::FsSyncDir),
+            BedrockId::ConnShutdown => Some(Self::ConnShutdown),
             _ => None,
         }
     }
@@ -842,6 +858,11 @@ impl BedrockExtOp {
             Self::NetScopedConnectTimeout => BedrockId::NetScopedConnectTimeout,
             Self::ChanTryRecv => BedrockId::ChanTryRecv,
             Self::ExitSet => BedrockId::ExitSet,
+            Self::Blake3 => BedrockId::Blake3,
+            Self::SignMlDsa87Ctx => BedrockId::SignMlDsa87Ctx,
+            Self::FsLock => BedrockId::FsLock,
+            Self::FsSyncDir => BedrockId::FsSyncDir,
+            Self::ConnShutdown => BedrockId::ConnShutdown,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -4994,6 +5015,75 @@ fn exec_vm_bedrock_ext(
             let sum = binaric_crypto_rt::crc32(data);
             write_reg(regs, outputs[0], Value::I64(i64::from(sum)), image, pc)?;
         }
+        BedrockId::Blake3 => {
+            let data = read_bytes_ref(regs, inputs[0], image, pc, "Blake3 data")?;
+            let cost = (data.len() as u64) / 64;
+            *fuel = fuel
+                .checked_sub(cost)
+                .ok_or_else(|| VmError::OutOfFuel(prov_at(image, pc)))?;
+            let digest = blake3::hash(data).as_bytes().to_vec();
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Bytes(vm_charged_bytes(digest, image, pc)?),
+                image,
+                pc,
+            )?;
+        }
+        BedrockId::FsLock => {
+            let tok = read_cap(regs, inputs[0], ResourceId::File, image, pc, "FsLock")?;
+            check_live(tracker, ResourceId::File, tok)?;
+            let arg = read_i64(regs, inputs[1], image, pc, "FsLock mode")?;
+            let (ok, err) = host.fs_lock(tok, arg);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::File,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::FsSyncDir => {
+            let tok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsSyncDir")?;
+            check_live(tracker, ResourceId::FsRoot, tok)?;
+            let arg = read_bytes(regs, inputs[1], image, pc, "FsSyncDir path")?;
+            let (ok, err) = host.fs_sync_dir(tok, &arg);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::FsRoot,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
+        BedrockId::ConnShutdown => {
+            let tok = read_cap(regs, inputs[0], ResourceId::Conn, image, pc, "ConnShutdown")?;
+            check_live(tracker, ResourceId::Conn, tok)?;
+            let arg = read_i64(regs, inputs[1], image, pc, "ConnShutdown how")?;
+            let (ok, err) = host.conn_shutdown(tok, arg);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: ResourceId::Conn,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(err), image, pc)?;
+        }
         BedrockId::FsList => {
             let rtok = read_cap(regs, inputs[0], ResourceId::FsRoot, image, pc, "FsList")?;
             check_live(tracker, ResourceId::FsRoot, rtok)?;
@@ -6054,6 +6144,40 @@ fn exec_vm_bedrock_ext(
             check_live(tracker, key_res.clone(), ktok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "SignMlDsa87 msg")?;
             let (ok, sig, err) = host.crypto_sign_mldsa87(ktok, &msg);
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: key_res,
+                    token_id: ktok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(
+                regs,
+                outputs[2],
+                Value::Bytes(vm_charged_bytes(sig, image, pc)?),
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
+        BedrockId::SignMlDsa87Ctx => {
+            let key_res = ResourceId::Key(KeyAlg::MlDsa87);
+            let ktok = read_cap(
+                regs,
+                inputs[0],
+                key_res.clone(),
+                image,
+                pc,
+                "SignMlDsa87Ctx",
+            )?;
+            check_live(tracker, key_res.clone(), ktok)?;
+            let msg = read_bytes(regs, inputs[1], image, pc, "SignMlDsa87Ctx msg")?;
+            let ctx = read_bytes(regs, inputs[2], image, pc, "SignMlDsa87Ctx ctx")?;
+            let (ok, sig, err) = host.crypto_sign_mldsa87_ctx(ktok, &msg, &ctx);
             write_reg(
                 regs,
                 outputs[0],

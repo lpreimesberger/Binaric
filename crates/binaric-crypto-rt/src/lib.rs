@@ -763,10 +763,19 @@ impl KeyVault {
     }
 
     pub fn sign_mldsa87(&self, tok: u64, msg: &[u8]) -> Result<Vec<u8>, i64> {
+        self.sign_mldsa87_ctx(tok, msg, RUNTIME_CRYPTO_CTX)
+    }
+
+    /// Signs under a caller-supplied FIPS 204 context. `22` when `ctx` is longer than 255 bytes,
+    /// `9` when `tok` is not a live ML-DSA-87 key.
+    pub fn sign_mldsa87_ctx(&self, tok: u64, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, i64> {
+        if ctx.len() > 255 {
+            return Err(22);
+        }
         let Some(VaultKey::MlDsa87(sk)) = self.keys.get(&tok) else {
             return Err(9);
         };
-        mldsa87_sign(sk, msg, RUNTIME_CRYPTO_CTX).map_err(|_| 5i64)
+        mldsa87_sign(sk, msg, ctx).map_err(|_| 5i64)
     }
 
     pub fn verify_mldsa87(&self, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
@@ -1572,6 +1581,32 @@ pub unsafe extern "C" fn binaric_rt_sign_mldsa87(
         return 5;
     };
     match guard.sign_mldsa87(tok, msg) {
+        Ok(sig) => unsafe { write_out_buf(&sig, sig_out_ptr, sig_out_len) },
+        Err(e) => e as i32,
+    }
+}
+
+/// ML-DSA-87 sign with a caller-supplied FIPS 204 context. Returns `22` when `ctx` is longer
+/// than 255 bytes.
+///
+/// # Safety
+/// `msg_ptr` and `ctx_ptr` must be valid for their lengths when non-zero; `sig_out_ptr` and `sig_out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn binaric_rt_sign_mldsa87_ctx(
+    tok: u64,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    ctx_ptr: *const u8,
+    ctx_len: usize,
+    sig_out_ptr: *mut *mut u8,
+    sig_out_len: *mut usize,
+) -> i32 {
+    let msg = unsafe { bytes_from_raw(msg_ptr, msg_len) };
+    let ctx = unsafe { bytes_from_raw(ctx_ptr, ctx_len) };
+    let Ok(guard) = global_vault().lock() else {
+        return 5;
+    };
+    match guard.sign_mldsa87_ctx(tok, msg, ctx) {
         Ok(sig) => unsafe { write_out_buf(&sig, sig_out_ptr, sig_out_len) },
         Err(e) => e as i32,
     }

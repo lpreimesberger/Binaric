@@ -400,6 +400,17 @@ pub const OP_NET_SCOPED_CONNECT_TIMEOUT: u8 = 214;
 pub const OP_CHAN_TRY_RECV: u8 = 215;
 /// v0.27 `exit_set`: `(Cap<Exit>, I64 code) -> (Cap<Exit>, Bool, I64 err)`.
 pub const OP_EXIT_SET: u8 = 216;
+/// v0.30 `blake3`: `(Bytes) -> (Bytes)`, the 32-byte unkeyed digest. Pure.
+pub const OP_BLAKE3: u8 = 217;
+/// v0.30 `sign_mldsa87_ctx`: `(Cap<Key>, Bytes msg, Bytes ctx) -> (Cap<Key>, Bool, Bytes sig,
+/// I64 err)`. This VM and the three ops below check their arguments, then answer `ENOSYS`.
+pub const OP_SIGN_MLDSA87_CTX: u8 = 218;
+/// v0.30 `fs_lock`: `(Cap<File>, I64 mode) -> (Cap<File>, Bool, I64 err)`.
+pub const OP_FS_LOCK: u8 = 219;
+/// v0.30 `fs_sync_dir`: `(Cap<FsRoot>, Bytes path) -> (Cap<FsRoot>, Bool, I64 err)`.
+pub const OP_FS_SYNC_DIR: u8 = 220;
+/// v0.30 `conn_shutdown`: `(Cap<Conn>, I64 how) -> (Cap<Conn>, Bool, I64 err)`.
+pub const OP_CONN_SHUTDOWN: u8 = 221;
 /// Largest status `exit_set` accepts.
 pub const MAX_EXIT_CODE: i64 = 125;
 /// Largest `DrawTextFx` / `ui_measure_text_fx` font size in 1/64 px (`512.0 px`).
@@ -4289,6 +4300,129 @@ pub fn crc32_ieee_nostd(data: &[u8]) -> u32 {
     !crc
 }
 
+const BLAKE3_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+const BLAKE3_CHUNK_START: u32 = 1;
+const BLAKE3_CHUNK_END: u32 = 2;
+const BLAKE3_PARENT: u32 = 4;
+const BLAKE3_ROOT: u32 = 8;
+const BLAKE3_CHUNK_LEN: usize = 1024;
+
+/// The BLAKE3 compression function, truncated to the 8-word chaining value.
+fn blake3_compress(
+    cv: &[u32; 8],
+    block: &[u32; 16],
+    counter: u64,
+    len: u32,
+    flags: u32,
+) -> [u32; 8] {
+    const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    const MIX: [[usize; 4]; 8] = [
+        [0, 4, 8, 12],
+        [1, 5, 9, 13],
+        [2, 6, 10, 14],
+        [3, 7, 11, 15],
+        [0, 5, 10, 15],
+        [1, 6, 11, 12],
+        [2, 7, 8, 13],
+        [3, 4, 9, 14],
+    ];
+    let mut s = [0u32; 16];
+    s[..8].copy_from_slice(cv);
+    s[8..12].copy_from_slice(&BLAKE3_IV[..4]);
+    s[12] = counter as u32;
+    s[13] = (counter >> 32) as u32;
+    s[14] = len;
+    s[15] = flags;
+    let mut m = *block;
+    for _ in 0..7 {
+        for (i, [a, b, c, d]) in MIX.into_iter().enumerate() {
+            s[a] = s[a].wrapping_add(s[b]).wrapping_add(m[2 * i]);
+            s[d] = (s[d] ^ s[a]).rotate_right(16);
+            s[c] = s[c].wrapping_add(s[d]);
+            s[b] = (s[b] ^ s[c]).rotate_right(12);
+            s[a] = s[a].wrapping_add(s[b]).wrapping_add(m[2 * i + 1]);
+            s[d] = (s[d] ^ s[a]).rotate_right(8);
+            s[c] = s[c].wrapping_add(s[d]);
+            s[b] = (s[b] ^ s[c]).rotate_right(7);
+        }
+        m = PERM.map(|i| m[i]);
+    }
+    core::array::from_fn(|i| s[i] ^ s[i + 8])
+}
+
+/// Chaining value of one chunk of at most 1024 bytes.
+fn blake3_chunk(chunk: &[u8], counter: u64, root: u32) -> [u32; 8] {
+    let mut cv = BLAKE3_IV;
+    let blocks = chunk.len().div_ceil(64).max(1);
+    for i in 0..blocks {
+        let bytes = &chunk[i * 64..chunk.len().min((i + 1) * 64)];
+        let mut words = [0u32; 16];
+        for (j, &b) in bytes.iter().enumerate() {
+            words[j / 4] |= u32::from(b) << (8 * (j % 4));
+        }
+        let mut flags = 0;
+        if i == 0 {
+            flags |= BLAKE3_CHUNK_START;
+        }
+        if i + 1 == blocks {
+            flags |= BLAKE3_CHUNK_END | root;
+        }
+        cv = blake3_compress(&cv, &words, counter, bytes.len() as u32, flags);
+    }
+    cv
+}
+
+fn blake3_parent(left: &[u32; 8], right: &[u32; 8], root: u32) -> [u32; 8] {
+    let mut words = [0u32; 16];
+    words[..8].copy_from_slice(left);
+    words[8..].copy_from_slice(right);
+    blake3_compress(&BLAKE3_IV, &words, 0, 64, BLAKE3_PARENT | root)
+}
+
+/// Unkeyed 32-byte BLAKE3 digest of any length, without a heap. The stack holds the chaining
+/// values of the complete subtrees to the left: one per level, so 54 covers `u64` lengths.
+/// Never inlined: its 1.7 KiB stack must not widen the frame of the VM loop on a device.
+#[inline(never)]
+pub fn blake3_nostd(data: &[u8]) -> [u8; 32] {
+    let mut stack = [[0u32; 8]; 54];
+    let mut depth = 0usize;
+    let mut rest = data;
+    let mut counter = 0u64;
+    while rest.len() > BLAKE3_CHUNK_LEN {
+        let (chunk, tail) = rest.split_at(BLAKE3_CHUNK_LEN);
+        let mut cv = blake3_chunk(chunk, counter, 0);
+        rest = tail;
+        counter += 1;
+        // Each trailing zero bit of the chunk count completes one more subtree.
+        for _ in 0..counter.trailing_zeros() {
+            depth -= 1;
+            cv = blake3_parent(&stack[depth], &cv, 0);
+        }
+        stack[depth] = cv;
+        depth += 1;
+    }
+    let mut cv = blake3_chunk(rest, counter, if depth == 0 { BLAKE3_ROOT } else { 0 });
+    while depth > 0 {
+        depth -= 1;
+        let root = if depth == 0 { BLAKE3_ROOT } else { 0 };
+        cv = blake3_parent(&stack[depth], &cv, root);
+    }
+    let mut out = [0u8; 32];
+    for (i, w) in cv.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 /// Maximal suffix for Crochemore-Perrin Two-Way substring search (`rev = false` for `>`, `true`
 /// for `<`). Returns `(split, period)`.
 fn two_way_max_suffix(needle: &[u8], rev: bool) -> (usize, usize) {
@@ -6451,7 +6585,7 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_PURE,
             sum: ExtSumSpec::None,
         },
-        OP_CRC32 => BedrockExtSpec {
+        OP_CRC32 | OP_BLAKE3 => BedrockExtSpec {
             in_len: 1,
             out_len: 1,
             effect: EFFECT_PURE,
@@ -6470,6 +6604,24 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             sum: ExtSumSpec::Open(ResourceId::Conn),
         },
         OP_CONN_SET_DEADLINE => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
+        OP_SIGN_MLDSA87_CTX => BedrockExtSpec {
+            in_len: 3,
+            out_len: 4,
+            effect: EFFECT_CRYPTO,
+            sum: ExtSumSpec::None,
+        },
+        OP_FS_LOCK | OP_FS_SYNC_DIR => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_FS,
+            sum: ExtSumSpec::None,
+        },
+        OP_CONN_SHUTDOWN => BedrockExtSpec {
             in_len: 2,
             out_len: 3,
             effect: EFFECT_NET,
@@ -10634,6 +10786,74 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
                 out_regs[0],
                 SlotVal::I64(sum as i64),
             )?;
+        }
+        OP_BLAKE3 => {
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[0], pc_u32)?;
+            let data = resolve_bytes_ref(data_slot, image, scratch, pc_u32)?;
+            let cost = (data.len() as u64) / 64;
+            *fuel = fuel
+                .checked_sub(cost)
+                .ok_or(EmbedError::OutOfFuel { pc: pc_u32 })?;
+            let digest = blake3_nostd(data);
+            let off = scratch.str_used;
+            if scratch.str_limit.saturating_sub(off) < digest.len() {
+                return Err(EmbedError::StringArenaOverflow { pc: pc_u32 });
+            }
+            scratch.str_arena[off..off + digest.len()].copy_from_slice(&digest);
+            let digest_slot = finish_arena_bytes(scratch, off, true, digest.len());
+            write_slot(scratch, reg_base, nregs, out_regs[0], digest_slot)?;
+        }
+        OP_SIGN_MLDSA87_CTX => {
+            let res = ResourceId::Key(KeyAlg::MlDsa87);
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+            ledger.require_live(res, tok)?;
+            let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            resolve_bytes_ref(msg_slot, image, scratch, pc_u32)?;
+            let ctx_slot = read_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let ctx = resolve_bytes_ref(ctx_slot, image, scratch, pc_u32)?;
+            let err = if ctx.len() > 255 {
+                ERRNO_EINVAL
+            } else {
+                ERRNO_ENOSYS
+            };
+            let cap = SlotVal::Cap {
+                resource: res,
+                token_id: tok,
+            };
+            let empty = SlotVal::ArenaBytes { off: 0, len: 0 };
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], empty)?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
+        }
+        OP_FS_LOCK | OP_FS_SYNC_DIR | OP_CONN_SHUTDOWN => {
+            let res = match op_byte {
+                OP_FS_LOCK => ResourceId::File,
+                OP_FS_SYNC_DIR => ResourceId::FsRoot,
+                _ => ResourceId::Conn,
+            };
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+            ledger.require_live(res, tok)?;
+            let valid = if op_byte == OP_FS_SYNC_DIR {
+                let path_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                resolve_bytes_ref(path_slot, image, scratch, pc_u32)?;
+                true
+            } else {
+                let arg = read_i64_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+                if op_byte == OP_FS_LOCK {
+                    matches!(arg, 0 | 1 | 2 | 5 | 6)
+                } else {
+                    (0..=2).contains(&arg)
+                }
+            };
+            let err = if valid { ERRNO_ENOSYS } else { ERRNO_EINVAL };
+            let cap = SlotVal::Cap {
+                resource: res,
+                token_id: tok,
+            };
+            write_slot(scratch, reg_base, nregs, out_regs[0], cap)?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
         }
         0 => {
             // TraceEmit

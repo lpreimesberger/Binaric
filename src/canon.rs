@@ -7,13 +7,16 @@ use crate::advisory::{
 };
 use crate::advisory_sync::{self, SyncOptions, DEFAULT_RUNTIME_REPO};
 use crate::bundle::{
-    decode_hex_bytes, encode_hex_bytes, load_pubkey_file, TrustedPubKey, SIG_ALG_ML_DSA_87,
+    decode_hex_bytes, encode_hex_bytes, load_pubkey_file, Bundle, TrustedPubKey, SIG_ALG_ML_DSA_87,
 };
 use crate::cloud::format_effect_names;
 use crate::license::{license_allowed, validate_spdx_license};
-use crate::msg::{Envelope, SEALED_FORMAT};
+use crate::msg::{read_bounded, Envelope, SEALED_FORMAT};
 use crate::pkg::{self, CatalogHead, CatalogSnapshot, DirectoryCell, SignedPackageRecord};
-use crate::pkg_http::{fetch_conditional, FetchError, FetchOutcome};
+use crate::pkg_http::{
+    fetch_conditional, fetch_conditional_with_gone, post_url_bytes, FetchError, FetchOutcome,
+    GoneOutcome, HttpReply,
+};
 use crate::trust::{self, TrustRing, ML_DSA_87_PK_LEN};
 use binaric_crypto_rt::tls::TlsConfig;
 use binaric_crypto_rt::{mldsa87_verify, sha256_digest, RUNTIME_CRYPTO_CTX};
@@ -99,6 +102,18 @@ struct RelayState {
     last_verified_chunk_index: Option<u32>,
     #[serde(default)]
     last_verified_chunk_sha256: Option<String>,
+    /// Objects the relay withdrew with a receipt that verified, keyed by `<kind>:<id>`.
+    #[serde(default)]
+    takedowns: Takedowns,
+}
+
+type Takedowns = BTreeMap<String, CachedTakedown>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedTakedown {
+    removed_at: u64,
+    reason: String,
+    receipt_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -795,12 +810,23 @@ const MAX_RELAY_CHUNK_INDEX: u32 = 999_999;
 const MAX_RELAY_WALK: usize = 10_000;
 const MAX_RELAY_HEAD_BYTES: usize = 64 * 1024;
 const MAX_RELAY_CHUNK_BYTES: usize = 64 * 1024;
+const TAKEDOWN_FORMAT: &str = "binaric-canon-takedown/1";
+const TAKEDOWN_DOMAIN: &[u8; 26] = b"binaric-canon-takedown-v1\0";
+const MAX_TAKEDOWN_REASON_BYTES: usize = 512;
+/// Body of a submit response. The largest is a takedown receipt, about 16 KiB.
+const MAX_SUBMIT_REPLY_BYTES: usize = 64 * 1024;
+/// The relay's fixed limits for submitted JSON. Its bundle limit is configurable.
+const MAX_SUBMIT_RECORD_BYTES: usize = 256 * 1024;
+const MAX_SUBMIT_MSG_BYTES: usize = 1024 * 1024;
 const MAX_RELAY_RECORD_BYTES: usize = 1024 * 1024;
 /// `Messages::load_dir` refuses a directory above `MAX_ADVISORY_FILES`. Relays stop short of
 /// that, so they can neither break every search nor crowd out GHSA messages.
 const MAX_RELAY_ADVISORY_FILES: usize = MAX_ADVISORY_FILES - 512;
 /// Tolerated clock skew before a head counts as dated in the future.
 const RELAY_CLOCK_SKEW_SECS: u64 = 24 * 60 * 60;
+
+/// FIPS 204 context of a relay's signature on a takedown receipt.
+pub const TAKEDOWN_SIG_CTX: &[u8] = b"binaric-canon-takedown-v1";
 
 /// Default `--max-head-age-secs`: seven days.
 pub const DEFAULT_MAX_HEAD_AGE_SECS: u64 = 7 * 24 * 60 * 60;
@@ -838,6 +864,32 @@ enum RelayKind {
     Record,
     Msg,
     Bundle,
+}
+
+impl RelayKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Msg => "msg",
+            Self::Bundle => "bundle",
+        }
+    }
+}
+
+/// The signed reason a relay no longer serves an object: the body of its `410 Gone`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonTakedownReceipt {
+    pub format: String,
+    pub relay_pubkey_alg: String,
+    pub relay_pubkey_hex: String,
+    pub relay_fp: String,
+    pub kind: String,
+    pub id: String,
+    pub removed_at: u64,
+    pub reason: String,
+    pub receipt_sha256: String,
+    pub signature_hex: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -950,6 +1002,94 @@ pub fn verify_relay_head(head: &CanonRelayHead, trusted: &TrustedPubKey) -> Resu
         return Err("relay head signature verification failed".to_string());
     }
     Ok(())
+}
+
+/// The exact bytes `receipt_sha256` and `signature_hex` of a takedown receipt cover.
+pub fn canonical_takedown_bytes(receipt: &CanonTakedownReceipt) -> Result<Vec<u8>, String> {
+    let kind = match receipt.kind.as_str() {
+        "record" => 1,
+        "msg" => 2,
+        "bundle" => 3,
+        _ => return Err("unknown kind".to_string()),
+    };
+    let reason = receipt.reason.as_bytes();
+    let reason_len = u32::try_from(reason.len()).map_err(|_| "reason is too long".to_string())?;
+    let mut out = TAKEDOWN_DOMAIN.to_vec();
+    out.extend_from_slice(&lower_hex32("relay_fp", &receipt.relay_fp)?);
+    out.push(kind);
+    out.extend_from_slice(&lower_hex32("id", &receipt.id)?);
+    out.extend_from_slice(&receipt.removed_at.to_le_bytes());
+    out.extend_from_slice(&reason_len.to_le_bytes());
+    out.extend_from_slice(reason);
+    Ok(out)
+}
+
+/// Checks that `trusted`, the pinned relay key, signed the removal of exactly this object.
+pub fn verify_takedown_receipt(
+    receipt: &CanonTakedownReceipt,
+    trusted: &TrustedPubKey,
+    expected_kind: &str,
+    expected_id: &str,
+) -> Result<(), String> {
+    if receipt.format != TAKEDOWN_FORMAT {
+        return Err("unexpected receipt format".to_string());
+    }
+    if receipt.relay_pubkey_alg != RELAY_KEY_ALG {
+        return Err(format!("relay_pubkey_alg must be '{RELAY_KEY_ALG}'"));
+    }
+    if !is_lower_hex(&receipt.relay_pubkey_hex, 2 * ML_DSA_87_PK_LEN) {
+        return Err("relay_pubkey_hex is not a lowercase hex ML-DSA-87 key".to_string());
+    }
+    if !is_lower_hex(&receipt.signature_hex, receipt.signature_hex.len()) {
+        return Err("signature_hex is not lowercase hex".to_string());
+    }
+    if receipt.kind != expected_kind || receipt.id != expected_id {
+        return Err("the receipt is for a different object".to_string());
+    }
+    if !(1..=MAX_TAKEDOWN_REASON_BYTES).contains(&receipt.reason.len())
+        || receipt.reason.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!(
+            "reason must be 1 to {MAX_TAKEDOWN_REASON_BYTES} bytes without control characters"
+        ));
+    }
+    let pubkey = decode_hex_bytes(&receipt.relay_pubkey_hex)?;
+    if lower_hex32("relay_fp", &receipt.relay_fp)? != sha256_digest(&pubkey) {
+        return Err("relay_fp does not match the relay public key".to_string());
+    }
+    if trusted.alg != SIG_ALG_ML_DSA_87 || trusted.pubkey != pubkey {
+        return Err("relay public key does not match the pinned --trust key".to_string());
+    }
+    let preimage = canonical_takedown_bytes(receipt)?;
+    if lower_hex32("receipt_sha256", &receipt.receipt_sha256)? != sha256_digest(&preimage) {
+        return Err("receipt_sha256 does not match the receipt contents".to_string());
+    }
+    let sig = decode_hex_bytes(&receipt.signature_hex)?;
+    if !mldsa87_verify(&pubkey, &preimage, &sig, TAKEDOWN_SIG_CTX) {
+        return Err("signature verification failed".to_string());
+    }
+    Ok(())
+}
+
+/// Parses and verifies the body of a `410 Gone`.
+fn open_takedown(
+    body: &[u8],
+    trusted: &TrustedPubKey,
+    kind: RelayKind,
+    id: &str,
+) -> Result<CanonTakedownReceipt, String> {
+    serde_json::from_slice(body)
+        .map_err(|e| e.to_string())
+        .and_then(|receipt| {
+            verify_takedown_receipt(&receipt, trusted, kind.name(), id)?;
+            Ok(receipt)
+        })
+        .map_err(|e| {
+            format!(
+                "forged or invalid 410 takedown receipt for {} {id}: {e}",
+                kind.name()
+            )
+        })
 }
 
 /// Refuses a correctly signed head that contradicts what this relay signed before.
@@ -1158,30 +1298,41 @@ fn walk_relay_chunks(
     Ok((cached, keep))
 }
 
-fn verify_relay_record(bytes: &[u8], id: &str) -> Result<SignedPackageRecord, String> {
-    let rec: SignedPackageRecord =
-        serde_json::from_slice(bytes).map_err(|e| format!("record {id}: {e}"))?;
-    let digest = pkg::record_digest(&rec).map_err(|e| format!("record {id}: {e}"))?;
-    if encode_hex_bytes(&digest) != id {
-        return Err(format!("record {id}: contents do not match the digest"));
+/// A record whose author signature is valid, and its digest in hex.
+fn open_record(bytes: &[u8]) -> Result<(SignedPackageRecord, String), String> {
+    let rec: SignedPackageRecord = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let digest = pkg::record_digest(&rec).map_err(|e| e.to_string())?;
+    if !pkg::verify_record(&rec).map_err(|e| e.to_string())? {
+        return Err("invalid author signature".to_string());
     }
-    if !pkg::verify_record(&rec).map_err(|e| format!("record {id}: {e}"))? {
-        return Err(format!("record {id}: invalid author signature"));
+    Ok((rec, encode_hex_bytes(&digest)))
+}
+
+fn verify_relay_record(bytes: &[u8], id: &str) -> Result<SignedPackageRecord, String> {
+    let (rec, digest) = open_record(bytes).map_err(|e| format!("record {id}: {e}"))?;
+    if digest != id {
+        return Err(format!("record {id}: contents do not match the digest"));
     }
     Ok(rec)
 }
 
-fn verify_relay_msg(bytes: &[u8], id: &str) -> Result<Envelope, String> {
+/// A public message whose signature is valid, and its id in hex.
+fn open_msg(bytes: &[u8]) -> Result<(Envelope, String), String> {
     #[derive(Deserialize)]
     struct Probe {
         format: String,
     }
     if serde_json::from_slice::<Probe>(bytes).is_ok_and(|p| p.format == SEALED_FORMAT) {
-        return Err(format!("message {id}: {SEALED_FORMAT} is not allowed"));
+        return Err(format!("{SEALED_FORMAT} is not allowed"));
     }
-    let env = Envelope::from_json(bytes).map_err(|e| format!("message {id}: {e}"))?;
-    let verified = env.verify().map_err(|e| format!("message {id}: {e}"))?;
-    if verified.message_id_hex() != id {
+    let env = Envelope::from_json(bytes).map_err(|e| e.to_string())?;
+    let id = env.verify().map_err(|e| e.to_string())?.message_id_hex();
+    Ok((env, id))
+}
+
+fn verify_relay_msg(bytes: &[u8], id: &str) -> Result<Envelope, String> {
+    let (env, found) = open_msg(bytes).map_err(|e| format!("message {id}: {e}"))?;
+    if found != id {
         return Err(format!("message {id}: contents do not match the id"));
     }
     Ok(env)
@@ -1197,8 +1348,10 @@ fn is_advisory_kind(kind: &str) -> bool {
 
 enum RelayFetch {
     Body(Vec<u8>),
-    /// 404 or 410: the relay lists the object but does not serve it.
+    /// 404: the relay lists the object but does not serve it.
     Missing,
+    /// 410, with a body that should be a takedown receipt.
+    Gone(Vec<u8>),
 }
 
 fn fetch_relay_object(
@@ -1207,12 +1360,13 @@ fn fetch_relay_object(
     max_bytes: usize,
     tls: Option<&TlsConfig>,
 ) -> Result<RelayFetch, String> {
-    match fetch_conditional(&join_url(base, rel), None, max_bytes, tls) {
-        Ok(FetchOutcome::Modified { body, .. }) => Ok(RelayFetch::Body(body)),
-        Ok(FetchOutcome::NotModified) => Err(format!("{rel}: unexpected 304")),
-        Err(FetchError::Http(m)) if m == "HTTP status 404" || m == "HTTP status 410" => {
-            Ok(RelayFetch::Missing)
+    match fetch_conditional_with_gone(&join_url(base, rel), None, max_bytes, tls) {
+        Ok(GoneOutcome::Fetched(FetchOutcome::Modified { body, .. })) => Ok(RelayFetch::Body(body)),
+        Ok(GoneOutcome::Fetched(FetchOutcome::NotModified)) => {
+            Err(format!("{rel}: unexpected 304"))
         }
+        Ok(GoneOutcome::Gone { body, .. }) => Ok(RelayFetch::Gone(body)),
+        Err(FetchError::Http(m)) if m == "HTTP status 404" => Ok(RelayFetch::Missing),
         Err(FetchError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(RelayFetch::Missing)
         }
@@ -1257,12 +1411,72 @@ struct RelaySync<'a> {
 }
 
 impl RelaySync<'_> {
+    /// Handles a `410 Gone`. A receipt that verifies is saved and noted in `takedowns`, so the
+    /// object is not asked for again; returns false for any other answer. Objects already in the
+    /// cache are never touched: a relay must not be able to recall a retraction.
+    fn accept_takedown(
+        &self,
+        body: &[u8],
+        kind: RelayKind,
+        id: &str,
+        takedowns: &mut Takedowns,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let receipt = match open_takedown(body, &self.trusted, kind, id) {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                warnings.push(e);
+                return Ok(false);
+            }
+        };
+        let kind = kind.name();
+        let name = format!("relay-{}-takedown-{kind}-{id}.json", self.fp);
+        atomic_write(&self.cache.join("raw").join(name), body)?;
+        warnings.push(format!(
+            "the relay took down {kind} {id}: {}",
+            receipt.reason
+        ));
+        takedowns.insert(
+            format!("{kind}:{id}"),
+            CachedTakedown {
+                removed_at: receipt.removed_at,
+                reason: receipt.reason,
+                receipt_sha256: receipt.receipt_sha256,
+            },
+        );
+        Ok(true)
+    }
+
+    fn sync_objects(
+        &self,
+        chunks: &[RelayChunk],
+        takedowns: &mut Takedowns,
+        counts: &mut FetchCounts,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<CanonEntry>, String> {
+        self.sync_messages(chunks, takedowns, counts, warnings)?;
+        self.sync_records(chunks, takedowns, counts, warnings)
+    }
+
+    /// Adds newly verified takedowns to the saved state of a relay that did not advance.
+    fn save_takedowns(&self, state: &mut StateFile, takedowns: Takedowns) -> Result<(), String> {
+        match state.relays.get_mut(&self.fp) {
+            Some(relay) if relay.takedowns != takedowns => {
+                relay.takedowns = takedowns;
+                state.index_written = false;
+                save_state(self.cache, state)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Fetches, verifies and stores the messages `chunks` list. Messages are authenticated by
     /// their own signatures, so each valid one is kept even when another object is bad: a broken
     /// object must not hold back a retraction. The first bad object is still an error.
     fn sync_messages(
         &self,
         chunks: &[RelayChunk],
+        takedowns: &mut Takedowns,
         counts: &mut FetchCounts,
         warnings: &mut Vec<String>,
     ) -> Result<(), String> {
@@ -1280,7 +1494,7 @@ impl RelaySync<'_> {
             let have = [&advisory_path, &other_path].into_iter().any(|path| {
                 std::fs::read(path).is_ok_and(|bytes| verify_relay_msg(&bytes, id).is_ok())
             });
-            if have {
+            if have || takedowns.contains_key(&format!("msg:{id}")) {
                 continue;
             }
             let rel = format!("v1/msg/{id}");
@@ -1288,6 +1502,12 @@ impl RelaySync<'_> {
                 Ok(RelayFetch::Body(body)) => body,
                 Ok(RelayFetch::Missing) => {
                     missing.push(id);
+                    continue;
+                }
+                Ok(RelayFetch::Gone(body)) => {
+                    if !self.accept_takedown(&body, RelayKind::Msg, id, takedowns, warnings)? {
+                        missing.push(id);
+                    }
                     continue;
                 }
                 // Further requests would most likely fail the same way, each after a timeout.
@@ -1326,6 +1546,7 @@ impl RelaySync<'_> {
     fn sync_records(
         &self,
         chunks: &[RelayChunk],
+        takedowns: &mut Takedowns,
         counts: &mut FetchCounts,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<CanonEntry>, String> {
@@ -1338,11 +1559,19 @@ impl RelaySync<'_> {
                 .and_then(|bytes| verify_relay_record(&bytes, id).ok());
             let rec = match cached {
                 Some(rec) => rec,
+                None if takedowns.contains_key(&format!("record:{id}")) => continue,
                 None => {
                     let rel = format!("v1/record/{id}");
                     match fetch_relay_object(&self.base, &rel, MAX_RELAY_RECORD_BYTES, self.tls)? {
                         RelayFetch::Missing => {
                             missing.push(id);
+                            continue;
+                        }
+                        RelayFetch::Gone(body) => {
+                            let kind = RelayKind::Record;
+                            if !self.accept_takedown(&body, kind, id, takedowns, warnings)? {
+                                missing.push(id);
+                            }
                             continue;
                         }
                         RelayFetch::Body(body) => {
@@ -1361,7 +1590,8 @@ impl RelaySync<'_> {
     }
 
     /// Verifies the relay's current head, log and objects, then saves them as the new verified
-    /// state. On any error the state saved earlier is left as it was.
+    /// state. On any error the state saved earlier is left as it was, apart from takedown receipts
+    /// that verified: each is authenticated by its own signature.
     fn advance(
         &self,
         state: &mut StateFile,
@@ -1369,6 +1599,9 @@ impl RelaySync<'_> {
         warnings: &mut Vec<String>,
     ) -> Result<Vec<CanonEntry>, String> {
         let prev = state.relays.get(&self.fp).cloned();
+        let mut takedowns = prev
+            .as_ref()
+            .map_or_else(Takedowns::new, |p| p.takedowns.clone());
         let cached = match &prev {
             Some(prev) => load_relay_chunks(self.cache, &self.fp, prev),
             None => Some(Vec::new()),
@@ -1390,8 +1623,9 @@ impl RelaySync<'_> {
                 ));
                 counts.not_modified += 1;
                 let chunks = cached.unwrap_or_default();
-                self.sync_messages(&chunks, counts, warnings)?;
-                return self.sync_records(&chunks, counts, warnings);
+                let synced = self.sync_objects(&chunks, &mut takedowns, counts, warnings);
+                self.save_takedowns(state, takedowns)?;
+                return synced;
             }
             (FetchOutcome::NotModified, _) => return Err("log head: unexpected 304".to_string()),
             (FetchOutcome::Modified { body, .. }, _) => {
@@ -1419,8 +1653,13 @@ impl RelaySync<'_> {
             cached.unwrap_or_default(),
             self.tls,
         )?;
-        self.sync_messages(&chunks, counts, warnings)?;
-        let entries = self.sync_records(&chunks, counts, warnings)?;
+        let entries = match self.sync_objects(&chunks, &mut takedowns, counts, warnings) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.save_takedowns(state, takedowns)?;
+                return Err(e);
+            }
+        };
 
         for (index, chunk) in (0u32..).zip(&chunks).skip(first_new) {
             atomic_write(&relay_chunk_path(self.cache, &self.fp, index), &chunk.raw)?;
@@ -1433,6 +1672,7 @@ impl RelaySync<'_> {
                 last_timestamp_unix: head.timestamp_unix,
                 last_verified_chunk_index: chunks.last().map(|_| head.head_chunk_index),
                 last_verified_chunk_sha256: chunks.last().map(|c| c.sha256.clone()),
+                takedowns,
             },
         );
         // Saved now so that a later failure in this sync cannot undo rollback protection. The
@@ -1511,14 +1751,182 @@ fn sync_relay(
         }
     };
     // Parse errors can quote relay bytes; keep control characters away from the terminal.
-    warnings.extend(found.into_iter().map(|w| {
-        let w: String = w
-            .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .collect();
-        format!("relay {} ({}): {w}", source.id, source.url)
-    }));
+    warnings.extend(
+        found
+            .into_iter()
+            .map(|w| format!("relay {} ({}): {}", source.id, source.url, printable(&w))),
+    );
     outcome
+}
+
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+// ---- submitting to a relay ------------------------------------------------------------------
+
+/// One locally verified object, ready to be posted.
+struct Submission {
+    kind: RelayKind,
+    id: String,
+    body: Vec<u8>,
+}
+
+/// What the relay did with one object. `status` is `accepted`, `duplicate`, `gone` (taken down,
+/// with a receipt that verified) or `failed`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmitResult {
+    pub kind: String,
+    pub id: String,
+    pub status: String,
+    /// `None` when there was no usable HTTP response.
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takedown: Option<CanonTakedownReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SubmitReply {
+    status: String,
+    kind: String,
+    id: String,
+    log_seq: Option<u64>,
+    head_seq: u64,
+    head_sha256: String,
+}
+
+fn submission_record(path: &Path) -> Result<(Submission, SignedPackageRecord), String> {
+    let bad = |e: String| format!("--record '{}': {e}", path.display());
+    let bytes = read_bounded(path, MAX_RELAY_RECORD_BYTES).map_err(|e| bad(e.to_string()))?;
+    let (rec, id) = open_record(&bytes).map_err(bad)?;
+    let body = serde_json::to_vec(&rec).map_err(|e| bad(e.to_string()))?;
+    if body.len() > MAX_SUBMIT_RECORD_BYTES {
+        return Err(bad(format!(
+            "relays accept at most {MAX_SUBMIT_RECORD_BYTES} bytes"
+        )));
+    }
+    let kind = RelayKind::Record;
+    Ok((Submission { kind, id, body }, rec))
+}
+
+fn submission_msg(path: &Path) -> Result<Submission, String> {
+    let bad = |e: String| format!("--msg '{}': {e}", path.display());
+    let bytes = read_bounded(path, 2 * MAX_SUBMIT_MSG_BYTES).map_err(|e| bad(e.to_string()))?;
+    let (env, id) = open_msg(&bytes).map_err(bad)?;
+    let body = serde_json::to_vec(&env).map_err(|e| bad(e.to_string()))?;
+    if body.len() > MAX_SUBMIT_MSG_BYTES {
+        return Err(bad(format!(
+            "relays accept at most {MAX_SUBMIT_MSG_BYTES} bytes"
+        )));
+    }
+    let kind = RelayKind::Msg;
+    Ok(Submission { kind, id, body })
+}
+
+/// The id is the bundle's own `bundle_id`, the one its record names. That hash covers the ROOTS
+/// section, not the whole file: a signature added later must not change it.
+fn submission_bundle(path: &Path) -> Result<Submission, String> {
+    let bad = |e: String| format!("--bundle '{}': {e}", path.display());
+    let body = std::fs::read(path).map_err(|e| bad(e.to_string()))?;
+    let bundle = Bundle::from_bytes(&body).map_err(|e| bad(e.to_string()))?;
+    Ok(Submission {
+        kind: RelayKind::Bundle,
+        id: bundle.bundle_id_hex(),
+        body,
+    })
+}
+
+/// Reads the relay's answer about `item` into `out`, or explains why it is not a success.
+fn read_submit_reply(
+    reply: &HttpReply,
+    item: &Submission,
+    trusted: &TrustedPubKey,
+    out: &mut SubmitResult,
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct ErrorReply {
+        error: String,
+    }
+    let want = match reply.status {
+        200 => "duplicate",
+        201 => "accepted",
+        410 => {
+            let receipt = open_takedown(&reply.body, trusted, item.kind, &item.id)?;
+            let error = format!("taken down by the relay: {}", receipt.reason);
+            out.status = "gone".to_string();
+            out.takedown = Some(receipt);
+            return Err(error);
+        }
+        code => {
+            return Err(match serde_json::from_slice::<ErrorReply>(&reply.body) {
+                Ok(e) => format!(
+                    "HTTP status {code}: {}",
+                    e.error.chars().take(512).collect::<String>()
+                ),
+                Err(_) => format!("HTTP status {code}"),
+            })
+        }
+    };
+    let answer: SubmitReply = serde_json::from_slice(&reply.body)
+        .map_err(|e| format!("HTTP status {}: bad answer: {e}", reply.status))?;
+    if answer.status != want
+        || answer.kind != item.kind.name()
+        || answer.id != item.id
+        || answer.log_seq.is_none() != (want == "duplicate")
+        || !is_lower_hex(&answer.head_sha256, 64)
+    {
+        return Err(format!(
+            "HTTP status {}: the answer does not match the submitted object",
+            reply.status
+        ));
+    }
+    out.status = answer.status;
+    out.log_seq = answer.log_seq;
+    out.head_seq = Some(answer.head_seq);
+    out.head_sha256 = Some(answer.head_sha256);
+    Ok(())
+}
+
+fn submit_one(
+    base: &str,
+    item: &Submission,
+    trusted: &TrustedPubKey,
+    tls: Option<&TlsConfig>,
+) -> SubmitResult {
+    let mut out = SubmitResult {
+        kind: item.kind.name().to_string(),
+        id: item.id.clone(),
+        status: "failed".to_string(),
+        http_status: None,
+        log_seq: None,
+        head_seq: None,
+        head_sha256: None,
+        takedown: None,
+        error: None,
+    };
+    let url = join_url(base, &format!("v1/submit/{}", item.kind.name()));
+    let content_type = match item.kind {
+        RelayKind::Bundle => "application/octet-stream",
+        RelayKind::Record | RelayKind::Msg => "application/json",
+    };
+    let sent = post_url_bytes(&url, content_type, &item.body, MAX_SUBMIT_REPLY_BYTES, tls)
+        .map_err(|e| e.to_string())
+        .and_then(|reply| {
+            out.http_status = Some(reply.status);
+            read_submit_reply(&reply, item, trusted, &mut out)
+        });
+    out.error = sent.err().map(|e| printable(&e));
+    out
 }
 
 /// Sync configured sources into `cache` and rebuild the derived index.
@@ -2094,7 +2502,7 @@ pub fn cache_summary(cache: &Path, ring: &TrustRing) -> Result<CanonSummary, Str
 }
 
 fn canon_help() -> &'static str {
-    "usage:\n  binaric canon sync [--directory <url>]... [--index <url> --trust <cat.bpub>]... [--relay <url> --trust <relay.bpub.json>]... [--max-head-age-secs <n>] [--advisory-source <spec>]... [--advisories <dir>]... [--cache <dir>] [--force] [--tls-ca <pem>] [--json]\n  binaric canon search [<query>...] [--pure] [--effect <e>]... [--args <csv>] [--results <csv>] [--cap <c>]... [--name <pkg>] [--license <spdx>] [--author <fp>] [--trusted-only] [--include-advised] [--limit <n>] [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--sync] [--json]\n  binaric canon inspect <cell_or_hash_or_selector> [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--json]\n  binaric canon sources [list | add-directory <url> | add-index <url> --trust <cat.bpub> | add-relay <url> --trust <relay.bpub.json> | add-advisory <spec> | remove <id>] [--cache <dir>] [--json]"
+    "usage:\n  binaric canon sync [--directory <url>]... [--index <url> --trust <cat.bpub>]... [--relay <url> --trust <relay.bpub.json>]... [--max-head-age-secs <n>] [--advisory-source <spec>]... [--advisories <dir>]... [--cache <dir>] [--force] [--tls-ca <pem>] [--json]\n  binaric canon submit --relay <url> --trust <relay.bpub.json> (--record <file.pkg.json> [--bundle <file.bnr>] | --msg <file.bmsg.json> | --bundle <file.bnr>) [--tls-ca <pem>] [--json]\n  binaric canon search [<query>...] [--pure] [--effect <e>]... [--args <csv>] [--results <csv>] [--cap <c>]... [--name <pkg>] [--license <spdx>] [--author <fp>] [--trusted-only] [--include-advised] [--limit <n>] [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--sync] [--json]\n  binaric canon inspect <cell_or_hash_or_selector> [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--json]\n  binaric canon sources [list | add-directory <url> | add-index <url> --trust <cat.bpub> | add-relay <url> --trust <relay.bpub.json> | add-advisory <spec> | remove <id>] [--cache <dir>] [--json]"
 }
 
 fn take_cache(args: &[String], i: &mut usize, cache: &mut Option<PathBuf>) -> Result<bool, String> {
@@ -2124,6 +2532,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("sync") => cli_sync(&args[1..]),
+        Some("submit") => cli_submit(&args[1..]),
         Some("search") => cli_search(&args[1..]),
         Some("inspect") => cli_inspect(&args[1..]),
         Some("sources") => cli_sources(&args[1..]),
@@ -2240,6 +2649,97 @@ fn cli_sync(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Every file, the key and the options are checked before the first request.
+fn cli_submit(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", canon_help());
+        return Ok(());
+    }
+    let mut opts: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            flag @ ("--relay" | "--trust" | "--record" | "--bundle" | "--msg" | "--tls-ca") => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                if opts.insert(flag, value).is_some() {
+                    return Err(format!("{flag} was given twice"));
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown option '{other}' for canon submit")),
+        }
+    }
+    let path = |flag: &str| opts.get(flag).map(|raw| Path::new(*raw));
+    let relay = opts
+        .get("--relay")
+        .ok_or_else(|| "canon submit requires --relay <url>".to_string())?
+        .trim();
+    let trusted = relay_trust_key(
+        path("--trust")
+            .ok_or_else(|| "canon submit requires --trust <relay.bpub.json>".to_string())?,
+    )?;
+    let tls = tls_from(path("--tls-ca"))?;
+
+    let items = match (path("--record"), path("--msg"), path("--bundle")) {
+        (Some(record), None, bundle) => {
+            let (item, rec) = submission_record(record)?;
+            // The relay takes a bundle only once it has the record naming it, so record first.
+            let mut items = vec![item];
+            if let Some(bundle) = bundle {
+                let item = submission_bundle(bundle)?;
+                let named = encode_hex_bytes(&rec.bundle_id);
+                if item.id != named {
+                    return Err(format!(
+                        "the record names bundle {named}, but '{}' is bundle {}",
+                        bundle.display(),
+                        item.id
+                    ));
+                }
+                items.push(item);
+            }
+            items
+        }
+        (None, Some(msg), None) => vec![submission_msg(msg)?],
+        (None, None, Some(bundle)) => vec![submission_bundle(bundle)?],
+        _ => {
+            return Err(
+                "canon submit takes --record [--bundle], --msg, or --bundle alone".to_string(),
+            )
+        }
+    };
+
+    let mut results: Vec<SubmitResult> = Vec::new();
+    for item in &items {
+        let result = submit_one(relay, item, &trusted, tls.as_ref());
+        let failed = result.error.is_some();
+        if !json && !failed {
+            println!("{} {} {}", result.status, result.kind, result.id);
+        }
+        results.push(result);
+        if failed {
+            break;
+        }
+    }
+    let failure = results.last().and_then(|r| {
+        let error = r.error.as_ref()?;
+        Some(format!("canon submit: {} {}: {error}", r.kind, r.id))
+    });
+    if json {
+        let report = serde_json::json!({
+            "ok": failure.is_none(), "relay": relay, "results": results,
+        });
+        println!("{report:#}");
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn cli_search(args: &[String]) -> Result<(), String> {

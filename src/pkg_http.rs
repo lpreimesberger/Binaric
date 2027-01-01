@@ -418,6 +418,24 @@ pub enum FetchOutcome {
     NotModified,
 }
 
+/// Outcome of a GET via [`fetch_conditional_with_gone`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoneOutcome {
+    Fetched(FetchOutcome),
+    /// `410 Gone`. The body is whatever the server sent: nothing about it has been checked.
+    Gone {
+        body: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+/// The answer to a POST, whatever its status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpReply {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
 fn validate_extra_headers(headers: &[(&str, &str)]) -> Result<(), FetchError> {
     for &(name, value) in headers {
         if name.is_empty()
@@ -542,16 +560,29 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
-fn http_get(
-    host: &str,
+/// Where one request goes.
+struct Endpoint<'a> {
+    host: &'a str,
     port: u16,
-    target: &str,
+    target: &'a str,
     tls: bool,
+}
+
+/// Sends a GET, or a POST when `post` holds a body, and reads the whole response.
+fn http_request(
+    to: &Endpoint<'_>,
+    post: Option<&[u8]>,
     tls_cfg: Option<&TlsConfig>,
     max_bytes: usize,
     opts: &FetchOptions<'_>,
 ) -> Result<HttpResponse, FetchError> {
     validate_extra_headers(opts.headers)?;
+    let &Endpoint {
+        host,
+        port,
+        target,
+        tls,
+    } = to;
     let mut stream = connect(host, port, opts.connect_timeout, opts.io_timeout)?;
     let mut io = if tls {
         let client_cfg = match tls_cfg {
@@ -568,8 +599,9 @@ fn http_get(
         Io::Plain(stream)
     };
 
+    let method = if post.is_some() { "POST" } else { "GET" };
     let mut request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n",
+        "{method} {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n",
         host_header(host, port, tls)
     );
     for &(name, value) in opts.headers {
@@ -578,12 +610,21 @@ fn http_get(
         request.push_str(value);
         request.push_str("\r\n");
     }
+    if let Some(body) = post {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     request.push_str("\r\n");
     io.write_all(request.as_bytes())?;
+    // A server may refuse a body it has not read (413, 429) and close. The write then fails
+    // although an answer is waiting, so the write error counts only when there is none.
+    let unsent = post.and_then(|body| io.write_all(body).err());
 
     let mut lim = Limit::new(max_bytes);
 
-    let status_line = read_line_bounded(&mut io, &mut lim)?;
+    let status_line = match (read_line_bounded(&mut io, &mut lim), unsent) {
+        (Err(_), Some(e)) => return Err(e.into()),
+        (line, _) => line?,
+    };
     let status = parse_status_line(&status_line)?;
 
     let mut headers = Vec::new();
@@ -726,15 +767,13 @@ pub fn fetch_bytes(
                 } else {
                     format!("{prefix}/{rel_path}")
                 };
-                let resp = http_get(
-                    &host,
+                let to = Endpoint {
+                    host: &host,
                     port,
-                    &target,
+                    target: &target,
                     tls,
-                    tls_cfg,
-                    max_bytes,
-                    &FetchOptions::default(),
-                )?;
+                };
+                let resp = http_request(&to, None, tls_cfg, max_bytes, &FetchOptions::default())?;
                 if is_redirect(resp.status) {
                     let location = header_value(&resp.headers, "location")
                         .ok_or_else(|| FetchError::Http("redirect without Location".to_string()))?;
@@ -760,6 +799,19 @@ pub fn fetch_conditional(
     max_bytes: usize,
     tls_cfg: Option<&TlsConfig>,
 ) -> Result<FetchOutcome, FetchError> {
+    match fetch_conditional_with_gone(url, etag, max_bytes, tls_cfg)? {
+        GoneOutcome::Fetched(outcome) => Ok(outcome),
+        GoneOutcome::Gone { .. } => Err(FetchError::Http("HTTP status 410".to_string())),
+    }
+}
+
+/// [`fetch_conditional`] that hands back the body of a `410 Gone`, under the same size limit.
+pub fn fetch_conditional_with_gone(
+    url: &str,
+    etag: Option<&str>,
+    max_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+) -> Result<GoneOutcome, FetchError> {
     let ua = format!("binaric/{}", crate::VERSION);
     let mut headers: Vec<(&str, &str)> = vec![("User-Agent", ua.as_str())];
     if let Some(tag) = etag {
@@ -770,7 +822,57 @@ pub fn fetch_conditional(
         connect_timeout: CONNECT_TIMEOUT,
         io_timeout: IO_TIMEOUT,
     };
-    fetch_url_with_options(url, max_bytes, tls_cfg, &opts)
+    get_url(url, max_bytes, tls_cfg, &opts)
+}
+
+/// POSTs `body` to a full `https://` or loopback-only `http://` URL with default timeouts.
+pub fn post_url_bytes(
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+    max_response_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+) -> Result<HttpReply, FetchError> {
+    let ua = format!("binaric/{}", crate::VERSION);
+    let opts = FetchOptions {
+        headers: &[("User-Agent", ua.as_str()), ("Content-Type", content_type)],
+        ..FetchOptions::default()
+    };
+    post_url_with_options(url, body, max_response_bytes, tls_cfg, &opts)
+}
+
+/// POSTs `body` with an explicit `Content-Length` and returns any response, redirects included:
+/// a body is never sent on to another URL. The caller names the `Content-Type` in `opts`.
+pub fn post_url_with_options(
+    url: &str,
+    body: &[u8],
+    max_response_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+    opts: &FetchOptions<'_>,
+) -> Result<HttpReply, FetchError> {
+    let Origin::Http {
+        host,
+        port,
+        prefix,
+        tls,
+    } = parse_full_url_origin(url)?
+    else {
+        return Err(FetchError::BadOrigin(
+            url.to_string(),
+            "POST needs an https:// URL".to_string(),
+        ));
+    };
+    let to = Endpoint {
+        host: &host,
+        port,
+        target: &prefix,
+        tls,
+    };
+    let resp = http_request(&to, Some(body), tls_cfg, max_response_bytes, opts)?;
+    Ok(HttpReply {
+        status: resp.status,
+        body: resp.body,
+    })
 }
 
 /// Fetch a full `https://`, loopback-only `http://`, or `file://` URL with custom headers,
@@ -782,6 +884,18 @@ pub fn fetch_url_with_options(
     tls_cfg: Option<&TlsConfig>,
     opts: &FetchOptions<'_>,
 ) -> Result<FetchOutcome, FetchError> {
+    match get_url(url, max_bytes, tls_cfg, opts)? {
+        GoneOutcome::Fetched(outcome) => Ok(outcome),
+        GoneOutcome::Gone { .. } => Err(FetchError::Http("HTTP status 410".to_string())),
+    }
+}
+
+fn get_url(
+    url: &str,
+    max_bytes: usize,
+    tls_cfg: Option<&TlsConfig>,
+    opts: &FetchOptions<'_>,
+) -> Result<GoneOutcome, FetchError> {
     validate_extra_headers(opts.headers)?;
     let mut current = url.to_string();
     let mut redirected = false;
@@ -793,7 +907,10 @@ pub fn fetch_url_with_options(
             }
             Origin::File(path) => {
                 let body = read_file(&path, max_bytes)?;
-                return Ok(FetchOutcome::Modified { body, etag: None });
+                return Ok(GoneOutcome::Fetched(FetchOutcome::Modified {
+                    body,
+                    etag: None,
+                }));
             }
             Origin::Http {
                 host,
@@ -801,7 +918,13 @@ pub fn fetch_url_with_options(
                 prefix,
                 tls,
             } => {
-                let resp = http_get(&host, port, &prefix, tls, tls_cfg, max_bytes, opts)?;
+                let to = Endpoint {
+                    host: &host,
+                    port,
+                    target: &prefix,
+                    tls,
+                };
+                let resp = http_request(&to, None, tls_cfg, max_bytes, opts)?;
                 if is_redirect(resp.status) {
                     let location = header_value(&resp.headers, "location")
                         .ok_or_else(|| FetchError::Http("redirect without Location".to_string()))?;
@@ -811,16 +934,22 @@ pub fn fetch_url_with_options(
                     continue;
                 }
                 if resp.status == 304 {
-                    return Ok(FetchOutcome::NotModified);
+                    return Ok(GoneOutcome::Fetched(FetchOutcome::NotModified));
+                }
+                let etag = header_value(&resp.headers, "etag").map(str::to_string);
+                if resp.status == 410 {
+                    return Ok(GoneOutcome::Gone {
+                        body: resp.body,
+                        etag,
+                    });
                 }
                 if resp.status != 200 {
                     return Err(FetchError::Http(format!("HTTP status {}", resp.status)));
                 }
-                let etag = header_value(&resp.headers, "etag").map(str::to_string);
-                return Ok(FetchOutcome::Modified {
+                return Ok(GoneOutcome::Fetched(FetchOutcome::Modified {
                     body: resp.body,
                     etag,
-                });
+                }));
             }
         }
     }
@@ -1053,6 +1182,80 @@ mod tests {
             seen
         });
         (port, h)
+    }
+
+    #[test]
+    fn gone_body_is_returned_only_by_the_dedicated_helper() {
+        let routes = vec![("/x", 410, None, b"receipt".to_vec())];
+        let (port, h) = spawn_plain_server(routes, 3);
+        let url = format!("http://127.0.0.1:{port}/x");
+        assert_eq!(
+            fetch_conditional_with_gone(&url, None, 1024, None).unwrap(),
+            GoneOutcome::Gone {
+                body: b"receipt".to_vec(),
+                etag: None
+            }
+        );
+        let err = fetch_conditional(&url, None, 1024, None).unwrap_err();
+        assert!(matches!(err, FetchError::Http(m) if m == "HTTP status 410"));
+        let err = fetch_conditional_with_gone(&url, None, 32, None).unwrap_err();
+        assert!(matches!(err, FetchError::TooLarge(32)));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn post_refuses_plaintext_files_and_redirects() {
+        let post = |url: &str| post_url_bytes(url, "application/json", b"{}", 1024, None);
+        assert!(matches!(
+            post("http://example.com/v1"),
+            Err(FetchError::InsecureHttp)
+        ));
+        assert!(matches!(
+            post("file:///tmp/x"),
+            Err(FetchError::BadOrigin(..))
+        ));
+        assert!(matches!(
+            post_url_bytes("http://127.0.0.1:1/", "a\r\nX: y", b"", 10, None),
+            Err(FetchError::Http(_))
+        ));
+        let (port, h) =
+            spawn_plain_server(vec![("/a", 307, Some("/b".to_string()), Vec::new())], 1);
+        assert_eq!(
+            post(&format!("http://127.0.0.1:{port}/a")).unwrap().status,
+            307
+        );
+        assert_eq!(h.join().unwrap(), ["/a"]);
+    }
+
+    /// The server answers after the headers alone, as it does for an oversized body.
+    #[test]
+    fn post_reads_an_answer_sent_before_the_body_was_read() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let (mut req, mut b) = (Vec::new(), [0u8; 1]);
+            while !req.ends_with(b"\r\n\r\n") {
+                assert_eq!(s.read(&mut b).unwrap(), 1);
+                req.push(b[0]);
+            }
+            s.write_all(b"HTTP/1.1 413 X\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig")
+                .unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            // Drains a little and then drops the socket with most of the body unread.
+            let mut some = [0u8; 4096];
+            let _ = s.read(&mut some);
+            thread::sleep(Duration::from_millis(200));
+            String::from_utf8(req).unwrap()
+        });
+        let body = vec![7u8; 32 << 20];
+        let url = format!("http://127.0.0.1:{port}/v1/submit/bundle");
+        let reply = post_url_bytes(&url, "application/octet-stream", &body, 1024, None).unwrap();
+        assert_eq!((reply.status, reply.body), (413, b"big".to_vec()));
+        let req = h.join().unwrap();
+        assert!(req.starts_with("POST /v1/submit/bundle HTTP/1.1\r\n"));
+        assert!(req.contains("Content-Type: application/octet-stream\r\n"));
+        assert!(req.contains(&format!("Content-Length: {}\r\n", body.len())));
     }
 
     #[test]

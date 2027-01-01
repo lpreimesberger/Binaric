@@ -2704,6 +2704,17 @@ fn cli_submit(args: &[String]) -> Result<(), String> {
                         item.id
                     ));
                 }
+                if let Some(expected) = rec.bundle_file_blake3 {
+                    let actual = *blake3::hash(&item.body).as_bytes();
+                    if actual != expected {
+                        return Err(format!(
+                            "the record commits to bundle_file_blake3 {}, but '{}' hashes to {}",
+                            encode_hex_bytes(&expected),
+                            bundle.display(),
+                            encode_hex_bytes(&actual)
+                        ));
+                    }
+                }
                 items.push(item);
             }
             items

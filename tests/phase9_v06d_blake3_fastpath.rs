@@ -147,6 +147,7 @@ fn v06d_blake3_ref_4way_and_fastpath_vectors() {
         g,
         LlvmEmitOptions {
             enable_fastpath: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -155,6 +156,7 @@ fn v06d_blake3_ref_4way_and_fastpath_vectors() {
         g,
         LlvmEmitOptions {
             enable_fastpath: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -193,6 +195,7 @@ fn v06d_blake3_ref_4way_and_fastpath_vectors() {
         &elf_fast,
         LlvmEmitOptions {
             enable_fastpath: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -202,6 +205,7 @@ fn v06d_blake3_ref_4way_and_fastpath_vectors() {
         &elf_pure,
         LlvmEmitOptions {
             enable_fastpath: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -310,6 +314,7 @@ fn v06d_fastpath_caller_and_single_node_edit_fallback() {
         g,
         LlvmEmitOptions {
             enable_fastpath: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -318,6 +323,7 @@ fn v06d_fastpath_caller_and_single_node_edit_fallback() {
         g,
         LlvmEmitOptions {
             enable_fastpath: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -339,6 +345,7 @@ fn v06d_fastpath_caller_and_single_node_edit_fallback() {
         &elf_caller_fast,
         LlvmEmitOptions {
             enable_fastpath: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -348,6 +355,7 @@ fn v06d_fastpath_caller_and_single_node_edit_fallback() {
         &elf_caller_pure,
         LlvmEmitOptions {
             enable_fastpath: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -438,6 +446,7 @@ fn v06d_fastpath_caller_and_single_node_edit_fallback() {
         &mut_resolver,
         LlvmEmitOptions {
             enable_fastpath: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -450,6 +459,7 @@ fn v06d_fastpath_caller_and_single_node_edit_fallback() {
         &mut_elf,
         LlvmEmitOptions {
             enable_fastpath: true,
+            ..Default::default()
         },
     )
     .unwrap();

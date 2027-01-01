@@ -1455,9 +1455,18 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
             alg: author.alg_id,
             pubkey: author.pubkey.clone(),
         }];
-        bundle
-            .verify_against_trusted(&trusted)
-            .map_err(|e| e.to_string())?;
+        bundle.verify_against_trusted(&trusted).map_err(|e| {
+            let sign = format!("binaric bundle sign {bundle_path} --key {key_path}");
+            if bundle.signatures.is_empty() {
+                format!(
+                    "bundle '{bundle_path}' is unsigned; pkg record requires it to be signed by the record signing key ({key_path}): run '{sign}' first, or pass --allow-unsigned-bundle"
+                )
+            } else {
+                format!(
+                    "pkg record requires bundle '{bundle_path}' to be signed by the record signing key ({key_path}): {e}; run '{sign}' first"
+                )
+            }
+        })?;
     }
 
     let unsigned = derive_record(
@@ -6996,6 +7005,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -7228,6 +7238,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -7534,6 +7545,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -7762,6 +7774,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],

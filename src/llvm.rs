@@ -34,12 +34,15 @@ pub struct LlvmModule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlvmEmitOptions {
     pub enable_fastpath: bool,
+    /// Link the executable without symbols and debug info.
+    pub strip: bool,
 }
 
 impl Default for LlvmEmitOptions {
     fn default() -> Self {
         Self {
             enable_fastpath: true,
+            strip: false,
         }
     }
 }
@@ -5646,6 +5649,18 @@ fn native_link_args(crypto: bool, mingw: bool) -> Vec<&'static str> {
     args
 }
 
+/// The clang flag that links without symbols. MSVC's linker embeds none unless asked to, and
+/// Apple's rejects `-s` as obsolete.
+fn strip_link_arg(mingw: bool) -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("-Wl,-S")
+    } else if cfg!(windows) && !mingw {
+        None
+    } else {
+        Some("-s")
+    }
+}
+
 pub fn compile_to_native(
     root: &CommittedProgram,
     resolver: &dyn SubgraphResolver,
@@ -5708,6 +5723,9 @@ pub fn compile_to_native_with_options(
         clang.arg(lib_path);
     }
     clang.args(native_link_args(crypto_lib.is_some(), mingw));
+    if opts.strip {
+        clang.args(strip_link_arg(mingw));
+    }
     clang.arg("-o").arg(out_path);
     let output = clang.output();
 

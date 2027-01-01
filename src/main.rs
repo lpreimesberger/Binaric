@@ -331,9 +331,9 @@ fn nested_subcommand_help(cmd: &str, sub: &str) -> Option<&'static str> {
         ("cloud", "serve") => Some("usage: binaric cloud serve <target> [--root <name>] [--store <dir>] [--engine birc|interp] [--host <ip>] [--port <p>] [--max-requests <n>] [--secret K=V]... [--clock-ms <ms>]"),
         ("cloud", "host") => Some("usage: binaric cloud host --manifest <tenants.json> [--listen 127.0.0.1:8080] [--workers N] [--max-queue M] [--trust-dir <dir>] [--trust <file.bpub.json>]... [--allow-unsigned] [--profile default|cnsa-2.0] [--admin-listen 127.0.0.1:9090 --admin-token <tok>]"),
         ("project", "check") => Some("usage: binaric project check [--path <binaric.json>] [--strict] [--profile <default|cnsa-2.0>] [--advisories <dir>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]"),
-        ("project", "test") => Some("usage: binaric project test [--path <binaric.json>]"),
+        ("project", "test") => Some("usage: binaric project test [<binaric.json> | --path <binaric.json>] [--fuel <n|unlimited>] [--jobs <n> | -j <n>]"),
         ("project", "build") => Some("usage: binaric project build [--target <name> | --all] [--path <binaric.json>]"),
-        ("project", "import-dir") => Some("usage: binaric project import-dir <dir> [--store <dir>]"),
+        ("project", "import-dir") => Some("usage: binaric project import-dir <dir> [--recursive | -r] [--store <dir>]"),
         ("project", "export-sexpr") => Some("usage: binaric project export-sexpr <out_dir> [--store <dir>]"),
         ("project", "sbom") => Some("usage: binaric project sbom [--path <binaric.json>] [-o <out.json>]"),
         ("bundle", "keygen") => Some("usage: binaric bundle keygen [--alg ml-dsa-87|ed25519] [--with-disclosure-kem] -o <prefix>"),
@@ -497,11 +497,12 @@ fn early_help(cmd: &str, rest: &[std::ffi::OsString]) -> Option<String> {
         ],
         "emit-ll" => &[
             "usage: binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
-            "  Print LLVM IR for a program.",
+            "  Print LLVM IR for a program. Callees resolve from ./.binaric unless --store is given.",
         ],
         "compile" => &[
-            "usage: binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
-            "  Compile a program to a native binary.",
+            "usage: binaric compile <file.sexpr|file.bnr|demo|name> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath] [--strip]",
+            "  Compile a program to a native binary. --strip leaves out symbols and debug info.",
+            "  @name callees and store names resolve from ./.binaric unless --store is given.",
         ],
         "fastpaths" => &[
             "usage: binaric fastpaths",
@@ -586,7 +587,7 @@ fn usage() -> String {
         "  binaric mcp [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--offline] [--allow-sync] [--project <dir>]",
         "  binaric bytecode <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath] [--emit <out.birc>] [--run <args...>]",
         "  binaric emit-ll <file.sexpr|file.bnr|demo> [--root <name>] [--store <dir>] [--no-fastpath]",
-        "  binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]",
+        "  binaric compile <file.sexpr|file.bnr|demo|name> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath] [--strip]",
         "  binaric bench-backends",
         "  binaric cloud <demo|init-demo|audit|invoke|serve|help> ...",
         "  binaric embed <demo|export|help> ...",
@@ -3133,9 +3134,9 @@ fn project_help() -> String {
     [
         "binaric project commands:",
         "  binaric project check [path] [--strict] [--profile <default|cnsa-2.0>] [--advisories <dir>] [--trust <author.bpub.json>]... [--trust-auditor <auditor.bpub.json>]... [--trust-dir <dir>] [--use-trust-store]",
-        "  binaric project test [path]",
+        "  binaric project test [path | --path <manifest>] [--fuel <n|unlimited>] [--jobs <n> | -j <n>]",
         "  binaric project build [target] [--all] [--path <manifest>]",
-        "  binaric project import-dir <dir> [--store <dir>]",
+        "  binaric project import-dir <dir> [--recursive | -r] [--store <dir>]",
         "  binaric project export-sexpr <dir> [--store <dir>]",
         "  binaric project sbom [--path <binaric.json>] [-o <out.cdx.json>]",
         "",
@@ -3153,17 +3154,22 @@ fn project_help() -> String {
         "binaric project test:",
         "  Runs each test under a pure, default-deny RecordingHost: interp and BIRC must",
         "  agree on results. Set \"cli_args\": [...] to grant (cap args); (cap exit) is always granted; other caps stay",
-        "  denied. expect_bool / expect_i64 / expect_str / expect_bytes assert the first",
-        "  non-cap result.",
+        "  denied. expect_bool / expect_i64 / expect_str / expect_bytes (hex) /",
+        "  expect_bytes_utf8 (text) assert the first non-cap result. --fuel sets each engine's",
+        "  step budget per test (default 10000). --jobs sets how many tests run at once (default:",
+        "  one per CPU); the report keeps manifest order.",
         "",
         "binaric project build:",
         "  Builds one target (or --all). Never mutates .binaric/ and never signs. Produces",
         "  unsigned .bnr (bundle), .birc (bytecode), or an ELF (native) — byte-reproducible",
         "  for bundle/birc; ELF fails cleanly with no partial output on unsupported constructs.",
+        "  \"strip\": true on an elf target leaves out symbols and debug info.",
         "",
         "binaric project import-dir <dir>:",
         "  Imports a folder of .sexpr files in strict callee-before-caller order; a cycle or",
-        "  missing @name callee fails the import.",
+        "  missing @name callee fails the import. Subdirectories are skipped with a warning;",
+        "  --recursive imports them too (not hidden or symlinked ones). A cell is named after",
+        "  its file alone, so two files with the same name in different directories are an error.",
         "",
         "binaric project export-sexpr <dir>:",
         "  Writes human-readable <name>.sexpr snapshots of the store (inspection only).",
@@ -3242,9 +3248,30 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
         }
         Some("test") => {
             let mut path = PathBuf::from("binaric.json");
+            let mut fuel = DEFAULT_FUEL;
+            let mut jobs = binaric::project::default_test_jobs();
             let mut i = 1;
             while i < args.len() {
+                let value = |what: &str| {
+                    args.get(i + 1)
+                        .ok_or_else(|| format!("{} requires {what}", args[i]))
+                };
                 match args[i].as_str() {
+                    "--path" => {
+                        path = PathBuf::from(value("a manifest path")?);
+                        i += 2;
+                    }
+                    "--fuel" => {
+                        fuel = parse_fuel_arg(value("a positive integer or 'unlimited'")?)?;
+                        i += 2;
+                    }
+                    "--jobs" | "-j" => {
+                        let raw = value("a positive integer")?;
+                        jobs = raw.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+                            format!("invalid {} '{raw}' (expected a positive integer)", args[i])
+                        })?;
+                        i += 2;
+                    }
                     other if other.starts_with('-') => {
                         return Err(format!("unknown flag '{other}'\n{}", project_help()))
                     }
@@ -3256,7 +3283,7 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
             }
             let manifest = binaric::project::load_manifest(&path)?;
             let base_dir = binaric::project::project_base_dir(&path);
-            binaric::project::project_test(&manifest, &base_dir)
+            binaric::project::project_test_with_options(&manifest, &base_dir, fuel, jobs)
         }
         Some("build") => {
             let mut path = PathBuf::from("binaric.json");
@@ -3296,6 +3323,7 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
             let mut i = 1;
             let mut dir: Option<PathBuf> = None;
             let mut store_dir = PathBuf::from(".binaric");
+            let mut recursive = false;
             while i < args.len() {
                 match args[i].as_str() {
                     "--store" => {
@@ -3304,6 +3332,10 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
                             .ok_or_else(|| "--store requires a directory path".to_string())?;
                         store_dir = PathBuf::from(d);
                         i += 2;
+                    }
+                    "--recursive" | "-r" => {
+                        recursive = true;
+                        i += 1;
                     }
                     other if other.starts_with('-') => {
                         return Err(format!("unknown flag '{other}'\n{}", project_help()))
@@ -3314,9 +3346,12 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let dir = dir.ok_or_else(|| "usage: binaric project import-dir <dir>".to_string())?;
+            let dir = dir.ok_or_else(|| {
+                "usage: binaric project import-dir <dir> [--recursive | -r] [--store <dir>]"
+                    .to_string()
+            })?;
             let store = Store::open(&store_dir).map_err(|e| e.to_string())?;
-            binaric::project::project_import_dir(&dir, &store)
+            binaric::project::project_import_dir_with_options(&dir, &store, recursive)
         }
         Some("export-sexpr") => {
             let mut i = 1;
@@ -5958,6 +5993,12 @@ impl SubgraphResolver for CliResolver {
     }
 }
 
+fn or_default_store(store_dir: Option<&Path>) -> Option<&Path> {
+    store_dir.or_else(|| Some(Path::new(".binaric")).filter(|dir| dir.is_dir()))
+}
+
+/// Resolves `demo`, a file or a store name. Without `store_dir`, a `.sexpr` file and a store
+/// name use `./.binaric` when it is there; a bundle carries its own callees.
 fn load_target_and_resolver(
     target: &str,
     store_dir: Option<&Path>,
@@ -6007,7 +6048,7 @@ fn load_target_and_resolver(
         }
         let src = std::str::from_utf8(&raw)
             .map_err(|e| format!("failed to read '{target}' as UTF-8 S-expression: {e}"))?;
-        let store = match store_dir {
+        let store = match or_default_store(store_dir) {
             Some(dir) => Some(Store::open(dir).map_err(|e| e.to_string())?),
             None => None,
         };
@@ -6037,7 +6078,7 @@ fn load_target_and_resolver(
     if root_name.is_some() {
         return Err("--root applies only to .bnr bundles".to_string());
     }
-    if let Some(dir) = store_dir {
+    if let Some(dir) = or_default_store(store_dir) {
         let store = Store::open(dir).map_err(|e| e.to_string())?;
         if let Ok(hash) = store.resolve_name(target) {
             let committed = store.get(hash).map_err(|e| e.to_string())?;
@@ -6074,6 +6115,7 @@ struct TargetCliOpts<'a> {
     store_dir: Option<PathBuf>,
     root_name: Option<String>,
     no_fastpath: bool,
+    strip: bool,
     out_path: Option<&'a str>,
 }
 
@@ -6085,6 +6127,7 @@ fn parse_target_cli_opts<'a>(
     let mut store_dir: Option<PathBuf> = None;
     let mut root_name: Option<String> = None;
     let mut no_fastpath = false;
+    let mut strip = false;
     let mut out_path: Option<&'a str> = None;
     let mut target: Option<&'a str> = None;
 
@@ -6107,6 +6150,10 @@ fn parse_target_cli_opts<'a>(
             }
             "--no-fastpath" => {
                 no_fastpath = true;
+                i += 1;
+            }
+            "--strip" if allow_out => {
+                strip = true;
                 i += 1;
             }
             "-o" if allow_out => {
@@ -6137,6 +6184,7 @@ fn parse_target_cli_opts<'a>(
         store_dir,
         root_name,
         no_fastpath,
+        strip,
         out_path,
     })
 }
@@ -6257,6 +6305,7 @@ fn cmd_emit_ll(args: &[String]) -> Result<(), String> {
         &resolver,
         LlvmEmitOptions {
             enable_fastpath: !opts.no_fastpath,
+            ..LlvmEmitOptions::default()
         },
     )
     .map_err(|e| e.to_string())?;
@@ -6265,7 +6314,7 @@ fn cmd_emit_ll(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_compile(args: &[String]) -> Result<(), String> {
-    let usage_msg = "usage: binaric compile <file.sexpr|file.bnr|demo> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath]";
+    let usage_msg = "usage: binaric compile <file.sexpr|file.bnr|demo|name> -o <out_bin> [--root <name>] [--store <dir>] [--no-fastpath] [--strip]";
     let opts = parse_target_cli_opts(args, true, usage_msg)?;
     let out_path = opts.out_path.expect("validated out_path");
     let (committed, resolver) = load_target_and_resolver(
@@ -6279,6 +6328,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         Path::new(out_path),
         LlvmEmitOptions {
             enable_fastpath: !opts.no_fastpath,
+            strip: opts.strip,
         },
     )
     .map_err(|e| e.to_string())?;

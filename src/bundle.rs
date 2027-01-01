@@ -1145,6 +1145,8 @@ pub struct Bundle {
     pub debug_names: BTreeMap<SubgraphHash, DebugVarNames>,
     pub sidecars_present: Vec<String>,
     pub raw_bytes_len: usize,
+    /// BLAKE3 of the whole `.bnr` file. Unlike `bundle_id` (ROOTS only), it covers every section.
+    pub raw_blake3: [u8; 32],
 }
 
 impl Bundle {
@@ -2147,6 +2149,7 @@ impl Bundle {
             debug_names,
             sidecars_present,
             raw_bytes_len: bytes.len(),
+            raw_blake3: *blake3::hash(bytes).as_bytes(),
         })
     }
 

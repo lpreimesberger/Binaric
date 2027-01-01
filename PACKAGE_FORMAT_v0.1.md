@@ -106,6 +106,7 @@ Serialize `canonical_record_bytes` in this exact order (`mirrors` is unsigned an
 11. `str_lp(summary)`
 12. `str_lp(license)`
 13. `u32_le(copyright.len() as u32)` followed by `str_lp(notice)` for each entry in array order
+14. Optional, only when `bundle_file_blake3` is present: `b"bundle_file_blake3\0"` (19 bytes) `|| hash32(bundle_file_blake3)`. When it is absent nothing is appended, so records made before v0.33 keep the same bytes, digest and signature
 
 Digest and signature:
 
@@ -190,6 +191,7 @@ Used both as a standalone `.pkg.json` sidecar (Step 2) and as elements inside `C
   "copyright": [
     "Copyright (c) 2026 Example Org"
   ],
+  "bundle_file_blake3": "<64 lowercase hex>",
   "signature": {
     "alg": "ml-dsa-87",
     "alg_id": 2,
@@ -203,6 +205,8 @@ Used both as a standalone `.pkg.json` sidecar (Step 2) and as elements inside `C
 ```
 
 On verification, `signature.domain` (when serialized) MUST equal `"binaric-pkg-record-v1"`, `alg_id` / `alg` must match `author`, and `mirrors` is optional (`#[serde(default)]`) and **never trusted** for key resolution.
+
+`bundle_file_blake3` is optional: the BLAKE3 of the exact `.bnr` file, as 64 lowercase hex characters (never `null` or an empty string when written). `bundle_id` covers only the ROOTS section, so this is what stops someone changing other sections (`IMPORTS`, `META`, names, signatures) of a published bundle. `pkg record` always sets it, so sign the bundle first: any later change to the file, including an added signature, needs a new record. When it is present, `pkg import-local`, `pkg catalog-add`, `pkg get` and `canon submit --record --bundle` refuse a file that hashes differently. Releases before v0.33 ignore the field and therefore report the signature of a record carrying it as invalid. They also refuse every package in a catalog snapshot that contains one such record, so consumers must upgrade before a shared catalog takes its first one.
 
 ### 4.2 Catalog Head (`catalog/head.json`, `"binaric-pkg-head/1"`)
 
@@ -347,7 +351,7 @@ Applies identically whether candidate came from exact search, shape search, text
 2. **Mirror fan-out (`bundles/<bundle_id>.bnr`):** Try configured `--mirror`s (falling back to `--index` base URLs when mirrors list is empty; unsigned record `mirrors` are never trusted implicitly unless `--follow-record-mirrors` is explicitly passed — actually prefer NOT using untrusted record `mirrors` automatically, or only if operator opted in; by default only operator-configured `mirrors`/`indexes` are contacted!).
    For each mirror:
    - Transport/404 failure -> `mirrors[url].missing += 1`, try next mirror.
-   - `Bundle::from_bytes` fails OR `recomputed_bundle_id != record.bundle_id` OR `recomputed root_hashes != record.root_hashes` -> `mirrors[url].bad_bytes += 1`, try next mirror.
+   - `Bundle::from_bytes` fails OR `recomputed_bundle_id != record.bundle_id` OR `record.bundle_file_blake3` is present and differs from `BLAKE3(file)` OR `recomputed root_hashes != record.root_hashes` -> `mirrors[url].bad_bytes += 1`, try next mirror.
 3. **Author signature trust check (before import):** If `--require-signed` (the default; forbidden to pass `--allow-unsigned` together with `--policy`): require `bundle.verify_against_trusted(&author_trust)` succeeds. Note author's `pubkey_sha256` must match `record.author.pubkey_sha256`.
 4. **Derived summary verification (Signer-Fault Distinction):** Recompute from the verified `bundle`:
    - Per-root `args`, `results`, `declared_effects`, `derived_effects` (`derive_root_imports`), and `entry_caps`.

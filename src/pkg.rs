@@ -248,6 +248,9 @@ pub struct SignedPackageRecord {
     pub summary: String,
     pub license: String,
     pub copyright: Vec<String>,
+    /// BLAKE3 of the exact `.bnr` file. `bundle_id` covers only the ROOTS section, so without this
+    /// anyone could change other sections. `None` for records made before v0.33.
+    pub bundle_file_blake3: Option<[u8; 32]>,
     pub signature: PkgSignature,
     pub mirrors: Vec<String>,
 }
@@ -321,6 +324,8 @@ struct RawSignedPackageRecord {
     license: String,
     #[serde(default)]
     copyright: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_file_blake3: Option<String>,
     signature: RawPkgSignature,
     #[serde(default)]
     mirrors: Vec<String>,
@@ -452,6 +457,7 @@ impl SignedPackageRecord {
             summary: self.summary.clone(),
             license: self.license.clone(),
             copyright: self.copyright.clone(),
+            bundle_file_blake3: self.bundle_file_blake3.as_ref().map(hex32_lower),
             signature: raw_signature(&self.signature, PKG_RECORD_CTX_STR),
             mirrors: self.mirrors.clone(),
         }
@@ -476,6 +482,11 @@ impl SignedPackageRecord {
             ));
         }
         let bundle_id = parse_hex32_lower(&raw.bundle_id)?;
+        let bundle_file_blake3 = raw
+            .bundle_file_blake3
+            .as_deref()
+            .map(parse_hex32_lower)
+            .transpose()?;
         let mut root_hashes = BTreeMap::new();
         for (k, v) in &raw.root_hashes {
             root_hashes.insert(k.clone(), parse_hex32_lower(v)?);
@@ -511,6 +522,7 @@ impl SignedPackageRecord {
             summary: raw.summary,
             license: license.to_string(),
             copyright: raw.copyright,
+            bundle_file_blake3,
             signature,
             mirrors: raw.mirrors,
         })
@@ -713,6 +725,12 @@ pub fn canonical_record_bytes(rec: &SignedPackageRecord) -> Result<Vec<u8>, PkgE
     push_u32(&mut out, rec.copyright.len() as u32);
     for notice in &rec.copyright {
         push_str_lp(&mut out, notice);
+    }
+
+    // Appended only when present, so older records keep their exact bytes and signatures.
+    if let Some(file_hash) = &rec.bundle_file_blake3 {
+        out.extend_from_slice(b"bundle_file_blake3\0");
+        push_hash32(&mut out, file_hash);
     }
 
     Ok(out)
@@ -918,6 +936,7 @@ fn derive_record(
         summary: summary.to_string(),
         license: license.to_string(),
         copyright: copyright.to_vec(),
+        bundle_file_blake3: Some(bundle.raw_blake3),
         signature,
         mirrors: mirrors.to_vec(),
     })
@@ -1496,6 +1515,8 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
     struct RecordOut {
         status: &'static str,
         bundle_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle_file_blake3: Option<String>,
         author_fingerprint: String,
         name: String,
         seq: u64,
@@ -1505,6 +1526,7 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
     let out = RecordOut {
         status: "SIGNED",
         bundle_id: hex32_lower(&signed.bundle_id),
+        bundle_file_blake3: signed.bundle_file_blake3.as_ref().map(hex32_lower),
         author_fingerprint: author.pubkey_sha256(),
         name,
         seq,
@@ -1727,6 +1749,11 @@ fn import_bundle_with_record_from(
     // 2. Bundle identity must match the record.
     if bundle.bundle_id != record.bundle_id {
         return Err("bundle_id does not match the signed record".to_string());
+    }
+    if let Some(expected) = record.bundle_file_blake3 {
+        if bundle.raw_blake3 != expected {
+            return Err("bundle file BLAKE3 does not match the signed record".to_string());
+        }
     }
     if bundle.hash_version != record.hash_version {
         return Err("bundle hash_version does not match the signed record".to_string());
@@ -2018,6 +2045,11 @@ fn cmd_catalog_add(args: &[String]) -> Result<(), String> {
     let bundle = Bundle::from_bytes(&bundle_bytes).map_err(|e| e.to_string())?;
     if bundle.bundle_id != new_record.bundle_id {
         return Err("bundle_id does not match the new record".to_string());
+    }
+    if let Some(expected) = new_record.bundle_file_blake3 {
+        if bundle.raw_blake3 != expected {
+            return Err("bundle file BLAKE3 does not match the new record".to_string());
+        }
     }
     if bundle.hash_version != new_record.hash_version {
         return Err("bundle hash_version does not match the new record".to_string());
@@ -3119,14 +3151,21 @@ fn fetch_bundle_from_origins(
         let entry = mirrors_state.mirrors.entry(origin.clone()).or_default();
         match crate::pkg_http::fetch_bytes(origin, &rel, MAX_BUNDLE_BYTES, tls_cfg) {
             Ok(bytes) => match Bundle::from_bytes(&bytes) {
-                Ok(b) if b.bundle_id == record.bundle_id => {
+                Ok(b)
+                    if b.bundle_id == record.bundle_id
+                        && record
+                            .bundle_file_blake3
+                            .is_none_or(|expected| b.raw_blake3 == expected) =>
+                {
                     entry.last_error = None;
                     return Ok((bytes, origin.clone()));
                 }
                 _ => {
                     entry.bad_bytes += 1;
-                    entry.last_error =
-                        Some("bundle bytes failed hygiene or bundle_id mismatch".to_string());
+                    entry.last_error = Some(
+                        "bundle bytes failed hygiene, bundle_id, or bundle_file_blake3 mismatch"
+                            .to_string(),
+                    );
                 }
             },
             Err(e) => {
@@ -5156,12 +5195,56 @@ mod tests {
             summary: String::new(),
             license: "MIT".to_string(),
             copyright: vec!["Copyright (c) 2026 Test".to_string()],
+            bundle_file_blake3: None,
             signature: PkgSignature {
                 alg_id: author.alg_id,
                 sig: Vec::new(),
             },
             mirrors: Vec::new(),
         }
+    }
+
+    /// Without `bundle_file_blake3` a record keeps its pre-v0.33 bytes and imports any valid copy;
+    /// with it, a co-signed copy (same `bundle_id`, other bytes) is refused.
+    #[test]
+    fn bundle_file_blake3_is_optional_and_enforced() {
+        let dir = temp_dir("file-blake3");
+        let (raw, bundle, author, seckey) = make_bundle(ALG_ED25519, true);
+        let (other, other_sk) = make_author(ALG_ED25519);
+        let (_, cosigned) =
+            Bundle::sign_bundle_bytes(&raw, other.alg_id, &other.pubkey, &other_sk).unwrap();
+        assert_eq!(cosigned.bundle_id, bundle.bundle_id);
+
+        let rec = make_signed_record(&bundle, &author, &seckey, "pkg", 1);
+        assert_eq!(rec.bundle_file_blake3, Some(*blake3::hash(&raw).as_bytes()));
+        let mut old = rec.clone();
+        old.bundle_file_blake3 = None;
+        let old = sign_record_with(&old, &seckey).unwrap();
+        let (with, without) = (
+            canonical_record_bytes(&rec).unwrap(),
+            canonical_record_bytes(&old).unwrap(),
+        );
+        assert_eq!(with.len(), without.len() + 51);
+        assert!(with.starts_with(&without));
+        // The older layout ends with the copyright list.
+        let mut tail = Vec::new();
+        push_u32(&mut tail, 1);
+        push_str_lp(&mut tail, &old.copyright[0]);
+        assert!(without.ends_with(&tail));
+        assert!(!serde_json::to_string(&old).unwrap().contains("bundle_file"));
+
+        let trust = [write_author_pub(&dir.join("author.bpub.json"), &author)];
+        let import = |bundle: &Bundle, rec: &SignedPackageRecord, store: &str| {
+            import_bundle_with_record(bundle, rec, &trust, &dir.join(store), None, false)
+        };
+        import(&bundle, &rec, "a").unwrap();
+        import(&bundle, &old, "b").unwrap();
+        import(&cosigned, &old, "c").unwrap();
+        assert_eq!(
+            import(&cosigned, &rec, "d").unwrap_err(),
+            "bundle file BLAKE3 does not match the signed record"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6373,6 +6456,10 @@ mod tests {
         assert!(err.contains("not signed by record author"), "{err}");
         assert!(!cat_dir.join("catalog/head.json").exists());
 
+        // The record commits to the exact file, so Alice's copy needs its own record.
+        let bundle = Bundle::from_bytes(&by_alice).unwrap();
+        let rec = make_signed_record(&bundle, &alice, &alice_secret, "pkg", 1);
+        std::fs::write(dir.join("rec.json"), serde_json::to_string(&rec).unwrap()).unwrap();
         std::fs::write(dir.join("b.bnr"), &by_alice).unwrap();
         cmd_catalog_add(&args()).unwrap();
         assert!(cat_dir.join("catalog/head.json").exists());

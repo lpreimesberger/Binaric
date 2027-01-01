@@ -24,8 +24,8 @@ use binaric::interp::{
     SubgraphResolver,
 };
 use binaric::ir::{
-    ChanTypedOp, EffectMask, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
-    SrcPort, SubgraphHash, Type,
+    ChanTypedOp, EffectMask, KeyAlg, Lit, Node, NodeId, NodeKind, PrimOp, Program, RegionId,
+    ResourceId, SrcPort, SubgraphHash, Type,
 };
 use binaric::sexpr::{parse_program_with_resolver, CallTargetResolver, ResolvedCallTarget};
 
@@ -1506,6 +1506,83 @@ fn call_conservation(named: &Named) {
     );
     prog.regions.get_mut(&body).unwrap().result_srcs = vec![SrcPort::NodeOut(call, 0)];
     expect_check(named, "call cap mint", &check_blob(&prog), true);
+
+    // Consuming passed-in caps is fine; a cap in the results must have come in.
+    let cap = Type::Cap;
+    let key = || cap(ResourceId::Key(KeyAlg::Ed25519));
+    let copies = || vec![Type::Bool, Type::I64];
+    for (label, args, results, accepted) in [
+        (
+            "call cap consume",
+            vec![cap(ResourceId::Conn)],
+            copies(),
+            true,
+        ),
+        (
+            "call cap keep one",
+            vec![cap(ResourceId::Kv), cap(ResourceId::Conn), key()],
+            vec![key(), cap(ResourceId::Kv)],
+            true,
+        ),
+        (
+            "call cap keep one of two alike",
+            vec![cap(ResourceId::Kv), cap(ResourceId::Kv)],
+            vec![cap(ResourceId::Kv)],
+            true,
+        ),
+        (
+            "call cap mint from nothing",
+            vec![],
+            vec![cap(ResourceId::Stdout)],
+            false,
+        ),
+        (
+            "call cap duplicate",
+            vec![cap(ResourceId::Kv)],
+            vec![cap(ResourceId::Kv), cap(ResourceId::Kv)],
+            false,
+        ),
+        (
+            "call cap swap",
+            vec![cap(ResourceId::Conn)],
+            vec![cap(ResourceId::Kv)],
+            false,
+        ),
+        (
+            "call cap swap back",
+            vec![cap(ResourceId::Kv)],
+            vec![cap(ResourceId::Conn)],
+            false,
+        ),
+        (
+            "call cap mint among kept",
+            vec![cap(ResourceId::Kv), cap(ResourceId::Conn)],
+            vec![cap(ResourceId::Conn), key(), cap(ResourceId::Kv)],
+            false,
+        ),
+    ] {
+        let mut prog = blank(args.clone(), results.clone(), EffectMask::PURE);
+        let body = prog.body;
+        let inputs = (0..args.len())
+            .map(|i| SrcPort::RegionArg(body, i as u16))
+            .collect();
+        let outputs = (0..results.len() as u16).collect::<Vec<_>>();
+        let kind = NodeKind::Call {
+            target,
+            arg_types: args,
+            result_types: results,
+            effects: EffectMask::PURE,
+        };
+        let call = push_node(&mut prog, body, kind, inputs);
+        prog.regions.get_mut(&body).unwrap().result_srcs = outputs
+            .into_iter()
+            .map(|i| SrcPort::NodeOut(call, i))
+            .collect();
+        let blob = check_blob(&prog);
+        let verdict = check_encoded_bytes(CHECK_FORMAT_VERSION, &blob);
+        assert_eq!(verdict.is_ok(), accepted, "{label}: {verdict:?}");
+        expect_check(named, label, &blob, true);
+    }
 }
 
 fn multi_fault(named: &Named) {

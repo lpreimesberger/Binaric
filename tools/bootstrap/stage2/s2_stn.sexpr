@@ -85,10 +85,67 @@
                     (%abad (prim lt %zero %arm))
                     (%kid (call @s2_kids %blob %pos %contracts %known %starts %ends %nodes))
                     (%kbad (prim lt %zero %kid))
-                    (%docon (prim lt %zero %con))
-                    (%ceq (call @s2_ceq %ins %outs))
-                    (%cneq (prim not %ceq))
-                    (%cbad (prim and %docon %cneq))
+                    ; capability check: 0 none, 1 equal, 2 outputs within inputs
+                    (%conone (prim eq %con %one))
+                    (%ctwo (const i64 2))
+                    (%consub (prim eq %con %ctwo))
+                    ((%cbad)
+                      (if %conone
+                        (then
+                          (%ceq (call @s2_ceq %ins %outs))
+                          (%cneq (prim not %ceq))
+                          (results %cneq))
+                        (else
+                          ((%sbad)
+                            (if %consub
+                              (then
+                                ; sorted records: inputs at 0..%mid, outputs at %mid..%end
+                                (%four (const i64 4))
+                                (%ci0 (call @s2_caps %ins))
+                                (%co0 (call @s2_caps %outs))
+                                (%ci (call @s2_sort %ci0))
+                                (%co (call @s2_sort %co0))
+                                (%recs (prim bytes_concat %ci %co))
+                                (%mid (prim bytes_len %ci))
+                                (%end (prim bytes_len %recs))
+                                (%fine (const bool false))
+                                ((%fi %fj %fbad)
+                                  (theta ((%i i64 %zero) (%j i64 %mid) (%mint bool %fine))
+                                    (%more (prim lt %j %end))
+                                    ((%i2 %j2 %mint2)
+                                      (if %more
+                                        (then
+                                          (%left (prim lt %i %mid))
+                                          ((%i3 %j3 %mint3)
+                                            (if %left
+                                              (then
+                                                (%ogt (call @s2_rcmp %recs %j %i))
+                                                (%igt (call @s2_rcmp %recs %i %j))
+                                                (%ilen (call @s2_at %recs %i))
+                                                (%jlen (call @s2_at %recs %j))
+                                                (%ib (prim add %i %four))
+                                                (%jb (prim add %j %four))
+                                                (%inext (prim add %ib %ilen))
+                                                (%jnext (prim add %jb %jlen))
+                                                ((%j4)
+                                                  (if %ogt
+                                                    (then (results %j))
+                                                    (else (results %jnext))))
+                                                (results %inext %j4 %igt))
+                                              (else
+                                                (%t (const bool true))
+                                                (results %i %j %t))))
+                                          (results %i3 %j3 %mint3))
+                                        (else (results %i %j %mint))))
+                                    (%more2 (prim lt %j2 %end))
+                                    (%okay (prim not %mint2))
+                                    (%cont (prim and %more2 %okay))
+                                    (results %cont %i2 %j2 %mint2)))
+                                (results %fbad))
+                              (else
+                                (%f (const bool false))
+                                (results %f))))
+                          (results %sbad))))
                     (%b0 (prim or %seqbad %spbad))
                     (%b1 (prim or %mbad %abad))
                     (%b2 (prim or %kbad %cbad))

@@ -113,6 +113,28 @@ fn has_linear_sum(ty: &Type) -> bool {
     matches!(ty, Type::Sum(_)) && ty.is_linear()
 }
 
+/// How a node's input and output capability multisets must relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapCheck {
+    /// The node moves, mints or destroys caps under its own law.
+    None,
+    /// Every cap that goes in comes out, and nothing else does.
+    Equal,
+    /// Caps may be consumed, but every cap that comes out went in.
+    Subset,
+}
+
+fn flat_cap_check(law: &CapLaw) -> CapCheck {
+    match law {
+        CapLaw::Destroy { .. }
+        | CapLaw::DestroyTotal { .. }
+        | CapLaw::Hand { .. }
+        | CapLaw::MintDerived { .. }
+        | CapLaw::MintDerived2 { .. } => CapCheck::None,
+        CapLaw::Preserve => CapCheck::Equal,
+    }
+}
+
 /// Enforces all `⊢_edit` invariants from SPEC_v0.1.md §4.
 pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
     let body_reg = prog
@@ -474,37 +496,33 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 NodeKind::Const(_) | NodeKind::PrimOp(_) | NodeKind::Hole(_) => {}
             }
 
-            let enforce_flat_cap_conservation = match &node.kind {
+            let cap_check = match &node.kind {
                 // `Destroy`, `DestroyTotal` and `Hand` move a cap out of the caller (or back through the
                 // failure arm of their result sum), and `MintDerived`/`MintDerived2` mint a
                 // child into their success arm, so none of them are flat-conserving. (The
                 // recursive `linear_multiset` now descends into the success sum and sees the
                 // minted child, so these must be exempt explicitly rather than accidentally.)
-                NodeKind::BedrockCall(id) => !matches!(
-                    id.cap_law(),
-                    CapLaw::Destroy { .. }
-                        | CapLaw::DestroyTotal { .. }
-                        | CapLaw::Hand { .. }
-                        | CapLaw::MintDerived { .. }
-                        | CapLaw::MintDerived2 { .. }
-                ),
-                NodeKind::ChanTyped { op, msg_ty } => !matches!(
-                    crate::ir::chan_typed_cap_law(*op, msg_ty),
-                    CapLaw::Destroy { .. }
-                        | CapLaw::DestroyTotal { .. }
-                        | CapLaw::Hand { .. }
-                        | CapLaw::MintDerived { .. }
-                        | CapLaw::MintDerived2 { .. }
-                ),
-                NodeKind::PeriphCall { .. } | NodeKind::Seq { .. } => true,
-                NodeKind::PrimOp(_) | NodeKind::Const(_) | NodeKind::Theta { .. } => true,
+                NodeKind::BedrockCall(id) => flat_cap_check(&id.cap_law()),
+                NodeKind::ChanTyped { op, msg_ty } => {
+                    flat_cap_check(&crate::ir::chan_typed_cap_law(*op, msg_ty))
+                }
+                NodeKind::PeriphCall { .. } | NodeKind::Seq { .. } => CapCheck::Equal,
+                NodeKind::PrimOp(_) | NodeKind::Const(_) | NodeKind::Theta { .. } => {
+                    CapCheck::Equal
+                }
+                // A callee may close a cap it was given (a `/2` total destructor leaves no cap
+                // in its signature), but a cap in the results must have come in. A linear sum
+                // can carry a minted or handed-back cap, so it is left to the callee's check.
                 NodeKind::Call {
                     arg_types,
                     result_types,
                     ..
                 } => {
-                    !arg_types.iter().any(has_linear_sum)
-                        && !result_types.iter().any(has_linear_sum)
+                    if arg_types.iter().chain(result_types).any(has_linear_sum) {
+                        CapCheck::None
+                    } else {
+                        CapCheck::Subset
+                    }
                 }
                 // Spawn moves its argument caps into the task (or back out through the
                 // failure arm of its result sum), so it is not flat-conserving.
@@ -513,15 +531,23 @@ pub fn check_edit(prog: &Program) -> Result<(), CheckError> {
                 | NodeKind::Par { .. }
                 | NodeKind::Spawn { .. }
                 | NodeKind::Gamma { .. }
-                | NodeKind::Hole(_) => false,
+                | NodeKind::Hole(_) => CapCheck::None,
             };
-            if enforce_flat_cap_conservation {
+            if cap_check != CapCheck::None {
                 let in_caps = Program::linear_multiset(&expected_in_types);
                 let out_caps = Program::linear_multiset(&expected_out_types);
-                if in_caps != out_caps {
+                if cap_check == CapCheck::Equal && in_caps != out_caps {
                     return Err(CheckError::Structural(format!(
                         "node {:?} violates linear capability conservation: in={:?}, out={:?}",
                         nid, in_caps, out_caps
+                    )));
+                }
+                let minted = out_caps
+                    .iter()
+                    .any(|(res, n)| *n > in_caps.get(res).copied().unwrap_or(0));
+                if cap_check == CapCheck::Subset && minted {
+                    return Err(CheckError::Structural(format!(
+                        "call {nid:?} violates linear capability conservation: a call without a linear sum may consume passed-in capabilities (e.g. via /2 destructors) but cannot mint new capabilities: in={in_caps:?}, out={out_caps:?}"
                     )));
                 }
             }
@@ -931,7 +957,7 @@ fn region_src_use_counts(prog: &Program, rid: RegionId) -> BTreeMap<SrcPort, usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BedrockId, Lit, Node, PrimOp, Region, ResourceId};
+    use crate::ir::{BedrockId, Lit, Node, PrimOp, Region, ResourceId, SubgraphHash};
 
     fn simple_add_program() -> Program {
         let mut prog = Program::new_with_holes(
@@ -1370,8 +1396,6 @@ mod tests {
 
     #[test]
     fn call_and_kv_bedrock_checks() {
-        use crate::ir::SubgraphHash;
-
         // Valid Call with Cap(Kv) and EffectMask::KV, plus BedrockId::KvPut and KvGet
         let mut prog = Program::new_with_holes(
             EffectMask::KV,
@@ -1456,13 +1480,74 @@ mod tests {
             })
         );
 
-        // Linear capability conservation violation on Call
-        prog.declared_effects = EffectMask::KV;
-        if let NodeKind::Call { result_types, .. } = &mut prog.nodes.get_mut(&call_id).unwrap().kind
-        {
-            *result_types = vec![Type::I64];
+        // A call may not mint a flat cap, from nothing or by duplicating one it was given.
+        for (args, results) in [
+            (vec![], vec![Type::Cap(ResourceId::Kv)]),
+            (
+                vec![Type::Cap(ResourceId::Kv)],
+                vec![Type::Cap(ResourceId::Kv), Type::Cap(ResourceId::Kv)],
+            ),
+            (
+                vec![Type::Cap(ResourceId::Kv)],
+                vec![Type::Cap(ResourceId::Stdout)],
+            ),
+        ] {
+            match check_commit(&lone_call(args, results, EffectMask::KV)) {
+                Err(CheckError::Structural(msg)) => {
+                    assert!(msg.contains("cannot mint new capabilities"), "{msg}");
+                    assert!(msg.contains("in={") && msg.contains("out={"), "{msg}");
+                }
+                other => panic!("{other:?}"),
+            }
         }
-        assert!(matches!(check_edit(&prog), Err(CheckError::Structural(_))));
+    }
+
+    /// A program whose body is one call, with the same signature as the call.
+    fn lone_call(args: Vec<Type>, results: Vec<Type>, effects: EffectMask) -> Program {
+        let mut prog = Program::new_with_holes(effects, args.clone(), results.clone());
+        let body = prog.body;
+        prog.nodes.clear();
+        let id = NodeId(0);
+        let inputs = (0..args.len())
+            .map(|i| SrcPort::RegionArg(body, i as u16))
+            .collect();
+        let outputs = (0..results.len())
+            .map(|i| SrcPort::NodeOut(id, i as u16))
+            .collect();
+        let kind = NodeKind::Call {
+            target: SubgraphHash([7u8; 32]),
+            arg_types: args,
+            result_types: results,
+            effects,
+        };
+        prog.nodes.insert(
+            id,
+            Node {
+                id,
+                region: body,
+                kind,
+                inputs,
+            },
+        );
+        let reg = prog.regions.get_mut(&body).unwrap();
+        reg.nodes = vec![id];
+        reg.result_srcs = outputs;
+        prog
+    }
+
+    #[test]
+    fn call_may_consume_caps() {
+        let conn = || Type::Cap(ResourceId::Conn);
+        let kv = || Type::Cap(ResourceId::Kv);
+        for (args, results) in [
+            (vec![conn()], vec![Type::Bool, Type::I64]),
+            (vec![conn(), kv()], vec![kv(), Type::Bool]),
+            (vec![kv(), kv()], vec![kv()]),
+            (vec![kv()], vec![kv()]),
+        ] {
+            let prog = lone_call(args, results, EffectMask::NET);
+            assert_eq!(check_commit(&prog), Ok(EffectMask::NET));
+        }
     }
 
     #[test]

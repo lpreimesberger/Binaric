@@ -24,9 +24,12 @@ use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_FUEL: u64 = 10_000;
+/// Both engines recurse on the Rust stack, so a test thread gets what a main thread usually has.
+const TEST_STACK: usize = 8 << 20;
 
 fn default_store() -> String {
     ".binaric".to_string()
@@ -65,6 +68,9 @@ pub struct ProjectTarget {
     pub allow_effects: Vec<String>,
     #[serde(default)]
     pub policy: Option<String>,
+    /// `elf` only: link without symbols and debug info.
+    #[serde(default)]
+    pub strip: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,8 +87,12 @@ pub struct ProjectTest {
     pub expect_i64: Option<i64>,
     #[serde(default)]
     pub expect_str: Option<String>,
+    /// Expected bytes in hex: `6162`, `0x6162` or `#x"6162"`.
     #[serde(default)]
     pub expect_bytes: Option<String>,
+    /// Expected bytes as UTF-8 text.
+    #[serde(default)]
+    pub expect_bytes_utf8: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,6 +170,9 @@ pub fn load_manifest(path: &Path) -> Result<ProjectManifest, String> {
     if !manifest.copyright.is_empty() {
         crate::license::validate_copyright(&manifest.copyright)?;
     }
+    for test in &manifest.tests {
+        check_test_expectations(test).map_err(|e| format!("'{}': {e}", path.display()))?;
+    }
     for dep in &manifest.pkg_deps {
         crate::license::validate_policy_ids(&dep.allow_licenses, "--allow-license")?;
         crate::license::validate_policy_ids(&dep.deny_licenses, "--deny-license")?;
@@ -218,6 +231,12 @@ fn target_root_store_names(
     target: &ProjectTarget,
     target_name: &str,
 ) -> Result<Vec<(String, String)>, String> {
+    if target.strip && target.kind != ProjectTargetKind::Elf {
+        return Err(format!(
+            "target '{target_name}' ({}) sets \"strip\": true, which applies only to \"elf\" targets",
+            target.kind.as_str()
+        ));
+    }
     let keys: Vec<&str> = match target.kind {
         ProjectTargetKind::Bundle => {
             if !target.roots.is_empty() && target.root.is_some() {
@@ -720,33 +739,33 @@ struct ProjectTestReport {
     tests: Vec<TestResult>,
 }
 
-/// `binaric project test [path]`.
-pub fn project_test(manifest: &ProjectManifest, base_dir: &Path) -> Result<(), String> {
-    let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
-    let mut tests = Vec::new();
-    let mut failed = 0usize;
+/// How many tests `project test` runs at once unless told otherwise: one per CPU.
+pub fn default_test_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
 
-    for test in &manifest.tests {
-        match run_one_test(&store, manifest, test) {
-            Ok(results) => tests.push(TestResult {
-                name: test.name.clone(),
-                root: test.root.clone(),
-                status: "PASS".to_string(),
-                detail: String::new(),
-                results,
-            }),
-            Err(msg) => {
-                failed += 1;
-                tests.push(TestResult {
-                    name: test.name.clone(),
-                    root: test.root.clone(),
-                    status: "FAIL".to_string(),
-                    detail: msg,
-                    results: Vec::new(),
-                });
-            }
-        }
+/// [`project_test_with_options`] with the default fuel and one job per CPU.
+pub fn project_test(manifest: &ProjectManifest, base_dir: &Path) -> Result<(), String> {
+    project_test_with_options(manifest, base_dir, DEFAULT_FUEL, default_test_jobs())
+}
+
+/// `binaric project test [path] [--fuel <n>] [--jobs <n>]`. Each test gets `fuel` steps per
+/// engine and a fresh host; the report lists tests in manifest order whatever `jobs` is.
+pub fn project_test_with_options(
+    manifest: &ProjectManifest,
+    base_dir: &Path,
+    fuel: u64,
+    jobs: usize,
+) -> Result<(), String> {
+    if jobs == 0 {
+        return Err("project test needs at least 1 job".to_string());
     }
+    for test in &manifest.tests {
+        check_test_expectations(test)?;
+    }
+    let store = Store::open(base_dir.join(&manifest.store)).map_err(|e| e.to_string())?;
+    let tests = run_tests(&store, manifest, fuel, jobs)?;
+    let failed = tests.iter().filter(|t| t.status == "FAIL").count();
 
     let report = ProjectTestReport {
         name: manifest.name.clone(),
@@ -763,10 +782,81 @@ pub fn project_test(manifest: &ProjectManifest, base_dir: &Path) -> Result<(), S
     Ok(())
 }
 
+/// Runs every manifest test on up to `jobs` threads. Results are in manifest order.
+fn run_tests(
+    store: &Store,
+    manifest: &ProjectManifest,
+    fuel: u64,
+    jobs: usize,
+) -> Result<Vec<TestResult>, String> {
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(test) = manifest.tests.get(i) else {
+                return done;
+            };
+            done.push((i, test_result(store, manifest, test, fuel)));
+        }
+    };
+    let mut done = Vec::with_capacity(manifest.tests.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..jobs.min(manifest.tests.len()).max(1) {
+            let handle = std::thread::Builder::new()
+                .name(format!("binaric-test-{i}"))
+                .stack_size(TEST_STACK)
+                .spawn_scoped(scope, worker)
+                .map_err(|e| format!("start test thread: {e}"))?;
+            handles.push(handle);
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(results) => done.extend(results),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        Ok::<(), String>(())
+    })?;
+    done.sort_by_key(|(i, _)| *i);
+    Ok(done.into_iter().map(|(_, result)| result).collect())
+}
+
+fn test_result(
+    store: &Store,
+    manifest: &ProjectManifest,
+    test: &ProjectTest,
+    fuel: u64,
+) -> TestResult {
+    let (status, detail, results) = match run_one_test(store, manifest, test, fuel) {
+        Ok(results) => ("PASS", String::new(), results),
+        Err(msg) => ("FAIL", msg, Vec::new()),
+    };
+    TestResult {
+        name: test.name.clone(),
+        root: test.root.clone(),
+        status: status.to_string(),
+        detail,
+        results,
+    }
+}
+
+fn check_test_expectations(test: &ProjectTest) -> Result<(), String> {
+    if test.expect_bytes.is_some() && test.expect_bytes_utf8.is_some() {
+        return Err(format!(
+            "test '{}' sets both \"expect_bytes\" (hex) and \"expect_bytes_utf8\" (text); use one",
+            test.name
+        ));
+    }
+    Ok(())
+}
+
 fn run_one_test(
     store: &Store,
     manifest: &ProjectManifest,
     test: &ProjectTest,
+    fuel: u64,
 ) -> Result<Vec<String>, String> {
     let store_name = manifest
         .roots
@@ -859,18 +949,13 @@ fn run_one_test(
     };
 
     let mut host_interp = RecordingHost::default().with_args(prog_args.clone());
-    let interp_results = exec_with_resolver(
-        &committed,
-        host_args.clone(),
-        &mut host_interp,
-        store,
-        DEFAULT_FUEL,
-    )
-    .map_err(|e| format!("interpreter: {e}"))?;
+    let interp_results =
+        exec_with_resolver(&committed, host_args.clone(), &mut host_interp, store, fuel)
+            .map_err(|e| format!("interpreter: {e}"))?;
 
     let image = compile_to_bytecode(&committed);
     let mut host_vm = RecordingHost::default().with_args(prog_args);
-    let birc_results = vm_exec(&image, host_args.clone(), &mut host_vm, store, DEFAULT_FUEL)
+    let birc_results = vm_exec(&image, host_args.clone(), &mut host_vm, store, fuel)
         .map_err(|e| format!("BIRC VM: {e}"))?;
 
     if interp_results != birc_results {
@@ -926,6 +1011,18 @@ fn run_one_test(
             other => {
                 return Err(format!(
                     "expected first result Bytes(#x\"{expected_hex}\"), got {}",
+                    describe_first_result(other)
+                ));
+            }
+        }
+    }
+
+    if let Some(ref expected) = test.expect_bytes_utf8 {
+        match first_val {
+            Some(HostResult::Bytes(v)) if v == expected.as_bytes() => {}
+            other => {
+                return Err(format!(
+                    "expected first result Bytes({expected:?} as UTF-8), got {}",
                     describe_first_result(other)
                 ));
             }
@@ -1164,7 +1261,10 @@ fn build_one_target(
                 &committed,
                 store,
                 &out_path,
-                LlvmEmitOptions::default(),
+                LlvmEmitOptions {
+                    strip: target.strip,
+                    ..LlvmEmitOptions::default()
+                },
             )
             .map_err(|e| e.to_string())?;
             Ok(BuildTargetResult {
@@ -1179,19 +1279,68 @@ fn build_one_target(
     }
 }
 
-/// `binaric project import-dir <dir>`: parses a folder of `.sexpr` files in strict
-/// callee-before-caller order. A cycle or a missing `@name` callee fails the import; the
-/// error lists root causes first (see [`format_import_failures`]).
-pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
-    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("read dir '{}': {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("sexpr") {
+/// The `.sexpr` files of `dir`, and of its subdirectories when `recursive`, in sorted path
+/// order. Says on stderr which subdirectories it leaves out.
+fn collect_sexpr_files(
+    dir: &Path,
+    recursive: bool,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let read_err = |e: std::io::Error| format!("read dir '{}': {e}", dir.display());
+    let mut paths = std::fs::read_dir(dir)
+        .map_err(read_err)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(read_err)?;
+    paths.sort();
+    for path in paths {
+        if !path.is_dir() {
+            if path.extension().and_then(|e| e.to_str()) == Some("sexpr") {
+                files.push(path);
+            }
             continue;
         }
+        let hidden = path
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+        if hidden {
+            continue;
+        }
+        if path.is_symlink() {
+            eprintln!(
+                "warning: skipped subdirectory '{}' (symlinked directories are not followed)",
+                path.display()
+            );
+        } else if recursive {
+            collect_sexpr_files(&path, true, files)?;
+        } else {
+            eprintln!(
+                "warning: skipped subdirectory '{}' (pass --recursive to import subdirectories)",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// [`project_import_dir_with_options`] without subdirectories.
+pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
+    project_import_dir_with_options(dir, store, false)
+}
+
+/// `binaric project import-dir <dir> [--recursive]`: parses a folder of `.sexpr` files in
+/// strict callee-before-caller order. A cycle or a missing `@name` callee fails the import; the
+/// error lists root causes first (see [`format_import_failures`]). Two files for one cell name
+/// fail it before anything is written.
+pub fn project_import_dir_with_options(
+    dir: &Path,
+    store: &Store,
+    recursive: bool,
+) -> Result<(), String> {
+    let mut paths = Vec::new();
+    collect_sexpr_files(dir, recursive, &mut paths)?;
+    let mut files: Vec<(String, String, PathBuf)> = Vec::with_capacity(paths.len());
+    for path in paths {
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1211,6 +1360,14 @@ pub fn project_import_dir(dir: &Path, store: &Store) -> Result<(), String> {
         files.push((name, contents, path));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some([first, second]) = files.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(format!(
+            "duplicate cell name '{}': both '{}' and '{}' define it",
+            first.0,
+            first.2.display(),
+            second.2.display()
+        ));
+    }
 
     let incoming_names: BTreeSet<String> = files.iter().map(|(n, _, _)| n.clone()).collect();
 
@@ -1881,6 +2038,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -1920,6 +2078,7 @@ mod tests {
                 expect_i64: Some(42),
                 expect_str: None,
                 expect_bytes: None,
+                expect_bytes_utf8: None,
             }],
             pkg_deps: vec![],
             license: None,
@@ -1927,13 +2086,13 @@ mod tests {
         };
 
         // Passing assertion.
-        let result = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap();
+        let result = run_one_test(&store, &manifest, &manifest.tests[0], DEFAULT_FUEL).unwrap();
         assert_eq!(result, vec!["I64(42)".to_string()]);
 
         // Wrong expectation must fail.
         let mut bad = manifest.clone();
         bad.tests[0].expect_i64 = Some(0);
-        let err = run_one_test(&store, &bad, &bad.tests[0]).unwrap_err();
+        let err = run_one_test(&store, &bad, &bad.tests[0], DEFAULT_FUEL).unwrap_err();
         assert!(err.contains("expected first result I64(0)"), "got: {err}");
     }
 
@@ -1957,6 +2116,7 @@ mod tests {
                 expect_i64: None,
                 expect_str: None,
                 expect_bytes: None,
+                expect_bytes_utf8: None,
             }],
             pkg_deps: vec![],
             license: None,
@@ -1964,13 +2124,13 @@ mod tests {
         };
 
         // Passing bool assertion.
-        let result = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap();
+        let result = run_one_test(&store, &manifest, &manifest.tests[0], DEFAULT_FUEL).unwrap();
         assert_eq!(result, vec!["Bool(true)".to_string()]);
 
         // Wrong expectation must fail.
         let mut bad = manifest.clone();
         bad.tests[0].expect_bool = Some(false);
-        let err = run_one_test(&store, &bad, &bad.tests[0]).unwrap_err();
+        let err = run_one_test(&store, &bad, &bad.tests[0], DEFAULT_FUEL).unwrap_err();
         assert!(
             err.contains("expected first result Bool(false)"),
             "got: {err}"
@@ -1996,12 +2156,13 @@ mod tests {
                 expect_i64: None,
                 expect_str: None,
                 expect_bytes: None,
+                expect_bytes_utf8: None,
             }],
             pkg_deps: vec![],
             license: None,
             copyright: vec![],
         };
-        let err = run_one_test(&store, &manifest, &manifest.tests[0]).unwrap_err();
+        let err = run_one_test(&store, &manifest, &manifest.tests[0], DEFAULT_FUEL).unwrap_err();
         assert!(err.contains("not grantable"), "got: {err}");
     }
 
@@ -2026,6 +2187,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -2099,6 +2261,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -2191,6 +2354,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -2354,6 +2518,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -2379,6 +2544,7 @@ mod tests {
                 expect_i64: Some(1),
                 expect_str: None,
                 expect_bytes: None,
+                expect_bytes_utf8: None,
             }],
             pkg_deps: vec![],
             license: None,
@@ -2429,6 +2595,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: Some("policy/device.json".to_string()),
+                    strip: false,
                 },
             )]),
             tests: vec![],
@@ -2571,6 +2738,7 @@ mod tests {
                     expect_i64: None,
                     expect_str: None,
                     expect_bytes: Some("6162".to_string()),
+                    expect_bytes_utf8: None,
                 },
                 ProjectTest {
                     name: "str_ok".to_string(),
@@ -2581,6 +2749,7 @@ mod tests {
                     expect_i64: None,
                     expect_str: Some("hi qwen".to_string()),
                     expect_bytes: None,
+                    expect_bytes_utf8: None,
                 },
             ],
             pkg_deps: vec![],
@@ -2588,23 +2757,84 @@ mod tests {
             copyright: vec![],
         };
         assert_eq!(
-            run_one_test(&store, &manifest, &manifest.tests[0]).unwrap(),
+            run_one_test(&store, &manifest, &manifest.tests[0], DEFAULT_FUEL).unwrap(),
             vec!["Bytes(#x\"6162\")".to_string()]
         );
         assert_eq!(
-            run_one_test(&store, &manifest, &manifest.tests[1]).unwrap(),
+            run_one_test(&store, &manifest, &manifest.tests[1], DEFAULT_FUEL).unwrap(),
             vec!["Str(\"hi qwen\")".to_string()]
         );
 
         let mut bad_bytes = manifest.tests[0].clone();
         bad_bytes.expect_bytes = Some("0x6163".to_string());
-        let err = run_one_test(&store, &manifest, &bad_bytes).unwrap_err();
+        let err = run_one_test(&store, &manifest, &bad_bytes, DEFAULT_FUEL).unwrap_err();
         assert!(err.contains("expected first result Bytes"), "{err}");
 
         let mut bad_str = manifest.tests[1].clone();
         bad_str.expect_str = Some("nope".to_string());
-        let err = run_one_test(&store, &manifest, &bad_str).unwrap_err();
+        let err = run_one_test(&store, &manifest, &bad_str, DEFAULT_FUEL).unwrap_err();
         assert!(err.contains("expected first result Str"), "{err}");
+    }
+
+    fn manifest_from(tests: serde_json::Value, targets: serde_json::Value) -> ProjectManifest {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "name": "m", "roots": {"main": "main"},
+            "tests": tests, "targets": targets,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn run_tests_keeps_manifest_order() {
+        let (_dir, store) = store_with("main", &pure_i64_root(42));
+        let tests: Vec<_> = (0..9)
+            .map(|i| serde_json::json!({"name": format!("t{i}"), "root": "main", "args": [i]}))
+            .collect();
+        let manifest = manifest_from(tests.into(), serde_json::json!({}));
+        for jobs in [1, 4, 64] {
+            let done = run_tests(&store, &manifest, DEFAULT_FUEL, jobs).unwrap();
+            let names: Vec<&str> = done.iter().map(|t| t.name.as_str()).collect();
+            let want = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+            assert_eq!(names, want, "{jobs}");
+            assert!(done.iter().all(|t| t.status == "PASS"));
+        }
+        assert!(project_test_with_options(&manifest, Path::new("."), 1, 0).is_err());
+    }
+
+    #[test]
+    fn expect_bytes_utf8_is_text_and_excludes_expect_bytes() {
+        let prog = crate::sexpr::parse_program(
+            "(program [] () -> (bytes)\n  (%b (const bytes #x\"6162\"))\n  (results %b))",
+        )
+        .unwrap();
+        let (_dir, store) = store_with("main", &canonicalize_and_hash(&prog).unwrap());
+        let tests = serde_json::json!([
+            {"name": "text", "root": "main", "expect_bytes_utf8": "ab"},
+            {"name": "hex", "root": "main", "expect_bytes": "6162"},
+            {"name": "hex as text", "root": "main", "expect_bytes_utf8": "6162"},
+            {"name": "both", "root": "main", "expect_bytes": "6162", "expect_bytes_utf8": "ab"},
+        ]);
+        let m = manifest_from(tests, serde_json::json!({}));
+        let passes = |i: usize| run_one_test(&store, &m, &m.tests[i], DEFAULT_FUEL).is_ok();
+        assert!(passes(0) && passes(1) && !passes(2));
+        assert!(check_test_expectations(&m.tests[0]).is_ok());
+        let err = check_test_expectations(&m.tests[3]).unwrap_err();
+        assert!(err.contains("'both'"), "{err}");
+    }
+
+    #[test]
+    fn strip_is_for_elf_targets_only() {
+        let targets = serde_json::json!({
+            "elf": {"kind": "elf", "root": "main", "strip": true},
+            "birc": {"kind": "birc", "root": "main", "strip": true},
+            "bundle": {"kind": "bundle", "roots": ["main"], "strip": true},
+            "plain": {"kind": "bundle", "roots": ["main"]},
+        });
+        let m = manifest_from(serde_json::json!([]), targets);
+        for (name, target) in &m.targets {
+            let allowed = target_root_store_names(&m, target, name).is_ok();
+            assert_eq!(allowed, name == "elf" || name == "plain", "{name}");
+        }
     }
 
     #[test]
@@ -2667,9 +2897,10 @@ mod tests {
             expect_i64: Some(2),
             expect_str: None,
             expect_bytes: None,
+            expect_bytes_utf8: None,
         };
         assert_eq!(
-            run_one_test(&store, &manifest, &t_count).unwrap(),
+            run_one_test(&store, &manifest, &t_count, DEFAULT_FUEL).unwrap(),
             vec!["Cap(Args)".to_string(), "I64(2)".to_string()]
         );
 
@@ -2682,8 +2913,9 @@ mod tests {
             expect_i64: None,
             expect_str: None,
             expect_bytes: Some("2d2d706f7274".to_string()),
+            expect_bytes_utf8: None,
         };
-        assert!(run_one_test(&store, &manifest, &t_first).is_ok());
+        assert!(run_one_test(&store, &manifest, &t_first, DEFAULT_FUEL).is_ok());
 
         // 2. Empty cli_args.
         let t_empty = ProjectTest {
@@ -2691,7 +2923,7 @@ mod tests {
             expect_i64: Some(0),
             ..t_count.clone()
         };
-        assert!(run_one_test(&store, &manifest, &t_empty).is_ok());
+        assert!(run_one_test(&store, &manifest, &t_empty, DEFAULT_FUEL).is_ok());
 
         // 3. Hybrid root with non-cap arg + (cap args).
         let t_hybrid = ProjectTest {
@@ -2703,8 +2935,9 @@ mod tests {
             expect_i64: Some(12),
             expect_str: None,
             expect_bytes: None,
+            expect_bytes_utf8: None,
         };
-        assert!(run_one_test(&store, &manifest, &t_hybrid).is_ok());
+        assert!(run_one_test(&store, &manifest, &t_hybrid, DEFAULT_FUEL).is_ok());
 
         // 4. Default-deny when cli_args is absent (mentions cli_args hint).
         let t_denied = ProjectTest {
@@ -2716,8 +2949,9 @@ mod tests {
             expect_i64: None,
             expect_str: None,
             expect_bytes: None,
+            expect_bytes_utf8: None,
         };
-        let err = run_one_test(&store, &manifest, &t_denied).unwrap_err();
+        let err = run_one_test(&store, &manifest, &t_denied, DEFAULT_FUEL).unwrap_err();
         assert!(err.contains("cli_args"), "got: {err}");
 
         // 5. Non-args cap still denied even when cli_args is set.
@@ -2730,8 +2964,9 @@ mod tests {
             expect_i64: None,
             expect_str: None,
             expect_bytes: None,
+            expect_bytes_utf8: None,
         };
-        let err = run_one_test(&store, &manifest, &t_io).unwrap_err();
+        let err = run_one_test(&store, &manifest, &t_io, DEFAULT_FUEL).unwrap_err();
         assert!(err.contains("not grantable"), "got: {err}");
 
         // 6. Pure root with cli_args fails cleanly.
@@ -2744,8 +2979,9 @@ mod tests {
             expect_i64: None,
             expect_str: None,
             expect_bytes: None,
+            expect_bytes_utf8: None,
         };
-        let err = run_one_test(&store, &manifest, &t_pure).unwrap_err();
+        let err = run_one_test(&store, &manifest, &t_pure, DEFAULT_FUEL).unwrap_err();
         assert!(err.contains("does not take (cap args)"), "got: {err}");
     }
 
@@ -2776,6 +3012,7 @@ mod tests {
                     deny_effects: vec![],
                     allow_effects: vec![],
                     policy: None,
+                    strip: false,
                 },
             )]),
             tests: vec![],

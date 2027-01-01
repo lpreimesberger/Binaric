@@ -1,4 +1,5 @@
 ; Signatures for node kinds 3..13. %p0 is the payload start.
+; The last result is the capability check: 0 none, 1 equal, 2 outputs within inputs.
 (program [] ((%blob bytes) (%contracts bytes) (%p0 i64) (%kind i64)) -> (i64 bytes bytes i64 i64)
   (%zero (const i64 0))
   (%one (const i64 1))
@@ -51,7 +52,7 @@
                           ((%con)
                             (if %any
                               (then (results %zero))
-                              (else (results %one))))
+                              (else (results %two))))
                           (results %zero %ins %outs %eff %con))
                         (else
                           (%k7 (const i64 7))

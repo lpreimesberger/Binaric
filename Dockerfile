@@ -24,7 +24,8 @@ WORKDIR /app
 
 # The runtime crate depends only on the root `binaric` lib and its two in-repo
 # support crates; besides those, it embeds the skill subtree at compile time.
-COPY Cargo.toml Cargo.lock ./
+# `build.rs` stamps BINARIC_VERSION, which `src/lib.rs` requires to compile.
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY crates ./crates
 COPY src ./src
 
@@ -32,7 +33,10 @@ COPY src ./src
 # (include_str!), so the builder needs the skill subtree too.
 COPY tools/skill ./tools/skill
 
-RUN cargo build --release -p binaric-runtime
+# The build context has no `.git`, so `build.rs` cannot find the release tag by
+# itself: the Release workflow passes it. Empty means a local `0.1+DEV` build.
+ARG BINARIC_VERSION=""
+RUN BINARIC_VERSION="$BINARIC_VERSION" cargo build --release -p binaric-runtime
 
 # ---- runtime stage ----------------------------------------------------------
 FROM debian:bookworm-slim AS runtime

@@ -345,6 +345,7 @@ static BW_UNUSED int32_t bw_native_socket(int fd) {
 #undef O_WRONLY
 #undef O_RDWR
 #undef O_CREAT
+#undef O_EXCL
 #undef O_TRUNC
 #undef O_APPEND
 #undef O_DIRECTORY
@@ -355,6 +356,7 @@ static BW_UNUSED int32_t bw_native_socket(int fd) {
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0x40
+#define O_EXCL 0x80
 #define O_TRUNC 0x200
 #define O_APPEND 0x400
 #define O_DIRECTORY 0x10000
@@ -477,6 +479,7 @@ static BW_UNUSED int bw_open_beneath(int dirfd, const char *rel, uint64_t flags)
     int writes = (flags & 3u) != 0u;
     int err = 0;
     if (!exists && !(errno == 2 && (flags & O_CREAT))) { err = errno; }
+    else if (exists && (flags & O_EXCL)) { err = 17; }
     else if ((flags & O_DIRECTORY) && !is_dir) { err = 20; }
     else if (is_dir && !(flags & (O_DIRECTORY | O_PATH))) { err = 21; }
     else if ((flags & O_TRUNC) && !writes) { err = 22; }
@@ -486,12 +489,12 @@ static BW_UNUSED int bw_open_beneath(int dirfd, const char *rel, uint64_t flags)
     if (!(flags & (O_DIRECTORY | O_PATH))) {
         access = (writes ? GENERIC_WRITE : 0u) | ((flags & 3u) != O_WRONLY ? GENERIC_READ : 0u);
     }
+    DWORD how = (flags & O_EXCL) ? CREATE_NEW : (flags & O_CREAT) ? OPEN_ALWAYS : OPEN_EXISTING;
     BwFd f;
     memset(&f, 0, sizeof(f));
     f.kind = is_dir ? BW_DIR : BW_FILE;
     f.append = (flags & O_APPEND) != 0u;
-    f.h = CreateFileW(path, access, BW_SHARE, NULL, (flags & O_CREAT) ? OPEN_ALWAYS : OPEN_EXISTING,
-                      FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    f.h = CreateFileW(path, access, BW_SHARE, NULL, how, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (f.h == INVALID_HANDLE_VALUE) {
         DWORD code = GetLastError();
         free(path);
@@ -557,6 +560,44 @@ static BW_UNUSED int bw_fsync(int fd) {
     if (f.kind != BW_FILE) { errno = 9; return -1; }
     /* Only a handle opened for reading is refused, and it has nothing to flush. */
     if (!FlushFileBuffers(f.h) && GetLastError() != ERROR_ACCESS_DENIED) { return bw_fail(GetLastError()); }
+    return 0;
+}
+
+/* Windows cannot flush a directory; its entries are journaled by the filesystem. */
+static BW_UNUSED int bw_fsync_dir(int fd) {
+    BwFd f = bw_fd_get(fd, 0);
+    if (f.kind != BW_DIR) { errno = 20; return -1; }
+    return 0;
+}
+
+#undef LOCK_SH
+#undef LOCK_EX
+#undef LOCK_NB
+#undef LOCK_UN
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
+
+/* flock(2) over the whole file. A handle would wait for ever on a lock it holds itself, so the
+ * old lock goes first. */
+static BW_UNUSED int bw_flock(int fd, int op) {
+    BwFd f = bw_fd_get(fd, 0);
+    if (f.kind != BW_FILE) { errno = 9; return -1; }
+    OVERLAPPED at;
+    memset(&at, 0, sizeof(at));
+    if (!UnlockFileEx(f.h, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &at)) {
+        DWORD code = GetLastError();
+        if (code != ERROR_NOT_LOCKED) { return bw_fail(code); }
+    }
+    if (op & LOCK_UN) { return 0; }
+    DWORD how = ((op & LOCK_EX) ? LOCKFILE_EXCLUSIVE_LOCK : 0u) | ((op & LOCK_NB) ? LOCKFILE_FAIL_IMMEDIATELY : 0u);
+    memset(&at, 0, sizeof(at));
+    if (!LockFileEx(f.h, how, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &at)) {
+        DWORD code = GetLastError();
+        if ((op & LOCK_NB) && code == ERROR_LOCK_VIOLATION) { errno = EAGAIN; return -1; }
+        return bw_fail(code);
+    }
     return 0;
 }
 
@@ -857,11 +898,18 @@ static BW_UNUSED void bw_startup(int *argc, char ***argv) {
 
 /* ---- Names the shim uses ----------------------------------------------------------- */
 
+#undef SHUT_RD
+#undef SHUT_WR
+#undef SHUT_RDWR
+#define SHUT_RD SD_RECEIVE
+#define SHUT_WR SD_SEND
+#define SHUT_RDWR SD_BOTH
 #define socket(f, t, p) bw_socket((f), (t), (p))
 #define connect(fd, a, l) bw_sock_rc(connect(bw_sock(fd), (a), (socklen_t)(l)))
 #define binaric_connect_timeout(fd, a, l, ns) bw_connect_timeout((fd), (a), (l), (ns))
 #define bind(fd, a, l) bw_sock_rc(bind(bw_sock(fd), (a), (socklen_t)(l)))
 #define listen(fd, n) bw_sock_rc(listen(bw_sock(fd), (n)))
+#define shutdown(fd, how) bw_sock_rc(shutdown(bw_sock(fd), (how)))
 #define accept(fd, a, l) bw_accept(fd)
 #define getsockname(fd, a, l) bw_sock_rc(getsockname(bw_sock(fd), (a), (l)))
 #define getpeername(fd, a, l) bw_sock_rc(getpeername(bw_sock(fd), (a), (l)))
@@ -875,6 +923,7 @@ static BW_UNUSED void bw_startup(int *argc, char ***argv) {
 #define close(fd) bw_close(fd)
 #define open(p, fl) bw_open_root(p)
 #define fsync(fd) bw_fsync(fd)
+#define flock(fd, op) bw_flock((fd), (op))
 #define fstat(fd, st) bw_fstat((fd), (st))
 #define stat bw_stat_t
 #define unlinkat(d, n, f) bw_unlinkat((d), (n), (f))

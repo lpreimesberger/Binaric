@@ -4,8 +4,9 @@ use crate::interp::{
     NetPolicy, ParHost, TraceRecord, Value,
 };
 use crate::ir::{
-    Carry, ResourceId, Type, FS_O_APPEND, FS_O_CREATE, FS_O_READ, FS_O_TRUNC, FS_O_WRITE,
-    MAX_CONN_TIMEOUT_MS,
+    fs_lock_mode_ok, Carry, ResourceId, Type, CONN_SHUT_RD, CONN_SHUT_RDWR, CONN_SHUT_WR,
+    FS_LOCK_NONBLOCK, FS_LOCK_SHARED, FS_LOCK_UNLOCK, FS_O_APPEND, FS_O_CREATE, FS_O_EXCL,
+    FS_O_READ, FS_O_TRUNC, FS_O_WRITE, MAX_CONN_TIMEOUT_MS,
 };
 use crate::trust::TrustRing;
 use crate::ui::{ClipboardHost, FontLineMetrics, FontMetrics, UiEvent, UiHost};
@@ -13,9 +14,9 @@ use binaric_crypto_rt::deadline::DeadlineStream;
 use binaric_crypto_rt::tls::{TlsConfig, TlsSession};
 use binaric_crypto_rt::KeyVault;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -127,6 +128,55 @@ fn resolve_no_symlinks(root: &Path, rel: &str) -> Result<PathBuf, i64> {
         }
     }
     Ok(current)
+}
+
+/// `fs_lock` with a valid mode. Windows would wait for ever on a lock this same handle holds, so
+/// there the old lock goes first; `flock` converts it.
+fn lock_file(file: &File, mode: i64) -> Result<(), i64> {
+    let want = mode & !FS_LOCK_NONBLOCK;
+    let shared = want == FS_LOCK_SHARED;
+    if cfg!(windows) || want == FS_LOCK_UNLOCK {
+        file.unlock().map_err(|e| errno_of(&e))?;
+    }
+    if want == FS_LOCK_UNLOCK {
+        return Ok(());
+    }
+    if (mode & FS_LOCK_NONBLOCK) != 0 {
+        let res = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        return res.map_err(|e| match e {
+            TryLockError::WouldBlock => EAGAIN,
+            TryLockError::Error(e) => errno_of(&e),
+        });
+    }
+    loop {
+        let res = if shared {
+            file.lock_shared()
+        } else {
+            file.lock()
+        };
+        match res {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            other => return other.map_err(|e| errno_of(&e)),
+        }
+    }
+}
+
+/// Flushes a directory's entries. Windows has no such call, so there it only checks the path.
+fn sync_dir(dir: &Path) -> Result<(), i64> {
+    let md = std::fs::metadata(dir).map_err(|e| errno_of(&e))?;
+    if !md.is_dir() {
+        return Err(ENOTDIR);
+    }
+    if cfg!(windows) {
+        return Ok(());
+    }
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| errno_of(&e))
 }
 
 fn split_parent_base(raw: &[u8]) -> Result<(String, String), i64> {
@@ -2583,11 +2633,15 @@ impl HostEnv for OsHost {
         if path.is_empty() || path == b"." {
             return (false, EINVAL);
         }
-        if (flags & !31) != 0 || (flags & 3) == 0 {
+        if (flags & !63) != 0 || (flags & 3) == 0 {
             return (false, EINVAL);
         }
         let can_read = (flags & FS_O_READ) != 0;
         let can_write = (flags & FS_O_WRITE) != 0;
+        let excl = (flags & FS_O_EXCL) != 0;
+        if excl && !(can_write && (flags & FS_O_CREATE) != 0) {
+            return (false, EINVAL);
+        }
         let rel = match validate_rel(path) {
             Ok(v) => v,
             Err(e) => return (false, e),
@@ -2607,10 +2661,13 @@ impl HostEnv for OsHost {
         if can_write && (flags & FS_O_APPEND) != 0 {
             opts.append(true);
         }
+        if excl {
+            opts.create_new(true);
+        }
         let file = match opts.open(&target) {
             Ok(f) => f,
             // Windows refuses to open a directory at all, with "access denied".
-            Err(_) if cfg!(windows) && target.is_dir() => return (false, EISDIR),
+            Err(_) if cfg!(windows) && !excl && target.is_dir() => return (false, EISDIR),
             Err(e) => return (false, errno_of(&e)),
         };
         if file.metadata().map(|m| m.is_dir()).unwrap_or(false) {
@@ -2808,6 +2865,42 @@ impl HostEnv for OsHost {
         match res {
             Ok(()) => (true, 0),
             Err(e) => (false, errno_of(&e)),
+        }
+    }
+
+    fn fs_lock(&mut self, file_tok: u64, mode: i64) -> (bool, i64) {
+        if !fs_lock_mode_ok(mode) {
+            return (false, EINVAL);
+        }
+        let Some(file) = self.open_files.get(&file_tok) else {
+            return (false, EBADF);
+        };
+        match lock_file(file, mode) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, e),
+        }
+    }
+
+    fn fs_sync_dir(&mut self, root_tok: u64, path: &[u8]) -> (bool, i64) {
+        let root = match self.root_path(root_tok) {
+            Ok(p) => p.to_path_buf(),
+            Err(e) => return (false, e),
+        };
+        let rel = if path.is_empty() {
+            ".".to_string()
+        } else {
+            match validate_rel(path) {
+                Ok(v) => v,
+                Err(e) => return (false, e),
+            }
+        };
+        let target = match resolve_no_symlinks(&root, &rel) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
+        match sync_dir(&target) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, e),
         }
     }
 
@@ -3095,6 +3188,25 @@ impl HostEnv for OsHost {
         (true, 0)
     }
 
+    fn conn_shutdown(&mut self, conn_tok: u64, how: i64) -> (bool, i64) {
+        let how = match how {
+            CONN_SHUT_RD => Shutdown::Read,
+            CONN_SHUT_WR => Shutdown::Write,
+            CONN_SHUT_RDWR => Shutdown::Both,
+            _ => return (false, EINVAL),
+        };
+        if self.conn_busy(conn_tok) {
+            return (false, EBUSY);
+        }
+        let Some(conn) = self.conns.get(&conn_tok) else {
+            return (false, EBADF);
+        };
+        match conn.stream.shutdown(how) {
+            Ok(()) => (true, 0),
+            Err(e) => (false, errno_of(&e)),
+        }
+    }
+
     fn conn_write(&mut self, conn_tok: u64, data: &[u8]) -> (bool, i64) {
         if self.conn_busy(conn_tok) {
             return (false, 16);
@@ -3314,6 +3426,18 @@ impl HostEnv for OsHost {
 
     fn crypto_sign_mldsa87(&mut self, key_tok: u64, msg: &[u8]) -> (bool, Vec<u8>, i64) {
         match self.crypto_vault.sign_mldsa87(key_tok, msg) {
+            Ok(sig) => (true, sig, 0),
+            Err(e) => (false, Vec::new(), e),
+        }
+    }
+
+    fn crypto_sign_mldsa87_ctx(
+        &mut self,
+        key_tok: u64,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> (bool, Vec<u8>, i64) {
+        match self.crypto_vault.sign_mldsa87_ctx(key_tok, msg, ctx) {
             Ok(sig) => (true, sig, 0),
             Err(e) => (false, Vec::new(), e),
         }

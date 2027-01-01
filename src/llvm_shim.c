@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -287,6 +288,7 @@ extern int32_t binaric_rt_gzip_decompress(const uint8_t *in_ptr, size_t in_len, 
 extern int32_t binaric_rt_inflate_raw(const uint8_t *in_ptr, size_t in_len, int64_t max_out, uint8_t **out_ptr, size_t *out_len);
 extern int32_t binaric_rt_keygen_mldsa87(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
 extern int32_t binaric_rt_sign_mldsa87(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
+extern int32_t binaric_rt_sign_mldsa87_ctx(uint64_t tok, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *ctx_ptr, size_t ctx_len, uint8_t **sig_out_ptr, size_t *sig_out_len);
 extern int64_t binaric_rt_verify_mldsa87(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *sig_ptr, size_t sig_len);
 extern uint8_t binaric_rt_verify_mldsa87_ctx(const uint8_t *pk_ptr, size_t pk_len, const uint8_t *msg_ptr, size_t msg_len, const uint8_t *ctx_ptr, size_t ctx_len, const uint8_t *sig_ptr, size_t sig_len);
 extern int32_t binaric_rt_keygen_ed25519(uint64_t tok, uint8_t **pk_out_ptr, size_t *pk_out_len);
@@ -2151,7 +2153,8 @@ int64_t binaric_fs_open(int64_t rtok, const BinaricBytes *path, int64_t flags, c
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, cap_err ? cap_err : 2);
         return rtok;
     }
-    if ((flags & ~31LL) != 0 || (flags & 3LL) == 0) {
+    int excl = (flags & 32LL) != 0;
+    if ((flags & ~63LL) != 0 || (flags & 3LL) == 0 || (excl && (flags & 6LL) != 6LL)) {
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, 22);
         return rtok;
     }
@@ -2173,8 +2176,16 @@ int64_t binaric_fs_open(int64_t rtok, const BinaricBytes *path, int64_t flags, c
     if ((flags & 4LL) != 0) { oflags |= (uint64_t)O_CREAT; }
     if ((flags & 8LL) != 0) { oflags |= (uint64_t)O_TRUNC; }
     if ((flags & 16LL) != 0) { oflags |= (uint64_t)O_APPEND; }
+    if (excl) { oflags |= (uint64_t)O_EXCL; }
     oflags |= (uint64_t)O_NOFOLLOW;
     int fd = binaric_open_beneath_cstr(dirfd, cpath, oflags, 0644ULL, &err);
+    if (fd < 0 && err == EEXIST && excl) {
+        /* O_EXCL reports a symlink as existing; the sandbox's answer for one is ELOOP. */
+        int perr = 0;
+        int pfd = binaric_open_beneath_cstr(dirfd, cpath, (uint64_t)O_PATH, 0ULL, &perr);
+        if (pfd >= 0) { close(pfd); }
+        else if (perr == 40) { err = perr; }
+    }
     free(cpath);
     if (fd < 0) {
         *out_sum = binaric_make_mint_sum(0, 0, 0, 0, err);
@@ -2406,6 +2417,22 @@ int64_t binaric_conn_set_deadline(int64_t ctok, int64_t ms, int64_t *out_ok, int
     return ctok;
 }
 
+int64_t binaric_conn_shutdown(int64_t ctok, int64_t how, int64_t *out_ok, int64_t *out_err) {
+    int busy = 0;
+    int fd = binaric_cap_get_conn_fd(ctok, &busy);
+    *out_ok = 0;
+    if (how < 0 || how > 2) { *out_err = 22; return ctok; }
+    if (busy) { *out_err = 16; return ctok; }
+    if (fd < 0) { *out_err = 9; return ctok; }
+    errno = 0;
+    if (shutdown(fd, how == 0 ? SHUT_RD : (how == 1 ? SHUT_WR : SHUT_RDWR)) != 0) {
+        *out_err = errno ? errno : 5;
+        return ctok;
+    }
+    *out_ok = 1; *out_err = 0;
+    return ctok;
+}
+
 /* One read(2) or write(2) on a conn, held to its deadline by shortening the socket timeout for
  * the call; the conn_set_timeouts value applies if shorter and is put back afterwards. The
  * caller holds the only cap that can use the fd meanwhile. */
@@ -2515,6 +2542,58 @@ int64_t binaric_fs_remove(int64_t rtok, const BinaricBytes *path, int64_t *out_o
     close(pfd);
     free(base);
     if (rc == 0) { *out_ok = 1; *out_err = 0; } else { *out_ok = 0; *out_err = uerr; }
+    return rtok;
+}
+
+int64_t binaric_fs_lock(int64_t ftok, int64_t mode, int64_t *out_ok, int64_t *out_err) {
+    int fd = binaric_cap_get_fd(BINARIC_RES_FILE, ftok, NULL);
+    *out_ok = 0;
+    int op;
+    switch (mode) {
+        case 0: op = LOCK_UN; break;
+        case 1: op = LOCK_SH; break;
+        case 2: op = LOCK_EX; break;
+        case 5: op = LOCK_SH | LOCK_NB; break;
+        case 6: op = LOCK_EX | LOCK_NB; break;
+        default: *out_err = 22; return ftok;
+    }
+    if (fd < 0) { *out_err = 9; return ftok; }
+    int rc;
+    do {
+        errno = 0;
+        rc = flock(fd, op);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        int err = errno ? errno : 5;
+        *out_err = err == EWOULDBLOCK || err == EAGAIN ? 11 : (int64_t)err;
+        return ftok;
+    }
+    *out_ok = 1; *out_err = 0;
+    return ftok;
+}
+
+int64_t binaric_fs_sync_dir(int64_t rtok, const BinaricBytes *path, int64_t *out_ok, int64_t *out_err) {
+    int cap_err = 0;
+    int dirfd = binaric_cap_get_fd(BINARIC_RES_FS_ROOT, rtok, &cap_err);
+    *out_ok = 0;
+    if (dirfd < 0) { *out_err = cap_err ? cap_err : 2; return rtok; }
+    int err = 22;
+    size_t plen = 0u;
+    char *cpath = binaric_cstr_from_bytes(path, &plen, &err);
+    if (!cpath) { *out_err = err; return rtok; }
+    /* No O_NOFOLLOW: with it a symlink would be ENOTDIR. The resolve flags refuse symlinks. */
+    int fd = binaric_open_beneath_cstr(dirfd, plen == 0u ? "." : cpath, (uint64_t)(O_RDONLY | O_DIRECTORY), 0ULL, &err);
+    free(cpath);
+    if (fd < 0) { *out_err = err; return rtok; }
+    errno = 0;
+#ifdef _WIN32
+    int rc = bw_fsync_dir(fd);
+#else
+    int rc = fsync(fd);
+#endif
+    err = rc == 0 ? 0 : (errno ? errno : 5);
+    close(fd);
+    *out_ok = rc == 0; *out_err = err;
     return rtok;
 }
 
@@ -3698,6 +3777,30 @@ int64_t binaric_crypto_sign_mldsa87(int64_t ktok, const BinaricBytes *msg, int64
     return ktok;
 }
 
+int64_t binaric_crypto_sign_mldsa87_ctx(int64_t ktok, const BinaricBytes *msg, const BinaricBytes *ctx, int64_t *out_ok, const BinaricBytes **out_sig, int64_t *out_err) {
+    binaric_cap_require(BINARIC_RES_KEY_MLDSA87, ktok);
+    if ((msg && msg->len < 0) || (ctx && ctx->len < 0)) { *out_ok = 0; *out_sig = &g_empty_bytes; *out_err = 22; return ktok; }
+    size_t msg_len = 0u, ctx_len = 0u;
+    const uint8_t *msg_ptr = binaric_crypto_bytes_ptr(msg, &msg_len);
+    const uint8_t *ctx_ptr = binaric_crypto_bytes_ptr(ctx, &ctx_len);
+    uint8_t *raw = NULL;
+    size_t raw_len = 0u;
+    int32_t rc = binaric_rt_sign_mldsa87_ctx((uint64_t)ktok, msg_ptr, msg_len, ctx_ptr, ctx_len, &raw, &raw_len);
+    if (rc != 0) {
+        if (raw) { binaric_rt_free(raw, raw_len); }
+        *out_ok = 0; *out_sig = &g_empty_bytes; *out_err = (int64_t)rc;
+        return ktok;
+    }
+    int copy_err = 0;
+    const BinaricBytes *sig = binaric_bytes_from_rt_buf(raw, raw_len, &copy_err);
+    if (copy_err != 0) {
+        *out_ok = 0; *out_sig = &g_empty_bytes; *out_err = (int64_t)copy_err;
+        return ktok;
+    }
+    *out_ok = 1; *out_sig = sig; *out_err = 0;
+    return ktok;
+}
+
 int64_t binaric_crypto_verify_mldsa87(const BinaricBytes *pk, const BinaricBytes *msg, const BinaricBytes *sig) {
     if ((pk && pk->len < 0) || (msg && msg->len < 0) || (sig && sig->len < 0)) { return 0; }
     size_t pk_len = 0u, msg_len = 0u, sig_len = 0u;
@@ -4654,6 +4757,16 @@ const BinaricBytes *binaric_fastpath_blake3_hash(const BinaricBytes *input) {
     out->len = 32;
     out->data = buf;
     return out;
+}
+
+/* v0.30 blake3. The fastpath answers empty bytes only when it runs out of memory. */
+const BinaricBytes *binaric_blake3(const BinaricBytes *input) {
+    const BinaricBytes *res = binaric_fastpath_blake3_hash(input);
+    if (res->len != 32) {
+        fprintf(stderr, "binaric: out of memory in blake3\n");
+        exit(1);
+    }
+    return res;
 }
 
 /* v0.27 exit_set: the status main returns once the program has returned and its caps are

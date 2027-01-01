@@ -1,24 +1,39 @@
-//! Unified local Canon cache: directory feeds, signed catalog mirrors, and advisories.
+//! Unified local Canon cache: directory feeds, signed catalog mirrors, federated relays,
+//! and advisories.
 
 use crate::advisory::{
-    check_auditor, parse_payload, Advisory, Messages, Retraction, KIND_ADVISORY, KIND_RETRACT,
+    check_auditor, parse_payload, Advisory, Messages, Retraction, KIND_ADVISORY, KIND_RESPONSE,
+    KIND_RETRACT, KIND_RUNTIME_ADVISORY, MAX_ADVISORY_FILES, MAX_ADVISORY_FILE_LEN,
 };
 use crate::advisory_sync::{self, SyncOptions, DEFAULT_RUNTIME_REPO};
-use crate::bundle::{decode_hex_bytes, encode_hex_bytes, load_pubkey_file, TrustedPubKey};
+use crate::bundle::{
+    decode_hex_bytes, encode_hex_bytes, load_pubkey_file, TrustedPubKey, SIG_ALG_ML_DSA_87,
+};
 use crate::cloud::format_effect_names;
 use crate::license::{license_allowed, validate_spdx_license};
-use crate::pkg::{self, CatalogHead, CatalogSnapshot, DirectoryCell};
-use crate::pkg_http::{fetch_conditional, FetchOutcome};
-use crate::trust::{self, TrustRing};
+use crate::msg::{Envelope, SEALED_FORMAT};
+use crate::pkg::{self, CatalogHead, CatalogSnapshot, DirectoryCell, SignedPackageRecord};
+use crate::pkg_http::{fetch_conditional, FetchError, FetchOutcome};
+use crate::trust::{self, TrustRing, ML_DSA_87_PK_LEN};
 use binaric_crypto_rt::tls::TlsConfig;
+use binaric_crypto_rt::{mldsa87_verify, sha256_digest, RUNTIME_CRYPTO_CTX};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
 const SOURCES_FORMAT: &str = "binaric-canon-sources/1";
 const INDEX_FORMAT: &str = "binaric-canon-index/1";
+
+/// `verified_source` of a cell from a record in a trusted catalog snapshot.
+const CATALOG_SIGNED: &str = "catalog_signed";
+/// `verified_source` of a cell from an author-signed record in a pinned relay's log.
+const RELAY_SIGNED: &str = "relay_signed";
+
+fn is_signed_source(verified_source: &str) -> bool {
+    matches!(verified_source, CATALOG_SIGNED | RELAY_SIGNED)
+}
 
 /// `$BINARIC_CANON_CACHE`, else the platform cache directory.
 pub fn default_cache_dir() -> Result<PathBuf, String> {
@@ -74,10 +89,25 @@ struct SourceState {
     error: Option<String>,
 }
 
+/// The newest state of one relay that passed every check.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct RelayState {
+    last_seq: u64,
+    last_head_sha256: String,
+    last_timestamp_unix: u64,
+    #[serde(default)]
+    last_verified_chunk_index: Option<u32>,
+    #[serde(default)]
+    last_verified_chunk_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct StateFile {
     #[serde(default)]
     sources: BTreeMap<String, SourceState>,
+    /// Keyed by relay key fingerprint, so every URL of one relay shares its rollback state.
+    #[serde(default)]
+    relays: BTreeMap<String, RelayState>,
     #[serde(default)]
     last_sync: u64,
     #[serde(default)]
@@ -144,6 +174,10 @@ pub struct CanonSearchFilter {
 pub struct SyncRequest {
     pub directories: Vec<String>,
     pub indexes: Vec<(String, String)>,
+    /// `(url, pinned public key file)` of each relay.
+    pub relays: Vec<(String, String)>,
+    /// Warn when a relay head is older than this; `None` means [`DEFAULT_MAX_HEAD_AGE_SECS`].
+    pub max_head_age_secs: Option<u64>,
     pub advisory_sources: Vec<String>,
     pub advisory_dirs: Vec<PathBuf>,
     pub force: bool,
@@ -200,6 +234,10 @@ fn sources_path(cache: &Path) -> PathBuf {
 fn state_path(cache: &Path) -> PathBuf {
     cache.join("state.json")
 }
+fn save_state(cache: &Path, state: &StateFile) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    atomic_write(&state_path(cache), &bytes)
+}
 fn index_path(cache: &Path) -> PathBuf {
     cache.join("index.json")
 }
@@ -253,6 +291,11 @@ pub fn remove_source(cache: &Path, id: &str) -> Result<bool, String> {
     let removed = sources.len() != before;
     if removed {
         save_sources(cache, &sources)?;
+        // Otherwise a sync where everything else is unchanged keeps the removed source's cells.
+        if let Some(mut state) = read_json::<StateFile>(&state_path(cache))? {
+            state.index_written = false;
+            save_state(cache, &state)?;
+        }
     }
     Ok(removed)
 }
@@ -272,6 +315,13 @@ fn tls_from(path: Option<&Path>) -> Result<Option<TlsConfig>, String> {
 fn file_url(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     format!("file://{}", abs.display())
+}
+
+/// Saved sources outlive the directory the command ran in.
+fn absolute_path(raw: &str) -> String {
+    Path::new(raw)
+        .canonicalize()
+        .map_or_else(|_| raw.to_string(), |p| p.display().to_string())
 }
 
 fn as_fetch_url(raw: &str) -> String {
@@ -373,51 +423,49 @@ fn catalog_trust_key(trust_path: &Path) -> Result<TrustedPubKey, String> {
     key.to_trusted().map_err(|e| e.to_string())
 }
 
-fn entries_from_catalog(snapshot: &CatalogSnapshot) -> Vec<CanonEntry> {
+fn entries_from_record(rec: &SignedPackageRecord, verified_source: &str) -> Vec<CanonEntry> {
     let mut out = Vec::new();
-    for rec in &snapshot.records {
-        for (cell, hash) in &rec.root_hashes {
-            let sig = rec.root_signatures.get(cell);
-            let args = sig.map(|s| s.args.clone()).unwrap_or_default();
-            let results = sig.map(|s| s.results.clone()).unwrap_or_default();
-            let effects = sig
-                .map(|s| format_effect_names(s.declared_effects))
-                .unwrap_or_else(|| format_effect_names(rec.effects));
-            let caps = sig
-                .map(|s| s.entry_caps.clone())
-                .unwrap_or_else(|| rec.entry_caps.clone());
-            out.push(CanonEntry {
-                cell: cell.clone(),
-                package: rec.name.clone(),
-                seq: rec.seq,
-                author_fp: rec.author.pubkey_sha256(),
-                bundle_id: encode_hex_bytes(&rec.bundle_id),
-                signature: format!("({}) -> ({})", args.join(" "), results.join(" ")),
-                args,
-                results,
-                is_pure: effects.is_empty(),
-                effects,
-                entry_caps: caps,
-                license: if rec.license.is_empty() {
-                    None
-                } else {
-                    Some(rec.license.clone())
-                },
-                summary: if rec.summary.is_empty() {
-                    None
-                } else {
-                    Some(rec.summary.clone())
-                },
-                keywords: Vec::new(),
-                core_hash: Some(encode_hex_bytes(hash)),
-                verified_source: "catalog_signed".to_string(),
-                author_trusted: false,
-                author_label: None,
-                advisory_status: "unknown_hash".to_string(),
-                advisories: Vec::new(),
-                superseded_by: None,
-            });
-        }
+    for (cell, hash) in &rec.root_hashes {
+        let sig = rec.root_signatures.get(cell);
+        let args = sig.map(|s| s.args.clone()).unwrap_or_default();
+        let results = sig.map(|s| s.results.clone()).unwrap_or_default();
+        let effects = sig
+            .map(|s| format_effect_names(s.declared_effects))
+            .unwrap_or_else(|| format_effect_names(rec.effects));
+        let caps = sig
+            .map(|s| s.entry_caps.clone())
+            .unwrap_or_else(|| rec.entry_caps.clone());
+        out.push(CanonEntry {
+            cell: cell.clone(),
+            package: rec.name.clone(),
+            seq: rec.seq,
+            author_fp: rec.author.pubkey_sha256(),
+            bundle_id: encode_hex_bytes(&rec.bundle_id),
+            signature: format!("({}) -> ({})", args.join(" "), results.join(" ")),
+            args,
+            results,
+            is_pure: effects.is_empty(),
+            effects,
+            entry_caps: caps,
+            license: if rec.license.is_empty() {
+                None
+            } else {
+                Some(rec.license.clone())
+            },
+            summary: if rec.summary.is_empty() {
+                None
+            } else {
+                Some(rec.summary.clone())
+            },
+            keywords: Vec::new(),
+            core_hash: Some(encode_hex_bytes(hash)),
+            verified_source: verified_source.to_string(),
+            author_trusted: false,
+            author_label: None,
+            advisory_status: "unknown_hash".to_string(),
+            advisories: Vec::new(),
+            superseded_by: None,
+        });
     }
     out
 }
@@ -440,8 +488,8 @@ fn merge_entries(entries: Vec<CanonEntry>) -> Vec<CanonEntry> {
                 map.insert(key, entry);
             }
             Some(old) => {
-                let prefer_new = entry.verified_source == "catalog_signed"
-                    && old.verified_source != "catalog_signed";
+                let prefer_new = is_signed_source(&entry.verified_source)
+                    && !is_signed_source(&old.verified_source);
                 let mut kept = if prefer_new {
                     entry.clone()
                 } else {
@@ -684,6 +732,21 @@ fn effective_sources(cache: &Path, req: &SyncRequest) -> Result<Vec<CanonSource>
             });
         }
     }
+    for (url, trust) in &req.relays {
+        let trust = absolute_path(trust);
+        if !sources
+            .iter()
+            .any(|s| s.kind == "relay" && s.url == *url && s.trust.as_ref() == Some(&trust))
+        {
+            let id = next_id(&sources, "relay");
+            sources.push(CanonSource {
+                id,
+                kind: "relay".to_string(),
+                url: url.clone(),
+                trust: Some(trust),
+            });
+        }
+    }
     for spec in &req.advisory_sources {
         if !sources
             .iter()
@@ -718,6 +781,746 @@ fn effective_sources(cache: &Path, req: &SyncRequest) -> Result<Vec<CanonSource>
     Ok(sources)
 }
 
+// ---- federated relay client (`binaric-canon-relay/1`) ---------------------------------------
+
+const RELAY_HEAD_FORMAT: &str = "binaric-canon-head/1";
+const RELAY_CHUNK_FORMAT: &str = "binaric-canon-chunk-header/1";
+const RELAY_ENTRY_FORMAT: &str = "binaric-canon-log-entry/1";
+const RELAY_HEAD_DOMAIN: &[u8; 22] = b"binaric-canon-head-v1\0";
+const RELAY_KEY_ALG: &str = "ml-dsa-87";
+const RELAY_CHUNK_SIZE: u32 = 100;
+/// Chunk file names have six digits.
+const MAX_RELAY_CHUNK_INDEX: u32 = 999_999;
+/// Chunks one sync will walk, so a relay cannot make the client buffer without limit.
+const MAX_RELAY_WALK: usize = 10_000;
+const MAX_RELAY_HEAD_BYTES: usize = 64 * 1024;
+const MAX_RELAY_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_RELAY_RECORD_BYTES: usize = 1024 * 1024;
+/// `Messages::load_dir` refuses a directory above `MAX_ADVISORY_FILES`. Relays stop short of
+/// that, so they can neither break every search nor crowd out GHSA messages.
+const MAX_RELAY_ADVISORY_FILES: usize = MAX_ADVISORY_FILES - 512;
+/// Tolerated clock skew before a head counts as dated in the future.
+const RELAY_CLOCK_SKEW_SECS: u64 = 24 * 60 * 60;
+
+/// Default `--max-head-age-secs`: seven days.
+pub const DEFAULT_MAX_HEAD_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// The signed relay head served at `GET /v1/log/head`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonRelayHead {
+    pub format: String,
+    pub relay_pubkey_alg: String,
+    pub relay_pubkey_hex: String,
+    pub relay_fp: String,
+    pub seq: u64,
+    pub timestamp_unix: u64,
+    pub chunk_size: u32,
+    pub total_entries: u64,
+    pub head_chunk_index: u32,
+    pub head_chunk_sha256: Option<String>,
+    pub prev_head_sha256: Option<String>,
+    pub head_sha256: String,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayChunkHeader {
+    format: String,
+    chunk_index: u32,
+    prev_chunk_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RelayKind {
+    Record,
+    Msg,
+    Bundle,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayLogEntry {
+    format: String,
+    log_seq: u64,
+    kind: RelayKind,
+    id: String,
+    /// Required on the wire; the relay's claim, so nothing here relies on it.
+    #[serde(rename = "ingested_at")]
+    _ingested_at: u64,
+}
+
+/// A parsed log chunk together with the exact bytes its hash covers.
+struct RelayChunk {
+    sha256: String,
+    raw: Vec<u8>,
+    prev_chunk_sha256: Option<String>,
+    entries: Vec<RelayLogEntry>,
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn lower_hex32(what: &str, s: &str) -> Result<[u8; 32], String> {
+    if !is_lower_hex(s, 64) {
+        return Err(format!("{what} is not 64 lowercase hex characters"));
+    }
+    fingerprint_bytes(s).ok_or_else(|| format!("{what} is not valid hex"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    encode_hex_bytes(&sha256_digest(bytes))
+}
+
+/// The exact bytes `head_sha256` and `signature_hex` cover.
+pub fn canonical_head_bytes(head: &CanonRelayHead) -> Result<Vec<u8>, String> {
+    let mut out = RELAY_HEAD_DOMAIN.to_vec();
+    out.extend_from_slice(&lower_hex32("relay_fp", &head.relay_fp)?);
+    out.extend_from_slice(&head.seq.to_le_bytes());
+    out.extend_from_slice(&head.timestamp_unix.to_le_bytes());
+    out.extend_from_slice(&head.chunk_size.to_le_bytes());
+    out.extend_from_slice(&head.total_entries.to_le_bytes());
+    out.extend_from_slice(&head.head_chunk_index.to_le_bytes());
+    for (what, hash) in [
+        ("head_chunk_sha256", &head.head_chunk_sha256),
+        ("prev_head_sha256", &head.prev_head_sha256),
+    ] {
+        match hash {
+            None => out.push(0),
+            Some(hex) => {
+                out.push(1);
+                out.extend_from_slice(&lower_hex32(what, hex)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Checks a relay head's fields, its pinned key, its hash and its signature. Says nothing about
+/// how it relates to heads seen earlier.
+pub fn verify_relay_head(head: &CanonRelayHead, trusted: &TrustedPubKey) -> Result<(), String> {
+    if head.format != RELAY_HEAD_FORMAT {
+        return Err("unexpected relay head format".to_string());
+    }
+    if head.relay_pubkey_alg != RELAY_KEY_ALG {
+        return Err(format!("relay_pubkey_alg must be '{RELAY_KEY_ALG}'"));
+    }
+    if head.chunk_size != RELAY_CHUNK_SIZE {
+        return Err(format!("relay chunk_size must be {RELAY_CHUNK_SIZE}"));
+    }
+    if head.seq == 0 {
+        return Err("relay head seq must be at least 1".to_string());
+    }
+    if head.prev_head_sha256.is_none() != (head.seq == 1) {
+        return Err("prev_head_sha256 must be null exactly when seq is 1".to_string());
+    }
+    if head.head_chunk_sha256.is_none() != (head.total_entries == 0) {
+        return Err("head_chunk_sha256 must be null exactly when the log is empty".to_string());
+    }
+    let last_index = head.total_entries.saturating_sub(1) / u64::from(RELAY_CHUNK_SIZE);
+    if u64::from(head.head_chunk_index) != last_index
+        || head.head_chunk_index > MAX_RELAY_CHUNK_INDEX
+    {
+        return Err("head_chunk_index does not match total_entries".to_string());
+    }
+    if !is_lower_hex(&head.relay_pubkey_hex, 2 * ML_DSA_87_PK_LEN) {
+        return Err("relay_pubkey_hex is not a lowercase hex ML-DSA-87 key".to_string());
+    }
+    let pubkey = decode_hex_bytes(&head.relay_pubkey_hex)?;
+    if lower_hex32("relay_fp", &head.relay_fp)? != sha256_digest(&pubkey) {
+        return Err("relay_fp does not match the relay public key".to_string());
+    }
+    if trusted.alg != SIG_ALG_ML_DSA_87 || trusted.pubkey != pubkey {
+        return Err("relay public key does not match the pinned --trust key".to_string());
+    }
+    let preimage = canonical_head_bytes(head)?;
+    if lower_hex32("head_sha256", &head.head_sha256)? != sha256_digest(&preimage) {
+        return Err("head_sha256 does not match the head contents".to_string());
+    }
+    if !is_lower_hex(&head.signature_hex, head.signature_hex.len()) {
+        return Err("signature_hex is not lowercase hex".to_string());
+    }
+    let sig = decode_hex_bytes(&head.signature_hex)?;
+    if !mldsa87_verify(&pubkey, &preimage, &sig, RUNTIME_CRYPTO_CTX) {
+        return Err("relay head signature verification failed".to_string());
+    }
+    Ok(())
+}
+
+/// Refuses a correctly signed head that contradicts what this relay signed before.
+fn check_relay_history(head: &CanonRelayHead, prev: &RelayState) -> Result<(), String> {
+    if head.seq < prev.last_seq {
+        return Err(format!(
+            "ROLLBACK refused: head seq {} is older than the verified seq {}",
+            head.seq, prev.last_seq
+        ));
+    }
+    if head.seq == prev.last_seq && head.head_sha256 != prev.last_head_sha256 {
+        return Err(format!(
+            "EQUIVOCATION: the relay signed two different heads for seq {} ({} and {})",
+            head.seq, prev.last_head_sha256, head.head_sha256
+        ));
+    }
+    if prev.last_seq.checked_add(1) == Some(head.seq)
+        && head.prev_head_sha256.as_deref() != Some(prev.last_head_sha256.as_str())
+    {
+        return Err(format!(
+            "EQUIVOCATION: head seq {} does not follow the verified head {}",
+            head.seq, prev.last_head_sha256
+        ));
+    }
+    Ok(())
+}
+
+fn relay_age_warning(timestamp: u64, now: u64, max_age: u64) -> Option<String> {
+    if now > timestamp.saturating_add(max_age) {
+        return Some(format!(
+            "stale head: signed {} seconds ago (limit {max_age}); newer advisories may be withheld",
+            now - timestamp
+        ));
+    }
+    if timestamp > now.saturating_add(RELAY_CLOCK_SKEW_SECS) {
+        return Some(
+            "head timestamp is in the future, so its freshness cannot be judged".to_string(),
+        );
+    }
+    None
+}
+
+/// Parses chunk `index`, which must hold exactly the next contiguous run of log entries.
+fn parse_relay_chunk(raw: Vec<u8>, index: u32) -> Result<RelayChunk, String> {
+    let bad = |m: String| format!("log chunk {index:06}: {m}");
+    let text = std::str::from_utf8(&raw).map_err(|_| bad("not UTF-8".to_string()))?;
+    let body = text
+        .strip_suffix('\n')
+        .ok_or_else(|| bad("missing final newline".to_string()))?;
+    let mut lines = body.split('\n');
+    let header: RelayChunkHeader = serde_json::from_str(lines.next().unwrap_or_default())
+        .map_err(|e| bad(format!("bad header: {e}")))?;
+    if header.format != RELAY_CHUNK_FORMAT || header.chunk_index != index {
+        return Err(bad("header format or chunk_index mismatch".to_string()));
+    }
+    if header.prev_chunk_sha256.is_none() != (index == 0) {
+        return Err(bad(
+            "prev_chunk_sha256 must be null exactly for chunk 0".to_string()
+        ));
+    }
+    if let Some(prev) = &header.prev_chunk_sha256 {
+        lower_hex32("prev_chunk_sha256", prev).map_err(bad)?;
+    }
+    let first = u64::from(index) * u64::from(RELAY_CHUNK_SIZE);
+    let mut entries = Vec::new();
+    for (n, line) in (0u64..).zip(lines) {
+        if n >= u64::from(RELAY_CHUNK_SIZE) {
+            return Err(bad(format!("more than {RELAY_CHUNK_SIZE} entries")));
+        }
+        let entry: RelayLogEntry =
+            serde_json::from_str(line).map_err(|e| bad(format!("bad entry {n}: {e}")))?;
+        if entry.format != RELAY_ENTRY_FORMAT {
+            return Err(bad(format!("entry {n} has an unexpected format")));
+        }
+        if entry.log_seq != first + n {
+            return Err(bad(format!(
+                "log_seq {} where {} was expected",
+                entry.log_seq,
+                first + n
+            )));
+        }
+        lower_hex32("entry id", &entry.id).map_err(bad)?;
+        entries.push(entry);
+    }
+    Ok(RelayChunk {
+        sha256: sha256_hex(&raw),
+        prev_chunk_sha256: header.prev_chunk_sha256,
+        entries,
+        raw,
+    })
+}
+
+/// True when the chunk hashing to `pinned` is `raw` cut at a line end: a log only ever appends.
+fn chunk_extends(raw: &[u8], pinned: &str) -> bool {
+    raw.iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .any(|(at, _)| sha256_hex(&raw[..=at]) == pinned)
+}
+
+fn relay_chunk_path(cache: &Path, relay_fp: &str, index: u32) -> PathBuf {
+    cache
+        .join("raw")
+        .join(format!("relay-{relay_fp}-chunk-{index:06}.jsonl"))
+}
+
+/// The verified chunks saved for a relay, or `None` when a file is missing or damaged.
+fn load_relay_chunks(cache: &Path, relay_fp: &str, prev: &RelayState) -> Option<Vec<RelayChunk>> {
+    let (Some(last), Some(sha)) = (
+        prev.last_verified_chunk_index,
+        &prev.last_verified_chunk_sha256,
+    ) else {
+        return Some(Vec::new());
+    };
+    let mut want = Some(sha.clone());
+    let mut chunks = Vec::new();
+    for index in (0..=last).rev() {
+        let raw = std::fs::read(relay_chunk_path(cache, relay_fp, index)).ok()?;
+        let chunk = parse_relay_chunk(raw, index).ok()?;
+        if Some(&chunk.sha256) != want.as_ref() {
+            return None;
+        }
+        want = chunk.prev_chunk_sha256.clone();
+        chunks.push(chunk);
+    }
+    chunks.reverse();
+    Some(chunks)
+}
+
+/// Walks back from the head chunk to one that is already verified (or to chunk 0). Returns the
+/// whole chain and the index of its first newly fetched chunk.
+fn walk_relay_chunks(
+    base: &str,
+    head: &CanonRelayHead,
+    prev: Option<&RelayState>,
+    mut cached: Vec<RelayChunk>,
+    tls: Option<&TlsConfig>,
+) -> Result<(Vec<RelayChunk>, usize), String> {
+    let pinned = prev.and_then(|p| {
+        p.last_verified_chunk_index
+            .zip(p.last_verified_chunk_sha256.as_deref())
+    });
+    if pinned.is_some_and(|(at, _)| head.head_chunk_index < at || head.total_entries == 0) {
+        return Err("the log is shorter than the part already verified".to_string());
+    }
+    let Some(mut want) = head.head_chunk_sha256.clone() else {
+        return Ok((Vec::new(), 0));
+    };
+    let chunk_size = u64::from(RELAY_CHUNK_SIZE);
+    let mut fresh = Vec::new();
+    let mut index = head.head_chunk_index;
+    let keep = loop {
+        let expected = if index == head.head_chunk_index {
+            head.total_entries - u64::from(index) * chunk_size
+        } else {
+            chunk_size
+        };
+        let count_ok = |chunk: &RelayChunk| {
+            if chunk.entries.len() as u64 == expected {
+                return Ok(());
+            }
+            Err(format!(
+                "log chunk {index:06} has {} entries where the head implies {expected}",
+                chunk.entries.len()
+            ))
+        };
+        if let Some(known) = cached.get(index as usize).filter(|c| c.sha256 == want) {
+            count_ok(known)?;
+            break index as usize + 1;
+        }
+        if fresh.len() >= MAX_RELAY_WALK {
+            return Err(format!("more than {MAX_RELAY_WALK} new log chunks"));
+        }
+        let url = join_url(base, &format!("v1/log/{index:06}.jsonl"));
+        let raw = match fetch_conditional(&url, None, MAX_RELAY_CHUNK_BYTES, tls) {
+            Ok(FetchOutcome::Modified { body, .. }) => body,
+            Ok(FetchOutcome::NotModified) => {
+                return Err(format!("log chunk {index:06}: unexpected 304"))
+            }
+            Err(e) => return Err(format!("log chunk {index:06}: {e}")),
+        };
+        if sha256_hex(&raw) != want {
+            return Err(format!(
+                "log chunk {index:06} does not match its signed SHA-256"
+            ));
+        }
+        let chunk = parse_relay_chunk(raw, index)?;
+        count_ok(&chunk)?;
+        if pinned.is_some_and(|(at, sha)| at == index && !chunk_extends(&chunk.raw, sha)) {
+            return Err(format!(
+                "EQUIVOCATION: log chunk {index:06} rewrites entries that were already verified"
+            ));
+        }
+        let link = chunk.prev_chunk_sha256.clone();
+        fresh.push(chunk);
+        match link {
+            Some(sha) => {
+                want = sha;
+                index -= 1;
+            }
+            None => break 0,
+        }
+    };
+    cached.truncate(keep);
+    cached.extend(fresh.into_iter().rev());
+    Ok((cached, keep))
+}
+
+fn verify_relay_record(bytes: &[u8], id: &str) -> Result<SignedPackageRecord, String> {
+    let rec: SignedPackageRecord =
+        serde_json::from_slice(bytes).map_err(|e| format!("record {id}: {e}"))?;
+    let digest = pkg::record_digest(&rec).map_err(|e| format!("record {id}: {e}"))?;
+    if encode_hex_bytes(&digest) != id {
+        return Err(format!("record {id}: contents do not match the digest"));
+    }
+    if !pkg::verify_record(&rec).map_err(|e| format!("record {id}: {e}"))? {
+        return Err(format!("record {id}: invalid author signature"));
+    }
+    Ok(rec)
+}
+
+fn verify_relay_msg(bytes: &[u8], id: &str) -> Result<Envelope, String> {
+    #[derive(Deserialize)]
+    struct Probe {
+        format: String,
+    }
+    if serde_json::from_slice::<Probe>(bytes).is_ok_and(|p| p.format == SEALED_FORMAT) {
+        return Err(format!("message {id}: {SEALED_FORMAT} is not allowed"));
+    }
+    let env = Envelope::from_json(bytes).map_err(|e| format!("message {id}: {e}"))?;
+    let verified = env.verify().map_err(|e| format!("message {id}: {e}"))?;
+    if verified.message_id_hex() != id {
+        return Err(format!("message {id}: contents do not match the id"));
+    }
+    Ok(env)
+}
+
+/// Only these kinds are read from the advisory directory, which has a limited size.
+fn is_advisory_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        KIND_RETRACT | KIND_ADVISORY | KIND_RESPONSE | KIND_RUNTIME_ADVISORY
+    )
+}
+
+enum RelayFetch {
+    Body(Vec<u8>),
+    /// 404 or 410: the relay lists the object but does not serve it.
+    Missing,
+}
+
+fn fetch_relay_object(
+    base: &str,
+    rel: &str,
+    max_bytes: usize,
+    tls: Option<&TlsConfig>,
+) -> Result<RelayFetch, String> {
+    match fetch_conditional(&join_url(base, rel), None, max_bytes, tls) {
+        Ok(FetchOutcome::Modified { body, .. }) => Ok(RelayFetch::Body(body)),
+        Ok(FetchOutcome::NotModified) => Err(format!("{rel}: unexpected 304")),
+        Err(FetchError::Http(m)) if m == "HTTP status 404" || m == "HTTP status 410" => {
+            Ok(RelayFetch::Missing)
+        }
+        Err(FetchError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(RelayFetch::Missing)
+        }
+        Err(e) => Err(format!("{rel}: {e}")),
+    }
+}
+
+fn relay_record_path(cache: &Path, id: &str) -> PathBuf {
+    cache.join("raw").join(format!("relay-record-{id}.json"))
+}
+
+/// Index entries for the records already in the cache. Never touches the network.
+fn cached_relay_records(cache: &Path, chunks: &[RelayChunk]) -> Vec<CanonEntry> {
+    relay_ids(chunks, RelayKind::Record)
+        .into_iter()
+        .filter_map(|id| {
+            let bytes = std::fs::read(relay_record_path(cache, id)).ok()?;
+            verify_relay_record(&bytes, id).ok()
+        })
+        .flat_map(|rec| entries_from_record(&rec, RELAY_SIGNED))
+        .collect()
+}
+
+fn relay_ids(chunks: &[RelayChunk], kind: RelayKind) -> BTreeSet<&str> {
+    chunks
+        .iter()
+        .flat_map(|c| &c.entries)
+        .filter(|e| e.kind == kind)
+        .map(|e| e.id.as_str())
+        .collect()
+}
+
+/// Everything one relay sync needs besides the mutable state.
+struct RelaySync<'a> {
+    cache: &'a Path,
+    base: String,
+    fp: String,
+    trusted: TrustedPubKey,
+    force: bool,
+    max_head_age: u64,
+    tls: Option<&'a TlsConfig>,
+}
+
+impl RelaySync<'_> {
+    /// Fetches, verifies and stores the messages `chunks` list. Messages are authenticated by
+    /// their own signatures, so each valid one is kept even when another object is bad: a broken
+    /// object must not hold back a retraction. The first bad object is still an error.
+    fn sync_messages(
+        &self,
+        chunks: &[RelayChunk],
+        counts: &mut FetchCounts,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let dir = self.cache.join("advisories").join("messages");
+        let mut stored = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        let mut missing = Vec::new();
+        let mut dropped = 0usize;
+        let mut first_bad = None;
+        for id in relay_ids(chunks, RelayKind::Msg) {
+            let advisory_path = dir.join(format!("{id}.bmsg.json"));
+            let other_path = self
+                .cache
+                .join("raw")
+                .join(format!("relay-msg-{id}.bmsg.json"));
+            let have = [&advisory_path, &other_path].into_iter().any(|path| {
+                std::fs::read(path).is_ok_and(|bytes| verify_relay_msg(&bytes, id).is_ok())
+            });
+            if have {
+                continue;
+            }
+            let rel = format!("v1/msg/{id}");
+            let body = match fetch_relay_object(&self.base, &rel, MAX_ADVISORY_FILE_LEN, self.tls) {
+                Ok(RelayFetch::Body(body)) => body,
+                Ok(RelayFetch::Missing) => {
+                    missing.push(id);
+                    continue;
+                }
+                // Further requests would most likely fail the same way, each after a timeout.
+                Err(e) => return Err(first_bad.unwrap_or(e)),
+            };
+            let env = match verify_relay_msg(&body, id) {
+                Ok(env) => env,
+                Err(e) => {
+                    first_bad.get_or_insert(e);
+                    continue;
+                }
+            };
+            let json = env.to_json().map_err(|e| e.to_string())?;
+            if is_advisory_kind(&env.kind) {
+                if stored >= MAX_RELAY_ADVISORY_FILES || json.len() > MAX_ADVISORY_FILE_LEN {
+                    dropped += 1;
+                    continue;
+                }
+                atomic_write(&advisory_path, json.as_bytes())?;
+                stored += 1;
+            } else {
+                atomic_write(&other_path, json.as_bytes())?;
+            }
+            counts.modified += 1;
+        }
+        warn_missing("message", &missing, warnings);
+        if dropped > 0 {
+            warnings.push(format!(
+                "{dropped} advisory messages were not stored: the local advisory cache is full"
+            ));
+        }
+        first_bad.map_or(Ok(()), Err)
+    }
+
+    /// Fetches and verifies the package records `chunks` list and returns their index entries.
+    fn sync_records(
+        &self,
+        chunks: &[RelayChunk],
+        counts: &mut FetchCounts,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<CanonEntry>, String> {
+        let mut out = Vec::new();
+        let mut missing = Vec::new();
+        for id in relay_ids(chunks, RelayKind::Record) {
+            let path = relay_record_path(self.cache, id);
+            let cached = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| verify_relay_record(&bytes, id).ok());
+            let rec = match cached {
+                Some(rec) => rec,
+                None => {
+                    let rel = format!("v1/record/{id}");
+                    match fetch_relay_object(&self.base, &rel, MAX_RELAY_RECORD_BYTES, self.tls)? {
+                        RelayFetch::Missing => {
+                            missing.push(id);
+                            continue;
+                        }
+                        RelayFetch::Body(body) => {
+                            let rec = verify_relay_record(&body, id)?;
+                            atomic_write(&path, &body)?;
+                            counts.modified += 1;
+                            rec
+                        }
+                    }
+                }
+            };
+            out.extend(entries_from_record(&rec, RELAY_SIGNED));
+        }
+        warn_missing("record", &missing, warnings);
+        Ok(out)
+    }
+
+    /// Verifies the relay's current head, log and objects, then saves them as the new verified
+    /// state. On any error the state saved earlier is left as it was.
+    fn advance(
+        &self,
+        state: &mut StateFile,
+        counts: &mut FetchCounts,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<CanonEntry>, String> {
+        let prev = state.relays.get(&self.fp).cloned();
+        let cached = match &prev {
+            Some(prev) => load_relay_chunks(self.cache, &self.fp, prev),
+            None => Some(Vec::new()),
+        };
+        // A damaged cache needs a full head to walk from again.
+        let known = prev.as_ref().filter(|_| cached.is_some());
+        let etag = known
+            .filter(|_| !self.force)
+            .map(|p| format!("\"{}\"", p.last_head_sha256));
+        let url = join_url(&self.base, "v1/log/head");
+        let fetched = fetch_conditional(&url, etag.as_deref(), MAX_RELAY_HEAD_BYTES, self.tls)
+            .map_err(|e| format!("log head: {e}"))?;
+        let head: CanonRelayHead = match (fetched, known) {
+            (FetchOutcome::NotModified, Some(known)) if etag.is_some() => {
+                warnings.extend(relay_age_warning(
+                    known.last_timestamp_unix,
+                    now_secs(),
+                    self.max_head_age,
+                ));
+                counts.not_modified += 1;
+                let chunks = cached.unwrap_or_default();
+                self.sync_messages(&chunks, counts, warnings)?;
+                return self.sync_records(&chunks, counts, warnings);
+            }
+            (FetchOutcome::NotModified, _) => return Err("log head: unexpected 304".to_string()),
+            (FetchOutcome::Modified { body, .. }, _) => {
+                serde_json::from_slice(&body).map_err(|e| format!("bad log head: {e}"))?
+            }
+        };
+        verify_relay_head(&head, &self.trusted)?;
+        if let Some(prev) = &prev {
+            check_relay_history(&head, prev)?;
+        }
+        warnings.extend(relay_age_warning(
+            head.timestamp_unix,
+            now_secs(),
+            self.max_head_age,
+        ));
+        if known.is_some_and(|p| p.last_head_sha256 == head.head_sha256) {
+            counts.not_modified += 1;
+        } else {
+            counts.modified += 1;
+        }
+        let (chunks, first_new) = walk_relay_chunks(
+            &self.base,
+            &head,
+            prev.as_ref(),
+            cached.unwrap_or_default(),
+            self.tls,
+        )?;
+        self.sync_messages(&chunks, counts, warnings)?;
+        let entries = self.sync_records(&chunks, counts, warnings)?;
+
+        for (index, chunk) in (0u32..).zip(&chunks).skip(first_new) {
+            atomic_write(&relay_chunk_path(self.cache, &self.fp, index), &chunk.raw)?;
+        }
+        state.relays.insert(
+            self.fp.clone(),
+            RelayState {
+                last_seq: head.seq,
+                last_head_sha256: head.head_sha256,
+                last_timestamp_unix: head.timestamp_unix,
+                last_verified_chunk_index: chunks.last().map(|_| head.head_chunk_index),
+                last_verified_chunk_sha256: chunks.last().map(|c| c.sha256.clone()),
+            },
+        );
+        // Saved now so that a later failure in this sync cannot undo rollback protection. The
+        // index is marked out of date until it has been rebuilt.
+        state.index_written = false;
+        save_state(self.cache, state)?;
+        Ok(entries)
+    }
+}
+
+fn warn_missing(what: &str, ids: &[&str], warnings: &mut Vec<String>) {
+    if let Some(first) = ids.first() {
+        warnings.push(format!(
+            "the log lists {} {what}(s) the relay does not serve (first: {first})",
+            ids.len()
+        ));
+    }
+}
+
+/// The pinned relay key: relays sign with ML-DSA-87 only.
+fn relay_trust_key(path: &Path) -> Result<TrustedPubKey, String> {
+    let key = catalog_trust_key(path)?;
+    if key.alg != SIG_ALG_ML_DSA_87 || key.pubkey.len() != ML_DSA_87_PK_LEN {
+        return Err(format!(
+            "relay key '{}' is not an ML-DSA-87 public key",
+            path.display()
+        ));
+    }
+    Ok(key)
+}
+
+/// Syncs one relay. Returns its index entries, and its fingerprint when its current head
+/// verified. A relay that fails still contributes the records verified earlier.
+fn sync_relay(
+    cache: &Path,
+    source: &CanonSource,
+    state: &mut StateFile,
+    req: &SyncRequest,
+    tls: Option<&TlsConfig>,
+    counts: &mut FetchCounts,
+    warnings: &mut Vec<String>,
+) -> (Vec<CanonEntry>, Option<String>) {
+    let mut found = Vec::new();
+    let trusted = source
+        .trust
+        .as_deref()
+        .ok_or_else(|| "missing --trust".to_string())
+        .and_then(|path| relay_trust_key(Path::new(path)));
+    let outcome = match trusted {
+        Err(e) => {
+            found.push(e);
+            (Vec::new(), None)
+        }
+        Ok(trusted) => {
+            let relay = RelaySync {
+                cache,
+                base: as_fetch_url(&source.url),
+                fp: sha256_hex(&trusted.pubkey),
+                trusted,
+                force: req.force,
+                max_head_age: req.max_head_age_secs.unwrap_or(DEFAULT_MAX_HEAD_AGE_SECS),
+                tls,
+            };
+            match relay.advance(state, counts, &mut found) {
+                Ok(entries) => (entries, Some(relay.fp)),
+                Err(e) => {
+                    found.push(e);
+                    let chunks = state
+                        .relays
+                        .get(&relay.fp)
+                        .and_then(|prev| load_relay_chunks(cache, &relay.fp, prev))
+                        .unwrap_or_default();
+                    (cached_relay_records(cache, &chunks), None)
+                }
+            }
+        }
+    };
+    // Parse errors can quote relay bytes; keep control characters away from the terminal.
+    warnings.extend(found.into_iter().map(|w| {
+        let w: String = w
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        format!("relay {} ({}): {w}", source.id, source.url)
+    }));
+    outcome
+}
+
 /// Sync configured sources into `cache` and rebuild the derived index.
 pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String> {
     std::fs::create_dir_all(cache.join("advisories").join("messages"))
@@ -733,6 +1536,9 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
         not_modified: 0,
         modified: 0,
     };
+    // Relays store messages too, so this has to precede them.
+    let before_advisories = advisory_fingerprint(cache);
+    let mut verified_relays = BTreeSet::new();
 
     for source in &sources {
         match source.kind.as_str() {
@@ -825,10 +1631,28 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
                             );
                             continue;
                         }
-                        collected.extend(entries_from_catalog(&snapshot));
+                        collected.extend(
+                            snapshot
+                                .records
+                                .iter()
+                                .flat_map(|rec| entries_from_record(rec, CATALOG_SIGNED)),
+                        );
                     }
                     Err(e) => warnings.push(format!("bad catalog snapshot: {e}")),
                 }
+            }
+            "relay" => {
+                let (entries, verified) = sync_relay(
+                    cache,
+                    source,
+                    &mut state,
+                    req,
+                    tls.as_ref(),
+                    &mut counts,
+                    &mut warnings,
+                );
+                collected.extend(entries);
+                verified_relays.extend(verified);
             }
             _ => {}
         }
@@ -843,7 +1667,6 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
         advisory_specs.push(DEFAULT_RUNTIME_REPO.to_string());
     }
     let adv_cache = cache.join("advisories");
-    let before_advisories = advisory_fingerprint(cache);
     let opts = SyncOptions::interactive(&adv_cache, tls.as_ref(), req.force);
     let mut advisory_sync_failed = false;
     match advisory_sync::sync_sources(&advisory_specs, &opts) {
@@ -851,6 +1674,20 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
         Err(e) => {
             advisory_sync_failed = true;
             warnings.push(format!("advisory sync: {e}"));
+        }
+    }
+    if sources.iter().any(|s| s.kind == "relay") {
+        let feeds: BTreeSet<&str> = if advisory_sync_failed {
+            BTreeSet::new()
+        } else {
+            advisory_specs.iter().map(|s| s.trim()).collect()
+        };
+        let total = verified_relays.len() + feeds.len();
+        if total < 2 {
+            warnings.push(format!(
+                "only {total} advisory source(s) verified in this sync: a single source can omit \
+                 advisories and retractions; add another relay or advisory source"
+            ));
         }
     }
     for dir in &req.advisory_dirs {
@@ -866,8 +1703,7 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
     let index_exists = index_path(cache).exists();
     if all_cached && index_exists && state.index_written {
         state.last_sync = now_secs();
-        let bytes = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
-        atomic_write(&state_path(cache), &bytes)?;
+        save_state(cache, &state)?;
         let cells = load_index(cache)?.len();
         return Ok(SyncReport {
             cache: cache.display().to_string(),
@@ -895,8 +1731,7 @@ pub fn sync_cache(cache: &Path, req: &SyncRequest) -> Result<SyncReport, String>
     atomic_write(&index_path(cache), &bytes)?;
     state.last_sync = index.last_sync;
     state.index_written = true;
-    let state_bytes = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
-    atomic_write(&state_path(cache), &state_bytes)?;
+    save_state(cache, &state)?;
     Ok(SyncReport {
         cache: cache.display().to_string(),
         cells: index.cells.len(),
@@ -1080,8 +1915,7 @@ pub fn search_canon_report(
         b.author_trusted
             .cmp(&a.author_trusted)
             .then_with(|| {
-                (b.verified_source == "catalog_signed")
-                    .cmp(&(a.verified_source == "catalog_signed"))
+                is_signed_source(&b.verified_source).cmp(&is_signed_source(&a.verified_source))
             })
             .then_with(|| (b.advisory_status == "clean").cmp(&(a.advisory_status == "clean")))
             .then_with(|| exact_match(query, b).cmp(&exact_match(query, a)))
@@ -1208,6 +2042,9 @@ pub fn advisories_for_hash(
 pub struct CanonSummary {
     pub total_cells: usize,
     pub catalog_signed: usize,
+    pub relay_signed: usize,
+    /// Cells from any signed source: `catalog_signed + relay_signed`.
+    pub verified_cells: usize,
     pub directory_unverified: usize,
     pub trusted_authors: usize,
     pub clean: usize,
@@ -1229,7 +2066,15 @@ pub fn cache_summary(cache: &Path, ring: &TrustRing) -> Result<CanonSummary, Str
         total_cells: cells.len(),
         catalog_signed: cells
             .iter()
-            .filter(|c| c.verified_source == "catalog_signed")
+            .filter(|c| c.verified_source == CATALOG_SIGNED)
+            .count(),
+        relay_signed: cells
+            .iter()
+            .filter(|c| c.verified_source == RELAY_SIGNED)
+            .count(),
+        verified_cells: cells
+            .iter()
+            .filter(|c| is_signed_source(&c.verified_source))
             .count(),
         directory_unverified: cells
             .iter()
@@ -1249,7 +2094,7 @@ pub fn cache_summary(cache: &Path, ring: &TrustRing) -> Result<CanonSummary, Str
 }
 
 fn canon_help() -> &'static str {
-    "usage:\n  binaric canon sync [--directory <url>]... [--index <url> --trust <cat.bpub>]... [--advisory-source <spec>]... [--advisories <dir>]... [--cache <dir>] [--force] [--tls-ca <pem>] [--json]\n  binaric canon search [<query>...] [--pure] [--effect <e>]... [--args <csv>] [--results <csv>] [--cap <c>]... [--name <pkg>] [--license <spdx>] [--author <fp>] [--trusted-only] [--include-advised] [--limit <n>] [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--sync] [--json]\n  binaric canon inspect <cell_or_hash_or_selector> [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--json]\n  binaric canon sources [list | add-directory <url> | add-index <url> --trust <cat.bpub> | add-advisory <spec> | remove <id>] [--cache <dir>] [--json]"
+    "usage:\n  binaric canon sync [--directory <url>]... [--index <url> --trust <cat.bpub>]... [--relay <url> --trust <relay.bpub.json>]... [--max-head-age-secs <n>] [--advisory-source <spec>]... [--advisories <dir>]... [--cache <dir>] [--force] [--tls-ca <pem>] [--json]\n  binaric canon search [<query>...] [--pure] [--effect <e>]... [--args <csv>] [--results <csv>] [--cap <c>]... [--name <pkg>] [--license <spdx>] [--author <fp>] [--trusted-only] [--include-advised] [--limit <n>] [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--sync] [--json]\n  binaric canon inspect <cell_or_hash_or_selector> [--cache <dir>] [--trust-dir <dir>] [--use-trust-store] [--json]\n  binaric canon sources [list | add-directory <url> | add-index <url> --trust <cat.bpub> | add-relay <url> --trust <relay.bpub.json> | add-advisory <spec> | remove <id>] [--cache <dir>] [--json]"
 }
 
 fn take_cache(args: &[String], i: &mut usize, cache: &mut Option<PathBuf>) -> Result<bool, String> {
@@ -1297,7 +2142,8 @@ fn cli_sync(args: &[String]) -> Result<(), String> {
     let mut req = SyncRequest::default();
     let mut cache = None;
     let mut json = false;
-    let mut pending_index: Option<String> = None;
+    // The `--index` or `--relay` still waiting for its `--trust`.
+    let mut pending: Option<(&str, String)> = None;
     let mut i = 0;
     while i < args.len() {
         if take_cache(args, &mut i, &mut cache)? {
@@ -1312,23 +2158,36 @@ fn cli_sync(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
-            "--index" => {
-                pending_index = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "--index requires a URL".to_string())?
-                        .clone(),
+            flag @ ("--index" | "--relay") => {
+                if let Some((open, _)) = pending {
+                    return Err(format!("{open} requires --trust <key.bpub.json>"));
+                }
+                let url = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} requires a URL"))?;
+                pending = Some((flag, url.clone()));
+                i += 2;
+            }
+            "--max-head-age-secs" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--max-head-age-secs requires a number".to_string())?;
+                req.max_head_age_secs = Some(
+                    raw.parse()
+                        .map_err(|e| format!("--max-head-age-secs: {e}"))?,
                 );
                 i += 2;
             }
             "--trust" => {
                 let trust = args
                     .get(i + 1)
-                    .ok_or_else(|| "--trust requires a catalog public key".to_string())?
+                    .ok_or_else(|| "--trust requires a public key file".to_string())?
                     .clone();
-                let url = pending_index
-                    .take()
-                    .ok_or_else(|| "--trust must follow --index".to_string())?;
-                req.indexes.push((url, trust));
+                match pending.take() {
+                    Some(("--relay", url)) => req.relays.push((url, trust)),
+                    Some((_, url)) => req.indexes.push((url, trust)),
+                    None => return Err("--trust must follow --index or --relay".to_string()),
+                }
                 i += 2;
             }
             "--advisory-source" => {
@@ -1364,8 +2223,8 @@ fn cli_sync(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown option '{other}' for canon sync")),
         }
     }
-    if pending_index.is_some() {
-        return Err("--index requires --trust <cat.bpub>".to_string());
+    if let Some((open, _)) = pending {
+        return Err(format!("{open} requires --trust <key.bpub.json>"));
     }
     let cache = resolve_cache(cache)?;
     let report = sync_cache(&cache, &req)?;
@@ -1509,7 +2368,10 @@ fn cli_search(args: &[String]) -> Result<(), String> {
     }
     let cache = resolve_cache(cache)?;
     if sync {
-        sync_cache(&cache, &SyncRequest::default())?;
+        let report = sync_cache(&cache, &SyncRequest::default())?;
+        for warning in &report.warnings {
+            eprintln!("warning: {warning}");
+        }
     }
     let ring = load_trust_ring(trust_dir.as_deref(), use_store)?;
     let result = search_canon_report(&cache, &filter, &ring)?;
@@ -1664,6 +2526,28 @@ fn cli_sources(args: &[String]) -> Result<(), String> {
                 },
             )?;
             println!("{}", source.id);
+        }
+        Some("add-relay") => {
+            let (url, trust) = match &rest[1..] {
+                [url, flag, trust] if flag == "--trust" => (url, trust),
+                _ => return Err("usage: add-relay <url> --trust <relay.bpub.json>".to_string()),
+            };
+            relay_trust_key(Path::new(trust))?;
+            let sources = load_sources(&cache)?;
+            let source = add_source(
+                &cache,
+                CanonSource {
+                    id: next_id(&sources, "relay"),
+                    kind: "relay".to_string(),
+                    url: url.clone(),
+                    trust: Some(absolute_path(trust)),
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&source).unwrap());
+            } else {
+                println!("{}", source.id);
+            }
         }
         Some("add-advisory") => {
             let spec = rest

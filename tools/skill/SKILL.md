@@ -159,7 +159,7 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: 4e40090e5838854b7dc43a0e627eadc6a35b3ba11b20ce50673510fe0542605e
+inventory_stamp: 3dd1fb82a0b7d1f9be76704aabf7a8e53279ce85900af40ed6009234fc4806e4
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
@@ -570,7 +570,7 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 
 Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
 
-Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--binaric-end` (stop host option parsing without forwarding), `--` (stop host option parsing; on `(cap args)` roots `--` itself is forwarded verbatim to `args_get`), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, `--`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`.
+Native compiled ELFs accept host runtime flags before positional arguments (overriding `BINARIC_*` env vars): `--fs-root <dir>`, `--tls-cert <pem>`, `--tls-key <pem>`, `--tls-ca <pem>` (repeatable), `--max-tasks <n>`, `--chan-max-msgs <n>`, `--chan-max-bytes <n>`, `--clock-ms <ms>`, `--mono-ns <ns>`, `--secret <K=V>` (repeatable), `--trace-out <path>`, `--binaric-end` (stop host option parsing without forwarding), `--` (stop host option parsing; on `(cap args)` roots `--` itself is forwarded verbatim to `args_get`), and `--binaric-help`. Roots without `(cap args)` also treat `-h`/`--help` as help and reject unknown `--flags` or excess positionals; roots with `(cap args)` forward `-h`, `--help`, unknown `--flags`, `--`, and trailing arguments to `args_get`. Negative `i64` positionals (e.g. `-42`) work without `--`. Native binaries parse host options only as a leading prefix: parsing stops at the first non-host argument; pass `--binaric-end` before untrusted leading arguments.
 
 Process exit status (`exit_set` on `(cap exit)`): `(cap exit, code i64) -> (cap exit, ok bool, err i64)`. Sets the status the process ends with once the program has returned normally; it does not stop anything, so results still print and every cap must still be closed. `code` is `0..=125`, else `(cap exit, false, 22)` and the status stays as it was. The last valid call wins; without one the status is `0`. A runtime error still exits `1` and a native trap `2`, whatever was set. `(cap exit)` is granted without a flag by `binaric run`, `store run`, native ELFs and `binaric-ui`. Return it from the entry; nothing closes it.
 

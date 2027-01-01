@@ -4801,7 +4801,9 @@ static void binaric_print_cli_help(const char *prog, int has_args_cap, const cha
     } else {
         printf("usage: %s [host-options] [--]\n", name);
     }
-    printf("\nHost options (override matching BINARIC_* environment variables):\n");
+    printf("\nHost options are parsed only before the first non-host argument\n");
+    printf("(override matching BINARIC_* environment variables). Pass --binaric-end\n");
+    printf("before untrusted leading arguments:\n");
     printf("  --fs-root <dir>         Sandbox root directory (env: BINARIC_FS_ROOT)\n");
     printf("  --tls-cert <pem>        TLS server certificate chain PEM (env: BINARIC_TLS_CERT)\n");
     printf("  --tls-key <pem>         TLS server private key PEM (env: BINARIC_TLS_KEY)\n");
@@ -4822,11 +4824,13 @@ static void binaric_print_cli_help(const char *prog, int has_args_cap, const cha
         printf("  --binaric-end           Stop parsing host options without forwarding this flag\n");
         printf("  --binaric-help          Show this host option help and exit\n");
         printf("  (-h, --help and unknown --flags are forwarded to the program via (cap args);\n");
+        printf("   host option parsing stops at the first non-host argument;\n");
         printf("   -- stops parsing host options and forwards -- and remaining args verbatim)\n");
     } else {
         printf("  --binaric-end           Stop parsing host options; pass remaining args verbatim\n");
         printf("  -h, --help, --binaric-help\n");
         printf("                          Show this help and exit\n");
+        printf("  (host option parsing stops at the first non-host argument)\n");
     }
 }
 
@@ -5055,6 +5059,9 @@ int binaric_parse_cli(
                 );
                 goto cli_err;
             }
+            /* First non-host argument ends the host-option prefix. Later argv
+             * entries are program arguments even when they look like host flags. */
+            end_of_opts = 1;
         }
         if (!binaric_push_pos_arg(&pos_argv, &pos_argc, &pos_cap, arg)) {
             goto cli_oom;

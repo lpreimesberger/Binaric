@@ -2,8 +2,8 @@ use crate::fastpath::{lookup_fastpath, matches_fastpath_sig, FastPathEntry, Fast
 use crate::hash::CommittedProgram;
 use crate::interp::{InterpError, SubgraphResolver};
 use crate::ir::{
-    BedrockId, EffectMask, KeyAlg, Lit, NodeId, NodeKind, PrimOp, Program, RegionId, ResourceId,
-    SrcPort, SubgraphHash, TotalClose, Type,
+    BedrockId, ChanTypedOp, EffectMask, KeyAlg, Lit, NodeId, NodeKind, PrimOp, Program, RegionId,
+    ResourceId, SrcPort, SubgraphHash, TotalClose, Type,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -1702,6 +1702,35 @@ fn lower_region(
                     let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
                     vec![cap_reg, sum_reg]
                 }
+                BedrockId::NetPing | BedrockId::NetScopedPing => {
+                    let cfn = if *bedrock == BedrockId::NetPing {
+                        "binaric_net_ping"
+                    } else {
+                        "binaric_net_scoped_ping"
+                    };
+                    if inputs.len() != 3 {
+                        return Err(InterpError::RuntimeError(format!(
+                            "{} expected 3 inputs, got {}",
+                            bedrock.name(),
+                            inputs.len()
+                        ))
+                        .into());
+                    }
+                    let cap_reg = format!("%n{id}_0");
+                    let ok_reg = format!("%n{id}_1");
+                    let rtt_reg = format!("%n{id}_2");
+                    let err_reg = format!("%n{id}_3");
+                    let _ = writeln!(
+                        out,
+                        "  {cap_reg} = call i64 @{cfn}(i64 {}, ptr {}, i64 {}, ptr %bx{id}_ok, ptr %bx{id}_rtt, ptr %bx{id}_err)",
+                        inputs[0], inputs[1], inputs[2]
+                    );
+                    let _ = writeln!(out, "  %bx{id}_oraw = load i64, ptr %bx{id}_ok");
+                    let _ = writeln!(out, "  {ok_reg} = icmp ne i64 %bx{id}_oraw, 0");
+                    let _ = writeln!(out, "  {rtt_reg} = load i64, ptr %bx{id}_rtt");
+                    let _ = writeln!(out, "  {err_reg} = load i64, ptr %bx{id}_err");
+                    vec![cap_reg, ok_reg, rtt_reg, err_reg]
+                }
                 BedrockId::NetAccept => {
                     if inputs.len() != 1 {
                         return Err(InterpError::RuntimeError(format!(
@@ -2584,10 +2613,16 @@ fn lower_region(
                     let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %bx{id}_sum");
                     vec![cap_reg, sum_reg]
                 }
-                BedrockId::ChanSend => {
+                BedrockId::ChanSend | BedrockId::ChanSendWait => {
+                    let cfn = if *bedrock == BedrockId::ChanSendWait {
+                        "binaric_chan_send_wait"
+                    } else {
+                        "binaric_chan_send"
+                    };
                     if inputs.len() != 2 {
                         return Err(InterpError::RuntimeError(format!(
-                            "ChanSend expected 2 inputs, got {}",
+                            "{} expected 2 inputs, got {}",
+                            bedrock.name(),
                             inputs.len()
                         ))
                         .into());
@@ -2598,7 +2633,7 @@ fn lower_region(
                     let ok_raw = format!("%bx{id}_oraw");
                     let _ = writeln!(
                         out,
-                        "  {cap_reg} = call i64 @binaric_chan_send(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
+                        "  {cap_reg} = call i64 @{cfn}(i64 {}, ptr {}, ptr %bx{id}_ok, ptr %bx{id}_val)",
                         inputs[0], inputs[1]
                     );
                     let _ = writeln!(out, "  {ok_raw} = load i64, ptr %bx{id}_ok");
@@ -2859,6 +2894,8 @@ fn lower_region(
 
                     let a_head = format!("%t{id}_ah");
                     let b_head = format!("%t{id}_bh");
+                    let a_cap = format!("%t{id}_ac");
+                    let b_cap = format!("%t{id}_bc");
                     let _ = writeln!(
                         out,
                         "  {a_head} = getelementptr inbounds %BinaricArena, ptr %t{id}_arena_a, i32 0, i32 0"
@@ -2866,9 +2903,19 @@ fn lower_region(
                     let _ = writeln!(out, "  store ptr null, ptr {a_head}");
                     let _ = writeln!(
                         out,
+                        "  {a_cap} = getelementptr inbounds %BinaricArena, ptr %t{id}_arena_a, i32 0, i32 1"
+                    );
+                    let _ = writeln!(out, "  store i64 0, ptr {a_cap}");
+                    let _ = writeln!(
+                        out,
                         "  {b_head} = getelementptr inbounds %BinaricArena, ptr %t{id}_arena_b, i32 0, i32 0"
                     );
                     let _ = writeln!(out, "  store ptr null, ptr {b_head}");
+                    let _ = writeln!(
+                        out,
+                        "  {b_cap} = getelementptr inbounds %BinaricArena, ptr %t{id}_arena_b, i32 0, i32 1"
+                    );
+                    let _ = writeln!(out, "  store i64 0, ptr {b_cap}");
                     let _ = writeln!(out, "  store ptr %t{id}_arena_a, ptr %t{id}_cur");
                     let _ = writeln!(out, "  store ptr %t{id}_arena_b, ptr %t{id}_nxt");
                     let _ = writeln!(
@@ -3180,8 +3227,8 @@ fn lower_region(
                 let _ = writeln!(out, "  {sum_reg} = load ptr, ptr %sp{id}_sum");
                 vec![cap_reg, sum_reg]
             }
-            NodeKind::ChanTyped { .. } => {
-                return Err(refused_native(&node.kind));
+            NodeKind::ChanTyped { op, msg_ty } => {
+                lower_chan_typed(id, *op, msg_ty, &inputs, helpers, out)?
             }
             // SSA aliases; nodes are emitted in topological order, which is the ordering.
             NodeKind::Seq { .. } => inputs.clone(),
@@ -3396,10 +3443,24 @@ fn lower_function(
                 | BedrockId::ConnShutdown
                 | BedrockId::TlsWrite
                 | BedrockId::ChanSend
+                | BedrockId::ChanSendWait
                 | BedrockId::UdpSend,
             ) => {
                 let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
                 let _ = writeln!(out, "  %bx{id}_val = alloca i64");
+            }
+            NodeKind::BedrockCall(BedrockId::NetPing | BedrockId::NetScopedPing) => {
+                let _ = writeln!(out, "  %bx{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_rtt = alloca i64");
+                let _ = writeln!(out, "  %bx{id}_err = alloca i64");
+            }
+            NodeKind::ChanTyped { .. } => {
+                let _ = writeln!(out, "  %ct{id}_ok = alloca i64");
+                let _ = writeln!(out, "  %ct{id}_err = alloca i64");
+                let _ = writeln!(out, "  %ct{id}_val = alloca i64");
+                let _ = writeln!(out, "  %ct{id}_sum = alloca ptr");
+                let _ = writeln!(out, "  %ct{id}_arena = alloca %BinaricArena");
+                let _ = writeln!(out, "  %ct{id}_msg = alloca %BinaricArena");
             }
             NodeKind::Spawn { arg_types, .. } => {
                 let _ = writeln!(out, "  %sp{id}_sum = alloca ptr");
@@ -3785,6 +3846,9 @@ struct SpawnHelpers {
     clone_defs: Vec<String>,
     reclaim_sums: BTreeMap<Type, usize>,
     reclaim_defs: Vec<String>,
+    chan_clones: BTreeMap<Type, usize>,
+    chan_reclaims: BTreeMap<Type, usize>,
+    chan_defaults: BTreeMap<Type, usize>,
 }
 
 impl SpawnHelpers {
@@ -4129,6 +4193,488 @@ fn emit_spawn_trampoline_fn(
     ir
 }
 
+fn pack_i64(out: &mut String, id: u32, tag: &str, ty: &Type, val: &str) -> String {
+    match ty {
+        Type::I64 | Type::Cap(_) => val.to_string(),
+        Type::Bool => {
+            let r = format!("%ct{id}_{tag}_z");
+            let _ = writeln!(out, "  {r} = zext i1 {val} to i64");
+            r
+        }
+        _ => {
+            let r = format!("%ct{id}_{tag}_p");
+            let _ = writeln!(out, "  {r} = ptrtoint ptr {val} to i64");
+            r
+        }
+    }
+}
+
+fn unpack_val(out: &mut String, id: u32, tag: &str, ty: &Type, raw: &str) -> String {
+    match ty {
+        Type::I64 | Type::Cap(_) => raw.to_string(),
+        Type::Bool => {
+            let r = format!("%ct{id}_{tag}_b");
+            let _ = writeln!(out, "  {r} = icmp ne i64 {raw}, 0");
+            r
+        }
+        _ => {
+            let r = format!("%ct{id}_{tag}_u");
+            let _ = writeln!(out, "  {r} = inttoptr i64 {raw} to ptr");
+            r
+        }
+    }
+}
+
+impl SpawnHelpers {
+    fn ensure_chan_clone(&mut self, ty: &Type) -> usize {
+        if let Some(&id) = self.chan_clones.get(ty) {
+            return id;
+        }
+        let id = self.chan_clones.len();
+        self.chan_clones.insert(ty.clone(), id);
+        let mut ir = String::new();
+        let _ = writeln!(ir, "define i64 @binaric_chan_clone_{id}(i64 %val) {{");
+        let _ = writeln!(ir, "entry:");
+        let cloned = match ty {
+            Type::Str => {
+                let _ = writeln!(ir, "  %p = inttoptr i64 %val to ptr");
+                let _ = writeln!(ir, "  %c = call ptr @binaric_clone_str(ptr %p)");
+                "%c".to_string()
+            }
+            Type::Bytes | Type::Buf => {
+                let _ = writeln!(ir, "  %p = inttoptr i64 %val to ptr");
+                let _ = writeln!(ir, "  %c = call ptr @binaric_clone_bytes(ptr %p)");
+                "%c".to_string()
+            }
+            Type::Sum(_) => {
+                let sid = self.ensure_clone_sum(ty);
+                let _ = writeln!(ir, "  %p = inttoptr i64 %val to ptr");
+                let _ = writeln!(ir, "  %c = call ptr @binaric_clone_sum_{sid}(ptr %p)");
+                "%c".to_string()
+            }
+            _ => "%val".to_string(),
+        };
+        if cloned == "%val" {
+            let _ = writeln!(ir, "  ret i64 %val");
+        } else {
+            let _ = writeln!(ir, "  %r = ptrtoint ptr {cloned} to i64");
+            let _ = writeln!(ir, "  ret i64 %r");
+        }
+        let _ = writeln!(ir, "}}");
+        self.clone_defs.push(ir);
+        id
+    }
+
+    fn ensure_chan_reclaim(&mut self, ty: &Type) -> usize {
+        if let Some(&id) = self.chan_reclaims.get(ty) {
+            return id;
+        }
+        let id = self.chan_reclaims.len();
+        self.chan_reclaims.insert(ty.clone(), id);
+        let mut ir = String::new();
+        let _ = writeln!(
+            ir,
+            "define void @binaric_chan_reclaim_{id}(i64 %val, ptr %reclaim) {{"
+        );
+        let _ = writeln!(ir, "entry:");
+        match ty {
+            Type::Cap(r) => {
+                let code = res_code(r.clone());
+                let _ = writeln!(
+                    ir,
+                    "  call void @binaric_reclaim_push(ptr %reclaim, i64 {code}, i64 %val)"
+                );
+            }
+            Type::Sum(_) => {
+                let sid = self.ensure_reclaim_sum(ty);
+                let _ = writeln!(ir, "  %p = inttoptr i64 %val to ptr");
+                let _ = writeln!(
+                    ir,
+                    "  call void @binaric_reclaim_sum_{sid}(ptr %p, ptr %reclaim)"
+                );
+            }
+            _ => {}
+        }
+        let _ = writeln!(ir, "  ret void");
+        let _ = writeln!(ir, "}}");
+        self.reclaim_defs.push(ir);
+        id
+    }
+
+    fn ensure_default_sum(&mut self, ty: &Type) -> usize {
+        if let Some(&id) = self.chan_defaults.get(ty) {
+            return id;
+        }
+        let Type::Sum(variants) = ty else {
+            unreachable!("default sum");
+        };
+        let id = self.chan_defaults.len();
+        self.chan_defaults.insert(ty.clone(), id);
+        let fields = variants.first().cloned().unwrap_or_default();
+        let mut nested = Vec::new();
+        for f in &fields {
+            if matches!(f, Type::Sum(_)) {
+                nested.push((f.clone(), self.ensure_default_sum(f)));
+            }
+        }
+        let mut ir = String::new();
+        let _ = writeln!(ir, "define ptr @binaric_default_sum_{id}() {{");
+        let _ = writeln!(ir, "entry:");
+        let _ = writeln!(
+            ir,
+            "  %s = call ptr @binaric_sum_alloc(i64 0, i64 {})",
+            fields.len()
+        );
+        if !fields.is_empty() {
+            let _ = writeln!(
+                ir,
+                "  %fp = getelementptr inbounds %BinaricSum, ptr %s, i32 0, i32 1"
+            );
+            let _ = writeln!(ir, "  %f = load ptr, ptr %fp");
+            for (i, f) in fields.iter().enumerate() {
+                let slot = format!("%d{i}");
+                let _ = writeln!(ir, "  {slot} = getelementptr inbounds i64, ptr %f, i64 {i}");
+                match f {
+                    Type::Str | Type::Bytes | Type::Buf => {
+                        let _ = writeln!(ir, "  %e{i} = call ptr @binaric_empty_bytes()");
+                        let _ = writeln!(ir, "  %ei{i} = ptrtoint ptr %e{i} to i64");
+                        let _ = writeln!(ir, "  store i64 %ei{i}, ptr {slot}");
+                    }
+                    Type::Sum(_) => {
+                        let did = nested
+                            .iter()
+                            .find(|(t, _)| t == f)
+                            .map(|(_, n)| *n)
+                            .unwrap();
+                        let _ = writeln!(ir, "  %n{i} = call ptr @binaric_default_sum_{did}()");
+                        let _ = writeln!(ir, "  %ni{i} = ptrtoint ptr %n{i} to i64");
+                        let _ = writeln!(ir, "  store i64 %ni{i}, ptr {slot}");
+                    }
+                    _ => {
+                        let _ = writeln!(ir, "  store i64 0, ptr {slot}");
+                    }
+                }
+            }
+        }
+        let _ = writeln!(ir, "  ret ptr %s");
+        let _ = writeln!(ir, "}}");
+        self.clone_defs.push(ir);
+        id
+    }
+}
+
+fn lower_chan_typed(
+    id: u32,
+    op: ChanTypedOp,
+    msg_ty: &Type,
+    inputs: &[String],
+    helpers: &mut SpawnHelpers,
+    out: &mut String,
+) -> Result<Vec<String>, LlvmError> {
+    let linear = msg_ty.is_linear();
+    match op {
+        ChanTypedOp::ChanNewT => {
+            let drop = if has_cap(msg_ty) {
+                let rid = helpers.ensure_chan_reclaim(msg_ty);
+                format!("@binaric_chan_reclaim_{rid}")
+            } else {
+                "null".to_string()
+            };
+            let _ = writeln!(
+                out,
+                "  %n{id}_0 = call i64 @binaric_chan_new_t(i64 {}, ptr {drop}, ptr %ct{id}_sum)",
+                inputs[0]
+            );
+            let _ = writeln!(out, "  %n{id}_1 = load ptr, ptr %ct{id}_sum");
+            Ok(vec![format!("%n{id}_0"), format!("%n{id}_1")])
+        }
+        ChanTypedOp::TxDupT | ChanTypedOp::RxDupT => {
+            let cfn = if op == ChanTypedOp::TxDupT {
+                "binaric_tx_dup"
+            } else {
+                "binaric_rx_dup"
+            };
+            let _ = writeln!(
+                out,
+                "  %n{id}_0 = call i64 @{cfn}(i64 {}, ptr %ct{id}_sum)",
+                inputs[0]
+            );
+            let _ = writeln!(out, "  %n{id}_1 = load ptr, ptr %ct{id}_sum");
+            Ok(vec![format!("%n{id}_0"), format!("%n{id}_1")])
+        }
+        ChanTypedOp::TxCloseT | ChanTypedOp::RxCloseT => {
+            let code = if op == ChanTypedOp::TxCloseT { 26 } else { 27 };
+            let _ = writeln!(
+                out,
+                "  %n{id}_0 = call ptr @binaric_cap_close(i64 {code}, i64 {})",
+                inputs[0]
+            );
+            Ok(vec![format!("%n{id}_0")])
+        }
+        ChanTypedOp::TxCloseTotalT | ChanTypedOp::RxCloseTotalT => {
+            let code = if op == ChanTypedOp::TxCloseTotalT {
+                26
+            } else {
+                27
+            };
+            let _ = writeln!(
+                out,
+                "  %ct{id}_cerr = call i64 @binaric_cap_close_total(i64 {code}, i64 {})",
+                inputs[0]
+            );
+            let _ = writeln!(out, "  %n{id}_0 = icmp eq i64 %ct{id}_cerr, 0");
+            let _ = writeln!(out, "  %n{id}_1 = add i64 %ct{id}_cerr, 0");
+            Ok(vec![format!("%n{id}_0"), format!("%n{id}_1")])
+        }
+        ChanTypedOp::ChanSendT | ChanTypedOp::ChanSendWaitT => {
+            let wait = if op == ChanTypedOp::ChanSendWaitT {
+                1
+            } else {
+                0
+            };
+            let packed = pack_i64(out, id, "sv", msg_ty, &inputs[1]);
+            let deep = needs_deep_clone(msg_ty);
+            let (send_val, arena, accounted) = if deep {
+                let cid = helpers.ensure_chan_clone(msg_ty);
+                // `arena_enter` clears `min_cap`; set the 256-byte chunk size afterwards.
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_prev = call ptr @binaric_arena_enter(ptr %ct{id}_msg)"
+                );
+                let _ = writeln!(
+                    out,
+                    "  call void @binaric_arena_set_min_cap(ptr %ct{id}_msg, i64 256)"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_cloned = call i64 @binaric_chan_clone_{cid}(i64 {packed})"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_acct = call i64 @binaric_arena_used_bytes(ptr %ct{id}_msg)"
+                );
+                let _ = writeln!(out, "  call void @binaric_arena_switch(ptr %ct{id}_prev)");
+                (
+                    format!("%ct{id}_cloned"),
+                    format!("%ct{id}_msg"),
+                    format!("%ct{id}_acct"),
+                )
+            } else {
+                let n = if matches!(msg_ty, Type::Bool) { 1 } else { 8 };
+                (packed, "null".to_string(), n.to_string())
+            };
+            let _ = writeln!(
+                out,
+                "  %n{id}_0 = call i64 @binaric_chan_send_typed(i64 {}, i64 {send_val}, ptr {arena}, i64 {accounted}, i64 {wait}, ptr %ct{id}_ok, ptr %ct{id}_err)",
+                inputs[0]
+            );
+            let _ = writeln!(out, "  %ct{id}_okv = load i64, ptr %ct{id}_ok");
+            let _ = writeln!(out, "  %ct{id}_errv = load i64, ptr %ct{id}_err");
+            if deep {
+                let _ = writeln!(out, "  %ct{id}_fail = icmp eq i64 %ct{id}_okv, 0");
+                let fail = format!("Lct{id}_fail");
+                let done = format!("Lct{id}_sdone");
+                let _ = writeln!(out, "  br i1 %ct{id}_fail, label %{fail}, label %{done}");
+                let _ = writeln!(out, "{fail}:");
+                let _ = writeln!(out, "  call void @binaric_arena_destroy(ptr %ct{id}_msg)");
+                let _ = writeln!(out, "  br label %{done}");
+                let _ = writeln!(out, "{done}:");
+            }
+            if linear {
+                let _ = writeln!(out, "  %ct{id}_sok = icmp ne i64 %ct{id}_okv, 0");
+                let ok_l = format!("Lct{id}_sok");
+                let bad_l = format!("Lct{id}_sbad");
+                let end_l = format!("Lct{id}_send");
+                let _ = writeln!(out, "  br i1 %ct{id}_sok, label %{ok_l}, label %{bad_l}");
+                let _ = writeln!(out, "{ok_l}:");
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_oksum = call ptr @binaric_sum_alloc(i64 0, i64 0)"
+                );
+                let _ = writeln!(out, "  br label %{end_l}");
+                let _ = writeln!(out, "{bad_l}:");
+                let nfields = 2;
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_badsum = call ptr @binaric_sum_alloc(i64 1, i64 {nfields})"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_bfp = getelementptr inbounds %BinaricSum, ptr %ct{id}_badsum, i32 0, i32 1"
+                );
+                let _ = writeln!(out, "  %ct{id}_bf = load ptr, ptr %ct{id}_bfp");
+                let orig = pack_i64(out, id, "orig", msg_ty, &inputs[1]);
+                let _ = writeln!(out, "  store i64 {orig}, ptr %ct{id}_bf");
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_ef = getelementptr inbounds i64, ptr %ct{id}_bf, i64 1"
+                );
+                let _ = writeln!(out, "  store i64 %ct{id}_errv, ptr %ct{id}_ef");
+                let _ = writeln!(out, "  br label %{end_l}");
+                let _ = writeln!(out, "{end_l}:");
+                let _ = writeln!(
+                    out,
+                    "  %n{id}_1 = phi ptr [ %ct{id}_oksum, %{ok_l} ], [ %ct{id}_badsum, %{bad_l} ]"
+                );
+                Ok(vec![format!("%n{id}_0"), format!("%n{id}_1")])
+            } else {
+                let _ = writeln!(out, "  %n{id}_1 = icmp ne i64 %ct{id}_okv, 0");
+                let _ = writeln!(out, "  %n{id}_2 = add i64 %ct{id}_errv, 0");
+                Ok(vec![
+                    format!("%n{id}_0"),
+                    format!("%n{id}_1"),
+                    format!("%n{id}_2"),
+                ])
+            }
+        }
+        ChanTypedOp::ChanRecvT | ChanTypedOp::ChanTryRecvT => {
+            let try_only = if op == ChanTypedOp::ChanTryRecvT {
+                1
+            } else {
+                0
+            };
+            let _ = writeln!(
+                out,
+                "  %n{id}_0 = call i64 @binaric_chan_recv_typed(i64 {}, i64 {try_only}, ptr %ct{id}_val, ptr %ct{id}_arena, ptr %ct{id}_ok, ptr %ct{id}_err)",
+                inputs[0]
+            );
+            let _ = writeln!(out, "  %ct{id}_okv = load i64, ptr %ct{id}_ok");
+            let _ = writeln!(out, "  %ct{id}_errv = load i64, ptr %ct{id}_err");
+            let _ = writeln!(out, "  %ct{id}_raw = load i64, ptr %ct{id}_val");
+            let deep = needs_deep_clone(msg_ty);
+            let got = if deep {
+                let cid = helpers.ensure_chan_clone(msg_ty);
+                let _ = writeln!(out, "  %ct{id}_rok = icmp ne i64 %ct{id}_okv, 0");
+                let yes = format!("Lct{id}_ryes");
+                let no = format!("Lct{id}_rno");
+                let end = format!("Lct{id}_rend");
+                let _ = writeln!(out, "  br i1 %ct{id}_rok, label %{yes}, label %{no}");
+                let _ = writeln!(out, "{yes}:");
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_rcl = call i64 @binaric_chan_clone_{cid}(i64 %ct{id}_raw)"
+                );
+                let _ = writeln!(out, "  call void @binaric_arena_destroy(ptr %ct{id}_arena)");
+                let _ = writeln!(out, "  br label %{end}");
+                let _ = writeln!(out, "{no}:");
+                let _ = writeln!(out, "  br label %{end}");
+                let _ = writeln!(out, "{end}:");
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_got = phi i64 [ %ct{id}_rcl, %{yes} ], [ 0, %{no} ]"
+                );
+                format!("%ct{id}_got")
+            } else {
+                format!("%ct{id}_raw")
+            };
+            if linear {
+                let _ = writeln!(out, "  %ct{id}_lok = icmp ne i64 %ct{id}_okv, 0");
+                let yes = format!("Lct{id}_lyes");
+                let no = format!("Lct{id}_lno");
+                let end = format!("Lct{id}_lend");
+                let _ = writeln!(out, "  br i1 %ct{id}_lok, label %{yes}, label %{no}");
+                let _ = writeln!(out, "{yes}:");
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_lsum = call ptr @binaric_sum_alloc(i64 0, i64 1)"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_lfp = getelementptr inbounds %BinaricSum, ptr %ct{id}_lsum, i32 0, i32 1"
+                );
+                let _ = writeln!(out, "  %ct{id}_lf = load ptr, ptr %ct{id}_lfp");
+                let _ = writeln!(out, "  store i64 {got}, ptr %ct{id}_lf");
+                let _ = writeln!(out, "  br label %{end}");
+                let _ = writeln!(out, "{no}:");
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_esum = call ptr @binaric_sum_alloc(i64 1, i64 1)"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %ct{id}_efp = getelementptr inbounds %BinaricSum, ptr %ct{id}_esum, i32 0, i32 1"
+                );
+                let _ = writeln!(out, "  %ct{id}_ef = load ptr, ptr %ct{id}_efp");
+                let _ = writeln!(out, "  store i64 %ct{id}_errv, ptr %ct{id}_ef");
+                let _ = writeln!(out, "  br label %{end}");
+                let _ = writeln!(out, "{end}:");
+                let _ = writeln!(
+                    out,
+                    "  %n{id}_1 = phi ptr [ %ct{id}_lsum, %{yes} ], [ %ct{id}_esum, %{no} ]"
+                );
+                Ok(vec![format!("%n{id}_0"), format!("%n{id}_1")])
+            } else {
+                let _ = writeln!(out, "  %n{id}_1 = icmp ne i64 %ct{id}_okv, 0");
+                let value = if matches!(msg_ty, Type::Sum(_)) {
+                    let did = helpers.ensure_default_sum(msg_ty);
+                    let _ = writeln!(out, "  %ct{id}_cok = icmp ne i64 %ct{id}_okv, 0");
+                    let yes = format!("Lct{id}_cyes");
+                    let no = format!("Lct{id}_cno");
+                    let end = format!("Lct{id}_cend");
+                    let _ = writeln!(out, "  br i1 %ct{id}_cok, label %{yes}, label %{no}");
+                    let _ = writeln!(out, "{yes}:");
+                    let okp = unpack_val(out, id, "oksum", msg_ty, &got);
+                    let _ = writeln!(out, "  br label %{end}");
+                    let _ = writeln!(out, "{no}:");
+                    let _ = writeln!(out, "  %ct{id}_def = call ptr @binaric_default_sum_{did}()");
+                    let _ = writeln!(out, "  br label %{end}");
+                    let _ = writeln!(out, "{end}:");
+                    let _ = writeln!(
+                        out,
+                        "  %n{id}_2 = phi ptr [ {okp}, %{yes} ], [ %ct{id}_def, %{no} ]"
+                    );
+                    format!("%n{id}_2")
+                } else if deep {
+                    // Failed str/bytes/buf: a non-null empty value, never a null pointer.
+                    let _ = writeln!(out, "  %ct{id}_cok = icmp ne i64 %ct{id}_okv, 0");
+                    let yes = format!("Lct{id}_cyes");
+                    let no = format!("Lct{id}_cno");
+                    let end = format!("Lct{id}_cend");
+                    let _ = writeln!(out, "  br i1 %ct{id}_cok, label %{yes}, label %{no}");
+                    let _ = writeln!(out, "{yes}:");
+                    let okp = unpack_val(out, id, "okb", msg_ty, &got);
+                    let _ = writeln!(out, "  br label %{end}");
+                    let _ = writeln!(out, "{no}:");
+                    let _ = writeln!(out, "  %ct{id}_emp = call ptr @binaric_empty_bytes()");
+                    let _ = writeln!(out, "  br label %{end}");
+                    let _ = writeln!(out, "{end}:");
+                    let _ = writeln!(
+                        out,
+                        "  %n{id}_2 = phi ptr [ {okp}, %{yes} ], [ %ct{id}_emp, %{no} ]"
+                    );
+                    format!("%n{id}_2")
+                } else {
+                    let v = unpack_val(out, id, "rv", msg_ty, &got);
+                    let _ = writeln!(
+                        out,
+                        "  %n{id}_2 = {}",
+                        match msg_ty {
+                            Type::Bool => format!("and i1 {v}, true"),
+                            Type::I64 | Type::Cap(_) => format!("add i64 {v}, 0"),
+                            _ => format!("bitcast ptr {v} to ptr"),
+                        }
+                    );
+                    format!("%n{id}_2")
+                };
+                let _ = writeln!(out, "  %n{id}_3 = add i64 %ct{id}_errv, 0");
+                Ok(vec![
+                    format!("%n{id}_0"),
+                    format!("%n{id}_1"),
+                    value,
+                    format!("%n{id}_3"),
+                ])
+            }
+        }
+        ChanTypedOp::ChanSendAfterT { .. }
+        | ChanTypedOp::GpioWatchT { .. }
+        | ChanTypedOp::TouchWatchT { .. }
+        | ChanTypedOp::StdinWatchT { .. } => Err(LlvmError::Unsupported(format!(
+            "{} has no native lowering",
+            op.name()
+        ))),
+    }
+}
+
 fn matched_fastpath(
     hash: SubgraphHash,
     prog: &Program,
@@ -4156,10 +4702,28 @@ fn native_node_refusal(kind: &NodeKind) -> Option<String> {
             "par (structured fork-join) has no native lowering; use the interpreter or BIRC"
                 .to_string(),
         ),
-        NodeKind::ChanTyped { op, .. } => Some(format!(
-            "{} (typed channels and event sources) has no native lowering; use the Bytes channel ops, the interpreter or BIRC",
-            op.name()
-        )),
+        NodeKind::ChanTyped { op, msg_ty } => {
+            let event = matches!(
+                op,
+                ChanTypedOp::ChanSendAfterT { .. }
+                    | ChanTypedOp::GpioWatchT { .. }
+                    | ChanTypedOp::TouchWatchT { .. }
+                    | ChanTypedOp::StdinWatchT { .. }
+            );
+            if event {
+                Some(format!(
+                    "{} (event sources) has no native lowering; use the interpreter or BIRC",
+                    op.name()
+                ))
+            } else {
+                native_type_refusal(msg_ty).map(|why| {
+                    format!(
+                        "{} cannot carry a message native code refuses: {why}",
+                        op.name()
+                    )
+                })
+            }
+        }
         NodeKind::PeriphCall { op, param } => Some(format!(
             "hardware contract {}({param}) has no native host target; use BIRC/embed",
             op.name()
@@ -4264,7 +4828,7 @@ fn native_type_refusal(ty: &Type) -> Option<String> {
         ResourceId::Clipboard => ("clipboard", UI_HINT),
         ResourceId::Trust => ("trust", UI_HINT),
         ResourceId::TxOf(_) | ResourceId::RxOf(_) => ("carrying channels", USE_OTHER_ENGINE),
-        ResourceId::TxT(_) | ResourceId::RxT(_) => ("typed channels", USE_OTHER_ENGINE),
+        ResourceId::TxT(t) | ResourceId::RxT(t) => return native_type_refusal(t),
         ResourceId::Env | ResourceId::Proc | ResourceId::Child => {
             ("environment and processes", USE_OTHER_ENGINE)
         }
@@ -4518,7 +5082,7 @@ pub fn emit_llvm_module_with_options(
     let mut ir_text = String::new();
     let _ = writeln!(ir_text, "%BinaricBytes = type {{ i64, ptr }}");
     let _ = writeln!(ir_text, "%BinaricSum = type {{ i64, ptr }}");
-    let _ = writeln!(ir_text, "%BinaricArena = type {{ ptr }}");
+    let _ = writeln!(ir_text, "%BinaricArena = type {{ ptr, i64 }}");
     let _ = writeln!(ir_text);
     let _ = writeln!(ir_text, "declare i64 @binaric_stdout_write(i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_kv_get(i64, ptr, ptr)");
@@ -4706,6 +5270,30 @@ pub fn emit_llvm_module_with_options(
         "declare i64 @binaric_udp_recv(i64, ptr, i64, i64, i64, ptr, ptr, ptr, ptr, ptr)"
     );
     let _ = writeln!(ir_text, "declare i64 @binaric_chan_new(i64, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_chan_send_wait(i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(ir_text, "declare i64 @binaric_chan_new_t(i64, ptr, ptr)");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_chan_send_typed(i64, i64, ptr, i64, i64, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_chan_recv_typed(i64, i64, ptr, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(ir_text, "declare i64 @binaric_arena_used_bytes(ptr)");
+    let _ = writeln!(ir_text, "declare void @binaric_arena_set_min_cap(ptr, i64)");
+    let _ = writeln!(ir_text, "declare ptr @binaric_empty_bytes()");
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_ping(i64, ptr, i64, ptr, ptr, ptr)"
+    );
+    let _ = writeln!(
+        ir_text,
+        "declare i64 @binaric_net_scoped_ping(i64, ptr, i64, ptr, ptr, ptr)"
+    );
     let _ = writeln!(ir_text, "declare i64 @binaric_tx_dup(i64, ptr)");
     let _ = writeln!(ir_text, "declare i64 @binaric_rx_dup(i64, ptr)");
     let _ = writeln!(
@@ -4999,10 +5587,10 @@ fn res_code(r: ResourceId) -> i32 {
         // Unreachable in practice: emission rejects carrying-channel caps up front.
         ResourceId::TxOf(c) => 2000 + c.index() as i32,
         ResourceId::RxOf(c) => 2100 + c.index() as i32,
-        // Unreachable in practice: typed channels are refused before native codegen.
-        ResourceId::TxT(_) | ResourceId::RxT(_) => {
-            unreachable!("typed channels are refused before native codegen")
-        }
+        // Typed ends share the bytes-channel resource codes: the checker keeps the
+        // families apart, and close / reclaim already handle TX and RX.
+        ResourceId::TxT(_) => 26,
+        ResourceId::RxT(_) => 27,
     }
 }
 
@@ -5628,6 +6216,7 @@ fn native_link_args(crypto: bool, mingw: bool) -> Vec<&'static str> {
             "-Wl,/STACK:8388608"
         },
         "-lws2_32",
+        "-liphlpapi",
     ];
     if crypto {
         // What `rustc --print native-static-libs` lists for the crate.

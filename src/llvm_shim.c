@@ -50,9 +50,10 @@ typedef struct BinaricArenaChunk {
 
 typedef struct {
     BinaricArenaChunk *head;
+    size_t min_cap; /* 0 means BINARIC_ARENA_CHUNK_CAP */
 } BinaricArena;
 
-static BinaricArena g_main_arena = { NULL };
+static BinaricArena g_main_arena = { NULL, 0u };
 static pthread_key_t g_arena_key;
 static int g_arena_key_ready = 0;
 
@@ -86,7 +87,8 @@ static void *binaric_arena_alloc(size_t size) {
     size_t aligned = (size + 7u) & ~(size_t)7u;
     if (aligned == 0u) { aligned = 8u; }
     if (!arena->head || aligned > arena->head->cap - arena->head->used) {
-        size_t cap = aligned > BINARIC_ARENA_CHUNK_CAP ? aligned : BINARIC_ARENA_CHUNK_CAP;
+        size_t base = arena->min_cap == 0u ? BINARIC_ARENA_CHUNK_CAP : arena->min_cap;
+        size_t cap = aligned > base ? aligned : base;
         BinaricArenaChunk *chunk = (BinaricArenaChunk *)malloc(sizeof(BinaricArenaChunk) + cap);
         if (!chunk) { return NULL; }
         chunk->next = arena->head;
@@ -102,6 +104,8 @@ static void *binaric_arena_alloc(size_t size) {
 static void binaric_arena_free_all(void) {
     binaric_arena_release_chunks(&g_main_arena);
 }
+
+const BinaricBytes *binaric_empty_bytes(void) { return &g_empty_bytes; }
 
 const BinaricBytes *binaric_clone_bytes(const BinaricBytes *b) {
     if (!b || b->len <= 0 || !b->data) { return &g_empty_bytes; }
@@ -128,8 +132,19 @@ const BinaricBytes *binaric_clone_str(const BinaricBytes *s) {
  * in the scratch arena -- read-only outer values are left untouched). */
 
 BinaricArena *binaric_arena_enter(BinaricArena *slot) {
-    if (slot) { slot->head = NULL; }
+    if (slot) { slot->head = NULL; slot->min_cap = 0u; }
     return binaric_arena_swap(slot);
+}
+
+int64_t binaric_arena_used_bytes(const BinaricArena *a) {
+    int64_t n = 0;
+    if (!a) { return 0; }
+    for (const BinaricArenaChunk *c = a->head; c; c = c->next) { n += (int64_t)c->used; }
+    return n;
+}
+
+void binaric_arena_set_min_cap(BinaricArena *a, int64_t cap) {
+    if (a) { a->min_cap = cap > 0 ? (size_t)cap : 0u; }
 }
 
 void binaric_arena_switch(BinaricArena *arena) {
@@ -339,10 +354,16 @@ struct binaric_open_how {
     uint64_t resolve;
 };
 
+typedef struct BinaricReclaimList BinaricReclaimList;
+typedef void (*BinaricChanDropFn)(uint64_t val, BinaricReclaimList *reclaim);
+
 typedef struct BinaricChanMsg {
     struct BinaricChanMsg *next;
     uint8_t *data;
     size_t len;
+    int is_typed;
+    uint64_t val;
+    BinaricArena msg_arena;
 } BinaricChanMsg;
 
 typedef struct BinaricChan {
@@ -350,6 +371,7 @@ typedef struct BinaricChan {
     int refs;
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    pthread_cond_t send_cv;
     BinaricChanMsg *head;
     BinaricChanMsg *tail;
     size_t q_len;
@@ -359,7 +381,12 @@ typedef struct BinaricChan {
     size_t live_tx;
     size_t live_rx;
     size_t waiting;
+    size_t send_waiting;
+    BinaricChanDropFn drop_fn;
 } BinaricChan;
+
+#define BINARIC_RECV_KEY(id) ((id) << 1)
+#define BINARIC_SEND_KEY(id) (((id) << 1) | 1u)
 
 typedef struct {
     uint64_t chan_id;
@@ -412,11 +439,19 @@ static size_t binaric_env_size(const char *name, size_t fallback) {
     return (size_t)val;
 }
 
+static void binaric_chan_drop_val(BinaricChan *ch, uint64_t val);
+static void binaric_reclaim_drain(BinaricReclaimList *list);
+
 static void binaric_chan_free_queue(BinaricChan *ch) {
     BinaricChanMsg *m = ch->head;
     while (m) {
         BinaricChanMsg *next = m->next;
-        free(m->data);
+        if (m->is_typed) {
+            binaric_chan_drop_val(ch, m->val);
+            binaric_arena_destroy(&m->msg_arena);
+        } else {
+            free(m->data);
+        }
         free(m);
         m = next;
     }
@@ -442,6 +477,7 @@ static void binaric_chan_unref(BinaricChan *ch) {
     if (last) {
         binaric_chan_free_queue(ch);
         pthread_cond_destroy(&ch->cv);
+        pthread_cond_destroy(&ch->send_cv);
         pthread_mutex_destroy(&ch->mu);
         free(ch);
     }
@@ -541,6 +577,7 @@ static void binaric_sched_notify_released(BinaricChan **rel, size_t n) {
         if (ch) {
             pthread_mutex_lock(&ch->mu);
             pthread_cond_broadcast(&ch->cv);
+            pthread_cond_broadcast(&ch->send_cv);
             pthread_mutex_unlock(&ch->mu);
             binaric_chan_unref(ch);
         }
@@ -580,9 +617,9 @@ static void binaric_chan_wake_one_locked(BinaricChan *ch) {
     if (ch->waiting == 0u) { return; }
     BinaricChan *drop_ref = NULL;
     pthread_mutex_lock(&g_sched.mu);
-    if (binaric_sched_blocked_take_one(ch->id, &drop_ref)) {
+    if (binaric_sched_blocked_take_one(BINARIC_RECV_KEY(ch->id), &drop_ref)) {
         g_sched.runnable++;
-        binaric_sched_vec_add(&g_sched.woken, ch->id, NULL, 1u);
+        binaric_sched_vec_add(&g_sched.woken, BINARIC_RECV_KEY(ch->id), NULL, 1u);
     }
     pthread_mutex_unlock(&g_sched.mu);
     if (drop_ref) { binaric_chan_unref(drop_ref); }
@@ -593,14 +630,29 @@ static void binaric_chan_wake_all_locked(BinaricChan *ch) {
     if (ch->waiting == 0u) { return; }
     BinaricChan *drop_ref = NULL;
     pthread_mutex_lock(&g_sched.mu);
-    size_t count = binaric_sched_blocked_take_all(ch->id, &drop_ref);
+    size_t count = binaric_sched_blocked_take_all(BINARIC_RECV_KEY(ch->id), &drop_ref);
     if (count > 0u) {
         g_sched.runnable += count;
-        binaric_sched_vec_add(&g_sched.woken, ch->id, NULL, count);
+        binaric_sched_vec_add(&g_sched.woken, BINARIC_RECV_KEY(ch->id), NULL, count);
     }
     pthread_mutex_unlock(&g_sched.mu);
     if (drop_ref) { binaric_chan_unref(drop_ref); }
     pthread_cond_broadcast(&ch->cv);
+}
+
+/* Every blocked sender of this channel becomes runnable. Caller holds ch->mu. */
+static void binaric_chan_wake_senders_locked(BinaricChan *ch) {
+    if (ch->send_waiting == 0u) { return; }
+    BinaricChan *drop_ref = NULL;
+    pthread_mutex_lock(&g_sched.mu);
+    size_t count = binaric_sched_blocked_take_all(BINARIC_SEND_KEY(ch->id), &drop_ref);
+    if (count > 0u) {
+        g_sched.runnable += count;
+        binaric_sched_vec_add(&g_sched.woken, BINARIC_SEND_KEY(ch->id), NULL, count);
+    }
+    pthread_mutex_unlock(&g_sched.mu);
+    if (drop_ref) { binaric_chan_unref(drop_ref); }
+    pthread_cond_broadcast(&ch->send_cv);
 }
 
 static void binaric_chan_close_tx(BinaricChan *ch) {
@@ -617,6 +669,7 @@ static void binaric_chan_close_rx(BinaricChan *ch) {
     if (ch->live_rx > 0u) { ch->live_rx--; }
     if (ch->live_rx == 0u) {
         binaric_chan_free_queue(ch);
+        binaric_chan_wake_senders_locked(ch);
     }
     pthread_mutex_unlock(&ch->mu);
 }
@@ -3253,6 +3306,7 @@ int64_t binaric_chan_new(int64_t stok, const BinaricSum **out_sum) {
     }
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->cv, NULL);
+    pthread_cond_init(&ch->send_cv, NULL);
     ch->refs = 2;
     ch->live_tx = 1u;
     ch->live_rx = 1u;
@@ -3351,6 +3405,10 @@ int64_t binaric_chan_send(int64_t tx_tok, const BinaricBytes *msg, int64_t *out_
     node->next = NULL;
     node->data = buf;
     node->len = len;
+    node->is_typed = 0;
+    node->val = 0;
+    node->msg_arena.head = NULL;
+    node->msg_arena.min_cap = 0u;
     if (ch->tail) { ch->tail->next = node; } else { ch->head = node; }
     ch->tail = node;
     ch->q_len++;
@@ -3389,6 +3447,7 @@ int64_t binaric_chan_try_recv(int64_t rx_tok, int64_t *out_ok, const BinaricByte
     pthread_mutex_lock(&ch->mu);
     BinaricChanMsg *node = binaric_chan_pop_locked(ch);
     size_t live_tx = ch->live_tx;
+    if (node) { binaric_chan_wake_senders_locked(ch); }
     pthread_mutex_unlock(&ch->mu);
     binaric_chan_unref(ch);
     if (node) { binaric_chan_give(node, out_ok, out_data, out_err); return rx_tok; }
@@ -3403,6 +3462,7 @@ int64_t binaric_chan_recv(int64_t rx_tok, int64_t *out_ok, const BinaricBytes **
     for (;;) {
         BinaricChanMsg *node = binaric_chan_pop_locked(ch);
         if (node) {
+            binaric_chan_wake_senders_locked(ch);
             pthread_mutex_unlock(&ch->mu);
             binaric_chan_unref(ch);
             binaric_chan_give(node, out_ok, out_data, out_err);
@@ -3416,11 +3476,11 @@ int64_t binaric_chan_recv(int64_t rx_tok, int64_t *out_ok, const BinaricBytes **
         }
         pthread_mutex_lock(&g_sched.mu);
         if (g_sched.runnable > 0u) { g_sched.runnable--; }
-        binaric_sched_vec_add(&g_sched.blocked, ch->id, ch, 1u);
+        binaric_sched_vec_add(&g_sched.blocked, BINARIC_RECV_KEY(ch->id), ch, 1u);
         BinaricChan **rel = NULL;
         size_t rel_n = binaric_sched_declare_locked(&rel);
         if (rel_n > 0u) {
-            (void)binaric_sched_vec_consume(&g_sched.released, ch->id);
+            (void)binaric_sched_vec_consume(&g_sched.released, BINARIC_RECV_KEY(ch->id));
             pthread_mutex_unlock(&g_sched.mu);
             pthread_mutex_unlock(&ch->mu);
             binaric_sched_notify_released(rel, rel_n);
@@ -3434,14 +3494,14 @@ int64_t binaric_chan_recv(int64_t rx_tok, int64_t *out_ok, const BinaricBytes **
             pthread_cond_wait(&ch->cv, &ch->mu);
             ch->waiting--;
             pthread_mutex_lock(&g_sched.mu);
-            if (binaric_sched_vec_consume(&g_sched.released, ch->id)) {
+            if (binaric_sched_vec_consume(&g_sched.released, BINARIC_RECV_KEY(ch->id))) {
                 pthread_mutex_unlock(&g_sched.mu);
                 pthread_mutex_unlock(&ch->mu);
                 binaric_chan_unref(ch);
                 *out_ok = 0; *out_data = &g_empty_bytes; *out_err = 35;
                 return rx_tok;
             }
-            if (binaric_sched_vec_consume(&g_sched.woken, ch->id)) {
+            if (binaric_sched_vec_consume(&g_sched.woken, BINARIC_RECV_KEY(ch->id))) {
                 pthread_mutex_unlock(&g_sched.mu);
                 break;
             }
@@ -3456,11 +3516,11 @@ typedef struct {
     int64_t tok;
 } BinaricReclaimItem;
 
-typedef struct {
+struct BinaricReclaimList {
     BinaricReclaimItem *items;
     size_t len;
     size_t cap;
-} BinaricReclaimList;
+};
 
 void binaric_reclaim_push(BinaricReclaimList *list, int64_t res, int64_t tok) {
     if (!list) { return; }
@@ -3474,6 +3534,14 @@ void binaric_reclaim_push(BinaricReclaimList *list, int64_t res, int64_t tok) {
     list->items[list->len].res = res;
     list->items[list->len].tok = tok;
     list->len++;
+}
+
+static void binaric_chan_drop_val(BinaricChan *ch, uint64_t val) {
+    if (!ch || !ch->drop_fn) { return; }
+    BinaricReclaimList reclaim;
+    memset(&reclaim, 0, sizeof(reclaim));
+    ch->drop_fn(val, &reclaim);
+    binaric_reclaim_drain(&reclaim);
 }
 
 static void binaric_reclaim_drain(BinaricReclaimList *list) {
@@ -4924,6 +4992,7 @@ static void binaric_print_cli_help(const char *prog, int has_args_cap, const cha
     printf("  --max-tasks <n>         Maximum concurrent spawned tasks (env: BINARIC_MAX_TASKS)\n");
     printf("  --chan-max-msgs <n>     Max queued messages per channel (env: BINARIC_CHAN_MAX_MSGS)\n");
     printf("  --chan-max-bytes <n>    Max queued bytes per channel (env: BINARIC_CHAN_MAX_BYTES)\n");
+    printf("  --allow-net <policy>    Root net policy for connect and ping (env: BINARIC_NET_ALLOW)\n");
     printf("  --clock-ms <ms>         Pin wall clock in epoch ms (env: BINARIC_CLOCK_MS)\n");
     printf("  --mono-ns <ns>          Pin monotonic clock in ns (env: BINARIC_MONO_NS)\n");
     printf("  --secret <K=V>          Define secret K (env: BINARIC_SECRET_<K>), repeatable\n");
@@ -5049,6 +5118,15 @@ int binaric_parse_cli(
                     goto cli_err;
                 }
                 if (setenv("BINARIC_CHAN_MAX_BYTES", val, 1) != 0) { goto cli_oom; }
+                continue;
+            }
+            if (binaric_match_flag(argc, argv, &i, "--allow-net", &val, &missing)
+                || binaric_match_flag(argc, argv, &i, "--net-allow", &val, &missing)) {
+                if (missing || val[0] == '\0') {
+                    fprintf(stderr, "--allow-net requires a policy\n");
+                    goto cli_err;
+                }
+                if (setenv("BINARIC_NET_ALLOW", val, 1) != 0) { goto cli_oom; }
                 continue;
             }
             if (binaric_match_flag(argc, argv, &i, "--clock-ms", &val, &missing)) {
@@ -5225,3 +5303,491 @@ cli_err:
     return 1;
 }
 
+
+/* --- v0.34 channel backpressure and typed channels ------------------------ */
+
+static int binaric_chan_never_fits(const BinaricChan *ch, size_t len) {
+    return ch->max_msgs == 0u || len > ch->max_bytes;
+}
+
+static int binaric_chan_fits(const BinaricChan *ch, size_t len) {
+    return ch->q_len < ch->max_msgs && len <= ch->max_bytes && ch->q_bytes <= ch->max_bytes - len;
+}
+
+/* Park until the queue has room, the last receiver closes, or deadlock.
+ * Caller holds ch->mu on entry and keeps it on a 0 return; on error the lock is released.
+ * Returns 0, EPIPE (32), ENOBUFS (105) or EDEADLK (35). */
+static int binaric_chan_wait_space_locked(BinaricChan *ch, size_t len) {
+    uint64_t key = BINARIC_SEND_KEY(ch->id);
+    for (;;) {
+        if (ch->live_rx == 0u) { return 32; }
+        if (binaric_chan_never_fits(ch, len)) { return 105; }
+        if (binaric_chan_fits(ch, len)) { return 0; }
+        pthread_mutex_lock(&g_sched.mu);
+        if (g_sched.runnable > 0u) { g_sched.runnable--; }
+        binaric_sched_vec_add(&g_sched.blocked, key, ch, 1u);
+        BinaricChan **rel = NULL;
+        size_t rel_n = binaric_sched_declare_locked(&rel);
+        if (rel_n > 0u) {
+            (void)binaric_sched_vec_consume(&g_sched.released, key);
+            pthread_mutex_unlock(&g_sched.mu);
+            pthread_mutex_unlock(&ch->mu);
+            binaric_sched_notify_released(rel, rel_n);
+            return 35;
+        }
+        pthread_mutex_unlock(&g_sched.mu);
+        ch->send_waiting++;
+        for (;;) {
+            pthread_cond_wait(&ch->send_cv, &ch->mu);
+            ch->send_waiting--;
+            pthread_mutex_lock(&g_sched.mu);
+            if (binaric_sched_vec_consume(&g_sched.released, key)) {
+                pthread_mutex_unlock(&g_sched.mu);
+                pthread_mutex_unlock(&ch->mu);
+                return 35;
+            }
+            if (binaric_sched_vec_consume(&g_sched.woken, key)) {
+                pthread_mutex_unlock(&g_sched.mu);
+                break;
+            }
+            pthread_mutex_unlock(&g_sched.mu);
+            ch->send_waiting++;
+        }
+    }
+}
+
+int64_t binaric_chan_send_wait(int64_t tx_tok, const BinaricBytes *msg, int64_t *out_ok, int64_t *out_err) {
+    BinaricChan *ch = binaric_cap_ref_chan(BINARIC_RES_TX, tx_tok);
+    if (!ch) { *out_ok = 0; *out_err = 9; return tx_tok; }
+    if (msg && msg->len < 0) {
+        binaric_chan_unref(ch);
+        *out_ok = 0; *out_err = 22; return tx_tok;
+    }
+    size_t len = (msg && msg->len > 0 && msg->data) ? (size_t)msg->len : 0u;
+    pthread_mutex_lock(&ch->mu);
+    int err = binaric_chan_wait_space_locked(ch, len);
+    if (err != 0) {
+        if (err != 35) { pthread_mutex_unlock(&ch->mu); }
+        binaric_chan_unref(ch);
+        *out_ok = 0; *out_err = err; return tx_tok;
+    }
+    BinaricChanMsg *node = (BinaricChanMsg *)calloc(1u, sizeof(BinaricChanMsg));
+    uint8_t *buf = len > 0u ? (uint8_t *)malloc(len) : NULL;
+    if (!node || (len > 0u && !buf)) {
+        free(buf); free(node);
+        pthread_mutex_unlock(&ch->mu);
+        binaric_chan_unref(ch);
+        *out_ok = 0; *out_err = 12; return tx_tok;
+    }
+    if (len > 0u) { memcpy(buf, msg->data, len); }
+    node->data = buf;
+    node->len = len;
+    if (ch->tail) { ch->tail->next = node; } else { ch->head = node; }
+    ch->tail = node;
+    ch->q_len++;
+    ch->q_bytes += len;
+    binaric_chan_wake_one_locked(ch);
+    pthread_mutex_unlock(&ch->mu);
+    binaric_chan_unref(ch);
+    *out_ok = 1; *out_err = 0;
+    return tx_tok;
+}
+
+int64_t binaric_chan_new_t(int64_t stok, void *drop_fn, const BinaricSum **out_sum) {
+    int64_t r = binaric_chan_new(stok, out_sum);
+    if (!out_sum || !*out_sum || (*out_sum)->tag != 0 || !(*out_sum)->fields) { return r; }
+    int64_t tx = (int64_t)(*out_sum)->fields[0];
+    BinaricChan *ch = binaric_cap_ref_chan(BINARIC_RES_TX, tx);
+    if (ch) {
+        ch->drop_fn = (BinaricChanDropFn)drop_fn;
+        binaric_chan_unref(ch);
+    }
+    return r;
+}
+
+/* `wait` 0 is chan_send_t (ENOBUFS when full); 1 is chan_send_wait_t.
+ * On failure the caller still owns `arena` and the original value. */
+int64_t binaric_chan_send_typed(int64_t tx_tok, uint64_t val, BinaricArena *arena, int64_t accounted, int64_t wait, int64_t *out_ok, int64_t *out_err) {
+    BinaricChan *ch = binaric_cap_ref_chan(BINARIC_RES_TX, tx_tok);
+    if (!ch) { *out_ok = 0; *out_err = 9; return tx_tok; }
+    size_t len = accounted > 0 ? (size_t)accounted : 0u;
+    pthread_mutex_lock(&ch->mu);
+    int err = 0;
+    if (wait) {
+        err = binaric_chan_wait_space_locked(ch, len);
+        if (err == 35) {
+            binaric_chan_unref(ch);
+            *out_ok = 0; *out_err = 35; return tx_tok;
+        }
+    } else if (ch->live_rx == 0u) {
+        err = 32;
+    } else if (!binaric_chan_fits(ch, len)) {
+        err = 105;
+    }
+    if (err != 0) {
+        pthread_mutex_unlock(&ch->mu);
+        binaric_chan_unref(ch);
+        *out_ok = 0; *out_err = err; return tx_tok;
+    }
+    BinaricChanMsg *node = (BinaricChanMsg *)calloc(1u, sizeof(BinaricChanMsg));
+    if (!node) {
+        pthread_mutex_unlock(&ch->mu);
+        binaric_chan_unref(ch);
+        *out_ok = 0; *out_err = 12; return tx_tok;
+    }
+    node->is_typed = 1;
+    node->val = val;
+    node->len = len;
+    if (arena) {
+        node->msg_arena = *arena;
+        arena->head = NULL;
+        arena->min_cap = 0u;
+    }
+    if (ch->tail) { ch->tail->next = node; } else { ch->head = node; }
+    ch->tail = node;
+    ch->q_len++;
+    ch->q_bytes += len;
+    binaric_chan_wake_one_locked(ch);
+    pthread_mutex_unlock(&ch->mu);
+    binaric_chan_unref(ch);
+    *out_ok = 1; *out_err = 0;
+    return tx_tok;
+}
+
+/* Pops a typed message. On success `out_arena` owns the message arena. */
+int64_t binaric_chan_recv_typed(int64_t rx_tok, int64_t try_only, uint64_t *out_val, BinaricArena *out_arena, int64_t *out_ok, int64_t *out_err) {
+    if (out_val) { *out_val = 0; }
+    if (out_arena) { out_arena->head = NULL; out_arena->min_cap = 0u; }
+    BinaricChan *ch = binaric_cap_ref_chan(BINARIC_RES_RX, rx_tok);
+    if (!ch) { *out_ok = 0; *out_err = 9; return rx_tok; }
+    pthread_mutex_lock(&ch->mu);
+    for (;;) {
+        BinaricChanMsg *node = binaric_chan_pop_locked(ch);
+        if (node) {
+            binaric_chan_wake_senders_locked(ch);
+            pthread_mutex_unlock(&ch->mu);
+            binaric_chan_unref(ch);
+            if (out_val) { *out_val = node->val; }
+            if (out_arena) { *out_arena = node->msg_arena; }
+            else { binaric_arena_destroy(&node->msg_arena); }
+            free(node);
+            *out_ok = 1; *out_err = 0;
+            return rx_tok;
+        }
+        if (try_only) {
+            size_t live_tx = ch->live_tx;
+            pthread_mutex_unlock(&ch->mu);
+            binaric_chan_unref(ch);
+            *out_ok = 0; *out_err = live_tx == 0u ? 32 : 11;
+            return rx_tok;
+        }
+        if (ch->live_tx == 0u) {
+            pthread_mutex_unlock(&ch->mu);
+            binaric_chan_unref(ch);
+            *out_ok = 0; *out_err = 32;
+            return rx_tok;
+        }
+        pthread_mutex_lock(&g_sched.mu);
+        if (g_sched.runnable > 0u) { g_sched.runnable--; }
+        binaric_sched_vec_add(&g_sched.blocked, BINARIC_RECV_KEY(ch->id), ch, 1u);
+        BinaricChan **rel = NULL;
+        size_t rel_n = binaric_sched_declare_locked(&rel);
+        if (rel_n > 0u) {
+            (void)binaric_sched_vec_consume(&g_sched.released, BINARIC_RECV_KEY(ch->id));
+            pthread_mutex_unlock(&g_sched.mu);
+            pthread_mutex_unlock(&ch->mu);
+            binaric_sched_notify_released(rel, rel_n);
+            binaric_chan_unref(ch);
+            *out_ok = 0; *out_err = 35;
+            return rx_tok;
+        }
+        pthread_mutex_unlock(&g_sched.mu);
+        ch->waiting++;
+        for (;;) {
+            pthread_cond_wait(&ch->cv, &ch->mu);
+            ch->waiting--;
+            pthread_mutex_lock(&g_sched.mu);
+            if (binaric_sched_vec_consume(&g_sched.released, BINARIC_RECV_KEY(ch->id))) {
+                pthread_mutex_unlock(&g_sched.mu);
+                pthread_mutex_unlock(&ch->mu);
+                binaric_chan_unref(ch);
+                *out_ok = 0; *out_err = 35;
+                return rx_tok;
+            }
+            if (binaric_sched_vec_consume(&g_sched.woken, BINARIC_RECV_KEY(ch->id))) {
+                pthread_mutex_unlock(&g_sched.mu);
+                break;
+            }
+            pthread_mutex_unlock(&g_sched.mu);
+            ch->waiting++;
+        }
+    }
+}
+
+/* --- v0.34 unprivileged echo-only ping ------------------------------------ */
+
+static int binaric_policy_allows_host(const BinaricNetPolicy *pol, const char *host) {
+    if (!pol) { return 1; }
+    if (pol->kind == BINARIC_NET_HOST) { return strcmp(pol->host, host) == 0; }
+    uint8_t ip[16];
+    if (inet_pton(AF_INET, host, ip) == 1) { return binaric_policy_allows_ip(pol, AF_INET, ip); }
+    if (inet_pton(AF_INET6, host, ip) == 1) { return binaric_policy_allows_ip(pol, AF_INET6, ip); }
+    return 0;
+}
+
+static int binaric_root_policy(BinaricNetPolicy *out) {
+    const char *raw = getenv("BINARIC_NET_ALLOW");
+    if (!raw || raw[0] == '\0' || strcmp(raw, "any") == 0 || strcmp(raw, "*") == 0) { return 0; }
+    BinaricBytes b;
+    b.len = (int64_t)strlen(raw);
+    b.data = (const uint8_t *)raw;
+    int err = 0;
+    BinaricNetPolicy *pol = binaric_parse_net_policy(&b, &err);
+    if (!pol) { return 0; }
+    *out = *pol;
+    free(pol);
+    return 1;
+}
+
+static uint16_t binaric_icmp_cksum(const uint8_t *data, size_t n) {
+    uint32_t sum = 0u;
+    size_t i = 0u;
+    while (i + 1u < n) {
+        sum += ((uint32_t)data[i] << 8) | data[i + 1u];
+        i += 2u;
+    }
+    if (i < n) { sum += (uint32_t)data[i] << 8; }
+    while (sum >> 16) { sum = (sum & 0xffffu) + (sum >> 16); }
+    return (uint16_t)~sum;
+}
+
+#ifdef _WIN32
+static int binaric_icmp_one(const struct sockaddr *sa, int salen, int64_t timeout_ms, int64_t *rtt_us, int *err) {
+    (void)salen;
+    int64_t start = binaric_deadline_now();
+    HANDLE h;
+    DWORD n = 0u;
+    uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t reply[256];
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
+        h = IcmpCreateFile();
+        if (h == INVALID_HANDLE_VALUE) { *err = 13; return -1; }
+        n = IcmpSendEcho(h, in->sin_addr.s_addr, payload, (WORD)sizeof(payload), NULL, reply, (DWORD)sizeof(reply), (DWORD)(timeout_ms < 1 ? 1 : timeout_ms));
+        IcmpCloseHandle(h);
+        if (n == 0u) {
+            DWORD st = GetLastError();
+            if (st == 11010u) { *err = 110; }
+            else if (st == 11002u) { *err = 101; }
+            else if (st == 11003u || st == 11013u) { *err = 113; }
+            else { *err = 110; }
+            return -1;
+        }
+        ICMP_ECHO_REPLY *rep = (ICMP_ECHO_REPLY *)reply;
+        if (rep->Status != 0u) {
+            if (rep->Status == 11010u) { *err = 110; }
+            else if (rep->Status == 11002u) { *err = 101; }
+            else if (rep->Status == 11003u || rep->Status == 11013u) { *err = 113; }
+            else { *err = 110; }
+            return -1;
+        }
+    } else if (sa->sa_family == AF_INET6) {
+        struct sockaddr_in6 src, dst;
+        memset(&src, 0, sizeof(src));
+        src.sin6_family = AF_INET6;
+        memcpy(&dst, sa, sizeof(dst));
+        h = Icmp6CreateFile();
+        if (h == INVALID_HANDLE_VALUE) { *err = 13; return -1; }
+        n = Icmp6SendEcho2(h, NULL, NULL, NULL, &src, &dst, payload, (USHORT)sizeof(payload), NULL, reply, (DWORD)sizeof(reply), (DWORD)(timeout_ms < 1 ? 1 : timeout_ms));
+        IcmpCloseHandle(h);
+        if (n == 0u) { *err = GetLastError() == 11010u ? 110 : 110; return -1; }
+        ICMPV6_ECHO_REPLY *rep = (ICMPV6_ECHO_REPLY *)reply;
+        if (rep->Status != 0u) { *err = rep->Status == 11003u ? 113 : 110; return -1; }
+    } else {
+        *err = 22;
+        return -1;
+    }
+    int64_t us = (binaric_deadline_now() - start) / 1000;
+    *rtt_us = us < 0 ? 0 : us;
+    *err = 0;
+    return 0;
+}
+#else
+#ifndef IPPROTO_ICMP
+#define IPPROTO_ICMP 1
+#endif
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6 58
+#endif
+
+static int binaric_icmp_one(const struct sockaddr *sa, int salen, int64_t timeout_ms, int64_t *rtt_us, int *err) {
+    int v6 = sa->sa_family == AF_INET6;
+    int fd = socket(sa->sa_family, SOCK_DGRAM, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+    if (fd < 0) {
+        *err = (errno == EPERM || errno == EACCES) ? 13 : errno;
+        return -1;
+    }
+    static uint64_t seq_ctr = 1;
+    uint64_t n = seq_ctr++;
+    uint16_t seq = (uint16_t)n;
+    uint8_t token[8];
+    uint64_t mixed = n ^ ((uint64_t)getpid() << 17);
+    memcpy(token, &mixed, 8);
+    uint8_t pkt[16];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = v6 ? 128 : 8;
+    pkt[6] = (uint8_t)(seq >> 8);
+    pkt[7] = (uint8_t)seq;
+    memcpy(pkt + 8, token, 8);
+    if (!v6) {
+        uint16_t c = binaric_icmp_cksum(pkt, sizeof(pkt));
+        pkt[2] = (uint8_t)(c >> 8);
+        pkt[3] = (uint8_t)c;
+    }
+    int64_t start = binaric_deadline_now();
+    int64_t deadline = start + timeout_ms * 1000000;
+    if (sendto(fd, pkt, sizeof(pkt), 0, sa, (socklen_t)salen) < 0) {
+        *err = (errno == EPERM || errno == EACCES) ? 13 : errno;
+        close(fd);
+        return -1;
+    }
+    uint8_t buf[1500];
+    for (;;) {
+        int64_t left = deadline - binaric_deadline_now();
+        if (left <= 0) { close(fd); *err = 110; return -1; }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int ms = (int)(left / 1000000);
+        if (ms < 1) { ms = 1; }
+        int ready = poll(&pfd, 1, ms);
+        if (ready < 0) {
+            if (errno == EINTR) { continue; }
+            *err = errno; close(fd); return -1;
+        }
+        if (ready == 0) { close(fd); *err = 110; return -1; }
+        ssize_t got = recvfrom(fd, buf, sizeof(buf), 0, NULL, NULL);
+        if (got < 0) {
+            if (errno == EINTR) { continue; }
+            *err = errno; close(fd); return -1;
+        }
+        size_t off = 0u;
+#ifdef __APPLE__
+        if (!v6) {
+            if (got < 20) { continue; }
+            size_t ihl = (size_t)(buf[0] & 0x0f) * 4u;
+            if (ihl < 20u || ihl > (size_t)got) { continue; }
+            off = ihl;
+        }
+#endif
+        if ((size_t)got < off + 16u) { continue; }
+        const uint8_t *icmp = buf + off;
+        uint8_t want = v6 ? 129 : 0;
+        if (icmp[0] != want || icmp[1] != 0) { continue; }
+        uint16_t got_seq = (uint16_t)(((uint16_t)icmp[6] << 8) | icmp[7]);
+        if (got_seq != seq) { continue; }
+        if (memcmp(icmp + 8, token, 8) != 0) { continue; }
+        int64_t us = (binaric_deadline_now() - start) / 1000;
+        close(fd);
+        *rtt_us = us < 0 ? 0 : us;
+        *err = 0;
+        return 0;
+    }
+}
+#endif
+
+static void binaric_ping_host(const char *host, int64_t timeout_ms, const BinaricNetPolicy *scope, int64_t *out_ok, int64_t *out_rtt, int64_t *out_err) {
+    BinaricNetPolicy root;
+    int has_root = binaric_root_policy(&root);
+    if ((scope && !binaric_policy_allows_host(scope, host)) || (has_root && !binaric_policy_allows_host(&root, host))) {
+        *out_ok = 0; *out_rtt = 0; *out_err = 13; return;
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    int64_t deadline = binaric_deadline_now() + timeout_ms * 1000000;
+    int gai = getaddrinfo(host, NULL, &hints, &res);
+    if (gai != 0 || !res) { *out_ok = 0; *out_rtt = 0; *out_err = 2; return; }
+    int err = 2;
+    for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
+        const uint8_t *ip = NULL;
+        int fam = 0;
+        if (rp->ai_family == AF_INET) {
+            ip = (const uint8_t *)&((struct sockaddr_in *)rp->ai_addr)->sin_addr;
+            fam = AF_INET;
+        } else if (rp->ai_family == AF_INET6) {
+            ip = (const uint8_t *)&((struct sockaddr_in6 *)rp->ai_addr)->sin6_addr;
+            fam = AF_INET6;
+        } else {
+            continue;
+        }
+        if ((scope && !binaric_policy_allows_ip(scope, fam, ip)) || (has_root && !binaric_policy_allows_ip(&root, fam, ip))) {
+            err = 13;
+            continue;
+        }
+        int64_t left_ns = deadline - binaric_deadline_now();
+        if (left_ns <= 0) { err = 110; break; }
+        int64_t left_ms = left_ns / 1000000;
+        if (left_ms < 1) { left_ms = 1; }
+        int64_t rtt = 0;
+        int one = 0;
+        if (binaric_icmp_one(rp->ai_addr, (int)rp->ai_addrlen, left_ms, &rtt, &one) == 0) {
+            freeaddrinfo(res);
+            *out_ok = 1; *out_rtt = rtt; *out_err = 0;
+            return;
+        }
+        err = one;
+    }
+    freeaddrinfo(res);
+    *out_ok = 0; *out_rtt = 0; *out_err = err;
+}
+
+static int binaric_ping_args(const BinaricBytes *host, int64_t timeout_ms, char **out_host) {
+    *out_host = NULL;
+    if (timeout_ms < 1 || timeout_ms > 60000) { return 22; }
+    int err = 22;
+    size_t n = 0u;
+    char *h = binaric_cstr_from_bytes(host, &n, &err);
+    if (!h) { return err ? err : 22; }
+    if (n == 0u) { free(h); return 22; }
+    *out_host = h;
+    return 0;
+}
+
+int64_t binaric_net_ping(int64_t ntok, const BinaricBytes *host, int64_t timeout_ms, int64_t *out_ok, int64_t *out_rtt, int64_t *out_err) {
+    char *h = NULL;
+    int bad = binaric_ping_args(host, timeout_ms, &h);
+    if (bad) { *out_ok = 0; *out_rtt = 0; *out_err = bad; return ntok; }
+    binaric_cap_require(BINARIC_RES_NET, ntok);
+    binaric_ping_host(h, timeout_ms, NULL, out_ok, out_rtt, out_err);
+    free(h);
+    return ntok;
+}
+
+int64_t binaric_net_scoped_ping(int64_t stok, const BinaricBytes *host, int64_t timeout_ms, int64_t *out_ok, int64_t *out_rtt, int64_t *out_err) {
+    char *h = NULL;
+    int bad = binaric_ping_args(host, timeout_ms, &h);
+    if (bad) { *out_ok = 0; *out_rtt = 0; *out_err = bad; return stok; }
+    BinaricNetPolicy pol;
+    int has = 0;
+    pthread_mutex_lock(&g_cap_mu);
+    int idx = binaric_cap_find_locked(BINARIC_RES_NET_SCOPED, stok);
+    if (idx < 0) {
+        pthread_mutex_unlock(&g_cap_mu);
+        free(h);
+        *out_ok = 0; *out_rtt = 0; *out_err = 9;
+        return stok;
+    }
+    if (g_caps[idx].policy) { memcpy(&pol, g_caps[idx].policy, sizeof(pol)); has = 1; }
+    pthread_mutex_unlock(&g_cap_mu);
+    if (!has) {
+        free(h);
+        *out_ok = 0; *out_rtt = 0; *out_err = 9;
+        return stok;
+    }
+    binaric_ping_host(h, timeout_ms, &pol, out_ok, out_rtt, out_err);
+    free(h);
+    return stok;
+}

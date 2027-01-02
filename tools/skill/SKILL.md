@@ -162,12 +162,12 @@ The marked regions below are generated from the compiler. `binaric skill --write
 <!-- binaric:inventory -->
 hash_version: 3
 hash_domain: binaric-rvsdg-v0.13
-inventory_stamp: c97a18630432186d7abb403714ffece181c9eb1f1b79503a381383b029120f80
+inventory_stamp: 29a2dc63ba393b052c647de443c295bfc573cc13d0154d67e8f33430c23bd36b
 filter: all
 
 `hash_version` is the canonical-byte format. `inventory_stamp` is the BLAKE3 of the unfiltered inventory body, so a filtered guide cites the same stamp.
 
-55 primops, 235 bedrock contracts, 13 peripheral ops, 14 typed-channel ops.
+55 primops, 238 bedrock contracts, 13 peripheral ops, 15 typed-channel ops.
 
 ## Types
 
@@ -575,6 +575,9 @@ Spawn of one `i64` returns `(cap sched) (sum () (i64 i64))`.
 | `binaric.fs.lock/1` | `fs_lock` | `(cap file) i64` | `(cap file) bool i64` | `fs` | `preserve` |
 | `binaric.fs.sync_dir/1` | `fs_sync_dir` | `(cap fs_root) bytes` | `(cap fs_root) bool i64` | `fs` | `preserve` |
 | `binaric.net.conn_shutdown/1` | `conn_shutdown` | `(cap conn) i64` | `(cap conn) bool i64` | `net` | `preserve` |
+| `binaric.chan.send_wait/1` | `chan_send_wait` | `(cap tx) bytes` | `(cap tx) bool i64` | `sched` | `preserve` |
+| `binaric.net.ping/1` | `net_ping` | `(cap net) bytes i64` | `(cap net) bool i64 i64` | `net` | `preserve` |
+| `binaric.net.scoped_ping/1` | `net_scoped_ping` | `(cap net_scoped) bytes i64` | `(cap net_scoped) bool i64 i64` | `net` | `preserve` |
 
 Program arguments (`args_count`, `args_get` on `(cap args)`): read-only access to the invocation's 0-indexed program arguments (excluding `argv[0]`). `args_get` returns `(cap args, false, empty bytes)` when the index is negative or `>= count`. Default-granted on `binaric run` (pass `--` before program flags so the runner stops consuming options); `DevicePolicy` requires `"args"` in `caps`.
 
@@ -599,6 +602,8 @@ Clock (`clock_now_ms`): returns Unix epoch milliseconds (time since `UNIX_EPOCH`
 `conn_shutdown`: `(cap conn, how i64) -> (cap conn, ok bool, err i64)`. `how` is `0` stop reading, `1` stop writing, `2` both, else errno `22`; `16` while a TLS session is live on the connection. The connection still has to be closed. Closing with unread request bytes resets the connection and the peer can lose the end of the response, so a server that answers early should write, `conn_shutdown` with `1`, `conn_read` until it returns empty bytes (under `conn_set_deadline`), then `conn_close/2`. Writing after `1` or `2` is errno `32`.
 
 `net_connect_timeout(cap net, host bytes, port i64, timeout_ms i64)` and `net_scoped_connect_timeout(cap net_scoped, ...)` connect like `net_connect` / `net_scoped_connect` but give up after `timeout_ms` (`1..=60000`, over all of the host's addresses). Errors: `110` no answer, `111` refused (the host is up), `113` / `101` unreachable, `13` outside the policy, `22` bad argument. A name lookup counts toward the time but is not cut short, so pass an IP when the limit matters. `conn_set_deadline` limits what follows.
+
+Ping (`net_ping`, `net_scoped_ping`) is `(cap, host bytes, timeout_ms i64) -> (cap, ok bool, rtt_us i64, err i64)`. It is an unprivileged echo only: no raw sockets. `timeout_ms` is `1..=60000`. An empty host, a NUL, or bad UTF-8 is errno `22`. `net_scoped_ping` and `--allow-net` use the same host rules as connect: `cidr:` and `lan` accept only IP literals. A refused socket is errno `13`, so a program can fall back to a TCP connect. The embedded VM checks the arguments and answers `ENOSYS` (`38`).
 
 Network policies (`net_restrict`, `--allow-net`) are one target, then optionally `;port:<n>` or `;ports:<lo>-<hi>`. Targets: `host:<name_or_ip>` (that exact text), `cidr:<ip>/<prefix>` (IPv4 or IPv6), `lan` (loopback, private and link-local addresses, never public ones). `cidr:` and `lan` accept only IP literals, so a host name is errno `13`. `net_restrict` can only narrow what the host granted. Policies limit connecting and `udp_send`, not `net_listen` or `udp_recv`.
 
@@ -625,7 +630,9 @@ Receiving without waiting (`chan_try_recv`, `chan_try_recv_t`): the same results
 
 Sending never waits: `chan_send` and `chan_send_t` do NOT block when the queue is full. With 4096 messages or 64 MiB queued they fail with `105` (`ENOBUFS`) and the message is not queued. Raise the limits with `--chan-max-msgs` / `--chan-max-bytes` or `BINARIC_CHAN_MAX_MSGS` / `BINARIC_CHAN_MAX_BYTES`. A worker pool must check `ok` on every send or, better, bound the jobs in flight: send the first `K` jobs (`K` is a small multiple of the worker count), then send one more job only after receiving one result. Neither queue can then hold more than `K` messages.
 
-Native channels: typed channels (`*_t`), channels that carry caps (`chan_send_conn` and the like) and `chan_send_after` timers run on the interpreter and BIRC only. For `binaric compile` use `bytes` channels (`chan_new`, `chan_send`, `chan_recv`, `chan_try_recv`). `binaric check --native <file.sexpr>` tells you early: it fails and names the first op, and the subgraph it is in, that cannot be compiled.
+Waiting to send (`chan_send_wait`, `chan_send_wait_t`) parks while the queue is full and sends when a receive frees room. `EPIPE` (`32`) if every receiver is already closed, `ENOBUFS` (`105`) if the message can never fit, `EDEADLK` (`35`) if nothing runnable remains. A linear `chan_send_wait_t` that fails returns the original message with its caps still live.
+
+Native channels: typed channels (`chan_new_t`, `chan_send_t`, `chan_send_wait_t`, `chan_recv_t`, `chan_try_recv_t` and the typed dup and close ops) compile when the message type itself can. Channels that carry caps (`chan_send_conn` and the like), `chan_send_after` timers and the `*_watch_t` event sources run on the interpreter and BIRC only. `binaric check --native <file.sexpr>` tells you early: it fails and names the first op, and the subgraph it is in, that cannot be compiled.
 
 Gzip (pure, no capability): `gzip_compress` is `(data bytes, level i64) -> (ok bool, gz bytes, err i64)`; `level` must be `0..=9` (else errno `22`) and the output is deterministic (header mtime 0, fixed OS byte), so equal inputs give equal bytes on every engine. `gzip_decompress` is `(gz bytes, max_out i64) -> (ok bool, data bytes, err i64)`; `max_out` is mandatory and must be `0..=67108864` (64 MiB), else errno `22`. Output larger than `max_out` returns `(false, empty bytes, 27)` (`EFBIG`), so a zip bomb is cut off at the cap. Corrupt, truncated or CRC-bad input, or any bytes after the first gzip member, return `(false, empty bytes, 22)` (`EINVAL`): only a single member is accepted. `inflate_raw` is `(data bytes, max_out i64) -> (ok bool, out bytes, err i64)` with the same `max_out` rule and errnos, for one raw DEFLATE stream with no header, as a ZIP method-8 member holds it; it has no checksum, so check the ZIP's size and CRC-32 yourself.
 
@@ -688,6 +695,8 @@ Invoked with `(typed <op> <T> <args...>)`. Each contract ID is `<base>#<blake3(T
 | `binaric.chan.rx_close_t/2#<T>` | `rx_close_t/2` | any | `(cap (rx_t <T>))` | `bool i64` | `sched` | `destroy total rx_t <T>` |
 | `binaric.chan.try_recv_t/1#<T>` | `chan_try_recv_t` | copy | `(cap (rx_t <T>))` | `(cap (rx_t <T>)) bool <T> i64` | `sched` | `preserve` |
 | `binaric.chan.try_recv_t/1#<T>` | `chan_try_recv_t` | linear | `(cap (rx_t <T>))` | `(cap (rx_t <T>)) (sum (<T>) (i64))` | `sched` | `mint rx_t <T> -> <T>` |
+| `binaric.chan.send_wait_t/1#<T>` | `chan_send_wait_t` | copy | `(cap (tx_t <T>)) <T>` | `(cap (tx_t <T>)) bool i64` | `sched` | `preserve` |
+| `binaric.chan.send_wait_t/1#<T>` | `chan_send_wait_t` | linear | `(cap (tx_t <T>)) <T>` | `(cap (tx_t <T>)) (sum () (<T> i64))` | `sched` | `hand keep tx_t <T> give <T>` |
 <!-- /binaric:inventory -->
 
 <!-- binaric:fixtures -->

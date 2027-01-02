@@ -1291,4 +1291,20 @@ Ops `217..=221`, appended in `V030_BEDROCKS` after `V027_BEDROCKS`, plus flag `3
 - **IPv4-mapped IPv6** (`::ffff:a.b.c.d`) counts as the IPv4 address, so an IPv6 range never covers it.
 - **Malformed policies** (bad address or prefix, two targets, two port clauses, an unknown clause) are `22`.
 - **Narrowing only:** the host's policy is checked on every connection as well, so `net_restrict` cannot widen it.
-- **What they cover:** connecting and `udp_send`. They do not limit `net_listen` or `udp_recv`, which only receive.
+- **What they cover:** connecting, `udp_send`, and ping (`net_ping`, `net_scoped_ping`). They do not limit `net_listen` or `udp_recv`, which only receive.
+
+## v0.34 additive bedrocks: typed channels, send backpressure, ping
+
+Wire ops 222-224 and typed op 14. `HASH_FORMAT_VERSION` stays 3.
+
+| Contract | Signature | Law | Effect |
+| :--- | :--- | :--- | :--- |
+| `chan_send_wait` | `(Cap<Tx>, Bytes) -> (Cap<Tx>, Bool ok, I64 err)` | `Preserve` | `SCHED` |
+| `chan_send_wait_t` | same shapes as `chan_send_t` | same as `chan_send_t` | `SCHED` |
+| `net_ping` | `(Cap<Net>, Bytes host, I64 timeout_ms) -> (Cap<Net>, Bool ok, I64 rtt_us, I64 err)` | `Preserve` | `NET` |
+| `net_scoped_ping` | `(Cap<NetScoped>, Bytes host, I64 timeout_ms) -> (Cap<NetScoped>, Bool ok, I64 rtt_us, I64 err)` | `Preserve` | `NET` |
+
+- **`chan_send` still never blocks.** `chan_send_wait` parks while the queue is full. `EPIPE` (32) if every receiver is closed, `ENOBUFS` (105) if the message can never fit, `EDEADLK` (35) if nothing runnable remains. A receive, a try-receive that pops, or the last `rx_close` wakes every blocked sender. Sender and receiver waits use separate keys and condition variables.
+- **Linear `chan_send_wait_t`** moves the message caps only once the message is queued. On `EPIPE`, `EDEADLK` or `ENOBUFS` the original message comes back with its caps live.
+- **Native typed channels.** The eleven non-event typed ops lower when the message type lowers. Event sources stay interpreter and BIRC only. Queued messages live in a small arena and are cloned into the receiver; unread messages that carry caps close those caps when the last receiver closes.
+- **Ping** is unprivileged echo-only (no raw socket). Arguments are checked first: a non-empty UTF-8 host with no NUL, and `timeout_ms` in `1..=60000`, else `EINVAL` (22). `host:` matches the host text; `cidr:` and `lan` accept only an IP literal, then check every resolved address. Linux and macOS use `SOCK_DGRAM` ICMP. macOS IPv4 replies include the IP header. Windows uses `iphlpapi`. The embedded VM validates arguments and returns `ENOSYS` (38).

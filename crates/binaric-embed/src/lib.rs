@@ -411,6 +411,13 @@ pub const OP_FS_LOCK: u8 = 219;
 pub const OP_FS_SYNC_DIR: u8 = 220;
 /// v0.30 `conn_shutdown`: `(Cap<Conn>, I64 how) -> (Cap<Conn>, Bool, I64 err)`.
 pub const OP_CONN_SHUTDOWN: u8 = 221;
+/// v0.34 `chan_send_wait`: `(Cap<Tx>, Bytes msg) -> (Cap<Tx>, Bool, I64 err)`.
+pub const OP_CHAN_SEND_WAIT: u8 = 222;
+/// v0.34 `net_ping`: `(Cap<Net>, Bytes host, I64 timeout_ms) -> (Cap<Net>, Bool, I64 rtt_us, I64 err)`.
+/// This VM checks the arguments and answers `ENOSYS`.
+pub const OP_NET_PING: u8 = 223;
+/// v0.34 `net_scoped_ping`: the same from a `Cap<NetScoped>`.
+pub const OP_NET_SCOPED_PING: u8 = 224;
 /// Largest status `exit_set` accepts.
 pub const MAX_EXIT_CODE: i64 = 125;
 /// Largest `DrawTextFx` / `ui_measure_text_fx` font size in 1/64 px (`512.0 px`).
@@ -2375,6 +2382,28 @@ impl ChanTable {
         self.data_len -= len;
         self.msgs.copy_within(idx + 1..self.n_msgs, idx);
         self.n_msgs -= 1;
+        // Queue limits are shared, so any pop can unblock a sender on another channel.
+        self.wake_senders();
+    }
+
+    /// Wake every task parked in `chan_send_wait` / `chan_send_wait_t`.
+    fn wake_senders(&mut self) {
+        let mut i = 0;
+        while i < self.n_waiting {
+            if self.waiting[i].1 & 0x80 != 0 {
+                self.wakes[self.n_wakes] = self.waiting[i].0;
+                self.n_wakes += 1;
+                self.waiting.copy_within(i + 1..self.n_waiting, i);
+                self.n_waiting -= 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn wait_send(&mut self, task: u8, chan: u8) {
+        self.waiting[self.n_waiting] = (task, chan | 0x80);
+        self.n_waiting += 1;
     }
 
     /// End of run: every open channel's queue is dropped.
@@ -2467,6 +2496,7 @@ impl ChanTable {
             c.live_rx = c.live_rx.saturating_sub(1);
             if c.live_rx == 0 {
                 self.drop_queue(e.chan);
+                self.wake_senders();
             }
             self.maybe_free(e.chan);
         }
@@ -6621,6 +6651,18 @@ fn bedrock_ext_spec(op_byte: u8) -> Result<BedrockExtSpec, EmbedError> {
             effect: EFFECT_FS,
             sum: ExtSumSpec::None,
         },
+        OP_CHAN_SEND_WAIT => BedrockExtSpec {
+            in_len: 2,
+            out_len: 3,
+            effect: EFFECT_SCHED,
+            sum: ExtSumSpec::None,
+        },
+        OP_NET_PING | OP_NET_SCOPED_PING => BedrockExtSpec {
+            in_len: 3,
+            out_len: 4,
+            effect: EFFECT_NET,
+            sum: ExtSumSpec::None,
+        },
         OP_CONN_SHUTDOWN => BedrockExtSpec {
             in_len: 2,
             out_len: 3,
@@ -8650,13 +8692,13 @@ fn chan_typed_arity(op_byte: u8, linear: bool) -> (usize, usize) {
         0 => (1, 2), // chan_new_t
         1 => (1, 2), // tx_dup_t
         2 => (1, 2), // rx_dup_t
-        3 => {
+        3 | 14 => {
             if linear {
                 (2, 2)
             } else {
                 (2, 3)
             }
-        } // chan_send_t
+        } // chan_send_t, chan_send_wait_t
         4 | 13 => {
             if linear {
                 (1, 2)
@@ -8751,7 +8793,7 @@ fn validate_chan_typed(
     allow_param_caps: bool,
 ) -> Result<(), EmbedError> {
     let op_byte = r.read_u8()?;
-    if op_byte > 13 {
+    if op_byte > 14 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
     if (7..=10).contains(&op_byte) {
@@ -9484,7 +9526,7 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
         pc_u32,
     } = fw;
     let op_byte = r.read_u8()?;
-    if op_byte > 13 {
+    if op_byte > 14 {
         return Err(EmbedError::BadOpcode(op_byte));
     }
     let (arm, instance) = if (7..=10).contains(&op_byte) {
@@ -9640,12 +9682,51 @@ fn exec_chan_typed<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], sum_slot)
         }
-        3 => {
-            // chan_send_t: never blocks.
+        3 | 14 => {
+            // chan_send_t never blocks. chan_send_wait_t parks while the queue is full.
             let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], tx_res, pc_u32)?;
             ledger.require_live(tx_res, tok)?;
             let msg_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
-            let sent = send_typed(scratch, image, family, tok, msg_slot, msg_ty, pc_u32)?;
+            if op_byte == 14 && scratch.released {
+                scratch.released = false;
+                let err = ERRNO_EDEADLK;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[0],
+                    SlotVal::Cap {
+                        resource: tx_res,
+                        token_id: tok,
+                    },
+                )?;
+                if linear {
+                    let sum_idx = find_sum2(image, &[], &[msg_ty, ValType::I64])?;
+                    let arm = sum_arm(scratch, sum_idx, 1, &[msg_slot, SlotVal::I64(err)], pc_u32)?;
+                    return write_slot(scratch, reg_base, nregs, out_regs[1], arm);
+                }
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                return write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err));
+            }
+            let mut park = false;
+            let sent = send_typed(
+                scratch,
+                image,
+                family,
+                tok,
+                msg_slot,
+                msg_ty,
+                pc_u32,
+                op_byte == 14,
+                &mut park,
+            )?;
+            if park {
+                if let Some((_, e)) = scratch.chans.end_in(tok, family, true) {
+                    scratch.chans.wait_send(scratch.cur_task, e.chan);
+                }
+                scratch.blocked = true;
+                return Ok(());
+            }
             if let Ok((chan, caps, n)) = &sent {
                 // The caps inside are now in flight on the channel, not in this task.
                 for (res, t) in &caps[..*n] {
@@ -9834,6 +9915,7 @@ type Sent = (u8, [(ResourceId, u64); MAX_MSG_CAPS], usize);
 
 /// Encodes `msg` onto the queue of the channel `tok` sends into and wakes a receiver.
 /// `Ok(Err(errno))` is a refused send (the message stays with the sender).
+#[allow(clippy::too_many_arguments)]
 fn send_typed<const REGS: usize, const STR_BUF: usize>(
     scratch: &mut VmScratch<REGS, STR_BUF>,
     image: &XipImage<'_>,
@@ -9842,9 +9924,21 @@ fn send_typed<const REGS: usize, const STR_BUF: usize>(
     msg: SlotVal,
     msg_ty: ValType,
     pc: u32,
+    wait: bool,
+    park: &mut bool,
 ) -> Result<Result<Sent, i64>, EmbedError> {
+    *park = false;
     let chan = match scratch.chans.send_check(family, tok, 0) {
         Ok(c) => c,
+        Err(ERRNO_ENOBUFS) if wait => {
+            // The queue is full, but a later receive may free room. The encoded
+            // length is checked after the message is measured.
+            match scratch.chans.end_in(tok, family, true) {
+                Some((_, e)) if scratch.chans.chans[e.chan as usize].live_rx > 0 => e.chan,
+                Some(_) => return Ok(Err(ERRNO_EPIPE)),
+                None => return Ok(Err(ERRNO_EBADF)),
+            }
+        }
         Err(e) => return Ok(Err(e)),
     };
     let VmScratch {
@@ -9870,10 +9964,46 @@ fn send_typed<const REGS: usize, const STR_BUF: usize>(
         pc,
     ) {
         Ok(()) => {}
-        Err(MsgErr::NoBufs) => return Ok(Err(ERRNO_ENOBUFS)),
+        Err(MsgErr::NoBufs) => {
+            if wait {
+                let mut tmp = [0u8; CHAN_QUEUE_BYTES];
+                let mut probe = Enc {
+                    buf: &mut tmp,
+                    len: 0,
+                    caps: [(ResourceId::Tx, 0); MAX_MSG_CAPS],
+                    n_caps: 0,
+                };
+                if encode_val(
+                    &mut probe,
+                    image,
+                    &str_arena[..],
+                    &sum_fields[..],
+                    msg,
+                    msg_ty,
+                    pc,
+                )
+                .is_ok()
+                {
+                    *park = true;
+                }
+            }
+            return Ok(Err(ERRNO_ENOBUFS));
+        }
         Err(MsgErr::Vm(e)) => return Err(e),
     }
     let (len, caps, n) = (enc.len, enc.caps, enc.n_caps);
+    if wait && !chans.has_room(len) {
+        if len <= CHAN_QUEUE_BYTES
+            && MAX_QUEUED_MSGS > 0
+            && !(chans.n_msgs == 0 && chans.data_len == 0)
+        {
+            *park = true;
+        }
+        return Ok(Err(ERRNO_ENOBUFS));
+    }
+    if !chans.has_room(len) {
+        return Ok(Err(ERRNO_ENOBUFS));
+    }
     chans.commit_msg(chan, len, 0);
     chans.wake_one(chan);
     Ok(Ok((chan, caps, n)))
@@ -12229,6 +12359,103 @@ fn exec_bedrock_ext<const REGS: usize, const STR_BUF: usize>(
             )?;
             write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
             write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        OP_CHAN_SEND_WAIT => {
+            let ttok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], ResourceId::Tx, pc_u32)?;
+            ledger.require_live(ResourceId::Tx, ttok)?;
+            if scratch.released {
+                scratch.released = false;
+                write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[0],
+                    SlotVal::Cap {
+                        resource: ResourceId::Tx,
+                        token_id: ttok,
+                    },
+                )?;
+                write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+                return write_slot(
+                    scratch,
+                    reg_base,
+                    nregs,
+                    out_regs[2],
+                    SlotVal::I64(ERRNO_EDEADLK),
+                );
+            }
+            let data_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let mut park_chan = None;
+            let sent = {
+                let VmScratch {
+                    str_arena, chans, ..
+                } = &mut *scratch;
+                let data = resolve_bytes_split(data_slot, image, &str_arena[..], pc_u32)?;
+                if data.len() > CHAN_QUEUE_BYTES {
+                    Err(ERRNO_ENOBUFS)
+                } else {
+                    match chans.end_in(ttok, FAMILY_BYTES, true) {
+                        None => Err(ERRNO_EBADF),
+                        Some((_, e)) if chans.chans[e.chan as usize].live_rx == 0 => {
+                            Err(ERRNO_EPIPE)
+                        }
+                        Some((_, e)) if !chans.has_room(data.len()) => {
+                            park_chan = Some(e.chan);
+                            Err(ERRNO_ENOBUFS)
+                        }
+                        Some(_) => chans.send(FAMILY_BYTES, ttok, data, 0),
+                    }
+                }
+            };
+            if let Some(chan) = park_chan {
+                scratch.chans.wait_send(scratch.cur_task, chan);
+                scratch.blocked = true;
+                return Ok(());
+            }
+            let (ok, err) = match sent {
+                Ok(()) => (true, 0),
+                Err(e) => (false, e),
+            };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: ResourceId::Tx,
+                    token_id: ttok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(ok))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(err))?;
+        }
+        OP_NET_PING | OP_NET_SCOPED_PING => {
+            let res = if op_byte == OP_NET_PING {
+                ResourceId::Net
+            } else {
+                ResourceId::NetScoped
+            };
+            let tok = read_cap_slot(scratch, reg_base, nregs, in_regs[0], res, pc_u32)?;
+            ledger.require_live(res, tok)?;
+            let host_slot = read_slot(scratch, reg_base, nregs, in_regs[1], pc_u32)?;
+            let h = resolve_bytes_ref(host_slot, image, scratch, pc_u32)?;
+            let ms = read_i64_slot(scratch, reg_base, nregs, in_regs[2], pc_u32)?;
+            let host_ok = !h.is_empty() && !h.contains(&0) && core::str::from_utf8(h).is_ok();
+            let valid = host_ok && (1..=60_000).contains(&ms);
+            let err = if valid { ERRNO_ENOSYS } else { ERRNO_EINVAL };
+            write_slot(
+                scratch,
+                reg_base,
+                nregs,
+                out_regs[0],
+                SlotVal::Cap {
+                    resource: res,
+                    token_id: tok,
+                },
+            )?;
+            write_slot(scratch, reg_base, nregs, out_regs[1], SlotVal::Bool(false))?;
+            write_slot(scratch, reg_base, nregs, out_regs[2], SlotVal::I64(0))?;
+            write_slot(scratch, reg_base, nregs, out_regs[3], SlotVal::I64(err))?;
         }
         56 | OP_CHAN_TRY_RECV => {
             // ChanRecv. An empty queue with a live sender parks the task (`scratch.blocked`;

@@ -187,7 +187,7 @@ jobs:
       # File locks, exclusive create and half-close go through their own Win32 code.
       - name: Test v0.30 file and socket ops
         if: runner.os == 'Windows'
-        run: cargo test -p binaric --test phase54_v030_bcanon_bedrocks
+        run: cargo test -p binaric --test phase54_v030_bcanon_bedrocks --test phase58_v034_typed_chan_backpressure_ping
 
   # ---------------------------------------------------------------------------
   # ESP32-S3 firmware: build for the Xtensa target. Build only — this never

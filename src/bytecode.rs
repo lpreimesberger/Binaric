@@ -267,6 +267,10 @@ pub enum BedrockExtOp {
     FsLock = 219,
     FsSyncDir = 220,
     ConnShutdown = 221,
+    /// v0.34: blocking channel send, and unprivileged echo-only ICMP ping.
+    ChanSendWait = 222,
+    NetPing = 223,
+    NetScopedPing = 224,
 }
 
 /// The carrying ops in wire order, so op `67 + i` is `CARRY_EXT_OPS[i]`.
@@ -509,6 +513,9 @@ impl BedrockExtOp {
             219 => Some(Self::FsLock),
             220 => Some(Self::FsSyncDir),
             221 => Some(Self::ConnShutdown),
+            222 => Some(Self::ChanSendWait),
+            223 => Some(Self::NetPing),
+            224 => Some(Self::NetScopedPing),
             _ => None,
         }
     }
@@ -671,6 +678,9 @@ impl BedrockExtOp {
             BedrockId::FsLock => Some(Self::FsLock),
             BedrockId::FsSyncDir => Some(Self::FsSyncDir),
             BedrockId::ConnShutdown => Some(Self::ConnShutdown),
+            BedrockId::ChanSendWait => Some(Self::ChanSendWait),
+            BedrockId::NetPing => Some(Self::NetPing),
+            BedrockId::NetScopedPing => Some(Self::NetScopedPing),
             _ => None,
         }
     }
@@ -863,6 +873,9 @@ impl BedrockExtOp {
             Self::FsLock => BedrockId::FsLock,
             Self::FsSyncDir => BedrockId::FsSyncDir,
             Self::ConnShutdown => BedrockId::ConnShutdown,
+            Self::ChanSendWait => BedrockId::ChanSendWait,
+            Self::NetPing => BedrockId::NetPing,
+            Self::NetScopedPing => BedrockId::NetScopedPing,
             carry => {
                 let i = (carry as u8 - BIRC_OP_CHAN_CARRY_BASE) as usize;
                 BedrockId::ChanCarry(ChanCarryOp::ALL[i % 6], Carry::ALL[i / 6])
@@ -1142,7 +1155,7 @@ pub enum Instr {
     ///
     /// ```text
     /// u8   opcode = 35
-    /// u8   op                      ChanTypedOp::index() (0..=13)
+    /// u8   op                      ChanTypedOp::index() (0..=14)
     /// u16  arm                     only ops 7-10 (v0.14 event sources)
     /// u16  pin / panel             only ops 8 (gpio_watch_t) and 9 (touch_watch_t)
     /// Type ty                      message type (encoded like a sum field; a Sum is a
@@ -5255,6 +5268,35 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
         }
+        BedrockId::NetPing | BedrockId::NetScopedPing => {
+            let res = if bid == BedrockId::NetPing {
+                ResourceId::Net
+            } else {
+                ResourceId::NetScoped
+            };
+            let tok = read_cap(regs, inputs[0], res.clone(), image, pc, bid.name())?;
+            check_live(tracker, res.clone(), tok)?;
+            let h = read_bytes(regs, inputs[1], image, pc, "ping host")?;
+            let ms = read_i64(regs, inputs[2], image, pc, "ping timeout_ms")?;
+            let (ok, rtt, err) = if bid == BedrockId::NetPing {
+                host.net_ping(tok, &h, ms)
+            } else {
+                host.net_scoped_ping(tok, &h, ms)
+            };
+            write_reg(
+                regs,
+                outputs[0],
+                Value::Cap {
+                    resource: res,
+                    token_id: tok,
+                },
+                image,
+                pc,
+            )?;
+            write_reg(regs, outputs[1], Value::Bool(ok), image, pc)?;
+            write_reg(regs, outputs[2], Value::I64(rtt), image, pc)?;
+            write_reg(regs, outputs[3], Value::I64(err), image, pc)?;
+        }
         BedrockId::NetListen => {
             let ntok = read_cap(regs, inputs[0], ResourceId::Net, image, pc, "NetListen")?;
             check_live(tracker, ResourceId::Net, ntok)?;
@@ -5728,11 +5770,16 @@ fn exec_vm_bedrock_ext(
                 pc,
             )?;
         }
-        BedrockId::ChanSend => {
-            let ttok = read_cap(regs, inputs[0], ResourceId::Tx, image, pc, "ChanSend")?;
+        BedrockId::ChanSend | BedrockId::ChanSendWait => {
+            let ttok = read_cap(regs, inputs[0], ResourceId::Tx, image, pc, bid.name())?;
             check_live(tracker, ResourceId::Tx, ttok)?;
             let msg = read_bytes(regs, inputs[1], image, pc, "ChanSend msg")?;
-            let (ok, err) = host_unit(host.chan_send(ttok, &msg));
+            let sent = if bid == BedrockId::ChanSendWait {
+                host.chan_send_wait(ttok, &msg)
+            } else {
+                host.chan_send(ttok, &msg)
+            };
+            let (ok, err) = host_unit(sent);
             write_reg(
                 regs,
                 outputs[0],

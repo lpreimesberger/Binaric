@@ -687,6 +687,15 @@ const PING: &str = r#"(program [net] ((%n (cap net)) (%host bytes) (%ms i64)) ->
   ((%n1 %ok %rtt %err) (bedrock net_ping %n %host %ms))
   (results %n1 %ok %rtt %err))"#;
 
+/// A loopback ping either succeeds with a non-negative RTT or, where the host
+/// refuses unprivileged ICMP, returns EACCES. The RTT itself is timing, so two
+/// runs are not expected to print the same microsecond count.
+fn loopback_ping_ok(got: &[String]) -> bool {
+    got.len() == 3
+        && ((got[0] == "true" && got[2] == "0" && got[1].parse::<i64>().is_ok_and(|rtt| rtt >= 0))
+            || got == ["false", "0", "13"])
+}
+
 #[test]
 fn ping_argument_checks_and_loopback() {
     let prog = commit(PING);
@@ -747,15 +756,14 @@ fn ping_argument_checks_and_loopback() {
         HostArg::I64(1000),
     ];
     let got = on_std(false, &prog, &lib, args.clone(), &mut host_os);
-    let ok = got[0] == "true" && got[2] == "0" && got[1].parse::<i64>().unwrap() >= 0;
-    let denied = got == ["false", "0", "13"];
+    assert!(loopback_ping_ok(&got), "loopback ping: {got:?}");
     if cfg!(any(windows, target_os = "macos")) {
-        assert!(ok, "loopback ping: {got:?}");
-    } else {
-        assert!(ok || denied, "loopback ping: {got:?}");
+        assert_eq!(got[0], "true", "loopback ping: {got:?}");
     }
     let mut host_os = OsHost::new();
-    assert_eq!(on_std(true, &prog, &lib, args, &mut host_os), got);
+    let birc = on_std(true, &prog, &lib, args, &mut host_os);
+    assert!(loopback_ping_ok(&birc), "birc loopback ping: {birc:?}");
+    assert_eq!(birc[0], got[0], "interp {got:?} birc {birc:?}");
     let mut host_os = OsHost::new();
     let v6 = on_std(
         false,
@@ -768,9 +776,7 @@ fn ping_argument_checks_and_loopback() {
         ],
         &mut host_os,
     );
-    let v6_ok = v6[0] == "true" && v6[2] == "0" && v6[1].parse::<i64>().unwrap() >= 0;
-    let v6_denied = v6 == ["false", "0", "13"];
-    assert!(v6_ok || v6_denied, "loopback ping ::1: {v6:?}");
+    assert!(loopback_ping_ok(&v6), "loopback ping ::1: {v6:?}");
 
     let dir = Dir::new("ping");
     let elf = dir.0.join("ping");
@@ -781,12 +787,12 @@ fn ping_argument_checks_and_loopback() {
     }
     for host in ["127.0.0.1", "::1"] {
         let native = on_native(&elf, &[host.into(), "1000".into()], &[]);
-        let ok = native[0] == "true" && native[2] == "0";
-        let denied = native == ["false", "0", "13"];
+        assert!(
+            loopback_ping_ok(&native),
+            "loopback ping {host}: {native:?}"
+        );
         if cfg!(any(windows, target_os = "macos")) && host == "127.0.0.1" {
-            assert!(ok, "loopback ping: {native:?}");
-        } else {
-            assert!(ok || denied, "loopback ping {host}: {native:?}");
+            assert_eq!(native[0], "true", "loopback ping: {native:?}");
         }
     }
 }

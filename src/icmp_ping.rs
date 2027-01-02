@@ -65,6 +65,7 @@ fn rtt_us(start: Instant) -> i64 {
     start.elapsed().as_micros().min(i64::MAX as u128) as i64
 }
 
+#[cfg(unix)]
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
     let (chunks, rest) = data.as_chunks::<2>();

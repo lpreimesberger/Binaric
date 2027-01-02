@@ -5549,18 +5549,6 @@ static int binaric_root_policy(BinaricNetPolicy *out) {
     return 1;
 }
 
-static uint16_t binaric_icmp_cksum(const uint8_t *data, size_t n) {
-    uint32_t sum = 0u;
-    size_t i = 0u;
-    while (i + 1u < n) {
-        sum += ((uint32_t)data[i] << 8) | data[i + 1u];
-        i += 2u;
-    }
-    if (i < n) { sum += (uint32_t)data[i] << 8; }
-    while (sum >> 16) { sum = (sum & 0xffffu) + (sum >> 16); }
-    return (uint16_t)~sum;
-}
-
 #ifdef _WIN32
 static int binaric_icmp_one(const struct sockaddr *sa, int salen, int64_t timeout_ms, int64_t *rtt_us, int *err) {
     (void)salen;
@@ -5619,6 +5607,18 @@ static int binaric_icmp_one(const struct sockaddr *sa, int salen, int64_t timeou
 #ifndef IPPROTO_ICMPV6
 #define IPPROTO_ICMPV6 58
 #endif
+
+static uint16_t binaric_icmp_cksum(const uint8_t *data, size_t n) {
+    uint32_t sum = 0u;
+    size_t i = 0u;
+    while (i + 1u < n) {
+        sum += ((uint32_t)data[i] << 8) | data[i + 1u];
+        i += 2u;
+    }
+    if (i < n) { sum += (uint32_t)data[i] << 8; }
+    while (sum >> 16) { sum = (sum & 0xffffu) + (sum >> 16); }
+    return (uint16_t)~sum;
+}
 
 static int binaric_icmp_one(const struct sockaddr *sa, int salen, int64_t timeout_ms, int64_t *rtt_us, int *err) {
     int v6 = sa->sa_family == AF_INET6;

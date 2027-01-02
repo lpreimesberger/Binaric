@@ -443,6 +443,15 @@ impl NetPolicy {
 
     /// An address range admits only an IP literal: a name could resolve to anything by the time
     /// it is used.
+    /// Host text only (no port). `host:` matches the name exactly; `cidr:` and `lan`
+    /// admit an IP literal and refuse a name, so a lookup cannot rebound.
+    pub fn allows_host(&self, host: &str) -> bool {
+        match &self.target {
+            NetTarget::Host(h) => h == host,
+            _ => host.parse().is_ok_and(|ip| self.allows_ip(ip)),
+        }
+    }
+
     pub fn allows(&self, host: &str, port: i64) -> bool {
         let host_ok = match &self.target {
             NetTarget::Host(h) => h == host,
@@ -486,6 +495,17 @@ pub fn check_timed_connect(host: &[u8], port: i64, timeout_ms: i64) -> Result<&s
     if host.is_empty()
         || host.contains(&0)
         || !(1..=i64::from(u16::MAX)).contains(&port)
+        || !(1..=crate::ir::MAX_CONNECT_TIMEOUT_MS).contains(&timeout_ms)
+    {
+        return Err(22);
+    }
+    std::str::from_utf8(host).map_err(|_| 22)
+}
+
+/// Argument checks of `net_ping` / `net_scoped_ping`, before DNS, policy, or a socket.
+pub fn check_ping_args(host: &[u8], timeout_ms: i64) -> Result<&str, i64> {
+    if host.is_empty()
+        || host.contains(&0)
         || !(1..=crate::ir::MAX_CONNECT_TIMEOUT_MS).contains(&timeout_ms)
     {
         return Err(22);
@@ -780,6 +800,19 @@ pub trait HostEnv {
         _new_tok: u64,
     ) -> (bool, i64) {
         (false, 38)
+    }
+    /// v0.34 `net_ping`: unprivileged echo-only ICMP. `(ok, rtt_us, err)`.
+    fn net_ping(&mut self, _net_tok: u64, _host: &[u8], _timeout_ms: i64) -> (bool, i64, i64) {
+        (false, 0, 38)
+    }
+    /// v0.34 `net_scoped_ping`: `net_ping` within a `net_scoped` cap's policy.
+    fn net_scoped_ping(
+        &mut self,
+        _scoped_tok: u64,
+        _host: &[u8],
+        _timeout_ms: i64,
+    ) -> (bool, i64, i64) {
+        (false, 0, 38)
     }
     /// v0.26 `conn_set_deadline`: every operation on the connection, one already running
     /// included, fails with `ETIMEDOUT` once `ms` have passed from now (`0` clears); `(ok, err)`.
@@ -1227,6 +1260,12 @@ pub trait HostEnv {
     fn chan_send(&mut self, _tx_tok: u64, _msg: &[u8]) -> Result<(), i64> {
         Err(38)
     }
+    /// v0.34 `chan_send_wait`: `chan_send` that parks while the queue is full. `EPIPE`
+    /// once every receiver is closed, `ENOBUFS` if the message can never fit, `EDEADLK`
+    /// if nothing runnable remains. Default: `ENOSYS`.
+    fn chan_send_wait(&mut self, _tx_tok: u64, _msg: &[u8]) -> Result<(), i64> {
+        Err(38)
+    }
     /// `chan_recv`: block until a message arrives. `Err(EPIPE)` once every `Tx` is closed
     /// and the queue is drained (end of stream); `Err(EDEADLK)` when no runnable thread
     /// remains that could send. Default: `ENOSYS`.
@@ -1462,6 +1501,17 @@ pub trait HostEnv {
     /// `caps` (in field order) into the channel. On `Err` the program keeps its caps.
     /// Default: `ENOSYS`.
     fn chan_send_t(
+        &mut self,
+        _ty: &Type,
+        _tx_tok: u64,
+        _msg: &[u8],
+        _caps: &[(ResourceId, u64)],
+    ) -> Result<(), i64> {
+        Err(38)
+    }
+    /// v0.34 `chan_send_wait_t<T>`: `chan_send_t` that parks while the queue is full.
+    /// On `Err` the program keeps its caps. Default: `ENOSYS`.
+    fn chan_send_wait_t(
         &mut self,
         _ty: &Type,
         _tx_tok: u64,
@@ -3818,6 +3868,32 @@ impl HostEnv for RecordingHost {
         }
     }
 
+    fn net_ping(&mut self, _net_tok: u64, host: &[u8], timeout_ms: i64) -> (bool, i64, i64) {
+        match check_ping_args(host, timeout_ms) {
+            Ok(_) => (false, 0, 38),
+            Err(e) => (false, 0, e),
+        }
+    }
+
+    fn net_scoped_ping(
+        &mut self,
+        scoped_tok: u64,
+        host: &[u8],
+        timeout_ms: i64,
+    ) -> (bool, i64, i64) {
+        let h = match check_ping_args(host, timeout_ms) {
+            Ok(h) => h,
+            Err(e) => return (false, 0, e),
+        };
+        let Some(pol) = self.vnet_policies.get(&scoped_tok) else {
+            return (false, 0, 9);
+        };
+        if !pol.allows_host(h) {
+            return (false, 0, 13);
+        }
+        (false, 0, 38)
+    }
+
     fn conn_read(&mut self, conn_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {
         if max_len < 0 {
             return (false, Vec::new(), 22);
@@ -4343,6 +4419,24 @@ impl HostEnv for RecordingHost {
         Ok(())
     }
 
+    fn chan_send_wait(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
+        let i = *self.chan_tx.get(&tx_tok).ok_or(9i64)?;
+        let c = &self.chans[i];
+        if c.live_rx == 0 {
+            return Err(32);
+        }
+        if msg.len() > RECORDING_CHAN_MAX_BYTES {
+            return Err(105);
+        }
+        if c.queue.len() >= RECORDING_CHAN_MAX_MSGS
+            || c.bytes.saturating_add(msg.len()) > RECORDING_CHAN_MAX_BYTES
+        {
+            // Single-threaded: nothing else can drain the queue.
+            return Err(35);
+        }
+        self.chan_send(tx_tok, msg)
+    }
+
     fn chan_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
         let i = *self.chan_rx.get(&rx_tok).ok_or(9i64)?;
         let c = &mut self.chans[i];
@@ -4649,6 +4743,29 @@ impl HostEnv for RecordingHost {
         c.queue.push_back((msg.to_vec(), carried));
         c.bytes += msg.len();
         Ok(())
+    }
+
+    fn chan_send_wait_t(
+        &mut self,
+        ty: &Type,
+        tx_tok: u64,
+        msg: &[u8],
+        caps: &[(ResourceId, u64)],
+    ) -> Result<(), i64> {
+        let i = self.rec_typed_chan(&self.typed_tx, ty, tx_tok)?;
+        let c = &self.typed_chans[i];
+        if c.live_rx == 0 {
+            return Err(32);
+        }
+        if msg.len() > RECORDING_CHAN_MAX_BYTES {
+            return Err(105);
+        }
+        if c.queue.len() >= RECORDING_CHAN_MAX_MSGS
+            || c.bytes.saturating_add(msg.len()) > RECORDING_CHAN_MAX_BYTES
+        {
+            return Err(35);
+        }
+        self.chan_send_t(ty, tx_tok, msg, caps)
     }
 
     fn chan_recv_t(
@@ -6506,11 +6623,15 @@ pub fn eval_chan_typed(
                 make_mint_sum(rx_res, ok, new_tok, None, err),
             ])
         }
-        ChanTypedOp::ChanSendT => {
+        ChanTypedOp::ChanSendT | ChanTypedOp::ChanSendWaitT => {
             let ttok = take(tracker, 0, tx_res.clone())?;
             let msg = &inputs[1];
             let (bytes, caps) = encode_typed_value(msg_ty, msg)?;
-            let r = host.chan_send_t(msg_ty, ttok, &bytes, &caps);
+            let r = if op == ChanTypedOp::ChanSendWaitT {
+                host.chan_send_wait_t(msg_ty, ttok, &bytes, &caps)
+            } else {
+                host.chan_send_t(msg_ty, ttok, &bytes, &caps)
+            };
             if linear {
                 // `Hand { keep Tx<T>, give T }`: on success the message's caps leave the
                 // live set; on failure the host moved nothing and the message comes back.
@@ -7281,22 +7402,59 @@ fn eval_bedrock_call(
                 make_mint_sum(ResourceId::Rx, ok, new_tok, None, err),
             ])
         }
-        BedrockId::ChanSend => {
+        BedrockId::ChanSend | BedrockId::ChanSendWait => {
+            let name = id.name();
             if inputs.len() != 2 {
-                return Err(InterpError::RuntimeError(
-                    "ChanSend expected 2 inputs".into(),
-                ));
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 2 inputs"
+                )));
             }
-            let ttok = extract_cap(&inputs[0], ResourceId::Tx, "ChanSend")?;
+            let ttok = extract_cap(&inputs[0], ResourceId::Tx, name)?;
             tracker.require_live(ResourceId::Tx, ttok)?;
-            let msg = extract_bytes(&inputs[1], "ChanSend", 1)?;
-            let (ok, err) = host_unit(host.chan_send(ttok, msg));
+            let msg = extract_bytes(&inputs[1], name, 1)?;
+            let sent = if id == BedrockId::ChanSendWait {
+                host.chan_send_wait(ttok, msg)
+            } else {
+                host.chan_send(ttok, msg)
+            };
+            let (ok, err) = host_unit(sent);
             Ok(vec![
                 Value::Cap {
                     resource: ResourceId::Tx,
                     token_id: ttok,
                 },
                 Value::Bool(ok),
+                Value::I64(err),
+            ])
+        }
+        BedrockId::NetPing | BedrockId::NetScopedPing => {
+            let name = id.name();
+            if inputs.len() != 3 {
+                return Err(InterpError::RuntimeError(format!(
+                    "{name} expected 3 inputs"
+                )));
+            }
+            let res = if id == BedrockId::NetPing {
+                ResourceId::Net
+            } else {
+                ResourceId::NetScoped
+            };
+            let tok = extract_cap(&inputs[0], res.clone(), name)?;
+            tracker.require_live(res.clone(), tok)?;
+            let host_b = extract_bytes(&inputs[1], name, 1)?;
+            let ms = extract_i64(&inputs[2], name, 2)?;
+            let (ok, rtt, err) = if id == BedrockId::NetPing {
+                host.net_ping(tok, host_b, ms)
+            } else {
+                host.net_scoped_ping(tok, host_b, ms)
+            };
+            Ok(vec![
+                Value::Cap {
+                    resource: res,
+                    token_id: tok,
+                },
+                Value::Bool(ok),
+                Value::I64(rtt),
                 Value::I64(err),
             ])
         }

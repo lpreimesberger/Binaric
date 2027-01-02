@@ -646,9 +646,21 @@ impl Drop for Mcp {
     }
 }
 
-const TYPED: &str = r#"(program [sched] ((%s (cap sched))) -> ((cap sched) (sum ((cap (tx_t i64)) (cap (rx_t i64))) (i64)))
-  ((%s1 %ch) (typed chan_new_t i64 %s))
-  (results %s1 %ch))
+const TYPED: &str = r#"(program [sched clock] ((%s (cap sched)) (%m (cap mono))) -> ((cap sched) (cap mono) i64)
+  (%ms (const i64 1))
+  ((%s1 %ch) (typed chan_new_t (sum () ()) %s))
+  ((%m1 %e) (match %ch
+    (arm 0 (%tx %rx)
+      ((%m1 %hs) (typed chan_send_after_t (sum () ()) 0 %m %ms %tx))
+      (%e1 (match %hs
+        (arm 0 () (results 0))
+        (arm 1 (%back %err)
+          ((%_1 %_2) (typed tx_close_t/2 (sum () ()) %back))
+          (results %err))))
+      ((%_3 %_4) (typed rx_close_t/2 (sum () ()) %rx))
+      (results %m1 %e1))
+    (arm 1 (%e) (results %m %e))))
+  (results %s1 %m1 %e))
 "#;
 
 #[test]
@@ -758,7 +770,7 @@ fn mcp_stdio_session_is_json_rpc_and_gated() {
         native["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("chan_new_t"),
+            .contains("chan_send_after_t"),
         "{native}"
     );
 

@@ -201,7 +201,7 @@ fn on_native(
 fn registry_and_wire_codes_are_pinned() {
     assert_eq!(HASH_FORMAT_VERSION, 3);
     assert_eq!(V027_BEDROCKS, [BedrockId::ChanTryRecv, BedrockId::ExitSet]);
-    let v27_end = BedrockId::ALL.len() - 5;
+    let v27_end = BedrockId::ALL.len() - 8;
     assert!(BedrockId::ALL[..v27_end].ends_with(&V027_BEDROCKS));
     let (rx, exit) = (Type::Cap(ResourceId::Rx), Type::Cap(ResourceId::Exit));
     for (code, id, ext, name, contract, effect, ins, outs) in [
@@ -238,7 +238,7 @@ fn registry_and_wire_codes_are_pinned() {
         id.verify_cap_law();
     }
     assert_eq!(BedrockExtOp::from_u8(214).map(|o| o as u8), Some(214));
-    assert_eq!(BedrockExtOp::from_u8(222), None);
+    assert_eq!(BedrockExtOp::from_u8(225), None);
 
     assert_eq!(ResourceId::Exit.wire_repr(), CapWire::Simple(32));
     assert_eq!(ResourceId::from_simple_wire(32), Some(ResourceId::Exit));
@@ -257,7 +257,7 @@ fn typed_op_is_index_13_and_follows_chan_recv_t() {
     assert_eq!(op.effect(), EffectMask::SCHED);
     assert_eq!(ChanTypedOp::ALL.len(), 7);
     assert!(!ChanTypedOp::ALL.contains(&op));
-    assert_eq!(ChanTypedOp::ALL_KINDS.len(), 14);
+    assert_eq!(ChanTypedOp::ALL_KINDS.len(), 15);
     assert_eq!(ChanTypedOp::ALL_KINDS[13], op);
     for (i, kind) in ChanTypedOp::ALL_KINDS.iter().enumerate() {
         assert_eq!(ChanTypedOp::from_index(i, 0, 0), Some(*kind));
@@ -768,7 +768,22 @@ fn check_native_accepts_what_compile_accepts() {
 
 #[test]
 fn check_native_names_the_op_and_its_subgraph() {
-    let typed = r#"(program [sched] ((%s (cap sched))) -> ((cap sched) i64)
+    let typed = r#"(program [sched clock] ((%s (cap sched)) (%m (cap mono))) -> ((cap sched) (cap mono) i64)
+  (%ms (const i64 1))
+  ((%s1 %ch) (typed chan_new_t (sum () ()) %s))
+  ((%m1 %e) (match %ch
+    (arm 0 (%tx %rx)
+      ((%m1 %hs) (typed chan_send_after_t (sum () ()) 0 %m %ms %tx))
+      (%e1 (match %hs
+        (arm 0 () (results 0))
+        (arm 1 (%back %err)
+          ((%_1 %_2) (typed tx_close_t/2 (sum () ()) %back))
+          (results %err))))
+      ((%_3 %_4) (typed rx_close_t/2 (sum () ()) %rx))
+      (results %m1 %e1))
+    (arm 1 (%e) (results %m %e))))
+  (results %s1 %m1 %e))"#;
+    let native_typed = r#"(program [sched] ((%s (cap sched))) -> ((cap sched) i64)
   ((%s1 %ch) (typed chan_new_t i64 %s))
   (%e (match %ch
     (arm 0 (%tx %rx)
@@ -781,8 +796,8 @@ fn check_native_names_the_op_and_its_subgraph() {
   ((%w1 %_1 %_2) (bedrock ui_present %w #x"42554931"))
   (results %w1))"##;
     let caller = format!(
-        "(program [sched] ((%s (cap sched))) -> ((cap sched) i64)\n  \
-         ((%s1 %e) (call #{} [sched] ((cap sched)) -> ((cap sched) i64) %s))\n  (results %s1 %e))",
+        "(program [sched clock] ((%s (cap sched)) (%m (cap mono))) -> ((cap sched) (cap mono) i64)\n  \
+         ((%s1 %m1 %e) (call #{} [sched clock] ((cap sched) (cap mono)) -> ((cap sched) (cap mono) i64) %s %m))\n  (results %s1 %m1 %e))",
         hex(typed)
     );
     let dir = Dir::new("reject");
@@ -802,9 +817,9 @@ fn check_native_names_the_op_and_its_subgraph() {
 
     let sub = format!("(in subgraph @pool #{})", hex(typed));
     for (name, src, op, place) in [
-        ("typed", typed, "chan_new_t", "(in the root program)"),
+        ("typed", typed, "chan_send_after_t", "(in the root program)"),
         ("ui", ui, "ui_present", "(in the root program)"),
-        ("caller", &caller, "chan_new_t", &sub),
+        ("caller", &caller, "chan_send_after_t", &sub),
     ] {
         let file = dir.write(&format!("{name}.sexpr"), src);
         // The program itself is fine; only native compilation is refused.
@@ -824,6 +839,12 @@ fn check_native_names_the_op_and_its_subgraph() {
     );
     let help = binaric(&["check", "--help"]);
     assert!(text(&help.stdout).contains("--native"), "{help:?}");
+
+    // v0.34: a typed channel of a native-eligible message compiles.
+    let ok_file = dir.write("native_typed.sexpr", native_typed);
+    let ok = binaric(&["check", &ok_file, "--native", "--store", store]);
+    assert!(ok.status.success(), "{ok:?}");
+    check_native_lowerable(&commit(native_typed), &Lib::new(&[])).unwrap();
 }
 
 #[test]

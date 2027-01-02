@@ -21,6 +21,7 @@ pub mod embed_demo;
 pub mod fastpath;
 pub mod graph_json;
 pub mod hash;
+pub mod icmp_ping;
 pub mod interp;
 pub mod ir;
 pub mod license;

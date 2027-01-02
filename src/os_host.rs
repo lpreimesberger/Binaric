@@ -1,7 +1,7 @@
 use crate::bui::Cmd;
 use crate::interp::{
-    check_exit_code, check_timed_connect, decode_typed_value, encode_framed_entries, HostEnv,
-    NetPolicy, ParHost, TraceRecord, Value,
+    check_exit_code, check_ping_args, check_timed_connect, decode_typed_value,
+    encode_framed_entries, HostEnv, NetPolicy, ParHost, TraceRecord, Value,
 };
 use crate::ir::{
     fs_lock_mode_ok, Carry, ResourceId, Type, CONN_SHUT_RD, CONN_SHUT_RDWR, CONN_SHUT_WR,
@@ -332,8 +332,19 @@ struct Chan {
     max_msgs: usize,
     max_bytes: usize,
     state: Mutex<ChanState>,
-    /// The (single) receiver waits here.
+    /// Receivers wait here.
     cv: Condvar,
+    /// Senders blocked in `chan_send_wait` wait here. Separate from `cv` so a receiver
+    /// wake credit cannot be taken by a sender, or the reverse.
+    send_cv: Condvar,
+}
+
+fn recv_key(id: u64) -> u64 {
+    id << 1
+}
+
+fn send_key(id: u64) -> u64 {
+    (id << 1) | 1
 }
 
 #[derive(Default)]
@@ -349,6 +360,8 @@ struct ChanState {
     /// A sender holds the channel lock while it transfers a blocked receiver to runnable,
     /// so a receiver it sees in `waiting` is genuinely asleep and the wake cannot be lost.
     waiting: usize,
+    /// Senders asleep in `send_cv.wait`.
+    send_waiting: usize,
 }
 
 impl Chan {
@@ -363,13 +376,14 @@ impl Chan {
             return;
         }
         let mut s = lock(&sched.state);
-        if let Some(b) = s.blocked.get_mut(&self.id) {
+        let key = recv_key(self.id);
+        if let Some(b) = s.blocked.get_mut(&key) {
             b.count -= 1;
             if b.count == 0 {
-                s.blocked.remove(&self.id);
+                s.blocked.remove(&key);
             }
             s.runnable += 1;
-            *s.woken.entry(self.id).or_insert(0) += 1;
+            *s.woken.entry(key).or_insert(0) += 1;
         }
         drop(s);
         self.cv.notify_one();
@@ -383,9 +397,10 @@ impl Chan {
             return;
         }
         let mut s = lock(&sched.state);
-        if let Some(b) = s.blocked.remove(&self.id) {
+        let key = recv_key(self.id);
+        if let Some(b) = s.blocked.remove(&key) {
             s.runnable += b.count;
-            *s.woken.entry(self.id).or_insert(0) += b.count;
+            *s.woken.entry(key).or_insert(0) += b.count;
         }
         drop(s);
         self.cv.notify_all();
@@ -437,18 +452,142 @@ impl Chan {
         Ok(())
     }
 
+    /// `chan_send_wait`: park while the queue is full, unless the message can never fit.
+    /// `build` runs only once there is room, so a linear message's caps stay with the
+    /// sender until the message is actually enqueued.
+    fn send_wait(
+        chan: &Arc<Self>,
+        sched: &Sched,
+        msg: &[u8],
+        carried: impl FnOnce() -> Result<Option<Carried>, i64>,
+    ) -> Result<(), i64> {
+        Chan::send_wait_with(chan, sched, msg.len(), || {
+            let carried = carried()?;
+            Ok(Msg::Plain(msg.to_vec(), carried))
+        })
+    }
+
+    fn send_wait_typed(
+        chan: &Arc<Self>,
+        sched: &Sched,
+        msg: &[u8],
+        carried: impl FnOnce() -> Result<Vec<(ResourceId, Carried)>, i64>,
+    ) -> Result<(), i64> {
+        Chan::send_wait_with(chan, sched, msg.len(), || {
+            let carried = carried()?;
+            Ok(Msg::Typed(msg.to_vec(), carried))
+        })
+    }
+
+    fn send_wait_with(
+        self_arc: &Arc<Self>,
+        sched: &Sched,
+        msg_len: usize,
+        build: impl FnOnce() -> Result<Msg, i64>,
+    ) -> Result<(), i64> {
+        let this = self_arc.as_ref();
+        let key = send_key(this.id);
+        let mut st = lock(&this.state);
+        loop {
+            if st.live_rx == 0 {
+                return Err(EPIPE);
+            }
+            if this.never_fits(msg_len) {
+                return Err(ENOBUFS);
+            }
+            if this.fits(&st, msg_len) {
+                let msg = build()?;
+                st.bytes += msg.len();
+                st.queue.push_back(msg);
+                this.wake_one(sched, st.waiting);
+                return Ok(());
+            }
+            let mut s = lock(&sched.state);
+            s.runnable = s.runnable.saturating_sub(1);
+            s.blocked
+                .entry(key)
+                .or_insert_with(|| Blocked {
+                    chan: Arc::clone(self_arc),
+                    count: 0,
+                })
+                .count += 1;
+            let woken = s.declare();
+            if !woken.is_empty() {
+                s.consume_released(&key);
+            }
+            drop(s);
+            if !woken.is_empty() {
+                drop(st);
+                notify_released(woken);
+                return Err(EDEADLK);
+            }
+            st.send_waiting += 1;
+            loop {
+                st = this.send_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                st.send_waiting -= 1;
+                let mut s = lock(&sched.state);
+                if s.consume_released(&key) {
+                    drop(s);
+                    return Err(EDEADLK);
+                }
+                let credited = match s.woken.get_mut(&key) {
+                    Some(n) => {
+                        *n -= 1;
+                        if *n == 0 {
+                            s.woken.remove(&key);
+                        }
+                        true
+                    }
+                    None => false,
+                };
+                drop(s);
+                if credited {
+                    break;
+                }
+                st.send_waiting += 1;
+            }
+        }
+    }
+
     /// The oldest queued message, or at once `EAGAIN` with a sender alive and `EPIPE` without
     /// one. The caller stays runnable throughout, so the scheduler registry is not involved.
-    fn try_recv(&self) -> Result<Msg, i64> {
+    fn try_recv(&self, sched: &Sched) -> Result<Msg, i64> {
         let mut st = lock(&self.state);
         match st.queue.pop_front() {
             Some(m) => {
                 st.bytes -= m.len();
+                let waiting = st.send_waiting;
+                drop(st);
+                self.wake_senders(sched, waiting);
                 Ok(m)
             }
             None if st.live_tx == 0 => Err(EPIPE),
             None => Err(EAGAIN),
         }
+    }
+
+    /// Count every blocked sender of this channel runnable and wake them. Called after a
+    /// message leaves the queue, or when the last receiver closes.
+    fn wake_senders(&self, sched: &Sched, waiting: usize) {
+        if waiting == 0 {
+            return;
+        }
+        let key = send_key(self.id);
+        let mut s = lock(&sched.state);
+        if let Some(b) = s.blocked.remove(&key) {
+            s.runnable += b.count;
+            *s.woken.entry(key).or_insert(0) += b.count;
+        }
+        drop(s);
+        self.send_cv.notify_all();
+    }
+
+    fn fits(&self, st: &ChanState, msg_len: usize) -> bool {
+        st.queue.len() < self.max_msgs && st.bytes.saturating_add(msg_len) <= self.max_bytes
+    }
+
+    fn never_fits(&self, msg_len: usize) -> bool {
+        self.max_msgs == 0 || msg_len > self.max_bytes
     }
 
     fn close_tx(&self, sched: &Sched) {
@@ -471,7 +610,9 @@ impl Chan {
         }
         st.bytes = 0;
         let queue = std::mem::take(&mut st.queue);
+        let send_waiting = st.send_waiting;
         drop(st);
+        self.wake_senders(sched, send_waiting);
         for msg in queue {
             match msg {
                 Msg::Plain(_, carried) => {
@@ -637,6 +778,7 @@ fn notify_released(chans: Vec<Arc<Chan>>) {
     for c in chans {
         let _g = lock(&c.state);
         c.cv.notify_all();
+        c.send_cv.notify_all();
     }
 }
 
@@ -1627,6 +1769,7 @@ impl OsHost {
                 ..ChanState::default()
             }),
             cv: Condvar::new(),
+            send_cv: Condvar::new(),
         });
         self.txs.insert(tx_tok, Arc::clone(&chan));
         self.rxs.insert(rx_tok, chan);
@@ -1743,6 +1886,9 @@ impl OsHost {
         loop {
             if let Some(m) = st.queue.pop_front() {
                 st.bytes -= m.len();
+                let waiting = st.send_waiting;
+                drop(st);
+                chan.wake_senders(&self.sched, waiting);
                 return Ok(m);
             }
             if st.live_tx == 0 {
@@ -1753,8 +1899,9 @@ impl OsHost {
             // notify before this receiver is actually asleep.
             let mut s = lock(&self.sched.state);
             s.runnable = s.runnable.saturating_sub(1);
+            let key = recv_key(chan.id);
             s.blocked
-                .entry(chan.id)
+                .entry(key)
                 .or_insert_with(|| Blocked {
                     chan: Arc::clone(&chan),
                     count: 0,
@@ -1763,7 +1910,7 @@ impl OsHost {
             let woken = s.declare();
             if !woken.is_empty() {
                 // We declared the deadlock and are among the released: consume our marker.
-                s.consume_released(&chan.id);
+                s.consume_released(&key);
             }
             drop(s);
             if !woken.is_empty() {
@@ -1781,15 +1928,16 @@ impl OsHost {
                 st = chan.cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 st.waiting -= 1;
                 let mut s = lock(&self.sched.state);
-                if s.consume_released(&chan.id) {
+                let key = recv_key(chan.id);
+                if s.consume_released(&key) {
                     drop(s);
                     return Err(EDEADLK);
                 }
-                let credited = match s.woken.get_mut(&chan.id) {
+                let credited = match s.woken.get_mut(&key) {
                     Some(n) => {
                         *n -= 1;
                         if *n == 0 {
-                            s.woken.remove(&chan.id);
+                            s.woken.remove(&key);
                         }
                         true
                     }
@@ -2091,6 +2239,21 @@ fn ui_status(result: Option<Result<(), i64>>) -> (bool, i64) {
         Some(Ok(())) => (true, 0),
         Some(Err(e)) => (false, e),
         None => (false, 38),
+    }
+}
+
+impl OsHost {
+    fn ping_allowed_impl(
+        &self,
+        scope: Option<&NetPolicy>,
+        host: &str,
+        timeout_ms: i64,
+    ) -> (bool, i64, i64) {
+        let policies = || scope.into_iter().chain(self.root_net_policy.as_ref());
+        if !policies().all(|p| p.allows_host(host)) {
+            return (false, 0, 13);
+        }
+        crate::icmp_ping::ping(host, timeout_ms, |ip| policies().all(|p| p.allows_ip(ip)))
     }
 }
 
@@ -3118,6 +3281,29 @@ impl HostEnv for OsHost {
         self.connect_timed(Some(&scope), h, port, timeout_ms, new_tok)
     }
 
+    fn net_ping(&mut self, _net_tok: u64, host: &[u8], timeout_ms: i64) -> (bool, i64, i64) {
+        match check_ping_args(host, timeout_ms) {
+            Ok(h) => self.ping_allowed_impl(None, h, timeout_ms),
+            Err(e) => (false, 0, e),
+        }
+    }
+
+    fn net_scoped_ping(
+        &mut self,
+        scoped_tok: u64,
+        host: &[u8],
+        timeout_ms: i64,
+    ) -> (bool, i64, i64) {
+        let h = match check_ping_args(host, timeout_ms) {
+            Ok(h) => h,
+            Err(e) => return (false, 0, e),
+        };
+        let Some(scope) = self.scoped_policies.get(&scoped_tok).cloned() else {
+            return (false, 0, 9);
+        };
+        self.ping_allowed_impl(Some(&scope), h, timeout_ms)
+    }
+
     fn conn_read(&mut self, conn_tok: u64, max_len: i64) -> (bool, Vec<u8>, i64) {
         if max_len < 0 {
             return (false, Vec::new(), 22);
@@ -3666,6 +3852,12 @@ impl HostEnv for OsHost {
         chan.send(&self.sched, msg, || Ok(None))
     }
 
+    fn chan_send_wait(&mut self, tx_tok: u64, msg: &[u8]) -> Result<(), i64> {
+        self.sched_resume();
+        let chan = Self::chan_end_bytes(&self.txs, tx_tok)?;
+        Chan::send_wait(&chan, &self.sched, msg, || Ok(None))
+    }
+
     fn chan_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
         let chan = Self::chan_end_bytes(&self.rxs, rx_tok)?;
         match self.recv_msg(chan)? {
@@ -3675,7 +3867,7 @@ impl HostEnv for OsHost {
     }
 
     fn chan_try_recv(&mut self, rx_tok: u64) -> Result<Vec<u8>, i64> {
-        match Self::chan_end_bytes(&self.rxs, rx_tok)?.try_recv()? {
+        match Self::chan_end_bytes(&self.rxs, rx_tok)?.try_recv(&self.sched)? {
             Msg::Plain(msg, None) => Ok(msg),
             _ => Err(EBADF),
         }
@@ -4077,6 +4269,19 @@ impl HostEnv for OsHost {
         chan.send_typed(&sched, msg, || self.take_typed_caps(caps))
     }
 
+    fn chan_send_wait_t(
+        &mut self,
+        ty: &Type,
+        tx_tok: u64,
+        msg: &[u8],
+        caps: &[(ResourceId, u64)],
+    ) -> Result<(), i64> {
+        self.sched_resume();
+        let chan = Self::chan_end_typed(&self.txs, tx_tok, ty)?;
+        let sched = Arc::clone(&self.sched);
+        Chan::send_wait_typed(&chan, &sched, msg, || self.take_typed_caps(caps))
+    }
+
     fn chan_recv_t(
         &mut self,
         ty: &Type,
@@ -4094,7 +4299,7 @@ impl HostEnv for OsHost {
         rx_tok: u64,
         fresh_tok: &mut dyn FnMut() -> u64,
     ) -> Result<(Value, Vec<(ResourceId, u64)>), i64> {
-        let msg = Self::chan_end_typed(&self.rxs, rx_tok, ty)?.try_recv()?;
+        let msg = Self::chan_end_typed(&self.rxs, rx_tok, ty)?.try_recv(&self.sched)?;
         self.open_typed_msg(ty, msg, fresh_tok)
     }
 

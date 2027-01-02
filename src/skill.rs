@@ -608,6 +608,9 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
             "`net_connect_timeout(cap net, host bytes, port i64, timeout_ms i64)` and `net_scoped_connect_timeout(cap net_scoped, ...)` connect like `net_connect` / `net_scoped_connect` but give up after `timeout_ms` (`1..=60000`, over all of the host's addresses). Errors: `110` no answer, `111` refused (the host is up), `113` / `101` unreachable, `13` outside the policy, `22` bad argument. A name lookup counts toward the time but is not cut short, so pass an IP when the limit matters. `conn_set_deadline` limits what follows.\n\n",
         );
         out.push_str(
+            "Ping (`net_ping`, `net_scoped_ping`) is `(cap, host bytes, timeout_ms i64) -> (cap, ok bool, rtt_us i64, err i64)`. It is an unprivileged echo only: no raw sockets. `timeout_ms` is `1..=60000`. An empty host, a NUL, or bad UTF-8 is errno `22`. `net_scoped_ping` and `--allow-net` use the same host rules as connect: `cidr:` and `lan` accept only IP literals. A refused socket is errno `13`, so a program can fall back to a TCP connect. The embedded VM checks the arguments and answers `ENOSYS` (`38`).\n\n",
+        );
+        out.push_str(
             "Network policies (`net_restrict`, `--allow-net`) are one target, then optionally `;port:<n>` or `;ports:<lo>-<hi>`. Targets: `host:<name_or_ip>` (that exact text), `cidr:<ip>/<prefix>` (IPv4 or IPv6), `lan` (loopback, private and link-local addresses, never public ones). `cidr:` and `lan` accept only IP literals, so a host name is errno `13`. `net_restrict` can only narrow what the host granted. Policies limit connecting and `udp_send`, not `net_listen` or `udp_recv`.\n\n",
         );
         out.push_str(
@@ -627,7 +630,10 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
             "Sending never waits: `chan_send` and `chan_send_t` do NOT block when the queue is full. With 4096 messages or 64 MiB queued they fail with `105` (`ENOBUFS`) and the message is not queued. Raise the limits with `--chan-max-msgs` / `--chan-max-bytes` or `BINARIC_CHAN_MAX_MSGS` / `BINARIC_CHAN_MAX_BYTES`. A worker pool must check `ok` on every send or, better, bound the jobs in flight: send the first `K` jobs (`K` is a small multiple of the worker count), then send one more job only after receiving one result. Neither queue can then hold more than `K` messages.\n\n",
         );
         out.push_str(
-            "Native channels: typed channels (`*_t`), channels that carry caps (`chan_send_conn` and the like) and `chan_send_after` timers run on the interpreter and BIRC only. For `binaric compile` use `bytes` channels (`chan_new`, `chan_send`, `chan_recv`, `chan_try_recv`). `binaric check --native <file.sexpr>` tells you early: it fails and names the first op, and the subgraph it is in, that cannot be compiled.\n\n",
+            "Waiting to send (`chan_send_wait`, `chan_send_wait_t`) parks while the queue is full and sends when a receive frees room. `EPIPE` (`32`) if every receiver is already closed, `ENOBUFS` (`105`) if the message can never fit, `EDEADLK` (`35`) if nothing runnable remains. A linear `chan_send_wait_t` that fails returns the original message with its caps still live.\n\n",
+        );
+        out.push_str(
+            "Native channels: typed channels (`chan_new_t`, `chan_send_t`, `chan_send_wait_t`, `chan_recv_t`, `chan_try_recv_t` and the typed dup and close ops) compile when the message type itself can. Channels that carry caps (`chan_send_conn` and the like), `chan_send_after` timers and the `*_watch_t` event sources run on the interpreter and BIRC only. `binaric check --native <file.sexpr>` tells you early: it fails and names the first op, and the subgraph it is in, that cannot be compiled.\n\n",
         );
     }
 
@@ -734,9 +740,10 @@ fn inventory_body(filter: Option<EffectMask>) -> String {
                 continue;
             }
             let variants: &[(&str, &Type)] = match op {
-                ChanTypedOp::ChanSendT | ChanTypedOp::ChanRecvT | ChanTypedOp::ChanTryRecvT => {
-                    &[("copy", &copy_ph), ("linear", &lin_ph)]
-                }
+                ChanTypedOp::ChanSendT
+                | ChanTypedOp::ChanSendWaitT
+                | ChanTypedOp::ChanRecvT
+                | ChanTypedOp::ChanTryRecvT => &[("copy", &copy_ph), ("linear", &lin_ph)],
                 _ => &[("any", &copy_ph)],
             };
             for &(kind_label, ph) in variants {

@@ -219,8 +219,8 @@ fn single_op(effect: &str, cap: &str, arg: &str, op: &str) -> CommittedProgram {
 #[test]
 fn registry_and_wire_codes_are_pinned() {
     assert_eq!(HASH_FORMAT_VERSION, 3);
-    assert_eq!(BedrockId::ALL.len(), 235);
-    assert!(BedrockId::ALL.ends_with(&V030_BEDROCKS));
+    assert_eq!(BedrockId::ALL.len(), 238);
+    assert!(BedrockId::ALL[..BedrockId::ALL.len() - 3].ends_with(&V030_BEDROCKS));
     let key = || Type::Cap(ResourceId::Key(KeyAlg::MlDsa87));
     let file = || Type::Cap(ResourceId::File);
     let root = || Type::Cap(ResourceId::FsRoot);
@@ -279,7 +279,7 @@ fn registry_and_wire_codes_are_pinned() {
         assert!(!id.cnsa2_rejects(), "{name}");
         assert_eq!(is_crypto_bedrock(id), name == "sign_mldsa87_ctx", "{name}");
     }
-    assert_eq!(BedrockExtOp::from_u8(222), None);
+    assert_eq!(BedrockExtOp::from_u8(225), None);
     assert_eq!(FS_O_EXCL, 32);
     assert_eq!(
         [FS_LOCK_UNLOCK, FS_LOCK_SHARED, FS_LOCK_EX, FS_LOCK_NONBLOCK],
